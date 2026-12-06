@@ -227,6 +227,10 @@ if(WIN32)
   radical_add_test(settings
     SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
+  # Format-22 serialized files, LZ4 UnityFS bundles, TypeTree skipping/renaming and malformed bounds.
+  radical_add_test(bundle_and_typetree
+    SOURCES tests/serialize/bundle_and_typetree_test.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_lz4 radical_native_thread)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(trophy
     SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp
@@ -254,10 +258,18 @@ if(WIN32)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
+  # Coroutines (WaitForSeconds/FixedUpdate/EndOfFrame, StopCoroutine) and Invoke scheduling/teardown.
+  radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
+  # Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks.
+  radical_add_test(instantiate SOURCES tests/player/instantiate_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
   radical_add_test(layers_active SOURCES tests/core/layers_active_test.cpp RUNTIME BUILD_DIR)
   # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
   radical_add_test(box_collider SOURCES tests/core/box_collider_test.cpp RUNTIME BUILD_DIR)
+  # PlayerPrefs.DeleteKey and PlayerPrefs.DeleteAll icalls and persistence.
+  radical_add_test(prefs_delete SOURCES tests/core/prefs_delete_test.cpp RUNTIME BUILD_DIR)
+  # PlayerPrefs escaping/persistence, AnimationCurve Hermite/WrapMode/BlittableArrayWrapper and MaterialPropertyBlock texture safety.
+  radical_add_test(prefs_and_curve SOURCES tests/core/prefs_and_curve_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
@@ -272,8 +284,10 @@ if(WIN32)
   radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
   radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
   radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(camera_stacking SOURCES tests/render/camera_stacking_test.cpp RUNTIME BUILD_DIR)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.
   radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).

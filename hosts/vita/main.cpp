@@ -1157,6 +1157,10 @@ int main() {
     if (!s.sprite || !s.blit) return 1;
     {
         const SubShader* sub = s.sprite->shader->data->active();
+        if (sub && !sub->passes.empty() && !sub->passes[0].vs.empty() && !sub->passes[0].ps.empty()) {
+            ensure_variant_ready(sub->passes[0].vs.variants[0]);
+            ensure_variant_ready(sub->passes[0].ps.variants[0]);
+        }
         bool programs = sub && !sub->passes.empty() && !sub->passes[0].vs.empty() && sub->passes[0].vs.variants[0].program &&
                         !sub->passes[0].ps.empty() && sub->passes[0].ps.variants[0].program;
         check(programs, "Hidden/BlitCopy: GXP programs for pass 0");
@@ -1208,8 +1212,12 @@ int main() {
          (unsigned long long)(rc1.batches - rc0.batches), (unsigned long long)(rc1.batched_draws - rc0.batched_draws));
     // Whether draws may merge depends on the shader's vertex program (render/dxbc_scan.h): checked when it allows it.
     bool may_batch = false;
-    if (const SubShader* sub = s.sprite->shader->data->active())
-        may_batch = !sub->passes.empty() && !sub->passes[0].vs.empty() && sub->passes[0].vs.variants[0].canonical_object_transform;
+    if (const SubShader* sub = s.sprite->shader->data->active()) {
+        if (!sub->passes.empty() && !sub->passes[0].vs.empty()) {
+            ensure_variant_ready(sub->passes[0].vs.variants[0]);
+            may_batch = sub->passes[0].vs.variants[0].canonical_object_transform;
+        }
+    }
     if (may_batch) check(rc1.batches > rc0.batches, "DrawMesh items batched");
     else RLOG("probe", "frame 0: Hidden/BlitCopy's vertex program doesn't allow batching here; not checked");
     std::vector<uint8_t> cam_px;

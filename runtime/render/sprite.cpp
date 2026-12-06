@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
@@ -464,6 +466,261 @@ void Renderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     center = extents = {0, 0, 0};
 }
 
+namespace {
+
+void transform_aabb(const Matrix4& m, const Vector3& lc, const Vector3& le, Vector3& center, Vector3& extents) {
+    center = m.point(lc);
+    extents = {
+        std::fabs(m.m[0]) * le.x + std::fabs(m.m[4]) * le.y + std::fabs(m.m[8]) * le.z,
+        std::fabs(m.m[1]) * le.x + std::fabs(m.m[5]) * le.y + std::fabs(m.m[9]) * le.z,
+        std::fabs(m.m[2]) * le.x + std::fabs(m.m[6]) * le.y + std::fabs(m.m[10]) * le.z,
+    };
+}
+
+bool frustum_culling_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_FRUSTUM_CULL");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "camera frustum culling off (RADICAL_FRUSTUM_CULL=0)");
+    }
+    return on != 0;
+}
+
+struct Frustum {
+    struct Plane {
+        float a, b, c, d;
+        float ax, ay, az;  // |a|, |b|, |c|
+    };
+    Plane planes[6];
+    bool valid = false;
+
+    static Frustum from_vp(const Matrix4& vp) {
+        Frustum f;
+        auto make_plane = [](float a, float b, float c, float d) {
+            return Plane{a, b, c, d, std::fabs(a), std::fabs(b), std::fabs(c)};
+        };
+        const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
+        const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
+        const float r2[4] = {vp.at(2, 0), vp.at(2, 1), vp.at(2, 2), vp.at(2, 3)};
+        const float r3[4] = {vp.at(3, 0), vp.at(3, 1), vp.at(3, 2), vp.at(3, 3)};
+        f.planes[0] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);
+        f.planes[1] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);
+        f.planes[2] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);
+        f.planes[3] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
+        f.planes[4] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]);
+        f.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);
+        f.valid = true;
+        for (const Plane& p : f.planes) {
+            if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d) ||
+                (p.ax == 0.0f && p.ay == 0.0f && p.az == 0.0f && p.d == 0.0f)) {
+                f.valid = false;
+                break;
+            }
+        }
+        return f;
+    }
+
+    bool intersects_aabb(const Vector3& c, const Vector3& e) const {
+        if (!valid) return true;
+        for (const Plane& p : planes) {
+            const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
+            const float radius = p.ax * e.x + p.ay * e.y + p.az * e.z;
+            if (dist + radius < 0.0f) return false;
+        }
+        return true;
+    }
+};
+
+// Scene renderers of one ClassID bucketed by Unity layer (0..31), excluding persistent prefab assets.
+// Rebuilt only when objects of that class are created/destroyed or any GameObject's layer changes.
+struct CachedLayerList {
+    uint64_t class_gen = ~uint64_t(0);
+    uint64_t layer_gen = ~uint64_t(0);
+    uint32_t non_empty_mask = 0;
+    std::vector<Component*> by_layer[32];
+    std::vector<Component*> unattached;  // had null game_object when built (rare: tests/deferred attach)
+
+    void refresh(ClassID id) {
+        const uint64_t cg = class_generation(id);
+        const uint64_t lg = layer_generation();
+        if (class_gen == cg && layer_gen == lg) return;
+        for (int i = 0; i < 32; i++) by_layer[i].clear();
+        unattached.clear();
+        non_empty_mask = 0;
+        const auto snap = objects_of_class_raw(id);
+        for (Object* o : snap) {
+            if (!o || o->persistent_asset) continue;
+            auto* c = static_cast<Component*>(o);
+            GameObject* go = c->game_object;
+            if (!go) {
+                unattached.push_back(c);
+                continue;
+            }
+            if (go->persistent_asset) continue;
+            const int layer = go->layer & 31;
+            by_layer[layer].push_back(c);
+            non_empty_mask |= (1u << layer);
+        }
+        class_gen = cg;
+        layer_gen = lg;
+    }
+
+    bool empty() const { return non_empty_mask == 0 && unattached.empty(); }
+
+    template <class F>
+    void for_each_in_mask(uint32_t mask, F&& fn) const {
+        uint32_t m = mask & non_empty_mask;
+        while (m) {
+            const int layer = __builtin_ctz(m);
+            m &= m - 1;
+            for (Component* c : by_layer[layer]) {
+                if (c->persistent_asset) continue;
+                GameObject* go = c->game_object;
+                if (!go || go->persistent_asset) continue;
+                fn(c);
+            }
+        }
+        for (Component* c : unattached) {
+            if (c->persistent_asset) continue;
+            GameObject* go = c->game_object;
+            if (!go || go->persistent_asset) continue;
+            if (!((mask >> (go->layer & 31)) & 1u)) continue;
+            fn(c);
+        }
+    }
+};
+
+// O(1)-maintained layer buckets of active, non-prefab SpriteRenderers.
+// Updated via hooks on GameObject activity flips, component attach/unlink, and SpriteRenderer teardown.
+struct ActiveSpriteTable {
+    std::mutex mutex;
+    std::vector<SpriteRenderer*> by_layer[32];
+    uint32_t non_empty_mask = 0;
+    uint64_t synced_layer_gen = 0;
+
+    void remove_locked(SpriteRenderer* sr) {
+        if (!sr || sr->active_slot < 0) return;
+        const int layer = sr->active_layer;
+        auto& bucket = by_layer[layer];
+        const size_t idx = size_t(sr->active_slot);
+        SpriteRenderer* last = bucket.back();
+        bucket[idx] = last;
+        last->active_slot = int32_t(idx);
+        bucket.pop_back();
+        if (bucket.empty()) non_empty_mask &= ~(1u << layer);
+        sr->active_slot = -1;
+        sr->active_layer = -1;
+    }
+
+    void sync_locked(SpriteRenderer* sr) {
+        if (!sr) return;
+        GameObject* go = sr->game_object;
+        const bool want = !sr->is_destroyed() && !sr->persistent_asset && go && !go->is_destroyed() &&
+                          !go->persistent_asset && go->active_in_hierarchy();
+        if (!want) {
+            remove_locked(sr);
+            return;
+        }
+        const int layer = go->layer & 31;
+        if (sr->active_slot >= 0) {
+            if (sr->active_layer == layer) return;
+            remove_locked(sr);
+        }
+        auto& bucket = by_layer[layer];
+        sr->active_slot = int32_t(bucket.size());
+        sr->active_layer = int8_t(layer);
+        bucket.push_back(sr);
+        non_empty_mask |= (1u << layer);
+    }
+
+    void sync_layers_locked() {
+        const uint64_t lg = layer_generation();
+        if (synced_layer_gen == lg) return;
+        synced_layer_gen = lg;
+        uint32_t m = non_empty_mask;
+        while (m) {
+            const int layer = __builtin_ctz(m);
+            m &= m - 1;
+            auto& bucket = by_layer[layer];
+            for (size_t i = 0; i < bucket.size();) {
+                SpriteRenderer* sr = bucket[i];
+                GameObject* go = sr->game_object;
+                if (!go || sr->is_destroyed() || go->is_destroyed() || sr->persistent_asset || go->persistent_asset ||
+                    !go->active_in_hierarchy()) {
+                    remove_locked(sr);
+                    continue;
+                }
+                const int target = go->layer & 31;
+                if (target != layer) {
+                    remove_locked(sr);
+                    auto& dst = by_layer[target];
+                    sr->active_slot = int32_t(dst.size());
+                    sr->active_layer = int8_t(target);
+                    dst.push_back(sr);
+                    non_empty_mask |= (1u << target);
+                    continue;
+                }
+                i++;
+            }
+        }
+    }
+
+    bool empty() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return non_empty_mask == 0;
+    }
+
+    void collect_in_mask(uint32_t mask, std::vector<SpriteRenderer*>& out) {
+        out.clear();
+        std::lock_guard<std::mutex> lock(mutex);
+        sync_layers_locked();
+        uint32_t m = mask & non_empty_mask;
+        while (m) {
+            const int layer = __builtin_ctz(m);
+            m &= m - 1;
+            const auto& bucket = by_layer[layer];
+            out.insert(out.end(), bucket.begin(), bucket.end());
+        }
+    }
+};
+
+ActiveSpriteTable g_active_sprites;
+
+void on_game_object_activity_changed(GameObject* go) {
+    if (!go) return;
+    std::lock_guard<std::mutex> lock(g_active_sprites.mutex);
+    for (Component* c : go->components) {
+        if (c && c->class_id == ClassID::SpriteRenderer)
+            g_active_sprites.sync_locked(static_cast<SpriteRenderer*>(c));
+    }
+}
+
+void on_component_attached_or_unlinked(Component* c) {
+    if (!c || c->class_id != ClassID::SpriteRenderer) return;
+    std::lock_guard<std::mutex> lock(g_active_sprites.mutex);
+    g_active_sprites.sync_locked(static_cast<SpriteRenderer*>(c));
+}
+
+void ensure_sprite_hooks() {
+    static const bool installed = []() {
+        set_game_object_activity_hook(on_game_object_activity_changed);
+        set_component_attach_hook(on_component_attached_or_unlinked);
+        return true;
+    }();
+    (void)installed;
+}
+
+CachedLayerList g_cache_meshes;
+ClassCache<Object> g_cache_canvases(ClassID::Canvas);
+ClassCache<Object> g_cache_tilemaps(ClassID::TilemapRenderer);
+CachedLayerList g_cache_shapes;
+CachedLayerList g_cache_lines;
+CachedLayerList g_cache_trails;
+CachedLayerList g_cache_masks;
+
+}  // namespace
+
 void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
     Vector3 lc, le;
     compute_local_bounds(lc, le);
@@ -473,22 +730,29 @@ void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
         extents = le;
         return;
     }
-    Matrix4 m = transform_local_to_world(t);
-    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (int sx = -1; sx <= 1; sx += 2) {
-        for (int sy = -1; sy <= 1; sy += 2) {
-            for (int sz = -1; sz <= 1; sz += 2) {
-                Vector3 wp = m.point({lc.x + sx * le.x, lc.y + sy * le.y, lc.z + sz * le.z});
-                lo.x = std::min(lo.x, wp.x); lo.y = std::min(lo.y, wp.y); lo.z = std::min(lo.z, wp.z);
-                hi.x = std::max(hi.x, wp.x); hi.y = std::max(hi.y, wp.y); hi.z = std::max(hi.z, wp.z);
-            }
-        }
-    }
-    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-    extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+    transform_aabb(transform_local_to_world(t), lc, le, center, extents);
 }
 
 // --- SpriteRenderer / MeshFilter / MeshRenderer / SpriteMask --------------------------------
+
+SpriteRenderer::SpriteRenderer() : Renderer(ClassID::SpriteRenderer, DeferRegister{}) {
+    ensure_sprite_hooks();
+    register_object();
+}
+
+SpriteRenderer::~SpriteRenderer() {
+    begin_destroy();
+    std::lock_guard<std::mutex> lock(g_active_sprites.mutex);
+    g_active_sprites.remove_locked(this);
+}
+
+void SpriteRenderer::on_retire() {
+    {
+        std::lock_guard<std::mutex> lock(g_active_sprites.mutex);
+        g_active_sprites.remove_locked(this);
+    }
+    Renderer::on_retire();
+}
 
 void SpriteRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     if (get_custom_bounds(center, extents)) return;
@@ -904,23 +1168,22 @@ bool mask_in_view(const SpriteMask* sm, const Camera* cam) {
 // The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
 void draw_sprite_masks(Camera* cam) {
     g_mask_ranges.clear();
-    const auto& masks = objects_of_class_raw(ClassID::SpriteMask);
-    if (masks.empty()) return;
+    g_cache_masks.refresh(ClassID::SpriteMask);
+    if (g_cache_masks.empty()) return;
     struct Seen {
         const SpriteMask* mask;
         const Sprite* sprite;
     };
     std::vector<Seen> seen;
-    for (Object* o : masks) {
-        auto* sm = static_cast<SpriteMask*>(o);
-        if (!sm || sm->is_destroyed() || !sm->enabled || sm->force_rendering_off) continue;
-        if (!sm->game_object || sm->game_object->is_destroyed() || sm->game_object->persistent_asset) continue;
-        if (!player::active_in_hierarchy(sm->game_object)) continue;
-        if (!((cam->culling_mask >> (sm->game_object->layer & 31)) & 1u)) continue;
+    g_cache_masks.for_each_in_mask(cam->culling_mask, [&](Component* comp) {
+        auto* sm = static_cast<SpriteMask*>(comp);
+        if (!sm || sm->is_destroyed() || !sm->enabled || sm->force_rendering_off) return;
+        if (!sm->game_object || sm->game_object->is_destroyed() || sm->game_object->persistent_asset) return;
+        if (!player::active_in_hierarchy(sm->game_object)) return;
         const Sprite* sp = mask_sprite(sm);
-        if (!sp || !mask_in_view(sm, cam)) continue;
+        if (!sp || !mask_in_view(sm, cam)) return;
         seen.push_back({sm, sp});
-    }
+    });
     if (seen.empty()) return;
     // A camera that cleared its stencil starts at zero; one that didn't (Don't Clear) gets SpriteMask's bits cleared.
     if (cam->clear_flags == 4) clear_sprite_mask_bits(cam);
@@ -964,11 +1227,9 @@ void with_mask_test(const Renderer* r, F&& draw_fn) {
     if (masked.stencil.enabled) set_stencil_override(nullptr);
 }
 
-void draw_sprite_renderer(const SpriteRenderer* sr) {
+void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
-    Transform* t = sr->game_object->transform();
-    if (!t) return;
 
     Material* mat = sr->active_material(0);
     if (!mat) mat = default_sprite_material();
@@ -1078,7 +1339,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
     TransientDraw draw;
     draw.material = mat;
     draw.override_props = &overrides;
-    draw.world = transform_local_to_world(t);
+    draw.world = world;
     draw.streams = streams;
     draw.stream_count = 3;
     draw.indices = src_idx;
@@ -1089,10 +1350,8 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
     with_mask_test(sr, [&] { submit_transient_draw(draw); });
 }
 
-void draw_mesh_renderer(const MeshRenderer* mr) {
+void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
-    Transform* t = mr->game_object->transform();
-    if (!t) return;
     Mesh* mesh = nullptr;
     for (Component* c : mr->game_object->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
@@ -1101,7 +1360,6 @@ void draw_mesh_renderer(const MeshRenderer* mr) {
         }
     }
     if (!mesh || mesh->submesh_count() <= 0) return;
-    Matrix4 world = transform_local_to_world(t);
     const PropertySheet* mpb = mr->property_block_if_any();
     for (int s = 0; s < mesh->submesh_count(); s++) {
         Material* mat = mr->active_material(size_t(s));
@@ -1116,13 +1374,11 @@ void draw_mesh_renderer(const MeshRenderer* mr) {
 // first vertex. Each draws only its own vertex range: the fill with material 0 and the fill texture, the others with
 // material 1 (0 when it has one) and their sprite's texture. A segment whose ranges don't fit the buffers, or with an
 // index past its vertices, is skipped (logged once).
-void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
+void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& world) {
     if (!ss || ss->is_destroyed() || !ss->enabled || ss->force_rendering_off || !ss->game_object) return;
-    Transform* t = ss->game_object->transform();
-    if (!t || ss->segments.empty() || ss->positions.empty() || ss->uv0.size() < ss->positions.size()) return;
+    if (ss->segments.empty() || ss->positions.empty() || ss->uv0.size() < ss->positions.size()) return;
     static std::vector<Color> scratch_col;
     static PropertySheet overrides;
-    const Matrix4 world = transform_local_to_world(t);
     size_t first_index = 0, first_vertex = 0;
     for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
         const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
@@ -1309,17 +1565,18 @@ void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents
 
 void render_camera_scene_components(Camera* cam) {
     if (!cam || cam->is_destroyed()) return;
-    const auto& sprites = objects_of_class_raw(ClassID::SpriteRenderer);
-    const auto& meshes = objects_of_class_raw(ClassID::MeshRenderer);
-    const auto& canvases_all = objects_of_class_raw(ClassID::Canvas);
-    const auto& particle_renderers = objects_of_class_raw(ClassID::ParticleSystemRenderer);
-    const auto& tilemaps = objects_of_class_raw(ClassID::TilemapRenderer);
-    const auto& shapes = objects_of_class_raw(ClassID::SpriteShapeRenderer);
-    const auto& lines = objects_of_class_raw(ClassID::LineRenderer);
-    const auto& trails = objects_of_class_raw(ClassID::TrailRenderer);
+    g_cache_meshes.refresh(ClassID::MeshRenderer);
+    const auto canvases_snap = g_cache_canvases.get();
+    const auto& canvases_all = *canvases_snap;
+    const auto& nonempty_particles = particles::nonempty_systems();
+    const auto tilemaps_snap = g_cache_tilemaps.get();
+    const auto& tilemaps = *tilemaps_snap;
+    g_cache_shapes.refresh(ClassID::SpriteShapeRenderer);
+    g_cache_lines.refresh(ClassID::LineRenderer);
+    g_cache_trails.refresh(ClassID::TrailRenderer);
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
-    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty() &&
-        shapes.empty() && lines.empty() && trails.empty())
+    if (g_active_sprites.empty() && g_cache_meshes.empty() && canvases_all.empty() && nonempty_particles.empty() &&
+        tilemaps.empty() && g_cache_shapes.empty() && g_cache_lines.empty() && g_cache_trails.empty())
         return;
 
     struct Drawable {
@@ -1332,7 +1589,12 @@ void render_camera_scene_components(Camera* cam) {
         int32_t queue = 3000;
         float dist = 0.0f;
         uint32_t tie = 0;  // creation order (instance ids of runtime objects decrease)
+        Matrix4 world;     // cached local-to-world for SpriteR / MeshR / ShapeR
     };
+
+    Matrix4 view_mat, proj_mat, dummy_world;
+    get_render_matrices(view_mat, proj_mat, dummy_world);
+    const Frustum frustum = frustum_culling_enabled() ? Frustum::from_vp(proj_mat * view_mat) : Frustum{};
 
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
     if (Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr) {
@@ -1361,25 +1623,26 @@ void render_camera_scene_components(Camera* cam) {
     list.clear();
     const uint32_t mask = cam->culling_mask;
 
-    for (Object* o : sprites) {
-        auto* sr = static_cast<SpriteRenderer*>(o);
-        if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) continue;
-        if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object || sr->game_object->is_destroyed()) continue;
-        // A prefab asset (a GameObject loaded with an asset, not in a scene) is never drawn. The layer test comes
-        // before activeInHierarchy, which walks the parents: a camera that draws a few layers (a mask camera)
-        // skips most renderers on it alone.
-        if (sr->game_object->persistent_asset || !((mask >> (sr->game_object->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(sr->game_object)) continue;
+    static std::vector<SpriteRenderer*> scratch_sprites;
+    std::vector<SpriteRenderer*> own_sprites;
+    std::vector<SpriteRenderer*>& active_sprites = use_shared ? scratch_sprites : own_sprites;
+    g_active_sprites.collect_in_mask(mask, active_sprites);
+    for (SpriteRenderer* sr : active_sprites) {
+        if (!sr->enabled || sr->force_rendering_off || sr->is_destroyed() || sr->persistent_asset) continue;
+        GameObject* go = sr->game_object;
+        if (!go || !go->active_in_hierarchy() || go->is_destroyed() || go->persistent_asset) continue;
+        if (!sr->sprite || sr->sprite->is_destroyed()) continue;
+        Transform* t = go->transform();
+        if (!t) continue;
+        const Matrix4 world = transform_local_to_world(t);
+        Vector3 lc, le, wc, we;
+        sr->compute_local_bounds(lc, le);
+        transform_aabb(world, lc, le, wc, we);
+        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) continue;
         Material* mat = sr->active_material(0);
         if (!mat) mat = default_sprite_material();
         int q = mat ? mat->queue() : 3000;
-        Vector3 wp{0, 0, 0};
-        if (sr->sprite_sort_point == 0) {
-            Vector3 e;
-            sr->compute_world_bounds(wp, e);
-        } else if (Transform* t = sr->game_object->transform()) {
-            wp = t->position();
-        }
+        const Vector3 wp = (sr->sprite_sort_point == 0) ? wc : Vector3{world.m[12], world.m[13], world.m[14]};
         Drawable d;
         d.kind = Drawable::SpriteR;
         d.obj = sr;
@@ -1389,19 +1652,24 @@ void render_camera_scene_components(Camera* cam) {
         d.queue = q;
         d.dist = distance_of(wp);
         d.tie = sr->creation;
+        d.world = world;
         list.push_back(d);
     }
 
-    for (Object* o : meshes) {
-        auto* mr = static_cast<MeshRenderer*>(o);
-        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) continue;
-        if (!mr->game_object || mr->game_object->is_destroyed()) continue;
-        if (mr->game_object->persistent_asset || !((mask >> (mr->game_object->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(mr->game_object)) continue;
+    g_cache_meshes.for_each_in_mask(mask, [&](Component* comp) {
+        auto* mr = static_cast<MeshRenderer*>(comp);
+        if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
+        GameObject* go = mr->game_object;
+        if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        const Matrix4 world = transform_local_to_world(t);
+        Vector3 lc, le, wc, we;
+        mr->compute_local_bounds(lc, le);
+        transform_aabb(world, lc, le, wc, we);
+        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material(0);
         int q = mat ? mat->queue() : 2000;
-        Vector3 wp{0, 0, 0}, e;
-        mr->compute_world_bounds(wp, e);
         Drawable d;
         d.kind = Drawable::MeshR;
         d.obj = mr;
@@ -1409,22 +1677,27 @@ void render_camera_scene_components(Camera* cam) {
         d.sorting_layer_order = assets::sorting_layer_order(uint32_t(mr->sorting_layer_id));
         d.sorting_order = mr->sorting_order;
         d.queue = q;
-        d.dist = distance_of(wp);
+        d.dist = distance_of(wc);
         d.tie = mr->creation;
+        d.world = world;
         list.push_back(d);
-    }
+    });
 
-    for (Object* o : shapes) {
-        auto* ss = static_cast<SpriteShapeRenderer*>(o);
-        if (!ss || ss->is_destroyed() || !ss->enabled || ss->force_rendering_off || ss->segments.empty()) continue;
-        if (!ss->game_object || ss->game_object->is_destroyed()) continue;
-        if (ss->game_object->persistent_asset || !((mask >> (ss->game_object->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(ss->game_object)) continue;
+    g_cache_shapes.for_each_in_mask(mask, [&](Component* comp) {
+        auto* ss = static_cast<SpriteShapeRenderer*>(comp);
+        if (!ss->enabled || ss->force_rendering_off || ss->segments.empty() || ss->is_destroyed()) return;
+        GameObject* go = ss->game_object;
+        if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        const Matrix4 world = transform_local_to_world(t);
+        Vector3 lc, le, wc, we;
+        ss->compute_local_bounds(lc, le);
+        transform_aabb(world, lc, le, wc, we);
+        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = ss->active_material(0);
         if (!mat) mat = default_sprite_material();
         int q = mat ? mat->queue() : 3000;
-        Vector3 wp{0, 0, 0}, e;
-        ss->compute_world_bounds(wp, e);
         Drawable d;
         d.kind = Drawable::ShapeR;
         d.obj = ss;
@@ -1432,17 +1705,21 @@ void render_camera_scene_components(Camera* cam) {
         d.sorting_layer_order = assets::sorting_layer_order(uint32_t(ss->sorting_layer_id));
         d.sorting_order = ss->sorting_order;
         d.queue = q;
-        d.dist = distance_of(wp);
+        d.dist = distance_of(wc);
         d.tie = ss->creation;
+        d.world = world;
         list.push_back(d);
-    }
+    });
 
-    for (Object* o : lines) {
-        auto* lr = static_cast<LineRenderer*>(o);
-        if (!lr || lr->is_destroyed() || !lr->enabled || lr->force_rendering_off || lr->positions.size() < 2) continue;
-        if (!lr->game_object || lr->game_object->is_destroyed()) continue;
-        if (lr->game_object->persistent_asset || !((mask >> (lr->game_object->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(lr->game_object)) continue;
+    g_cache_lines.for_each_in_mask(mask, [&](Component* comp) {
+        auto* lr = static_cast<LineRenderer*>(comp);
+        if (!lr->enabled || lr->force_rendering_off || lr->positions.size() < 2 || lr->is_destroyed()) return;
+        GameObject* go = lr->game_object;
+        if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (line_world_bounds(lr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
         Material* mat = lr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
@@ -1456,16 +1733,19 @@ void render_camera_scene_components(Camera* cam) {
         d.dist = distance_of(wp);
         d.tie = lr->creation;
         list.push_back(d);
-    }
+    });
 
-    for (Object* o : trails) {
-        auto* tr = static_cast<TrailRenderer*>(o);
-        if (!tr || tr->is_destroyed() || !tr->enabled || tr->force_rendering_off || tr->points.empty()) continue;
-        if (!tr->game_object || tr->game_object->is_destroyed()) continue;
-        if (tr->game_object->persistent_asset || !((mask >> (tr->game_object->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(tr->game_object)) continue;
-        Transform* t = tr->game_object->transform();
-        if (!t) continue;
+    g_cache_trails.for_each_in_mask(mask, [&](Component* comp) {
+        auto* tr = static_cast<TrailRenderer*>(comp);
+        if (!tr->enabled || tr->force_rendering_off || tr->points.empty() || tr->is_destroyed()) return;
+        GameObject* go = tr->game_object;
+        if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (trail_world_bounds(tr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
         Material* mat = tr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         Drawable d;
@@ -1478,15 +1758,26 @@ void render_camera_scene_components(Camera* cam) {
         d.dist = distance_of(t->position());
         d.tie = tr->creation;
         list.push_back(d);
-    }
+    });
 
-    for (Object* o : particle_renderers) {
-        auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
-        if (!pr || pr->is_destroyed() || !pr->game_object || pr->game_object->is_destroyed()) continue;
-        if (!((mask >> (pr->game_object->layer & 31)) & 1u)) continue;
-        if (!particles::renderer_visible(pr)) continue;
+    for (particles::ParticleSystem* ps : nonempty_particles) {
+        if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
+        GameObject* go = ps->game_object;
+        if (!go || go->is_destroyed() || go->persistent_asset || !go->active_in_hierarchy()) continue;
+        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        auto* pr = particles::renderer_of(ps);
+        if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
+            pr->persistent_asset)
+            continue;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (particles::renderer_world_bounds(pr, bc, be, player::state.frame_count) &&
+                !frustum.intersects_aabb(bc, be))
+                continue;
+        }
         Material* mat = pr->active_material(0);
-        int q = mat ? mat->queue() : 3000;
+        if (!mat) continue;
+        int q = mat->queue();
         Drawable d;
         d.kind = Drawable::ParticleR;
         d.obj = pr;
@@ -1500,20 +1791,22 @@ void render_camera_scene_components(Camera* cam) {
         list.push_back(d);
     }
 
-    std::vector<Canvas*> cam_canvases = canvases_for_camera(cam);
-    for (Canvas* c : cam_canvases) {
-        Vector3 wp{0, 0, 0};
-        if (c->game_object && c->game_object->transform()) wp = c->game_object->transform()->position();
-        Drawable d;
-        d.kind = Drawable::CanvasC;
-        d.obj = c;
-        d.transparent = true;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(c->effective_sorting_layer_id()));
-        d.sorting_order = c->effective_sorting_order();
-        d.queue = 3000;
-        d.dist = distance_of(wp);
-        d.tie = c->creation;
-        list.push_back(d);
+    if (!canvases_all.empty()) {
+        std::vector<Canvas*> cam_canvases = canvases_for_camera(cam);
+        for (Canvas* c : cam_canvases) {
+            Vector3 wp{0, 0, 0};
+            if (c->game_object && c->game_object->transform()) wp = c->game_object->transform()->position();
+            Drawable d;
+            d.kind = Drawable::CanvasC;
+            d.obj = c;
+            d.transparent = true;
+            d.sorting_layer_order = assets::sorting_layer_order(uint32_t(c->effective_sorting_layer_id()));
+            d.sorting_order = c->effective_sorting_order();
+            d.queue = 3000;
+            d.dist = distance_of(wp);
+            d.tie = c->creation;
+            list.push_back(d);
+        }
     }
 
     if (!tilemaps.empty()) {
@@ -1554,7 +1847,8 @@ void render_camera_scene_components(Camera* cam) {
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
     bool masked = false;
-    if (!objects_of_class_raw(ClassID::SpriteMask).empty())
+    g_cache_masks.refresh(ClassID::SpriteMask);
+    if (!g_cache_masks.empty())
         for (const Drawable& d : list)
             if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
                 d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
@@ -1572,9 +1866,9 @@ void render_camera_scene_components(Camera* cam) {
     for (size_t i = 0; i < list.size(); i++) {
         const Drawable& d = list[i];
         switch (d.kind) {
-            case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
-            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
-            case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj)); break;
+            case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj), d.world); break;
+            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), d.world); break;
+            case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), d.world); break;
             case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
             case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;

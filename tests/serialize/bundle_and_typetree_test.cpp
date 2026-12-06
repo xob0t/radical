@@ -1,0 +1,945 @@
+// SerializedFile (format 22), UnityFS LZ4 Bundle (format 7), and TypeTree compiled Program tests:
+// - synthetic Unity 6 (format 22) SerializedFile with embedded TypeTrees, unsorted PathIDs, scripts, externals, ref types;
+// - compiled TypeTree Program: unknown fixed/variable/nested field skipping with 4-byte alignment, renamed '|' field paths,
+//   optional field defaults, scalar conversion, BlobRef file offsets, nested structs, and arrays;
+// - synthetic LZ4 UnityFS bundles (inline blocks-info and kBlocksInfoAtEnd + kPaddingAtStart) with multi-block spanning
+//   SerializedFile member opened end-to-end through Bundle::open_entry;
+// - malformed-length and bounds checks across SerializedFile, Bundle, TypeTree, lz4_decompress, Program, and walk.
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "lz4.h"
+#include "serialize/bundle.h"
+#include "serialize/io.h"
+#include "serialize/program.h"
+#include "serialize/serialized_file.h"
+#include "serialize/typetree.h"
+#include "serialize/value.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical::serialize;
+using namespace radical::test;
+
+struct ByteWriter {
+    std::vector<uint8_t> buf;
+    bool big = false;
+
+    explicit ByteWriter(bool big_endian = false) : big(big_endian) {}
+
+    void u8(uint8_t v) { buf.push_back(v); }
+    void i8(int8_t v) { u8(static_cast<uint8_t>(v)); }
+    void boolean(bool v) { u8(v ? 1 : 0); }
+    void u16(uint16_t v) {
+        if (big) {
+            u8(static_cast<uint8_t>(v >> 8));
+            u8(static_cast<uint8_t>(v));
+        } else {
+            u8(static_cast<uint8_t>(v));
+            u8(static_cast<uint8_t>(v >> 8));
+        }
+    }
+    void i16(int16_t v) { u16(static_cast<uint16_t>(v)); }
+    void u32(uint32_t v) {
+        if (big) {
+            for (int s = 24; s >= 0; s -= 8) u8(static_cast<uint8_t>(v >> s));
+        } else {
+            for (int s = 0; s <= 24; s += 8) u8(static_cast<uint8_t>(v >> s));
+        }
+    }
+    void i32(int32_t v) { u32(static_cast<uint32_t>(v)); }
+    void u64(uint64_t v) {
+        if (big) {
+            for (int s = 56; s >= 0; s -= 8) u8(static_cast<uint8_t>(v >> s));
+        } else {
+            for (int s = 0; s <= 56; s += 8) u8(static_cast<uint8_t>(v >> s));
+        }
+    }
+    void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
+    void f32(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        u32(bits);
+    }
+    void raw(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+    void cstr(const std::string& s) {
+        raw(s.data(), s.size());
+        u8(0);
+    }
+    void align(size_t a = 4) {
+        while (buf.size() % a != 0) u8(0);
+    }
+    void aligned_string(const std::string& s) {
+        i32(static_cast<int32_t>(s.size()));
+        raw(s.data(), s.size());
+        align(4);
+    }
+};
+
+// Serializes a finished TypeTree into a format-22 (32-byte node) embedded blob.
+void write_typetree_blob_v22(ByteWriter& w, const TypeTree& tree) {
+    w.i32(static_cast<int32_t>(tree.nodes.size()));
+    w.i32(static_cast<int32_t>(tree.strings.size()));
+    for (size_t i = 0; i < tree.nodes.size(); ++i) {
+        const TypeNode& n = tree.nodes[i];
+        w.i16(n.version);
+        w.u8(n.level);
+        w.u8(n.type_flags);
+        w.u32(n.type);
+        w.u32(n.name);
+        w.i32(n.byte_size);
+        w.i32(static_cast<int32_t>(i));  // index
+        w.u32(n.meta_flag);
+        w.u64(0);  // format >= 19 ref type hash
+    }
+    w.raw(tree.strings.data(), tree.strings.size());
+}
+
+// Helper to build the rich TypeTree used across SerializedFile, Program, and Bundle tests.
+TypeTree make_sample_tree(bool include_old_name = false) {
+    TypeTree t;
+    t.class_id = 1001;
+    t.add_node(0, "TestAsset", "Base", -1, 0, 1, 0);
+    // Leading unknown fixed fields (coalesced SkipFixed).
+    t.add_node(1, "int", "m_UnknownBeforeA", 4, 0, 1, 0);
+    t.add_node(1, "float", "m_UnknownBeforeB", 4, 0, 1, 0);
+    // Bound string.
+    t.add_node(1, "string", "m_Name", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "char", "data", 1, 0, 1, 0);
+    // Interleaved unknown variable string + unknown vector<int> + unknown nested struct.
+    t.add_node(1, "string", "m_UnknownStr", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "char", "data", 1, 0, 1, 0);
+    t.add_node(1, "vector", "m_UnknownInts", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "int", "data", 4, 0, 1, 0);
+    t.add_node(1, "UnknownSub", "m_UnknownSub", -1, 0, 1, 0);
+    t.add_node(2, "bool", "flag", 1, kAlignFlag, 1, 0);
+    t.add_node(2, "string", "note", -1, 0, 1, 0);
+    t.add_node(3, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(4, "int", "size", 4, 0, 1, 0);
+    t.add_node(4, "char", "data", 1, 0, 1, 0);
+    // Bound aligned bool + SInt16 (widened to I32).
+    t.add_node(1, "bool", "m_Enabled", 1, kAlignFlag, 1, 0);
+    t.add_node(1, "SInt16", "m_ShortVal", 2, kAlignFlag, 1, 0);
+    // Renamed field (optionally also including old name to test '|' precedence).
+    if (include_old_name) {
+        t.add_node(1, "int", "m_LegacyValue", 4, 0, 1, 0);
+    }
+    t.add_node(1, "int", "m_RenamedValue", 4, 0, 1, 0);
+    // Nested struct.
+    t.add_node(1, "Vec2", "m_Pos", 8, 0, 1, 0);
+    t.add_node(2, "float", "x", 4, 0, 1, 0);
+    t.add_node(2, "float", "y", 4, 0, 1, 0);
+    // Array of structs with an internal unknown field to skip per element.
+    t.add_node(1, "vector", "m_Items", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "Item", "data", -1, 0, 1, 0);
+    t.add_node(4, "int", "id", 4, 0, 1, 0);
+    t.add_node(4, "float", "ignored", 4, 0, 1, 0);
+    t.add_node(4, "string", "label", -1, 0, 1, 0);
+    t.add_node(5, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t.add_node(6, "int", "size", 4, 0, 1, 0);
+    t.add_node(6, "char", "data", 1, 0, 1, 0);
+    // TypelessData blob (aligned after).
+    t.add_node(1, "TypelessData", "m_RawBlob", -1, kAlignFlag, 1, 0);
+    // Trailing bound int after blob to prove alignment held.
+    t.add_node(1, "int", "m_Tail", 4, 0, 1, 0);
+    expect(t.finish(), "make_sample_tree finish()", false);
+    return t;
+}
+
+std::vector<uint8_t> encode_sample_object(const std::string& name, bool enabled, int16_t short_val,
+                                          int32_t renamed_val, float px, float py,
+                                          const std::vector<std::pair<int32_t, std::string>>& items,
+                                          const std::vector<uint8_t>& blob, int32_t tail,
+                                          bool include_old_name = false, int32_t old_val = 0) {
+    ByteWriter w(false);
+    w.i32(0x11223344);                 // m_UnknownBeforeA
+    w.f32(3.5f);                       // m_UnknownBeforeB
+    w.aligned_string(name);            // m_Name
+    w.aligned_string("skip-me-text");  // m_UnknownStr
+    w.i32(3);                          // m_UnknownInts.size
+    w.i32(10);
+    w.i32(20);
+    w.i32(30);
+    w.boolean(true);                   // m_UnknownSub.flag (aligned)
+    w.align(4);
+    w.aligned_string("nested-skip");   // m_UnknownSub.note
+    w.boolean(enabled);                // m_Enabled (aligned)
+    w.align(4);
+    w.i16(short_val);                  // m_ShortVal (aligned)
+    w.align(4);
+    if (include_old_name) w.i32(old_val);
+    w.i32(renamed_val);                // m_RenamedValue
+    w.f32(px);                         // m_Pos.x
+    w.f32(py);                         // m_Pos.y
+    w.i32(static_cast<int32_t>(items.size()));
+    for (const auto& it : items) {
+        w.i32(it.first);               // id
+        w.f32(-9.25f);                 // ignored
+        w.aligned_string(it.second);   // label
+    }
+    w.i32(static_cast<int32_t>(blob.size()));
+    w.raw(blob.data(), blob.size());
+    w.align(4);
+    w.i32(tail);                       // m_Tail
+    return w.buf;
+}
+
+TypeTree make_monobehaviour_tree() {
+    TypeTree t;
+    t.class_id = 114;
+    t.add_node(0, "MonoBehaviour", "Base", -1, 0, 1, 0);
+    t.add_node(1, "int", "m_Enabled", 4, 0, 1, 0);
+    expect(t.finish(), "make_monobehaviour_tree finish()", false);
+    return t;
+}
+
+struct SyntheticObj {
+    int64_t path_id;
+    int32_t type_index;
+    std::vector<uint8_t> payload;
+};
+
+// Builds a complete, valid Unity 6 format-22 SerializedFile.
+std::vector<uint8_t> build_v22_serialized_file(const TypeTree& t0, const TypeTree& t1,
+                                               const std::vector<SyntheticObj>& objs) {
+    // 1. Metadata (little-endian), laid out starting at absolute offset 48 (after 48-byte BE header).
+    ByteWriter meta(false);
+    // Reserve 48 bytes at the front so align(4) calls match absolute file offsets (same as SerializedFile::parse).
+    meta.buf.resize(48, 0);
+    meta.cstr("6000.0.60f1");  // unity_version
+    meta.i32(19);              // platform (StandaloneWindows64)
+    meta.boolean(true);        // enable_type_tree
+
+    // Types table (2 types).
+    meta.i32(2);
+    // Type 0: class 1001.
+    meta.i32(t0.class_id);
+    meta.boolean(false);  // stripped
+    meta.i16(-1);         // script_type_index
+    meta.raw(t0.layout_hash(), 16);
+    write_typetree_blob_v22(meta, t0);
+    meta.i32(0);          // dependencies count (format >= 21)
+
+    // Type 1: MonoBehaviour (class 114, has script_id + old_type_hash).
+    meta.i32(114);
+    meta.boolean(false);
+    meta.i16(0);  // script_type_index = 0
+    uint8_t script_id[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    meta.raw(script_id, 16);
+    meta.raw(t1.layout_hash(), 16);
+    write_typetree_blob_v22(meta, t1);
+    meta.i32(0);  // dependencies count
+
+    // Object table (compute relative offsets inside data section).
+    std::vector<uint64_t> rel_offsets;
+    uint64_t cur_rel = 0;
+    for (const auto& o : objs) {
+        cur_rel = (cur_rel + 7) & ~uint64_t(7);
+        rel_offsets.push_back(cur_rel);
+        cur_rel += o.payload.size();
+    }
+    meta.i32(static_cast<int32_t>(objs.size()));
+    for (size_t i = 0; i < objs.size(); ++i) {
+        meta.align(4);
+        meta.i64(objs[i].path_id);
+        meta.u64(rel_offsets[i]);
+        meta.u32(static_cast<uint32_t>(objs[i].payload.size()));
+        meta.i32(objs[i].type_index);
+    }
+
+    // Scripts table (1 script).
+    meta.i32(1);
+    meta.i32(1);      // file_index = 1 (first external)
+    meta.align(4);
+    meta.i64(7777);   // script path_id
+
+    // Externals table (1 external).
+    meta.i32(1);
+    meta.cstr("");    // temp_empty
+    uint8_t ext_guid[16] = {0xAA};
+    meta.raw(ext_guid, 16);
+    meta.i32(0);
+    meta.cstr("library/unity default resources");
+
+    // Ref types table (0 entries, format >= 20).
+    meta.i32(0);
+
+    // User information.
+    meta.cstr("synthetic-v22");
+
+    const uint32_t metadata_size = static_cast<uint32_t>(meta.buf.size() - 48);
+    // Align data_offset to 16 bytes after metadata.
+    meta.align(16);
+    const uint64_t data_offset = meta.buf.size();
+
+    // Append object payloads.
+    for (size_t i = 0; i < objs.size(); ++i) {
+        const size_t target = static_cast<size_t>(data_offset + rel_offsets[i]);
+        if (meta.buf.size() < target) meta.buf.resize(target, 0);
+        meta.raw(objs[i].payload.data(), objs[i].payload.size());
+    }
+    const uint64_t total_size = meta.buf.size();
+
+    // Write 48-byte big-endian format-22 header into bytes [0..48).
+    ByteWriter hdr(true);
+    hdr.u32(0);              // legacy metadata_size (0 for format 22)
+    hdr.u32(0);              // legacy file_size (0 for format 22)
+    hdr.u32(22);             // format 22
+    hdr.u32(0);              // legacy data_offset (0 for format 22)
+    hdr.u8(0);               // big_endian = false
+    hdr.u8(0); hdr.u8(0); hdr.u8(0);
+    hdr.u32(metadata_size);  // format 22 metadata_size
+    hdr.u64(total_size);     // format 22 file_size
+    hdr.u64(data_offset);    // format 22 data_offset
+    hdr.u64(0);              // reserved
+    std::memcpy(meta.buf.data(), hdr.buf.data(), 48);
+    return meta.buf;
+}
+
+std::vector<uint8_t> lz4_compress_block(const uint8_t* src, size_t len) {
+    int bound = LZ4_compressBound(static_cast<int>(len));
+    std::vector<uint8_t> out(static_cast<size_t>(bound));
+    int written = LZ4_compress_default(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(out.data()),
+                                       static_cast<int>(len), bound);
+    expect(written > 0, "LZ4_compress_default succeeded", false);
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
+struct BundleMemberSpec {
+    std::string path;
+    uint32_t flags;
+    std::vector<uint8_t> data;
+};
+
+// Builds a format-7 UnityFS bundle with LZ4-compressed blocks and blocks-info.
+std::vector<uint8_t> build_unityfs_lz4_bundle(const std::vector<BundleMemberSpec>& members, size_t block_size,
+                                              bool info_at_end, bool pad_data_start) {
+    // Concatenate member stream.
+    std::vector<uint8_t> stream;
+    std::vector<uint64_t> member_offsets;
+    for (const auto& m : members) {
+        member_offsets.push_back(stream.size());
+        stream.insert(stream.end(), m.data.begin(), m.data.end());
+    }
+
+    // Slice stream into LZ4-compressed blocks.
+    struct CompressedBlock {
+        uint32_t uncomp;
+        std::vector<uint8_t> comp;
+    };
+    std::vector<CompressedBlock> blocks;
+    for (size_t off = 0; off < stream.size(); off += block_size) {
+        size_t chunk = std::min(block_size, stream.size() - off);
+        blocks.push_back({static_cast<uint32_t>(chunk), lz4_compress_block(stream.data() + off, chunk)});
+    }
+
+    // Encode uncompressed blocks-info (big-endian).
+    ByteWriter info(true);
+    uint8_t hash[16] = {};
+    info.raw(hash, 16);
+    info.i32(static_cast<int32_t>(blocks.size()));
+    for (const auto& b : blocks) {
+        info.u32(b.uncomp);
+        info.u32(static_cast<uint32_t>(b.comp.size()));
+        info.u16(2);  // LZ4
+    }
+    info.i32(static_cast<int32_t>(members.size()));
+    for (size_t i = 0; i < members.size(); ++i) {
+        info.u64(member_offsets[i]);
+        info.u64(members[i].data.size());
+        info.u32(members[i].flags);
+        info.cstr(members[i].path);
+    }
+    std::vector<uint8_t> packed_info = lz4_compress_block(info.buf.data(), info.buf.size());
+
+    uint32_t flags = 2u | 0x40u;  // LZ4 blocks info + combined
+    if (info_at_end) flags |= 0x80u;
+    if (pad_data_start) flags |= 0x200u;
+
+    // Build header with placeholder total size, then patch total size once assembled.
+    ByteWriter out(true);
+    out.cstr("UnityFS");
+    out.u32(7);           // format 7 (aligns to 16 before blocks info)
+    out.cstr("5.x.x");    // engine version
+    out.cstr("6000.0.60f1");
+    const size_t total_size_pos = out.buf.size();
+    out.u64(0);           // placeholder bundle size
+    out.u32(static_cast<uint32_t>(packed_info.size()));
+    out.u32(static_cast<uint32_t>(info.buf.size()));
+    out.u32(flags);
+    out.align(16);        // format 7 alignment
+
+    if (!info_at_end) {
+        out.raw(packed_info.data(), packed_info.size());
+        if (pad_data_start) out.align(16);
+        for (const auto& b : blocks) out.raw(b.comp.data(), b.comp.size());
+    } else {
+        if (pad_data_start) out.align(16);
+        for (const auto& b : blocks) out.raw(b.comp.data(), b.comp.size());
+        out.raw(packed_info.data(), packed_info.size());
+    }
+
+    // Patch big-endian uint64 total size.
+    uint64_t total = out.buf.size();
+    for (int i = 0; i < 8; ++i) out.buf[total_size_pos + i] = static_cast<uint8_t>(total >> (56 - i * 8));
+    return out.buf;
+}
+
+// Target C++ structs for Program::compile tests.
+struct DecodedVec2 {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+struct DecodedItem {
+    int32_t id = 0;
+    std::string label;
+};
+struct DecodedAsset {
+    std::string name;
+    bool enabled = false;
+    int32_t short_as_i32 = 0;
+    int32_t migrated = -1;
+    int32_t optional_missing = 4242;
+    DecodedVec2 pos;
+    std::vector<DecodedItem> items;
+    BlobRef raw_blob;
+    int32_t tail = 0;
+};
+
+const Field kVec2Fields[] = {
+    RADICAL_SER_FIELD(DecodedVec2, "x", F32, x),
+    RADICAL_SER_FIELD(DecodedVec2, "y", F32, y),
+};
+const FieldTable kVec2Table = {"DecodedVec2", kVec2Fields, 2};
+
+const Field kItemFields[] = {
+    RADICAL_SER_FIELD(DecodedItem, "id", I32, id),
+    RADICAL_SER_FIELD(DecodedItem, "label", String, label),
+};
+const FieldTable kItemTable = {"DecodedItem", kItemFields, 2};
+const ArrayOps kItemArrayOps = {&kItemTable, vec_resize<std::vector<DecodedItem>>, vec_at<std::vector<DecodedItem>>};
+
+const Field kAssetFields[] = {
+    RADICAL_SER_FIELD(DecodedAsset, "m_Name", String, name),
+    RADICAL_SER_FIELD(DecodedAsset, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD(DecodedAsset, "m_ShortVal", I32, short_as_i32),
+    RADICAL_SER_FIELD(DecodedAsset, "m_LegacyValue|m_RenamedValue", I32, migrated),
+    RADICAL_SER_FIELD_OPT(DecodedAsset, "m_OnlyInFutureUnity", I32, optional_missing),
+    RADICAL_SER_STRUCT(DecodedAsset, "m_Pos", pos, &kVec2Table),
+    RADICAL_SER_ARRAY(DecodedAsset, "m_Items", items, &kItemArrayOps),
+    RADICAL_SER_FIELD(DecodedAsset, "m_RawBlob", BlobRef, raw_blob),
+    RADICAL_SER_FIELD(DecodedAsset, "m_Tail", I32, tail),
+};
+const FieldTable kAssetTable = {"DecodedAsset", kAssetFields, 9};
+
+void verify_decoded_asset(const DecodedAsset& a, uint64_t obj_file_offset, const std::vector<uint8_t>& obj_bytes,
+                          const std::vector<uint8_t>& expected_blob, int32_t expected_migrated, const char* tag) {
+    expect_eq(a.name, std::string("HeroSprite"), tag);
+    expect(a.enabled, std::string(tag) + ": enabled");
+    expect_eq(a.short_as_i32, -1234, tag);
+    expect_eq(a.migrated, expected_migrated, tag);
+    expect_eq(a.optional_missing, 4242, tag);
+    expect_near(a.pos.x, 12.5, 1e-6, tag);
+    expect_near(a.pos.y, -7.25, 1e-6, tag);
+    expect_eq(a.items.size(), size_t(2), tag);
+    if (a.items.size() == 2) {
+        expect_eq(a.items[0].id, 7, tag);
+        expect_eq(a.items[0].label, std::string("alpha"), tag);
+        expect_eq(a.items[1].id, 99, tag);
+        expect_eq(a.items[1].label, std::string("beta-item"), tag);
+    }
+    expect_eq(a.raw_blob.size, static_cast<uint32_t>(expected_blob.size()), tag);
+    expect(a.raw_blob.file_offset >= obj_file_offset &&
+               a.raw_blob.file_offset - obj_file_offset + a.raw_blob.size <= obj_bytes.size(),
+           std::string(tag) + ": BlobRef within object bounds");
+    if (a.raw_blob.file_offset >= obj_file_offset &&
+        a.raw_blob.file_offset - obj_file_offset + a.raw_blob.size <= obj_bytes.size()) {
+        size_t rel = static_cast<size_t>(a.raw_blob.file_offset - obj_file_offset);
+        expect(std::memcmp(obj_bytes.data() + rel, expected_blob.data(), expected_blob.size()) == 0,
+               std::string(tag) + ": BlobRef points to exact payload bytes");
+    }
+    expect_eq(a.tail, 0x0055AA33, tag);
+}
+
+void test_v22_serialized_file_and_program() {
+    TypeTree t0 = make_sample_tree(false);
+    TypeTree t1 = make_monobehaviour_tree();
+    const std::vector<uint8_t> blob = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+    std::vector<uint8_t> p_main = encode_sample_object(
+        "HeroSprite", true, -1234, 888, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33);
+    std::vector<uint8_t> p_second = encode_sample_object("Second", false, 5, 111, 1.0f, 2.0f, {}, {1, 2}, 77);
+    ByteWriter mb(false);
+    mb.i32(1);
+
+    // Intentionally store path_ids out of order (200, 50, 100) to exercise SerializedFile::find() unsorted lookup.
+    std::vector<SyntheticObj> objs = {
+        {200, 0, p_second},
+        {50, 1, mb.buf},
+        {100, 0, p_main},
+    };
+    std::vector<uint8_t> raw = build_v22_serialized_file(t0, t1, objs);
+
+    MemoryFile probe(raw);
+    expect(SerializedFile::looks_serialized(probe), "v22 file passes looks_serialized");
+
+    std::string err;
+    auto sf = SerializedFile::open(std::make_unique<MemoryFile>(raw), "synthetic.assets", nullptr, &err);
+    expect(sf != nullptr, "v22 SerializedFile::open succeeds (" + err + ")");
+    if (!sf) return;
+
+    expect_eq(sf->format(), 22u, "v22 format");
+    expect(!sf->big_endian(), "v22 little-endian metadata");
+    expect_eq(sf->unity_version(), std::string("6000.0.60f1"), "v22 unity_version");
+    expect_eq(sf->target_platform(), 19, "v22 target_platform");
+    expect(sf->has_type_trees(), "v22 has_type_trees");
+    expect_eq(sf->types().size(), size_t(2), "v22 type count");
+    expect_eq(sf->objects().size(), size_t(3), "v22 object count");
+    expect_eq(sf->scripts().size(), size_t(1), "v22 scripts count");
+    expect_eq(sf->scripts()[0].file_index, 1, "v22 script file_index");
+    expect_eq(sf->scripts()[0].path_id, int64_t(7777), "v22 script path_id");
+    expect_eq(sf->externals().size(), size_t(1), "v22 externals count");
+    expect_eq(sf->externals()[0].path, std::string("library/unity default resources"), "v22 external path");
+    expect_eq(sf->user_information(), std::string("synthetic-v22"), "v22 user_information");
+    expect(sf->types()[1].has_script_id && sf->types()[1].script_id[0] == 1 && sf->types()[1].script_id[15] == 16,
+           "v22 MonoBehaviour script_id preserved");
+
+    // Unsorted find().
+    const ObjectInfo* o50 = sf->find(50);
+    const ObjectInfo* o100 = sf->find(100);
+    const ObjectInfo* o200 = sf->find(200);
+    expect(o50 && o100 && o200 && sf->find(999) == nullptr, "unsorted path_id lookup finds all 3 and misses 999");
+    if (!o100 || !o50) return;
+
+    expect_eq(sf->object_class_id(*o50), 114, "o50 class_id");
+    expect_eq(sf->object_script_type_index(*o50), int16_t(0), "o50 script_type_index");
+    expect_eq(sf->object_class_id(*o100), 1001, "o100 class_id");
+
+    // Embedded layout & MD4 hash match.
+    const TypeLayout& lay = sf->layout(*o100);
+    expect(lay.source == TypeLayout::Source::Embedded && lay.tree != nullptr, "o100 uses embedded TypeTree");
+    if (!lay.tree) return;
+    expect(std::memcmp(lay.tree->layout_hash(), t0.layout_hash(), 16) == 0, "parsed TypeTree MD4 matches source");
+
+    // Read raw object and walk dynamically.
+    std::vector<uint8_t> bytes;
+    expect(sf->read_object(*o100, bytes) && bytes == p_main, "read_object matches exact payload");
+    ByteReader wr(bytes.data(), bytes.size(), false);
+    Value root;
+    WalkResult res = walk(*lay.tree, wr, root);
+    expect(res.ok && res.consumed == bytes.size(), "walk() consumes full v22 object (" + res.error + ")");
+    if (res.ok) {
+        const Value* vn = root.field(*lay.tree, "m_Name");
+        const Value* vt = root.field(*lay.tree, "m_Tail");
+        expect(vn && vn->kind == Value::Kind::String && vn->s == "HeroSprite", "walk() reads m_Name");
+        expect(vt && vt->kind == Value::Kind::Int && vt->i == 0x0055AA33, "walk() reads m_Tail");
+    }
+
+    // Compiled Program: unknown field skipping, renamed '|' path fallback, optional default, BlobRef, arrays.
+    auto prog = Program::compile(*lay.tree, kAssetTable, "TestAsset");
+    expect(prog != nullptr && prog->op_count() > 0, "Program::compile succeeds");
+    DecodedAsset decoded;
+    ByteReader pr(bytes.data(), bytes.size(), false);
+    expect(prog->run(pr, &decoded, sf->object_offset(*o100)) && pr.remaining() == 0,
+           "Program::run consumes entire object cleanly");
+    verify_decoded_asset(decoded, sf->object_offset(*o100), bytes, blob, 888, "v22 Program");
+
+    // Renamed '|' precedence: when m_LegacyValue IS present, first alternative wins over m_RenamedValue.
+    TypeTree t_both = make_sample_tree(true);
+    std::vector<uint8_t> p_both = encode_sample_object(
+        "HeroSprite", true, -1234, 888, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33, true, 555);
+    auto prog_both = Program::compile(t_both, kAssetTable, "TestAssetBoth");
+    DecodedAsset decoded_both;
+    ByteReader br(p_both.data(), p_both.size(), false);
+    expect(prog_both->run(br, &decoded_both, 4096) && br.remaining() == 0, "Program::run with both legacy & renamed");
+    verify_decoded_asset(decoded_both, 4096, p_both, blob, 555, "v22 Program '|' precedence");
+}
+
+void test_lz4_unityfs_bundle() {
+    // Build a v22 SerializedFile large enough (> 600 bytes) to span multiple 256-byte LZ4 bundle blocks.
+    TypeTree t0 = make_sample_tree(false);
+    TypeTree t1 = make_monobehaviour_tree();
+    std::vector<uint8_t> blob = {10, 20, 30, 40, 50, 60, 70};
+    std::vector<uint8_t> p_main = encode_sample_object(
+        "HeroSprite", true, -1234, 888, 12.5f, -7.25f, {{7, "alpha"}, {99, "beta-item"}}, blob, 0x0055AA33);
+    ByteWriter mb(false);
+    mb.i32(1);
+    std::vector<uint8_t> sf_bytes = build_v22_serialized_file(t0, t1, {{100, 0, p_main}, {50, 1, mb.buf}});
+    expect(sf_bytes.size() > 512, "synthetic v22 file spans multiple 256-byte blocks");
+
+    std::vector<uint8_t> raw_res(300);
+    for (size_t i = 0; i < raw_res.size(); ++i) raw_res[i] = static_cast<uint8_t>((i * 37) & 0xFF);
+
+    std::vector<BundleMemberSpec> members = {
+        {"CAB-test/level0", 4, sf_bytes},
+        {"CAB-test/level0.resS", 0, raw_res},
+    };
+
+    for (bool at_end : {false, true}) {
+        const std::string mode = at_end ? "info-at-end+pad" : "inline-info";
+        std::vector<uint8_t> bdata = build_unityfs_lz4_bundle(members, 256, at_end, at_end);
+        auto mem = std::make_shared<MemoryFile>(bdata);
+        expect(Bundle::is_bundle(*mem), "Bundle::is_bundle (" + mode + ")");
+
+        std::string err;
+        auto bundle = Bundle::open(mem, &err);
+        expect(bundle != nullptr, "Bundle::open succeeds (" + mode + "): " + err);
+        if (!bundle) continue;
+
+        expect_eq(bundle->format(), 7u, "bundle format 7");
+        expect_eq(bundle->engine_version(), std::string("5.x.x"), "bundle engine_version");
+        expect_eq(bundle->revision(), std::string("6000.0.60f1"), "bundle revision");
+        expect(bundle->blocks().size() >= 3, "bundle split into >= 3 LZ4 blocks (" + mode + ")");
+        expect_eq(bundle->entries().size(), size_t(2), "bundle entry count");
+
+        // Open the SerializedFile directly from the bundle entry (streaming across LZ4 block boundaries).
+        auto entry0 = bundle->open_entry(bundle->entries()[0]);
+        auto sf = SerializedFile::open(std::move(entry0), bundle->entries()[0].path, nullptr, &err);
+        expect(sf != nullptr, "SerializedFile::open from LZ4 bundle entry (" + mode + "): " + err);
+        if (sf) {
+            const ObjectInfo* o100 = sf->find(100);
+            expect(o100 != nullptr, "found object 100 inside bundled v22 file");
+            if (o100) {
+                std::vector<uint8_t> obj_bytes;
+                expect(sf->read_object(*o100, obj_bytes) && obj_bytes == p_main,
+                       "bundled read_object matches exact payload across blocks");
+                const TypeLayout& lay = sf->layout(*o100);
+                auto prog = Program::compile(*lay.tree, kAssetTable, nullptr);
+                DecodedAsset decoded;
+                ByteReader pr(obj_bytes.data(), obj_bytes.size(), false);
+                expect(prog && prog->run(pr, &decoded, sf->object_offset(*o100)),
+                       "bundled Program::run succeeds (" + mode + ")");
+                verify_decoded_asset(decoded, sf->object_offset(*o100), obj_bytes, blob, 888, mode.c_str());
+            }
+        }
+
+        // Open second raw entry and check exact bytes + out-of-range read rejection.
+        auto entry1 = bundle->open_entry(bundle->entries()[1]);
+        std::vector<uint8_t> got(raw_res.size());
+        expect(entry1->size() == raw_res.size() && entry1->read(0, got.data(), got.size()) && got == raw_res,
+               "second bundle entry reads exact bytes (" + mode + ")");
+        uint8_t extra = 0;
+        expect(!entry1->read(raw_res.size(), &extra, 1), "entry read past EOF returns false");
+        expect(!entry1->read(raw_res.size() - 2, &extra, 4), "entry straddling EOF returns false");
+    }
+
+    // Direct lz4_decompress: valid overlapping RLE match + malformed inputs.
+    {
+        // Token 0x10: 1 literal ('A'), offset=1, match=4 -> "AAAAA" (5 bytes).
+        const uint8_t rle[] = {0x10, 'A', 0x01, 0x00};
+        uint8_t dst[8] = {};
+        expect_eq(lz4_decompress(rle, sizeof(rle), dst, 5), 5L, "lz4_decompress overlapping RLE match");
+        expect(std::memcmp(dst, "AAAAA", 5) == 0, "lz4_decompress RLE output matches");
+
+        // Zero match offset -> -1.
+        const uint8_t bad_off0[] = {0x10, 'A', 0x00, 0x00};
+        expect_eq(lz4_decompress(bad_off0, sizeof(bad_off0), dst, sizeof(dst)), -1L, "lz4_decompress rejects off==0");
+
+        // Offset > op -> -1.
+        const uint8_t bad_off_hi[] = {0x10, 'A', 0x05, 0x00};
+        expect_eq(lz4_decompress(bad_off_hi, sizeof(bad_off_hi), dst, sizeof(dst)), -1L, "lz4_decompress rejects off>op");
+
+        // Match overflows dst_len -> -1.
+        expect_eq(lz4_decompress(rle, sizeof(rle), dst, 4), -1L, "lz4_decompress rejects dst overflow");
+
+        // Truncated literal length extension (token 0xF0, no continuation byte) -> -1.
+        const uint8_t trunc_lit[] = {0xF0};
+        expect_eq(lz4_decompress(trunc_lit, sizeof(trunc_lit), dst, sizeof(dst)), -1L,
+                  "lz4_decompress rejects truncated literal length");
+    }
+}
+
+void test_malformed_bounds() {
+    std::string err;
+
+    // 1. SerializedFile malformed headers & metadata.
+    {
+        // Too small (< 20 bytes).
+        std::vector<uint8_t> tiny(12, 0);
+        MemoryFile f_tiny(tiny);
+        expect(!SerializedFile::looks_serialized(f_tiny), "12-byte buffer fails looks_serialized");
+        expect(SerializedFile::open(std::make_unique<MemoryFile>(tiny), "tiny", nullptr, &err) == nullptr,
+               "12-byte buffer fails SerializedFile::open");
+
+        // Truncated v22 header (< 48 bytes).
+        ByteWriter trunc_v22(true);
+        trunc_v22.u32(0); trunc_v22.u32(0); trunc_v22.u32(22); trunc_v22.u32(0); trunc_v22.u32(0);
+        trunc_v22.buf.resize(32, 0);
+        expect(SerializedFile::open(std::make_unique<MemoryFile>(trunc_v22.buf), "trunc22", nullptr, &err) == nullptr,
+               "truncated v22 header rejected");
+
+        // metadata_size exceeding file size.
+        ByteWriter bad_meta(true);
+        bad_meta.u32(0); bad_meta.u32(0); bad_meta.u32(22); bad_meta.u32(0); bad_meta.u32(0);
+        bad_meta.u32(99999);  // metadata_size
+        bad_meta.u64(64);     // file_size
+        bad_meta.u64(64);     // data_offset
+        bad_meta.u64(0);
+        bad_meta.buf.resize(64, 0);
+        expect(SerializedFile::open(std::make_unique<MemoryFile>(bad_meta.buf), "badmeta", nullptr, &err) == nullptr,
+               "metadata_size past EOF rejected");
+
+        // Object start uint64_t wraparound (data_offset + start overflows uint64_t back inside file size!).
+        TypeTree t0 = make_sample_tree(false);
+        TypeTree t1 = make_monobehaviour_tree();
+        std::vector<uint8_t> valid = build_v22_serialized_file(t0, t1, {{1, 0, encode_sample_object("A", true, 1, 2, 0, 0, {}, {}, 3)}});
+        // Locate object 0's start offset in metadata: overwrite object 0's u64 rel_offset to UINT64_MAX - 8.
+        // Instead of fragile offset patching, build directly with bad start.
+        ByteWriter m(false);
+        m.buf.resize(48, 0);
+        m.cstr("6000.0.60f1");
+        m.i32(19);
+        m.boolean(false);  // no type trees (simple)
+        m.i32(1);          // 1 type
+        m.i32(1001); m.boolean(false); m.i16(-1);
+        uint8_t h16[16] = {};
+        m.raw(h16, 16);
+        m.i32(1);          // 1 object
+        m.align(4);
+        m.i64(1);          // path_id
+        m.u64(std::numeric_limits<uint64_t>::max() - 8);  // wraps around when added to data_offset >= 48!
+        m.u32(4);          // size
+        m.i32(0);          // type_index
+        m.i32(0); m.i32(0); m.i32(0); m.cstr("");
+        uint32_t msz = static_cast<uint32_t>(m.buf.size() - 48);
+        m.align(16);
+        uint64_t doff = m.buf.size();
+        m.u32(0x12345678);
+        uint64_t tsz = m.buf.size();
+        ByteWriter hdr(true);
+        hdr.u32(0); hdr.u32(0); hdr.u32(22); hdr.u32(0); hdr.u32(0);
+        hdr.u32(msz); hdr.u64(tsz); hdr.u64(doff); hdr.u64(0);
+        std::memcpy(m.buf.data(), hdr.buf.data(), 48);
+        expect(SerializedFile::open(std::make_unique<MemoryFile>(m.buf), "wrap-offset", nullptr, &err) == nullptr,
+               "object start uint64_t overflow rejected");
+
+        // Negative object_count and out-of-range type_index.
+        {
+            ByteWriter bad_cnt(false);
+            bad_cnt.buf.resize(48, 0);
+            bad_cnt.cstr("6000.0.60f1");
+            bad_cnt.i32(19);
+            bad_cnt.boolean(false);
+            bad_cnt.i32(0);   // 0 types
+            bad_cnt.i32(-5);  // negative object count
+            uint32_t m2 = static_cast<uint32_t>(bad_cnt.buf.size() - 48);
+            uint64_t t2 = bad_cnt.buf.size();
+            ByteWriter h2(true);
+            h2.u32(0); h2.u32(0); h2.u32(22); h2.u32(0); h2.u32(0);
+            h2.u32(m2); h2.u64(t2); h2.u64(t2); h2.u64(0);
+            std::memcpy(bad_cnt.buf.data(), h2.buf.data(), 48);
+            expect(SerializedFile::open(std::make_unique<MemoryFile>(bad_cnt.buf), "neg-obj", nullptr, &err) == nullptr,
+                   "negative object_count rejected");
+        }
+        {
+            ByteWriter bad_ti(false);
+            bad_ti.buf.resize(48, 0);
+            bad_ti.cstr("6000.0.60f1");
+            bad_ti.i32(19);
+            bad_ti.boolean(false);
+            bad_ti.i32(0);   // 0 types
+            bad_ti.i32(1);   // 1 object
+            bad_ti.align(4);
+            bad_ti.i64(1); bad_ti.u64(0); bad_ti.u32(0); bad_ti.i32(0);  // type_index 0 out of range
+            bad_ti.i32(0); bad_ti.i32(0); bad_ti.i32(0); bad_ti.cstr("");
+            uint32_t m3 = static_cast<uint32_t>(bad_ti.buf.size() - 48);
+            uint64_t t3 = bad_ti.buf.size();
+            ByteWriter h3(true);
+            h3.u32(0); h3.u32(0); h3.u32(22); h3.u32(0); h3.u32(0);
+            h3.u32(m3); h3.u64(t3); h3.u64(t3); h3.u64(0);
+            std::memcpy(bad_ti.buf.data(), h3.buf.data(), 48);
+            expect(SerializedFile::open(std::make_unique<MemoryFile>(bad_ti.buf), "bad-ti", nullptr, &err) == nullptr,
+                   "out-of-range object type_index rejected");
+        }
+    }
+
+    // 2. Malformed TypeTree blobs & level invariants.
+    {
+        TypeTree out;
+        // Zero / negative node_count or string_size.
+        ByteWriter bw(false);
+        bw.i32(0); bw.i32(0);
+        ByteReader r0(bw.buf.data(), bw.buf.size(), false);
+        expect(!TypeTree::parse_blob(r0, 22, nullptr, out), "TypeTree::parse_blob rejects node_count == 0");
+
+        bw.buf.clear();
+        bw.i32(1); bw.i32(-4);
+        ByteReader r1(bw.buf.data(), bw.buf.size(), false);
+        expect(!TypeTree::parse_blob(r1, 22, nullptr, out), "TypeTree::parse_blob rejects negative string_size");
+
+        // Declared node_count * 32 exceeds remaining bytes.
+        bw.buf.clear();
+        bw.i32(100); bw.i32(0);
+        ByteReader r2(bw.buf.data(), bw.buf.size(), false);
+        expect(!TypeTree::parse_blob(r2, 22, nullptr, out), "TypeTree::parse_blob rejects truncated nodes");
+
+        // Malformed level jump (0 -> 2) and second root (0 -> 1 -> 0).
+        TypeTree bad_jump;
+        bad_jump.add_node(0, "Root", "Base", -1, 0, 1, 0);
+        bad_jump.add_node(2, "int", "x", 4, 0, 1, 0);
+        expect(!bad_jump.finish(), "TypeTree::finish rejects level jump 0 -> 2");
+
+        TypeTree two_roots;
+        two_roots.add_node(0, "Root", "Base", -1, 0, 1, 0);
+        two_roots.add_node(1, "int", "x", 4, 0, 1, 0);
+        two_roots.add_node(0, "Root2", "Base2", -1, 0, 1, 0);
+        expect(!two_roots.finish(), "TypeTree::finish rejects second root node");
+    }
+
+    // 3. Malformed UnityFS Bundles.
+    {
+        // Bad signature.
+        std::vector<uint8_t> not_bundle = {'N', 'o', 't', 'U', 'n', 'i', 't', 'y', 0, 0};
+        auto mf = std::make_shared<MemoryFile>(not_bundle);
+        expect(!Bundle::is_bundle(*mf), "non-UnityFS fails is_bundle");
+        expect(Bundle::open(mf, &err) == nullptr, "non-UnityFS fails Bundle::open");
+
+        // kBlocksInfoAtEnd with info_compressed > file.size() (must not underflow uint64_t or over-allocate).
+        ByteWriter underflow(true);
+        underflow.cstr("UnityFS");
+        underflow.u32(7);
+        underflow.cstr("5.x.x");
+        underflow.cstr("6000.0.60f1");
+        underflow.u64(64);          // total
+        underflow.u32(10000);       // info_compressed > file.size()
+        underflow.u32(0x7FFFFFFFu); // huge info_size
+        underflow.u32(2u | 0x80u);  // LZ4 + kBlocksInfoAtEnd
+        underflow.align(16);
+        underflow.buf.resize(64, 0);
+        expect(Bundle::open(std::make_shared<MemoryFile>(underflow.buf), &err) == nullptr,
+               "bundle rejects info_compressed > file.size() and huge info_size without underflow/OOM");
+
+        // Unsupported compression method (LZMA = 1).
+        ByteWriter lzma(true);
+        lzma.cstr("UnityFS");
+        lzma.u32(7);
+        lzma.cstr("5.x.x");
+        lzma.cstr("6000.0.60f1");
+        lzma.u64(64);
+        lzma.u32(8);
+        lzma.u32(16);
+        lzma.u32(1u);  // LZMA
+        lzma.align(16);
+        lzma.buf.resize(64, 0);
+        expect(Bundle::open(std::make_shared<MemoryFile>(lzma.buf), &err) == nullptr,
+               "bundle rejects unsupported LZMA blocks info");
+
+        // Blocks info with entry extending past uncompressed block stream.
+        ByteWriter bad_entry_info(true);
+        uint8_t z16[16] = {};
+        bad_entry_info.raw(z16, 16);
+        bad_entry_info.i32(1);
+        bad_entry_info.u32(16); bad_entry_info.u32(16); bad_entry_info.u16(0);  // 1 uncompressed 16-byte block
+        bad_entry_info.i32(1);
+        bad_entry_info.u64(8); bad_entry_info.u64(32); bad_entry_info.u32(0); bad_entry_info.cstr("oob");  // 8+32 > 16
+        ByteWriter bad_ent_bun(true);
+        bad_ent_bun.cstr("UnityFS");
+        bad_ent_bun.u32(7);
+        bad_ent_bun.cstr("5.x.x");
+        bad_ent_bun.cstr("6000.0.60f1");
+        const size_t sz_pos = bad_ent_bun.buf.size();
+        bad_ent_bun.u64(0);
+        bad_ent_bun.u32(static_cast<uint32_t>(bad_entry_info.buf.size()));
+        bad_ent_bun.u32(static_cast<uint32_t>(bad_entry_info.buf.size()));
+        bad_ent_bun.u32(0);  // uncompressed
+        bad_ent_bun.align(16);
+        bad_ent_bun.raw(bad_entry_info.buf.data(), bad_entry_info.buf.size());
+        bad_ent_bun.raw(z16, 16);
+        uint64_t btot = bad_ent_bun.buf.size();
+        for (int i = 0; i < 8; ++i) bad_ent_bun.buf[sz_pos + i] = static_cast<uint8_t>(btot >> (56 - i * 8));
+        expect(Bundle::open(std::make_shared<MemoryFile>(bad_ent_bun.buf), &err) == nullptr,
+               "bundle rejects entry extending past uncompressed block stream");
+    }
+
+    // 4. Program::run() and walk() malformed-length & truncation checks.
+    {
+        TypeTree t0 = make_sample_tree(false);
+        auto prog = Program::compile(t0, kAssetTable, nullptr);
+
+        // Truncated right after m_UnknownBeforeA.
+        ByteWriter trunc(false);
+        trunc.i32(1);
+        {
+            DecodedAsset out;
+            ByteReader r(trunc.buf.data(), trunc.buf.size(), false);
+            expect(!prog->run(r, &out, 0), "Program::run rejects truncated payload");
+            Value v;
+            ByteReader wr(trunc.buf.data(), trunc.buf.size(), false);
+            expect(!walk(t0, wr, v).ok, "walk() rejects truncated payload");
+        }
+
+        // Negative string length (-1) in m_Name.
+        ByteWriter neg_str(false);
+        neg_str.i32(0); neg_str.f32(0);
+        neg_str.i32(-1);
+        {
+            DecodedAsset out;
+            ByteReader r(neg_str.buf.data(), neg_str.buf.size(), false);
+            expect(!prog->run(r, &out, 0), "Program::run rejects negative string length");
+            Value v;
+            ByteReader wr(neg_str.buf.data(), neg_str.buf.size(), false);
+            expect(!walk(t0, wr, v).ok, "walk() rejects negative string length");
+        }
+
+        // Huge string length (0x7FFFFFFF) exceeding remaining bytes.
+        ByteWriter huge_str(false);
+        huge_str.i32(0); huge_str.f32(0);
+        huge_str.i32(0x7FFFFFFF);
+        {
+            DecodedAsset out;
+            ByteReader r(huge_str.buf.data(), huge_str.buf.size(), false);
+            expect(!prog->run(r, &out, 0), "Program::run rejects huge string length exceeding remaining");
+            Value v;
+            ByteReader wr(huge_str.buf.data(), huge_str.buf.size(), false);
+            expect(!walk(t0, wr, v).ok, "walk() rejects huge string length exceeding remaining");
+        }
+
+        // Huge array length (0x7FFFFFFF) in m_Items.
+        ByteWriter huge_arr(false);
+        huge_arr.i32(0); huge_arr.f32(0);       // unknown before
+        huge_arr.aligned_string("ok");          // m_Name
+        huge_arr.aligned_string("skip");        // m_UnknownStr
+        huge_arr.i32(0);                        // m_UnknownInts
+        huge_arr.boolean(false); huge_arr.align(4);
+        huge_arr.aligned_string("s");           // m_UnknownSub.note
+        huge_arr.boolean(true); huge_arr.align(4);
+        huge_arr.i16(1); huge_arr.align(4);
+        huge_arr.i32(2);                        // m_RenamedValue
+        huge_arr.f32(0); huge_arr.f32(0);       // m_Pos
+        huge_arr.i32(0x7FFFFFFF);               // m_Items.size (malformed!)
+        {
+            DecodedAsset out;
+            ByteReader r(huge_arr.buf.data(), huge_arr.buf.size(), false);
+            expect(!prog->run(r, &out, 0), "Program::run rejects huge array count without allocating");
+            Value v;
+            ByteReader wr(huge_arr.buf.data(), huge_arr.buf.size(), false);
+            expect(!walk(t0, wr, v).ok, "walk() rejects huge array count without allocating");
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_v22_serialized_file_and_program();
+    test_lz4_unityfs_bundle();
+    test_malformed_bounds();
+    return summary("bundle_and_typetree");
+}

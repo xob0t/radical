@@ -100,8 +100,8 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_r
     }
     if (!resized) return;
     for (Transform* ch : rt->children) {
-        auto* crt = dynamic_cast<RectTransform*>(ch);
-        if (!crt) continue;
+        if (!ch || ch->class_id != ClassID::RectTransform) continue;
+        auto* crt = static_cast<RectTransform*>(ch);
         collect_resized_mb_ids(crt, (crt->anchor_max.x - crt->anchor_min.x) * dw,
                                (crt->anchor_max.y - crt->anchor_min.y) * dh, true, out);
     }
@@ -673,7 +673,8 @@ int32_t Canvas::effective_sorting_order() const {
 
 void Canvas::update_rect_transform(bool notify_dimensions_change) {
     if (!is_root_canvas() || render_mode == 2 || !game_object || game_object->is_destroyed()) return;
-    auto* rt = dynamic_cast<RectTransform*>(game_object->transform());
+    Transform* t = game_object->transform();
+    auto* rt = (t && t->class_id == ClassID::RectTransform) ? static_cast<RectTransform*>(t) : nullptr;
     if (!rt) return;
 
     const float sf = scale_factor > 1e-5f ? scale_factor : 1.0f;
@@ -746,8 +747,10 @@ void flush_animated_rect_transforms() {
     if (g_animated_rects.empty()) return;
     const std::vector<std::pair<int32_t, Rect>> pending = std::move(g_animated_rects);
     g_animated_rects.clear();
-    for (const auto& e : pending)
-        if (auto* rt = dynamic_cast<RectTransform*>(find_object(e.first))) rect_transform_resized(rt, e.second);
+    for (const auto& e : pending) {
+        Object* o = find_object(e.first);
+        if (o && o->class_id == ClassID::RectTransform) rect_transform_resized(static_cast<RectTransform*>(o), e.second);
+    }
 }
 
 // --- CanvasRenderer ------------------------------------------------------------------------
@@ -869,48 +872,61 @@ Material* default_canvas_text_material() { return default_canvas_material(); }
 
 // --- Per-frame canvas lifecycle & drawing --------------------------------------------------
 
+ClassCache<Canvas>::Snapshot cached_canvases() {
+    static ClassCache<Canvas> cache(ClassID::Canvas);
+    return cache.get_filtered(
+        [](const Canvas* c) {
+            return c && !c->persistent_asset && (!c->game_object || !c->game_object->persistent_asset);
+        },
+        [](const Canvas* a, const Canvas* b) { return a->creation < b->creation; });
+}
+
 void prepare_canvases() {
     flush_animated_rect_transforms();  // anything animated after the animation passes flushed theirs
-    std::vector<Canvas*> all = objects_of_class<Canvas>(ClassID::Canvas);
-    if (all.empty()) return;
+    auto all = cached_canvases();
+    if (all->empty()) return;
 
     // 1. Drive root Canvas RectTransforms before CanvasScaler runs so pixelRect/rect are valid.
-    for (Canvas* c : all)
+    for (Canvas* c : *all)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 2. CanvasScaler.Handle runs on preWillRenderCanvases and sets scaleFactor.
     invoke_canvas_static_event("SendPreWillRenderCanvases", "preWillRenderCanvases");
 
     // 3. Re-drive root Canvas RectTransforms with the new scaleFactor before Layout/Graphic rebuild!
-    all = objects_of_class<Canvas>(ClassID::Canvas);
-    for (Canvas* c : all)
+    all = cached_canvases();
+    for (Canvas* c : *all)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 4. CanvasUpdateRegistry.PerformUpdate rebuilds layouts, UI.Image/RawImage, and TextMeshProUGUI!
     invoke_canvas_static_event("SendWillRenderCanvases", "willRenderCanvases");
 
     // 5. Final refresh in case a callback changed camera/scaleFactor.
-    all = objects_of_class<Canvas>(ClassID::Canvas);
-    for (Canvas* c : all)
+    all = cached_canvases();
+    for (Canvas* c : *all)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
 std::vector<Canvas*> canvases_for_camera(Camera* cam) {
     std::vector<Canvas*> out;
     if (!cam || cam->is_destroyed()) return out;
-    std::vector<Canvas*> all = objects_of_class<Canvas>(ClassID::Canvas);
-    if (all.empty()) return out;
-    for (Canvas* c : all) {
-        if (!live_active_canvas(c)) continue;
-        if (!c->is_root_canvas() && !c->override_sorting) continue;
-        if (canvas_is_overlay(c)) continue;
+    const auto all = cached_canvases();
+    if (all->empty()) return out;
+    const uint32_t mask = cam->culling_mask;
+    for (Canvas* c : *all) {
+        if (!c->enabled || c->is_destroyed() || c->persistent_asset) continue;
+        GameObject* go = c->game_object;
+        if (!go || go->is_destroyed() || go->persistent_asset) continue;
+        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(go)) continue;
         Canvas* root = c->root_canvas();
+        if (!root) continue;
+        if (c != root && !c->override_sorting) continue;
         if (root->render_mode == 1) {
             if (root->live_world_camera() != cam) continue;
         } else if (root->render_mode != 2) {
             continue;
         }
-        if (!((cam->culling_mask >> (c->game_object->layer & 31)) & 1u)) continue;
         out.push_back(c);
     }
     return out;
@@ -938,11 +954,11 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 }
 
 void render_overlay_canvases() {
-    std::vector<Canvas*> all = objects_of_class<Canvas>(ClassID::Canvas);
-    if (all.empty()) return;
+    const auto all = cached_canvases();
+    if (all->empty()) return;
 
     std::vector<Canvas*> overlays;
-    for (Canvas* c : all) {
+    for (Canvas* c : *all) {
         if (!live_active_canvas(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;
