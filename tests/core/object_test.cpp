@@ -18,6 +18,7 @@
 #include "assets/asset_objects.h"
 #include "animation/data.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "core/property_name.h"
 #include "core/profile.h"
 
@@ -602,6 +603,41 @@ int main() {
                "object_from_ptr and find_object caches invalidate immediately on destroy");
 
         for (GameObject* o : objs) delete o;
+    }
+
+    // 20. Main-thread object cache: targeted O(1) eviction on main-thread destroy/re-id and atomic invalidation
+    //     when a worker thread destroys an object.
+    {
+        profile::set_main_thread();
+        auto* a = new GameObject();
+        auto* b = new GameObject();
+        auto* c = new GameObject();
+        const int32_t a_id = a->instance_id;
+        const int32_t b_id = b->instance_id;
+        const intptr_t a_ptr = reinterpret_cast<intptr_t>(a);
+        const intptr_t b_ptr = reinterpret_cast<intptr_t>(b);
+        const intptr_t c_ptr = reinterpret_cast<intptr_t>(c);
+        expect(object_from_ptr(a_ptr) == a && object_from_ptr(b_ptr) == b && object_from_ptr(c_ptr) == c &&
+                   find_object(a_id) == a && find_object(b_id) == b && find_object(c->instance_id) == c,
+               "main cache: populates live and id entries");
+
+        expect(set_instance_id(a, 918274), "main cache: set_instance_id succeeds");
+        expect(find_object(a_id) == nullptr && find_object(918274) == a && find_object(b_id) == b,
+               "main cache: targeted eviction clears old id without disturbing other entries");
+
+        delete a;
+        expect(object_from_ptr(a_ptr) == nullptr && find_object(918274) == nullptr &&
+                   object_from_ptr(b_ptr) == b && find_object(b_id) == b,
+               "main cache: main-thread destroy evicts destroyed object while keeping live siblings valid");
+
+        // Worker-thread destroy invalidates the main-thread cache atomically via g_main_*_epoch.
+        const int32_t c_id = c->instance_id;
+        std::thread worker([c]() { delete c; });
+        worker.join();
+        expect(object_from_ptr(c_ptr) == nullptr && find_object(c_id) == nullptr &&
+                   object_from_ptr(b_ptr) == b && find_object(b_id) == b,
+               "main cache: off-main destroy invalidates stale entry cleanly");
+        delete b;
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
