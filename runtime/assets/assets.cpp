@@ -609,6 +609,9 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     if (!h) return nullptr;
     const int32_t cid = h.class_id();
     if (cid == ser::unity::MonoBehaviour::kClassId) {
+        if (Entry* e = g_cache.find(key_of(h)); e && e->object) {
+            if (Il2CppClass* k = e->object->managed_class.load(std::memory_order_acquire)) return k;
+        }
         ser::unity::MonoBehaviour mb;
         if (!db().load(h, mb, false)) return nullptr;
         auto* script = dynamic_cast<MonoScript*>(load(h.file, mb.script));
