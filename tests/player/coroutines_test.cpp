@@ -1,0 +1,1055 @@
+// Headless tests of MonoBehaviour coroutines and Invoke scheduling through the real player::run frame loop,
+// with a minimal fake IL2CPP table and a synthetic empty scene in TempDir (RADICAL_FIXED_DT=1, RADICAL_AUDIO=null):
+// - synchronous first MoveNext inside StartCoroutine, yield return null (next frame), WaitForSeconds (scaled time
+//   and timeScale==0 pause), WaitForFixedUpdate (resumes inside FixedUpdate, pauses at timeScale==0),
+//   WaitForEndOfFrame (resumes same frame after LateUpdate);
+// - nested IEnumerator and yield return Coroutine (waiting on a child coroutine);
+// - StopCoroutine (by handle, by IEnumerator, by method name, cross-owner isolation) and StopAllCoroutines
+//   (sibling-component isolation);
+// - Invoke, InvokeRepeating, CancelInvoke (all / by name / same-frame batch cancellation), IsInvoking,
+//   and Invoke continuing on disabled MonoBehaviours and inactive GameObjects (Unity contract);
+// - teardown: disabling a MonoBehaviour keeps coroutines alive, deactivating its GameObject stops coroutines
+//   immediately (even if reactivated same frame), StartCoroutine on inactive GameObject fails while on disabled
+//   MonoBehaviour on active GameObject succeeds, and Destroy/DestroyImmediate stop both coroutines and invokes.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "assets/assets.h"
+#include "core/object.h"
+#include "player/player.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using radical::test::expect;
+using radical::test::expect_eq;
+using radical::test::expect_near;
+
+// ---- minimal synthetic empty format-22 SerializedFile builder (for assets::open + player::run) ----
+
+void push_be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x >> 24));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x));
+}
+void push_be64(std::vector<uint8_t>& v, uint64_t x) {
+    push_be32(v, uint32_t(x >> 32));
+    push_be32(v, uint32_t(x));
+}
+void push_le32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 24));
+}
+
+std::vector<uint8_t> build_empty_v22_serialized_file() {
+    std::vector<uint8_t> meta;
+    const char* ver = "6000.0.60f1";
+    meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+    push_le32(meta, 19);  // target_platform = StandaloneWindows64
+    meta.push_back(0);    // enable_type_tree = false
+    push_le32(meta, 0);   // type_count
+    push_le32(meta, 0);   // object_count
+    push_le32(meta, 0);   // script_count
+    push_le32(meta, 0);   // external_count
+    push_le32(meta, 0);   // ref_type_count
+    meta.push_back(0);    // user_info = ""
+
+    const uint64_t data_offset = 48 + meta.size();
+    std::vector<uint8_t> out;
+    push_be32(out, 0);
+    push_be32(out, 0);
+    push_be32(out, 22);
+    push_be32(out, 0);
+    out.push_back(0);  // little-endian metadata
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0);
+    push_be32(out, uint32_t(meta.size()));
+    push_be64(out, data_offset);
+    push_be64(out, data_offset);
+    push_be64(out, 0);
+    out.insert(out.end(), meta.begin(), meta.end());
+    return out;
+}
+
+bool write_bytes(const std::string& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return f.good();
+}
+
+// ---- minimal fake IL2CPP runtime ----
+
+struct FakeClass;
+struct FakeType {
+    int type_enum = IL2CPP_TYPE_CLASS;
+    FakeClass* klass = nullptr;
+    bool byref = false;
+};
+struct FakeMethod {
+    const char* name = "";
+    FakeClass* owner = nullptr;
+    std::vector<const FakeType*> params;
+    std::function<Il2CppObject*(void* self, void** args)> impl;
+};
+struct FakeField {
+    const char* name = "";
+    size_t offset = 0;
+};
+struct FakeClass {
+    const char* ns = "Game";
+    const char* name = "";
+    const char* image_name = "Assembly-CSharp.dll";
+    FakeClass* parent = nullptr;
+    int32_t instance_size = 64;
+    std::vector<FakeMethod> methods;
+    std::vector<FakeField> fields;
+};
+struct FakeImage {
+    const char* name = "";
+};
+struct FakeAssembly {
+    const FakeImage* image = nullptr;
+};
+
+FakeImage g_unity_img{"UnityEngine.CoreModule.dll"};
+FakeImage g_game_img{"Assembly-CSharp.dll"};
+FakeImage g_mscorlib_img{"mscorlib.dll"};
+FakeAssembly g_asm_arr[3] = {{&g_unity_img}, {&g_game_img}, {&g_mscorlib_img}};
+const Il2CppAssembly* g_asm_ptrs[3] = {
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[0]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[1]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[2]),
+};
+
+std::vector<FakeClass*> g_all_classes;
+std::unordered_map<const void*, FakeClass*> g_object_class;
+std::vector<void*> g_gc_handles;
+
+FakeClass* as_fake(Il2CppClass* k) { return reinterpret_cast<FakeClass*>(k); }
+const FakeClass* as_fake(const Il2CppClass* k) { return reinterpret_cast<const FakeClass*>(k); }
+Il2CppClass* as_il2cpp(FakeClass* k) { return reinterpret_cast<Il2CppClass*>(k); }
+const FakeMethod* as_method(const MethodInfo* m) { return reinterpret_cast<const FakeMethod*>(m); }
+FakeField* as_field(FieldInfo* f) { return reinterpret_cast<FakeField*>(f); }
+
+FakeClass g_sys_object;
+FakeClass g_sys_ienumerator;
+FakeClass g_ue_object;
+FakeClass g_ue_game_object;
+FakeClass g_ue_component;
+FakeClass g_ue_transform;
+FakeClass g_ue_rect_transform;
+FakeClass g_ue_behaviour;
+FakeClass g_ue_mono_behaviour;
+FakeClass g_ue_scriptable_object;
+FakeClass g_ue_camera;
+FakeClass g_ue_audio_listener;
+FakeClass g_ue_coroutine;
+FakeClass g_ue_wait_for_seconds;
+FakeClass g_ue_wait_for_fixed;
+FakeClass g_ue_wait_for_eof;
+FakeClass g_script_enumerator;
+FakeClass g_driver_script;
+FakeClass g_worker_script;
+
+struct FakeBoxedBool {
+    uint8_t header[16];
+    uint8_t value;
+};
+FakeBoxedBool g_box_true{{}, 1};
+FakeBoxedBool g_box_false{{}, 0};
+
+struct FakeCoroutineObj {
+    uint8_t header[16];
+    intptr_t m_Ptr;
+};
+
+struct FakeWaitForSeconds {
+    uint8_t header[16];
+    float m_Seconds;
+};
+
+struct FakeYieldMarker {
+    uint8_t header[16];
+};
+
+// Scriptable C++ state-machine enumerator exposed as a fake IEnumerator object.
+struct FakeEnumerator {
+    uint8_t header[16];
+    int step = 0;
+    Il2CppObject* current = nullptr;
+    std::function<bool(FakeEnumerator&)> move_next;
+};
+
+std::vector<std::unique_ptr<FakeEnumerator>> g_enumerator_pool;
+std::vector<std::unique_ptr<FakeWaitForSeconds>> g_wfs_pool;
+std::vector<std::unique_ptr<FakeYieldMarker>> g_marker_pool;
+
+Il2CppObject* make_wait_for_seconds(float secs) {
+    auto p = std::make_unique<FakeWaitForSeconds>();
+    p->m_Seconds = secs;
+    g_object_class[p.get()] = &g_ue_wait_for_seconds;
+    Il2CppObject* out = reinterpret_cast<Il2CppObject*>(p.get());
+    g_wfs_pool.push_back(std::move(p));
+    return out;
+}
+
+Il2CppObject* make_wait_for_fixed() {
+    auto p = std::make_unique<FakeYieldMarker>();
+    g_object_class[p.get()] = &g_ue_wait_for_fixed;
+    Il2CppObject* out = reinterpret_cast<Il2CppObject*>(p.get());
+    g_marker_pool.push_back(std::move(p));
+    return out;
+}
+
+Il2CppObject* make_wait_for_eof() {
+    auto p = std::make_unique<FakeYieldMarker>();
+    g_object_class[p.get()] = &g_ue_wait_for_eof;
+    Il2CppObject* out = reinterpret_cast<Il2CppObject*>(p.get());
+    g_marker_pool.push_back(std::move(p));
+    return out;
+}
+
+Il2CppObject* make_enumerator(std::function<bool(FakeEnumerator&)> fn) {
+    auto p = std::make_unique<FakeEnumerator>();
+    p->move_next = std::move(fn);
+    g_object_class[p.get()] = &g_script_enumerator;
+    Il2CppObject* out = reinterpret_cast<Il2CppObject*>(p.get());
+    g_enumerator_pool.push_back(std::move(p));
+    return out;
+}
+
+intptr_t coroutine_handle_ptr(Il2CppObject* coro) {
+    return coro ? reinterpret_cast<FakeCoroutineObj*>(coro)->m_Ptr : 0;
+}
+
+void register_class(FakeClass& c, const char* ns, const char* name, const char* img, FakeClass* parent) {
+    c.ns = ns;
+    c.name = name;
+    c.image_name = img;
+    c.parent = parent;
+    g_all_classes.push_back(&c);
+}
+
+void add_method(FakeClass& c, const char* name, std::function<Il2CppObject*(void*, void**)> impl) {
+    FakeMethod m;
+    m.name = name;
+    m.owner = &c;
+    m.impl = std::move(impl);
+    c.methods.push_back(std::move(m));
+}
+
+bool fake_is_subclass(const FakeClass* k, const FakeClass* base) {
+    for (const FakeClass* cur = k; cur; cur = cur->parent)
+        if (cur == base) return true;
+    return false;
+}
+
+// ---- Test observation state ----
+
+struct StepLog {
+    int frame;
+    double time;
+    bool in_fixed;
+    std::string tag;
+};
+std::vector<StepLog> g_log;
+std::vector<std::string> g_phase_order_frame1;
+
+void record(const std::string& tag) {
+    g_log.push_back({player::state.frame_count, player::state.time, player::state.in_fixed_update, tag});
+}
+
+const StepLog* find_log(const std::string& tag) {
+    for (const StepLog& l : g_log)
+        if (l.tag == tag) return &l;
+    return nullptr;
+}
+
+// Owners created in sceneLoaded and driven across frames
+GameObject* g_driver_go = nullptr;
+GameObject* g_main_go = nullptr;
+MonoBehaviour* g_owner_a = nullptr;
+MonoBehaviour* g_owner_b = nullptr;  // sibling on g_main_go
+
+GameObject* g_disable_mb_go = nullptr;
+MonoBehaviour* g_disable_mb = nullptr;
+
+GameObject* g_deact_go = nullptr;
+MonoBehaviour* g_deact_mb = nullptr;
+
+GameObject* g_inactive_go = nullptr;
+MonoBehaviour* g_inactive_mb = nullptr;
+
+GameObject* g_destroy_mb_go = nullptr;
+MonoBehaviour* g_destroy_mb = nullptr;
+
+GameObject* g_destroy_go = nullptr;
+MonoBehaviour* g_destroy_go_mb = nullptr;
+
+GameObject* g_deferred_destroy_go = nullptr;
+MonoBehaviour* g_deferred_destroy_mb = nullptr;
+
+GameObject* g_invoke_off_go = nullptr;
+MonoBehaviour* g_invoke_off_mb = nullptr;
+
+GameObject* g_invoke_dis_go = nullptr;
+MonoBehaviour* g_invoke_dis_mb = nullptr;
+
+// Coroutine handles/enumerators for StopCoroutine tests
+Il2CppObject* g_stop_by_ptr_coro = nullptr;
+Il2CppObject* g_stop_by_enum_obj = nullptr;
+bool g_named_coro_ran_step0 = false;
+int g_named_coro_ticks = 0;
+int g_unnamed_coro_ticks = 0;
+int g_stop_ptr_ticks = 0;
+int g_stop_enum_ticks = 0;
+int g_stop_all_a_ticks = 0;
+int g_stop_all_b_ticks = 0;
+int g_disabled_mb_coro_ticks = 0;
+int g_deact_go_coro_ticks = 0;
+int g_destroyed_mb_coro_ticks = 0;
+int g_destroyed_go_coro_ticks = 0;
+int g_deferred_go_coro_ticks = 0;
+int g_inactive_start_ticks = 0;
+bool g_disabled_mb_start_ran_step0 = false;
+int g_disabled_mb_start_ticks = 0;
+
+// Invoke counters & timestamps
+std::vector<double> g_oneshot_times;
+std::vector<double> g_repeater_times;
+int g_cancel_specific_a_count = 0;
+int g_cancel_specific_b_count = 0;
+int g_batch_first_count = 0;
+int g_batch_second_count = 0;
+int g_invoke_dis_count = 0;
+int g_invoke_off_count = 0;
+int g_invoke_destroyed_mb_count = 0;
+int g_invoke_destroyed_go_count = 0;
+bool g_is_invoking_oneshot_before = false;
+bool g_is_invoking_other_before = false;
+bool g_is_invoking_oneshot_after = true;
+bool g_is_invoking_repeater_before_cancel = false;
+bool g_is_invoking_repeater_after_cancel = true;
+bool g_is_invoking_after_destroy = true;
+
+int g_driver_frame = -1;
+
+GameObject* make_go(const char* name, bool active = true) {
+    auto* go = new GameObject();
+    go->name = name;
+    go->managed_class = as_il2cpp(&g_ue_game_object);
+    auto* t = new Transform();
+    t->managed_class = as_il2cpp(&g_ue_transform);
+    go->add_component(t);
+    go->set_active_self(active);
+    return go;
+}
+
+MonoBehaviour* attach_worker(GameObject* go, bool enabled = true) {
+    MonoBehaviour* mb = player::create_script(go, as_il2cpp(&g_worker_script));
+    mb->did_awake = true;
+    mb->enabled = enabled;
+    mb->enabled_active = enabled && go->active_in_hierarchy();
+    return mb;
+}
+
+void on_scene_loaded(int32_t) {
+    g_driver_go = make_go("Driver");
+    MonoBehaviour* drv = player::create_script(g_driver_go, as_il2cpp(&g_driver_script));
+    drv->did_awake = true;
+    drv->enabled = true;
+    drv->enabled_active = true;
+    drv->did_start = true;
+
+    g_main_go = make_go("Main");
+    g_owner_a = attach_worker(g_main_go);
+    g_owner_b = attach_worker(g_main_go);
+
+    // 1. Synchronous step 0 + yield return null + WaitForSeconds(0.05f)
+    player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) {
+            record("basic:step0");
+            e.current = nullptr;  // yield return null -> next frame
+            e.step = 1;
+            return true;
+        }
+        if (e.step == 1) {
+            record("basic:after_null");
+            e.current = make_wait_for_seconds(0.05f);
+            e.step = 2;
+            return true;
+        }
+        if (e.step == 2) {
+            record("basic:after_wfs");
+            return false;
+        }
+        return false;
+    }));
+    // Step 0 must already have executed synchronously inside StartCoroutine.
+    expect(find_log("basic:step0") != nullptr, "StartCoroutine executes first MoveNext synchronously");
+
+    // 2. Nested IEnumerator + yield return Coroutine (child)
+    player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) {
+            record("nested:outer0");
+            e.current = make_enumerator([](FakeEnumerator& inner) {
+                if (inner.step == 0) {
+                    record("nested:inner0");
+                    inner.current = nullptr;  // 1 frame
+                    inner.step = 1;
+                    return true;
+                }
+                record("nested:inner1");
+                return false;
+            });
+            e.step = 1;
+            return true;
+        }
+        if (e.step == 1) {
+            record("nested:outer_after_inner");
+            // Yield a child Coroutine that waits 2 frames.
+            Il2CppObject* child = player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& c) {
+                if (c.step < 2) {
+                    c.current = nullptr;
+                    c.step++;
+                    return true;
+                }
+                record("nested:child_done");
+                return false;
+            }));
+            e.current = child;
+            e.step = 2;
+            return true;
+        }
+        record("nested:outer_after_child");
+        return false;
+    }));
+
+    // 3. StopCoroutine tests: by handle, by enumerator, by name, plus StopAllCoroutines sibling isolation.
+    g_stop_by_ptr_coro = player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+        g_stop_ptr_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    g_stop_by_enum_obj = make_enumerator([](FakeEnumerator& e) {
+        g_stop_enum_ticks++;
+        e.current = nullptr;
+        return true;
+    });
+    player::start_coroutine(g_owner_a, g_stop_by_enum_obj);
+    player::start_coroutine_by_name(g_owner_a, "NamedRoutine", nullptr);
+    player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+        g_unnamed_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    // Sibling MonoBehaviour on the SAME GameObject: StopAllCoroutines(owner_a) must NOT touch owner_b!
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        g_stop_all_b_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+
+    // 4. Invoke / InvokeRepeating / CancelInvoke / IsInvoking
+    player::invoke_delayed(g_owner_a, "OneShot", 0.04f, 0.0f);
+    g_is_invoking_oneshot_before = player::is_invoking(g_owner_a, "OneShot");
+    g_is_invoking_other_before = player::is_invoking(g_owner_a, "NonExistent");
+    player::invoke_delayed(g_owner_a, "Repeater", 0.02f, 0.04f);
+    player::invoke_delayed(g_owner_a, "CancelTargetA", 0.04f, 0.0f);
+    player::invoke_delayed(g_owner_a, "CancelTargetB", 0.04f, 0.0f);
+    player::cancel_invoke(g_owner_a, "CancelTargetA");  // cancels A only; B must still run
+    // Same-frame batch cancellation: BatchFirst cancels BatchSecond at t=0.06
+    player::invoke_delayed(g_owner_a, "BatchFirst", 0.06f, 0.0f);
+    player::invoke_delayed(g_owner_a, "BatchSecond", 0.06f, 0.0f);
+
+    // 5. Teardown owners
+    // 5a. Disabled MonoBehaviour on active GameObject: running coroutine keeps running, AND starting one succeeds!
+    g_disable_mb_go = make_go("DisabledMB");
+    g_disable_mb = attach_worker(g_disable_mb_go, true);
+    player::start_coroutine(g_disable_mb, make_enumerator([](FakeEnumerator& e) {
+        g_disabled_mb_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    player::set_behaviour_enabled(g_disable_mb, false);
+    // Start a second coroutine AFTER disabling the MonoBehaviour on an active GameObject (Unity allows this).
+    player::start_coroutine(g_disable_mb, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) g_disabled_mb_start_ran_step0 = true;
+        g_disabled_mb_start_ticks++;
+        e.step++;
+        e.current = nullptr;
+        return true;
+    }));
+
+    // 5b. Deactivated GameObject (even if reactivated same frame!) stops coroutines immediately.
+    g_deact_go = make_go("DeactivatedGO");
+    g_deact_mb = attach_worker(g_deact_go, true);
+    player::start_coroutine(g_deact_mb, make_enumerator([](FakeEnumerator& e) {
+        g_deact_go_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    player::set_active(g_deact_go, false);
+    player::set_active(g_deact_go, true);  // same-frame reactivation must NOT resurrect the stopped coroutine!
+
+    // 5c. Inactive GameObject: StartCoroutine must fail and never call MoveNext.
+    g_inactive_go = make_go("InactiveGO", false);
+    g_inactive_mb = attach_worker(g_inactive_go, true);
+    Il2CppObject* inactive_res = player::start_coroutine(g_inactive_mb, make_enumerator([](FakeEnumerator&) {
+        g_inactive_start_ticks++;
+        return false;
+    }));
+    expect(inactive_res == nullptr && g_inactive_start_ticks == 0,
+           "StartCoroutine on inactive GameObject returns null and does not run MoveNext");
+
+    // 5d. Destroyed MonoBehaviour / Destroyed GameObject / Deferred Destroy(go)
+    g_destroy_mb_go = make_go("DestroyMB");
+    g_destroy_mb = attach_worker(g_destroy_mb_go, true);
+    player::start_coroutine(g_destroy_mb, make_enumerator([](FakeEnumerator& e) {
+        g_destroyed_mb_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    player::invoke_delayed(g_destroy_mb, "DestroyedMBInvoke", 0.04f, 0.0f);
+
+    g_destroy_go = make_go("DestroyGO");
+    g_destroy_go_mb = attach_worker(g_destroy_go, true);
+    player::start_coroutine(g_destroy_go_mb, make_enumerator([](FakeEnumerator& e) {
+        g_destroyed_go_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+    player::invoke_delayed(g_destroy_go_mb, "DestroyedGOInvoke", 0.04f, 0.0f);
+
+    g_deferred_destroy_go = make_go("DeferredDestroyGO");
+    g_deferred_destroy_mb = attach_worker(g_deferred_destroy_go, true);
+    player::start_coroutine(g_deferred_destroy_mb, make_enumerator([](FakeEnumerator& e) {
+        g_deferred_go_coro_ticks++;
+        e.current = nullptr;
+        return true;
+    }));
+
+    // 5e. Invoke on disabled MonoBehaviour and inactive GameObject (Unity: both still fire!)
+    g_invoke_dis_go = make_go("InvokeDisabledMB");
+    g_invoke_dis_mb = attach_worker(g_invoke_dis_go, false);
+    player::invoke_delayed(g_invoke_dis_mb, "DisabledMBInvoke", 0.04f, 0.0f);
+
+    g_invoke_off_go = make_go("InvokeInactiveGO", false);
+    g_invoke_off_mb = attach_worker(g_invoke_off_go, true);
+    player::invoke_delayed(g_invoke_off_mb, "InactiveGOInvoke", 0.04f, 0.0f);
+}
+
+void on_driver_fixed_update() {
+    if (player::state.frame_count == 1) g_phase_order_frame1.push_back("FixedUpdate");
+}
+
+void on_driver_update() {
+    g_driver_frame++;
+    if (g_driver_frame == 1) {
+        g_phase_order_frame1.push_back("Update");
+        // Start WaitForEndOfFrame in frame 1's Update: must resume in frame 1 AFTER LateUpdate!
+        player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+            if (e.step == 0) {
+                e.current = make_wait_for_eof();
+                e.step = 1;
+                return true;
+            }
+            record("eof:resumed");
+            if (player::state.frame_count == 1) g_phase_order_frame1.push_back("EndOfFrame");
+            return false;
+        }));
+        // Start WaitForFixedUpdate in frame 1's Update: must resume in frame 2's FixedUpdate pass!
+        player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+            if (e.step == 0) {
+                e.current = make_wait_for_fixed();
+                e.step = 1;
+                return true;
+            }
+            record("fixed:resumed");
+            return false;
+        }));
+
+        // Cross-owner StopCoroutine must NOT stop owner_a's coroutine; owner_a's StopCoroutine stops it!
+        player::stop_coroutine_ptr(g_owner_b, coroutine_handle_ptr(g_stop_by_ptr_coro));
+        // Now actually stop ptr, enum, and named coroutines on owner_a at frame 1 (after they ticked once at frame 0).
+        player::stop_coroutine_ptr(g_owner_a, coroutine_handle_ptr(g_stop_by_ptr_coro));
+        player::stop_coroutine_enumerator(g_owner_a, g_stop_by_enum_obj);
+        player::stop_coroutine_name(g_owner_a, "NamedRoutine");
+
+        // Destroy g_destroy_mb (component), g_destroy_go (immediate), and g_deferred_destroy_go (deferred).
+        player::destroy_immediate(g_destroy_mb);
+        g_is_invoking_after_destroy = player::is_invoking(g_destroy_mb, "DestroyedMBInvoke");
+        player::destroy_immediate(g_destroy_go);
+        player::destroy(g_deferred_destroy_go, 0.0f);
+    }
+
+    if (g_driver_frame == 3) {
+        g_is_invoking_oneshot_after = player::is_invoking(g_owner_a, "OneShot");
+    }
+
+    // Frame 4 (t = 0.08): test StopAllCoroutines on owner_a (leaving owner_b running)
+    if (g_driver_frame == 4) {
+        player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+            g_stop_all_a_ticks++;
+            e.current = nullptr;
+            return true;
+        }));
+        player::stop_all_coroutines(g_owner_a);
+    }
+
+    // Frame 5 (t = 0.10): start WaitForSeconds(0.03f) & WaitForFixedUpdate on owner_b, then pause timeScale=0!
+    if (g_driver_frame == 5) {
+        player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+            if (e.step == 0) {
+                e.current = make_wait_for_seconds(0.03f);  // resume_at = 0.13
+                e.step = 1;
+                return true;
+            }
+            record("timescale:wfs_resumed");
+            return false;
+        }));
+        player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+            if (e.step == 0) {
+                e.current = make_wait_for_fixed();
+                e.step = 1;
+                return true;
+            }
+            record("timescale:fixed_resumed");
+            return false;
+        }));
+        player::state.time_scale = 0.0f;
+    }
+
+    // Frame 6..7: timeScale == 0 (t stays 0.10); frame 8: unpause timeScale = 1
+    if (g_driver_frame == 8) {
+        player::state.time_scale = 1.0f;
+    }
+
+    // Frame 9 (t = 0.12): Repeater should have fired at 0.02, 0.06, 0.10; cancel it before 0.14!
+    if (g_driver_frame == 9) {
+        g_is_invoking_repeater_before_cancel = player::is_invoking(g_owner_a, "Repeater");
+        player::cancel_invoke(g_owner_a, "Repeater");
+        g_is_invoking_repeater_after_cancel = player::is_invoking(g_owner_a, "Repeater");
+    }
+}
+
+void on_driver_late_update() {
+    if (player::state.frame_count == 1) g_phase_order_frame1.push_back("LateUpdate");
+}
+
+void install_fake_runtime() {
+    register_class(g_sys_object, "System", "Object", "mscorlib.dll", nullptr);
+    g_sys_object.instance_size = 16;
+    register_class(g_sys_ienumerator, "System.Collections", "IEnumerator", "mscorlib.dll", &g_sys_object);
+
+    register_class(g_ue_object, "UnityEngine", "Object", "UnityEngine.CoreModule.dll", &g_sys_object);
+    g_ue_object.fields.push_back({"m_CachedPtr", 0});
+    register_class(g_ue_game_object, "UnityEngine", "GameObject", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_component, "UnityEngine", "Component", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_transform, "UnityEngine", "Transform", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_rect_transform, "UnityEngine", "RectTransform", "UnityEngine.CoreModule.dll", &g_ue_transform);
+    register_class(g_ue_behaviour, "UnityEngine", "Behaviour", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_mono_behaviour, "UnityEngine", "MonoBehaviour", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_scriptable_object, "UnityEngine", "ScriptableObject", "UnityEngine.CoreModule.dll",
+                   &g_ue_object);
+    register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_audio_listener, "UnityEngine", "AudioListener", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+
+    register_class(g_ue_coroutine, "UnityEngine", "Coroutine", "UnityEngine.CoreModule.dll", &g_sys_object);
+    g_ue_coroutine.instance_size = sizeof(FakeCoroutineObj);
+    g_ue_coroutine.fields.push_back({"m_Ptr", offsetof(FakeCoroutineObj, m_Ptr)});
+
+    register_class(g_ue_wait_for_seconds, "UnityEngine", "WaitForSeconds", "UnityEngine.CoreModule.dll", &g_sys_object);
+    g_ue_wait_for_seconds.instance_size = sizeof(FakeWaitForSeconds);
+    g_ue_wait_for_seconds.fields.push_back({"m_Seconds", offsetof(FakeWaitForSeconds, m_Seconds)});
+
+    register_class(g_ue_wait_for_fixed, "UnityEngine", "WaitForFixedUpdate", "UnityEngine.CoreModule.dll",
+                   &g_sys_object);
+    register_class(g_ue_wait_for_eof, "UnityEngine", "WaitForEndOfFrame", "UnityEngine.CoreModule.dll", &g_sys_object);
+
+    register_class(g_script_enumerator, "Game", "ScriptEnumerator", "Assembly-CSharp.dll", &g_sys_ienumerator);
+    add_method(g_script_enumerator, "MoveNext", [](void* self, void**) -> Il2CppObject* {
+        auto* en = static_cast<FakeEnumerator*>(self);
+        const bool ok = en && en->move_next ? en->move_next(*en) : false;
+        return reinterpret_cast<Il2CppObject*>(ok ? &g_box_true : &g_box_false);
+    });
+    add_method(g_script_enumerator, "get_Current", [](void* self, void**) -> Il2CppObject* {
+        auto* en = static_cast<FakeEnumerator*>(self);
+        return en ? en->current : nullptr;
+    });
+
+    register_class(g_driver_script, "Game", "DriverScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_driver_script, "FixedUpdate", [](void*, void**) -> Il2CppObject* {
+        on_driver_fixed_update();
+        return nullptr;
+    });
+    add_method(g_driver_script, "Update", [](void*, void**) -> Il2CppObject* {
+        on_driver_update();
+        return nullptr;
+    });
+    add_method(g_driver_script, "LateUpdate", [](void*, void**) -> Il2CppObject* {
+        on_driver_late_update();
+        return nullptr;
+    });
+
+    register_class(g_worker_script, "Game", "WorkerScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_worker_script, "NamedRoutine", [](void*, void**) -> Il2CppObject* {
+        return make_enumerator([](FakeEnumerator& e) {
+            if (e.step == 0) g_named_coro_ran_step0 = true;
+            g_named_coro_ticks++;
+            e.step++;
+            e.current = nullptr;
+            return true;
+        });
+    });
+    add_method(g_worker_script, "OneShot", [](void*, void**) -> Il2CppObject* {
+        g_oneshot_times.push_back(player::state.time);
+        return nullptr;
+    });
+    add_method(g_worker_script, "Repeater", [](void*, void**) -> Il2CppObject* {
+        g_repeater_times.push_back(player::state.time);
+        return nullptr;
+    });
+    add_method(g_worker_script, "CancelTargetA", [](void*, void**) -> Il2CppObject* {
+        g_cancel_specific_a_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "CancelTargetB", [](void*, void**) -> Il2CppObject* {
+        g_cancel_specific_b_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "BatchFirst", [](void*, void**) -> Il2CppObject* {
+        g_batch_first_count++;
+        player::cancel_invoke(g_owner_a, "BatchSecond");
+        return nullptr;
+    });
+    add_method(g_worker_script, "BatchSecond", [](void*, void**) -> Il2CppObject* {
+        g_batch_second_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "DisabledMBInvoke", [](void*, void**) -> Il2CppObject* {
+        g_invoke_dis_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "InactiveGOInvoke", [](void*, void**) -> Il2CppObject* {
+        g_invoke_off_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "DestroyedMBInvoke", [](void*, void**) -> Il2CppObject* {
+        g_invoke_destroyed_mb_count++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "DestroyedGOInvoke", [](void*, void**) -> Il2CppObject* {
+        g_invoke_destroyed_go_count++;
+        return nullptr;
+    });
+
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* {
+        static int d = 0;
+        return reinterpret_cast<Il2CppDomain*>(&d);
+    };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* size) -> const Il2CppAssembly** {
+        if (size) *size = 3;
+        return g_asm_ptrs;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly* a) -> const Il2CppImage* {
+        return reinterpret_cast<const Il2CppImage*>(reinterpret_cast<const FakeAssembly*>(a)->image);
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage* img) -> const char* {
+        return img ? reinterpret_cast<const FakeImage*>(img)->name : "";
+    };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage* img, const char* ns, const char* name) -> Il2CppClass* {
+        const char* iname = reinterpret_cast<const FakeImage*>(img)->name;
+        for (FakeClass* c : g_all_classes)
+            if (std::strcmp(c->image_name, iname) == 0 && std::strcmp(c->ns, ns) == 0 &&
+                std::strcmp(c->name, name) == 0)
+                return as_il2cpp(c);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->name : ""; };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->ns : ""; };
+    il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+        return t ? as_il2cpp(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_image = [](Il2CppClass* k) -> const Il2CppImage* {
+        if (!k) return nullptr;
+        const char* n = as_fake(k)->image_name;
+        if (std::strcmp(n, g_unity_img.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_unity_img);
+        if (std::strcmp(n, g_mscorlib_img.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_mscorlib_img);
+        return reinterpret_cast<const Il2CppImage*>(&g_game_img);
+    };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+        return fake_is_subclass(as_fake(k), as_fake(base));
+    };
+    il2cpp::il2cpp_class_instance_size = [](Il2CppClass* k) -> int32_t {
+        return k ? as_fake(k)->instance_size : 16;
+    };
+    il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->methods.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<const MethodInfo*>(&as_fake(k)->methods[i]);
+    };
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+        if (!k) return nullptr;
+        for (FakeMethod& m : as_fake(k)->methods)
+            if (std::strcmp(m.name, name) == 0 && (argc < 0 || int(m.params.size()) == argc))
+                return reinterpret_cast<const MethodInfo*>(&m);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_fields = [](Il2CppClass* k, void** iter) -> FieldInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->fields.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<FieldInfo*>(&as_fake(k)->fields[i]);
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if (!k) return nullptr;
+        for (FakeField& f : as_fake(k)->fields)
+            if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
+        return nullptr;
+    };
+    il2cpp::il2cpp_field_get_name = [](FieldInfo* f) -> const char* { return f ? as_field(f)->name : ""; };
+    il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t { return f ? as_field(f)->offset : 0; };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo*) -> int { return 0; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo*) -> const Il2CppType* { return nullptr; };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+        return t ? reinterpret_cast<const FakeType*>(t)->type_enum : IL2CPP_TYPE_CLASS;
+    };
+    il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) -> bool {
+        return t && reinterpret_cast<const FakeType*>(t)->byref;
+    };
+    il2cpp::il2cpp_type_get_name = [](const Il2CppType*) -> char* {
+        char* s = static_cast<char*>(std::malloc(2));
+        s[0] = '?';
+        s[1] = 0;
+        return s;
+    };
+    il2cpp::il2cpp_free = [](void* p) { std::free(p); };
+    il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* { return m ? as_method(m)->name : ""; };
+    il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
+        return m ? as_il2cpp(as_method(m)->owner) : nullptr;
+    };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+        return m ? uint32_t(as_method(m)->params.size()) : 0;
+    };
+    il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t i) -> const Il2CppType* {
+        return reinterpret_cast<const Il2CppType*>(as_method(m)->params[i]);
+    };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+    il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
+        const size_t sz = (k && as_fake(k)->instance_size > 0) ? size_t(as_fake(k)->instance_size) : 64;
+        void* o = std::calloc(1, sz);
+        g_object_class[o] = const_cast<FakeClass*>(as_fake(k));
+        return static_cast<Il2CppObject*>(o);
+    };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+        auto it = g_object_class.find(o);
+        return it == g_object_class.end() ? nullptr : as_il2cpp(it->second);
+    };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t sz) -> void* { return std::calloc(1, sz); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** target, void* value) { *target = value; };
+    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* {
+        g_gc_handles.push_back(obj);
+        return reinterpret_cast<void*>(g_gc_handles.size());
+    };
+    il2cpp::il2cpp_gchandle_free = [](void* h) {
+        const size_t idx = reinterpret_cast<size_t>(h);
+        if (idx > 0 && idx <= g_gc_handles.size()) g_gc_handles[idx - 1] = nullptr;
+    };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args,
+                                       Il2CppException** exc) -> Il2CppObject* {
+        if (exc) *exc = nullptr;
+        const FakeMethod* fm = as_method(m);
+        return (fm && fm->impl) ? fm->impl(obj, args) : nullptr;
+    };
+
+    expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
+}
+
+}  // namespace
+
+int main() {
+    _putenv_s("RADICAL_FIXED_DT", "1");
+    _putenv_s("RADICAL_AUDIO", "null");
+    _putenv_s("RADICAL_WINDOW", "hidden");
+
+    install_fake_runtime();
+
+    radical::test::TempDir tmp("coroutines_test");
+    const std::vector<uint8_t> empty_sf = build_empty_v22_serialized_file();
+    expect(write_bytes((tmp.path() / "globalgamemanagers").string(), empty_sf), "wrote synthetic globalgamemanagers");
+    expect(write_bytes((tmp.path() / "level0").string(), empty_sf), "wrote synthetic level0");
+    expect(assets::open(tmp.string(), ""), "assets::open opens synthetic empty scene");
+
+    player::set_scene_loaded_observer_for_test(on_scene_loaded);
+    player::Options opts;
+    opts.frames = 14;  // frames 0..13 (with 3 paused frames 5..7, final scaled time = 0.20s)
+    opts.data_dir = tmp.string();
+    opts.work_dir = tmp.string();
+    opts.sandbox_dir = tmp.string();
+    opts.report_path = (tmp.path() / "icall-report.txt").string();
+    const int rc = player::run(opts);
+    player::set_scene_loaded_observer_for_test(nullptr);
+    expect_eq(rc, 0, "player::run completed 14 deterministic frames");
+
+    // 1. yield return null & WaitForSeconds
+    {
+        const StepLog* after_null = find_log("basic:after_null");
+        const StepLog* after_wfs = find_log("basic:after_wfs");
+        expect(after_null != nullptr, "yield return null resumed");
+        if (after_null) {
+            expect_near(after_null->time, 0.0, 1e-6, "yield return null started before frame 0 resumes on frame 0");
+            expect(!after_null->in_fixed, "yield return null resumes outside FixedUpdate");
+        }
+        expect(after_wfs != nullptr, "WaitForSeconds(0.05f) resumed");
+        if (after_wfs) {
+            expect(after_wfs->time >= 0.05 - 1e-6 && after_wfs->time <= 0.06 + 1e-6,
+                   "WaitForSeconds(0.05f) resumes at first frame with time >= 0.05 (t=0.06)");
+        }
+    }
+
+    // 2. WaitForEndOfFrame and WaitForFixedUpdate phase ordering
+    {
+        const std::vector<std::string> want_f1 = {"FixedUpdate", "Update", "LateUpdate", "EndOfFrame"};
+        expect(g_phase_order_frame1 == want_f1,
+               "frame 1 phase order: FixedUpdate -> Update -> LateUpdate -> WaitForEndOfFrame");
+        const StepLog* eof = find_log("eof:resumed");
+        expect(eof != nullptr && !eof->in_fixed, "WaitForEndOfFrame resumed outside FixedUpdate");
+        if (eof) expect_near(eof->time, 0.02, 1e-6, "WaitForEndOfFrame resumed on the same frame (frame 1, t=0.02)");
+
+        const StepLog* fx = find_log("fixed:resumed");
+        expect(fx != nullptr, "WaitForFixedUpdate resumed");
+        if (fx) {
+            expect(fx->in_fixed, "WaitForFixedUpdate resumed inside FixedUpdate pass");
+            expect_near(fx->time, 0.04, 1e-6, "WaitForFixedUpdate yielded in frame 1 Update resumes in frame 2 FixedUpdate");
+        }
+    }
+
+    // 3. timeScale == 0 pauses both WaitForSeconds and WaitForFixedUpdate
+    {
+        // Started at frame 5 (t = 0.10), timeScale = 0 for frames 5..7 (t stays 0.10), unpaused at frame 8:
+        // Frame 9 -> t = 0.12 (FixedUpdate resumes here at t=0.12), Frame 10 -> t = 0.14 (WaitForSeconds(0.03) -> 0.13 resumes here).
+        const StepLog* ts_fixed = find_log("timescale:fixed_resumed");
+        const StepLog* ts_wfs = find_log("timescale:wfs_resumed");
+        expect(ts_fixed != nullptr, "WaitForFixedUpdate resumed after timeScale restored");
+        if (ts_fixed) {
+            expect(ts_fixed->in_fixed, "paused WaitForFixedUpdate resumed inside FixedUpdate");
+            expect(ts_fixed->time >= 0.10 - 1e-6 && ts_fixed->frame >= 9,
+                   "WaitForFixedUpdate stayed paused while timeScale == 0");
+        }
+        expect(ts_wfs != nullptr, "WaitForSeconds resumed after timeScale restored");
+        if (ts_wfs) {
+            expect(ts_wfs->time >= 0.13 - 1e-6 && ts_wfs->time <= 0.14 + 1e-6,
+                   "WaitForSeconds(0.03f) stayed paused at timeScale==0 and resumed at t >= 0.13 (t=0.14)");
+        }
+    }
+
+    // 4. Nested IEnumerator and yield return Coroutine (child)
+    {
+        expect(find_log("nested:outer0") != nullptr && find_log("nested:inner0") != nullptr &&
+                   find_log("nested:inner1") != nullptr && find_log("nested:outer_after_inner") != nullptr &&
+                   find_log("nested:child_done") != nullptr && find_log("nested:outer_after_child") != nullptr,
+               "nested IEnumerator and yield return Coroutine both ran to completion");
+        const StepLog* child_done = find_log("nested:child_done");
+        const StepLog* outer_after = find_log("nested:outer_after_child");
+        if (child_done && outer_after) {
+            expect(outer_after->time >= child_done->time - 1e-6,
+                   "outer coroutine resumed only after child coroutine completed");
+        }
+    }
+
+    // 5. StopCoroutine (handle, enumerator, name, cross-owner isolation) & StopAllCoroutines (sibling isolation)
+    {
+        // Started before frame 0 (step 0 -> tick 1), ticked at frame 0 (tick 2), stopped in frame 1 Update -> must stay at 2!
+        expect_eq(g_stop_ptr_ticks, 2, "StopCoroutine(Coroutine) stops the coroutine (and wrong owner does not)");
+        expect_eq(g_stop_enum_ticks, 2, "StopCoroutine(IEnumerator) stops the coroutine");
+        expect(g_named_coro_ran_step0 && g_named_coro_ticks == 2,
+               "StartCoroutine(string) + StopCoroutine(string) stops the named coroutine");
+        // Unnamed coroutine on owner_a kept running past frame 1's StopCoroutine(string), then stopped by StopAllCoroutines at frame 4!
+        // Ticks: sync (1) + frames 0,1,2,3 (4) = 5; stopped in frame 4 Update before frame 4's coro pass.
+        expect_eq(g_unnamed_coro_ticks, 5,
+                  "StopCoroutine(string) leaves unnamed coroutines running until StopAllCoroutines");
+        expect_eq(g_stop_all_a_ticks, 1, "StopAllCoroutines stops newly started coroutine on owner_a after sync step");
+        // Sibling owner_b on the SAME GameObject ran all 14 frames + sync step = 15 ticks.
+        expect_eq(g_stop_all_b_ticks, 15,
+                  "StopAllCoroutines on one MonoBehaviour does not stop sibling MonoBehaviour's coroutines");
+    }
+
+    // 6. Invoke / InvokeRepeating / CancelInvoke / IsInvoking
+    {
+        expect(g_is_invoking_oneshot_before, "IsInvoking(owner, 'OneShot') true while pending");
+        expect(!g_is_invoking_other_before, "IsInvoking(owner, 'NonExistent') false");
+        expect(!g_is_invoking_oneshot_after, "IsInvoking(owner, 'OneShot') false after firing");
+        expect_eq(g_oneshot_times.size(), size_t(1), "OneShot Invoke fired exactly once");
+        if (!g_oneshot_times.empty())
+            expect_near(g_oneshot_times[0], 0.04, 1e-6, "OneShot Invoke(0.04f) fired at t=0.04");
+
+        expect(g_is_invoking_repeater_before_cancel, "IsInvoking(owner, 'Repeater') true before CancelInvoke");
+        expect(!g_is_invoking_repeater_after_cancel, "IsInvoking(owner, 'Repeater') false after CancelInvoke");
+        expect_eq(g_repeater_times.size(), size_t(3), "InvokeRepeating fired 3 times before CancelInvoke");
+        if (g_repeater_times.size() == 3) {
+            expect_near(g_repeater_times[0], 0.02, 1e-6, "InvokeRepeating 1st fire at t=0.02");
+            expect_near(g_repeater_times[1], 0.06, 1e-6, "InvokeRepeating 2nd fire at t=0.06");
+            expect_near(g_repeater_times[2], 0.10, 1e-6, "InvokeRepeating 3rd fire at t=0.10");
+        }
+
+        expect_eq(g_cancel_specific_a_count, 0, "CancelInvoke(owner, 'CancelTargetA') suppressed A");
+        expect_eq(g_cancel_specific_b_count, 1, "CancelInvoke(owner, 'CancelTargetA') left B running");
+        expect_eq(g_batch_first_count, 1, "BatchFirst ran");
+        expect_eq(g_batch_second_count, 0, "CancelInvoke inside same-frame Invoke batch prevented BatchSecond");
+
+        // Unity contract: Invoke fires on disabled MonoBehaviour and inactive GameObject.
+        expect_eq(g_invoke_dis_count, 1, "Invoke still fires when MonoBehaviour.enabled == false");
+        expect_eq(g_invoke_off_count, 1, "Invoke still fires when GameObject.activeSelf == false");
+    }
+
+    // 7. Teardown of disabled, deactivated, and destroyed owners
+    {
+        // Disabled MonoBehaviour on active GameObject keeps running coroutines AND allows StartCoroutine!
+        expect_eq(g_disabled_mb_coro_ticks, 15,
+                  "disabling a MonoBehaviour (enabled=false) does NOT stop running coroutines");
+        expect(g_disabled_mb_start_ran_step0 && g_disabled_mb_start_ticks == 15,
+               "StartCoroutine on disabled MonoBehaviour (active GameObject) runs normally");
+
+        // Deactivating GameObject stops coroutines immediately, even if reactivated same frame!
+        expect_eq(g_deact_go_coro_ticks, 1,
+                  "SetActive(false) stops coroutines immediately even when SetActive(true) follows same frame");
+
+        // DestroyImmediate(mb) stops both coroutines and invokes immediately.
+        expect_eq(g_destroyed_mb_coro_ticks, 2, "DestroyImmediate(MonoBehaviour) stops its coroutines");
+        expect(!g_is_invoking_after_destroy && g_invoke_destroyed_mb_count == 0,
+               "DestroyImmediate(MonoBehaviour) cancels its pending Invokes");
+
+        // DestroyImmediate(go) stops coroutines and invokes on attached scripts.
+        expect_eq(g_destroyed_go_coro_ticks, 2, "DestroyImmediate(GameObject) stops its scripts' coroutines");
+        expect_eq(g_invoke_destroyed_go_count, 0, "DestroyImmediate(GameObject) cancels its scripts' pending Invokes");
+
+        // Deferred Destroy(go): coroutine ticks at frame 1 (before end-of-frame destroy), then stops for frames 2..13!
+        expect_eq(g_deferred_go_coro_ticks, 3,
+                  "deferred Object.Destroy(GameObject) runs through current frame then stops coroutines");
+    }
+
+    return radical::test::summary("coroutines");
+}
