@@ -113,6 +113,8 @@ public:
     // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
     // False for scene objects, runtime-created objects, and Instantiate clones.
     bool persistent_asset = false;
+    // True for objects loaded from a scene file (levelN).
+    bool from_scene_file = false;
     // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
     bool destroying = false;
     // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
@@ -124,6 +126,8 @@ public:
     uint32_t creation = 0;
     uint32_t slot = 0;
     uint32_t class_index = 0;
+    // Set once assets::finish() has registered this object's persistent id and metadata (lives in tail padding before managed_class).
+    bool asset_finished = false;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     // Atomic: written under managed.cpp's bind lock and read lock-free.
     std::atomic<Il2CppClass*> managed_class{nullptr};

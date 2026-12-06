@@ -34,7 +34,71 @@ std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
 uint32_t g_next_creation = 0;
-int32_t g_next_recycled_id = -0x40000000;
+constexpr int32_t kRecycledIdBase = -0x40000000;
+int32_t g_next_recycled_id = kRecycledIdBase;
+
+// Sparse 2-level paged array for monotonic dense instance IDs (positive even persistent IDs from
+// assets::finish() and negative recycled IDs from g_next_recycled_id). Empty 8 KiB pages are freed
+// immediately when their last occupant is destroyed, so repeated scene reloads never accumulate dead slots.
+struct PagedObjectTable {
+    static constexpr size_t kPageShift = 10;
+    static constexpr size_t kPageSize = size_t(1) << kPageShift;
+    static constexpr size_t kPageMask = kPageSize - 1;
+    struct Page {
+        uint16_t live = 0;
+        Object* entries[kPageSize] = {};
+    };
+    std::vector<std::unique_ptr<Page>> pages;
+    size_t live_count = 0;
+    size_t page_count = 0;
+
+    Object* find(size_t idx) const {
+        const size_t p = idx >> kPageShift;
+        if (p >= pages.size() || !pages[p]) return nullptr;
+        return pages[p]->entries[idx & kPageMask];
+    }
+    bool can_hold(size_t idx) const {
+        const size_t p = idx >> kPageShift;
+        // Reject sparse/arbitrary test IDs far past the active frontier so they fall back to g_moved.
+        return p <= pages.size() + 64;
+    }
+    void insert(size_t idx, Object* o) {
+        const size_t p = idx >> kPageShift;
+        const size_t off = idx & kPageMask;
+        if (p >= pages.size()) pages.resize(p + 1);
+        if (!pages[p]) {
+            pages[p] = std::make_unique<Page>();
+            page_count++;
+        }
+        Object*& slot_ref = pages[p]->entries[off];
+        if (!slot_ref) {
+            pages[p]->live++;
+            live_count++;
+        }
+        slot_ref = o;
+    }
+    bool erase(size_t idx, Object* o) {
+        const size_t p = idx >> kPageShift;
+        if (p >= pages.size() || !pages[p]) return false;
+        const size_t off = idx & kPageMask;
+        if (pages[p]->entries[off] != o) return false;
+        pages[p]->entries[off] = nullptr;
+        live_count--;
+        if (--pages[p]->live == 0) {
+            pages[p].reset();
+            page_count--;
+            while (!pages.empty() && !pages.back()) pages.pop_back();
+        }
+        return true;
+    }
+    void add_memory(HeapBytes& h) const {
+        h.add(pages.capacity() * sizeof(std::unique_ptr<Page>));
+        h.add_repeated(page_count, sizeof(Page));
+    }
+};
+
+PagedObjectTable g_persistent_pages;  // id > 0 && (id & 1) == 0 -> idx = (id >> 1) - 1
+PagedObjectTable g_recycled_pages;    // id <= kRecycledIdBase    -> idx = kRecycledIdBase - id
 std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
@@ -130,14 +194,62 @@ std::atomic<uint64_t>& generation_of(ClassID id) {
     return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
 }
 
+bool persistent_id_index(int32_t id, size_t& idx) {
+    if (id <= 0 || (id & 1) != 0) return false;
+    idx = size_t(id >> 1) - 1;
+    return true;
+}
+
+bool recycled_id_index(int32_t id, size_t& idx) {
+    if (id > kRecycledIdBase) return false;
+    idx = size_t(int64_t(kRecycledIdBase) - int64_t(id));
+    return true;
+}
+
 // Under g_objects_mutex.
 Object* find_object_locked(int32_t instance_id) {
     if (instance_id < 0) {
-        size_t n = size_t(-int64_t(instance_id) - 1);
-        if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
+        size_t ridx = 0;
+        if (recycled_id_index(instance_id, ridx)) {
+            if (Object* o = g_recycled_pages.find(ridx)) return o;
+        } else {
+            size_t n = size_t(-int64_t(instance_id) - 1);
+            if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
+        }
+    } else {
+        size_t pidx = 0;
+        if (persistent_id_index(instance_id, pidx)) {
+            if (Object* o = g_persistent_pages.find(pidx)) return o;
+        }
     }
-    auto it = g_moved.find(instance_id);
-    return it == g_moved.end() ? nullptr : it->second;
+    if (!g_moved.empty()) {
+        auto it = g_moved.find(instance_id);
+        if (it != g_moved.end()) return it->second;
+    }
+    return nullptr;
+}
+
+void insert_moved_locked(int32_t id, Object* o) {
+    size_t idx = 0;
+    if (persistent_id_index(id, idx) && g_persistent_pages.can_hold(idx)) {
+        g_persistent_pages.insert(idx, o);
+        return;
+    }
+    if (recycled_id_index(id, idx) && g_recycled_pages.can_hold(idx)) {
+        g_recycled_pages.insert(idx, o);
+        return;
+    }
+    g_moved[id] = o;
+}
+
+void erase_moved_locked(int32_t id, Object* o) {
+    size_t idx = 0;
+    if (persistent_id_index(id, idx) && g_persistent_pages.erase(idx, o)) return;
+    if (recycled_id_index(id, idx) && g_recycled_pages.erase(idx, o)) return;
+    if (!g_moved.empty()) {
+        auto it = g_moved.find(id);
+        if (it != g_moved.end() && it->second == o) g_moved.erase(it);
+    }
 }
 
 }  // namespace
@@ -228,7 +340,7 @@ void Object::register_object() {
         ~Rollback() {
             if (committed) return;
             if (inserted_live) g_live.erase(self);
-            if (inserted_moved) g_moved.erase(self->instance_id);
+            if (inserted_moved) erase_moved_locked(self->instance_id, self);
             if (used_free) {
                 g_slots[self->slot] = nullptr;
                 g_free_slots.push_back(self->slot);  // capacity already held this element
@@ -259,7 +371,7 @@ void Object::register_object() {
         new_slot = uint32_t(g_slots.size());
         new_id = slot_id(new_slot);
         // If set_instance_id previously placed another object at this id, give this one a unique recycled id.
-        if (g_moved.count(new_id)) {
+        if (find_object_locked(new_id) != nullptr) {
             do {
                 new_id = g_next_recycled_id--;
             } while (find_object_locked(new_id) != nullptr);
@@ -278,7 +390,7 @@ void Object::register_object() {
         pushed_slot = true;
     }
     if (need_moved) {
-        g_moved.emplace(instance_id, this);
+        insert_moved_locked(instance_id, this);
         inserted_moved = true;
     }
     g_live.insert(this);
@@ -335,10 +447,7 @@ void Object::begin_destroy() {
             }
         }
         g_live_count--;
-        if (instance_id != slot_id(slot)) {
-            auto it = g_moved.find(instance_id);
-            if (it != g_moved.end() && it->second == this) g_moved.erase(it);
-        }
+        if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
         g_destroy_epoch.fetch_add(1, std::memory_order_release);
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
@@ -882,11 +991,13 @@ ObjectTableMemory object_table_memory() {
     m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
     m.live.add(g_live.slots.capacity() * sizeof(Object*));
     for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
-    // libstdc++'s unordered_map: one node per entry (next pointer and the pair; the hash of an
-    // int isn't cached) and one bucket array.
-    m.moved_count = g_moved.size();
-    m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
-    m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    m.moved_count = g_persistent_pages.live_count + g_recycled_pages.live_count + g_moved.size();
+    g_persistent_pages.add_memory(m.moved);
+    g_recycled_pages.add_memory(m.moved);
+    if (!g_moved.empty() || g_moved.bucket_count() > 0) {
+        m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
+        m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    }
     return m;
 }
 
@@ -908,12 +1019,9 @@ bool set_instance_id(Object* o, int32_t instance_id) {
               class_id_name(existing->class_id));
         return false;
     }
-    if (o->instance_id != slot_id(o->slot)) {
-        auto it = g_moved.find(o->instance_id);
-        if (it != g_moved.end() && it->second == o) g_moved.erase(it);
-    }
+    if (o->instance_id != slot_id(o->slot)) erase_moved_locked(o->instance_id, o);
     o->instance_id = instance_id;
-    if (instance_id != slot_id(o->slot)) g_moved[instance_id] = o;
+    if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
     return true;
 }
 

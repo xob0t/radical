@@ -522,6 +522,36 @@ int main() {
                "acquire_animation_curve() keeps a destroyed curve alive for its holder");
     }
 
+    // 11. Paged persistent & recycled instance ID tables: O(1) lookup, empty page reclamation, sparse fallback.
+    {
+        const ObjectTableMemory before = object_table_memory();
+        const int kCount = 2048;
+        std::vector<std::unique_ptr<Placeholder>> objs;
+        objs.reserve(kCount);
+        bool all_ok = true;
+        for (int i = 0; i < kCount; i++) {
+            auto p = std::make_unique<Placeholder>();
+            const int32_t pid = (i + 1) * 2;
+            if (!set_instance_id(p.get(), pid) || find_object(pid) != p.get()) all_ok = false;
+            objs.push_back(std::move(p));
+        }
+        expect(all_ok, "paged persistent IDs set and resolve for 2048 objects");
+        // Sparse ID far beyond active pages falls back to g_moved cleanly without giant allocations.
+        auto sparse = std::make_unique<Placeholder>();
+        const int32_t sparse_id = 200000000;
+        expect(set_instance_id(sparse.get(), sparse_id) && find_object(sparse_id) == sparse.get(),
+               "sparse positive even ID falls back to overflow map");
+        const ObjectTableMemory mid = object_table_memory();
+        expect(mid.moved.requested < 64 * 1024, "2048 paged persistent IDs + 1 sparse ID stay under 64 KiB");
+        sparse.reset();
+        objs.clear();
+        const ObjectTableMemory after = object_table_memory();
+        expect(find_object(2) == nullptr && find_object(sparse_id) == nullptr,
+               "destroyed persistent and sparse objects no longer resolve");
+        expect(after.moved_count == before.moved_count && after.moved.requested <= before.moved.requested + 256,
+               "empty persistent ID pages are reclaimed when their objects are destroyed");
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;
