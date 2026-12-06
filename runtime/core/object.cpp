@@ -898,10 +898,8 @@ void Component::unlink_component() {
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
         if (is_activity_observed_component(this)) notify_component_attach(this);
-        if (is_transform_component(this)) {
-            propagate_active_to_children(static_cast<Transform*>(this), false, false);
-            old_go->refresh_active_in_hierarchy(false);
-        }
+        // Transform::unlink_transform() already detached and propagated children before ~Transform() ran.
+        if (is_transform_component(this)) old_go->refresh_active_in_hierarchy(false);
     }
 }
 
@@ -925,7 +923,9 @@ void Transform::unlink_transform() {
     }
     if (game_object) game_object->refresh_active_in_hierarchy(false);
     for (Transform* child : detached) {
-        if (child && child->game_object) child->game_object->refresh_active_in_hierarchy(false);
+        if (!child) continue;
+        if (child->game_object) child->game_object->refresh_active_in_hierarchy(false);
+        else propagate_active_to_children(child, false, false);
     }
 }
 
@@ -1028,7 +1028,7 @@ Transform* GameObject::transform() const {
                : nullptr;
 }
 
-void GameObject::add_component(Component* c) {
+void GameObject::add_component(Component* c, bool refresh_active) {
     if (!c || c->game_object == this) return;
     GameObject* old_go = c->game_object;
     if (old_go) {
@@ -1041,7 +1041,7 @@ void GameObject::add_component(Component* c) {
         has_activity_observer_ = true;
         notify_component_attach(c);
     }
-    if (is_transform_component(c)) {
+    if (refresh_active && is_transform_component(c)) {
         if (old_go) old_go->refresh_active_in_hierarchy(false);
         refresh_active_in_hierarchy(true);
     }

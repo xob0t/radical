@@ -40,6 +40,10 @@ const ser::Field kBehaviourFields[] = {
 };
 const ser::FieldTable kBehaviourTable = {"Behaviour", kBehaviourFields, 2};
 
+// While load_scene() is loading a scene file, defer per-transform active_in_hierarchy walks for objects in
+// that file and run a single O(n) pass over the scene's roots once all transforms are wired.
+ser::SerializedFile* g_loading_scene_file = nullptr;
+
 // A component's GameObject attaches it (in m_Component order); loading it is enough.
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
     if (!game_object.null()) load(h.file, game_object);
@@ -65,7 +69,7 @@ Object* load_game_object(ser::ObjectHandle h) {
                   (long long)p.path_id);
             continue;
         }
-        go->add_component(c);
+        go->add_component(c, h.file != g_loading_scene_file);
     }
     if (go->components.empty() || !dynamic_cast<Transform*>(go->components[0]))
         RWARN("scene", "GameObject '%s': first component is not a Transform", go->name.c_str());
@@ -86,7 +90,7 @@ Object* load_transform(ser::ObjectHandle h) {
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -109,7 +113,7 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -352,6 +356,14 @@ const bool g_registered = (register_factory(ClassID::GameObject, load_game_objec
 
 }  // namespace
 
+void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
+    for (GameObject* go : game_objects) {
+        if (!go) continue;
+        Transform* tr = go->transform();
+        if (!tr || !tr->parent || !tr->parent->game_object) go->refresh_active_in_hierarchy(true);
+    }
+}
+
 bool load_scene(int index, LoadedScene& out) {
     out = LoadedScene();
     out.file = "level" + std::to_string(index);
@@ -369,10 +381,20 @@ bool load_scene(int index, LoadedScene& out) {
     // holding the larger arena in steady state.
     ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
     SceneLoadScope load_scope(f);
-    for (const ser::ObjectInfo& o : f->objects()) {
-        Object* obj = load(ser::ObjectHandle{f, &o});
-        if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+    {
+        ser::SerializedFile* prev_file = g_loading_scene_file;
+        g_loading_scene_file = f;
+        struct SceneFileGuard {
+            ser::SerializedFile* prev;
+            ~SceneFileGuard() { g_loading_scene_file = prev; }
+        } file_guard{prev_file};
+        for (const ser::ObjectInfo& o : f->objects()) {
+            Object* obj = load(ser::ObjectHandle{f, &o});
+            if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+        }
     }
+    // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
+    refresh_loaded_scene_active(out.game_objects);
     // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
     // (a Placeholder) only gets its game_object when that GameObject loads.
     std::unordered_set<Object*> seen_standalone;
