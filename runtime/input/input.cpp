@@ -6,7 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <deque>
+#include <unordered_map>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
@@ -78,9 +79,59 @@ const std::vector<KeyName>& key_names() {
     return names;
 }
 
-std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s;
+std::string_view to_lower_view(std::string_view s, char (&buf)[64], std::string& spill) {
+    if (s.size() <= sizeof buf) {
+        for (size_t i = 0; i < s.size(); i++) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            buf[i] = (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+        }
+        return std::string_view(buf, s.size());
+    }
+    spill.resize(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        spill[i] = (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+    }
+    return spill;
+}
+
+const std::unordered_map<std::string_view, int>& key_name_map() {
+    static const std::unordered_map<std::string_view, int> map = [] {
+        std::unordered_map<std::string_view, int> m;
+        const auto& names = key_names();
+        m.reserve(names.size() + 4);
+        m.emplace("left super", 311);
+        m.emplace("right super", 312);
+        for (const KeyName& k : names) m.emplace(std::string_view(k.key_name), k.code);
+        return m;
+    }();
+    return map;
+}
+
+const std::unordered_map<std::string_view, int>& enum_name_map() {
+    struct EnumMap {
+        std::deque<std::string> storage;
+        std::unordered_map<std::string_view, int> map;
+        EnumMap() {
+            const auto& names = key_names();
+            map.reserve(names.size() + 8);
+            map.emplace("leftcommand", 310);
+            map.emplace("leftapple", 310);
+            map.emplace("rightcommand", 309);
+            map.emplace("rightapple", 309);
+            for (const KeyName& k : names) {
+                std::string lo(k.enum_name);
+                for (char& c : lo) {
+                    const unsigned char uc = static_cast<unsigned char>(c);
+                    if (uc >= 'A' && uc <= 'Z') c = char(uc + ('a' - 'A'));
+                }
+                storage.push_back(std::move(lo));
+                map.emplace(std::string_view(storage.back()), k.code);
+            }
+        }
+    };
+    static const EnumMap m;
+    return m.map;
 }
 
 // --- state -----------------------------------------------------------------------------------
@@ -146,7 +197,8 @@ struct Axis {
     float raw = 0;     // GetAxisRaw
 };
 std::vector<Axis> g_axes;
-std::multimap<std::string, size_t> g_axis_index;
+std::deque<std::string> g_axis_names;  // pointer-stable keys for g_axis_index
+std::unordered_map<std::string_view, std::vector<size_t>> g_axis_index;
 bool g_inited = false;
 
 bool valid(int code) { return code > 0 && code < kKeys; }
@@ -220,22 +272,22 @@ void update_axes(float dt) {
 
 // --- names -----------------------------------------------------------------------------------
 
-int keycode_from_enum_name(const std::string& name) {
-    std::string n = lower(name);
-    if (n == "leftcommand" || n == "leftapple") return 310;
-    if (n == "rightcommand" || n == "rightapple") return 309;
-    for (const KeyName& k : key_names())
-        if (lower(k.enum_name) == n) return k.code;
-    return key::None;
+int keycode_from_enum_name(std::string_view name) {
+    char buf[64];
+    std::string spill;
+    const std::string_view n = to_lower_view(name, buf, spill);
+    const auto& map = enum_name_map();
+    auto it = map.find(n);
+    return it != map.end() ? it->second : key::None;
 }
 
-int keycode_from_key_name(const std::string& name) {
-    std::string n = lower(name);
-    if (n == "left super") return 311;
-    if (n == "right super") return 312;
-    for (const KeyName& k : key_names())
-        if (n == k.key_name) return k.code;
-    return key::None;
+int keycode_from_key_name(std::string_view name) {
+    char buf[64];
+    std::string spill;
+    const std::string_view n = to_lower_view(name, buf, spill);
+    const auto& map = key_name_map();
+    auto it = map.find(n);
+    return it != map.end() ? it->second : key::None;
 }
 
 std::string keycode_name(int code) {
@@ -398,7 +450,12 @@ void init() {
             a.alt_pos = axis_button(d.alt_positive_button, d.joy_num);
             a.alt_neg = axis_button(d.alt_negative_button, d.joy_num);
             if (d.type >= 0 && d.type < 3) kinds[d.type]++;
-            g_axis_index.emplace(d.name, g_axes.size());
+            auto it = g_axis_index.find(std::string_view(d.name));
+            if (it == g_axis_index.end()) {
+                g_axis_names.push_back(d.name);
+                it = g_axis_index.emplace(std::string_view(g_axis_names.back()), std::vector<size_t>{}).first;
+            }
+            it->second.push_back(g_axes.size());
             g_axes.push_back(a);
         }
         RLOG("input", "InputManager: %zu axes (%d key/button, %d mouse, %d joystick)", g_axes.size(), kinds[0],
@@ -560,43 +617,70 @@ bool multi_touch_enabled() { return g_multi_touch; }
 std::vector<std::string> joystick_names() { return g_joystick_names; }
 
 // "joystick <n> analog <a>" (n 1..16, a 0..27), the name InControl's Unity path reads each joystick axis by; the
-// axis number, or false.
-static bool joystick_axis_name(const std::string& name, int& number, int& axis) {
+// axis number, or false. Rejects leading zeros ("01") and signs ("+1").
+static bool parse_canonical_uint(std::string_view s, size_t& pos, unsigned& out) {
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+    if (s[pos] == '0') {
+        pos++;
+        if (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') return false;
+        out = 0;
+        return true;
+    }
+    unsigned v = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        if (v > 1000u) return false;
+        v = v * 10u + unsigned(s[pos] - '0');
+        pos++;
+    }
+    out = v;
+    return true;
+}
+
+static bool joystick_axis_name(std::string_view name, int& number, int& axis) {
+    constexpr std::string_view kPrefix = "joystick ";
+    constexpr std::string_view kMid = " analog ";
+    if (name.size() < kPrefix.size() + kMid.size() + 2) return false;
+    if (name.substr(0, kPrefix.size()) != kPrefix) return false;
+    size_t pos = kPrefix.size();
     unsigned n = 0, a = 0;
-    int used = 0;
-    if (std::sscanf(name.c_str(), "joystick %u analog %u%n", &n, &a, &used) != 2 || size_t(used) != name.size())
-        return false;
-    if (n < 1 || n > unsigned(kMaxJoysticks) || a >= unsigned(kJoystickAxes)) return false;
-    if (name != "joystick " + std::to_string(n) + " analog " + std::to_string(a)) return false;  // no "01", no "+1"
+    if (!parse_canonical_uint(name, pos, n)) return false;
+    if (n < 1 || n > unsigned(kMaxJoysticks)) return false;
+    if (pos + kMid.size() > name.size() || name.substr(pos, kMid.size()) != kMid) return false;
+    pos += kMid.size();
+    if (!parse_canonical_uint(name, pos, a) || pos != name.size()) return false;
+    if (a >= unsigned(kJoystickAxes)) return false;
     number = int(n);
     axis = int(a);
     return true;
 }
 
-float get_axis(const std::string& name, bool raw, bool* found) {
-    auto range = g_axis_index.equal_range(name);
-    if (found) *found = range.first != range.second;
+float get_axis(std::string_view name, bool raw, bool* found) {
+    auto it = g_axis_index.find(name);
+    if (found) *found = it != g_axis_index.end();
     int number = 0, axis = 0;
-    if (range.first == range.second && joystick_axis_name(name, number, axis)) {
-        // Not in the game's InputManager (Unity throws there): Radical answers the device's axis as it is, so a
-        // reader of every axis (T2D's recovered InControl, xob0t/t2d-radical: recovered/incontrol/Pad.cs) gets the ones past those
-        // the InputManager names, such as an XInput pad's separate triggers on 8 and 9.
-        if (found) *found = true;
-        return g_cur.axes[number][axis];
+    if (it == g_axis_index.end()) {
+        if (joystick_axis_name(name, number, axis)) {
+            // Not in the game's InputManager (Unity throws there): Radical answers the device's axis as it is, so a
+            // reader of every axis gets the ones past those the InputManager names (e.g. separate triggers on 8 and 9).
+            if (found) *found = true;
+            return g_cur.axes[number][axis];
+        }
+        return 0.0f;
     }
     float best = 0;
-    for (auto it = range.first; it != range.second; ++it) {
-        float v = raw ? g_axes[it->second].raw : g_axes[it->second].value;
+    for (size_t idx : it->second) {
+        float v = raw ? g_axes[idx].raw : g_axes[idx].value;
         if (std::fabs(v) > std::fabs(best)) best = v;
     }
     return best;
 }
 
-bool get_button(const std::string& name, int which, bool* found) {
-    auto range = g_axis_index.equal_range(name);
-    if (found) *found = range.first != range.second;
-    for (auto it = range.first; it != range.second; ++it) {
-        const Axis& a = g_axes[it->second];
+bool get_button(std::string_view name, int which, bool* found) {
+    auto it = g_axis_index.find(name);
+    if (found) *found = it != g_axis_index.end();
+    if (it == g_axis_index.end()) return false;
+    for (size_t idx : it->second) {
+        const Axis& a = g_axes[idx];
         for (int code : {a.pos, a.alt_pos}) {
             if (!valid(code)) continue;
             if (which == 0 ? get_key(code) : which == 1 ? get_key_down(code) : get_key_up(code)) return true;
