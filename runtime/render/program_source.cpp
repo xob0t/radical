@@ -319,14 +319,23 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram&
     // A cached program the device rejects is compiled again, once.
     for (int attempt = 0; attempt < 2; attempt++) {
         gfx::gxm::CompileResult r;
-        if (!gfx::gxm::compile(key.stage, vertex ? program.vertex : program.fragment, defines, r, attempt > 0)) {
+        const std::string& src = vertex ? program.vertex : program.fragment;
+        if (!gfx::gxm::compile(key.stage, src, defines, r, attempt > 0)) {
             RERROR("shader", "%s pass %d %s program (%s): Cg to GXP failed: %s", key.shader.c_str(), key.pass,
                    vertex ? "vertex" : "fragment", origin.c_str(), r.log.c_str());
             return nullptr;
         }
-        RLOG("shader", "%s pass %d %s program (%s): %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(),
-             key.pass, vertex ? "vertex" : "fragment", origin.c_str(), r.gxp.size(),
-             r.from_cache ? "from the cache" : "compiled", r.seconds * 1000, list.empty() ? "none" : list.c_str());
+        if (!r.from_cache) {
+            const uint64_t ckey = gfx::gxm::cache_key(key.stage, src, defines);
+            RWARN("shader", "shader cache miss (%016llx): %s pass %d %s (%s) compiled at run time in %.1f ms (defines: %s)",
+                  (unsigned long long)ckey, key.shader.c_str(), key.pass, vertex ? "vertex" : "fragment", origin.c_str(),
+                  r.seconds * 1000, list.empty() ? "none" : list.c_str());
+        } else {
+            RLOG("shader", "%s pass %d %s program (%s): %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(),
+                 key.pass, vertex ? "vertex" : "fragment", origin.c_str(), r.gxp.size(),
+                 r.from_precompiled ? "from pre-compiled cache" : "from runtime cache", r.seconds * 1000,
+                 list.empty() ? "none" : list.c_str());
+        }
         if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
         if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
         if (!r.from_cache) return nullptr;

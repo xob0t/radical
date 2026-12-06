@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gfx/device.h"
+#include "gfx/gxm/shader_cache.h"
 
 namespace radical::gfx::gxm {
 
@@ -100,21 +101,37 @@ struct CompileResult {
     std::vector<uint8_t> gxp;
     std::string log;  // the compiler's diagnostics, or why nothing was compiled
     bool from_cache = false;
+    bool from_precompiled = false;
     double seconds = 0;  // compile (or cache read) time
+};
+struct ShaderCacheStats {
+    uint64_t precompiled_hits = 0;
+    uint64_t runtime_cache_hits = 0;
+    uint64_t runtime_compiles = 0;
+    uint64_t misses = 0;
+    bool compiler_loaded = false;
 };
 // Loads the compiler module once. False (with a reason) if it can't be loaded.
 bool compiler_available(std::string* why = nullptr);
-// Sets the cache folder (default ux0:data/radical/shader-cache). Created on first write.
+// True if libshacccg.suprx has already been loaded (does NOT load it).
+bool compiler_loaded();
+// Sets the writable runtime cache folder (default ux0:data/radical/shader-cache). Created on first write.
 void set_cache_dir(const std::string& dir);
+// Sets the read-only pre-compiled GXP cache path shipped in the VPK (either a single RGXP pack file
+// such as app0:shader-cache.bin or a directory of <key>.gxp files such as app0:shader-cache).
+// Checked before the writable runtime cache; empty disables pre-compiled lookup.
+void set_precompiled_cache_dir(const std::string& dir);
+// Releases any in-memory buffer of the pre-compiled RGXP pack (keeping its small key index so later
+// lookups still hit via a single pread). Called at frame 0 end to return startup buffer memory.
+void release_precompiled_cache_buffer();
+// Counters of pre-compiled hits, runtime cache hits, runtime compiles, and compiler module load state.
+ShaderCacheStats shader_cache_stats();
 // Compiles Cg source for the vertex or fragment profile with "NAME" or "NAME=VALUE" defines.
-// `recompile` skips and deletes the cache entry: for a cached program the device rejected.
+// `recompile` skips pre-compiled and runtime cache entries (deleting the runtime entry): for a cached program the
+// device rejected.
 bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out,
              bool recompile = false);
-// The cache file compile() reads and writes for these inputs (for tests).
+// The writable cache file compile() reads and writes for these inputs (for tests).
 std::string cache_path(Stage stage, const std::string& source, const std::vector<std::string>& defines);
-// Checks a GXP blob before GXM sees it: the magic, the header's size against the blob, and that
-// every section the header points at (parameters and their names, varyings, code, literals,
-// constant buffers, containers, samplers) lies inside it. False with a reason if not.
-bool validate_gxp(const uint8_t* data, size_t size, std::string* why = nullptr);
 
 }  // namespace radical::gfx::gxm

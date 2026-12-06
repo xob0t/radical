@@ -1,0 +1,166 @@
+// Unit tests for the GXP shader cache format (RGXC wrap/unwrap, identity handling, validate_gxp)
+// and AOT compile-job bundle encoding/decoding (RCGJ).
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gfx/gxm/shader_cache.h"
+#include "render/program_source.h"
+
+namespace {
+
+using namespace radical::gfx;
+using namespace radical::gfx::gxm;
+
+int g_passed = 0, g_failed = 0;
+
+void expect(bool ok, const char* what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::fprintf(stderr, "FAIL: %s\n", what);
+    }
+}
+
+// Builds a minimal syntactically valid 156-byte GXP blob that passes validate_gxp().
+std::vector<uint8_t> minimal_valid_gxp() {
+    std::vector<uint8_t> gxp(156, 0);
+    std::memcpy(gxp.data(), "GXP\0", 4);
+    const uint32_t size = uint32_t(gxp.size());
+    std::memcpy(gxp.data() + 8, &size, 4);
+    return gxp;
+}
+
+void test_options_and_keys() {
+    expect(compile_options_text() == radical::render::kCgCompileOptions,
+           "compile_options_text matches render::kCgCompileOptions");
+
+    const uint64_t k_vs = cache_key(Stage::Vertex, kClearVertexCg, {});
+    const uint64_t k_fs = cache_key(Stage::Fragment, kClearVertexCg, {});
+    const uint64_t k_def = cache_key(Stage::Vertex, kClearVertexCg, {"FOO"});
+    const uint64_t k_same = cache_key(Stage::Vertex, kClearVertexCg, {});
+    expect(k_vs == k_same, "cache_key is deterministic");
+    expect(k_vs != k_fs, "cache_key distinguishes vertex vs fragment");
+    expect(k_vs != k_def, "cache_key includes defines");
+    expect(cache_filename(k_vs).size() == 20 && cache_filename(k_vs).substr(16) == ".gxp",
+           "cache_filename formats 16-hex + .gxp");
+}
+
+void test_wrap_unwrap_and_identity() {
+    const std::vector<uint8_t> gxp = minimal_valid_gxp();
+    const uint64_t key = cache_key(Stage::Vertex, kClearVertexCg, {});
+    const std::string id_build = "ur0:data/libshacccg.suprx size=1234 mtime=2026-01-01 00:00:00.000000";
+    const std::string id_console = "ur0:data/libshacccg.suprx size=1234 mtime=2025-05-05 12:34:56.000000";
+    const std::vector<uint8_t> entry = wrap_entry(key, id_build, gxp);
+
+    std::vector<uint8_t> out;
+    std::string why;
+    expect(unwrap_entry(entry, key, id_build, /*check_identity=*/true, out, why) && out == gxp,
+           "runtime cache entry passes with matching compiler identity");
+    expect(!unwrap_entry(entry, key, id_console, /*check_identity=*/true, out, why),
+           "runtime cache entry rejects differing compiler identity");
+    expect(unwrap_entry(entry, key, id_console, /*check_identity=*/false, out, why) && out == gxp,
+           "pre-compiled VPK entry accepts differing mtime while verifying magic/schema/key/checksum/GXP");
+
+    // Key mismatch must still be rejected even when check_identity is false.
+    expect(!unwrap_entry(entry, key ^ 1, id_console, /*check_identity=*/false, out, why),
+           "pre-compiled entry still rejects mismatched key");
+
+    // Bit flip in GXP payload must fail checksum.
+    std::vector<uint8_t> bad = entry;
+    bad.back() ^= 0x55;
+    expect(!unwrap_entry(bad, key, id_build, /*check_identity=*/false, out, why),
+           "corrupted GXP payload fails checksum");
+
+    // Corrupt GXP header (invalid magic inside payload) fails validate_gxp even with valid RGXC checksum.
+    std::vector<uint8_t> bad_gxp = gxp;
+    bad_gxp[0] = 'X';
+    const std::vector<uint8_t> bad_entry = wrap_entry(key, id_build, bad_gxp);
+    expect(!unwrap_entry(bad_entry, key, id_build, /*check_identity=*/false, out, why),
+           "invalid GXP blob fails validate_gxp");
+}
+
+void test_cg_jobs_roundtrip() {
+    std::vector<CgCompileJob> jobs;
+    {
+        CgCompileJob j;
+        j.stage = Stage::Vertex;
+        j.label = "Sprites/Default pass 0 vs";
+        j.source = kClearVertexCg;
+        j.defines = {"PIXELSNAP_ON", "HAS__Color"};
+        j.key = cache_key(j.stage, j.source, j.defines);
+        jobs.push_back(std::move(j));
+    }
+    {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<gxm-clear> fragment";
+        j.source = kClearFragmentCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        jobs.push_back(std::move(j));
+    }
+    const std::vector<uint8_t> encoded = encode_cg_jobs(jobs);
+    std::vector<CgCompileJob> decoded;
+    std::string why;
+    expect(decode_cg_jobs(encoded.data(), encoded.size(), decoded, why), "decode_cg_jobs succeeds");
+    expect(decoded.size() == jobs.size(), "decoded job count matches");
+    if (decoded.size() == jobs.size()) {
+        for (size_t i = 0; i < jobs.size(); i++) {
+            expect(decoded[i].key == jobs[i].key && decoded[i].stage == jobs[i].stage &&
+                       decoded[i].label == jobs[i].label && decoded[i].source == jobs[i].source &&
+                       decoded[i].defines == jobs[i].defines,
+                   "decoded job matches encoded fields exactly");
+        }
+    }
+    expect(!decode_cg_jobs(encoded.data(), encoded.size() - 1, decoded, why), "truncated RCGJ bundle is rejected");
+    std::vector<uint8_t> bad_magic = encoded;
+    bad_magic[0] = 'X';
+    expect(!decode_cg_jobs(bad_magic.data(), bad_magic.size(), decoded, why), "bad RCGJ magic is rejected");
+}
+
+void test_cache_pack_roundtrip() {
+    const std::vector<uint8_t> gxp = minimal_valid_gxp();
+    const uint64_t k1 = cache_key(Stage::Vertex, kClearVertexCg, {});
+    const uint64_t k2 = cache_key(Stage::Fragment, kClearFragmentCg, {});
+    const std::vector<uint8_t> e1 = wrap_entry(k1, "vita3k", gxp);
+    const std::vector<uint8_t> e2 = wrap_entry(k2, "vita3k", gxp);
+    // Pass out of key order to verify encode_cache_pack sorts by key.
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> items;
+    if (k1 < k2) {
+        items.push_back({k2, e2});
+        items.push_back({k1, e1});
+    } else {
+        items.push_back({k1, e1});
+        items.push_back({k2, e2});
+    }
+    const std::vector<uint8_t> pack = encode_cache_pack(items);
+    std::vector<CachePackEntry> index;
+    std::string why;
+    expect(parse_cache_pack_index(pack.data(), pack.size(), pack.size(), index, why), "parse_cache_pack_index succeeds");
+    expect(index.size() == 2, "cache pack index has 2 entries");
+    const CachePackEntry* f1 = find_in_cache_pack(index, k1);
+    const CachePackEntry* f2 = find_in_cache_pack(index, k2);
+    expect(f1 != nullptr && f2 != nullptr && find_in_cache_pack(index, k1 ^ 1) == nullptr,
+           "find_in_cache_pack locates present keys and rejects missing keys");
+    if (f1 && f2) {
+        std::vector<uint8_t> slice(pack.begin() + ptrdiff_t(f1->offset),
+                                   pack.begin() + ptrdiff_t(f1->offset + f1->size));
+        std::vector<uint8_t> out;
+        expect(unwrap_entry(slice, k1, "other", /*check_identity=*/false, out, why) && out == gxp,
+               "unwrapping a slice from RGXP cache pack succeeds");
+    }
+    expect(!parse_cache_pack_index(pack.data(), 10, pack.size(), index, why), "truncated RGXP header rejected");
+}
+
+}  // namespace
+
+int main() {
+    test_options_and_keys();
+    test_wrap_unwrap_and_identity();
+    test_cg_jobs_roundtrip();
+    test_cache_pack_roundtrip();
+    std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}
