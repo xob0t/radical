@@ -130,19 +130,29 @@ size_t g_used = kBlockSize;
 
 uint8_t* alloc_thunk() {
     if (g_used + kThunkSize > kBlockSize) {
-        void* mem = ::mmap(nullptr, kBlockSize, PROT_READ | PROT_WRITE | PROT_EXEC,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mem = ::mmap(nullptr, kBlockSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) {
             RERROR("stubs", "mmap failed: %d (%s)", errno, std::strerror(errno));
             return nullptr;
         }
+        std::memset(mem, 0xcc, kBlockSize);
         g_block = static_cast<uint8_t*>(mem);
         g_used = 0;
+    } else if (::mprotect(g_block, kBlockSize, PROT_READ | PROT_WRITE) != 0) {
+        RERROR("stubs", "mprotect RW failed: %d (%s)", errno, std::strerror(errno));
+        return nullptr;
     }
     uint8_t* p = g_block + g_used;
     g_used += kThunkSize;
-    std::memset(p, 0xcc, kThunkSize);
     return p;
+}
+
+bool seal_thunk_block() {
+    if (::mprotect(g_block, kBlockSize, PROT_READ | PROT_EXEC) != 0) {
+        RERROR("stubs", "mprotect RX failed: %d (%s)", errno, std::strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 uint8_t* emit_mov_imm64(uint8_t* p, uint8_t rex, uint8_t opcode, uint64_t value) {
@@ -164,6 +174,7 @@ void* make_stub_thunk(size_t index) {
     p = emit_mov_imm64(p, 0x48, 0xb8, reinterpret_cast<uintptr_t>(&radical_stub_entry));  // movabs entry, %rax
     *p++ = 0xff;
     *p++ = 0xe0;  // jmp *%rax
+    if (!seal_thunk_block()) return nullptr;
     return start;
 }
 
@@ -176,6 +187,7 @@ void* make_counting_thunk(size_t index, void* target) {
     p = emit_mov_imm64(p, 0x48, 0xb8, reinterpret_cast<uintptr_t>(&radical_counting_entry));  // movabs entry, %rax
     *p++ = 0xff;
     *p++ = 0xe0;  // jmp *%rax
+    if (!seal_thunk_block()) return nullptr;
     return start;
 }
 

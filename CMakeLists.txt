@@ -5,6 +5,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(RADICAL_LINUX_X64 FALSE)
+if(NOT WIN32 AND NOT VITA)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(RADICAL_LINUX_X64 TRUE)
+  else()
+    message(FATAL_ERROR
+      "Unsupported target platform: system='${CMAKE_SYSTEM_NAME}' processor='${CMAKE_SYSTEM_PROCESSOR}'. "
+      "Radical supports Windows x64, PS Vita (vitasdk), and Linux x86_64.")
+  endif()
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
@@ -59,7 +70,7 @@ elseif(VITA)
   # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
   target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/core/trophy_vita.cpp
                  runtime/scripting/stubs_arm.cpp runtime/scripting/stubs_arm.S)
-elseif(UNIX)
+elseif(RADICAL_LINUX_X64)
   # Linux x86-64: POSIX platform layer, PC trophy stub, and System V AMD64 icall thunks.
   target_sources(radical_runtime PRIVATE runtime/core/platform_posix.cpp runtime/core/trophy_win32.cpp
                  runtime/scripting/stubs_sysv_x64.cpp)
@@ -67,7 +78,7 @@ endif()
 target_include_directories(radical_runtime PUBLIC runtime)
 if(WIN32)
   target_link_libraries(radical_runtime PUBLIC psapi)  # GetProcessMemoryInfo (player/stats)
-elseif(UNIX AND NOT VITA)
+elseif(RADICAL_LINUX_X64)
   target_link_libraries(radical_runtime PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -104,7 +115,7 @@ target_include_directories(radical_probes PRIVATE runtime)
 target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radical_xxhash)
 target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
-if(WIN32 OR (UNIX AND NOT VITA))
+if(WIN32 OR RADICAL_LINUX_X64)
   # Stamp a SHA-256 digest of the shader-pipeline sources into radical (--shader-sources-digest) so
   # tools/recovered/precompile_shaders.py can verify exe freshness directly instead of comparing file mtimes.
   # Must match tools/recovered/precompile_shaders.py:SHADER_SOURCE_FILES and shader_sources_digest().
@@ -117,7 +128,7 @@ if(WIN32 OR (UNIX AND NOT VITA))
     "runtime/render/program_source.cpp"
     "runtime/render/shader.h"
     "runtime/render/shader.cpp"
-    "hosts/pc/main.cpp"
+    "hosts/common/host_common.cpp"
   )
   set(_radical_shader_digest_input "")
   foreach(_rel IN LISTS _radical_shader_sources)
@@ -141,13 +152,13 @@ if(WIN32 OR (UNIX AND NOT VITA))
 
   # The PC/Linux host: runs the game's own GameAssembly.dll (Windows) or GameAssembly.so (Linux).
   if(WIN32)
-    add_executable(radical hosts/pc/main.cpp)
-    target_include_directories(radical PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    add_executable(radical hosts/pc/main.cpp hosts/common/host_common.cpp)
+    target_include_directories(radical PRIVATE hosts "${CMAKE_BINARY_DIR}/generated")
     target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
     target_link_options(radical PRIVATE -static -municode)
   else()
-    add_executable(radical hosts/linux/main.cpp)
-    target_include_directories(radical PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    add_executable(radical hosts/linux/main.cpp hosts/common/host_common.cpp)
+    target_include_directories(radical PRIVATE hosts "${CMAKE_BINARY_DIR}/generated")
     target_link_libraries(radical PRIVATE radical_runtime radical_probes ${CMAKE_DL_LIBS})
   endif()
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -347,6 +358,8 @@ if(WIN32 OR (UNIX AND NOT VITA))
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
   radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
+  # Test-calls path canonicalization and sandbox boundary checks.
+  radical_add_test(test_calls SOURCES tests/player/test_calls_test.cpp RUNTIME BUILD_DIR)
   # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.
   radical_add_test(hidden_pacing SOURCES tests/player/hidden_pacing_test.cpp RUNTIME BUILD_DIR)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.

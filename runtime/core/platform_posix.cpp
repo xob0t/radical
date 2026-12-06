@@ -22,9 +22,49 @@ double monotonic_raw() {
     return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
 }
 
+bool read_initial_process_age_ms(double& out_ms) {
+#ifdef CLOCK_BOOTTIME
+    const long ticks_per_sec = ::sysconf(_SC_CLK_TCK);
+    if (ticks_per_sec <= 0) return false;
+    std::FILE* f = std::fopen("/proc/self/stat", "rb");
+    if (!f) return false;
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    // Field 2 is "(comm)" and may contain spaces or ')'; locate the last ')'.
+    const char* p = std::strrchr(buf, ')');
+    if (!p) return false;
+    p++;
+    // Skip fields 3..21 to reach field 22 (starttime in clock ticks since boot).
+    int field = 3;
+    while (*p && field < 22) {
+        while (*p == ' ') p++;
+        while (*p && *p != ' ') p++;
+        field++;
+    }
+    while (*p == ' ') p++;
+    if (field != 22 || *p < '0' || *p > '9') return false;
+    char* end = nullptr;
+    const unsigned long long start_ticks = std::strtoull(p, &end, 10);
+    if (end == p) return false;
+    struct timespec boot {};
+    if (clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return false;
+    const double boot_sec = double(boot.tv_sec) + double(boot.tv_nsec) * 1e-9;
+    const double start_sec = double(start_ticks) / double(ticks_per_sec);
+    out_ms = boot_sec >= start_sec ? (boot_sec - start_sec) * 1000.0 : 0.0;
+    return true;
+#else
+    (void)out_ms;
+    return false;
+#endif
+}
+
 struct Clock {
     double start = 0.0;
-    Clock() : start(monotonic_raw()) {}
+    double initial_age_ms = 0.0;
+    bool has_age = false;
+    Clock() : start(monotonic_raw()) { has_age = read_initial_process_age_ms(initial_age_ms); }
 };
 
 Clock& clock_state() {
@@ -48,7 +88,11 @@ bool parse_proc_status_kb(const char* line, const char* key, int64_t& out_bytes)
 
 double now() { return monotonic_raw() - clock_state().start; }
 
-double process_age_ms() { return now() * 1000.0; }
+double process_age_ms() {
+    const Clock& c = clock_state();
+    if (!c.has_age) return -1.0;
+    return c.initial_age_ms + now() * 1000.0;
+}
 
 void sleep_until(double deadline) {
     for (;;) {

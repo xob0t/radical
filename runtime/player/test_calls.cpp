@@ -1,6 +1,12 @@
 // TEST-ONLY harness: an opt-in allowlist of the game's own static methods at given frames; see test_calls.h.
 #include "player/test_calls.h"
 
+#if defined(_WIN32) || defined(__vita__)
+constexpr wchar_t kCanonicalSep = L'\\';
+#else
+constexpr wchar_t kCanonicalSep = L'/';
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -156,6 +162,12 @@ void run(const Call& c) {
     if (!ok) RWARN("test-calls", "line %d threw (see the managed exception above)", c.line);
 }
 
+#if defined(_WIN32) || defined(__vita__)
+constexpr wchar_t kCanonicalSep = L'\\';
+#else
+constexpr wchar_t kCanonicalSep = L'/';
+#endif
+
 #ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return std::wstring();
@@ -217,7 +229,8 @@ std::wstring canonical(const std::string& p) {
 }
 #else
 // POSIX paths (Linux): absolute "/...", case-sensitive, "." and ".." resolved lexically,
-// stored with '\' separators so path_inside's boundary check shares the same separator.
+// joined with '/'. Components containing '\' are rejected so a legal Linux filename containing
+// a backslash can never masquerade as a path separator.
 std::wstring canonical(const std::string& p) {
     if (p.empty() || p[0] != '/') return std::wstring();
     std::vector<std::string> parts;
@@ -235,13 +248,15 @@ std::wstring canonical(const std::string& p) {
     for (size_t i = 1; i <= p.size(); i++) {
         if (i == p.size() || p[i] == '/') {
             if (!flush()) return std::wstring();
+        } else if (p[i] == '\\') {
+            return std::wstring();
         } else {
             part += p[i];
         }
     }
-    std::wstring r = L"\\";
+    std::wstring r(1, kCanonicalSep);
     for (size_t i = 0; i < parts.size(); i++) {
-        if (i) r += L'\\';
+        if (i) r += kCanonicalSep;
         for (char c : parts[i]) r += wchar_t(uint8_t(c));
     }
     return r;
@@ -254,7 +269,7 @@ bool path_inside(const std::string& path, const std::string& dir) {
     std::wstring p = canonical(path), d = canonical(dir);
     if (p.empty() || d.empty()) return false;
     if (p == d) return true;
-    if (d.back() != L'\\') d += L'\\';
+    if (d.back() != kCanonicalSep) d += kCanonicalSep;
     return p.compare(0, d.size(), d) == 0;
 }
 

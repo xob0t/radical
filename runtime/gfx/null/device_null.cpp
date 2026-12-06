@@ -3,7 +3,6 @@
 // device() returns nullptr so callers that require a real GPU cleanly observe no device.
 #include "gfx/device.h"
 
-#include <cstdlib>
 #include <string>
 
 #include "core/log.h"
@@ -36,10 +35,6 @@ void* native_window() { return nullptr; }
 
 void set_window_hook(WindowHook) {}
 
-const char* window_mode() {
-    const char* env = std::getenv("RADICAL_WINDOW");
-    if (env && *env && std::string(env) == "hidden") return "hidden";
-    return "hidden";
-}
+const char* window_mode() { return "hidden"; }
 
 }  // namespace radical::gfx

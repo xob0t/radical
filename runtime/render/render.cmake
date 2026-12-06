@@ -118,7 +118,7 @@ elseif(VITA)
     runtime/gfx/gxm/shader_compiler.cpp
   )
   set(RADICAL_HAS_GPU TRUE)
-elseif(UNIX)
+elseif(RADICAL_LINUX_X64)
   target_sources(radical_runtime PRIVATE runtime/gfx/null/device_null.cpp)
   set(RADICAL_HAS_GPU FALSE)
 endif()
