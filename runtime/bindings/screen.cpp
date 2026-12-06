@@ -1,4 +1,5 @@
 // UnityEngine.Screen and UnityEngine.Cursor, over player/screen.
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "player/screen.h"
@@ -21,10 +22,6 @@ struct Resolution {
 static_assert(sizeof(Resolution) == 16, "UnityEngine.Resolution");
 
 Resolution to_unity(const screen::Resolution& r) { return {r.width, r.height, {r.numerator, r.denominator}}; }
-
-// BlittableArrayWrapper.UpdateFlags.
-constexpr int32_t kDataIsNativePointer = 2;
-constexpr int32_t kDataIsEmpty = 4;
 
 }  // namespace
 
@@ -65,7 +62,8 @@ RADICAL_ICALL("UnityEngine.Screen::get_resolutions_Injected(UnityEngine.Bindings
     for (const screen::Resolution& r : screen::resolutions()) modes.push_back(to_unity(r));
     ret->data = modes.empty() ? nullptr : modes.data();
     ret->size = int32_t(modes.size());
-    ret->update_flags = modes.empty() ? kDataIsEmpty : kDataIsNativePointer;
+    ret->update_flags =
+        modes.empty() ? bindings::BlittableUpdateFlags::kDataIsEmpty : bindings::BlittableUpdateFlags::kDataIsNativePointer;
 }
 
 // --- Cursor ------------------------------------------------------------------------------

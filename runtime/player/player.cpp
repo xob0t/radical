@@ -69,7 +69,7 @@ struct Messages {
     const MethodInfo* on_application_pause = nullptr;
 };
 
-std::map<Il2CppClass*, Messages> g_messages;
+std::unordered_map<Il2CppClass*, Messages> g_messages;
 
 const MethodInfo* find_message(Il2CppClass* klass, const char* name, uint32_t argc) {
     for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
@@ -135,47 +135,66 @@ PlayableDirector* live_director(int32_t id) {
 // pass makes the next pass rebuild it; scripts made during a pass wait for the next one. A listed script may be retired
 // during the pass (is_destroyed()); the graveyard keeps its memory until the frame's end, after every pass, and a
 // retirement changes the generation, so no list outlives it into the next frame.
-using ScriptList = std::shared_ptr<const std::vector<MonoBehaviour*>>;
+using ScriptList = ClassCache<MonoBehaviour>::Snapshot;
+struct DispatchEntry {
+    MonoBehaviour* mb = nullptr;
+    const MethodInfo* method = nullptr;
+    report::MessageSlot* slot = nullptr;
+};
+using DispatchList = std::shared_ptr<const std::vector<DispatchEntry>>;
 struct ScriptOrder {
-    uint64_t generation = ~uint64_t(0);
+    ClassCache<MonoBehaviour> cache{ClassID::MonoBehaviour};
     ScriptList all;
-    // The scripts whose class has a message (Messages member), or whose class wasn't bound when the list was made.
-    std::vector<std::pair<const MethodInfo* Messages::*, ScriptList>> by_message;
+    // The scripts whose class has a message (Messages member), or whose class wasn't bound when the list was made,
+    // with their resolved MethodInfo and report slot cached per entry.
+    std::vector<std::pair<const MethodInfo* Messages::*, DispatchList>> by_message;
 } g_script_order;
 
 const ScriptOrder& script_order() {
-    const uint64_t gen = class_generation(ClassID::MonoBehaviour);
-    if (g_script_order.all && g_script_order.generation == gen) return g_script_order;
-    std::vector<MonoBehaviour*> out = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
-    std::sort(out.begin(), out.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
-        if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
-        return a->creation < b->creation;
-    });
-    g_script_order.generation = gen;
-    g_script_order.all = std::make_shared<const std::vector<MonoBehaviour*>>(std::move(out));
-    g_script_order.by_message.clear();
+    bool rebuilt = false;
+    g_script_order.all = g_script_order.cache.get_filtered(
+        [](const MonoBehaviour* mb) {
+            return mb && !mb->persistent_asset && (!mb->game_object || !mb->game_object->persistent_asset);
+        },
+        [](const MonoBehaviour* a, const MonoBehaviour* b) {
+            if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+            return a->creation < b->creation;
+        },
+        &rebuilt);
+    if (rebuilt) g_script_order.by_message.clear();
     return g_script_order;
 }
 
-// The scripts that may have the message, in execution order: those whose class has it.
-ScriptList scripts_with(const MethodInfo* Messages::*which) {
+// The scripts that may have the message, in execution order: those whose class has it, with method and report slot.
+DispatchList scripts_with(const MethodInfo* Messages::*which, const char* message_name) {
     script_order();
     for (const auto& [message, list] : g_script_order.by_message)
         if (message == which) return list;
-    std::vector<MonoBehaviour*> out;
+    std::vector<DispatchEntry> out;
+    std::unordered_map<Il2CppClass*, std::pair<const MethodInfo*, report::MessageSlot*>> by_class;
     for (MonoBehaviour* mb : *g_script_order.all) {
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
-        if (!klass || messages_of(klass).*which) out.push_back(mb);
+        if (!klass) {
+            out.push_back({mb, nullptr, nullptr});
+            continue;
+        }
+        auto it = by_class.find(klass);
+        if (it == by_class.end()) {
+            const MethodInfo* m = messages_of(klass).*which;
+            report::MessageSlot* slot = m ? report::message_slot(managed::class_full_name(klass) + "." + message_name) : nullptr;
+            it = by_class.emplace(klass, std::make_pair(m, slot)).first;
+        }
+        if (it->second.first) out.push_back({mb, it->second.first, it->second.second});
     }
-    ScriptList list = std::make_shared<const std::vector<MonoBehaviour*>>(std::move(out));
+    DispatchList list = std::make_shared<const std::vector<DispatchEntry>>(std::move(out));
     g_script_order.by_message.emplace_back(which, list);
     return list;
 }
 
 // A listed script that is still there to get messages (not destroyed since the list was made).
-bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
+inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
-bool active_and_enabled(MonoBehaviour* mb) {
+inline bool active_and_enabled(MonoBehaviour* mb) {
     return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
            !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
 }
@@ -191,6 +210,21 @@ bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void
     bool ok = managed::invoke(method, self, args, what.c_str());
     report::note_message(what, ok);
     icalls::set_phase(phase_before);
+    return ok;
+}
+
+// Fast path for per-frame passes where phase and (method, report slot) are already resolved.
+bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, const std::string& phase,
+               uint64_t& phase_gen, void** args = nullptr) {
+    if (!method || !mb || mb->destroyed) return true;
+    Il2CppObject* self = managed::wrapper_of(mb);
+    if (!self) return true;
+    report::note_message_begin(slot);
+    bool ok = managed::invoke(method, self, args, report::message_slot_name(slot));
+    report::note_message(slot, ok);
+    if (icalls::phase_generation() != phase_gen) {
+        phase_gen = icalls::set_phase(phase);
+    }
     return ok;
 }
 
@@ -1519,7 +1553,9 @@ void run_pending_starts(const std::string& where) {
                 return a->creation < b->creation;
             });
         }
-        for (MonoBehaviour* mb : candidates) {
+        const size_t seen_pending = g_pending_starts.size();
+        for (size_t pos = 0; pos < candidates.size(); ++pos) {
+            MonoBehaviour* mb = candidates[pos];
             if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
@@ -1528,8 +1564,11 @@ void run_pending_starts(const std::string& where) {
             if (!start) continue;
             icalls::set_phase(where + " " + managed::class_full_name(mb->managed_class) + ".Start");
             send(mb, start, "Start");
-            again = true;
-            break;
+            // Re-collect and re-sort only if Start() enqueued new pending scripts.
+            if (g_pending_starts.size() != seen_pending) {
+                again = true;
+                break;
+            }
         }
     }
     // Drop entries whose start_pending was cleared in the final non-restarting iteration.
@@ -1542,13 +1581,29 @@ void run_pending_starts(const std::string& where) {
 }
 
 void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    ScriptList list = scripts_with(which);
-    for (MonoBehaviour* mb : *list) {
+    DispatchList list = scripts_with(which, message);
+    if (list->empty()) return;
+    std::string phase;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+    for (const DispatchEntry& e : *list) {
+        MonoBehaviour* mb = e.mb;
         if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
-        const MethodInfo* method = messages_of(mb->managed_class).*which;
-        if (!method) continue;
-        icalls::set_phase(where + " " + message);
-        send(mb, method, message);
+        const MethodInfo* method = e.method;
+        report::MessageSlot* slot = e.slot;
+        if (!method) {
+            Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+            if (!klass) continue;
+            method = messages_of(klass).*which;
+            if (!method) continue;
+            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
+        }
+        if (!phase_set) {
+            phase = where + " " + message;
+            phase_gen = icalls::set_phase(phase);
+            phase_set = true;
+        }
+        send_fast(mb, method, slot, phase, phase_gen);
     }
 }
 
@@ -1593,16 +1648,31 @@ void render_cameras(const std::string& where) {
     };
     hooks.render_object = [&](Camera* cam) {
         if (camera_gone(cam)) return;
-        const std::string phase = label(cam) + " OnRenderObject";
         // Every script gets OnRenderObject (send_all's rules), until one of them destroys the camera.
-        ScriptList list = scripts_with(&Messages::on_render_object);
-        for (MonoBehaviour* mb : *list) {
+        DispatchList list = scripts_with(&Messages::on_render_object, "OnRenderObject");
+        if (list->empty()) return;
+        std::string phase;
+        bool phase_set = false;
+        uint64_t phase_gen = 0;
+        for (const DispatchEntry& e : *list) {
             if (camera_gone(cam)) return;
+            MonoBehaviour* mb = e.mb;
             if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
-            const MethodInfo* method = messages_of(mb->managed_class).on_render_object;
-            if (!method) continue;
-            icalls::set_phase(phase);
-            send(mb, method, "OnRenderObject");
+            const MethodInfo* method = e.method;
+            report::MessageSlot* slot = e.slot;
+            if (!method) {
+                Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+                if (!klass) continue;
+                method = messages_of(klass).on_render_object;
+                if (!method) continue;
+                slot = report::message_slot(managed::class_full_name(klass) + ".OnRenderObject");
+            }
+            if (!phase_set) {
+                phase = label(cam) + " OnRenderObject";
+                phase_gen = icalls::set_phase(phase);
+                phase_set = true;
+            }
+            send_fast(mb, method, slot, phase, phase_gen);
         }
     };
     hooks.post_render = [&](Camera* cam) {
@@ -1643,14 +1713,30 @@ void probe_progress(const std::string& when) { report::probe(when); }
 // OnApplicationFocus / OnApplicationPause to every active script, as the player's message pump
 // sends them between frames.
 void send_bool_message(const MethodInfo* Messages::*which, const char* message, bool value, const std::string& where) {
-    ScriptList list = scripts_with(which);
-    for (MonoBehaviour* mb : *list) {
+    DispatchList list = scripts_with(which, message);
+    if (list->empty()) return;
+    std::string phase;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+    for (const DispatchEntry& e : *list) {
+        MonoBehaviour* mb = e.mb;
         if (!listed_alive(mb) || !active_and_enabled(mb)) continue;
-        const MethodInfo* m = messages_of(mb->managed_class).*which;
-        if (!m) continue;
+        const MethodInfo* m = e.method;
+        report::MessageSlot* slot = e.slot;
+        if (!m) {
+            Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+            if (!klass) continue;
+            m = messages_of(klass).*which;
+            if (!m) continue;
+            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
+        }
+        if (!phase_set) {
+            phase = where + " " + message;
+            phase_gen = icalls::set_phase(phase);
+            phase_set = true;
+        }
         void* args[1] = {&value};
-        icalls::set_phase(where + " " + message);
-        send(mb, m, message, args);
+        send_fast(mb, m, slot, phase, phase_gen, args);
     }
 }
 
@@ -1791,10 +1877,10 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
     } else if (pick == MessagePick::Parameterless) {
         r.method = found[size_t(level)].none;
     } else if (pick == MessagePick::RequiresOne) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(name).second)
-            RERROR("Debug", "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
-                   "function requires 1.", name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+        RERROR_ONCE_KEY("Debug", name.c_str(),
+                        "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
+                        "function requires 1.",
+                        name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
     }
     return cache.emplace(key, r).first->second;
 }
@@ -1855,9 +1941,11 @@ bool active_in_hierarchy(const GameObject* go) {
 
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return out;
     for (Object* o : all_objects()) {
         auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && go->tag == tag && active_in_hierarchy(go)) out.push_back(go);
+        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
     }
     std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
     return out;
@@ -2196,7 +2284,6 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             retire_object(old);  // freed at the next safe point: callers may still hold `old`
         } else {
             rt->game_object = go;
-            rt->name = go->name;
             go->components.insert(go->components.begin(), rt);
         }
         return rt;
@@ -2207,10 +2294,9 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         auto* p = new Placeholder();
         p->component = true;
         c = p;
-        static std::map<Il2CppClass*, int> logged;
-        if (logged[klass]++ == 0)
-            RLOG("player", "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
-                 managed::class_full_name(klass).c_str(), go->name.c_str());
+        RLOG_ONCE_KEY("player", uint64_t(reinterpret_cast<uintptr_t>(klass)),
+                      "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
+                      managed::class_full_name(klass).c_str(), go->name.c_str());
     }
     c->managed_class = klass;
     go->add_component(c);
@@ -2499,7 +2585,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
-        dst_go->tag = src_go->tag;
+        dst_go->tag_id = src_go->tag_id;
         dst_go->active = src_go->active;
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
@@ -2645,7 +2731,6 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 }
             }
             if (klass && !dst_c->managed_class.load(std::memory_order_acquire)) dst_c->managed_class = klass;
-            dst_c->name = dst_go->name;
             dst_go->add_component(dst_c);
             clone_map[src_c] = dst_c;
         }
@@ -3752,6 +3837,12 @@ void engine_managed_init() {
     runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
+namespace {
+ProbeRunner g_probe_runner = nullptr;
+}  // namespace
+
+void set_probe_runner(ProbeRunner fn) { g_probe_runner = fn; }
+
 int run(const Options& options) {
     timing::init();
     // The per-frame record goes beside the icall report (stats.h).
@@ -3781,6 +3872,7 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 1;
     }
+    if (!options.probe.empty()) assets::set_keep_field_results(true);
     {
         assets::LoadedScene scene;
         bool loaded;
@@ -3808,7 +3900,13 @@ int run(const Options& options) {
     if (!options.probe.empty()) {
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
         icalls::set_phase("probe " + options.probe);
-        int rc = run_probes(options.probe);
+        int rc = 1;
+        if (g_probe_runner) {
+            rc = g_probe_runner(options.probe);
+        } else {
+            RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
+                   options.probe.c_str());
+        }
         icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;

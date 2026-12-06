@@ -5,22 +5,19 @@
 #include <cstdint>
 
 #include "core/math.h"
+#include "core/unity_math.h"
 
 namespace radical::particles {
+
+using unity_math::cross;
+using unity_math::dot;
+using unity_math::length;
+using unity_math::normalized;
 
 inline Vector3 operator+(Vector3 a, Vector3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vector3 operator-(Vector3 a, Vector3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline Vector3 operator*(Vector3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
 inline Vector3 mul(Vector3 a, Vector3 b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
-inline float dot(Vector3 a, Vector3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline Vector3 cross(Vector3 a, Vector3 b) {
-    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-inline float length(Vector3 a) { return std::sqrt(dot(a, a)); }
-inline Vector3 normalized(Vector3 a) {
-    const float l = length(a);
-    return l > 1e-12f ? a * (1.0f / l) : Vector3{0, 0, 0};
-}
 
 // A 3x3 matrix by columns.
 struct Mat3 {

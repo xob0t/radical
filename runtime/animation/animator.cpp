@@ -14,6 +14,7 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
+#include "core/unity_math.h"
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -190,7 +191,7 @@ const uint32_t kEnabled = crc32("m_Enabled", 9);
 
 // ---- helpers ----
 
-constexpr float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+using unity_math::kDeg2Rad;
 
 Quaternion euler_to_quat(float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
@@ -941,7 +942,8 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;
         case Kind::Material: {
             auto* r = static_cast<render::Renderer*>(o);
-            const render::PropValue* pv = r->has_property_block ? r->property_block.find(s.prop_id) : nullptr;
+            const render::PropertySheet* pb = r->property_block_if_any();
+            const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
             if (!pv)
                 if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
             if (pv) v[0] = pv->v[s.comp < 0 ? 0 : s.comp];
@@ -989,11 +991,10 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
 bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
     Il2CppClass* have = il2cpp::il2cpp_object_get_class(ref);
     if (!s.field_class || managed::is_subclass(have, s.field_class)) return true;
-    static std::unordered_set<uint64_t> logged;
     const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(have)) << 20) ^ reinterpret_cast<uintptr_t>(s.field_class);
-    if (logged.insert(key).second)
-        RWARN("anim", "'%s': an object curve gives a %s to a field of type %s; not written", target->name.c_str(),
-              have ? il2cpp::il2cpp_class_get_name(have) : "?", il2cpp::il2cpp_class_get_name(s.field_class));
+    RWARN_ONCE_KEY("anim", key, "'%s': an object curve gives a %s to a field of type %s; not written",
+                   target->name.c_str(), have ? il2cpp::il2cpp_class_get_name(have) : "?",
+                   il2cpp::il2cpp_class_get_name(s.field_class));
     return false;
 }
 
@@ -1051,17 +1052,17 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             if (cur[0] == v[0]) return false;
             auto* r = static_cast<render::Renderer*>(o);
             if (s.comp < 0) {
-                r->property_block.set_float(s.prop_id, v[0]);
+                r->edit_property_block().set_float(s.prop_id, v[0]);
             } else {
                 float vec[4] = {0, 0, 0, 0};
-                const render::PropValue* pv = r->has_property_block ? r->property_block.find(s.prop_id) : nullptr;
+                const render::PropertySheet* pb = r->property_block_if_any();
+                const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
                 if (!pv)
                     if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
                 if (pv) std::memcpy(vec, pv->v, sizeof vec);
                 vec[s.comp] = v[0];
-                r->property_block.set_vector(s.prop_id, vec);
+                r->edit_property_block().set_vector(s.prop_id, vec);
             }
-            r->has_property_block = true;
             return true;
         }
         case Kind::Sprite: {
@@ -1195,7 +1196,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, const B
             const uint32_t crc28 = b.attribute & 0x0fffffffu;
             const uint32_t top = b.attribute >> 28;
             int32_t id = -1;
-            for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_materials.size()) && id < 0; mi++) {
+            for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_material_count()) && id < 0; mi++) {
                 render::Material* m = r->active_material(mi);
                 if (!m) continue;
                 if (m->shader && m->shader->data)
@@ -2027,14 +2028,12 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
         managed::invoke(r.method, w, r.kind == ParamKind::None ? nullptr : args, "AnimationEvent");
     }
     if (!received && e.message_options == 0) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(e.function).second)
-            RWARN("anim", "'%s' AnimationEvent '%s' on clip %s has no receiver", go->name.c_str(), e.function.c_str(),
-                  clip ? clip->name.c_str() : "?");
+        RWARN_ONCE_KEY("anim", e.function.c_str(), "'%s' AnimationEvent '%s' on clip %s has no receiver",
+                       go->name.c_str(), e.function.c_str(), clip ? clip->name.c_str() : "?");
     }
 }
 
-bool animator_runs(const Animator* a) {
+inline bool animator_runs(const Animator* a) {
     return a && !a->destroying && !a->persistent_asset && a->enabled && a->game_object &&
            !a->game_object->persistent_asset && !a->game_object->destroying && player::active_in_hierarchy(a->game_object);
 }
@@ -2042,9 +2041,10 @@ bool animator_runs(const Animator* a) {
 // An Animator that stopped running since the last frame loses its state unless keepAnimatorStateOnDisable is set
 // (Unity drops its playables in OnDisable), and writes its defaults first when writeDefaultValuesOnDisable is.
 void note_inactive(Animator* a) {
+    AnimatorRuntime* raw = a->runtime.get();
+    if (!raw || !raw->was_active) return;
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
-    if (!rt || !rt->was_active) return;
     rt->was_active = false;
     if (a->write_defaults_on_disable) {
         const int32_t id = a->instance_id;
@@ -2334,17 +2334,12 @@ void apply_timelines() {
 // one retired during it is skipped (is_destroyed()); the graveyard keeps its memory until the frame's end, and a
 // retirement changes the generation, so no list outlives it into the next frame.
 std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
-    static uint64_t generation = ~uint64_t(0);
-    static std::shared_ptr<const std::vector<Animator*>> list;
-    const uint64_t gen = class_generation(ClassID::Animator);
-    if (!list || gen != generation) {
-        std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
-        std::sort(anims.begin(), anims.end(),
-                  [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
-        list = std::make_shared<const std::vector<Animator*>>(std::move(anims));
-        generation = gen;
-    }
-    return list;
+    static ClassCache<Animator> cache(ClassID::Animator);
+    return cache.get_filtered(
+        [](const Animator* a) {
+            return a && !a->persistent_asset && (!a->game_object || !a->game_object->persistent_asset);
+        },
+        [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
 }
 
 // The controller's first run after a director let go of its Animator (release_timeline): what only the tracks
@@ -2432,10 +2427,9 @@ bool find_state(AnimatorRuntime& rt, int32_t layer, uint32_t hash, int32_t* out_
 
 void warn_state(Animator* a, int32_t hash, const char* what) {
     if (!a->log_warnings) return;
-    static std::unordered_set<uint64_t> logged;
-    if (logged.insert((uint64_t(uint32_t(a->controller ? a->controller->instance_id : 0)) << 32) | uint32_t(hash)).second)
-        RLOG("anim", "%s: %s could not find state %08x in %s", a->name.c_str(), what, uint32_t(hash),
-             a->controller ? a->controller->name.c_str() : "?");
+    const uint64_t key = (uint64_t(uint32_t(a->controller ? a->controller->instance_id : 0)) << 32) | uint32_t(hash);
+    RLOG_ONCE_KEY("anim", key, "%s: %s could not find state %08x in %s", a->name.c_str(), what, uint32_t(hash),
+                  a->controller ? a->controller->name.c_str() : "?");
 }
 
 }  // namespace
@@ -2731,11 +2725,9 @@ int32_t param_for(Animator* a, AnimatorRuntime*& rt, int32_t hash, uint32_t want
     const bool ok = i >= 0 && (rt->data->parameters[size_t(i)].type == want ||
                                (want == kParamBool && rt->data->parameters[size_t(i)].type == kParamTrigger));
     if (!ok && a->log_warnings) {
-        static std::unordered_set<uint64_t> logged;
         const uint64_t key = (uint64_t(uint32_t(rt->controller_id)) << 32) | uint32_t(hash);
-        if (logged.insert(key).second)
-            RLOG("anim", "%s: %s: parameter %08x %s in %s", a->name.c_str(), what, uint32_t(hash),
-                 i < 0 ? "does not exist" : "has another type", a->controller ? a->controller->name.c_str() : "?");
+        RLOG_ONCE_KEY("anim", key, "%s: %s: parameter %08x %s in %s", a->name.c_str(), what, uint32_t(hash),
+                      i < 0 ? "does not exist" : "has another type", a->controller ? a->controller->name.c_str() : "?");
     }
     return ok ? i : -1;
 }

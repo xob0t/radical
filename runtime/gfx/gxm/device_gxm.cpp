@@ -1052,9 +1052,7 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
     }
     if (fallback && heap == 0) {
         if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
-            static bool warned = false;
-            if (!warned) RWARN("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
-            warned = true;
+            RWARN_ONCE("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
             return record(p, 1);
         }
     }
@@ -1212,9 +1210,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         sceGxmTextureInitLinear(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     }
     if (desc.mips > 1) {
-        static bool warned = false;
-        if (!warned) RLOG("gxm", "textures are made with mip 0 only (mip chains are not uploaded yet)");
-        warned = true;
+        RLOG_ONCE("gxm", "textures are made with mip 0 only (mip chains are not uploaded yet)");
         t->desc.mips = 1;
     }
     if (data) update_texture(t.get(), 0, data, pitch);
