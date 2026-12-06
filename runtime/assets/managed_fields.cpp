@@ -56,6 +56,7 @@ struct TypeInfo {
 
 struct Globals {
     bool ready = false;
+    bool ui_toolkit_present = false;
     Il2CppClass* serialize_field = nullptr;
     Il2CppClass* serialize_reference = nullptr;
     Il2CppClass* scriptable_object = nullptr;
@@ -67,6 +68,8 @@ Globals g;
 void init_globals() {
     if (g.ready) return;
     g.ready = true;
+    g.ui_toolkit_present = managed::find_image("UnityEngine.UIElementsModule.dll") != nullptr ||
+                           managed::find_image("UnityEngine.UIElementsModule") != nullptr;
     g.serialize_field = managed::find_class("UnityEngine", "SerializeField");
     g.serialize_reference = managed::find_class("UnityEngine", "SerializeReference");
     g.scriptable_object = managed::find_class("UnityEngine", "ScriptableObject");
@@ -215,6 +218,13 @@ TypeInfo unresolved_type(Il2CppClass* k, TypeInfo ti) {
         (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0 ||
          std::strcmp(ns, "Microsoft") == 0 || std::strncmp(ns, "Microsoft.", 10) == 0 ||
          std::strncmp(ns, "Internal", 8) == 0 || std::strncmp(ns, "Dn2Cpp", 6) == 0))
+        return ti;
+    // When dn2cpp strips unused UI Toolkit (no UnityEngine.UIElementsModule image in the build),
+    // UnityEngine.UI interop fields such as EventSystem.m_UIToolkitInterop become unresolved
+    // placeholders; skip them quietly instead of stopping and logging an error.
+    if (!g.ui_toolkit_present && ns &&
+        (std::strcmp(ns, "UnityEngine.UIElements") == 0 ||
+         std::strncmp(ns, "UnityEngine.UIElements.", 23) == 0))
         return ti;
     std::string name = managed::class_full_name(k);
     ti.kind = Kind::Unsupported;
