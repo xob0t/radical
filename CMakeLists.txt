@@ -101,7 +101,7 @@ target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-paramete
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
   add_executable(radical hosts/pc/main.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime radical_probes)
+  target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).
