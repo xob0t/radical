@@ -672,6 +672,13 @@ NrbfMetaIndex& meta_index() {
     return *idx;
 }
 
+const char* class_assembly_name(const RadicalClassDesc* cd) {
+    if (!cd) return nullptr;
+    const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
+    if (!reg || cd->assembly_index >= reg->assembly_count) return nullptr;
+    return reg->assemblies[cd->assembly_index]->assembly_name;
+}
+
 std::string clr_name_of_ti(const Dn2CppTypeInfo* ti, std::string* out_asm) {
     if (!ti) {
         if (out_asm) *out_asm = "mscorlib";
@@ -700,7 +707,8 @@ std::string clr_name_of_ti(const Dn2CppTypeInfo* ti, std::string* out_asm) {
     }
     const RadicalClassDesc* cd = meta_index().find_by_ti(ti);
     if (cd) {
-        if (out_asm) *out_asm = cd->assembly_name ? cd->assembly_name : "mscorlib";
+        const char* asm_name = class_assembly_name(cd);
+        if (out_asm) *out_asm = asm_name ? asm_name : "mscorlib";
         if (cd->clr_full_name && *cd->clr_full_name) return cd->clr_full_name;
         if (cd->full_name && *cd->full_name) {
             std::string s = cd->full_name;
@@ -1221,8 +1229,9 @@ struct NrbfSerializer {
     void pre_emit_libraries_for_class(const RadicalClassDesc* cd, std::unordered_set<const RadicalClassDesc*>& visited,
                                       int depth) {
         if (!cd || depth > kMaxRecursionDepth || !visited.insert(cd).second) return;
-        if (cd->assembly_name && !is_corelib_asm_name(cd->assembly_name)) {
-            ensure_library(cd->assembly_name);
+        const char* asm_name = class_assembly_name(cd);
+        if (asm_name && !is_corelib_asm_name(asm_name)) {
+            ensure_library(asm_name);
         }
         if (cd->is_enum) return;
         auto fields = meta_index().collect_serial_fields(cd);
@@ -1346,7 +1355,8 @@ struct NrbfSerializer {
                 w.write_i32(mit->second);
             } else {
                 class_meta_id[cd] = oid;
-                bool is_sys = is_corelib_asm_name(cd->assembly_name);
+                const char* asm_name = class_assembly_name(cd);
+                bool is_sys = is_corelib_asm_name(asm_name);
                 w.write_u8(is_sys ? kRecSystemClassWithMembersAndTypes : kRecClassWithMembersAndTypes);
                 w.write_i32(oid);
                 w.write_lps(cd->clr_full_name ? cd->clr_full_name : (cd->full_name ? cd->full_name : ""));
@@ -1355,7 +1365,7 @@ struct NrbfSerializer {
                 w.write_u8(kBinPrimitive);
                 w.write_u8(static_cast<uint8_t>(up));
                 if (!is_sys) {
-                    w.write_i32(ensure_library(cd->assembly_name ? cd->assembly_name : ""));
+                    w.write_i32(ensure_library(asm_name ? asm_name : ""));
                 }
             }
             if (is_boxed) {
@@ -1382,7 +1392,8 @@ struct NrbfSerializer {
             w.write_i32(mit->second);
         } else {
             class_meta_id[cd] = oid;
-            bool is_sys = is_corelib_asm_name(cd->assembly_name);
+            const char* asm_name = class_assembly_name(cd);
+            bool is_sys = is_corelib_asm_name(asm_name);
             w.write_u8(is_sys ? kRecSystemClassWithMembersAndTypes : kRecClassWithMembersAndTypes);
             w.write_i32(oid);
             w.write_lps(cd->clr_full_name ? cd->clr_full_name : (cd->full_name ? cd->full_name : ""));
@@ -1397,7 +1408,7 @@ struct NrbfSerializer {
                 write_additional_type_info(tw);
             }
             if (!is_sys) {
-                w.write_i32(ensure_library(cd->assembly_name ? cd->assembly_name : ""));
+                w.write_i32(ensure_library(asm_name ? asm_name : ""));
             }
         }
 

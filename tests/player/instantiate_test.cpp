@@ -594,7 +594,7 @@ void test_deep_hierarchy_clone() {
     Object* cloned_obj = player::instantiate(root);
     auto* clone = dynamic_cast<GameObject*>(cloned_obj);
     expect(clone != nullptr && clone != root, "Instantiate(GameObject) returns a new GameObject");
-    expect_eq(clone->name, std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
+    expect_eq(clone->name.str(), std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
     expect_eq(clone->layer, 7, "clone copies layer");
     expect_eq(clone->tag_id, 3, "clone copies tag_id");
     expect_eq(clone->hide_flags, 4, "clone copies hide_flags");
@@ -614,13 +614,13 @@ void test_deep_hierarchy_clone() {
     GameObject* c_weapon = clone->transform()->children[0]->game_object;
     GameObject* c_hud = clone->transform()->children[1]->game_object;
     expect(c_weapon != child && c_hud != ui, "cloned children are distinct GameObjects");
-    expect_eq(c_weapon->name, std::string("Weapon"), "child clone keeps original name (no '(Clone)' suffix)");
-    expect_eq(c_hud->name, std::string("HUD"), "sibling clone keeps original name");
+    expect_eq(c_weapon->name.str(), std::string("Weapon"), "child clone keeps original name (no '(Clone)' suffix)");
+    expect_eq(c_hud->name.str(), std::string("HUD"), "sibling clone keeps original name");
     expect(c_weapon->transform()->parent == clone->transform(), "cloned child parent points to cloned root");
     expect_eq(c_weapon->transform()->children.size(), size_t(1), "cloned child has grandchild");
     GameObject* c_tip = c_weapon->transform()->children[0]->game_object;
     expect(c_tip != grandchild, "grandchild is a distinct GameObject");
-    expect_eq(c_tip->name, std::string("Tip"), "grandchild keeps original name");
+    expect_eq(c_tip->name.str(), std::string("Tip"), "grandchild keeps original name");
     expect(!c_tip->active_self() && !c_tip->active_in_hierarchy(), "inactive grandchild active state preserved");
 
     auto* c_rt = dynamic_cast<RectTransform*>(c_hud->transform());
@@ -635,7 +635,7 @@ void test_deep_hierarchy_clone() {
     expect(cloned_cam2 != nullptr && cloned_cam2 != cam, "Instantiate(Component) returns cloned Component");
     expect(cloned_cam2->game_object != nullptr && cloned_cam2->game_object != root,
            "Instantiate(Component) creates a new owning GameObject");
-    expect_eq(cloned_cam2->game_object->name, std::string("Hero(Clone)"),
+    expect_eq(cloned_cam2->game_object->name.str(), std::string("Hero(Clone)"),
               "Instantiate(Component) appends '(Clone)' to owning GameObject");
     expect_eq(cloned_cam2->game_object->transform()->children.size(), size_t(2),
               "Instantiate(Component) clones full child hierarchy");

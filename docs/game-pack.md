@@ -62,6 +62,7 @@ Paths:
 | `rules` | no | C# files of repair rules, in order |
 | `pass_sources` | no | C# files compiled into the driver: the pack's passes and their helpers |
 | `gate` | no | the compile-gate list |
+| `keep_ui_toolkit` | no | boolean (default `false`): keep `UnityEngine.UIElements` / UI Toolkit interop in `dn2cpp` builds even when no game assembly or serialized `MonoScript` references it (equivalent to `build.py --dn2cpp-keep-ui-toolkit`) |
 | `vita` | no | what the PS Vita target needs (`build.py --arch armv7`); see below |
 
 ### `game`

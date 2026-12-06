@@ -2593,6 +2593,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
+        if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
@@ -2742,6 +2743,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
         auto* dst_t = static_cast<Transform*>(it_dt->second);
+        if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
             auto it_ch = clone_map.find(src_ch);
             if (it_ch == clone_map.end()) continue;
@@ -3236,7 +3238,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3264,7 +3266,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;

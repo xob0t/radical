@@ -103,6 +103,8 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly RadicalCallIntrinsics _callIntrinsics = new();
     private readonly bool _rootAllAppMethods;
     private readonly bool _trimEngineMetadata;
+    private readonly bool _stripUiToolkit;
+    private readonly List<(string Assembly, string Type)>? _persistentCallArgTypes;
     private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PreserveRule> _preserveRules = new();
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
@@ -156,11 +158,15 @@ internal sealed class RadicalBackend : IEmitBackend
         IEnumerable<string>? rootAssemblies = null,
         IEnumerable<string>? preserveListPaths = null,
         bool trimEngineMetadata = false,
-        string? invokerUnitDir = null)
+        string? invokerUnitDir = null,
+        bool stripUiToolkit = false,
+        IEnumerable<(string Assembly, string Type)>? persistentCallArgTypes = null)
     {
         _rootAllAppMethods = rootAllAppMethods;
         _invokerUnitDir = invokerUnitDir;
         _trimEngineMetadata = trimEngineMetadata;
+        _stripUiToolkit = stripUiToolkit;
+        _persistentCallArgTypes = persistentCallArgTypes?.ToList();
         if (rootAssemblies is not null)
         {
             foreach (string raw in rootAssemblies)
@@ -372,13 +378,104 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
-    private static bool HasAnyInterface(ClassInfo cls)
+    private static bool IsInOutermostNamespace(ClassInfo cls, string nsPrefix)
+    {
+        if ((cls.Namespace ?? "").StartsWith(nsPrefix, StringComparison.Ordinal))
+            return true;
+        if (cls.Handle.IsNil) return false;
+        var reader = cls.Module.Reader;
+        var h = cls.Handle;
+        while (true)
+        {
+            var td = reader.GetTypeDefinition(h);
+            var decl = td.GetDeclaringType();
+            if (decl.IsNil)
+                return reader.GetString(td.Namespace).StartsWith(nsPrefix, StringComparison.Ordinal);
+            h = decl;
+        }
+    }
+
+    private bool IsStrippedUiToolkitClass(ClassInfo cls)
+    {
+        if (!_stripUiToolkit) return false;
+        string asm = cls.Module.AssemblyName ?? "";
+        if (asm.Equals("UnityEngine.UIElementsModule", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (asm.Equals("UnityEngine.UI", StringComparison.OrdinalIgnoreCase))
+            return IsInOutermostNamespace(cls, "UnityEngine.UIElements");
+        return false;
+    }
+
+    public bool KeepReflectionMetadata(ClassInfo cls)
+    {
+        if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) return false;
+        string asmName = cls.Module.AssemblyName ?? "";
+        if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName))
+            return false;
+        return InheritsFrom(cls, "UnityEngine.Object");
+    }
+
+    private static readonly (string Type, string Method)[] s_uiToolkitBridgeCuts =
+    {
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "OnEnable"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "OnDisable"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Start"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Update"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Apply"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyOverrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyCameraProperties"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyOtherProperties"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelTracking"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelGameObjects"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "CreatePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "DestroyPanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "CreateWorldSpacePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "DestroyWorldSpacePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "StartTrackingUIToolkitPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "StopTrackingUIToolkitPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_overrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_overrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_handlerTypes"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_eventSystem"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_shouldTrackPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_worldPickingMaxDistance"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_worldPickingLayers"),
+        ("UnityEngine.EventSystems.EventSystem", "SetUITookitEventSystemOverride"),
+        ("UnityEngine.EventSystems.EventSystem", "get_isOverridingUIToolkitEvents"),
+    };
+
+    public IEnumerable<(string Type, string Method)> AdditionalBoundedMethods
+        => _stripUiToolkit ? s_uiToolkitBridgeCuts : Array.Empty<(string, string)>();
+
+    private static bool IsRuntimeDispatchInterfaceName(string fullName)
+    {
+        if (fullName == "UnityEngine.ISerializationCallbackReceiver"
+            || fullName == "System.IDisposable"
+            || fullName == "System.ICloneable"
+            || fullName.StartsWith("System.IEquatable", StringComparison.Ordinal)
+            || fullName.StartsWith("System.IComparable", StringComparison.Ordinal))
+            return false;
+        return true;
+    }
+
+    private static bool HasRuntimeDispatchInterface(ClassInfo cls)
     {
         for (ClassInfo? cur = cls; cur is not null; cur = cur.BaseClass)
         {
-            if (cur.Interfaces.Count > 0 || cur.ExternalInterfaceNames.Count > 0) return true;
+            foreach (var itf in cur.Interfaces)
+                if (IsRuntimeDispatchInterfaceName(itf.FullName)) return true;
+            foreach (string ext in cur.ExternalInterfaceNames)
+                if (IsRuntimeDispatchInterfaceName(ext)) return true;
         }
         return false;
+    }
+
+    private static bool IsCompilerGeneratedOrStateMachine(ClassInfo cls)
+    {
+        if (cls.Name.Contains('<') || cls.FullName.Contains('<'))
+            return true;
+        return ImplementsInterface(cls, "System.Runtime.CompilerServices.IAsyncStateMachine");
     }
 
     private static bool IsSerializationCallbackMethod(MethodInfo m)
@@ -466,7 +563,7 @@ internal sealed class RadicalBackend : IEmitBackend
     // every UnityEngine.Object type such a method takes gets its instantiation: nested and closed
     // generic types too, and UnityEngine.Object itself, the fallback for a type name that doesn't
     // resolve. Nothing that can't be a UnityEngine.Object is instantiated.
-    private static IEnumerable<ClassInfo> PersistentObjectCallClasses(Compilation c)
+    private IEnumerable<ClassInfo> PersistentObjectCallClasses(Compilation c)
     {
         var core = c.Modules.FirstOrDefault(m => m.AssemblyName == "UnityEngine.CoreModule");
         if (core is null) yield break;
@@ -483,24 +580,72 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         if (template.IsNil) yield break;
 
-        // The methods' signatures are read raw and their types resolved by metadata identity: decoding
-        // them (EnsureMembers) would instantiate every generic they name, and root-all would then root
-        // those instantiations.
-        var scan = new ParameterScan(c);
+        // When --persistent-calls is supplied, instantiate CachedInvokableCall<T> for UnityEngine.Object
+        // (the fallback) plus every UnityEngine.Object argument type named in the game's serialized calls
+        // (regardless of which UnityEngine.*Module or game assembly declares it). Without --persistent-calls,
+        // fall back to scanning single-parameter method signatures on app and core classes.
         var argTypes = new List<ClassInfo>();
         var seen = new HashSet<ClassInfo>();
         if (c.FindClassByFullName("UnityEngine.Object") is { } unityObject && seen.Add(unityObject))
             argTypes.Add(unityObject);
-        foreach (var cls in c.Classes.ToList())
+        if (_persistentCallArgTypes is not null)
         {
-            if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
-            if (RadicalCallIntrinsics.IsCoreLibOrBcl(cls.Module.AssemblyName ?? "")) continue;
-            if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
-            var reader = cls.Module.Reader;
-            foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
+            var byName = new Dictionary<string, List<ClassInfo>>(StringComparer.Ordinal);
+            foreach (var cls in c.Classes)
             {
-                if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg && seen.Add(arg))
-                    argTypes.Add(arg);
+                if (cls.IsInterface || cls.IsValueType || IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls))
+                    continue;
+                if (!InheritsFrom(cls, "UnityEngine.Object"))
+                    continue;
+                string clrName = ClrFullNameOf(cls);
+                if (!byName.TryGetValue(clrName, out var list))
+                    byName[clrName] = list = new List<ClassInfo>();
+                list.Add(cls);
+                if (cls.FullName != clrName)
+                {
+                    if (!byName.TryGetValue(cls.FullName, out var list2))
+                        byName[cls.FullName] = list2 = new List<ClassInfo>();
+                    list2.Add(cls);
+                }
+            }
+            foreach (var (asm, typeName) in _persistentCallArgTypes)
+            {
+                string lookup = typeName.Replace('/', '+');
+                if (!byName.TryGetValue(lookup, out var list) || list.Count == 0)
+                    continue;
+                var match = !string.IsNullOrEmpty(asm)
+                    ? list.FirstOrDefault(x => string.Equals(x.Module.AssemblyName, asm, StringComparison.OrdinalIgnoreCase)) ?? list[0]
+                    : list[0];
+                if (seen.Add(match))
+                    argTypes.Add(match);
+            }
+        }
+        else
+        {
+            // The methods' signatures are read raw and their types resolved by metadata identity: decoding
+            // them (EnsureMembers) would instantiate every generic they name, and root-all would then root
+            // those instantiations.
+            var scan = new ParameterScan(c);
+            foreach (var cls in c.Classes.ToList())
+            {
+                if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
+                string asmName = cls.Module.AssemblyName ?? "";
+                if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
+                if (IsStrippedUiToolkitClass(cls)) continue;
+                // Among UnityEngine.*Module assemblies, only scan core runtime classes rather than pulling
+                // in unused modules (UIElements, Terrain, VFX, XR) via CachedInvokableCall<T>.
+                if (IsCoreUnityEngineModule(asmName)
+                    && !s_unityEngineCoreClasses.Contains(cls.FullName)
+                    && !s_engineLookupClasses.Contains(cls.FullName))
+                    continue;
+                if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
+                var reader = cls.Module.Reader;
+                foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
+                {
+                    if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg
+                        && !IsStrippedUiToolkitClass(arg) && seen.Add(arg))
+                        argTypes.Add(arg);
+                }
             }
         }
         foreach (var arg in argTypes)
@@ -660,6 +805,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
+            if (IsStrippedUiToolkitClass(cls)) continue;
             bool isCoreUnity = IsCoreUnityEngineModule(asmName);
             bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
             bool isRootAsm = IsRootAssembly(c, cls);
@@ -678,8 +824,10 @@ internal sealed class RadicalBackend : IEmitBackend
             // Engine objects the player creates (a CanvasGroup from GetComponent) never run a
             // newobj, yet managed code dispatches through their interfaces: Graphic.Raycast calls
             // ICanvasRaycastFilter.IsRaycastLocationValid on every filter up the hierarchy.
+            // Ignore serialization/value interfaces (ISerializationCallbackReceiver, IDisposable, etc.)
+            // so unused Unity modules (UIElements, Terrain, ...) aren't pulled in solely for those.
             bool isEngineObjectWithInterfaces = isCoreUnity && !cls.IsAbstract && !cls.IsValueType
-                && InheritsFrom(cls, "UnityEngine.Object") && HasAnyInterface(cls);
+                && InheritsFrom(cls, "UnityEngine.Object") && HasRuntimeDispatchInterface(cls);
 
             if (isUnityCore || isGameScript || isEngineObjectWithInterfaces)
             {
@@ -828,6 +976,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
+            if (IsStrippedUiToolkitClass(cls)) continue;
             bool isCoreUnity = IsCoreUnityEngineModule(asmName);
             bool isMonoBehaviour = !isCoreUnity && InheritsFrom(cls, "UnityEngine.MonoBehaviour");
             bool isScriptableObject = !isCoreUnity && InheritsFrom(cls, "UnityEngine.ScriptableObject");
@@ -843,6 +992,9 @@ internal sealed class RadicalBackend : IEmitBackend
             {
                 if (IsOpenGenericMethod(m) || m.Rva == 0) continue;
                 if (ShouldSkipMethodBody(cls, m)) continue;
+                if (_stripUiToolkit && cls.FullName == "UnityEngine.EventSystems.EventSystem"
+                    && (m.Name == "SetUITookitEventSystemOverride" || m.Name == "get_isOverridingUIToolkitEvents"))
+                    continue;
 
                 bool isParamlessCtor = m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0;
                 // What the player calls in UnitySynchronizationContext: its installation at start-up, and the
@@ -877,6 +1029,7 @@ internal sealed class RadicalBackend : IEmitBackend
         foreach (var cls in c.Classes.ToList())
         {
             if (IsOpenGenericClass(cls)) continue;
+            if (IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
             if (!IsCoreUnityEngineModule(asmName))
@@ -1079,7 +1232,7 @@ internal sealed class RadicalBackend : IEmitBackend
     // Non-CoreLib classes reachable from serialized instance fields of the game's (non-engine-module)
     // classes, transitively and with their base classes. The runtime reads serialized data through
     // these: a field whose class is missing from the table has an unknown size.
-    private static HashSet<ClassInfo> SerializedFieldClosure(IReadOnlyList<ClassInfo> classes)
+    private HashSet<ClassInfo> SerializedFieldClosure(IReadOnlyList<ClassInfo> classes)
     {
         var result = new HashSet<ClassInfo>();
         var scanned = new HashSet<ClassInfo>();
@@ -1087,13 +1240,13 @@ internal sealed class RadicalBackend : IEmitBackend
         void Reference(TypeDesc td)
         {
             var u = UnwrapArrays(td);
-            if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc))
+            if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc) || IsStrippedUiToolkitClass(uc))
                 return;
             foreach (var arg in uc.Context.TypeArgs)
                 Reference(arg);
             for (ClassInfo? walk = uc; walk is not null; walk = walk.BaseClass)
             {
-                if (IsOpenGenericClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
+                if (IsOpenGenericClass(walk) || IsStrippedUiToolkitClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
                     break;
                 if (!result.Add(walk))
                     break;
@@ -1102,7 +1255,7 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         void ScanFields(ClassInfo cls)
         {
-            if (!scanned.Add(cls) || cls.IsInterface)
+            if (!scanned.Add(cls) || cls.IsInterface || IsStrippedUiToolkitClass(cls))
                 return;
             foreach (var f in cls.Fields)
             {
@@ -1113,7 +1266,7 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         foreach (var cls in classes)
         {
-            if (IsOpenGenericClass(cls)) continue;
+            if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName)) continue;
             for (ClassInfo? walk = cls; walk is not null; walk = walk.BaseClass)
@@ -1246,7 +1399,7 @@ internal sealed class RadicalBackend : IEmitBackend
         var fieldReferenced = SerializedFieldClosure(allClasses);
         foreach (var cls in allClasses)
         {
-            if (IsOpenGenericClass(cls)) continue;
+            if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "unknown";
             bool isCore = RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
             // ExecutionEngineException: what il2cpp_runtime_invoke raises for a method without an invoker, findable by
@@ -1282,10 +1435,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 if (_trimEngineMetadata && IsCoreUnityEngineModule(asmName))
                 {
                     // Only the engine classes something can reach: emitted icalls, engine init,
-                    // runtime lookups and serialized field types (above).
+                    // runtime lookups, PlayerLoop marker structs, and serialized field types (above).
                     keep = keep
                         || cls.FullName == "UnityEngine.ClassLibraryInitializer"
                         || cls.FullName == "UnityEngine.UnitySynchronizationContext"
+                        || IsInOutermostNamespace(cls, "UnityEngine.PlayerLoop")
                         || cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m)
                             && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)));
                 }
@@ -1354,6 +1508,32 @@ internal sealed class RadicalBackend : IEmitBackend
         foreach (var (name, text) in stubDefs) metaUnits[Bucket(name, metaCount)].AppendLine(text);
 
         var typeDescCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var attrListCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var paramListCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        static byte CheckedU8(long value, string context)
+        {
+            if (value < 0 || value > byte.MaxValue)
+                throw new InvalidOperationException($"Radical metadata value {value} for {context} exceeds uint8_t range.");
+            return (byte)value;
+        }
+        static ushort CheckedU16(long value, string context)
+        {
+            if (value < 0 || value > ushort.MaxValue)
+                throw new InvalidOperationException($"Radical metadata value {value} for {context} exceeds uint16_t range.");
+            return (ushort)value;
+        }
+
+        string EmitTypeDescRaw(string tiExpr, int te, bool byref, string fn, string elemExpr, int arrRank)
+        {
+            byte te8 = CheckedU8(te, $"RadicalTypeDesc.type_enum ({fn})");
+            byte rank8 = CheckedU8(arrRank, $"RadicalTypeDesc.array_rank ({fn})");
+            string key = $"{tiExpr}|{te8}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{rank8}";
+            if (typeDescCache.TryGetValue(key, out string? existing)) return existing;
+            string varName = NameFor("_rad_td_", key);
+            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {te8}u, {rank8}u, {(byref ? "true" : "false")} }};");
+            typeDescCache[key] = varName;
+            return varName;
+        }
         string EmitTypeDesc(TypeDesc td)
         {
             string tiExpr = TypeInfoExprForTypeDesc(emitter, td);
@@ -1367,12 +1547,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 elemExpr = "&" + EmitTypeDesc(td.Element);
                 arrRank = td.Kind == TypeKind.SZArray ? 1 : (td.Kind == TypeKind.MDArray ? Math.Max(1, td.Rank) : 0);
             }
-            string key = $"{tiExpr}|{te}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{arrRank}";
-            if (typeDescCache.TryGetValue(key, out string? existing)) return existing;
-            string varName = NameFor("_rad_td_", key);
-            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {te}, {(byref ? "true" : "false")}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {arrRank}u }};");
-            typeDescCache[key] = varName;
-            return varName;
+            return EmitTypeDescRaw(tiExpr, te, byref, fn, elemExpr, arrRank);
         }
 
         // One typed invoker per method body, named after the body's symbol; with units they are written after
@@ -1397,16 +1572,15 @@ internal sealed class RadicalBackend : IEmitBackend
                 string cid = NameFor("_rad_cls_", classKey)["_rad_cls_".Length..];
                 var cu = metaUnits[Bucket(classKey, metaCount)];
                 string tiExpr = tiByClass[cls];
-                string byvalVar = $"_rad_td_cls_{cid}";
+                string il2cppName = Il2CppNameOf(cls);
                 int clsEnum = cls.FullName == "System.String" ? 0x0e
                     : cls.FullName == "System.Object" ? 0x1c
                     : IsClosedGenericClass(cls) ? 0x15
                     : (cls.IsValueType || cls.IsEnum) ? 0x11 : 0x12;
-                cu.AppendLine($"static const RadicalTypeDesc {byvalVar} = {{ {tiExpr}, {clsEnum}, false, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, nullptr, 0u }};");
+                string byvalVar = EmitTypeDescRaw(tiExpr, clsEnum, false, il2cppName, "nullptr", 0);
 
                 // Emit fields table (instance + static).
                 var fieldRows = new List<string>();
-                int fAttrIdx = 0;
                 foreach (var f in cls.Fields)
                 {
                     if ((f.Attributes & FieldAttributes.Literal) != 0) continue;
@@ -1441,8 +1615,13 @@ internal sealed class RadicalBackend : IEmitBackend
                         }
                         if (attrTis.Count > 0)
                         {
-                            string av = $"_rad_fattrs_{cid}_{fAttrIdx++}";
-                            cu.AppendLine($"static const Dn2CppTypeInfo* const {av}[] = {{ {string.Join(", ", attrTis)} }};");
+                            string attrKey = string.Join(", ", attrTis);
+                            if (!attrListCache.TryGetValue(attrKey, out string? av))
+                            {
+                                av = NameFor("_rad_fattrs_", attrKey);
+                                metaUnits[Bucket(attrKey, metaCount)].AppendLine($"{shared} Dn2CppTypeInfo* const {av}[] = {{ {attrKey} }};");
+                                attrListCache[attrKey] = av;
+                            }
                             attrPtr = av;
                             attrCount = attrTis.Count;
                         }
@@ -1481,9 +1660,11 @@ internal sealed class RadicalBackend : IEmitBackend
                         staticAddrExpr = $"+[]() -> void* {{ return reinterpret_cast<void*>(&({f.CppStaticAccess})); }}";
                     }
 
+                    ushort fFlags = CheckedU16((int)f.Attributes, $"RadicalFieldDesc.flags ({il2cppName}.{f.Name})");
+                    ushort fAttrCount = CheckedU16(attrCount, $"RadicalFieldDesc.custom_attr_count ({il2cppName}.{f.Name})");
                     fieldRows.Add(
-                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(f.Name)}, &{ftd}, {tiExpr}, {offsetExpr}, " +
-                        $"{(int)f.Attributes}, {staticAddrExpr}, {attrPtr}, {attrCount}u }}");
+                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(f.Name)}, &{ftd}, {staticAddrExpr}, {attrPtr}, " +
+                        $"static_cast<uint32_t>({offsetExpr}), {fFlags}u, {fAttrCount}u }}");
                 }
 
                 string fieldsVar = "nullptr";
@@ -1505,6 +1686,9 @@ internal sealed class RadicalBackend : IEmitBackend
                 bool clsIsCoreLib = trimMethods && RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
                 bool clsIsClosedList = clsIsCoreLib && IsClosedGenericList(cls);
                 bool clsIsCoreUnity = trimMethods && IsCoreUnityEngineModule(asmName);
+                bool clsIsTrimmedNonObject = trimMethods && !clsIsCoreLib && !clsIsCoreUnity
+                    && (cls.IsValueType || IsCompilerGeneratedOrStateMachine(cls));
+                bool clsIsEnumerator = clsIsTrimmedNonObject && ImplementsInterface(cls, "System.Collections.IEnumerator");
                 if (coreIncludeMethods.Contains(cls))
                 foreach (var m in cls.Methods)
                 {
@@ -1540,6 +1724,20 @@ internal sealed class RadicalBackend : IEmitBackend
                                 && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks"));
                         if (!keepUnity) continue;
                     }
+                    else if (clsIsTrimmedNonObject)
+                    {
+                        bool keepSpecial = isIcall
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0)
+                            || HasRuntimeInitializeOnLoadMethod(m)
+                            || m.Name == "OnBeforeSerialize" || m.Name == "OnAfterDeserialize"
+                            || m.Name.EndsWith(".OnBeforeSerialize", StringComparison.Ordinal)
+                            || m.Name.EndsWith(".OnAfterDeserialize", StringComparison.Ordinal)
+                            || (clsIsEnumerator && (m.Name == "MoveNext" || m.Name == "get_Current"
+                                || m.Name.EndsWith(".MoveNext", StringComparison.Ordinal)
+                                || m.Name.EndsWith(".get_Current", StringComparison.Ordinal)));
+                        if (!keepSpecial || (!isIcall && !HasInvokableBody(emitter, cls, m)))
+                            continue;
+                    }
                     else if (trimMethods && !isIcall && !HasInvokableBody(emitter, cls, m))
                     {
                         // Skip non-icall methods with no emitted invokable body (never reachable via il2cpp_runtime_invoke).
@@ -1549,24 +1747,22 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
                     string rtd = EmitTypeDesc(m.Signature.ReturnType);
                     string ptdVar = "nullptr";
-                    string ptiVar = "nullptr";
                     int pc = m.Signature.ParameterTypes.Length;
                     if (pc > 0)
                     {
                         var ptdRefs = new List<string>(pc);
-                        var ptiRefs = new List<string>(pc);
                         for (int pi = 0; pi < pc; pi++)
-                        {
                             ptdRefs.Add("&" + EmitTypeDesc(m.Signature.ParameterTypes[pi]));
-                            ptiRefs.Add(TypeInfoExprForTypeDesc(emitter, m.Signature.ParameterTypes[pi]));
+                        string ptdKey = string.Join(", ", ptdRefs);
+                        if (!paramListCache.TryGetValue(ptdKey, out string? existingPtd))
+                        {
+                            existingPtd = NameFor("_rad_mptd_", ptdKey);
+                            metaUnits[Bucket(ptdKey, metaCount)].AppendLine($"{shared} RadicalTypeDesc* const {existingPtd}[] = {{ {ptdKey} }};");
+                            paramListCache[ptdKey] = existingPtd;
                         }
-                        ptdVar = $"_rad_mptd_{cid}_{mLocalIdx}";
-                        ptiVar = $"_rad_mpti_{cid}_{mLocalIdx}";
-                        cu.AppendLine($"static const RadicalTypeDesc* const {ptdVar}[] = {{ {string.Join(", ", ptdRefs)} }};");
-                        cu.AppendLine($"static const Dn2CppTypeInfo* const {ptiVar}[] = {{ {string.Join(", ", ptiRefs)} }};");
+                        ptdVar = existingPtd;
                     }
 
-                    string fnPtrExpr = "nullptr";
                     string invPtrExpr = "nullptr";
                     // A closed generic over reference types runs its shared owner's body
                     // (UnityEvent<Node, Node> runs UnityEvent<__Canon, __Canon>'s): when the
@@ -1586,15 +1782,15 @@ internal sealed class RadicalBackend : IEmitBackend
                             invokers.Add((invName, sym, bodyOf));
                             if (!split) EmitTypedInvoker(sb, invName, sym, bodyOf, local: true);
                         }
-                        fnPtrExpr = $"reinterpret_cast<void*>(&{sym})";
                         invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
                     }
 
-                    string retTiExpr = TypeInfoExprForTypeDesc(emitter, m.Signature.ReturnType);
+                    ushort mParamCount = CheckedU16(pc, $"RadicalMethodDesc.param_count ({il2cppName}.{m.Name})");
+                    ushort mFlags = CheckedU16((int)m.Attributes, $"RadicalMethodDesc.flags ({il2cppName}.{m.Name})");
+                    ushort mIflags = CheckedU16((int)m.ImplAttributes, $"RadicalMethodDesc.iflags ({il2cppName}.{m.Name})");
                     methodRows.Add(
-                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, {tiExpr}, &{rtd}, {ptdVar}, {pc}u, " +
-                        $"{(uint)m.Attributes}u, {(uint)m.ImplAttributes}u, {(!m.IsStatic ? "true" : "false")}, " +
-                        $"{fnPtrExpr}, {invPtrExpr}, {retTiExpr}, {ptiVar} }}");
+                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, &{rtd}, {ptdVar}, {invPtrExpr}, " +
+                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")} }}");
                     mLocalIdx++;
                 }
 
@@ -1685,14 +1881,14 @@ internal sealed class RadicalBackend : IEmitBackend
                 string managedName = MetadataNameOf(cls);
 
                 string clrFullName = ClrFullNameOf(cls);
+                string clrFullExpr = clrFullName == il2cppName ? "nullptr" : RadicalCallIntrinsics.EscapeCppString(clrFullName);
+                ushort asmIdx16 = CheckedU16(asmIdx, $"RadicalClassDesc.assembly_index ({asmName})");
                 string cvar = $"_rad_cls_{cid}";
                 cu.AppendLine($"{shared} RadicalClassDesc {cvar} = {{");
-                cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(asmName)}, {RadicalCallIntrinsics.EscapeCppString(imgName)},");
-                cu.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, {RadicalCallIntrinsics.EscapeCppString(clrFullName)},");
-                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, {enumBaseExpr},");
-                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, {ilFlags}u,");
-                cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}, 0u,");
-                cu.AppendLine($"    {fieldsVar}, {fieldRows.Count}u, {methodsVar}, {methodRows.Count}u, {cctorExpr}");
+                cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(il2cppName)}, {clrFullExpr},");
+                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, &{byvalVar}, {enumBaseExpr}, {fieldsVar}, {methodsVar}, {cctorExpr},");
+                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {ilFlags}u, {fieldRows.Count}u, {methodRows.Count}u, static_cast<uint16_t>({valAlignExpr}), {asmIdx16}u,");
+                cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}");
                 cu.AppendLine("};");
                 classVars.Add("&" + cvar);
             }
@@ -1783,7 +1979,7 @@ internal sealed class RadicalBackend : IEmitBackend
         {
             // Each unit declares what it uses from the others: the shared type descriptors, stub type-infos,
             // class descriptors and invokers its text names.
-            var symbolRef = new System.Text.RegularExpressions.Regex(@"\b_rad_(td|sti|cls|inv)_[0-9a-f]{16}(?:_\d+)?\b");
+            var symbolRef = new System.Text.RegularExpressions.Regex(@"\b_rad_(td|sti|cls|inv|mptd|fattrs)_[0-9a-f]{16}(?:_\d+)?\b");
             string Declarations(string text)
             {
                 var names = new SortedSet<string>(StringComparer.Ordinal);
@@ -1792,7 +1988,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 foreach (string n in names)
                 {
                     if (n.StartsWith("_rad_inv_", StringComparison.Ordinal))
-                        d.AppendLine($"Dn2CppObject* {n}(void*, Dn2CppObject*, Dn2CppObject**, const Dn2CppTypeInfo*);");
+                        d.AppendLine($"Dn2CppObject* {n}(Dn2CppObject*, Dn2CppObject**, const Dn2CppTypeInfo*);");
+                    else if (n.StartsWith("_rad_mptd_", StringComparison.Ordinal))
+                        d.AppendLine($"extern const RadicalTypeDesc* const {n}[];");
+                    else if (n.StartsWith("_rad_fattrs_", StringComparison.Ordinal))
+                        d.AppendLine($"extern const Dn2CppTypeInfo* const {n}[];");
                     else
                         d.AppendLine($"extern const {(n.StartsWith("_rad_td_", StringComparison.Ordinal) ? "RadicalTypeDesc" : n.StartsWith("_rad_sti_", StringComparison.Ordinal) ? "Dn2CppTypeInfo" : "RadicalClassDesc")} {n};");
                 }
@@ -1863,7 +2063,7 @@ internal sealed class RadicalBackend : IEmitBackend
         string retCpp = CppTypes.Of(sig.ReturnType);
         bool hasRet = !sig.ReturnType.IsVoid;
 
-        sb.AppendLine($"{(local ? "static " : "")}Dn2CppObject* {invName}(void*, Dn2CppObject* _self, Dn2CppObject** _args, const Dn2CppTypeInfo* _retTi)");
+        sb.AppendLine($"{(local ? "static " : "")}Dn2CppObject* {invName}(Dn2CppObject* _self, Dn2CppObject** _args, const Dn2CppTypeInfo* _retTi)");
         sb.AppendLine("{");
         var callArgs = new List<string>();
         if (!m.IsStatic)
