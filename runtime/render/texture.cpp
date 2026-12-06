@@ -524,8 +524,18 @@ bool RenderTexture::create_on(gfx::Device* dev) {
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
     if (want_color && is_hdr_target_format(cf)) {
         if (!dev->hdr_targets()) {
-            // Backends without HDR render targets (sceGxm): draw as RGBA8 without a format mismatch on later create().
-            cf = gfx::Format::RGBA8;
+            // Backends without HDR render targets (sceGxm): draw as 8-bit UNorm without a format mismatch on later
+            // create(). RG11B10F has no alpha channel (reads 1), so preserve opaque alpha with RGBX8 where supported.
+            if (cf == gfx::Format::RG11B10F) {
+                gfx::TextureDesc probe;
+                probe.width = width;
+                probe.height = height;
+                probe.format = gfx::Format::RGBX8;
+                probe.render_target = true;
+                cf = dev->texture_supported(probe) ? gfx::Format::RGBX8 : gfx::Format::RGBA8;
+            } else {
+                cf = gfx::Format::RGBA8;
+            }
         } else if (cf == gfx::Format::RG11B10F) {
             gfx::TextureDesc probe;
             probe.width = width;

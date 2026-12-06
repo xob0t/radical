@@ -1465,11 +1465,19 @@ int32_t camera_hdr_format(const Camera* cam) {
     return s.tier_hdr_mode == 2 ? fmt::B10G11R11_UFloatPack32 : fmt::R16G16B16A16_SFloat;
 }
 
-// The colour format a camera with image effects draws its scene into: its HDR format, else 8-bit RGBA.
-int32_t camera_effect_format(const Camera* cam) {
-    int32_t f = camera_hdr_format(cam);
-    return f != fmt::None ? f : fmt::R8G8B8A8_UNorm;
+// The colour format a camera with image effects draws its scene into: its HDR format on devices with HDR targets,
+// B10G11R11_UFloatPack32 when an HDR camera wants the no-alpha R11G11B10 tier on a device without HDR targets (so
+// RenderTexture::create_on backs it with RGBX8 and shaders sampling camera alpha read 1, matching D3D11), else 8-bit
+// RGBA.
+int32_t camera_effect_format(const Camera* cam, const gfx::Device* dev) {
+    if (!cam || !cam->allow_hdr) return fmt::R8G8B8A8_UNorm;
+    const assets::Settings& s = assets::settings();
+    if (!s.tier_use_hdr) return fmt::R8G8B8A8_UNorm;
+    if (s.tier_hdr_mode == 2) return fmt::B10G11R11_UFloatPack32;
+    return (dev && dev->hdr_targets()) ? fmt::R16G16B16A16_SFloat : fmt::R8G8B8A8_UNorm;
 }
+
+int32_t camera_effect_format(const Camera* cam) { return camera_effect_format(cam, device()); }
 
 namespace {
 // Whether a camera with a target texture and no image effects draws its scene into an HDR temporary and copies that
