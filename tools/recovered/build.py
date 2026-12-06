@@ -1471,6 +1471,29 @@ IL2CPP_OUTPUTS = ("build/GameAssembly.dll", "Data/Metadata/global-metadata.dat")
 DN2CPP_PC_OUTPUTS = ("build/GameAssembly.dll",)
 
 
+def persistent_calls_list(p):
+    """The targets of the game's UnityEvent persistent calls (persistent_calls.py), written to
+    <arch>/persistent-calls.tsv for RadicalDn2Cpp's --persistent-calls: {"path", "sha256", "targets"}. None when the
+    pack names no data folder or the install isn't there."""
+    import persistent_calls
+    game = p.game
+    if not game or p.pack is None or p.pack.data is None:
+        log("  persistent calls: no game data folder; none kept by name")
+        return None
+    data = Path(game) / p.pack.data
+    if not data.is_dir():
+        log(f"  persistent calls: no {data}; none kept by name")
+        return None
+    targets, unresolved = persistent_calls.scan(data)
+    out = p.arch_dir / "persistent-calls.tsv"
+    persistent_calls.write_tsv(targets, out)
+    for name, at, method, why in unresolved:
+        log(f"  persistent calls: {name} at {at}: {method} not kept ({why})")
+    log(f"  persistent calls: {len(targets)} methods on their targets' types, from "
+        f"{sum(e['count'] for e in targets.values())} calls in {data.name}")
+    return {"path": out.as_posix(), "sha256": sha256(out), "targets": len(targets)}
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1519,6 +1542,10 @@ def dn2cpp_transpile(p, a):
             sys.exit(f"dn2cpp: --preserve-list file not found: {pl_path}")
         cmd += ["--preserve-list", pl_path]
         preserve_entries.append({"path": pl_path.as_posix(), "sha256": sha256(pl_path)})
+    # A UnityEvent finds its persistent calls' methods by reflection: no IL names them, so they are kept by name.
+    p.persistent_calls = persistent_calls_list(p)
+    if p.persistent_calls:
+        cmd += ["--persistent-calls", p.persistent_calls["path"]]
     run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
     for entry in preserve_entries:
         pl_path = Path(entry["path"])
@@ -1562,6 +1589,8 @@ def dn2cpp_convert_vita(p, a, after):
     extra = {}
     if preserve_entries:
         extra["preserve_list"] = preserve_entries
+    if getattr(p, "persistent_calls", None):
+        extra["persistent_calls"] = p.persistent_calls
     if getattr(a, "dn2cpp_trim_reflection", False):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
@@ -1816,6 +1845,8 @@ def dn2cpp_build_pc(p, a, after):
     extra = {}
     if preserve_entries:
         extra["preserve_list"] = preserve_entries
+    if getattr(p, "persistent_calls", None):
+        extra["persistent_calls"] = p.persistent_calls
     if getattr(a, "dn2cpp_trim_reflection", False):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):

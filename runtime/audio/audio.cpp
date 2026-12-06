@@ -61,7 +61,7 @@ AudioManagerData read_audio_manager() {
     ser::SerializedFile* ggm = assets::db().file("globalgamemanagers");
     if (!ggm) return d;
     for (const ser::ObjectInfo& o : ggm->objects())
-        if (o.class_id == kAudioManagerClassId) {
+        if (ggm->object_class_id(o) == kAudioManagerClassId) {
             if (!assets::db().load_into(ser::ObjectHandle{ggm, &o}, kAudioManagerTable, &d))
                 RWARN("audio", "AudioManager unreadable; defaults");
             break;
@@ -873,6 +873,22 @@ void shutdown() {
         std::lock_guard<std::mutex> lock(g_files_mutex);
         g_files.clear();
     }
+}
+
+MemoryStats memory_stats() {
+    MemoryStats m;
+    if (g_clip_tables_alive) {
+        for (const auto& [clip, audio] : g_clips) {
+            if (audio && audio->ready()) {
+                m.clips_ready++;
+                m.in_memory_bytes += audio->memory_bytes();
+                m.read_ahead_bytes += audio->read_ahead_bytes();
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        m.fsb5_banks = g_fsb5_banks.size();
+    }
+    return m;
 }
 
 }  // namespace radical::audio

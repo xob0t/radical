@@ -40,8 +40,6 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-#define OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
-
 // ---- element tables for vectors of scalars ----
 
 const ser::Field kF32Elem[] = {{"", ser::FieldKind::F32, 0}};
@@ -60,7 +58,7 @@ const ser::Field kU8Elem[] = {{"", ser::FieldKind::U8, 0}};
 const ser::FieldTable kU8Table = {"bool", kU8Elem, 1};
 const ser::ArrayOps kU8Vec = {&kU8Table, ser::vec_resize<std::vector<uint8_t>>, ser::vec_at<std::vector<uint8_t>>};
 
-const ser::Field kV2Elem[] = {{"x", ser::FieldKind::F32, OFF(Vector2, x)}, {"y", ser::FieldKind::F32, OFF(Vector2, y)}};
+const ser::Field kV2Elem[] = {{"x", ser::FieldKind::F32, RADICAL_SER_OFF(Vector2, x)}, {"y", ser::FieldKind::F32, RADICAL_SER_OFF(Vector2, y)}};
 const ser::FieldTable kV2Table = {"Vector2f", kV2Elem, 2};
 const ser::ArrayOps kV2Vec = {&kV2Table, ser::vec_resize<std::vector<Vector2>>, ser::vec_at<std::vector<Vector2>>};
 
@@ -77,13 +75,13 @@ struct BindingData {
     uint8_t custom_type = 0, is_pptr = 0, is_int = 0;
 };
 const ser::Field kBindingFields[] = {
-    {"path", ser::FieldKind::U32, OFF(BindingData, path)},
-    {"attribute", ser::FieldKind::U32, OFF(BindingData, attribute)},
-    {"script", ser::FieldKind::Struct, OFF(BindingData, script), &u::PPtr::kFields},
-    {"typeID", ser::FieldKind::I32, OFF(BindingData, type_id)},
-    {"customType", ser::FieldKind::U8, OFF(BindingData, custom_type)},
-    {"isPPtrCurve", ser::FieldKind::U8, OFF(BindingData, is_pptr)},
-    {"isIntCurve", ser::FieldKind::U8, OFF(BindingData, is_int), nullptr, nullptr, true},
+    {"path", ser::FieldKind::U32, RADICAL_SER_OFF(BindingData, path)},
+    {"attribute", ser::FieldKind::U32, RADICAL_SER_OFF(BindingData, attribute)},
+    {"script", ser::FieldKind::Struct, RADICAL_SER_OFF(BindingData, script), &u::PPtr::kFields},
+    {"typeID", ser::FieldKind::I32, RADICAL_SER_OFF(BindingData, type_id)},
+    {"customType", ser::FieldKind::U8, RADICAL_SER_OFF(BindingData, custom_type)},
+    {"isPPtrCurve", ser::FieldKind::U8, RADICAL_SER_OFF(BindingData, is_pptr)},
+    {"isIntCurve", ser::FieldKind::U8, RADICAL_SER_OFF(BindingData, is_int), nullptr, nullptr, true},
 };
 const ser::FieldTable kBindingTable = {"GenericBinding", kBindingFields, sizeof kBindingFields / sizeof kBindingFields[0]};
 const ser::ArrayOps kBindingVec = {&kBindingTable, ser::vec_resize<std::vector<BindingData>>,
@@ -97,13 +95,13 @@ struct EventData {
     int32_t int_param = 0, message_options = 0;
 };
 const ser::Field kEventFields[] = {
-    {"time", ser::FieldKind::F32, OFF(EventData, time)},
-    {"functionName", ser::FieldKind::String, OFF(EventData, function)},
-    {"data", ser::FieldKind::String, OFF(EventData, data)},
-    {"objectReferenceParameter", ser::FieldKind::Struct, OFF(EventData, object), &u::PPtr::kFields},
-    {"floatParameter", ser::FieldKind::F32, OFF(EventData, float_param)},
-    {"intParameter", ser::FieldKind::I32, OFF(EventData, int_param)},
-    {"messageOptions", ser::FieldKind::I32, OFF(EventData, message_options)},
+    {"time", ser::FieldKind::F32, RADICAL_SER_OFF(EventData, time)},
+    {"functionName", ser::FieldKind::String, RADICAL_SER_OFF(EventData, function)},
+    {"data", ser::FieldKind::String, RADICAL_SER_OFF(EventData, data)},
+    {"objectReferenceParameter", ser::FieldKind::Struct, RADICAL_SER_OFF(EventData, object), &u::PPtr::kFields},
+    {"floatParameter", ser::FieldKind::F32, RADICAL_SER_OFF(EventData, float_param)},
+    {"intParameter", ser::FieldKind::I32, RADICAL_SER_OFF(EventData, int_param)},
+    {"messageOptions", ser::FieldKind::I32, RADICAL_SER_OFF(EventData, message_options)},
 };
 const ser::FieldTable kEventTable = {"AnimationEvent", kEventFields, sizeof kEventFields / sizeof kEventFields[0]};
 const ser::ArrayOps kEventVec = {&kEventTable, ser::vec_resize<std::vector<EventData>>,
@@ -129,26 +127,26 @@ struct ClipRaw {
 };
 #define CLIP "m_MuscleClip.m_Clip.data."
 const ser::Field kClipFields[] = {
-    {"m_Name", ser::FieldKind::String, OFF(ClipRaw, name)},
-    {"m_Legacy", ser::FieldKind::Bool, OFF(ClipRaw, legacy), nullptr, nullptr, true},
-    {"m_SampleRate", ser::FieldKind::F32, OFF(ClipRaw, sample_rate), nullptr, nullptr, true},
-    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, OFF(ClipRaw, start_time), nullptr, nullptr, true},
-    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, OFF(ClipRaw, stop_time), nullptr, nullptr, true},
-    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, OFF(ClipRaw, loop_time), nullptr, nullptr, true},
-    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, OFF(ClipRaw, streamed), nullptr, &kU32Vec, true},
-    {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, OFF(ClipRaw, streamed_curves), nullptr, nullptr, true},
-    {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, OFF(ClipRaw, discrete_curves), nullptr, nullptr,
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ClipRaw, name)},
+    {"m_Legacy", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, legacy), nullptr, nullptr, true},
+    {"m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, sample_rate), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, start_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, stop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, loop_time), nullptr, nullptr, true},
+    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, streamed), nullptr, &kU32Vec, true},
+    {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipRaw, streamed_curves), nullptr, nullptr, true},
+    {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipRaw, discrete_curves), nullptr, nullptr,
      true},
-    {CLIP "m_DenseClip.m_FrameCount", ser::FieldKind::I32, OFF(ClipRaw, dense_frames), nullptr, nullptr, true},
-    {CLIP "m_DenseClip.m_CurveCount", ser::FieldKind::U32, OFF(ClipRaw, dense_curves), nullptr, nullptr, true},
-    {CLIP "m_DenseClip.m_SampleRate", ser::FieldKind::F32, OFF(ClipRaw, dense_rate), nullptr, nullptr, true},
-    {CLIP "m_DenseClip.m_BeginTime", ser::FieldKind::F32, OFF(ClipRaw, dense_begin), nullptr, nullptr, true},
-    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, OFF(ClipRaw, dense), nullptr, &kF32Vec, true},
-    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, OFF(ClipRaw, constants), nullptr, &kF32Vec, true},
-    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, OFF(ClipRaw, bindings), nullptr, &kBindingVec,
+    {CLIP "m_DenseClip.m_FrameCount", ser::FieldKind::I32, RADICAL_SER_OFF(ClipRaw, dense_frames), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_CurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipRaw, dense_curves), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, dense_rate), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_BeginTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, dense_begin), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, dense), nullptr, &kF32Vec, true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, constants), nullptr, &kF32Vec, true},
+    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, bindings), nullptr, &kBindingVec,
      true},
-    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::Array, OFF(ClipRaw, pptrs), nullptr, &kPPtrVec, true},
-    {"m_Events", ser::FieldKind::Array, OFF(ClipRaw, events), nullptr, &kEventVec, true},
+    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, pptrs), nullptr, &kPPtrVec, true},
+    {"m_Events", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, events), nullptr, &kEventVec, true},
 };
 #undef CLIP
 const ser::FieldTable kClipTable = {"AnimationClip", kClipFields, sizeof kClipFields / sizeof kClipFields[0]};
@@ -287,10 +285,10 @@ struct ConditionData {
     float threshold = 0, exit_time = 0;
 };
 const ser::Field kConditionFields[] = {
-    {"data.m_ConditionMode", ser::FieldKind::U32, OFF(ConditionData, mode)},
-    {"data.m_EventID", ser::FieldKind::U32, OFF(ConditionData, event)},
-    {"data.m_EventThreshold", ser::FieldKind::F32, OFF(ConditionData, threshold)},
-    {"data.m_ExitTime", ser::FieldKind::F32, OFF(ConditionData, exit_time), nullptr, nullptr, true},
+    {"data.m_ConditionMode", ser::FieldKind::U32, RADICAL_SER_OFF(ConditionData, mode)},
+    {"data.m_EventID", ser::FieldKind::U32, RADICAL_SER_OFF(ConditionData, event)},
+    {"data.m_EventThreshold", ser::FieldKind::F32, RADICAL_SER_OFF(ConditionData, threshold)},
+    {"data.m_ExitTime", ser::FieldKind::F32, RADICAL_SER_OFF(ConditionData, exit_time), nullptr, nullptr, true},
 };
 const ser::FieldTable kConditionTable = {"ConditionConstant", kConditionFields, 4};
 const ser::ArrayOps kConditionVec = {&kConditionTable, ser::vec_resize<std::vector<ConditionData>>,
@@ -305,20 +303,20 @@ struct TransitionData {
     bool ordered = true, to_self = true;
 };
 const ser::Field kTransitionFields[] = {
-    {"data.m_ConditionConstantArray", ser::FieldKind::Array, OFF(TransitionData, conditions), nullptr, &kConditionVec,
+    {"data.m_ConditionConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(TransitionData, conditions), nullptr, &kConditionVec,
      true},
-    {"data.m_DestinationState", ser::FieldKind::U32, OFF(TransitionData, destination)},
-    {"data.m_FullPathID", ser::FieldKind::U32, OFF(TransitionData, full_path), nullptr, nullptr, true},
-    {"data.m_ID", ser::FieldKind::U32, OFF(TransitionData, id), nullptr, nullptr, true},
-    {"data.m_UserID", ser::FieldKind::U32, OFF(TransitionData, user_id), nullptr, nullptr, true},
-    {"data.m_TransitionDuration", ser::FieldKind::F32, OFF(TransitionData, duration)},
-    {"data.m_TransitionOffset", ser::FieldKind::F32, OFF(TransitionData, offset)},
-    {"data.m_ExitTime", ser::FieldKind::F32, OFF(TransitionData, exit_time), nullptr, nullptr, true},
-    {"data.m_HasExitTime", ser::FieldKind::Bool, OFF(TransitionData, has_exit_time), nullptr, nullptr, true},
-    {"data.m_HasFixedDuration", ser::FieldKind::Bool, OFF(TransitionData, fixed_duration), nullptr, nullptr, true},
-    {"data.m_InterruptionSource", ser::FieldKind::I32, OFF(TransitionData, interruption), nullptr, nullptr, true},
-    {"data.m_OrderedInterruption", ser::FieldKind::Bool, OFF(TransitionData, ordered), nullptr, nullptr, true},
-    {"data.m_CanTransitionToSelf", ser::FieldKind::Bool, OFF(TransitionData, to_self), nullptr, nullptr, true},
+    {"data.m_DestinationState", ser::FieldKind::U32, RADICAL_SER_OFF(TransitionData, destination)},
+    {"data.m_FullPathID", ser::FieldKind::U32, RADICAL_SER_OFF(TransitionData, full_path), nullptr, nullptr, true},
+    {"data.m_ID", ser::FieldKind::U32, RADICAL_SER_OFF(TransitionData, id), nullptr, nullptr, true},
+    {"data.m_UserID", ser::FieldKind::U32, RADICAL_SER_OFF(TransitionData, user_id), nullptr, nullptr, true},
+    {"data.m_TransitionDuration", ser::FieldKind::F32, RADICAL_SER_OFF(TransitionData, duration)},
+    {"data.m_TransitionOffset", ser::FieldKind::F32, RADICAL_SER_OFF(TransitionData, offset)},
+    {"data.m_ExitTime", ser::FieldKind::F32, RADICAL_SER_OFF(TransitionData, exit_time), nullptr, nullptr, true},
+    {"data.m_HasExitTime", ser::FieldKind::Bool, RADICAL_SER_OFF(TransitionData, has_exit_time), nullptr, nullptr, true},
+    {"data.m_HasFixedDuration", ser::FieldKind::Bool, RADICAL_SER_OFF(TransitionData, fixed_duration), nullptr, nullptr, true},
+    {"data.m_InterruptionSource", ser::FieldKind::I32, RADICAL_SER_OFF(TransitionData, interruption), nullptr, nullptr, true},
+    {"data.m_OrderedInterruption", ser::FieldKind::Bool, RADICAL_SER_OFF(TransitionData, ordered), nullptr, nullptr, true},
+    {"data.m_CanTransitionToSelf", ser::FieldKind::Bool, RADICAL_SER_OFF(TransitionData, to_self), nullptr, nullptr, true},
 };
 const ser::FieldTable kTransitionTable = {"TransitionConstant", kTransitionFields,
                                           sizeof kTransitionFields / sizeof kTransitionFields[0]};
@@ -335,19 +333,19 @@ struct BlendNodeData {
     float duration = 0, cycle_offset = 0;
 };
 const ser::Field kBlendNodeFields[] = {
-    {"data.m_BlendType", ser::FieldKind::U32, OFF(BlendNodeData, type), nullptr, nullptr, true},
-    {"data.m_BlendEventID", ser::FieldKind::U32, OFF(BlendNodeData, event_x), nullptr, nullptr, true},
-    {"data.m_BlendEventYID", ser::FieldKind::U32, OFF(BlendNodeData, event_y), nullptr, nullptr, true},
-    {"data.m_ChildIndices", ser::FieldKind::Array, OFF(BlendNodeData, children), nullptr, &kU32Vec, true},
-    {"data.m_Blend1dData.data.m_ChildThresholdArray", ser::FieldKind::Array, OFF(BlendNodeData, thresholds), nullptr,
+    {"data.m_BlendType", ser::FieldKind::U32, RADICAL_SER_OFF(BlendNodeData, type), nullptr, nullptr, true},
+    {"data.m_BlendEventID", ser::FieldKind::U32, RADICAL_SER_OFF(BlendNodeData, event_x), nullptr, nullptr, true},
+    {"data.m_BlendEventYID", ser::FieldKind::U32, RADICAL_SER_OFF(BlendNodeData, event_y), nullptr, nullptr, true},
+    {"data.m_ChildIndices", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, children), nullptr, &kU32Vec, true},
+    {"data.m_Blend1dData.data.m_ChildThresholdArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, thresholds), nullptr,
      &kF32Vec, true},
-    {"data.m_Blend2dData.data.m_ChildPositionArray", ser::FieldKind::Array, OFF(BlendNodeData, positions), nullptr,
+    {"data.m_Blend2dData.data.m_ChildPositionArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, positions), nullptr,
      &kV2Vec, true},
-    {"data.m_BlendDirectData.data.m_ChildBlendEventIDArray", ser::FieldKind::Array, OFF(BlendNodeData, direct),
+    {"data.m_BlendDirectData.data.m_ChildBlendEventIDArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, direct),
      nullptr, &kU32Vec, true},
-    {"data.m_ClipID", ser::FieldKind::U32, OFF(BlendNodeData, clip_id), nullptr, nullptr, true},
-    {"data.m_Duration", ser::FieldKind::F32, OFF(BlendNodeData, duration), nullptr, nullptr, true},
-    {"data.m_CycleOffset", ser::FieldKind::F32, OFF(BlendNodeData, cycle_offset), nullptr, nullptr, true},
+    {"data.m_ClipID", ser::FieldKind::U32, RADICAL_SER_OFF(BlendNodeData, clip_id), nullptr, nullptr, true},
+    {"data.m_Duration", ser::FieldKind::F32, RADICAL_SER_OFF(BlendNodeData, duration), nullptr, nullptr, true},
+    {"data.m_CycleOffset", ser::FieldKind::F32, RADICAL_SER_OFF(BlendNodeData, cycle_offset), nullptr, nullptr, true},
 };
 const ser::FieldTable kBlendNodeTable = {"BlendTreeNodeConstant", kBlendNodeFields,
                                          sizeof kBlendNodeFields / sizeof kBlendNodeFields[0]};
@@ -358,7 +356,7 @@ struct BlendTreeData {
     std::vector<BlendNodeData> nodes;
 };
 const ser::Field kBlendTreeFields[] = {
-    {"data.m_NodeArray", ser::FieldKind::Array, OFF(BlendTreeData, nodes), nullptr, &kBlendNodeVec, true},
+    {"data.m_NodeArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendTreeData, nodes), nullptr, &kBlendNodeVec, true},
 };
 const ser::FieldTable kBlendTreeTable = {"BlendTreeConstant", kBlendTreeFields, 1};
 const ser::ArrayOps kBlendTreeVec = {&kBlendTreeTable, ser::vec_resize<std::vector<BlendTreeData>>,
@@ -374,21 +372,21 @@ struct StateData {
     bool write_defaults = true, loop = false;
 };
 const ser::Field kStateFields[] = {
-    {"data.m_TransitionConstantArray", ser::FieldKind::Array, OFF(StateData, transitions), nullptr, &kTransitionVec,
+    {"data.m_TransitionConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateData, transitions), nullptr, &kTransitionVec,
      true},
-    {"data.m_BlendTreeConstantIndexArray", ser::FieldKind::Array, OFF(StateData, tree_index), nullptr, &kI32Vec, true},
-    {"data.m_BlendTreeConstantArray", ser::FieldKind::Array, OFF(StateData, trees), nullptr, &kBlendTreeVec, true},
-    {"data.m_NameID", ser::FieldKind::U32, OFF(StateData, name), nullptr, nullptr, true},
-    {"data.m_PathID", ser::FieldKind::U32, OFF(StateData, path), nullptr, nullptr, true},
-    {"data.m_FullPathID", ser::FieldKind::U32, OFF(StateData, full_path), nullptr, nullptr, true},
-    {"data.m_TagID", ser::FieldKind::U32, OFF(StateData, tag), nullptr, nullptr, true},
-    {"data.m_SpeedParamID", ser::FieldKind::U32, OFF(StateData, speed_param), nullptr, nullptr, true},
-    {"data.m_CycleOffsetParamID", ser::FieldKind::U32, OFF(StateData, cycle_param), nullptr, nullptr, true},
-    {"data.m_TimeParamID", ser::FieldKind::U32, OFF(StateData, time_param), nullptr, nullptr, true},
-    {"data.m_Speed", ser::FieldKind::F32, OFF(StateData, speed), nullptr, nullptr, true},
-    {"data.m_CycleOffset", ser::FieldKind::F32, OFF(StateData, cycle_offset), nullptr, nullptr, true},
-    {"data.m_WriteDefaultValues", ser::FieldKind::Bool, OFF(StateData, write_defaults), nullptr, nullptr, true},
-    {"data.m_Loop", ser::FieldKind::Bool, OFF(StateData, loop), nullptr, nullptr, true},
+    {"data.m_BlendTreeConstantIndexArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateData, tree_index), nullptr, &kI32Vec, true},
+    {"data.m_BlendTreeConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateData, trees), nullptr, &kBlendTreeVec, true},
+    {"data.m_NameID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, name), nullptr, nullptr, true},
+    {"data.m_PathID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, path), nullptr, nullptr, true},
+    {"data.m_FullPathID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, full_path), nullptr, nullptr, true},
+    {"data.m_TagID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, tag), nullptr, nullptr, true},
+    {"data.m_SpeedParamID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, speed_param), nullptr, nullptr, true},
+    {"data.m_CycleOffsetParamID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, cycle_param), nullptr, nullptr, true},
+    {"data.m_TimeParamID", ser::FieldKind::U32, RADICAL_SER_OFF(StateData, time_param), nullptr, nullptr, true},
+    {"data.m_Speed", ser::FieldKind::F32, RADICAL_SER_OFF(StateData, speed), nullptr, nullptr, true},
+    {"data.m_CycleOffset", ser::FieldKind::F32, RADICAL_SER_OFF(StateData, cycle_offset), nullptr, nullptr, true},
+    {"data.m_WriteDefaultValues", ser::FieldKind::Bool, RADICAL_SER_OFF(StateData, write_defaults), nullptr, nullptr, true},
+    {"data.m_Loop", ser::FieldKind::Bool, RADICAL_SER_OFF(StateData, loop), nullptr, nullptr, true},
 };
 const ser::FieldTable kStateTable = {"StateConstant", kStateFields, sizeof kStateFields / sizeof kStateFields[0]};
 const ser::ArrayOps kStateVec = {&kStateTable, ser::vec_resize<std::vector<StateData>>,
@@ -399,8 +397,8 @@ struct SelTransitionData {
     std::vector<ConditionData> conditions;
 };
 const ser::Field kSelTransitionFields[] = {
-    {"data.m_Destination", ser::FieldKind::U32, OFF(SelTransitionData, destination)},
-    {"data.m_ConditionConstantArray", ser::FieldKind::Array, OFF(SelTransitionData, conditions), nullptr,
+    {"data.m_Destination", ser::FieldKind::U32, RADICAL_SER_OFF(SelTransitionData, destination)},
+    {"data.m_ConditionConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(SelTransitionData, conditions), nullptr,
      &kConditionVec, true},
 };
 const ser::FieldTable kSelTransitionTable = {"SelectorTransitionConstant", kSelTransitionFields, 2};
@@ -413,10 +411,10 @@ struct SelectorData {
     bool is_entry = false;
 };
 const ser::Field kSelectorFields[] = {
-    {"data.m_TransitionConstantArray", ser::FieldKind::Array, OFF(SelectorData, transitions), nullptr,
+    {"data.m_TransitionConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(SelectorData, transitions), nullptr,
      &kSelTransitionVec, true},
-    {"data.m_FullPathID", ser::FieldKind::U32, OFF(SelectorData, full_path), nullptr, nullptr, true},
-    {"data.m_IsEntry", ser::FieldKind::Bool, OFF(SelectorData, is_entry), nullptr, nullptr, true},
+    {"data.m_FullPathID", ser::FieldKind::U32, RADICAL_SER_OFF(SelectorData, full_path), nullptr, nullptr, true},
+    {"data.m_IsEntry", ser::FieldKind::Bool, RADICAL_SER_OFF(SelectorData, is_entry), nullptr, nullptr, true},
 };
 const ser::FieldTable kSelectorTable = {"SelectorStateConstant", kSelectorFields, 3};
 const ser::ArrayOps kSelectorVec = {&kSelectorTable, ser::vec_resize<std::vector<SelectorData>>,
@@ -429,12 +427,12 @@ struct StateMachineData {
     uint32_t default_state = 0;
 };
 const ser::Field kStateMachineFields[] = {
-    {"data.m_StateConstantArray", ser::FieldKind::Array, OFF(StateMachineData, states), nullptr, &kStateVec, true},
-    {"data.m_AnyStateTransitionConstantArray", ser::FieldKind::Array, OFF(StateMachineData, any), nullptr,
+    {"data.m_StateConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateMachineData, states), nullptr, &kStateVec, true},
+    {"data.m_AnyStateTransitionConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateMachineData, any), nullptr,
      &kTransitionVec, true},
-    {"data.m_SelectorStateConstantArray", ser::FieldKind::Array, OFF(StateMachineData, selectors), nullptr,
+    {"data.m_SelectorStateConstantArray", ser::FieldKind::Array, RADICAL_SER_OFF(StateMachineData, selectors), nullptr,
      &kSelectorVec, true},
-    {"data.m_DefaultState", ser::FieldKind::U32, OFF(StateMachineData, default_state), nullptr, nullptr, true},
+    {"data.m_DefaultState", ser::FieldKind::U32, RADICAL_SER_OFF(StateMachineData, default_state), nullptr, nullptr, true},
 };
 const ser::FieldTable kStateMachineTable = {"StateMachineConstant", kStateMachineFields, 4};
 const ser::ArrayOps kStateMachineVec = {&kStateMachineTable, ser::vec_resize<std::vector<StateMachineData>>,
@@ -447,14 +445,14 @@ struct LayerData {
     bool synced_timing = false;
 };
 const ser::Field kLayerFields[] = {
-    {"data.m_StateMachineIndex", ser::FieldKind::U32, OFF(LayerData, state_machine)},
-    {"data.m_StateMachineSynchronizedLayerIndex", ser::FieldKind::U32, OFF(LayerData, motion_set), nullptr, nullptr,
+    {"data.m_StateMachineIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, state_machine)},
+    {"data.m_StateMachineSynchronizedLayerIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, motion_set), nullptr, nullptr,
      true},
-    {"data.m_Binding", ser::FieldKind::U32, OFF(LayerData, binding), nullptr, nullptr, true},
-    {"data.(int&)m_LayerBlendingMode|data.m_LayerBlendingMode", ser::FieldKind::I32, OFF(LayerData, blending), nullptr,
+    {"data.m_Binding", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, binding), nullptr, nullptr, true},
+    {"data.(int&)m_LayerBlendingMode|data.m_LayerBlendingMode", ser::FieldKind::I32, RADICAL_SER_OFF(LayerData, blending), nullptr,
      nullptr, true},
-    {"data.m_DefaultWeight", ser::FieldKind::F32, OFF(LayerData, weight), nullptr, nullptr, true},
-    {"data.m_SyncedLayerAffectsTiming", ser::FieldKind::Bool, OFF(LayerData, synced_timing), nullptr, nullptr, true},
+    {"data.m_DefaultWeight", ser::FieldKind::F32, RADICAL_SER_OFF(LayerData, weight), nullptr, nullptr, true},
+    {"data.m_SyncedLayerAffectsTiming", ser::FieldKind::Bool, RADICAL_SER_OFF(LayerData, synced_timing), nullptr, nullptr, true},
 };
 const ser::FieldTable kLayerTable = {"LayerConstant", kLayerFields, sizeof kLayerFields / sizeof kLayerFields[0]};
 const ser::ArrayOps kLayerVec = {&kLayerTable, ser::vec_resize<std::vector<LayerData>>,
@@ -464,9 +462,9 @@ struct ValueData {
     uint32_t id = 0, type = 0, index = 0;
 };
 const ser::Field kValueFields[] = {
-    {"m_ID", ser::FieldKind::U32, OFF(ValueData, id)},
-    {"m_Type", ser::FieldKind::U32, OFF(ValueData, type)},
-    {"m_Index", ser::FieldKind::U32, OFF(ValueData, index)},
+    {"m_ID", ser::FieldKind::U32, RADICAL_SER_OFF(ValueData, id)},
+    {"m_Type", ser::FieldKind::U32, RADICAL_SER_OFF(ValueData, type)},
+    {"m_Index", ser::FieldKind::U32, RADICAL_SER_OFF(ValueData, index)},
 };
 const ser::FieldTable kValueTable = {"ValueConstant", kValueFields, 3};
 const ser::ArrayOps kValueVec = {&kValueTable, ser::vec_resize<std::vector<ValueData>>,
@@ -477,8 +475,8 @@ struct TosData {
     std::string second;
 };
 const ser::Field kTosFields[] = {
-    {"first", ser::FieldKind::U32, OFF(TosData, first)},
-    {"second", ser::FieldKind::String, OFF(TosData, second)},
+    {"first", ser::FieldKind::U32, RADICAL_SER_OFF(TosData, first)},
+    {"second", ser::FieldKind::String, RADICAL_SER_OFF(TosData, second)},
 };
 const ser::FieldTable kTosTable = {"pair", kTosFields, 2};
 const ser::ArrayOps kTosVec = {&kTosTable, ser::vec_resize<std::vector<TosData>>, ser::vec_at<std::vector<TosData>>};
@@ -495,20 +493,20 @@ struct ControllerRaw {
     std::vector<u::PPtr> clips;
 };
 const ser::Field kControllerFields[] = {
-    {"m_Name", ser::FieldKind::String, OFF(ControllerRaw, name)},
-    {"m_Controller.m_LayerArray", ser::FieldKind::Array, OFF(ControllerRaw, layers), nullptr, &kLayerVec, true},
-    {"m_Controller.m_StateMachineArray", ser::FieldKind::Array, OFF(ControllerRaw, machines), nullptr,
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ControllerRaw, name)},
+    {"m_Controller.m_LayerArray", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, layers), nullptr, &kLayerVec, true},
+    {"m_Controller.m_StateMachineArray", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, machines), nullptr,
      &kStateMachineVec, true},
-    {"m_Controller.m_Values.data.m_ValueArray", ser::FieldKind::Array, OFF(ControllerRaw, values), nullptr, &kValueVec,
+    {"m_Controller.m_Values.data.m_ValueArray", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, values), nullptr, &kValueVec,
      true},
-    {"m_Controller.m_DefaultValues.data.m_FloatValues", ser::FieldKind::Array, OFF(ControllerRaw, float_values),
+    {"m_Controller.m_DefaultValues.data.m_FloatValues", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, float_values),
      nullptr, &kF32Vec, true},
-    {"m_Controller.m_DefaultValues.data.m_IntValues", ser::FieldKind::Array, OFF(ControllerRaw, int_values), nullptr,
+    {"m_Controller.m_DefaultValues.data.m_IntValues", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, int_values), nullptr,
      &kI32Vec, true},
-    {"m_Controller.m_DefaultValues.data.m_BoolValues", ser::FieldKind::Array, OFF(ControllerRaw, bool_values), nullptr,
+    {"m_Controller.m_DefaultValues.data.m_BoolValues", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, bool_values), nullptr,
      &kU8Vec, true},
-    {"m_TOS", ser::FieldKind::Array, OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
-    {"m_AnimationClips", ser::FieldKind::Array, OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
+    {"m_TOS", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
+    {"m_AnimationClips", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
 };
 const ser::FieldTable kControllerTable = {"AnimatorController", kControllerFields,
                                           sizeof kControllerFields / sizeof kControllerFields[0]};
@@ -626,8 +624,8 @@ struct OverrideData {
     u::PPtr original, replacement;
 };
 const ser::Field kOverrideFields[] = {
-    {"m_OriginalClip", ser::FieldKind::Struct, OFF(OverrideData, original), &u::PPtr::kFields},
-    {"m_OverrideClip", ser::FieldKind::Struct, OFF(OverrideData, replacement), &u::PPtr::kFields},
+    {"m_OriginalClip", ser::FieldKind::Struct, RADICAL_SER_OFF(OverrideData, original), &u::PPtr::kFields},
+    {"m_OverrideClip", ser::FieldKind::Struct, RADICAL_SER_OFF(OverrideData, replacement), &u::PPtr::kFields},
 };
 const ser::FieldTable kOverrideTable = {"AnimationClipOverride", kOverrideFields, 2};
 const ser::ArrayOps kOverrideVec = {&kOverrideTable, ser::vec_resize<std::vector<OverrideData>>,
@@ -639,9 +637,9 @@ struct OverrideControllerRaw {
     std::vector<OverrideData> clips;
 };
 const ser::Field kOverrideControllerFields[] = {
-    {"m_Name", ser::FieldKind::String, OFF(OverrideControllerRaw, name)},
-    {"m_Controller", ser::FieldKind::Struct, OFF(OverrideControllerRaw, controller), &u::PPtr::kFields, nullptr, true},
-    {"m_Clips", ser::FieldKind::Array, OFF(OverrideControllerRaw, clips), nullptr, &kOverrideVec, true},
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(OverrideControllerRaw, name)},
+    {"m_Controller", ser::FieldKind::Struct, RADICAL_SER_OFF(OverrideControllerRaw, controller), &u::PPtr::kFields, nullptr, true},
+    {"m_Clips", ser::FieldKind::Array, RADICAL_SER_OFF(OverrideControllerRaw, clips), nullptr, &kOverrideVec, true},
 };
 const ser::FieldTable kOverrideControllerTable = {"AnimatorOverrideController", kOverrideControllerFields, 3};
 

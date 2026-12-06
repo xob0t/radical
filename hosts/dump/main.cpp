@@ -118,7 +118,7 @@ std::string stream_digest(AssetDatabase& db, const u::StreamRef& s) {
 
 // Typed canonical lines for one object; false if the class isn't bound or the load failed.
 bool typed_lines(AssetDatabase& db, ObjectHandle h, Lines& L) {
-    switch (h.info->class_id) {
+    switch (h.class_id()) {
     case u::GameObject::kClassId: {
         const u::GameObject* o = db.get<u::GameObject>(h);
         if (!o) return false;
@@ -369,7 +369,7 @@ int list_files(AssetDatabase& db) {
                     f->format(), f->unity_version().c_str(), f->target_platform(), f->has_type_trees() ? "yes" : "no",
                     f->types().size(), f->objects().size());
         for (const External& e : f->externals()) std::printf("    external %s\n", e.path.c_str());
-        for (const ObjectInfo& o : f->objects()) ++classes[o.class_id];
+        for (const ObjectInfo& o : f->objects()) ++classes[f->object_class_id(o)];
         total += f->objects().size();
         for (size_t i = 0; i < f->types().size(); ++i) {
             const SerializedType& t = f->types()[i];
@@ -418,8 +418,9 @@ int show_file(AssetDatabase& db, SerializedFile* f) {
     std::printf("objects (%zu):\n", f->objects().size());
     for (const ObjectInfo& o : f->objects()) {
         std::string name = db.object_name(ObjectHandle{f, &o});
-        std::printf("  %20" PRId64 "  %5d %-24s %10" PRIu64 " %9u  %s\n", o.path_id, o.class_id,
-                    class_name(f, o.class_id, buf), o.offset, o.size, name.c_str());
+        const int32_t cid = f->object_class_id(o);
+        std::printf("  %20" PRId64 "  %5d %-24s %10" PRIu64 " %9u  %s\n", o.path_id, cid,
+                    class_name(f, cid, buf), f->object_offset(o), f->object_size(o), name.c_str());
     }
     return 0;
 }
@@ -427,10 +428,12 @@ int show_file(AssetDatabase& db, SerializedFile* f) {
 int show_object(AssetDatabase& db, SerializedFile* f, const ObjectInfo& o, const Options& opt) {
     ObjectHandle h{f, &o};
     std::string buf;
+    const int32_t cid = f->object_class_id(o);
+    const uint32_t osz = f->object_size(o);
     std::printf("%s path id %" PRId64 ": class %d %s, %u bytes at %" PRIu64 "\n", f->name().c_str(), o.path_id,
-                o.class_id, class_name(f, o.class_id, buf), o.size, o.offset);
+                cid, class_name(f, cid, buf), osz, f->object_offset(o));
     if (opt.program) {
-        const FieldTable* t = bound_table(o.class_id);
+        const FieldTable* t = bound_table(cid);
         const Program* p = t ? db.program(f, o, *t) : nullptr;
         if (p) std::printf("read program for %s (%zu ops):\n%s", t->name, p->op_count(), p->describe().c_str());
         else std::printf("no typed binding for this class\n");
@@ -461,9 +464,9 @@ int show_object(AssetDatabase& db, SerializedFile* f, const ObjectInfo& o, const
         return 1;
     }
     print_value(stdout, *f->layout(o).tree, v, 0, opt.max_items);
-    if (r.consumed != o.size)
-        std::printf("(%zu of %u bytes decoded; the rest is not in the type tree%s)\n", r.consumed, o.size,
-                    o.class_id == 114 ? ": the script's managed fields" : "");
+    if (r.consumed != osz)
+        std::printf("(%zu of %u bytes decoded; the rest is not in the type tree%s)\n", r.consumed, osz,
+                    cid == 114 ? ": the script's managed fields" : "");
     return 0;
 }
 
@@ -483,23 +486,25 @@ int canon_hashes(SerializedFile* f) {
     for (const ObjectInfo& o : f->objects()) {
         Value v;
         WalkResult r = walk_object(f, o, v);
+        const int32_t cid = f->object_class_id(o);
+        const uint32_t osz = f->object_size(o);
         if (!r.ok) {
-            std::printf("obj %" PRId64 " %d error %zu %u 0 0 %s\n", o.path_id, o.class_id, r.consumed, o.size, r.error.c_str());
+            std::printf("obj %" PRId64 " %d error %zu %u 0 0 %s\n", o.path_id, cid, r.consumed, osz, r.error.c_str());
             continue;
         }
         std::string text;
         canonical_lines(*f->layout(o).tree, v, text);
         size_t lines = 0;
         for (char c : text) lines += c == '\n';
-        std::printf("obj %" PRId64 " %d %s %zu %u %zu %08x\n", o.path_id, o.class_id,
-                    r.consumed == o.size ? "ok" : "short", r.consumed, o.size, lines, crc32(text.data(), text.size()));
+        std::printf("obj %" PRId64 " %d %s %zu %u %zu %08x\n", o.path_id, cid,
+                    r.consumed == osz ? "ok" : "short", r.consumed, osz, lines, crc32(text.data(), text.size()));
     }
     return 0;
 }
 
 int typed_canon(AssetDatabase& db, SerializedFile* f) {
     for (const ObjectInfo& o : f->objects()) {
-        if (!bound_table(o.class_id)) continue;
+        if (!bound_table(f->object_class_id(o))) continue;
         Lines L;
         L.prefix = std::to_string(o.path_id) + " ";
         if (!typed_lines(db, ObjectHandle{f, &o}, L)) L.add("error", "load failed");
@@ -571,7 +576,7 @@ int show_resources(AssetDatabase& db) {
         ObjectHandle h = db.resolve(ggm, e.object);
         if (h)
             std::printf("  %-48s %-28s %8" PRId64 "  %s %s\n", e.path.c_str(), h.file->name().c_str(), e.object.path_id,
-                        class_name(h.file, h.info->class_id, buf), db.object_name(h).c_str());
+                        class_name(h.file, h.class_id(), buf), db.object_name(h).c_str());
         else
             std::printf("  %-48s unresolved %d:%" PRId64 "\n", e.path.c_str(), e.object.file_id, e.object.path_id);
     }

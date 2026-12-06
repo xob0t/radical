@@ -5,22 +5,14 @@
 #include <string>
 
 #include "core/unity_math.h"
+#include "test_assert.h"
 
 using namespace radical;
 namespace um = radical::unity_math;
 
 namespace {
 
-int g_failed = 0, g_passed = 0;
-
-void expect(bool ok, const std::string& what) {
-    if (ok) {
-        g_passed++;
-    } else {
-        g_failed++;
-        std::printf("FAILED: %s\n", what.c_str());
-    }
-}
+using radical::test::expect;
 
 bool near(float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; }
 bool near(const Vector3& a, const Vector3& b, float eps = 1e-4f) {
@@ -229,6 +221,5 @@ int main() {
     interpolation();
     mathf();
     random();
-    std::printf("unity_math: %d passed, %d failed\n", g_passed, g_failed);
-    return g_failed ? 1 : 0;
+    return radical::test::summary("unity_math");
 }

@@ -38,6 +38,7 @@ public:
     // Unity's common strings for embedded type-tree blobs (offset -> string).
     const std::unordered_map<uint32_t, std::string>& common_strings() const { return common_; }
     size_t class_count() const { return classes_.size(); }
+    HeapBytes memory_bytes() const;
 
 private:
     struct RawNode {
@@ -71,6 +72,7 @@ public:
     // Within a release the player's type trees rarely change (between those two only PhysicsManager gains
     // m_ThreadingMode), so a fallback there is logged as a note, not a warning.
     static bool same_release(const std::string& a, const std::string& b);
+    HeapBytes memory_bytes() const;
 
 private:
     IFileSystem& fs_;
