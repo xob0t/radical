@@ -112,15 +112,6 @@ std::string join_cache_file(const std::string& dir, uint64_t key) {
     return sep ? (dir + "/" + cache_filename(key)) : (dir + cache_filename(key));
 }
 
-bool read_file_range(const std::string& path, uint32_t offset, uint32_t size, std::vector<uint8_t>& out) {
-    SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
-    if (fd < 0) return false;
-    out.resize(size);
-    const bool ok = sceIoPread(fd, out.data(), SceSize(size), SceOff(offset)) == int(size);
-    sceIoClose(fd);
-    return ok;
-}
-
 bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string& label_out) {
     std::string path;
     bool is_pack = false;
@@ -156,22 +147,15 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
                   why.empty() ? "" : ": ", why.c_str());
         }
     }
-    uint32_t offset = 0, size = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
-        if (!e) return false;
-        if (uint64_t(e->offset) + e->size <= g_pack_bytes.size()) {
-            out.assign(g_pack_bytes.begin() + ptrdiff_t(e->offset),
-                       g_pack_bytes.begin() + ptrdiff_t(e->offset + e->size));
-            label_out = path + ":" + cache_filename(key);
-            return true;
-        }
-        offset = e->offset;
-        size = e->size;
-    }
+    // Keep g_pack_bytes (~0.4 MiB) resident for the whole run so post-frame-0 scene loads resolve straight from
+    // memory without paying a PFS open on the main thread.
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
+    if (!e || uint64_t(e->offset) + e->size > g_pack_bytes.size()) return false;
+    out.assign(g_pack_bytes.begin() + ptrdiff_t(e->offset),
+               g_pack_bytes.begin() + ptrdiff_t(e->offset + e->size));
     label_out = path + ":" + cache_filename(key);
-    return read_file_range(path, offset, size, out);
+    return true;
 }
 
 std::string cache_file(uint64_t key) {
@@ -230,11 +214,6 @@ void set_precompiled_cache_dir(const std::string& dir) {
     g_precompiled_is_pack = dir.size() >= 4 && dir.compare(dir.size() - 4, 4, ".bin") == 0;
     g_precompiled_loaded = false;
     g_pack_index.clear();
-    std::vector<uint8_t>().swap(g_pack_bytes);
-}
-
-void release_precompiled_cache_buffer() {
-    std::lock_guard<std::mutex> lock(g_mutex);
     std::vector<uint8_t>().swap(g_pack_bytes);
 }
 

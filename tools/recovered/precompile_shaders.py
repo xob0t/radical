@@ -37,6 +37,52 @@ FNV_BASIS = 1469598103934665603
 FNV_PRIME = 1099511628211
 FNV_MASK = (1 << 64) - 1
 
+# Radical source files that determine Cg job enumeration, built-in Cg programs, defines, cache keys, and RGXP layout.
+SHADER_SOURCE_FILES = (
+    "runtime/gfx/gxm/shader_cache.h",
+    "runtime/gfx/gxm/shader_cache.cpp",
+    "runtime/gfx/gxm/shader_compiler.cpp",
+    "runtime/render/builtin_cg.cpp",
+    "runtime/render/program_source.h",
+    "runtime/render/program_source.cpp",
+    "runtime/render/shader.h",
+    "runtime/render/shader.cpp",
+    "hosts/pc/main.cpp",
+)
+
+
+def shader_sources_digest(repo=REPO):
+    """SHA-256 over Radical's shader-pipeline sources; ties a pre-compiled GXP pack to the engine sources."""
+    root = Path(repo)
+    h = hashlib.sha256()
+    for rel in SHADER_SOURCE_FILES:
+        p = root / rel
+        if not p.is_file():
+            raise PrecompileError(f"missing Radical shader source {rel} in {root}")
+        h.update(rel.encode("utf-8") + b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def check_radical_exe_fresh(radical_exe, repo=REPO):
+    """Refuses a PC radical.exe older than any Radical shader source file so --export-cg-jobs cannot emit a stale list."""
+    exe = Path(radical_exe)
+    exe_mtime = exe.stat().st_mtime
+    root = Path(repo)
+    newest_rel, newest_mtime = None, 0.0
+    for rel in SHADER_SOURCE_FILES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        mt = p.stat().st_mtime
+        if mt > newest_mtime:
+            newest_rel, newest_mtime = rel, mt
+    if newest_rel is not None and exe_mtime < newest_mtime:
+        raise PrecompileError(
+            f"{exe} is older than {newest_rel}; rebuild PC radical.exe before pre-compiling shaders"
+        )
+
 
 class PrecompileError(Exception):
     pass
@@ -182,8 +228,10 @@ def default_schemas_dir():
     return None
 
 
-def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None):
+def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, check_freshness=True):
     """Runs radical.exe --export-cg-jobs to enumerate every Vita Cg compile job for the game."""
+    if check_freshness:
+        check_radical_exe_fresh(radical_exe)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / "_export_work"
@@ -332,8 +380,10 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
         files[fname] = hashlib.sha256(data).hexdigest()
         total_bytes += len(data)
 
+    shader_sources = shader_sources_digest()
     manifest = {
         "schema": RGXC_SCHEMA,
+        "shader_sources": shader_sources,
         "jobs_sha256": jobs_sha,
         "count": len(files),
         "bytes": total_bytes,

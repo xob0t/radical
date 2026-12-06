@@ -121,9 +121,6 @@ void set_cache_dir(const std::string& dir);
 // such as app0:shader-cache.bin or a directory of <key>.gxp files such as app0:shader-cache).
 // Checked before the writable runtime cache; empty disables pre-compiled lookup.
 void set_precompiled_cache_dir(const std::string& dir);
-// Releases any in-memory buffer of the pre-compiled RGXP pack (keeping its small key index so later
-// lookups still hit via a single pread). Called at frame 0 end to return startup buffer memory.
-void release_precompiled_cache_buffer();
 // Counters of pre-compiled hits, runtime cache hits, runtime compiles, and compiler module load state.
 ShaderCacheStats shader_cache_stats();
 // Compiles Cg source for the vertex or fragment profile with "NAME" or "NAME=VALUE" defines.

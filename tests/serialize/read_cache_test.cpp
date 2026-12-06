@@ -447,6 +447,38 @@ void shrink_and_scratch() {
     }
     expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
            "ScopedBoost restores the prior capacity and frees surplus arena on exit");
+
+    // Overlapping out-of-order boosts (as when two threads load at once): the first exiting must not shrink while
+    // the second is still active, and an inner larger boost raises capacity cleanly while restoring to 16 at the end.
+    {
+        auto b1 = std::make_unique<BlockCache::ScopedBoost>(cache, 32);
+        expect(cache.stats().capacity == 32, "first overlapping boost grows to 32");
+        auto b2 = std::make_unique<BlockCache::ScopedBoost>(cache, 64);
+        expect(cache.stats().capacity == 64, "second overlapping boost grows further to 64");
+        b1.reset();
+        expect(cache.stats().capacity == 64, "releasing first overlapping boost keeps cache boosted while second lives");
+        b2.reset();
+        expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+               "releasing final overlapping boost restores original baseline capacity");
+    }
+
+    // Heap headroom gating: low free heap skips the boost, partial headroom halves it cleanly.
+    static size_t fake_free_bytes = 0;
+    auto fake_probe = []() -> size_t { return fake_free_bytes; };
+    BlockCache::set_free_heap_probe(fake_probe);
+    {
+        fake_free_bytes = BlockCache::kBoostHeadroomBytes;  // zero room above reserve
+        BlockCache::ScopedBoost skipped(cache, 64);
+        expect(cache.stats().capacity == 16, "ScopedBoost skips boost when free heap is at or below reserve");
+    }
+    {
+        // Room for 32 blocks (32 * (4096 + ~32) ~ 132 KiB) but not 64 blocks (~264 KiB).
+        fake_free_bytes = BlockCache::kBoostHeadroomBytes + 40 * BlockCache::kBlock;
+        BlockCache::ScopedBoost halved(cache, 64);
+        expect(cache.stats().capacity == 32, "ScopedBoost halves target to fit free heap headroom");
+    }
+    expect(cache.stats().capacity == 16, "halved ScopedBoost restores baseline on exit");
+    BlockCache::set_free_heap_probe(nullptr);
 }
 
 // A scan in file order reads ahead: few reads for many blocks.

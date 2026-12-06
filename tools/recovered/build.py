@@ -948,6 +948,16 @@ def check_chain(p, a, stage):
                     if rec.get("cg_programs") != want_cg:
                         raise Refused(f"package: made with other Cg programs than {p.pack.vita.cg_programs or 'none'} "
                                       "(a file the manifest names, or the manifest, changed since); run from package on")
+                    if rec.get("shader_cache_sources") is not None:
+                        import precompile_shaders as precomp  # noqa: E402
+                        try:
+                            want_ss = precomp.shader_sources_digest()
+                        except precomp.PrecompileError as e:
+                            raise Refused(f"package: {e}")
+                        if rec.get("shader_cache_sources") != want_ss:
+                            raise Refused("package: pre-compiled shader cache was made with other Radical shader "
+                                          "sources (rebuild PC radical.exe and re-run from package on with "
+                                          "--precompile-shaders)")
                 if s == "il2cpp" and p.dn2cpp_backend:
                     want_pl = []
                     for pl in getattr(a, "preserve_list", None) or ():
@@ -1981,6 +1991,14 @@ def stage_package_vita(p, a, after):
     if not p.pack.vita:
         sys.exit("package: the pack has no vita section (title_id, title, data), which the armv7 target needs "
                  "(docs/game-pack.md)")
+    prev_shader_count = 0
+    prev_info = p.package / "build-info.json"
+    if prev_info.is_file():
+        try:
+            prev_shader_count = int((json.loads(prev_info.read_text(encoding="utf-8")).get("vita") or {})
+                                    .get("shader_cache_count") or 0)
+        except (OSError, ValueError, TypeError):
+            prev_shader_count = 0
     il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
     dst = fresh(p.package)
     # Exactly the files the il2cpp stage (dn2cpp's transpile) recorded, each checked after the copy: a file that
@@ -2043,8 +2061,28 @@ def stage_package_vita(p, a, after):
             sys.exit(f"package: --precompile-shaders failed: {e}")
         shader_cache_src = cache_work / "shader-cache"
     shader_cache_count = 0
+    shader_cache_sources = None
     if shader_cache_src is not None:
         import precompile_shaders as precomp  # noqa: E402
+        try:
+            want_shader_sources = precomp.shader_sources_digest()
+        except precomp.PrecompileError as e:
+            shutil.rmtree(dst)
+            sys.exit(f"package: {e}")
+        # If the pre-compiled folder carries a manifest.json with shader_sources, refuse stale caches immediately.
+        for meta_cand in (shader_cache_src / "manifest.json", shader_cache_src.parent / "manifest.json"):
+            if meta_cand.is_file():
+                try:
+                    meta = json.loads(meta_cand.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    shutil.rmtree(dst)
+                    sys.exit(f"package: unreadable shader cache manifest {meta_cand}: {e}")
+                recorded_ss = meta.get("shader_sources")
+                if recorded_ss and recorded_ss != want_shader_sources:
+                    shutil.rmtree(dst)
+                    sys.exit(f"package: pre-compiled shader cache in {shader_cache_src} was built with different "
+                             "Radical shader sources; rebuild PC radical.exe and re-run --precompile-shaders")
+                break
         gxp_files = sorted(shader_cache_src.glob("*.gxp"))
         if not gxp_files:
             shutil.rmtree(dst)
@@ -2070,8 +2108,12 @@ def stage_package_vita(p, a, after):
         pack_bytes = precomp.encode_cache_pack(pack_entries)
         (dst / "shader-cache.bin").write_bytes(pack_bytes)
         copied["shader-cache.bin"] = hashlib.sha256(pack_bytes).hexdigest()
+        shader_cache_sources = want_shader_sources
         log(f"package: packed {shader_cache_count} pre-compiled GXP blobs into shader-cache.bin "
             f"({len(pack_bytes) / 1048576.0:.2f} MiB)")
+    elif prev_shader_count > 0:
+        log(f"package: WARNING: previous package included {prev_shader_count} pre-compiled GXP shaders, "
+            "but neither --precompile-shaders nor --vita-shader-cache was passed; runtime will compile shaders on the Vita")
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(vita_config(p, has_shader_cache=shader_cache_count > 0))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
@@ -2083,6 +2125,7 @@ def stage_package_vita(p, a, after):
         vita_info["cg_programs"] = sorted(k[len("cg/"):] for k in copied if k.startswith("cg/"))
     if shader_cache_count:
         vita_info["shader_cache_count"] = shader_cache_count
+        vita_info["shader_cache_sources"] = shader_cache_sources
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
     info = {
@@ -2102,8 +2145,11 @@ def stage_package_vita(p, a, after):
     manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
+    extra_rec = {"cg_programs": packs.cg_digest(cg_entries) if cg_entries else None}
+    if shader_cache_sources is not None:
+        extra_rec["shader_cache_sources"] = shader_cache_sources
     write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"],
-                 extra={"cg_programs": packs.cg_digest(cg_entries) if cg_entries else None})
+                 extra=extra_rec)
     log(f"package: {dst}")
 
 
