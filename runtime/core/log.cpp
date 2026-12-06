@@ -89,6 +89,7 @@ std::atomic<uint32_t> g_once_epoch{1};
 struct OnceKeyTable {
     std::mutex mu;
     uint32_t epoch = 0;
+    bool cap_notified = false;
     std::unordered_set<uint64_t> u64_keys;
     std::unordered_set<std::string> str_keys;
 };
@@ -1098,45 +1099,74 @@ bool log_once_claim(LogOnceFlag& flag) {
     return flag.epoch.exchange(cur, std::memory_order_acq_rel) != cur;
 }
 
-bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, size_t cap) {
-    if (cap == 0) return false;
-    OnceKeyTable& t = once_key_table(site);
-    std::lock_guard<std::mutex> lock(t.mu);
-    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
-    if (t.epoch != cur) {
-        t.u64_keys.clear();
-        t.str_keys.clear();
-        t.epoch = cur;
-    }
-    if (t.u64_keys.find(key) != t.u64_keys.end()) return false;
-    if (t.u64_keys.size() + t.str_keys.size() >= cap) return false;
-    t.u64_keys.insert(key);
-    return true;
+static void emit_key_cap_notice(const char* tag, size_t cap) {
+    const char* tname = (tag && *tag) ? tag : "log";
+    logf(LogLevel::Warn, tname, "%s: more than %zu distinct keys at this site; further ones not logged", tname, cap);
 }
 
-bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, size_t cap) {
+bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, const char* tag, size_t cap) {
     if (cap == 0) return false;
     OnceKeyTable& t = once_key_table(site);
-    std::lock_guard<std::mutex> lock(t.mu);
-    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
-    if (t.epoch != cur) {
-        t.u64_keys.clear();
-        t.str_keys.clear();
-        t.epoch = cur;
+    bool notify_cap = false;
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+        if (t.epoch != cur) {
+            t.u64_keys.clear();
+            t.str_keys.clear();
+            t.cap_notified = false;
+            t.epoch = cur;
+        }
+        if (t.u64_keys.find(key) != t.u64_keys.end()) return false;
+        if (t.u64_keys.size() + t.str_keys.size() >= cap) {
+            if (!t.cap_notified) {
+                t.cap_notified = true;
+                notify_cap = true;
+            }
+        } else {
+            t.u64_keys.insert(key);
+            return true;
+        }
     }
-    std::string s = key ? std::string(key, key_len) : std::string();
-    if (t.str_keys.find(s) != t.str_keys.end()) return false;
-    if (t.u64_keys.size() + t.str_keys.size() >= cap) return false;
-    t.str_keys.insert(std::move(s));
-    return true;
+    if (notify_cap) emit_key_cap_notice(tag, cap);
+    return false;
 }
 
-bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t cap) {
-    return log_once_claim_key(site, key, key ? std::strlen(key) : 0, cap);
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, const char* tag, size_t cap) {
+    if (cap == 0) return false;
+    OnceKeyTable& t = once_key_table(site);
+    bool notify_cap = false;
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+        if (t.epoch != cur) {
+            t.u64_keys.clear();
+            t.str_keys.clear();
+            t.cap_notified = false;
+            t.epoch = cur;
+        }
+        std::string s = key ? std::string(key, key_len) : std::string();
+        if (t.str_keys.find(s) != t.str_keys.end()) return false;
+        if (t.u64_keys.size() + t.str_keys.size() >= cap) {
+            if (!t.cap_notified) {
+                t.cap_notified = true;
+                notify_cap = true;
+            }
+        } else {
+            t.str_keys.insert(std::move(s));
+            return true;
+        }
+    }
+    if (notify_cap) emit_key_cap_notice(tag, cap);
+    return false;
+}
+
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, const char* tag, size_t cap) {
+    return log_once_claim_key(site, key, key ? std::strlen(key) : 0, tag, cap);
 }
 
 bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, uint64_t key, const char* fmt, ...) {
-    if (!log_once_claim_key(site, key)) return false;
+    if (!log_once_claim_key(site, key, tag)) return false;
     char line[4096 + 32];
     bool result = false;
     va_list args;
@@ -1148,7 +1178,7 @@ bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, uint64_
 }
 
 bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, const char* key, const char* fmt, ...) {
-    if (!log_once_claim_key(site, key)) return false;
+    if (!log_once_claim_key(site, key, tag)) return false;
     char line[4096 + 32];
     bool result = false;
     va_list args;
