@@ -395,7 +395,7 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     const size_t nv = g_pos.size();
 
     static render::PropertySheet overrides;
-    if (r->has_property_block) overrides = r->property_block;
+    if (const render::PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     // Sprites mode draws its sprites' texture.
     if (!overrides.find(prop_main_tex()) && first_sprite && first_sprite->texture &&

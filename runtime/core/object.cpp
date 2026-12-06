@@ -311,9 +311,72 @@ const char* class_id_name(ClassID id) {
     return "?";
 }
 
-Object::Object(ClassID id, DeferRegister) : class_id(id), deferred_register_(true) {}
+Object::Object(ClassID id, DeferRegister)
+    : class_id(id),
+      persistent_asset(false),
+      from_scene_file(false),
+      destroying(false),
+      destroyed(false),
+      asset_finished(false),
+      retired_(false),
+      deferred_register_(true) {}
 
-Object::Object(ClassID id) : class_id(id) { register_object(); }
+Object::Object(ClassID id)
+    : class_id(id),
+      persistent_asset(false),
+      from_scene_file(false),
+      destroying(false),
+      destroyed(false),
+      asset_finished(false),
+      retired_(false),
+      deferred_register_(false) {
+    register_object();
+}
+
+const std::string& Object::effective_name() const {
+    if (is_component()) {
+        if (const GameObject* go = static_cast<const Component*>(this)->game_object) return go->name;
+    }
+    return name;
+}
+
+void Object::set_effective_name(std::string n) {
+    if (is_component()) {
+        if (GameObject* go = static_cast<Component*>(this)->game_object) {
+            go->name = std::move(n);
+            return;
+        }
+    }
+    name = std::move(n);
+}
+
+namespace {
+struct TagTable {
+    std::mutex mu;
+    std::vector<std::string> names{"Untagged"};
+};
+TagTable& tag_table() {
+    static TagTable t;
+    return t;
+}
+}  // namespace
+
+uint16_t intern_tag(const std::string& tag) {
+    if (tag.empty() || tag == "Untagged") return 0;
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    for (size_t i = 0; i < t.names.size(); i++)
+        if (t.names[i] == tag) return uint16_t(i);
+    if (t.names.size() >= 65535) return 0;
+    t.names.push_back(tag);
+    return uint16_t(t.names.size() - 1);
+}
+
+const std::string& tag_from_id(uint16_t id) {
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    return id < t.names.size() ? t.names[id] : t.names[0];
+}
 
 void Object::register_object() {
     if (registered_.load(std::memory_order_acquire)) return;
@@ -714,7 +777,6 @@ void GameObject::add_component(Component* c) {
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
-    if (c->name.empty()) c->name = name;
     components.push_back(c);
 }
 

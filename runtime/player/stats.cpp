@@ -123,11 +123,7 @@ void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
     for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
 }
 
-void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) {
-    h.add(r->shared_materials.capacity() * sizeof(render::Material*));
-    h.add(r->instanced_materials.capacity() * sizeof(render::Material*));
-    add_property_sheet_bytes(r->property_block, h);
-}
+void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }
 
 void add_curve_bytes(const particles::Curve& c, HeapBytes& h) {
     h.add(c.keys.capacity() * sizeof(NativeKeyframe));
@@ -264,7 +260,6 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             const auto* go = static_cast<const GameObject*>(o);
             h.add(sizeof(GameObject));
             h.add(go->components.capacity() * sizeof(Component*));
-            h.add(string_heap_bytes(go->tag));
             break;
         }
         case ClassID::Transform: {
@@ -462,13 +457,16 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::CanvasRenderer: {
             const auto* r = static_cast<const render::CanvasRenderer*>(o);
             h.add(sizeof(render::CanvasRenderer));
-            h.add(r->materials.capacity() * sizeof(render::Material*));
-            h.add(r->pop_materials.capacity() * sizeof(render::Material*));
-            h.add(r->secondary_textures.capacity() * sizeof(render::CanvasRenderer::SecondaryTexture));
-            h.add(r->mesh_data.channels.capacity() * sizeof(render::CanvasMesh::Channel));
-            for (const auto& c : r->mesh_data.channels) h.add(c.data.capacity());
-            h.add(r->mesh_data.submeshes.capacity() * sizeof(render::CanvasMesh::SubMesh));
-            for (const auto& s : r->mesh_data.submeshes) h.add(s.data.capacity());
+            if (const auto* d = r->data()) {
+                h.add(sizeof(render::CanvasRenderer::Data));
+                h.add(d->materials.capacity() * sizeof(render::Material*));
+                h.add(d->pop_materials.capacity() * sizeof(render::Material*));
+                h.add(d->secondary_textures.capacity() * sizeof(render::CanvasRenderer::SecondaryTexture));
+                h.add(d->mesh_data.channels.capacity() * sizeof(render::CanvasMesh::Channel));
+                for (const auto& c : d->mesh_data.channels) h.add(c.data.capacity());
+                h.add(d->mesh_data.submeshes.capacity() * sizeof(render::CanvasMesh::SubMesh));
+                for (const auto& s : d->mesh_data.submeshes) h.add(s.data.capacity());
+            }
             break;
         }
         case ClassID::Canvas:

@@ -299,11 +299,7 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
 bool LineRenderer::looped() const { return loop && positions.size() >= 3; }
 
 void LineRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_custom_bounds) {
-        center = custom_bounds_center;
-        extents = custom_bounds_extents;
-        return;
-    }
+    if (get_custom_bounds(center, extents)) return;
     if (positions.empty()) {
         center = extents = {0, 0, 0};
         return;
@@ -382,11 +378,7 @@ bool TrailRenderer::update() {
 }
 
 void TrailRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_custom_bounds) {
-        center = custom_bounds_center;
-        extents = custom_bounds_extents;
-        return;
-    }
+    if (get_custom_bounds(center, extents)) return;
     if (points.empty()) {
         center = extents = {0, 0, 0};
         return;

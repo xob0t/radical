@@ -552,6 +552,28 @@ int main() {
                "empty persistent ID pages are reclaimed when their objects are destroyed");
     }
 
+    // 12. Compact Object layout, Component::effective_name() delegation, and GameObject tag interning.
+    {
+        expect(sizeof(Object) <= 88, "Object stays compact (<= 88 bytes)");
+        auto go = std::make_unique<GameObject>();
+        go->name = "Hero";
+        auto tr = std::make_unique<Transform>();
+        go->add_component(tr.get());
+        expect(tr->name.empty() && tr->effective_name() == "Hero",
+               "Component::effective_name() delegates to GameObject::name without copying");
+        tr->set_effective_name("HeroRenamed");
+        expect(go->name == "HeroRenamed" && tr->effective_name() == "HeroRenamed" && tr->name.empty(),
+               "Component::set_effective_name() updates GameObject::name");
+        expect(go->tag_id == 0 && go->tag() == "Untagged", "default GameObject tag is interned Untagged (id 0)");
+        go->set_tag("Player");
+        const uint16_t player_id = go->tag_id;
+        auto go2 = std::make_unique<GameObject>();
+        go2->name = "Hero2";
+        go2->set_tag("Player");
+        expect(player_id != 0 && go2->tag_id == player_id && go->tag() == "Player",
+               "identical GameObject tags share a single interned tag_id");
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;
