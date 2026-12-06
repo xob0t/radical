@@ -1051,6 +1051,72 @@ int main() {
         flush_graveyard();
     }
 
+    // 5j. Fast unrotated TRS/affine compose and per-camera TransformMatrixCache (including >64-deep chains
+    //     and parent mutation between frames).
+    {
+        auto mat_near = [](const render::Matrix4& a, const render::Matrix4& b) {
+            for (int i = 0; i < 16; i++)
+                if (std::fabs(a.m[i] - b.m[i]) > 1e-4f) return false;
+            return true;
+        };
+        SceneScope sc;
+        auto* root_go = new GameObject();
+        auto* root_t = new Transform();
+        root_go->add_component(root_t);
+        root_t->local_position = {1.5f, -2.0f, 3.0f};
+        root_t->local_scale = {-2.0f, 0.5f, 3.0f};  // non-uniform + negative scale, identity rotation
+        sc.track(root_go);
+
+        auto* mid_go = new GameObject();
+        auto* mid_t = new Transform();
+        mid_go->add_component(mid_t);
+        mid_t->set_parent(root_t, false);
+        mid_t->local_position = {4.0f, 2.0f, -1.0f};
+        mid_t->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg Z
+        mid_t->local_scale = {1.0f, -1.5f, 2.0f};
+
+        auto* leaf_go = new GameObject();
+        auto* leaf_t = new Transform();
+        leaf_go->add_component(leaf_t);
+        leaf_t->set_parent(mid_t, false);
+        leaf_t->local_position = {0.5f, 1.0f, 0.25f};
+        leaf_t->local_scale = {2.0f, 3.0f, -1.0f};
+
+        const render::Matrix4 ref_root =
+            render::Matrix4::trs(root_t->local_position, root_t->local_rotation, root_t->local_scale);
+        const render::Matrix4 ref_mid =
+            ref_root * render::Matrix4::trs(mid_t->local_position, mid_t->local_rotation, mid_t->local_scale);
+        const render::Matrix4 ref_leaf =
+            ref_mid * render::Matrix4::trs(leaf_t->local_position, leaf_t->local_rotation, leaf_t->local_scale);
+        expect(mat_near(render::transform_local_to_world(root_t), ref_root) &&
+                   mat_near(render::transform_local_to_world(mid_t), ref_mid) &&
+                   mat_near(render::transform_local_to_world(leaf_t), ref_leaf),
+               "fast unrotated TRS/affine compose matches full Matrix4::trs across negative/non-uniform/rotated chain");
+
+        // Deep hierarchy (>64 levels) exercises TransformMatrixCache's heap-spill ancestor walk and per-camera reset.
+        auto* deep_root = new GameObject();
+        auto* cur_t = new Transform();
+        deep_root->add_component(cur_t);
+        deep_root->set_active_self(true);
+        sc.track(deep_root);
+        for (int depth = 0; depth < 70; depth++) {
+            auto* child = new GameObject();
+            auto* ct = new Transform();
+            child->add_component(ct);
+            ct->set_parent(cur_t, false);
+            ct->local_position = {depth == 0 ? -2.5f : 0.0f, 0.0f, 0.0f};
+            child->set_active_self(true);
+            cur_t = ct;
+        }
+        make_sprite_go(sc, half_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, cur_t);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "TransformMatrixCache (>64 deep chain): sprite draws on left half");
+        // Mutating an ancestor between renders must invalidate cache immediately.
+        deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f};
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right),
+               "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
+    }
+
     // Clean up persistent test objects.
     player::destroy_immediate(cam->game_object);
     flush_graveyard();
