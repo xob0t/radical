@@ -895,7 +895,10 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
     std::memcpy(cb.shadow.data(), data, size);
     if (cb.size > size) std::memset(cb.shadow.data() + size, 0, cb.size - size);
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+    if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        cb.shadow.clear();  // the buffer wasn't written: don't let the next identical write skip it
+        return;
+    }
     std::memcpy(m.pData, cb.shadow.data(), cb.size);
     ctx_->Unmap(cb.buf, 0);
     if (rebind) {
@@ -917,8 +920,11 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
     if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
     else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
-    bound_[st][slot] = t;
-    bound_srv_id_[st][slot] = tid;
+    // D3D11 binds null instead of a texture that is the current render target. Record the slot as
+    // empty then, so binding the same texture again after the target changes isn't skipped.
+    const bool is_target = dt && (dt == color_ || dt == depth_);
+    bound_[st][slot] = is_target ? nullptr : t;
+    bound_srv_id_[st][slot] = is_target ? 0 : tid;
 }
 
 void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
