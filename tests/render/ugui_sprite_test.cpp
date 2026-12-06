@@ -207,6 +207,39 @@ void test_canvas_renderer_and_sprite_lifecycle() {
     sheet.erase(pid);
     expect(sheet.find(pid) == nullptr, "PropertySheet::erase removes property");
 
+    // Compact PropValue copy/move/overwrite across Matrix, Array, Texture and Float variants.
+    {
+        PropertySheet s1;
+        const int32_t id_m = property_id("_TestMat");
+        const int32_t id_a = property_id("_TestArr");
+        const int32_t id_t = property_id("_TestTex");
+        float mat[16] = {};
+        for (int i = 0; i < 16; i++) mat[i] = float(i + 1);
+        const float arr[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const float st[4] = {2, 3, 0.25f, 0.5f};
+        s1.set_matrix(id_m, mat);
+        s1.set_array(id_a, arr, 8);
+        s1.set_texture(id_t, tex);
+        s1.set_texture_st(id_t, st);
+
+        PropertySheet s2 = s1;  // deep copy
+        float out_m[16] = {}, out_st[4] = {};
+        s2.find(id_m)->copy_matrix(out_m);
+        s2.find(id_t)->copy_st(out_st);
+        expect(out_m[15] == 16.0f && s2.find(id_m)->heap_bytes() == 64, "PropValue Matrix deep copy");
+        expect(s2.find(id_a)->array_size() == 8 && s2.find(id_a)->array_data()[7] == 8.0f, "PropValue Array deep copy");
+        expect(s2.find(id_t)->texture() == tex && out_st[0] == 2.0f && out_st[3] == 0.5f, "PropValue Texture + ST");
+
+        // Overwriting heap-backed variants with Float frees heap storage cleanly.
+        s2.set_float(id_m, 42.0f);
+        s2.set_float(id_a, 7.5f);
+        expect(s2.find(id_m)->as_float() == 42.0f && s2.find(id_m)->heap_bytes() == 0, "PropValue Matrix->Float overwrite");
+        expect(s2.find(id_a)->as_float() == 7.5f && s2.find(id_a)->heap_bytes() == 0, "PropValue Array->Float overwrite");
+        // Original sheet untouched.
+        s1.find(id_m)->copy_matrix(out_m);
+        expect(out_m[15] == 16.0f && s1.find(id_a)->array_data()[7] == 8.0f, "PropValue copy independence");
+    }
+
     // Global keywords toggle cleanly.
     enable_global_keyword("TEST_KW_A");
     expect(is_global_keyword_enabled("TEST_KW_A"), "enable_global_keyword enables keyword");

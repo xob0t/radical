@@ -351,8 +351,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         Texture* eff_tex = bound_main;
         if (!eff_tex) {
             if (const PropValue* pv = mat->props.find(up.main_tex))
-                if (pv->type == PropValue::Type::Texture && pv->texture && !pv->texture->is_destroyed())
-                    eff_tex = pv->texture;
+                if (Texture* t = pv->texture(); t && !t->is_destroyed()) eff_tex = t;
         }
         bool is_alpha8 = false;
         if (auto* t2d = dynamic_cast<Texture2D*>(eff_tex))

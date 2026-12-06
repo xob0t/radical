@@ -43,6 +43,189 @@ const std::string& property_name(int32_t id) {
     return t.names[size_t(id)];
 }
 
+PropValue::PropValue() { u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = 0.0f; }
+
+PropValue::~PropValue() { free_heap(); }
+
+void PropValue::free_heap() {
+    if (type == Type::Matrix) {
+        delete[] u_.mat;
+        u_.mat = nullptr;
+    } else if (type == Type::Array) {
+        delete[] u_.arr.data;
+        u_.arr.data = nullptr;
+        u_.arr.count = 0;
+    }
+}
+
+PropValue::PropValue(const PropValue& o) : type(o.type) {
+    switch (type) {
+        case Type::Float:
+        case Type::Int:
+        case Type::Vector:
+            std::memcpy(u_.vec, o.u_.vec, sizeof u_.vec);
+            break;
+        case Type::Texture:
+            u_.tex = o.u_.tex;
+            break;
+        case Type::Matrix:
+            if (o.u_.mat) {
+                u_.mat = new float[16];
+                std::memcpy(u_.mat, o.u_.mat, 16 * sizeof(float));
+            } else {
+                u_.mat = nullptr;
+            }
+            break;
+        case Type::Array:
+            u_.arr.count = o.u_.arr.count;
+            if (o.u_.arr.data && o.u_.arr.count > 0) {
+                u_.arr.data = new float[o.u_.arr.count];
+                std::memcpy(u_.arr.data, o.u_.arr.data, size_t(o.u_.arr.count) * sizeof(float));
+            } else {
+                u_.arr.data = nullptr;
+            }
+            break;
+    }
+}
+
+PropValue& PropValue::operator=(const PropValue& o) {
+    if (this == &o) return *this;
+    switch (o.type) {
+        case Type::Float:
+        case Type::Int:
+        case Type::Vector:
+            free_heap();
+            type = o.type;
+            std::memcpy(u_.vec, o.u_.vec, sizeof u_.vec);
+            break;
+        case Type::Texture:
+            free_heap();
+            type = Type::Texture;
+            u_.tex = o.u_.tex;
+            break;
+        case Type::Matrix:
+            if (o.u_.mat) set_matrix(o.u_.mat);
+            else {
+                free_heap();
+                type = Type::Matrix;
+                u_.mat = nullptr;
+            }
+            break;
+        case Type::Array:
+            set_array(o.u_.arr.data, size_t(o.u_.arr.count));
+            break;
+    }
+    return *this;
+}
+
+PropValue::PropValue(PropValue&& o) noexcept : type(o.type), u_(o.u_) {
+    o.type = Type::Float;
+    o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
+}
+
+PropValue& PropValue::operator=(PropValue&& o) noexcept {
+    if (this == &o) return *this;
+    free_heap();
+    type = o.type;
+    u_ = o.u_;
+    o.type = Type::Float;
+    o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
+    return *this;
+}
+
+float PropValue::vec_component(int idx) const {
+    if (idx < 0 || idx >= 4) return 0.0f;
+    if (type == Type::Float || type == Type::Int || type == Type::Vector) return u_.vec[idx];
+    if (type == Type::Matrix && u_.mat) return u_.mat[idx];
+    return 0.0f;
+}
+
+void PropValue::copy_vec4(float dst[4]) const {
+    if (type == Type::Float || type == Type::Int || type == Type::Vector) {
+        std::memcpy(dst, u_.vec, 16);
+    } else if (type == Type::Matrix && u_.mat) {
+        std::memcpy(dst, u_.mat, 16);
+    } else {
+        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+    }
+}
+
+void PropValue::copy_matrix(float dst[16]) const {
+    if (type == Type::Matrix && u_.mat) {
+        std::memcpy(dst, u_.mat, 64);
+    } else if (type == Type::Float || type == Type::Int || type == Type::Vector) {
+        std::memcpy(dst, u_.vec, 16);
+        std::memset(dst + 4, 0, 48);
+    } else {
+        std::memset(dst, 0, 64);
+    }
+}
+
+void PropValue::copy_st(float dst[4]) const {
+    if (type == Type::Texture) {
+        std::memcpy(dst, u_.tex.st, 16);
+    } else {
+        dst[0] = 1.0f;
+        dst[1] = 1.0f;
+        dst[2] = 0.0f;
+        dst[3] = 0.0f;
+    }
+}
+
+size_t PropValue::heap_bytes() const {
+    if (type == Type::Matrix && u_.mat) return 16 * sizeof(float);
+    if (type == Type::Array && u_.arr.data) return size_t(u_.arr.count) * sizeof(float);
+    return 0;
+}
+
+void PropValue::set_float(float f) {
+    free_heap();
+    type = Type::Float;
+    u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = f;
+}
+
+void PropValue::set_vector(const float v[4]) {
+    free_heap();
+    type = Type::Vector;
+    std::memcpy(u_.vec, v, 16);
+}
+
+void PropValue::set_matrix(const float m[16]) {
+    if (type != Type::Matrix) {
+        free_heap();
+        type = Type::Matrix;
+        u_.mat = new float[16];
+    } else if (!u_.mat) {
+        u_.mat = new float[16];
+    }
+    std::memcpy(u_.mat, m, 64);
+}
+
+void PropValue::set_texture(Texture* t, const float st[4]) {
+    free_heap();
+    type = Type::Texture;
+    u_.tex.ptr = t;
+    std::memcpy(u_.tex.st, st, 16);
+}
+
+void PropValue::set_array(const float* values, size_t floats) {
+    const uint32_t n = uint32_t(floats);
+    if (type == Type::Array && u_.arr.count == n) {
+        if (n > 0 && values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
+        return;
+    }
+    free_heap();
+    type = Type::Array;
+    u_.arr.count = n;
+    if (n > 0) {
+        u_.arr.data = new float[n];
+        if (values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
+        else std::memset(u_.arr.data, 0, size_t(n) * sizeof(float));
+    } else {
+        u_.arr.data = nullptr;
+    }
+}
+
 PropValue* PropertySheet::find(int32_t id) {
     for (auto& p : props_)
         if (p.first == id) return &p.second;
@@ -55,51 +238,33 @@ const PropValue* PropertySheet::find(int32_t id) const {
     return nullptr;
 }
 
-PropValue& PropertySheet::set(int32_t id, PropValue::Type type) {
-    PropValue* v = find(id);
-    if (!v) {
-        props_.emplace_back(id, PropValue());
-        v = &props_.back().second;
-    }
-    v->type = type;
-    return *v;
+PropValue& PropertySheet::find_or_add(int32_t id) {
+    if (PropValue* v = find(id)) return *v;
+    props_.emplace_back(id, PropValue());
+    return props_.back().second;
 }
 
-void PropertySheet::set_float(int32_t id, float f) {
-    PropValue& v = set(id, PropValue::Type::Float);
-    v.v[0] = v.v[1] = v.v[2] = v.v[3] = f;
-}
+void PropertySheet::set_float(int32_t id, float f) { find_or_add(id).set_float(f); }
 
-void PropertySheet::set_vector(int32_t id, const float f[4]) {
-    PropValue& v = set(id, PropValue::Type::Vector);
-    std::memcpy(v.v, f, 16);
-}
+void PropertySheet::set_vector(int32_t id, const float f[4]) { find_or_add(id).set_vector(f); }
 
-void PropertySheet::set_matrix(int32_t id, const float m[16]) {
-    PropValue& v = set(id, PropValue::Type::Matrix);
-    std::memcpy(v.v, m, 64);
-}
+void PropertySheet::set_matrix(int32_t id, const float m[16]) { find_or_add(id).set_matrix(m); }
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
-    PropValue* existing = find(id);
+    PropValue& v = find_or_add(id);
     float st[4] = {1, 1, 0, 0};
-    if (existing && existing->type == PropValue::Type::Texture) std::memcpy(st, existing->st, 16);
-    PropValue& v = set(id, PropValue::Type::Texture);
-    v.texture = t;
-    std::memcpy(v.st, st, 16);
+    v.copy_st(st);
+    v.set_texture(t, st);
 }
 
 void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
-    PropValue* existing = find(id);
-    Texture* t = existing && existing->type == PropValue::Type::Texture ? existing->texture : nullptr;
-    PropValue& v = set(id, PropValue::Type::Texture);
-    v.texture = t;
-    std::memcpy(v.st, st, 16);
+    PropValue& v = find_or_add(id);
+    Texture* t = v.texture();
+    v.set_texture(t, st);
 }
 
 void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
-    PropValue& v = set(id, PropValue::Type::Array);
-    v.array.assign(values, values + floats);
+    find_or_add(id).set_array(values, floats);
 }
 
 bool PropertySheet::erase(int32_t id) {
@@ -113,7 +278,7 @@ bool PropertySheet::erase(int32_t id) {
 
 void PropertySheet::forget_texture(const Texture* t) {
     for (auto& p : props_)
-        if (p.second.type == PropValue::Type::Texture && p.second.texture == t) p.second.texture = nullptr;
+        if (p.second.texture() == t) p.second.clear_texture();
 }
 
 PropertySheet& global_properties() {

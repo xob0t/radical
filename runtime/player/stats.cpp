@@ -120,7 +120,7 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 
 void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
     h.add(ps.all().capacity() * sizeof(std::pair<int32_t, render::PropValue>));
-    for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
+    for (const auto& kv : ps.all()) h.add(kv.second.heap_bytes());
 }
 
 void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }

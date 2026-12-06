@@ -3119,7 +3119,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3147,7 +3147,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;

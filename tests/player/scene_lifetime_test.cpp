@@ -168,7 +168,7 @@ int main() {
         player::destroy_immediate(gone_tex);
         bool cleared = false;
         for (const auto& [id, v] : block->props.all())
-            if (id == gone_id) cleared = v.texture == nullptr;
+            if (id == gone_id) cleared = v.texture() == nullptr;
         expect(cleared, "a destroyed texture is cleared from a MaterialPropertyBlock");
 
         render::destroy_property_block_for_test(block);
