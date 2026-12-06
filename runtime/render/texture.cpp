@@ -616,28 +616,36 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     return tex;
 }
 
+struct RenderTextureData {
+    std::string name;
+    int32_t width = 256;
+    int32_t height = 256;
+    int32_t color_format = fmt::R8G8B8A8_UNorm;
+    int32_t depth_format = fmt::None;
+    bool use_mipmap = false;
+};
+const serialize::Field kRenderTextureFields[] = {
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Name", String, name),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Width", I32, width),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Height", I32, height),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
+};
+const serialize::FieldTable kRenderTextureTable = {
+    "RenderTexture", kRenderTextureFields,
+    static_cast<uint32_t>(sizeof(kRenderTextureFields) / sizeof(kRenderTextureFields[0]))};
+
 Object* load_render_texture(serialize::ObjectHandle h) {
-    // RenderTexture assets: size and formats from the data would go here; the generic walker
-    // gives them without a typed binding.
-    serialize::Value v;
-    serialize::AssetDatabase& db = assets::db();
-    if (!db.walk(h, v).ok) return nullptr;
-    const serialize::TypeTree* t = h.file->layout(*h.info).tree;
-    auto num = [&](const char* name, int64_t def) -> int64_t {
-        const serialize::Value* f = v.field(*t, name);
-        if (!f) return def;
-        if (f->kind == serialize::Value::Kind::Int) return f->i;
-        if (f->kind == serialize::Value::Kind::UInt) return int64_t(f->u);
-        if (f->kind == serialize::Value::Kind::Bool) return f->b;
-        return def;
-    };
+    RenderTextureData d;
+    if (!assets::db().load_into(h, kRenderTextureTable, &d)) return nullptr;
     auto* rt = new RenderTexture();
-    rt->name = db.object_name(h);
-    rt->width = int(num("m_Width", 256));
-    rt->height = int(num("m_Height", 256));
-    rt->color_format = int32_t(num("m_ColorFormat", fmt::R8G8B8A8_UNorm));
-    rt->depth_format = int32_t(num("m_DepthStencilFormat", fmt::None));
-    rt->use_mipmap = num("m_MipMap", 0) != 0;
+    rt->name = std::move(d.name);
+    rt->width = d.width;
+    rt->height = d.height;
+    rt->color_format = d.color_format;
+    rt->depth_format = d.depth_format;
+    rt->use_mipmap = d.use_mipmap;
     rt->managed_class = render_classes().render_texture;
     return rt;
 }
