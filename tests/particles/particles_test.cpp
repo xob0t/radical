@@ -856,6 +856,54 @@ int main() {
         flush_graveyard();
     }
 
+    // --- Particle world culling bounds (renderer pivot, sprite pivot/aspect, frame cache) ---------------------------
+    {
+        GameObject* go = make_go("bounds_pivot");
+        auto* ps = new ParticleSystem();
+        auto* pr = new ParticleSystemRenderer();
+        go->add_component(ps);
+        go->add_component(pr);
+        ps->edit().main.simulation_space = 1;  // World
+        Particle p{};
+        p.position = {10, 0, 0};
+        p.start_size = {2, 2, 2};
+        p.lifetime = 1.0f;
+        p.start_lifetime = 1.0f;
+        ps->particles.push_back(p);
+
+        Vector3 c0{}, e0{};
+        expect(renderer_world_bounds(pr, c0, e0), "renderer_world_bounds succeeds for basic billboard");
+        expect(std::fabs(c0.x - 10.0f) < 1e-3f && e0.x >= 1.41f, "default pivot bounds cover rotated diagonal");
+
+        pr->pivot = {2.0f, 0.0f, 0.0f};
+        Vector3 c1{}, e1{};
+        expect(renderer_world_bounds(pr, c1, e1) && e1.x >= 5.0f,
+               "renderer_world_bounds expands for non-zero renderer pivot");
+
+        // Sprite-sheet pivot offset (pivot at left edge -> quad extends 1.0 * sx + pivot away from wp).
+        pr->pivot = {0.0f, 0.0f, 0.0f};
+        auto* sp = new render::Sprite();
+        sp->rect = {0, 0, 64, 32};
+        sp->pivot_norm = {0.0f, 0.5f};
+        ps->edit().texture_sheet.ensure().enabled = true;
+        ps->edit().texture_sheet.ensure().mode = 1;
+        ps->edit().texture_sheet.ensure().sprite_ids.push_back(sp->instance_id);
+        Vector3 c2{}, e2{};
+        expect(renderer_world_bounds(pr, c2, e2) && e2.x >= 2.0f,
+               "renderer_world_bounds expands for off-center texture-sheet sprite pivot");
+
+        // Frame-stamped cache returns identical bounds on second camera call within same frame.
+        Vector3 c3{}, e3{};
+        expect(renderer_world_bounds(pr, c3, e3, 42) && renderer_world_bounds(pr, c2, e2, 42) &&
+                   std::fabs(c3.x - c2.x) < 1e-5f && std::fabs(e3.x - e2.x) < 1e-5f,
+               "renderer_world_bounds frame-stamped cache matches fresh result");
+        retire_object(sp);
+        retire_object(pr);
+        retire_object(ps);
+        retire_object(go);
+        flush_graveyard();
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

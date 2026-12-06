@@ -10,7 +10,9 @@ namespace radical::serialize {
 BlockCache::BlockCache(size_t blocks) : capacity_(blocks ? blocks : 1) {}
 
 BlockCache& BlockCache::shared() {
-    static BlockCache cache(1024);
+    // Never destroyed: SerializedFiles owned by other globals (the asset database) call forget() from
+    // their destructors at exit, which may run after a function-local static here would be gone.
+    static BlockCache& cache = *new BlockCache(1024);
     return cache;
 }
 
