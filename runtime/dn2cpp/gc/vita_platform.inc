@@ -816,12 +816,14 @@ int radical_gc_finish_reused_rep_gap(void)
 static RadicalMemArena radical_arena;
 static unsigned long radical_arena_blocks;
 static unsigned long long radical_arena_bytes;
+static int radical_phycont_inited;
 
 static void *radical_alloc_memblock(const char *name, SceKernelMemBlockType type, size_t size, int log_fail)
 {
     void *base = NULL;
     int r;
     SceUID uid;
+    SceKernelFreeMemorySizeInfo fm;
     uid = sceKernelAllocMemBlock(name, type, size, NULL);
     if (uid < 0) {
         if (log_fail)
@@ -836,10 +838,21 @@ static void *radical_alloc_memblock(const char *name, SceKernelMemBlockType type
     }
     radical_arena_blocks++;
     radical_arena_bytes += size;
+    memset(&fm, 0, sizeof(fm));
+    fm.size = sizeof(fm);
+    if (sceKernelGetFreeMemorySize(&fm) == 0) {
+        sceClibPrintf("vita_platform: GC heap +%u KiB (%s, total %llu KiB); kernel free: user %u KiB, phycont %u KiB\n",
+                      (unsigned)(size >> 10),
+                      type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW ? "phycont" : "user",
+                      radical_arena_bytes >> 10,
+                      (unsigned)(fm.size_user >> 10),
+                      (unsigned)(fm.size_phycont >> 10));
+    }
     return base;
 }
 
-/* Cached physically contiguous main RAM (~26 MiB pool separate from USER_RW). Only called for 1 MiB multiples. */
+/* Cached physically contiguous main RAM (separate from USER_RW). Only called for 1 MiB multiples
+ * within the startup budget that leaves RADICAL_PHYCONT_RESERVE_BYTES (6 MiB) free. */
 static void *radical_alloc_phycont(size_t size, void *ctx)
 {
     (void)ctx;
@@ -858,13 +871,33 @@ static RadicalBlockPool radical_block_pool = {
     NULL,
     0,
     0,
+    0,
     0
 };
+
+static void radical_init_phycont_budget(void)
+{
+    SceKernelFreeMemorySizeInfo fm;
+    if (radical_phycont_inited)
+        return;
+    radical_phycont_inited = 1;
+    memset(&fm, 0, sizeof(fm));
+    fm.size = sizeof(fm);
+    if (sceKernelGetFreeMemorySize(&fm) == 0 && fm.size_phycont > 0) {
+        radical_block_pool.phycont_budget_bytes = radical_phycont_gc_budget((size_t)fm.size_phycont);
+        sceClibPrintf("vita_platform: startup kernel free: phycont %u KiB -> GC phycont budget %u KiB (reserve %u KiB)\n",
+                      (unsigned)(fm.size_phycont >> 10),
+                      (unsigned)(radical_block_pool.phycont_budget_bytes >> 10),
+                      (unsigned)(RADICAL_PHYCONT_RESERVE_BYTES >> 10));
+    }
+}
 
 void *platform_get_mem(size_t bytes)
 {
     size_t rounded = 0;
-    void *p = radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, &rounded);
+    void *p;
+    radical_init_phycont_budget();
+    p = radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, &rounded);
     if (p)
         memset(p, 0, rounded);
     return p;
