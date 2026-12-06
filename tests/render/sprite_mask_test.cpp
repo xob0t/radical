@@ -1,11 +1,13 @@
 // The SpriteMask stencil rules (render/sprite.h): masks with the same sorting range in the same SortingGroup share
 // one of the stencil's top four bits, a fifth range gets none, and a renderer with a mask interaction tests the bits
-// of the ranges of its own group that hold its sorting key (back < key <= front).
+// of the ranges of its own group that hold its sorting key (back < key <= front). Also a pass's stencil faces: an
+// unset face (Unity serializes it as Always / Keep) takes the common Comp/Pass, as uGUI's Mask relies on.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 #include "render/renderer.h"
+#include "render/shader.h"
 #include "render/sprite.h"
 
 using namespace radical;
@@ -94,6 +96,17 @@ int main() {
     apply_engine_stencil(cl, &clear, kSpriteMaskBits);
     expect(cl.stencil.write_mask == kSpriteMaskBits && cl.blend.write_mask == 0 && cl.ztest == 8 && !cl.zwrite,
            "an override replaces the stencil state, and can turn color and depth off");
+
+    {
+        // UI/Default: "Comp [_StencilComp]" on the common state, the faces unset (Always, <noninit>).
+        StateValue common_comp{0, 7}, unset_face{8, -1}, own_face{3, -1}, prop_face{0, 9};
+        expect(&stencil_face_value(unset_face, common_comp, 8.0f) == &common_comp,
+               "an unset face's compare (Always) takes the common Comp [_StencilComp]");
+        expect(&stencil_face_value(own_face, common_comp, 8.0f) == &own_face, "a face's own compare (CompFront Equal) wins");
+        expect(&stencil_face_value(prop_face, common_comp, 8.0f) == &prop_face, "a face's own property wins");
+        StateValue common_pass{0, 5}, unset_pass{0, -1};
+        expect(&stencil_face_value(unset_pass, common_pass, 0.0f) == &common_pass, "an unset face's pass (Keep) takes Pass");
+    }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
