@@ -22,10 +22,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "assets/managed_fields.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/io.h"
 #include "test_assert.h"
 
 namespace {
@@ -1115,6 +1117,88 @@ void test_graveyard_deferral() {
     }
 }
 
+// ---- Test 6: ObjectRemap, FieldReadLabel, ByteReader::aligned_string_view ----
+
+void test_object_remap_and_string_view() {
+    // ObjectRemap: insert, update, lookup, and rehash across 200 entries.
+    {
+        assets::ObjectRemap map;
+        map.scene_objects_only = true;
+        std::vector<Object*> keys;
+        std::vector<Object*> vals;
+        keys.reserve(200);
+        vals.reserve(200);
+        for (int i = 0; i < 200; i++) {
+            auto* k = new Placeholder();
+            auto* v = new Placeholder();
+            keys.push_back(k);
+            vals.push_back(v);
+            map.insert(k, v);
+        }
+        expect_eq(map.used, size_t(200), "ObjectRemap tracks 200 distinct entries after rehash");
+        bool all_ok = true;
+        for (int i = 0; i < 200; i++) {
+            Object* found = nullptr;
+            if (!map.lookup(keys[i], found) || found != vals[i]) all_ok = false;
+        }
+        expect(all_ok, "ObjectRemap resolves all 200 keys after multiple rehashes");
+
+        // Update existing key and verify absent key misses.
+        map.insert(keys[0], vals[1]);
+        expect_eq(map.used, size_t(200), "ObjectRemap update does not inflate entry count");
+        expect(map.find_or_null(keys[0]) == vals[1], "ObjectRemap update overwrites value");
+        auto* absent = new Placeholder();
+        Object* out = vals[0];
+        expect(!map.lookup(absent, out) && map.find_or_null(absent) == nullptr,
+               "ObjectRemap returns false/null for absent keys");
+
+        player::destroy_immediate(absent);
+        for (Object* o : keys) player::destroy_immediate(o);
+        for (Object* o : vals) player::destroy_immediate(o);
+        flush_graveyard();
+    }
+
+    // FieldReadLabel::format
+    {
+        std::string full = "CustomLabel";
+        assets::FieldReadLabel l1;
+        l1.full = &full;
+        expect(l1.format() == "CustomLabel", "FieldReadLabel prefers explicit full string");
+
+        assets::FieldReadLabel l2;
+        l2.class_name = "MyScript";
+        l2.file_name = "resources.assets";
+        l2.path_id = 42;
+        expect(l2.format() == "MyScript (resources.assets path id 42)",
+               "FieldReadLabel lazily formats class, file, and path id");
+    }
+
+    // ByteReader::aligned_string_view
+    {
+        // len=5 ("hello") + 3 padding bytes, then len=0 (""), then len=4 ("test").
+        const uint8_t buf[] = {
+            5, 0, 0, 0, 'h', 'e', 'l', 'l', 'o', 0, 0, 0,
+            0, 0, 0, 0,
+            4, 0, 0, 0, 't', 'e', 's', 't',
+        };
+        serialize::ByteReader r(buf, sizeof buf);
+        const char* p = nullptr;
+        uint32_t n = 0;
+        expect(r.aligned_string_view(p, n) && n == 5 && std::string_view(p, n) == "hello" && r.pos() == 12,
+               "aligned_string_view reads non-aligned string and advances to 4-byte boundary");
+        expect(r.aligned_string_view(p, n) && n == 0 && r.pos() == 16,
+               "aligned_string_view reads empty string");
+        expect(r.aligned_string_view(p, n) && n == 4 && std::string_view(p, n) == "test" && r.pos() == 24,
+               "aligned_string_view reads 4-byte aligned string");
+
+        // Truncated string must fail cleanly.
+        const uint8_t bad[] = {10, 0, 0, 0, 'a', 'b', 'c', 'd'};
+        serialize::ByteReader rb(bad, sizeof bad);
+        expect(!rb.aligned_string_view(p, n) && !rb.ok(),
+               "aligned_string_view fails on out-of-bounds length");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1124,5 +1208,6 @@ int main() {
     test_world_position_stays();
     test_require_component();
     test_graveyard_deferral();
+    test_object_remap_and_string_view();
     return radical::test::summary("instantiate");
 }
