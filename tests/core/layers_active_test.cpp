@@ -10,6 +10,7 @@
 #include "assets/settings.h"
 #include "core/object.h"
 #include "player/player.h"
+#include "render/sprite.h"
 #include "scripting/icalls.h"
 
 namespace {
@@ -157,6 +158,50 @@ int main() {
         found.clear();
         player::get_components(top, klass, true, false, false, found);
         expect(found.empty(), "InChildren (all): nothing under an inactive child");
+    }
+
+    // Active SpriteRenderer layer-bucket tracking across SetActive, SetParent, retire, and prefabs.
+    {
+        GameObject* parent = new_game_object();
+        GameObject* child = new_game_object(parent->transform());
+        child->layer = 5;
+        bump_layer_generation();
+        auto* sr = new render::SpriteRenderer();
+        expect(sr->active_slot == -1, "sprite active list: unattached SpriteRenderer is not listed");
+        child->add_component(sr);
+        expect(sr->active_slot >= 0 && sr->active_layer == 5,
+               "sprite active list: attaching to active GameObject lists in its layer");
+
+        parent->set_active_self(false);
+        expect(sr->active_slot == -1, "sprite active list: deactivating ancestor removes SpriteRenderer");
+        parent->set_active_self(true);
+        expect(sr->active_slot >= 0 && sr->active_layer == 5,
+               "sprite active list: reactivating ancestor restores SpriteRenderer");
+
+        GameObject* off_parent = new_game_object();
+        off_parent->set_active_self(false);
+        child->transform()->set_parent(off_parent->transform(), false);
+        expect(sr->active_slot == -1, "sprite active list: reparenting under inactive parent removes SpriteRenderer");
+        child->transform()->set_parent(nullptr, false);
+        expect(sr->active_slot >= 0, "sprite active list: detaching to top-level restores SpriteRenderer");
+
+        retire_object(sr);
+        expect(sr->active_slot == -1, "sprite active list: retiring SpriteRenderer removes it");
+
+        // Persistent prefab SpriteRenderers are never listed.
+        GameObject* prefab = new_game_object();
+        prefab->persistent_asset = true;
+        auto* prefab_sr = new render::SpriteRenderer();
+        prefab_sr->persistent_asset = true;
+        prefab->add_component(prefab_sr);
+        expect(prefab_sr->active_slot == -1, "sprite active list: prefab SpriteRenderer is excluded");
+
+        retire_object(prefab_sr);
+        retire_object(prefab);
+        retire_object(child);
+        retire_object(off_parent);
+        retire_object(parent);
+        flush_graveyard();
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

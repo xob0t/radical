@@ -459,7 +459,15 @@ private:
     void unlink_game_object();
     bool active_ = true;
     bool active_in_hierarchy_ = true;
+    bool has_activity_observer_ = false;
 };
+
+// Hooks notified when a GameObject with an observed component (e.g. SpriteRenderer) flips
+// active_in_hierarchy(), or when an observed component is attached/unlinked.
+using GameObjectActivityHook = void (*)(GameObject* go);
+using ComponentAttachHook = void (*)(Component* c);
+void set_game_object_activity_hook(GameObjectActivityHook hook);
+void set_component_attach_hook(ComponentAttachHook hook);
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object

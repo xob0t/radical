@@ -745,6 +745,39 @@ int main() {
         expect(mesh->vertex_count() == 0, "BakeMesh with render mode None: an empty mesh");
     }
 
+    // --- nonempty_systems() & renderer_of() -----------------------------------------------------------------------
+    {
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* ps = new ParticleSystem();
+        auto* r = new ParticleSystemRenderer();
+        go->add_component(ps);
+        go->add_component(r);
+        ps->edit().main.start_lifetime = MinMaxCurve(0.1f);
+        auto in_nonempty = [&](ParticleSystem* target) {
+            for (ParticleSystem* p : nonempty_systems())
+                if (p == target) return true;
+            return false;
+        };
+        expect(renderer_of(ps) == r, "renderer_of finds sibling ParticleSystemRenderer");
+        expect(!in_nonempty(ps), "empty ParticleSystem is not in nonempty_systems()");
+        emit(ps, 3);
+        expect(in_nonempty(ps), "emit() adds ParticleSystem to nonempty_systems()");
+        step(ps, 0.2f);
+        expect(ps->particles.empty() && !in_nonempty(ps), "dying particles remove system from nonempty_systems()");
+        emit(ps, 2);
+        expect(in_nonempty(ps), "second emit() re-adds system to nonempty_systems()");
+        clear(ps);
+        expect(!in_nonempty(ps), "clear() removes system from nonempty_systems()");
+        emit(ps, 1);
+        expect(in_nonempty(ps), "third emit() re-adds system before retire");
+        retire_object(ps);
+        expect(!in_nonempty(ps), "retire_object() removes system from nonempty_systems()");
+        retire_object(r);
+        retire_object(go);
+        flush_graveyard();
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

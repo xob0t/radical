@@ -118,6 +118,22 @@ ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     return nullptr;
 }
 
+ParticleSystemRenderer* renderer_of(const ParticleSystem* ps) {
+    if (!ps || ps->is_destroyed() || !ps->game_object) return nullptr;
+    if (ParticleSystemRenderer* cached = ps->cached_renderer) {
+        if (!cached->is_destroyed() && cached->game_object == ps->game_object) return cached;
+        ps->cached_renderer = nullptr;
+    }
+    for (Component* c : ps->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystemRenderer) {
+            auto* r = static_cast<ParticleSystemRenderer*>(c);
+            ps->cached_renderer = r;
+            return r;
+        }
+    }
+    return nullptr;
+}
+
 bool renderer_visible(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 5) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return false;
