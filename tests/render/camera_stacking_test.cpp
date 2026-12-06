@@ -1,5 +1,8 @@
 // Camera stacking (render_frame's screen_accum path):
 // - partial-rect cameras keep their pixel viewport instead of having it overwritten with the full buffer size;
+// - partial-rect effects cameras render into a rect-sized temporary with a full-buffer viewport (no double-rect
+//   squeezing), extract only their rect from screen_accum/back buffer when not clearing colour, and composite back
+//   into screen_accum at their rect when a later screen_accum consumer follows;
 // - screen_accum is flushed to the screen before a later camera that clears colour, or before an LDR camera that no
 //   later consumer needs;
 // - when allocating screen_accum for a first camera that does not clear colour, the back buffer is copied in (or the
@@ -7,6 +10,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include "assets/settings.h"
@@ -14,13 +20,25 @@
 #include "gfx/device.h"
 #include "render/formats.h"
 #include "render/objects.h"
+#include "render/properties.h"
 #include "render/renderer.h"
+#include "render/shader.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <d3dcompiler.h>
+#endif
 
 namespace {
 
 using namespace radical;
 
 int g_failures = 0;
+std::function<void()> g_after_cameras;
+
+void on_after_cameras(const std::vector<Camera*>&, const render::CameraHooks&) {
+    if (g_after_cameras) g_after_cameras();
+}
 
 void expect(bool ok, const char* what) {
     std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
@@ -45,6 +63,108 @@ Camera* make_camera(float depth, int clear_flags, bool allow_hdr, Rect rect = {0
     return c;
 }
 
+bool close_to(uint8_t a, int b) { return std::abs(int(a) - b) <= 2; }
+
+bool read_rt_pixel(render::RenderTexture* rt, int x, int y, uint8_t out[4]) {
+    std::vector<uint8_t> px;
+    if (!rt || !render::read_back(rt, x, y, 1, 1, px) || px.size() < 4) return false;
+    std::memcpy(out, px.data(), 4);
+    return true;
+}
+
+bool read_backbuffer_pixel(gfx::Device* dev, int x, int y, uint8_t out[4]) {
+    int w = 0, h = 0;
+    dev->backbuffer_size(w, h);
+    gfx::TextureDesc d;
+    d.width = w;
+    d.height = h;
+    d.format = gfx::Format::RGBA8;
+    d.render_target = true;
+    auto grab = dev->create_texture(d);
+    if (!grab || !dev->copy_backbuffer(grab.get())) return false;
+    std::vector<uint8_t> px;
+    // Back buffer copy is stored top-down (row 0 = top); convert from Unity bottom-left y.
+    int dy = h - 1 - y;
+    if (!dev->read_pixels(grab.get(), x, dy, 1, 1, px) || px.size() < 4) return false;
+    std::memcpy(out, px.data(), 4);
+    return true;
+}
+
+// Builds a minimal working Hidden/BlitCopy ShaderData using d3dcompiler_47 on Windows so pixel-level blit tests run.
+bool attach_blit_copy_programs(gfx::Device* dev, render::Shader* blit_copy) {
+#ifdef _WIN32
+    HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
+    if (!dc) return false;
+    auto compile = reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile")));
+    if (!compile) return false;
+    const char* vs_src =
+        "cbuffer UnityPerDraw : register(b0) { float4x4 glstate_matrix_mvp; };"
+        "struct In { float3 pos : POSITION; float3 uv : TEXCOORD0; };"
+        "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };"
+        "Out main(In i) { Out o; o.pos = mul(glstate_matrix_mvp, float4(i.pos, 1)); o.uv = i.uv.xy; return o; }";
+    const char* ps_src =
+        "Texture2D _MainTex : register(t0);"
+        "SamplerState sampler_MainTex : register(s0);"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
+        "  return _MainTex.Sample(sampler_MainTex, uv); }";
+    ID3DBlob *vsb = nullptr, *psb = nullptr;
+    bool built =
+        SUCCEEDED(compile(vs_src, std::strlen(vs_src), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsb, nullptr)) &&
+        SUCCEEDED(compile(ps_src, std::strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &psb, nullptr));
+    auto vsp = built ? dev->create_program(gfx::Stage::Vertex, vsb->GetBufferPointer(), vsb->GetBufferSize()) : nullptr;
+    auto psp = built ? dev->create_program(gfx::Stage::Fragment, psb->GetBufferPointer(), psb->GetBufferSize()) : nullptr;
+    if (vsb) vsb->Release();
+    if (psb) psb->Release();
+    if (!vsp || !psp) return false;
+
+    auto sd = std::make_shared<render::ShaderData>();
+    sd->name = "Hidden/BlitCopy";
+    sd->ok = true;
+    render::SubShader sub;
+    render::ShaderPass pass;
+    pass.state.ztest = {8, -1};  // Always
+    pass.state.zwrite = {0, -1};
+    pass.state.cull = {0, -1};   // Off
+
+    render::ProgramVariant vv;
+    vv.program = std::shared_ptr<gfx::Program>(std::move(vsp));
+    render::CBLayout cb;
+    cb.name = "UnityPerDraw";
+    cb.slot = 0;
+    cb.size = 64;
+    render::CBParam mvp;
+    mvp.name = "glstate_matrix_mvp";
+    mvp.prop = render::property_id("glstate_matrix_mvp");
+    mvp.offset = 0;
+    mvp.rows = 4;
+    mvp.columns = 4;
+    mvp.matrix = true;
+    cb.params.push_back(mvp);
+    vv.cbs.push_back(cb);
+    pass.vs.variants.push_back(std::move(vv));
+
+    render::ProgramVariant pv;
+    pv.program = std::shared_ptr<gfx::Program>(std::move(psp));
+    render::TexBinding tb;
+    tb.name = "_MainTex";
+    tb.prop = render::property_id("_MainTex");
+    tb.slot = 0;
+    tb.sampler_slot = 0;
+    tb.dim = 2;
+    pv.textures.push_back(tb);
+    pass.ps.variants.push_back(std::move(pv));
+
+    sub.passes.push_back(std::move(pass));
+    sd->subshaders.push_back(std::move(sub));
+    blit_copy->data = std::move(sd);
+    return true;
+#else
+    (void)dev;
+    (void)blit_copy;
+    return false;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -56,10 +176,14 @@ int main() {
         std::printf("SKIP no device\n");
         return 0;
     }
+    const bool has_blit_copy = attach_blit_copy_programs(dev, blit_copy);
+
     int bb_w = 0, bb_h = 0;
     dev->backbuffer_size(bb_w, bb_h);
+    const int half_w = int(std::lround(float(bb_w) * 0.5f));
     const Rect full_vp{0, 0, float(bb_w), float(bb_h)};
     const Rect right_vp{float(bb_w) * 0.5f, 0, float(bb_w) * 0.5f, float(bb_h)};
+    const Rect half_full_vp{0, 0, float(half_w), float(bb_h)};
 
     auto& tier = const_cast<assets::Settings&>(assets::settings());
     tier.tier_use_hdr = true;
@@ -135,11 +259,12 @@ int main() {
             dev->set_render_target(nullptr, nullptr);
             render::release_temporary(stale);
         }
-        // Clear back buffer to black.
+        // Paint back buffer red (simulating a previous frame's back buffer); a non-clearing first camera must NOT
+        // copy the previous frame's back buffer into screen_accum (avoids post-process feedback loops).
         dev->set_render_target(nullptr, nullptr);
         dev->set_viewport(gfx::Viewport{0, 0, bb_w, bb_h});
-        const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        dev->clear(true, black, true, 0.0f, true, 0);
+        const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        dev->clear(true, red, true, 0.0f, true, 0);
 
         Camera* cam0 = make_camera(0, 3, false);  // depth-only, does not clear colour
         Camera* cam1 = make_camera(1, 3, true);   // HDR depth-only consumer
@@ -149,13 +274,266 @@ int main() {
         hooks.render_object = [&](Camera* c) {
             if (c != cam0) return;
             seen_accum = render::active_target();
-            std::vector<uint8_t> px;
-            if (seen_accum && render::read_back(seen_accum, bb_w / 2, bb_h / 2, 1, 1, px) && px.size() >= 4)
-                red_ch = int(px[0]);
+            uint8_t px[4];
+            if (read_rt_pixel(seen_accum, bb_w / 2, bb_h / 2, px)) red_ch = int(px[0]);
         };
         render::render_frame({cam0, cam1}, hooks, "camera_stacking_test");
         expect(seen_accum != nullptr && seen_accum == stale, "screen_accum recycled the pooled RT");
-        expect(red_ch == 0, "recycled screen_accum has no stale red pixels for a non-clearing first camera");
+        expect(red_ch == 0,
+               "non-clearing first camera clears recycled screen_accum to zero (no stale RT or previous-frame feedback)");
+    }
+
+    // 5. Partial-rect effects camera with freshly allocated src (clears colour): src is rect-sized with full-buffer
+    //    viewport, so the final Graphics.Blit(in, null) lands 1:1 in the camera rect without squeezing, leaving the
+    //    rest of the back buffer intact.
+    {
+        dev->set_render_target(nullptr, nullptr);
+        dev->set_viewport(gfx::Viewport{0, 0, bb_w, bb_h});
+        const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        dev->clear(true, blue, true, 0.0f, true, 0);
+
+        Camera* fx_cam = make_camera(0, 2, false, {0.5f, 0, 0.5f, 1});
+        fx_cam->background = {0.0f, 1.0f, 0.0f, 1.0f};
+        int src_w = 0, src_h = 0, in_w = 0, in_h = 0;
+        Rect scene_vp{};
+        render::RenderTexture* seen_out = reinterpret_cast<render::RenderTexture*>(1);
+        render::CameraHooks hooks;
+        hooks.image_effect_count = [&](Camera* c) { return c == fx_cam ? 1 : 0; };
+        hooks.render_object = [&](Camera* c) {
+            if (c != fx_cam) return;
+            render::RenderTexture* t = render::active_target();
+            if (t) { src_w = t->width; src_h = t->height; }
+            scene_vp = render::pixel_viewport();
+        };
+        hooks.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+            if (c != fx_cam) return;
+            if (in) { in_w = in->width; in_h = in->height; }
+            seen_out = out;
+            render::blit(in, out, nullptr, -1);
+        };
+        bool ok_l = false, ok_rl = false, ok_rr = false;
+        uint8_t left[4] = {}, right_l[4] = {}, right_r[4] = {};
+        if (has_blit_copy) {
+            g_after_cameras = [&]() {
+                ok_l = read_backbuffer_pixel(dev, bb_w / 4, bb_h / 2, left);
+                ok_rl = read_backbuffer_pixel(dev, bb_w * 5 / 8, bb_h / 2, right_l);
+                ok_rr = read_backbuffer_pixel(dev, bb_w * 7 / 8, bb_h / 2, right_r);
+            };
+            render::RenderProbeHooks ph;
+            ph.after_cameras = on_after_cameras;
+            render::set_render_probe_hooks(ph);
+        }
+        render::render_frame({fx_cam}, hooks, "camera_stacking_test");
+        render::set_render_probe_hooks({});
+        g_after_cameras = nullptr;
+        expect(src_w == half_w && src_h == bb_h, "partial-rect effects camera allocates rect-sized src");
+        expect(near_rect(scene_vp, half_full_vp), "partial-rect effects camera renders with full src viewport");
+        expect(in_w == half_w && in_h == bb_h && seen_out == nullptr,
+               "partial-rect effects camera passes rect-sized src and null dst to OnRenderImage");
+        if (has_blit_copy) {
+            expect(ok_l && close_to(left[0], 0) && close_to(left[1], 0) && close_to(left[2], 255),
+                   "partial-rect effects camera leaves left half of back buffer blue");
+            expect(ok_rl && ok_rr && close_to(right_l[1], 255) && close_to(right_l[2], 0) &&
+                       close_to(right_r[1], 255) && close_to(right_r[2], 0),
+                   "partial-rect effects camera fills entire right half green without squeezing");
+
+            // 5b. Non-clearing partial-rect effects camera (fresh src, no screen_accum) after an earlier camera drew
+            //     to the back buffer this frame: extracts ONLY its right half (green, NOT the blue left half!),
+            //     without exposing a poisoned pooled RT.
+            auto* two_tone = new render::Texture2D();
+            two_tone->width = 2;
+            two_tone->height = 1;
+            two_tone->filter = 0;  // Point
+            two_tone->wrap_u = two_tone->wrap_v = 1;  // Clamp
+            two_tone->pixels = {0, 0, 255, 255, 0, 255, 0, 255};  // left=blue, right=green
+
+            render::RenderTexture* stale_half = render::get_temporary(
+                half_w, bb_h, render::fmt::R8G8B8A8_UNorm, render::fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+            if (stale_half && stale_half->create() && stale_half->color) {
+                dev->set_render_target(stale_half->color.get(), stale_half->depth.get());
+                dev->set_viewport(gfx::Viewport{0, 0, half_w, bb_h});
+                const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+                dev->clear(true, red, true, 0.0f, true, 0);
+                dev->set_render_target(nullptr, nullptr);
+                render::release_temporary(stale_half);
+            }
+            Camera* bg_cam = make_camera(0, 2, false);
+            Camera* fx_nc = make_camera(1, 3, false, {0.5f, 0, 0.5f, 1});
+            fx_nc->enabled = false;  // enabled after bg_cam draws directly to back buffer (no screen_accum)
+            uint8_t nc_in[4] = {};
+            bool got_nc = false;
+            render::CameraHooks nc_hooks;
+            nc_hooks.image_effect_count = [&](Camera* c) { return c == fx_nc ? 1 : 0; };
+            nc_hooks.render_object = [&](Camera* c) {
+                if (c == bg_cam) render::blit(two_tone, nullptr, nullptr, -1);
+            };
+            nc_hooks.post_render = [&](Camera* c) {
+                if (c == bg_cam) fx_nc->enabled = true;
+            };
+            nc_hooks.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+                if (c == fx_nc && in) got_nc = read_rt_pixel(in, in->width / 4, in->height / 2, nc_in);
+                render::blit(in, out, nullptr, -1);
+            };
+            render::render_frame({bg_cam, fx_nc}, nc_hooks, "camera_stacking_test");
+            expect(got_nc && close_to(nc_in[0], 0) && close_to(nc_in[1], 255) && close_to(nc_in[2], 0),
+                   "non-clearing partial-rect effects camera copies only its back-buffer sub-rect (green, not blue or stale red)");
+        }
+    }
+
+    // 6. Partial-rect non-clearing effects camera stacked on screen_accum (no later consumer):
+    //    screen_accum must be cropped to the camera rect for src (not squeezed full-screen), and flushed so pixels
+    //    outside the camera rect survive on the back buffer.
+    {
+        Camera* cam0 = make_camera(0, 2, false);  // clears full screen_accum to blue
+        cam0->background = {0.0f, 0.0f, 1.0f, 1.0f};
+        Camera* cam1 = make_camera(1, 3, false, {0.5f, 0, 0.5f, 1});  // partial-rect depth-only effect camera
+        int in_w = 0, in_h = 0;
+        Rect vp1{};
+        render::RenderTexture* out1 = reinterpret_cast<render::RenderTexture*>(1);
+        uint8_t in_sample[4] = {};
+        bool sampled_in = false;
+        render::CameraHooks hooks;
+        hooks.image_effect_count = [&](Camera* c) { return c == cam1 ? 1 : 0; };
+        hooks.render_object = [&](Camera* c) {
+            if (c == cam1) vp1 = render::pixel_viewport();
+        };
+        hooks.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+            if (c != cam1) return;
+            if (in) {
+                in_w = in->width;
+                in_h = in->height;
+                sampled_in = read_rt_pixel(in, in->width / 4, in->height / 2, in_sample);
+            }
+            out1 = out;
+            render::blit(in, out, nullptr, -1);
+        };
+        // Paint the back buffer RED first so we verify cam0's BLUE actually flushed to the left half!
+        dev->set_render_target(nullptr, nullptr);
+        dev->set_viewport(gfx::Viewport{0, 0, bb_w, bb_h});
+        const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        dev->clear(true, red, true, 0.0f, true, 0);
+
+        bool ok_l = false, ok_rl = false;
+        uint8_t left[4] = {}, right_l[4] = {};
+        if (has_blit_copy) {
+            g_after_cameras = [&]() {
+                ok_l = read_backbuffer_pixel(dev, bb_w / 4, bb_h / 2, left);
+                ok_rl = read_backbuffer_pixel(dev, bb_w * 5 / 8, bb_h / 2, right_l);
+            };
+            render::RenderProbeHooks ph;
+            ph.after_cameras = on_after_cameras;
+            render::set_render_probe_hooks(ph);
+        }
+        render::render_frame({cam0, cam1}, hooks, "camera_stacking_test");
+        render::set_render_probe_hooks({});
+        g_after_cameras = nullptr;
+        expect(in_w == half_w && in_h == bb_h && out1 == nullptr,
+               "stacked partial-rect effect camera gets rect-sized src and null dst");
+        expect(near_rect(vp1, half_full_vp), "stacked partial-rect effect camera uses full src viewport");
+        if (has_blit_copy) {
+            expect(sampled_in && close_to(in_sample[0], 0) && close_to(in_sample[2], 255),
+                   "stacked partial-rect effect camera receives screen_accum contents in src");
+            expect(ok_l && close_to(left[0], 0) && close_to(left[2], 255),
+                   "screen_accum flushes left half to back buffer when partial-rect effect camera consumes right half");
+            expect(ok_rl && close_to(right_l[0], 0) && close_to(right_l[2], 255),
+                   "right half lands cleanly on back buffer");
+        }
+    }
+
+    // 7. Partial-rect effects camera followed by a later full-screen screen_accum consumer:
+    //    cam0 fills screen_accum BLUE; cam1 (right half, clears src GREEN, 1 effect) composites into screen_accum's
+    //    right half without wiping the left half; cam2 (full-screen effect) receives BLUE on left and GREEN on right.
+    {
+        Camera* cam0 = make_camera(0, 2, false);
+        cam0->background = {0.0f, 0.0f, 1.0f, 1.0f};
+        Camera* cam1 = make_camera(1, 3, false, {0.5f, 0, 0.5f, 1});
+        Camera* cam2 = make_camera(2, 3, false);
+        int in1_w = 0, out1_w = 0, in2_w = 0;
+        uint8_t c2_left[4] = {}, c2_rl[4] = {}, c2_rr[4] = {};
+        bool got_c2 = false;
+        render::CameraHooks hooks;
+        hooks.image_effect_count = [&](Camera* c) { return (c == cam1 || c == cam2) ? 1 : 0; };
+        hooks.render_object = [&](Camera* c) {
+            if (c == cam1) {
+                // Draw solid green across cam1's rect-sized src buffer.
+                render::RenderTexture* s = render::active_target();
+                if (s && s->color) {
+                    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+                    dev->clear(true, green, false, 0, false, 0);
+                }
+            }
+        };
+        hooks.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+            if (c == cam1) {
+                in1_w = in ? in->width : 0;
+                out1_w = out ? out->width : 0;
+                render::blit(in, out, nullptr, -1);
+            } else if (c == cam2) {
+                in2_w = in ? in->width : 0;
+                if (in) {
+                    bool a = read_rt_pixel(in, bb_w / 4, bb_h / 2, c2_left);
+                    bool b = read_rt_pixel(in, bb_w * 5 / 8, bb_h / 2, c2_rl);
+                    bool d = read_rt_pixel(in, bb_w * 7 / 8, bb_h / 2, c2_rr);
+                    got_c2 = a && b && d;
+                }
+                render::blit(in, out, nullptr, -1);
+            }
+        };
+        render::render_frame({cam0, cam1, cam2}, hooks, "camera_stacking_test");
+        expect(in1_w == half_w && out1_w == half_w,
+               "partial-rect effect camera before a later consumer uses rect-sized in and out");
+        expect(in2_w == bb_w, "later full-screen consumer receives full-screen screen_accum");
+        if (has_blit_copy) {
+            expect(got_c2 && close_to(c2_left[0], 0) && close_to(c2_left[1], 0) && close_to(c2_left[2], 255),
+                   "later consumer sees cam0 blue preserved on left half of screen_accum");
+            expect(got_c2 && close_to(c2_rl[1], 255) && close_to(c2_rl[2], 0) &&
+                       close_to(c2_rr[1], 255) && close_to(c2_rr[2], 0),
+                   "later consumer sees cam1 green across entire right half of screen_accum without squeezing");
+        }
+    }
+
+    // 8. Verify sub-rect extraction from a two-colour screen_accum:
+    //    cam0 fills screen_accum BLUE, cam1 (right half, effect) composites GREEN into right half of screen_accum,
+    //    then cam2 (right half, non-clearing, effect, NO later consumer) extracts ONLY right half (GREEN, not BLUE!).
+    if (has_blit_copy) {
+        Camera* cam0 = make_camera(0, 2, false);
+        cam0->background = {0.0f, 0.0f, 1.0f, 1.0f};
+        Camera* cam1 = make_camera(1, 3, false, {0.5f, 0, 0.5f, 1});
+        Camera* cam2 = make_camera(2, 3, false, {0.5f, 0, 0.5f, 1});
+        uint8_t cam2_in_left[4] = {};
+        bool got_cam2_in = false;
+        render::CameraHooks hooks;
+        hooks.image_effect_count = [&](Camera* c) { return (c == cam1 || c == cam2) ? 1 : 0; };
+        hooks.render_object = [&](Camera* c) {
+            if (c == cam1) {
+                const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+                dev->clear(true, green, false, 0, false, 0);
+            }
+        };
+        hooks.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+            if (c == cam2 && in) got_cam2_in = read_rt_pixel(in, in->width / 4, in->height / 2, cam2_in_left);
+            render::blit(in, out, nullptr, -1);
+        };
+        bool ok_l = false, ok_rl = false, ok_rr = false;
+        uint8_t bb_left[4] = {}, bb_rl[4] = {}, bb_rr[4] = {};
+        g_after_cameras = [&]() {
+            ok_l = read_backbuffer_pixel(dev, bb_w / 4, bb_h / 2, bb_left);
+            ok_rl = read_backbuffer_pixel(dev, bb_w * 5 / 8, bb_h / 2, bb_rl);
+            ok_rr = read_backbuffer_pixel(dev, bb_w * 7 / 8, bb_h / 2, bb_rr);
+        };
+        render::RenderProbeHooks ph;
+        ph.after_cameras = on_after_cameras;
+        render::set_render_probe_hooks(ph);
+        render::render_frame({cam0, cam1, cam2}, hooks, "camera_stacking_test");
+        render::set_render_probe_hooks({});
+        g_after_cameras = nullptr;
+        expect(got_cam2_in && close_to(cam2_in_left[0], 0) && close_to(cam2_in_left[1], 255) && close_to(cam2_in_left[2], 0),
+               "partial-rect effect camera extracts only its right-half sub-rect (green, not blue left half)");
+        expect(ok_l && close_to(bb_left[0], 0) && close_to(bb_left[1], 0) && close_to(bb_left[2], 255),
+               "back buffer left half stays blue after two-half partial-rect effect chain");
+        expect(ok_rl && ok_rr && close_to(bb_rl[1], 255) && close_to(bb_rl[2], 0) &&
+                   close_to(bb_rr[1], 255) && close_to(bb_rr[2], 0),
+               "back buffer right half stays green without squeezing");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

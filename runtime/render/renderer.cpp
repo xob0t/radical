@@ -1438,29 +1438,45 @@ bool hdr_screen_through_temporary(const Camera* cam) {
     return pr.x == 0 && pr.y == 0 && int(pr.width) == w && int(pr.height) == h;
 }
 
+void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
+                    float u0, float v0, float u1, float v1, const Rect* dst_vp = nullptr);
 void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v);
 
-// Copies the back buffer as drawn so far into `dst` (any colour format, the back buffer's size).
-bool copy_screen_into(RenderTexture* dst) {
+// Blits a UV sub-rectangle of `src` into all of `dst` with Hidden/BlitCopy, or clears `dst` to transparent black
+// when BlitCopy has no compiled passes (e.g. headless tests) so a recycled temporary never exposes stale pixels.
+void blit_or_clear(Texture* src, RenderTexture* dst, bool flip_v, float u0, float v0, float u1, float v1) {
     gfx::Device* dev = device();
-    if (!dev || !dst) return false;
+    if (!dev || !dst) return;
+    Material* bm = blit_material();
+    if (bm && !bm->is_destroyed() && bm->shader && !bm->shader->is_destroyed() && bm->shader->data &&
+        bm->shader->data->active()) {
+        blit_quad_rect(src, dst, bm, -1, flip_v, u0, v0, u1, v1, nullptr);
+    } else {
+        bind_device_target(dst);
+        set_pixel_viewport({0, 0, float(dst->width), float(dst->height)});
+        const float zero[4] = {0, 0, 0, 0};
+        dev->clear(true, zero, false, 0.0f, false, 0);
+    }
+}
+
+// Copies the back buffer as drawn so far (or `src_rect`, in Unity pixel coordinates) into `dst`.
+bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
+    gfx::Device* dev = device();
+    if (!dev || !dst || !dev->grabs()) return false;
     int w, h;
     dev->backbuffer_size(w, h);
+    if (w <= 0 || h <= 0) return false;
     RenderTexture* raw = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1);
     bool ok = raw && raw->create() && raw->color && dev->copy_backbuffer(raw->color.get());
     if (ok) {
-        Material* bm = blit_material();
-        if (bm && !bm->is_destroyed() && bm->shader && !bm->shader->is_destroyed() && bm->shader->data &&
-            bm->shader->data->active()) {
-            blit_quad(raw, dst, bm, -1, true);
-        } else {
-            // BlitCopy shader has no compiled passes (e.g. headless tests): clear dst so a recycled temporary does
-            // not expose stale pixels.
-            bind_device_target(dst);
-            set_pixel_viewport({0, 0, float(dst->width), float(dst->height)});
-            const float zero[4] = {0, 0, 0, 0};
-            dev->clear(true, zero, false, 0.0f, false, 0);
+        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+        if (src_rect) {
+            u0 = src_rect->x / float(w);
+            v0 = src_rect->y / float(h);
+            u1 = (src_rect->x + src_rect->width) / float(w);
+            v1 = (src_rect->y + src_rect->height) / float(h);
         }
+        blit_or_clear(raw, dst, true, u0, v0, u1, v1);
     }
     if (raw) release_temporary(raw);
     return ok;
@@ -1924,6 +1940,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         return nullptr;
     };
     RenderTexture* screen_accum = nullptr;
+    bool drew_to_backbuffer = false;
     auto flush_screen_accum = [&]() {
         if (screen_accum && !screen_accum->is_destroyed()) {
             // Clear g_current around the flush so blit_quad writes the full back buffer, not the incoming camera's rect.
@@ -1931,6 +1948,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             g_current = nullptr;
             blit(screen_accum, nullptr, nullptr, -1);
             g_current = saved_cur;
+            drew_to_backbuffer = true;
             release_temporary(screen_accum);
         }
         screen_accum = nullptr;
@@ -1942,9 +1960,13 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         Rect pr = camera_pixel_rect(c);
         return pr.x <= 0 && pr.y <= 0 && int(std::lround(pr.width)) >= bw && int(std::lround(pr.height)) >= bh;
     };
-    auto init_temp_from_screen = [&](RenderTexture* dst) {
+    auto init_temp_from_screen = [&](RenderTexture* dst, const Rect* src_rect = nullptr) {
         if (!dst) return;
-        if (copy_screen_into(dst)) return;
+        // Only copy from the back buffer when an earlier camera in this frame actually drew to it; before any
+        // screen draw this frame, the back buffer holds a previous frame (undefined under FLIP_DISCARD, and a
+        // post-process feedback loop for non-clearing first cameras). Clear to zero so recycled temporaries
+        // never expose stale pixels.
+        if (drew_to_backbuffer && copy_screen_into(dst, src_rect)) return;
         if (dev) {
             bind_device_target(dst);
             set_pixel_viewport({0, 0, float(dst->width), float(dst->height)});
@@ -1968,20 +1990,40 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         RenderTexture* src = nullptr;
         bool own_src = false;
         const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
+        const Rect cam_pr = camera_pixel_rect(cam);
+        const bool full_screen = !target && covers_whole_screen(cam);
+        const int cam_w = std::max(1, int(std::lround(cam_pr.width)));
+        const int cam_h = std::max(1, int(std::lround(cam_pr.height)));
         if (!target) {
             if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
-            if (clears_color && screen_accum) flush_screen_accum();
+            if (clears_color && screen_accum) {
+                if (full_screen) {
+                    release_temporary(screen_accum);
+                    screen_accum = nullptr;
+                } else {
+                    flush_screen_accum();
+                }
+            }
             if (effects > 0) {
-                if (!clears_color && screen_accum) {
+                if (!clears_color && screen_accum && full_screen) {
                     src = screen_accum;
                     screen_accum = nullptr;
                     own_src = true;
                 } else {
-                    int w, h;
-                    camera_target_size(cam, w, h);
-                    src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    src = get_temporary(cam_w, cam_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                     own_src = true;
-                    if (src && !(clears_color && covers_whole_screen(cam))) init_temp_from_screen(src);
+                    if (src && !clears_color) {
+                        if (screen_accum) {
+                            float u0 = cam_pr.x / float(screen_accum->width);
+                            float v0 = cam_pr.y / float(screen_accum->height);
+                            float u1 = (cam_pr.x + cam_pr.width) / float(screen_accum->width);
+                            float v1 = (cam_pr.y + cam_pr.height) / float(screen_accum->height);
+                            blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                            if (!screen_accum_consumer(ci + 1)) flush_screen_accum();
+                        } else {
+                            init_temp_from_screen(src, full_screen ? nullptr : &cam_pr);
+                        }
+                    }
                 }
                 scene = src;
             } else if (screen_accum) {
@@ -1994,13 +2036,14 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 int w, h;
                 camera_target_size(cam, w, h);
                 screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                if (screen_accum && !(clears_color && covers_whole_screen(cam))) init_temp_from_screen(screen_accum);
+                if (screen_accum && !(clears_color && full_screen)) init_temp_from_screen(screen_accum);
                 scene = screen_accum;
             } else if (hdr_screen_through_temporary(cam)) {
                 int w, h;
                 camera_target_size(cam, w, h);
                 src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                if (src && (clears_color || copy_screen_into(src))) {
+                if (src && (clears_color || !drew_to_backbuffer || copy_screen_into(src))) {
+                    if (!clears_color && !drew_to_backbuffer) init_temp_from_screen(src);
                     own_src = true;
                     scene = src;
                 } else {
@@ -2019,7 +2062,9 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
-        set_pixel_viewport(camera_pixel_rect(cam));
+        // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
+        // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
+        set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
         g_gl.view = camera_world_to_camera(cam);
         g_gl.proj = camera_projection(cam);
         g_gl.world = Matrix4::identity();
@@ -2030,6 +2075,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
             draw_items(cam, items);
             render_camera_scene_components(cam);
+            if (!scene) drew_to_backbuffer = true;
         }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
@@ -2049,9 +2095,30 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             target = live_target(cam);
             RenderTexture* final_out = target && !target->is_destroyed() ? target : nullptr;
             Camera* consumer = final_out ? nullptr : screen_accum_consumer(ci + 1);
+            if (!consumer && screen_accum) flush_screen_accum();
+            RenderTexture* composite_accum = nullptr;
             if (consumer) {
-                screen_accum = get_temporary(src->width, src->height, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                final_out = screen_accum;
+                int bw = src->width, bh = src->height;
+                camera_target_size(cam, bw, bh);
+                if (!full_screen) {
+                    // Partial-rect effects camera followed by a screen_accum consumer: run effects into a rect-sized
+                    // temporary, then composite into the full-screen screen_accum at cam_pr so pixels outside survive.
+                    if (!screen_accum || screen_accum->is_destroyed()) {
+                        screen_accum = get_temporary(bw, bh, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                        if (screen_accum) init_temp_from_screen(screen_accum);
+                    }
+                    if (screen_accum) {
+                        if (RenderTexture* tmp = get_temporary(src->width, src->height, src->color_format, fmt::None, 1, 1, 0, 2, 1)) {
+                            composite_accum = screen_accum;
+                            final_out = tmp;
+                        } else {
+                            flush_screen_accum();
+                        }
+                    }
+                } else {
+                    screen_accum = get_temporary(bw, bh, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    final_out = screen_accum;
+                }
             }
             RenderTexture* in = src;
             for (int i = 0; i < effects; i++) {
@@ -2070,12 +2137,22 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 }
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
+            if (composite_accum) {
+                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed())
+                    blit_quad_rect(final_out, composite_accum, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, &cam_pr);
+                if (final_out && !final_out->is_destroyed()) release_temporary(final_out);
+            } else if (!final_out) {
+                drew_to_backbuffer = true;
+            }
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
         } else if (own_src && src && !src->is_destroyed()) {
             // An HDR camera without image effects: its scene goes into the target, or back onto the screen, as it is
             // (clamped to the target's range by the store).
             if (RenderTexture* t = live_target(cam)) blit(src, t, nullptr, -1);
-            else if (!cam->target_texture) blit(src, nullptr, nullptr, -1);
+            else if (!cam->target_texture) {
+                blit(src, nullptr, nullptr, -1);
+                drew_to_backbuffer = true;
+            }
             release_temporary(src);
         }
         g_current = nullptr;
@@ -2174,8 +2251,10 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) { blit_quad
 
 namespace {
 // Graphics.Blit's quad; flip_v samples the source upside down (a copy of the back buffer, which is stored the other
-// way up from what a render texture holds).
-void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v) {
+// way up from what a render texture holds). (u0, v0)-(u1, v1) selects a sub-rect of src in Unity UV coordinates
+// (origin bottom-left); dst_vp, when set, restricts the destination viewport.
+void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
+                    float u0, float v0, float u1, float v1, const Rect* dst_vp) {
     if (src && src->is_destroyed()) src = nullptr;
     if (dst && dst->is_destroyed()) dst = nullptr;
     if (!mat) mat = blit_material();
@@ -2185,18 +2264,23 @@ void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool f
     mat->props.set_texture(builtins().main_tex, src);
     MatrixState saved = g_gl;
     set_active_target(dst);
-    if (!dst && g_current) set_pixel_viewport(camera_pixel_rect(g_current));
+    if (dst_vp) set_pixel_viewport(*dst_vp);
+    else if (!dst && g_current) set_pixel_viewport(camera_pixel_rect(g_current));
     g_gl.view = Matrix4::identity();
     g_gl.world = Matrix4::identity();
     g_gl.proj = Matrix4::ortho(0, 1, 0, 1, -1, 100);
-    const float v0 = flip_v ? 1.0f : 0.0f, v1 = flip_v ? 0.0f : 1.0f;
+    const float tv0 = flip_v ? (1.0f - v0) : v0, tv1 = flip_v ? (1.0f - v1) : v1;
     std::vector<ImmVertex> v = {
-        {{0, 0, 0.1f}, {0, v0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, v1, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, v1, 0}, {1, 1, 1, 1}},
-        {{0, 0, 0.1f}, {0, v0, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, v1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, v0, 0}, {1, 1, 1, 1}},
+        {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {u0, tv1, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}},
+        {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {u1, tv0, 0}, {1, 1, 1, 1}},
     };
     Props p{nullptr, &mat->props, mat->shader->data.get()};
     draw_immediate(v, gfx::Topology::Triangles, *mat->shader->data, pass, p, mat->keywords, Matrix4::identity());
     g_gl = saved;
+}
+
+void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v) {
+    blit_quad_rect(src, dst, mat, pass, flip_v, 0.0f, 0.0f, 1.0f, 1.0f, nullptr);
 }
 }  // namespace
 
