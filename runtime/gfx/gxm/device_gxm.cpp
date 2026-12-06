@@ -530,7 +530,7 @@ private:
     void set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
                      int bias_units, SceGxmPolygonMode mode);
     uint8_t* transient(size_t size);
-    SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool& missing, int (&stream_of)[17]);
+    SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, int (&stream_of)[17]);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
     bool make_internal_programs();
     std::unique_ptr<GxmProgram> internal_program(Stage stage, const char* source);
@@ -702,6 +702,9 @@ private:
         Sampler smp[2][kSlots] = {};
         bool tex_set[2][kSlots] = {};
     } state_cache_;
+    // Per-scene GXM state cache maintained by draw() and cleared on init, begin_scene(), and clear().
+    // Any new direct sceGxmSet* call outside draw() and clear() must call reset_scene_state_cache()
+    // so cached state cannot drift from hardware state.
     void reset_scene_state_cache() {
         state_cache_.vp = nullptr;
         state_cache_.fp = nullptr;
@@ -1617,9 +1620,8 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     return p;
 }
 
-SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool& missing,
+SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32,
                                                int (&stream_of)[17]) {
-    missing = false;
     if (last_vp_.valid && last_vp_.vs_serial == vs->serial && last_vp_.index32 == index32 &&
         last_vp_.attrib_count == c.attrib_count && last_vp_.stream_count == c.stream_count &&
         c.attrib_count <= 16 && c.stream_count <= 16 &&
@@ -1663,7 +1665,6 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         }
         int call_stream = ok ? a->stream : 16;
         if (!ok) {
-            missing = true;
             ga.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
             ga.componentCount = 4;
             ga.offset = in.semantic == Semantic::Color ? 16 : 0;  // white for colours, else zero
@@ -2192,9 +2193,8 @@ void GxmDevice::draw(const DrawCall& c) {
     if (!in_scene_) return;
     const bool prof = gpu_profile_enabled_;
     const double t0 = prof ? platform::now() : 0.0;
-    bool missing = false;
     int stream_of[17];
-    SceGxmVertexProgram* vp = vertex_program(vs, c, index32, missing, stream_of);
+    SceGxmVertexProgram* vp = vertex_program(vs, c, index32, stream_of);
     SceGxmFragmentProgram* fp = fragment_program(ps, vs, c.state.blend);
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
