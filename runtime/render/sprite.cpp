@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include "render/renderer.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "serialize/classes.h"
 
 namespace radical::render {
 
@@ -71,6 +73,7 @@ float read_vcomp(uint8_t fmt, const uint8_t* p) {
 }
 
 namespace ser = serialize;
+namespace u = serialize::unity;
 
 int64_t val_i64(const ser::Value* v, int64_t def = 0) {
     if (!v) return def;
@@ -89,14 +92,6 @@ uint64_t val_u64(const ser::Value* v, uint64_t def = 0) {
     return def;
 }
 
-float val_f32(const ser::Value* v, float def = 0.0f) {
-    if (!v) return def;
-    if (v->kind == ser::Value::Kind::Float) return float(v->f);
-    if (v->kind == ser::Value::Kind::Int) return float(v->i);
-    if (v->kind == ser::Value::Kind::UInt) return float(v->u);
-    return def;
-}
-
 bool val_bool(const ser::Value* v, bool def = false) {
     if (!v) return def;
     if (v->kind == ser::Value::Kind::Bool) return v->b;
@@ -105,43 +100,12 @@ bool val_bool(const ser::Value* v, bool def = false) {
     return def;
 }
 
-std::string val_str(const ser::Value* v) {
-    return (v && v->kind == ser::Value::Kind::String) ? v->s : std::string();
-}
-
 ser::unity::PPtr val_pptr(const ser::Value* v, const ser::TypeTree& tree) {
     ser::unity::PPtr p;
     if (!v) return p;
     p.file_id = int32_t(val_i64(v->field(tree, "m_FileID"), 0));
     p.path_id = val_i64(v->field(tree, "m_PathID"), 0);
     return p;
-}
-
-Rect val_rect(const ser::Value* v, const ser::TypeTree& tree) {
-    Rect r{0, 0, 0, 0};
-    if (!v) return r;
-    r.x = val_f32(v->field(tree, "x"));
-    r.y = val_f32(v->field(tree, "y"));
-    r.width = val_f32(v->field(tree, "width"));
-    r.height = val_f32(v->field(tree, "height"));
-    return r;
-}
-
-Vector2 val_vec2(const ser::Value* v, const ser::TypeTree& tree, Vector2 def = {0, 0}) {
-    if (!v) return def;
-    return {val_f32(v->field(tree, "x"), def.x), val_f32(v->field(tree, "y"), def.y)};
-}
-
-Vector4 val_vec4(const ser::Value* v, const ser::TypeTree& tree, Vector4 def = {0, 0, 0, 0}) {
-    if (!v) return def;
-    return {val_f32(v->field(tree, "x"), def.x), val_f32(v->field(tree, "y"), def.y),
-            val_f32(v->field(tree, "z"), def.z), val_f32(v->field(tree, "w"), def.w)};
-}
-
-Color val_color(const ser::Value* v, const ser::TypeTree& tree, Color def = {1, 1, 1, 1}) {
-    if (!v) return def;
-    return {val_f32(v->field(tree, "r"), def.r), val_f32(v->field(tree, "g"), def.g),
-            val_f32(v->field(tree, "b"), def.b), val_f32(v->field(tree, "a"), def.a)};
 }
 
 }  // namespace
@@ -2007,157 +1971,398 @@ void forget_sprite_in_renderers(const Sprite* s) {
 
 namespace {
 
+#define SER_FLD(T, path, kind, m) RADICAL_SER_FIELD_OPT(T, path, kind, m)
+#define SER_STRUCT(T, path, m, sub) RADICAL_SER_STRUCT_OPT(T, path, m, sub)
+#define SER_ARRAY(T, path, m, ops) RADICAL_SER_ARRAY_OPT(T, path, m, ops)
+#define SER_TABLE(var, name, fields) \
+    const ser::FieldTable var = {name, fields, static_cast<uint32_t>(sizeof(fields) / sizeof(fields[0]))}
+
+const ser::Field kPPtrElemFields[] = {{"", ser::FieldKind::Struct, 0, &u::PPtr::kFields}};
+const ser::FieldTable kPPtrElemTable = {"PPtr", kPPtrElemFields, 1};
+const ser::ArrayOps kPPtrVecOps = {&kPPtrElemTable, ser::vec_resize<std::vector<u::PPtr>>,
+                                   ser::vec_at<std::vector<u::PPtr>>};
+
+struct Vec4Data {
+    float x = 0, y = 0, z = 0, w = 0;
+};
+const ser::Field kVec4Fields[] = {
+    SER_FLD(Vec4Data, "x", F32, x),
+    SER_FLD(Vec4Data, "y", F32, y),
+    SER_FLD(Vec4Data, "z", F32, z),
+    SER_FLD(Vec4Data, "w", F32, w),
+};
+SER_TABLE(kVec4Table, "Vector4f", kVec4Fields);
+
+struct SecondaryTexData {
+    std::string name;
+    u::PPtr texture;
+};
+const ser::Field kSecondaryTexFields[] = {
+    SER_FLD(SecondaryTexData, "name", String, name),
+    SER_STRUCT(SecondaryTexData, "texture", texture, &u::PPtr::kFields),
+};
+SER_TABLE(kSecondaryTexTable, "SecondarySpriteTexture", kSecondaryTexFields);
+const ser::ArrayOps kSecondaryTexVecOps = {&kSecondaryTexTable, ser::vec_resize<std::vector<SecondaryTexData>>,
+                                           ser::vec_at<std::vector<SecondaryTexData>>};
+
+struct SubMeshData {
+    uint64_t first_byte = 0;
+    uint64_t index_count = ~uint64_t(0);
+};
+const ser::Field kSubMeshFields[] = {
+    SER_FLD(SubMeshData, "firstByte", U64, first_byte),
+    SER_FLD(SubMeshData, "indexCount", U64, index_count),
+};
+SER_TABLE(kSubMeshTable, "SubMesh", kSubMeshFields);
+const ser::ArrayOps kSubMeshVecOps = {&kSubMeshTable, ser::vec_resize<std::vector<SubMeshData>>,
+                                      ser::vec_at<std::vector<SubMeshData>>};
+
+struct ChannelData {
+    uint8_t stream = 0;
+    uint8_t offset = 0;
+    uint8_t format = 0;
+    uint8_t dimension = 0;
+};
+const ser::Field kChannelFields[] = {
+    SER_FLD(ChannelData, "stream", U8, stream),
+    SER_FLD(ChannelData, "offset", U8, offset),
+    SER_FLD(ChannelData, "format", U8, format),
+    SER_FLD(ChannelData, "dimension", U8, dimension),
+};
+SER_TABLE(kChannelTable, "ChannelInfo", kChannelFields);
+const ser::ArrayOps kChannelVecOps = {&kChannelTable, ser::vec_resize<std::vector<ChannelData>>,
+                                      ser::vec_at<std::vector<ChannelData>>};
+
+struct SpriteVertexData {
+    uint64_t vertex_count = 0;
+    std::vector<ChannelData> channels;
+    std::vector<uint8_t> data;
+};
+const ser::Field kSpriteVertexFields[] = {
+    SER_FLD(SpriteVertexData, "m_VertexCount", U64, vertex_count),
+    SER_ARRAY(SpriteVertexData, "m_Channels", channels, &kChannelVecOps),
+    SER_FLD(SpriteVertexData, "m_DataSize", Bytes, data),
+};
+SER_TABLE(kSpriteVertexTable, "VertexData", kSpriteVertexFields);
+
+struct SpriteRDData {
+    u::PPtr texture;
+    u::PPtr alpha_texture;
+    std::vector<SecondaryTexData> secondary_textures;
+    std::vector<SubMeshData> sub_meshes;
+    std::vector<uint8_t> index_buffer;
+    SpriteVertexData vertex_data;
+    u::Rect texture_rect{0, 0, 0, 0};
+    u::Vector2 texture_rect_offset{0, 0};
+    uint32_t settings_raw = 0;
+    Vec4Data uv_transform{0, 0, 0, 0};
+    float downscale_multiplier = 1.0f;
+};
+const ser::Field kSpriteRDFields[] = {
+    SER_STRUCT(SpriteRDData, "texture", texture, &u::PPtr::kFields),
+    SER_STRUCT(SpriteRDData, "alphaTexture", alpha_texture, &u::PPtr::kFields),
+    SER_ARRAY(SpriteRDData, "secondaryTextures", secondary_textures, &kSecondaryTexVecOps),
+    SER_ARRAY(SpriteRDData, "m_SubMeshes", sub_meshes, &kSubMeshVecOps),
+    SER_FLD(SpriteRDData, "m_IndexBuffer", Bytes, index_buffer),
+    SER_STRUCT(SpriteRDData, "m_VertexData", vertex_data, &kSpriteVertexTable),
+    SER_STRUCT(SpriteRDData, "textureRect", texture_rect, &u::Rect::kFields),
+    SER_STRUCT(SpriteRDData, "textureRectOffset", texture_rect_offset, &u::Vector2::kFields),
+    SER_FLD(SpriteRDData, "settingsRaw", U32, settings_raw),
+    SER_STRUCT(SpriteRDData, "uvTransform", uv_transform, &kVec4Table),
+    SER_FLD(SpriteRDData, "downscaleMultiplier", F32, downscale_multiplier),
+};
+SER_TABLE(kSpriteRDTable, "SpriteRenderData", kSpriteRDFields);
+
+struct SpriteData {
+    std::string name;
+    u::Rect rect{0, 0, 0, 0};
+    u::Vector2 offset{0, 0};
+    Vec4Data border{0, 0, 0, 0};
+    float pixels_per_unit = 100.0f;
+    u::Vector2 pivot{0.5f, 0.5f};
+    uint32_t extrude = 0;
+    bool is_polygon = false;
+    SpriteRDData rd;
+};
+const ser::Field kSpriteFields[] = {
+    SER_FLD(SpriteData, "m_Name", String, name),
+    SER_STRUCT(SpriteData, "m_Rect", rect, &u::Rect::kFields),
+    SER_STRUCT(SpriteData, "m_Offset", offset, &u::Vector2::kFields),
+    SER_STRUCT(SpriteData, "m_Border", border, &kVec4Table),
+    SER_FLD(SpriteData, "m_PixelsToUnits", F32, pixels_per_unit),
+    SER_STRUCT(SpriteData, "m_Pivot", pivot, &u::Vector2::kFields),
+    SER_FLD(SpriteData, "m_Extrude", U32, extrude),
+    SER_FLD(SpriteData, "m_IsPolygon", Bool, is_polygon),
+    SER_STRUCT(SpriteData, "m_RD", rd, &kSpriteRDTable),
+};
+SER_TABLE(kSpriteTable, "Sprite", kSpriteFields);
+
+// Common Renderer fields embedded directly in each staging struct so offsetof stays standard-layout.
+#define RENDERER_DATA_MEMBERS                                                                       \
+    u::PPtr game_object;                                                                            \
+    bool enabled = true;                                                                            \
+    int32_t cast_shadows = 1;                                                                       \
+    bool receive_shadows = true;                                                                    \
+    uint32_t rendering_layer_mask = 1;                                                              \
+    int32_t renderer_priority = 0;                                                                  \
+    int32_t sorting_layer_id = 0;                                                                   \
+    int32_t sorting_order = 0;                                                                      \
+    int32_t mask_interaction = 0;                                                                   \
+    std::vector<u::PPtr> materials
+
+#define RENDERER_FIELD_ENTRIES(T)                                                                   \
+    SER_STRUCT(T, "m_GameObject", game_object, &u::PPtr::kFields),                                  \
+    SER_FLD(T, "m_Enabled", Bool, enabled),                                                         \
+    SER_FLD(T, "m_CastShadows", I32, cast_shadows),                                                 \
+    SER_FLD(T, "m_ReceiveShadows", Bool, receive_shadows),                                          \
+    SER_FLD(T, "m_RenderingLayerMask", U32, rendering_layer_mask),                                  \
+    SER_FLD(T, "m_RendererPriority", I32, renderer_priority),                                       \
+    SER_FLD(T, "m_SortingLayerID", I32, sorting_layer_id),                                          \
+    SER_FLD(T, "m_SortingOrder", I32, sorting_order),                                               \
+    SER_FLD(T, "m_MaskInteraction", I32, mask_interaction),                                         \
+    SER_ARRAY(T, "m_Materials", materials, &kPPtrVecOps)
+
+template <class D>
+void apply_renderer_data(Renderer* r, ser::ObjectHandle h, const D& d) {
+    r->enabled = d.enabled;
+    r->shadow_casting_mode = d.cast_shadows;
+    r->receive_shadows = d.receive_shadows;
+    r->rendering_layer_mask = d.rendering_layer_mask;
+    r->renderer_priority = d.renderer_priority;
+    r->sorting_layer_id = d.sorting_layer_id;
+    r->sorting_order = d.sorting_order;
+    r->mask_interaction = d.mask_interaction;
+    for (const u::PPtr& mp : d.materials) {
+        r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
+    }
+    // Setting game_object here would make GameObject::add_component skip the renderer;
+    // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+}
+
+struct SpriteRendererData {
+    RENDERER_DATA_MEMBERS;
+    u::PPtr sprite;
+    u::Color color{1, 1, 1, 1};
+    bool flip_x = false;
+    bool flip_y = false;
+    int32_t draw_mode = 0;
+    u::Vector2 size{1, 1};
+    float adaptive_mode_threshold = 0.5f;
+    int32_t tile_mode = 0;
+    int32_t sprite_sort_point = 0;
+};
+const ser::Field kSpriteRendererFields[] = {
+    RENDERER_FIELD_ENTRIES(SpriteRendererData),
+    SER_STRUCT(SpriteRendererData, "m_Sprite", sprite, &u::PPtr::kFields),
+    SER_STRUCT(SpriteRendererData, "m_Color", color, &u::Color::kFields),
+    SER_FLD(SpriteRendererData, "m_FlipX", Bool, flip_x),
+    SER_FLD(SpriteRendererData, "m_FlipY", Bool, flip_y),
+    SER_FLD(SpriteRendererData, "m_DrawMode", I32, draw_mode),
+    SER_STRUCT(SpriteRendererData, "m_Size", size, &u::Vector2::kFields),
+    SER_FLD(SpriteRendererData, "m_AdaptiveModeThreshold", F32, adaptive_mode_threshold),
+    SER_FLD(SpriteRendererData, "m_SpriteTileMode", I32, tile_mode),
+    SER_FLD(SpriteRendererData, "m_SpriteSortPoint", I32, sprite_sort_point),
+};
+SER_TABLE(kSpriteRendererTable, "SpriteRenderer", kSpriteRendererFields);
+
+struct MeshFilterData {
+    u::PPtr game_object;
+    u::PPtr mesh;
+};
+const ser::Field kMeshFilterFields[] = {
+    SER_STRUCT(MeshFilterData, "m_GameObject", game_object, &u::PPtr::kFields),
+    SER_STRUCT(MeshFilterData, "m_Mesh", mesh, &u::PPtr::kFields),
+};
+SER_TABLE(kMeshFilterTable, "MeshFilter", kMeshFilterFields);
+
+struct MeshRendererData {
+    RENDERER_DATA_MEMBERS;
+};
+const ser::Field kMeshRendererFields[] = {
+    RENDERER_FIELD_ENTRIES(MeshRendererData),
+};
+SER_TABLE(kMeshRendererTable, "MeshRenderer", kMeshRendererFields);
+
+struct SpriteShapeRendererData {
+    RENDERER_DATA_MEMBERS;
+    u::Color color{1, 1, 1, 1};
+};
+const ser::Field kSpriteShapeRendererFields[] = {
+    RENDERER_FIELD_ENTRIES(SpriteShapeRendererData),
+    SER_STRUCT(SpriteShapeRendererData, "m_Color", color, &u::Color::kFields),
+};
+SER_TABLE(kSpriteShapeRendererTable, "SpriteShapeRenderer", kSpriteShapeRendererFields);
+
+struct SpriteMaskData {
+    RENDERER_DATA_MEMBERS;
+    u::PPtr sprite;
+    float alpha_cutoff = 0.2f;
+    int32_t front_sorting_layer_id = 0;
+    int32_t front_sorting_order = 0;
+    int32_t back_sorting_layer_id = 0;
+    int32_t back_sorting_order = 0;
+    bool is_custom_range_active = false;
+    int32_t sprite_sort_point = 0;
+    int32_t mask_source = 0;
+};
+const ser::Field kSpriteMaskFields[] = {
+    RENDERER_FIELD_ENTRIES(SpriteMaskData),
+    SER_STRUCT(SpriteMaskData, "m_Sprite", sprite, &u::PPtr::kFields),
+    SER_FLD(SpriteMaskData, "m_MaskAlphaCutoff", F32, alpha_cutoff),
+    SER_FLD(SpriteMaskData, "m_FrontSortingLayerID", I32, front_sorting_layer_id),
+    SER_FLD(SpriteMaskData, "m_FrontSortingOrder", I32, front_sorting_order),
+    SER_FLD(SpriteMaskData, "m_BackSortingLayerID", I32, back_sorting_layer_id),
+    SER_FLD(SpriteMaskData, "m_BackSortingOrder", I32, back_sorting_order),
+    SER_FLD(SpriteMaskData, "m_IsCustomRangeActive", Bool, is_custom_range_active),
+    SER_FLD(SpriteMaskData, "m_SpriteSortPoint", I32, sprite_sort_point),
+    SER_FLD(SpriteMaskData, "m_MaskSource", I32, mask_source),
+};
+SER_TABLE(kSpriteMaskTable, "SpriteMask", kSpriteMaskFields);
+
+#undef RENDERER_FIELD_ENTRIES
+#undef RENDERER_DATA_MEMBERS
+#undef SER_TABLE
+#undef SER_ARRAY
+#undef SER_STRUCT
+#undef SER_FLD
+
 Object* load_sprite(ser::ObjectHandle h) {
-    ser::Value v;
-    if (!assets::db().walk(h, v).ok) return nullptr;
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    SpriteData d;
+    if (!assets::db().load_into(h, kSpriteTable, &d)) return nullptr;
 
     auto* sp = new Sprite();
     sp->managed_class = render_classes().sprite;
     assets::adopt(h, sp);
 
-    sp->name = val_str(v.field(*tree, "m_Name"));
-    sp->rect = val_rect(v.field(*tree, "m_Rect"), *tree);
-    sp->offset = val_vec2(v.field(*tree, "m_Offset"), *tree);
-    sp->border = val_vec4(v.field(*tree, "m_Border"), *tree);
-    sp->pixels_per_unit = val_f32(v.field(*tree, "m_PixelsToUnits"), 100.0f);
-    sp->pivot_norm = val_vec2(v.field(*tree, "m_Pivot"), *tree, {0.5f, 0.5f});
-    sp->extrude = uint32_t(val_u64(v.field(*tree, "m_Extrude"), 0));
-    sp->is_polygon = val_bool(v.field(*tree, "m_IsPolygon"), false);
+    sp->name = std::move(d.name);
+    sp->rect = {d.rect.x, d.rect.y, d.rect.width, d.rect.height};
+    sp->offset = {d.offset.x, d.offset.y};
+    sp->border = {d.border.x, d.border.y, d.border.z, d.border.w};
+    sp->pixels_per_unit = d.pixels_per_unit;
+    sp->pivot_norm = {d.pivot.x, d.pivot.y};
+    sp->extrude = d.extrude;
+    sp->is_polygon = d.is_polygon;
 
-    if (const ser::Value* rd = v.field(*tree, "m_RD")) {
-        sp->texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(rd->field(*tree, "texture"), *tree)));
-        sp->alpha_texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(rd->field(*tree, "alphaTexture"), *tree)));
-        if (const ser::Value* secs = rd->field(*tree, "secondaryTextures")) {
-            if (secs->kind == ser::Value::Kind::Array) {
-                for (const ser::Value& item : secs->items) {
-                    Sprite::SecondaryTexture st;
-                    st.name = val_str(item.field(*tree, "name"));
-                    st.texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(item.field(*tree, "texture"), *tree)));
-                    if (!st.name.empty() && st.texture) sp->secondary_textures.push_back(std::move(st));
-                }
-            }
+    const SpriteRDData& rd = d.rd;
+    sp->texture = dynamic_cast<Texture2D*>(assets::load(h.file, rd.texture));
+    sp->alpha_texture = dynamic_cast<Texture2D*>(assets::load(h.file, rd.alpha_texture));
+    for (const SecondaryTexData& item : rd.secondary_textures) {
+        Sprite::SecondaryTexture st;
+        st.name = item.name;
+        st.texture = dynamic_cast<Texture2D*>(assets::load(h.file, item.texture));
+        if (!st.name.empty() && st.texture) sp->secondary_textures.push_back(std::move(st));
+    }
+    sp->texture_rect = {rd.texture_rect.x, rd.texture_rect.y, rd.texture_rect.width, rd.texture_rect.height};
+    sp->texture_rect_offset = {rd.texture_rect_offset.x, rd.texture_rect_offset.y};
+    sp->settings_raw = rd.settings_raw;
+    sp->uv_transform = {rd.uv_transform.x, rd.uv_transform.y, rd.uv_transform.z, rd.uv_transform.w};
+    sp->downscale_multiplier = rd.downscale_multiplier;
+
+    // Decode tight sprite geometry from m_RD.m_VertexData + m_RD.m_IndexBuffer.
+    // Untrusted sizes: sprite indices are 16-bit, so more than 65536 vertices can't be addressed (and the
+    // stream arithmetic below stays far from wrapping a 32-bit size_t).
+    const uint32_t vcount = uint32_t(std::min<uint64_t>(rd.vertex_data.vertex_count, 0x10001u));
+    if (vcount > 0 && vcount <= 0x10000u && rd.index_buffer.size() >= 6) {
+        struct ChInfo {
+            uint8_t stream = 0, offset = 0, format = 0, dim = 0;
+        } chs[16];
+        const int nch = int(std::min<size_t>(rd.vertex_data.channels.size(), 16));
+        for (int i = 0; i < nch; i++) {
+            const ChannelData& ci = rd.vertex_data.channels[size_t(i)];
+            chs[i].stream = ci.stream;
+            chs[i].offset = ci.offset;
+            chs[i].format = ci.format;
+            chs[i].dim = uint8_t(ci.dimension & 0x0Fu);
         }
-        sp->texture_rect = val_rect(rd->field(*tree, "textureRect"), *tree);
-        sp->texture_rect_offset = val_vec2(rd->field(*tree, "textureRectOffset"), *tree);
-        sp->settings_raw = uint32_t(val_u64(rd->field(*tree, "settingsRaw"), 0));
-        sp->uv_transform = val_vec4(rd->field(*tree, "uvTransform"), *tree);
-        sp->downscale_multiplier = val_f32(rd->field(*tree, "downscaleMultiplier"), 1.0f);
-
-        // Decode tight sprite geometry from m_RD.m_VertexData + m_RD.m_IndexBuffer.
-        const ser::Value* vd = rd->field(*tree, "m_VertexData");
-        const ser::Value* ib = rd->field(*tree, "m_IndexBuffer");
-        // Untrusted sizes: sprite indices are 16-bit, so more than 65536 vertices can't be addressed (and the
-        // stream arithmetic below stays far from wrapping a 32-bit size_t).
-        uint32_t vcount = vd ? uint32_t(std::min<uint64_t>(val_u64(vd->field(*tree, "m_VertexCount"), 0), 0x10001u)) : 0;
-        if (vd && ib && vcount > 0 && vcount <= 0x10000u && ib->kind == ser::Value::Kind::Bytes && ib->s.size() >= 6) {
-            struct ChInfo {
-                uint8_t stream = 0, offset = 0, format = 0, dim = 0;
-            } chs[16];
-            int nch = 0;
-            if (const ser::Value* carr = vd->field(*tree, "m_Channels")) {
-                if (carr->kind == ser::Value::Kind::Array) {
-                    nch = int(std::min<size_t>(carr->items.size(), 16));
-                    for (int i = 0; i < nch; i++) {
-                        const ser::Value& ci = carr->items[size_t(i)];
-                        chs[i].stream = uint8_t(val_u64(ci.field(*tree, "stream"), 0));
-                        chs[i].offset = uint8_t(val_u64(ci.field(*tree, "offset"), 0));
-                        chs[i].format = uint8_t(val_u64(ci.field(*tree, "format"), 0));
-                        chs[i].dim = uint8_t(val_u64(ci.field(*tree, "dimension"), 0) & 0x0Fu);
-                    }
+        if (!rd.vertex_data.data.empty() && nch > 0 && chs[0].dim >= 2) {
+            uint32_t stream_stride[4] = {0, 0, 0, 0};
+            for (int i = 0; i < nch; i++) {
+                if (chs[i].dim == 0 || chs[i].stream >= 4) continue;
+                uint32_t end = uint32_t(chs[i].offset) + uint32_t(vertex_format_bytes(chs[i].format)) * chs[i].dim;
+                if (end > stream_stride[chs[i].stream]) stream_stride[chs[i].stream] = end;
+            }
+            size_t stream_off[4] = {0, 0, 0, 0};
+            size_t cur = 0;
+            for (int s = 0; s < 4; s++) {
+                stream_off[s] = cur;
+                if (stream_stride[s] > 0) {
+                    cur += size_t(vcount) * stream_stride[s];
+                    cur = (cur + 15) & ~size_t(15);  // Unity 16-byte stream alignment
                 }
             }
-            const ser::Value* vdata = vd->field(*tree, "m_DataSize");
-            if (vdata && vdata->kind == ser::Value::Kind::Bytes && !vdata->s.empty() && nch > 0 && chs[0].dim >= 2) {
-                uint32_t stream_stride[4] = {0, 0, 0, 0};
-                for (int i = 0; i < nch; i++) {
-                    if (chs[i].dim == 0 || chs[i].stream >= 4) continue;
-                    uint32_t end = uint32_t(chs[i].offset) + uint32_t(vertex_format_bytes(chs[i].format)) * chs[i].dim;
-                    if (end > stream_stride[chs[i].stream]) stream_stride[chs[i].stream] = end;
-                }
-                size_t stream_off[4] = {0, 0, 0, 0};
-                size_t cur = 0;
-                for (int s = 0; s < 4; s++) {
-                    stream_off[s] = cur;
-                    if (stream_stride[s] > 0) {
-                        cur += size_t(vcount) * stream_stride[s];
-                        cur = (cur + 15) & ~size_t(15);  // Unity 16-byte stream alignment
-                    }
-                }
-                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(vdata->s.data());
-                const size_t total = vdata->s.size();
-                const ChInfo& cpos = chs[0];
-                const bool has_uv_ch = (nch > 4 && chs[4].dim >= 2 && chs[4].stream < 4 &&
-                                        stream_off[chs[4].stream] + size_t(vcount) * stream_stride[chs[4].stream] <= total);
-                if (cpos.stream < 4 && stream_off[cpos.stream] + size_t(vcount) * stream_stride[cpos.stream] <= total) {
-                    sp->positions.resize(vcount);
-                    sp->uvs.resize(vcount);
-                    const size_t p_cs = vertex_format_bytes(cpos.format);
-                    const size_t uv_cs = has_uv_ch ? vertex_format_bytes(chs[4].format) : 0;
-                    const float tw = (sp->texture && sp->texture->width > 0) ? float(sp->texture->width) : 1.0f;
-                    const float th = (sp->texture && sp->texture->height > 0) ? float(sp->texture->height) : 1.0f;
-                    bool uv_stream_populated = false;
-                    if (has_uv_ch) {
-                        for (uint32_t i = 0; i < vcount; i++) {
-                            const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
-                            float u = read_vcomp(chs[4].format, up);
-                            float v_coord = read_vcomp(chs[4].format, up + uv_cs);
-                            if (u != 0.0f || v_coord != 0.0f) {
-                                uv_stream_populated = true;
-                                break;
-                            }
-                        }
-                    }
-                    const bool has_uv_transform = (sp->uv_transform.x != 0.0f || sp->uv_transform.z != 0.0f);
-                    const uint32_t pack_rot = (sp->settings_raw >> 2) & 0xFu;
+            const uint8_t* bytes = rd.vertex_data.data.data();
+            const size_t total = rd.vertex_data.data.size();
+            const ChInfo& cpos = chs[0];
+            const bool has_uv_ch = (nch > 4 && chs[4].dim >= 2 && chs[4].stream < 4 &&
+                                    stream_off[chs[4].stream] + size_t(vcount) * stream_stride[chs[4].stream] <= total);
+            if (cpos.stream < 4 && stream_off[cpos.stream] + size_t(vcount) * stream_stride[cpos.stream] <= total) {
+                sp->positions.resize(vcount);
+                sp->uvs.resize(vcount);
+                const size_t p_cs = vertex_format_bytes(cpos.format);
+                const size_t uv_cs = has_uv_ch ? vertex_format_bytes(chs[4].format) : 0;
+                const float tw = (sp->texture && sp->texture->width > 0) ? float(sp->texture->width) : 1.0f;
+                const float th = (sp->texture && sp->texture->height > 0) ? float(sp->texture->height) : 1.0f;
+                bool uv_stream_populated = false;
+                if (has_uv_ch) {
                     for (uint32_t i = 0; i < vcount; i++) {
-                        const uint8_t* pp = bytes + stream_off[cpos.stream] + size_t(i) * stream_stride[cpos.stream] + cpos.offset;
-                        float px = read_vcomp(cpos.format, pp);
-                        float py = read_vcomp(cpos.format, pp + p_cs);
-                        float pz = cpos.dim >= 3 ? read_vcomp(cpos.format, pp + p_cs * 2) : 0.0f;
-                        sp->positions[i] = {px, py, pz};
-                        if (uv_stream_populated) {
-                            const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
-                            sp->uvs[i] = {read_vcomp(chs[4].format, up), read_vcomp(chs[4].format, up + uv_cs)};
-                        } else if (has_uv_transform) {
-                            float ux = px, uy = py;
-                            if (pack_rot == 1) ux = -px;
-                            else if (pack_rot == 2) uy = -py;
-                            else if (pack_rot == 3) { ux = -px; uy = -py; }
-                            else if (pack_rot == 4) { ux = py; uy = -px; }
-                            sp->uvs[i] = {(ux * sp->uv_transform.x + sp->uv_transform.y) / tw,
-                                          (uy * sp->uv_transform.z + sp->uv_transform.w) / th};
-                        } else {
-                            sp->uvs[i] = {0.0f, 0.0f};
-                        }
-                    }
-                    // Read 16-bit indices (submesh 0's range if it lies inside the buffer, else the whole buffer).
-                    // firstByte and indexCount are untrusted: validate them in 64-bit before using either.
-                    const uint64_t ib_bytes = ib->s.size();
-                    uint64_t first_byte = 0;
-                    uint64_t idx_count = ib_bytes / 2;
-                    if (const ser::Value* subs = rd->field(*tree, "m_SubMeshes")) {
-                        if (subs->kind == ser::Value::Kind::Array && !subs->items.empty()) {
-                            const uint64_t fb = val_u64(subs->items[0].field(*tree, "firstByte"), 0);
-                            const uint64_t sc = val_u64(subs->items[0].field(*tree, "indexCount"), idx_count);
-                            if (fb <= ib_bytes && sc <= (ib_bytes - fb) / 2) {
-                                first_byte = fb;
-                                idx_count = sc;
-                            }
-                        }
-                    }
-                    sp->indices.resize(size_t(idx_count));
-                    if (idx_count > 0)
-                        std::memcpy(sp->indices.data(), ib->s.data() + size_t(first_byte), size_t(idx_count) * 2);
-                    // An index past the vertex data would read outside the vertex buffer on the GPU.
-                    for (uint16_t ix : sp->indices) {
-                        if (ix >= vcount) {
-                            sp->positions.clear();
-                            sp->uvs.clear();
-                            sp->indices.clear();
+                        const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
+                        float u = read_vcomp(chs[4].format, up);
+                        float v_coord = read_vcomp(chs[4].format, up + uv_cs);
+                        if (u != 0.0f || v_coord != 0.0f) {
+                            uv_stream_populated = true;
                             break;
                         }
+                    }
+                }
+                const bool has_uv_transform = (sp->uv_transform.x != 0.0f || sp->uv_transform.z != 0.0f);
+                const uint32_t pack_rot = (sp->settings_raw >> 2) & 0xFu;
+                for (uint32_t i = 0; i < vcount; i++) {
+                    const uint8_t* pp = bytes + stream_off[cpos.stream] + size_t(i) * stream_stride[cpos.stream] + cpos.offset;
+                    float px = read_vcomp(cpos.format, pp);
+                    float py = read_vcomp(cpos.format, pp + p_cs);
+                    float pz = cpos.dim >= 3 ? read_vcomp(cpos.format, pp + p_cs * 2) : 0.0f;
+                    sp->positions[i] = {px, py, pz};
+                    if (uv_stream_populated) {
+                        const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
+                        sp->uvs[i] = {read_vcomp(chs[4].format, up), read_vcomp(chs[4].format, up + uv_cs)};
+                    } else if (has_uv_transform) {
+                        float ux = px, uy = py;
+                        if (pack_rot == 1) ux = -px;
+                        else if (pack_rot == 2) uy = -py;
+                        else if (pack_rot == 3) { ux = -px; uy = -py; }
+                        else if (pack_rot == 4) { ux = py; uy = -px; }
+                        sp->uvs[i] = {(ux * sp->uv_transform.x + sp->uv_transform.y) / tw,
+                                      (uy * sp->uv_transform.z + sp->uv_transform.w) / th};
+                    } else {
+                        sp->uvs[i] = {0.0f, 0.0f};
+                    }
+                }
+                // Read 16-bit indices (submesh 0's range if it lies inside the buffer, else the whole buffer).
+                // firstByte and indexCount are untrusted: validate them in 64-bit before using either.
+                const uint64_t ib_bytes = rd.index_buffer.size();
+                uint64_t first_byte = 0;
+                uint64_t idx_count = ib_bytes / 2;
+                if (!rd.sub_meshes.empty()) {
+                    const uint64_t fb = rd.sub_meshes[0].first_byte;
+                    const uint64_t sc = rd.sub_meshes[0].index_count == ~uint64_t(0)
+                                            ? idx_count
+                                            : rd.sub_meshes[0].index_count;
+                    if (fb <= ib_bytes && sc <= (ib_bytes - fb) / 2) {
+                        first_byte = fb;
+                        idx_count = sc;
+                    }
+                }
+                sp->indices.resize(size_t(idx_count));
+                if (idx_count > 0)
+                    std::memcpy(sp->indices.data(), rd.index_buffer.data() + size_t(first_byte), size_t(idx_count) * 2);
+                // An index past the vertex data would read outside the vertex buffer on the GPU.
+                for (uint16_t ix : sp->indices) {
+                    if (ix >= vcount) {
+                        sp->positions.clear();
+                        sp->uvs.clear();
+                        sp->indices.clear();
+                        break;
                     }
                 }
             }
@@ -2170,99 +2375,88 @@ Object* load_sprite(ser::ObjectHandle h) {
 }
 
 Object* load_sprite_renderer(ser::ObjectHandle h) {
-    ser::Value v;
-    if (!assets::db().walk(h, v).ok) return nullptr;
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    SpriteRendererData d;
+    if (!assets::db().load_into(h, kSpriteRendererTable, &d)) return nullptr;
 
     auto* sr = new SpriteRenderer();
     sr->managed_class = render_classes().sprite_renderer;
     assets::adopt(h, sr);
 
-    load_renderer_fields(sr, h, v, *tree);
-    sr->sprite = dynamic_cast<Sprite*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Sprite"), *tree)));
-    sr->color = val_color(v.field(*tree, "m_Color"), *tree);
-    sr->flip_x = val_bool(v.field(*tree, "m_FlipX"), false);
-    sr->flip_y = val_bool(v.field(*tree, "m_FlipY"), false);
-    sr->draw_mode = int32_t(val_i64(v.field(*tree, "m_DrawMode"), 0));
-    sr->size = val_vec2(v.field(*tree, "m_Size"), *tree, {1, 1});
-    sr->adaptive_mode_threshold = val_f32(v.field(*tree, "m_AdaptiveModeThreshold"), 0.5f);
-    sr->tile_mode = int32_t(val_i64(v.field(*tree, "m_SpriteTileMode"), 0));
-    sr->sprite_sort_point = int32_t(val_i64(v.field(*tree, "m_SpriteSortPoint"), 0));
+    apply_renderer_data(sr, h, d);
+    sr->sprite = dynamic_cast<Sprite*>(assets::load(h.file, d.sprite));
+    sr->color = {d.color.r, d.color.g, d.color.b, d.color.a};
+    sr->flip_x = d.flip_x;
+    sr->flip_y = d.flip_y;
+    sr->draw_mode = d.draw_mode;
+    sr->size = {d.size.x, d.size.y};
+    sr->adaptive_mode_threshold = d.adaptive_mode_threshold;
+    sr->tile_mode = d.tile_mode;
+    sr->sprite_sort_point = d.sprite_sort_point;
     return sr;
 }
 
 Object* load_mesh_filter(ser::ObjectHandle h) {
-    ser::Value v;
-    if (!assets::db().walk(h, v).ok) return nullptr;
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    MeshFilterData d;
+    if (!assets::db().load_into(h, kMeshFilterTable, &d)) return nullptr;
 
     auto* mf = new MeshFilter();
     mf->managed_class = render_classes().mesh_filter;
     assets::adopt(h, mf);
 
-    mf->shared_mesh = dynamic_cast<Mesh*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Mesh"), *tree)));
-    // Attached by its GameObject (see load_renderer_fields).
-    ser::unity::PPtr gop = val_pptr(v.field(*tree, "m_GameObject"), *tree);
-    if (!gop.null()) assets::load(h.file, gop);
+    mf->shared_mesh = dynamic_cast<Mesh*>(assets::load(h.file, d.mesh));
+    // Attached by its GameObject (see apply_renderer_data).
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return mf;
 }
 
 Object* load_mesh_renderer(ser::ObjectHandle h) {
-    ser::Value v;
-    if (!assets::db().walk(h, v).ok) return nullptr;
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    MeshRendererData d;
+    if (!assets::db().load_into(h, kMeshRendererTable, &d)) return nullptr;
 
     auto* mr = new MeshRenderer();
     mr->managed_class = render_classes().mesh_renderer;
     assets::adopt(h, mr);
 
-    load_renderer_fields(mr, h, v, *tree);
+    apply_renderer_data(mr, h, d);
     return mr;
 }
 
 // SpriteShapeRenderer: the Renderer's fields and its colour. Its geometry is the SpriteShapeController's to write.
 Object* load_sprite_shape_renderer(ser::ObjectHandle h) {
-    ser::Value v;
-    if (ser::WalkResult wr = assets::db().walk(h, v); !wr.ok) {
-        RWARN("sprite", "SpriteShapeRenderer (path id %lld) not loaded: %s", (long long)h.info->path_id, wr.error.c_str());
+    SpriteShapeRendererData d;
+    if (!assets::db().load_into(h, kSpriteShapeRendererTable, &d)) {
+        RWARN("sprite", "%s: SpriteShapeRenderer (path id %lld) failed to load",
+              h.file ? h.file->name().c_str() : "?", h.info ? (long long)h.info->path_id : 0LL);
         return nullptr;
     }
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
 
     auto* ss = new SpriteShapeRenderer();
     ss->managed_class = assets::engine_class(int32_t(ClassID::SpriteShapeRenderer));
     assets::adopt(h, ss);
 
-    load_renderer_fields(ss, h, v, *tree);
-    ss->color = val_color(v.field(*tree, "m_Color"), *tree);
-    ss->mask_interaction = int32_t(val_i64(v.field(*tree, "m_MaskInteraction"), ss->mask_interaction));
+    apply_renderer_data(ss, h, d);
+    ss->color = {d.color.r, d.color.g, d.color.b, d.color.a};
     return ss;
 }
 
 Object* load_sprite_mask(ser::ObjectHandle h) {
-    ser::Value v;
-    if (!assets::db().walk(h, v).ok) return nullptr;
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    SpriteMaskData d;
+    if (!assets::db().load_into(h, kSpriteMaskTable, &d)) return nullptr;
 
     auto* sm = new SpriteMask();
     sm->managed_class = render_classes().sprite_mask;
     assets::adopt(h, sm);
 
-    load_renderer_fields(sm, h, v, *tree);
-    sm->sprite = dynamic_cast<Sprite*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Sprite"), *tree)));
-    sm->alpha_cutoff = val_f32(v.field(*tree, "m_MaskAlphaCutoff"), 0.2f);
-    sm->front_sorting_layer_id = int32_t(val_i64(v.field(*tree, "m_FrontSortingLayerID"), 0));
-    sm->front_sorting_order = int32_t(val_i64(v.field(*tree, "m_FrontSortingOrder"), 0));
-    sm->back_sorting_layer_id = int32_t(val_i64(v.field(*tree, "m_BackSortingLayerID"), 0));
-    sm->back_sorting_order = int32_t(val_i64(v.field(*tree, "m_BackSortingOrder"), 0));
-    sm->is_custom_range_active = val_bool(v.field(*tree, "m_IsCustomRangeActive"), false);
-    sm->sprite_sort_point = int32_t(val_i64(v.field(*tree, "m_SpriteSortPoint"), 0));
-    sm->mask_source = int32_t(val_i64(v.field(*tree, "m_MaskSource"), 0));
+    apply_renderer_data(sm, h, d);
+    sm->sprite = dynamic_cast<Sprite*>(assets::load(h.file, d.sprite));
+    sm->alpha_cutoff = d.alpha_cutoff;
+    sm->front_sorting_layer_id = d.front_sorting_layer_id;
+    sm->front_sorting_order = d.front_sorting_order;
+    sm->back_sorting_layer_id = d.back_sorting_layer_id;
+    sm->back_sorting_order = d.back_sorting_order;
+    sm->is_custom_range_active = d.is_custom_range_active;
+    sm->sprite_sort_point = d.sprite_sort_point;
+    sm->mask_source = d.mask_source;
     return sm;
 }
 
