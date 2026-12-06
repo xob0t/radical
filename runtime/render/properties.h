@@ -31,8 +31,16 @@ struct PropValue {
 // A set of named values: a material's properties, a MaterialPropertyBlock, the globals.
 class PropertySheet {
 public:
-    PropValue* find(int32_t id);
-    const PropValue* find(int32_t id) const;
+    PropValue* find(int32_t id) {
+        for (auto& p : props_)
+            if (p.first == id) return &p.second;
+        return nullptr;
+    }
+    const PropValue* find(int32_t id) const {
+        for (const auto& p : props_)
+            if (p.first == id) return &p.second;
+        return nullptr;
+    }
     PropValue& set(int32_t id, PropValue::Type type);
     void set_float(int32_t id, float v);
     void set_vector(int32_t id, const float v[4]);
