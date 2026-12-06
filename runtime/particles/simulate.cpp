@@ -11,6 +11,10 @@
 
 namespace radical::particles {
 
+namespace {
+void set_listed_nonempty(ParticleSystem* ps, bool on);
+}  // namespace
+
 // --- The emitter's frame (internal.h) ----------------------------------------------------------------------------
 
 Vector3 safe_inv(Vector3 s) {
@@ -447,6 +451,7 @@ void step_sub_instances(ParticleSystem* ps, const Frame& f, float dt) {
         }
         i++;
     }
+    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
 // --- Emission -----------------------------------------------------------------------------------------------------
@@ -524,6 +529,7 @@ void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t inde
     }
     grow_pool(ps, m.max_particles);
     ps->particles.push_back(p);
+    if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
     ps->emitted_total++;
 }
 
@@ -706,6 +712,7 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
         }
         i++;
     }
+    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
 struct StopAction {
@@ -802,8 +809,24 @@ void emit_step(ParticleSystem* ps, const Frame& f, float dt, float distance) {
 // Systems on active GameObjects (the only ones update() looks at), and systems made since the last update that
 // haven't been reconciled yet. Kept on activity changes; reused buffers, so update() doesn't allocate.
 std::vector<ParticleSystem*> g_active, g_active_scratch;
+std::vector<ParticleSystem*> g_nonempty;
 std::vector<ParticleSystem*> g_pending, g_pending_scratch;
 std::mutex g_pending_mutex;  // systems may be made by a loading thread
+
+void set_listed_nonempty(ParticleSystem* ps, bool on) {
+    if (!ps || on == (ps->nonempty_slot >= 0)) return;
+    if (on) {
+        ps->nonempty_slot = int32_t(g_nonempty.size());
+        g_nonempty.push_back(ps);
+        return;
+    }
+    const size_t i = size_t(ps->nonempty_slot);
+    ParticleSystem* last = g_nonempty.back();
+    g_nonempty[i] = last;
+    last->nonempty_slot = int32_t(i);
+    g_nonempty.pop_back();
+    ps->nonempty_slot = -1;
+}
 
 void set_listed_active(ParticleSystem* ps, bool on) {
     if (on == (ps->active_slot >= 0)) return;
@@ -822,6 +845,7 @@ void set_listed_active(ParticleSystem* ps, bool on) {
 
 void forget(ParticleSystem* ps) {
     set_listed_active(ps, false);
+    set_listed_nonempty(ps, false);
     if (ps->pending) {
         std::lock_guard<std::mutex> lock(g_pending_mutex);
         g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), ps), g_pending.end());
@@ -859,10 +883,12 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
 
 ParticleSystem::~ParticleSystem() {
     begin_destroy();
+    unlink_cached_renderer();
     forget(this);
 }
 
 void ParticleSystem::on_retire() {
+    unlink_cached_renderer();
     forget(this);
     particles.clear();
     particles.shrink_to_fit();
@@ -943,6 +969,7 @@ void reconcile(ParticleSystem* ps) {
         // Deactivation stops and clears, as Unity's does.
         ps->playing = ps->emitting = ps->paused = false;
         ps->particles.clear();
+        set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->time = 0;
     }
@@ -979,7 +1006,10 @@ void stop(ParticleSystem* ps, int32_t behavior) {
     if (!simulated(ps)) return;
     ps->emitting = false;
     ps->paused = false;
-    if (behavior == 0) ps->particles.clear();
+    if (behavior == 0) {
+        ps->particles.clear();
+        set_listed_nonempty(ps, false);
+    }
     if (ps->particles.empty() && ps->playing) {
         ps->playing = false;
         queue_stop_action(ps);
@@ -994,6 +1024,7 @@ void pause(ParticleSystem* ps) {
 void clear(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     ps->particles.clear();
+    set_listed_nonempty(ps, false);
     ps->sub_instances.clear();
 }
 
@@ -1014,6 +1045,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
     if (!simulated(ps)) return;
     if (restart) {
         ps->particles.clear();
+        set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->playing = ps->emitting = ps->paused = false;
     }
@@ -1081,6 +1113,13 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity) {
 void step(ParticleSystem* ps, float dt) { step_impl(ps, dt, nullptr); }
 
 size_t active_system_count() { return g_active.size(); }
+
+const std::vector<ParticleSystem*>& nonempty_systems() { return g_nonempty; }
+
+void sync_nonempty(ParticleSystem* ps) {
+    if (!ps) return;
+    set_listed_nonempty(ps, !ps->is_destroyed() && !ps->particles.empty());
+}
 
 void update(float delta_time, float unscaled_delta_time, float max_step) {
     // Systems made since the last frame: Play On Awake for the active ones.

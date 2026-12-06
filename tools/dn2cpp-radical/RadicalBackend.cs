@@ -378,6 +378,23 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
+    private static bool IsInOutermostNamespace(ClassInfo cls, string nsPrefix)
+    {
+        if ((cls.Namespace ?? "").StartsWith(nsPrefix, StringComparison.Ordinal))
+            return true;
+        if (cls.Handle.IsNil) return false;
+        var reader = cls.Module.Reader;
+        var h = cls.Handle;
+        while (true)
+        {
+            var td = reader.GetTypeDefinition(h);
+            var decl = td.GetDeclaringType();
+            if (decl.IsNil)
+                return reader.GetString(td.Namespace).StartsWith(nsPrefix, StringComparison.Ordinal);
+            h = decl;
+        }
+    }
+
     private bool IsStrippedUiToolkitClass(ClassInfo cls)
     {
         if (!_stripUiToolkit) return false;
@@ -385,27 +402,17 @@ internal sealed class RadicalBackend : IEmitBackend
         if (asm.Equals("UnityEngine.UIElementsModule", StringComparison.OrdinalIgnoreCase))
             return true;
         if (asm.Equals("UnityEngine.UI", StringComparison.OrdinalIgnoreCase))
-        {
-            if ((cls.Namespace ?? "").StartsWith("UnityEngine.UIElements", StringComparison.Ordinal))
-                return true;
-            if (!cls.Handle.IsNil)
-            {
-                var reader = cls.Module.Reader;
-                var h = cls.Handle;
-                while (true)
-                {
-                    var td = reader.GetTypeDefinition(h);
-                    var decl = td.GetDeclaringType();
-                    if (decl.IsNil)
-                    {
-                        string ns = reader.GetString(td.Namespace);
-                        return ns.StartsWith("UnityEngine.UIElements", StringComparison.Ordinal);
-                    }
-                    h = decl;
-                }
-            }
-        }
+            return IsInOutermostNamespace(cls, "UnityEngine.UIElements");
         return false;
+    }
+
+    public bool KeepReflectionMetadata(ClassInfo cls)
+    {
+        if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) return false;
+        string asmName = cls.Module.AssemblyName ?? "";
+        if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName))
+            return false;
+        return InheritsFrom(cls, "UnityEngine.Object");
     }
 
     private static readonly (string Type, string Method)[] s_uiToolkitBridgeCuts =
@@ -1428,10 +1435,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 if (_trimEngineMetadata && IsCoreUnityEngineModule(asmName))
                 {
                     // Only the engine classes something can reach: emitted icalls, engine init,
-                    // runtime lookups and serialized field types (above).
+                    // runtime lookups, PlayerLoop marker structs, and serialized field types (above).
                     keep = keep
                         || cls.FullName == "UnityEngine.ClassLibraryInitializer"
                         || cls.FullName == "UnityEngine.UnitySynchronizationContext"
+                        || IsInOutermostNamespace(cls, "UnityEngine.PlayerLoop")
                         || cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m)
                             && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)));
                 }
@@ -1721,6 +1729,9 @@ internal sealed class RadicalBackend : IEmitBackend
                         bool keepSpecial = isIcall
                             || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0)
                             || HasRuntimeInitializeOnLoadMethod(m)
+                            || m.Name == "OnBeforeSerialize" || m.Name == "OnAfterDeserialize"
+                            || m.Name.EndsWith(".OnBeforeSerialize", StringComparison.Ordinal)
+                            || m.Name.EndsWith(".OnAfterDeserialize", StringComparison.Ordinal)
                             || (clsIsEnumerator && (m.Name == "MoveNext" || m.Name == "get_Current"
                                 || m.Name.EndsWith(".MoveNext", StringComparison.Ordinal)
                                 || m.Name.EndsWith(".get_Current", StringComparison.Ordinal)));

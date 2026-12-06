@@ -100,6 +100,8 @@ Object* load_material(serialize::ObjectHandle h) {
         mat->props.set_vector(property_id(c.name), v);
     }
     mat->apply_shader_defaults();
+    mat->props.shrink_to_fit();
+    mat->keywords.shrink_to_fit();
     return mat;
 }
 

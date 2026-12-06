@@ -884,10 +884,10 @@ void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& ou
 }
 
 void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
-    const auto& renderers = objects_of_class_raw(ClassID::TilemapRenderer);
-    if (renderers.empty() || !cam) return;
-    for (Object* o : renderers) {
-        auto* r = static_cast<TilemapRenderer*>(o);
+    static ClassCache<TilemapRenderer> cache(ClassID::TilemapRenderer);
+    const auto cached_renderers = cache.get();
+    if (cached_renderers->empty() || !cam) return;
+    for (TilemapRenderer* r : *cached_renderers) {
         if (!renderer_drawable(r, cam->culling_mask)) continue;
         Tilemap* tm = r->tilemap();
         if (!tm || tm->tiles.empty()) continue;

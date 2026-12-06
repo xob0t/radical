@@ -451,7 +451,7 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
         auto* sr = static_cast<SpriteRenderer*>(r);
         if (sr->sprite && !sr->sprite->is_destroyed() && sr->sprite->texture) {
             if (const PropValue* v = pb.find(prop_main_tex())) {
-                if (v->type == PropValue::Type::Texture && v->texture == sr->sprite->texture) {
+                if (v->texture() == sr->sprite->texture) {
                     pb.erase(prop_main_tex());
                 }
             }

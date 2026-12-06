@@ -39,6 +39,7 @@
 #include "player/timing.h"
 #include "render/line.h"
 #include "render/renderer.h"
+#include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -2592,6 +2593,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
+        if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
@@ -2741,6 +2743,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
         auto* dst_t = static_cast<Transform*>(it_dt->second);
+        if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
             auto it_ch = clone_map.find(src_ch);
             if (it_ch == clone_map.end()) continue;
@@ -3235,7 +3238,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3263,7 +3266,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;
@@ -3415,6 +3418,8 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 
 namespace {
 
+bool g_post_start_shader_warmup = false;
+
 // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
 // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
 int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
@@ -3461,6 +3466,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     defer_active.release();
     notify_active_scene_changed();
     fire_scene_loaded_event(rec.handle, load_mode);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     return rec.handle;
 }
 
@@ -3924,6 +3931,8 @@ int run(const Options& options) {
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -3953,6 +3962,10 @@ int run(const Options& options) {
             static profile::Counter* const starts = profile::counter("player: Start");
             profile::Scope timed(starts);
             run_pending_starts(where);
+        }
+        if (g_post_start_shader_warmup) {
+            g_post_start_shader_warmup = false;
+            render::warmup_scene_shaders();
         }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);
