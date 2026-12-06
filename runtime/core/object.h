@@ -500,11 +500,24 @@ public:
     Transform* transform() const;
     void add_component(Component* c);
 
+    bool has_activity_observer() const { return has_activity_observer_; }
+    void apply_active_in_hierarchy(bool v);
+
 private:
     void unlink_game_object();
     bool active_ = true;
     bool active_in_hierarchy_ = true;
+    bool has_activity_observer_ = false;
 };
+
+// Hooks notified when a GameObject with an observed component (e.g. SpriteRenderer) flips
+// active_in_hierarchy(), or when an observed component is attached/unlinked, or when an object is
+// marked persistent_asset after attach (prefab finishing).
+using GameObjectActivityHook = void (*)(GameObject* go);
+using ComponentAttachHook = void (*)(Component* c);
+void set_game_object_activity_hook(GameObjectActivityHook hook);
+void set_component_attach_hook(ComponentAttachHook hook);
+void notify_persistent_asset_changed(Object* o);
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object

@@ -240,6 +240,20 @@ void evict_main_id(int32_t id) {
 }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
+std::atomic<GameObjectActivityHook> g_activity_hook{nullptr};
+std::atomic<ComponentAttachHook> g_component_attach_hook{nullptr};
+
+bool is_activity_observed_component(const Component* c) {
+    return c && c->class_id == ClassID::SpriteRenderer;
+}
+
+void notify_activity_changed(GameObject* go) {
+    if (GameObjectActivityHook hook = g_activity_hook.load(std::memory_order_acquire)) hook(go);
+}
+
+void notify_component_attach(Component* c) {
+    if (ComponentAttachHook hook = g_component_attach_hook.load(std::memory_order_acquire)) hook(c);
+}
 
 // Graveyard: logically destroyed Objects wait here until a safe point (frame boundary or top-level
 // scene load/unload) so raw Object* pointers held across managed callbacks remain valid to check
@@ -548,6 +562,12 @@ void Object::register_object() {
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
+void set_game_object_activity_hook(GameObjectActivityHook hook) {
+    g_activity_hook.store(hook, std::memory_order_release);
+}
+void set_component_attach_hook(ComponentAttachHook hook) {
+    g_component_attach_hook.store(hook, std::memory_order_release);
+}
 
 void set_allow_destroy_under_snapshot_for_test(bool allow) {
     g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
@@ -736,22 +756,45 @@ bool is_transform_component(const Component* c) {
     return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform);
 }
 
-void propagate_active_to_children(Transform* node, bool parent_active, bool force) {
-    if (!node) return;
-    for (Transform* ch : node->children) {
-        if (!ch) continue;
-        GameObject* g = ch->game_object;
-        if (!g) {
-            propagate_active_to_children(ch, false, force);
-            continue;
+void propagate_active_to_children(Transform* root, bool root_active, bool force) {
+    if (!root || root->children.empty()) return;
+    std::vector<std::pair<Transform*, bool>> stack;
+    stack.reserve(root->children.size());
+    for (Transform* ch : root->children)
+        if (ch) stack.emplace_back(ch, root_active);
+    while (!stack.empty()) {
+        auto [node, parent_active] = stack.back();
+        stack.pop_back();
+        GameObject* g = node->game_object;
+        bool node_active = false;
+        if (g) {
+            node_active = parent_active && g->active_self();
+            if (g->active_in_hierarchy() == node_active && !force) continue;
+            g->apply_active_in_hierarchy(node_active);
         }
-        const bool next = parent_active && g->active_self();
-        if (g->active_in_hierarchy() == next && !force) continue;
-        g->refresh_active_in_hierarchy(force);
+        for (Transform* ch : node->children)
+            if (ch) stack.emplace_back(ch, node_active);
     }
 }
 
 }  // namespace
+
+void notify_persistent_asset_changed(Object* o) {
+    if (!o) return;
+    if (o->class_id == ClassID::GameObject) {
+        auto* go = static_cast<GameObject*>(o);
+        if (go->has_activity_observer()) notify_activity_changed(go);
+    } else if (o->is_component()) {
+        auto* c = static_cast<Component*>(o);
+        if (is_activity_observed_component(c)) notify_component_attach(c);
+    }
+}
+
+void GameObject::apply_active_in_hierarchy(bool v) {
+    const bool changed = (active_in_hierarchy_ != v);
+    active_in_hierarchy_ = v;
+    if (changed && has_activity_observer_) notify_activity_changed(this);
+}
 
 void GameObject::refresh_active_in_hierarchy(bool force_children) {
     bool v = active_;
@@ -766,24 +809,9 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     }
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
+    if (changed && has_activity_observer_) notify_activity_changed(this);
     if (!changed && !force_children) return;
-    Transform* root = transform();
-    if (!root) return;
-    auto walk = [](auto&& self, Transform* node, bool parent_active, bool force) -> void {
-        for (Transform* ch : node->children) {
-            if (!ch) continue;
-            GameObject* g = ch->game_object;
-            if (!g) {
-                self(self, ch, false, force);
-                continue;
-            }
-            const bool nv = parent_active && g->active_;
-            if (g->active_in_hierarchy_ == nv && !force) continue;
-            g->active_in_hierarchy_ = nv;
-            self(self, ch, nv, force);
-        }
-    };
-    walk(walk, root, v, force_children);
+    propagate_active_to_children(transform(), v, force_children);
 }
 
 void GameObject::set_active_self(bool active) {
@@ -798,6 +826,7 @@ void Component::unlink_component() {
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
+        if (is_activity_observed_component(this)) notify_component_attach(this);
         if (is_transform_component(this)) {
             propagate_active_to_children(static_cast<Transform*>(this), false, false);
             old_go->refresh_active_in_hierarchy(false);
@@ -842,10 +871,15 @@ Transform::~Transform() {
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
-    for (Component* c : components) {
-        if (c && c->game_object == this) c->game_object = nullptr;
+    const bool notify_obs = has_activity_observer_;
+    std::vector<Component*> old_comps;
+    old_comps.swap(components);
+    for (Component* c : old_comps) {
+        if (c && c->game_object == this) {
+            c->game_object = nullptr;
+            if (notify_obs && is_activity_observed_component(c)) notify_component_attach(c);
+        }
     }
-    components.clear();
     if (tr) propagate_active_to_children(tr, false, false);
 }
 
@@ -932,6 +966,10 @@ void GameObject::add_component(Component* c) {
     }
     c->game_object = this;
     components.push_back(c);
+    if (is_activity_observed_component(c)) {
+        has_activity_observer_ = true;
+        notify_component_attach(c);
+    }
     if (is_transform_component(c)) {
         if (old_go) old_go->refresh_active_in_hierarchy(false);
         refresh_active_in_hierarchy(true);
