@@ -1,6 +1,10 @@
-// Unit tests for SerializedFile::read_range() / read_object() small-read buffering:
-// - nearby/out-of-order small object reads coalesce into a single underlying IFile::read;
-// - large reads bypass the buffer without evicting cached small-object metadata;
+// Unit tests for SerializedFile::read_range() / read_object() small reads through the shared block cache
+// (serialize/block_cache.h):
+// - out-of-order small object reads read each 4 KiB block once, and hit the cache after;
+// - reads that hop between distant regions of a file (a prefab's classes) don't reread what they read;
+// - a sequential scan reads ahead, in few reads;
+// - large reads bypass the cache without evicting cached small objects;
+// - a closing file's blocks are dropped;
 // - zero-length and out-of-range reads behave safely.
 #include <cstdio>
 #include <cstring>
@@ -8,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "serialize/block_cache.h"
 #include "serialize/io.h"
 #include "serialize/serialized_file.h"
 
@@ -28,10 +33,12 @@ void expect(bool ok, const char* what) {
 
 class CountingFile : public IFile {
 public:
-    CountingFile(std::vector<uint8_t> data, size_t* reads) : data_(std::move(data)), reads_(reads) {}
+    CountingFile(std::vector<uint8_t> data, size_t* reads, size_t* bytes = nullptr)
+        : data_(std::move(data)), reads_(reads), bytes_(bytes) {}
     uint64_t size() const override { return data_.size(); }
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (reads_) (*reads_)++;
+        if (bytes_) *bytes_ += len;
         if (offset > data_.size() || len > data_.size() - offset) return false;
         if (len) std::memcpy(dst, data_.data() + offset, len);
         return true;
@@ -40,6 +47,7 @@ public:
 private:
     std::vector<uint8_t> data_;
     size_t* reads_ = nullptr;
+    size_t* bytes_ = nullptr;
 };
 
 void push_be32(std::vector<uint8_t>& v, uint32_t x) {
@@ -62,8 +70,9 @@ void push_le64(std::vector<uint8_t>& v, uint64_t x) {
 }
 
 // Builds a minimal valid format-17 SerializedFile with `count` small objects plus one large payload at the end.
+// After every `region` small objects comes a gap of `gap` bytes (0: none).
 std::vector<uint8_t> build_synthetic_file(size_t small_count, size_t small_size, size_t large_size,
-                                          std::vector<uint64_t>& offsets) {
+                                          std::vector<uint64_t>& offsets, size_t region = 0, size_t gap = 0) {
     std::vector<uint8_t> meta;
     // Unity version string "6000.0.60f1\0"
     const char* ver = "6000.0.60f1";
@@ -91,6 +100,7 @@ std::vector<uint8_t> build_synthetic_file(size_t small_count, size_t small_size,
         push_le32(meta, 0);  // type_index
         offsets.push_back(rel_off);
         rel_off += uint32_t(small_size);
+        if (region && (i + 1) % region == 0) rel_off += uint32_t(gap);
     }
     push_le64(meta, int64_t(small_count + 1));
     push_le32(meta, rel_off);
@@ -124,12 +134,15 @@ std::vector<uint8_t> build_synthetic_file(size_t small_count, size_t small_size,
     return file;
 }
 
-}  // namespace
+bool same(const std::vector<uint8_t>& buf, const std::vector<uint8_t>& bytes, uint64_t offset, size_t n) {
+    return buf.size() == n && std::memcmp(buf.data(), bytes.data() + offset, n) == 0;
+}
 
-int main() {
+// Out-of-order small reads, the large-read bypass, and the edge cases.
+void random_and_large() {
     const size_t kSmallCount = 500;
-    const size_t kSmallSize = 200;       // 100 KiB total (< 256 KiB window)
-    const size_t kLargeSize = 64 * 1024; // > 32 KiB bypass threshold
+    const size_t kSmallSize = 200;        // 100 KiB in all: 25 blocks
+    const size_t kLargeSize = 64 * 1024;  // > 32 KiB bypass threshold
     std::vector<uint64_t> offsets;
     std::vector<uint8_t> bytes = build_synthetic_file(kSmallCount, kSmallSize, kLargeSize, offsets);
 
@@ -137,44 +150,199 @@ int main() {
     std::string err;
     auto sf = SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads), "synthetic.assets", nullptr, &err);
     expect(sf != nullptr, ("open synthetic SerializedFile: " + err).c_str());
-    if (!sf) return 1;
+    if (!sf) return;
 
-    // Reset read count after header/metadata parse.
-    reads = 0;
+    reads = 0;  // after the header and metadata
     std::vector<uint8_t> buf;
     bool all_match = true;
-    // Read in non-monotonic order (backwards & interleaved) across the 100 KiB span.
+    // Non-monotonic order (backwards and interleaved) across the 100 KiB span.
     for (size_t step = 0; step < kSmallCount; step++) {
         const size_t idx = (step * 73) % kSmallCount;
         const ObjectInfo* oi = sf->find(int64_t(idx + 1));
-        if (!oi || !sf->read_object(*oi, buf) || buf.size() != kSmallSize ||
-            std::memcmp(buf.data(), bytes.data() + offsets[idx], kSmallSize) != 0) {
+        if (!oi || !sf->read_object(*oi, buf) || !same(buf, bytes, offsets[idx], kSmallSize)) {
             all_match = false;
             break;
         }
     }
     expect(all_match, "all 500 out-of-order small object reads returned exact bytes");
-    expect(reads == 1, "500 small object reads within 256 KiB window coalesced into 1 IFile::read");
+    const size_t blocks =
+        (offsets[kSmallCount - 1] + kSmallSize - 1) / BlockCache::kBlock - offsets[0] / BlockCache::kBlock + 1;
+    expect(reads <= blocks, "out-of-order small reads read each 4 KiB block at most once");
+    const size_t after_first = reads;
+    for (size_t idx = 0; idx < kSmallCount; idx++) {
+        const ObjectInfo* oi = sf->find(int64_t(idx + 1));
+        all_match = all_match && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[idx], kSmallSize);
+    }
+    expect(all_match && reads == after_first, "reading them all again takes no read");
 
-    // Large object bypasses cache without evicting the cached small-object window.
     const ObjectInfo* big = sf->find(int64_t(kSmallCount + 1));
-    expect(big && sf->read_object(*big, buf) && buf.size() == kLargeSize &&
-               std::memcmp(buf.data(), bytes.data() + offsets[kSmallCount], kLargeSize) == 0,
+    expect(big && sf->read_object(*big, buf) && same(buf, bytes, offsets[kSmallCount], kLargeSize),
            "large object read bypasses cache and returns exact bytes");
-    expect(reads == 2, "large object performed 1 direct IFile::read");
-
+    expect(reads == after_first + 1, "large object performed 1 direct IFile::read");
     const ObjectInfo* first = sf->find(1);
-    expect(first && sf->read_object(*first, buf) &&
-               std::memcmp(buf.data(), bytes.data() + offsets[0], kSmallSize) == 0,
+    expect(first && sf->read_object(*first, buf) && same(buf, bytes, offsets[0], kSmallSize),
            "small object read after large read still hits cache");
-    expect(reads == 2, "large read did not evict small-object read cache");
+    expect(reads == after_first + 1, "large read did not evict small-object blocks");
 
-    // Edge cases: zero-length and out-of-bounds reads.
     uint8_t dummy = 0;
     expect(sf->read_range(bytes.size(), &dummy, 0), "zero-length read at EOF succeeds");
     expect(!sf->read_range(bytes.size() + 1, &dummy, 0), "zero-length read past EOF fails");
     expect(!sf->read_range(bytes.size() - 4, &dummy, 8), "out-of-bounds read fails");
+    uint8_t tail[8];
+    expect(sf->read_range(bytes.size() - 8, tail, 8) && std::memcmp(tail, bytes.data() + bytes.size() - 8, 8) == 0,
+           "a read of the file's last, partial block");
 
+    // Compact index checks: sorted file keeps 16 B/object with no auxiliary index; missing path_ids return null.
+    expect(sizeof(ObjectInfo) == 16, "ObjectInfo is 16 bytes");
+    expect(sf->find(0) == nullptr && sf->find(int64_t(kSmallCount + 2)) == nullptr, "missing path_ids return nullptr");
+    expect(sf->memory_stats().index.requested == sf->objects().capacity() * 16, "sorted file has no auxiliary index");
+
+    // Unsorted path_ids (with negative 64-bit ids) and an object exceeding the 20-bit inline size (>= 1 MiB).
+    {
+        const size_t kHugeSize = (1u << 20) + 123;
+        std::vector<int64_t> ids = {500, -9000000000000LL, 42, 1000000000000LL, 7};
+        std::vector<uint32_t> sizes = {16, 32, uint32_t(kHugeSize), 24, 64};
+        std::vector<uint8_t> meta;
+        const char* ver = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+        push_le32(meta, 5);
+        meta.push_back(0);
+        push_le32(meta, 1);
+        push_le32(meta, 49);  // TextAsset
+        meta.push_back(0);
+        meta.push_back(0xFF);
+        meta.push_back(0xFF);
+        for (int i = 0; i < 16; i++) meta.push_back(0);
+        push_le32(meta, uint32_t(ids.size()));
+        while (meta.size() % 4) meta.push_back(0);
+        uint32_t rel = 0;
+        std::vector<uint32_t> rels;
+        for (size_t i = 0; i < ids.size(); i++) {
+            push_le64(meta, uint64_t(ids[i]));
+            push_le32(meta, rel);
+            push_le32(meta, sizes[i]);
+            push_le32(meta, 0);
+            rels.push_back(rel);
+            rel += sizes[i];
+        }
+        push_le32(meta, 0);
+        push_le32(meta, 0);
+        meta.push_back(0);
+        const uint32_t data_off = (20 + uint32_t(meta.size()) + 15u) & ~15u;
+        std::vector<uint8_t> ufile;
+        ufile.reserve(data_off + rel);
+        push_be32(ufile, uint32_t(meta.size()));
+        push_be32(ufile, data_off + rel);
+        push_be32(ufile, 17);
+        push_be32(ufile, data_off);
+        ufile.insert(ufile.end(), 4, 0);
+        ufile.insert(ufile.end(), meta.begin(), meta.end());
+        ufile.resize(data_off, 0);
+        for (size_t i = 0; i < rel; i++) ufile.push_back(uint8_t((i * 29 + 7) & 0xFF));
+        std::string uerr;
+        auto usf = SerializedFile::open(std::make_unique<CountingFile>(ufile, nullptr), "unsorted.assets", nullptr, &uerr);
+        expect(usf != nullptr, ("open unsorted SerializedFile: " + uerr).c_str());
+        if (usf) {
+            bool order_ok = usf->objects().size() == ids.size();
+            for (size_t i = 0; order_ok && i < ids.size(); i++) order_ok = usf->objects()[i].path_id == ids[i];
+            expect(order_ok, "unsorted file preserves file order in objects()");
+            bool lookup_ok = true;
+            for (size_t i = 0; i < ids.size(); i++) {
+                const ObjectInfo* oi = usf->find(ids[i]);
+                if (!oi || usf->object_size(*oi) != sizes[i] || usf->object_offset(*oi) != data_off + rels[i] ||
+                    usf->object_class_id(*oi) != 49 || !usf->read_object(*oi, buf) || buf.size() != sizes[i] ||
+                    std::memcmp(buf.data(), ufile.data() + data_off + rels[i], sizes[i]) != 0) {
+                    lookup_ok = false;
+                    break;
+                }
+            }
+            expect(lookup_ok, "unsorted lookup and >1 MiB overflow size read exact bytes");
+            expect(usf->find(-1) == nullptr && usf->find(9999999999999LL) == nullptr, "unsorted missing ids return nullptr");
+        }
+    }
+
+    // The shared block cache across many SerializedFiles: its memory stays fixed.
+    {
+        std::vector<std::unique_ptr<SerializedFile>> files;
+        for (int i = 0; i < 8; i++) {
+            std::string ferr;
+            auto f = SerializedFile::open(std::make_unique<CountingFile>(bytes, nullptr),
+                                          "multi" + std::to_string(i) + ".assets", nullptr, &ferr);
+            expect(f != nullptr, "open multi file for shared cache bound check");
+            if (f) {
+                const ObjectInfo* oi = f->find(1);
+                expect(oi && f->read_object(*oi, buf) && buf.size() == kSmallSize, "read from multi file");
+                files.push_back(std::move(f));
+            }
+        }
+        radical::HeapBytes shared_bytes;
+        size_t active_slots = 0;
+        SerializedFile::shared_read_cache_memory(shared_bytes, active_slots);
+        expect(active_slots >= 8 && active_slots <= 9, "the block cache holds blocks of the 8 files read (and this one)");
+        expect(shared_bytes.requested <= BlockCache::kBlock * 1024, "shared read cache memory stays within its 4 MiB");
+    }
+
+    const size_t held = BlockCache::shared().stats().blocks;
+    sf.reset();
+    expect(BlockCache::shared().stats().blocks < held, "a closing file's blocks are dropped");
+}
+
+// A prefab's load: one object from each of three distant regions in turn, each region read in order. A single
+// window per file refilled for nearly every read; blocks read each region's bytes about once.
+void interleaved_regions() {
+    const size_t kRegion = 300, kSize = 200, kGap = 1 << 20;
+    std::vector<uint64_t> offsets;
+    std::vector<uint8_t> bytes = build_synthetic_file(3 * kRegion, kSize, 64, offsets, kRegion, kGap);
+    size_t reads = 0, read_bytes = 0;
+    std::string err;
+    auto sf = SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads, &read_bytes), "regions.assets",
+                                   nullptr, &err);
+    expect(sf != nullptr, ("open regions SerializedFile: " + err).c_str());
+    if (!sf) return;
+    reads = read_bytes = 0;
+    std::vector<uint8_t> buf;
+    bool ok = true;
+    for (size_t i = 0; i < kRegion; i++)
+        for (size_t r = 0; r < 3; r++) {
+            const size_t idx = r * kRegion + i;
+            const ObjectInfo* oi = sf->find(int64_t(idx + 1));
+            ok = ok && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[idx], kSize);
+        }
+    expect(ok, "interleaved reads return exact bytes");
+    const size_t data = 3 * kRegion * kSize;  // 176 KiB
+    expect(read_bytes <= 2 * data + 3 * BlockCache::kBlock, "interleaved regions read about their own bytes once");
+    expect(reads <= 3 * (kRegion * kSize / BlockCache::kBlock + 2), "and about one read per block");
+}
+
+// A scan in file order reads ahead: few reads for many blocks.
+void sequential_scan() {
+    const size_t kCount = 2000, kSize = 200;  // 400 KiB: 98 blocks
+    std::vector<uint64_t> offsets;
+    std::vector<uint8_t> bytes = build_synthetic_file(kCount, kSize, 64, offsets);
+    size_t reads = 0, read_bytes = 0;
+    std::string err;
+    auto sf =
+        SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads, &read_bytes), "scan.assets", nullptr, &err);
+    expect(sf != nullptr, ("open scan SerializedFile: " + err).c_str());
+    if (!sf) return;
+    reads = read_bytes = 0;
+    std::vector<uint8_t> buf;
+    bool ok = true;
+    for (size_t idx = 0; idx < kCount; idx++) {
+        const ObjectInfo* oi = sf->find(int64_t(idx + 1));
+        ok = ok && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[idx], kSize);
+    }
+    expect(ok, "a sequential scan returns exact bytes");
+    expect(reads <= 10, "a sequential scan reads ahead (at most 10 reads for 98 blocks)");
+    expect(read_bytes <= kCount * kSize + BlockCache::kMaxRun * BlockCache::kBlock, "and reads little past its end");
+}
+
+}  // namespace
+
+int main() {
+    random_and_large();
+    interleaved_regions();
+    sequential_scan();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

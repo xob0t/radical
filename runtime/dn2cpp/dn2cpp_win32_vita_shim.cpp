@@ -22,6 +22,11 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/rng.h>
+
+// The engine's descriptor budget (serialize/io_vita.cpp), when the engine is linked: a console process has few
+// descriptors and the loader's pool keeps some, so the game's own files open through it. Weak, for a link without it.
+extern "C" int radical_io_open(const char* path, int flags, int mode, int held) __attribute__((weak));
+extern "C" int radical_io_close(int fd, int held) __attribute__((weak));
 #endif
 
 namespace {
@@ -585,7 +590,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     }
     if (acc & kFileAppendData) flags |= SCE_O_APPEND;
 
-    int fd = sceIoOpen(path.c_str(), flags, 0777);
+    int fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
     if (fd < 0) {
         uint32_t err = lookup_error(fs, path, fd);
         if (err == kErrAlreadyExists) err = kErrFileExists;  // CREATE_NEW on an existing file
@@ -620,7 +625,7 @@ int32_t CloseHandle(intptr_t handle) {
     auto mu = get_fd_mutex(fd);
     std::lock_guard<std::mutex> lk(*mu);
 #ifdef __vita__
-    int rc = sceIoClose(fd);
+    int rc = radical_io_close ? radical_io_close(fd, 1) : sceIoClose(fd);
     erase_fd_mutex(fd);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));

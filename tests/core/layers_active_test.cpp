@@ -12,23 +12,16 @@
 #include "player/player.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
+#include "test_assert.h"
 
 namespace {
 
 using namespace radical;
-
-int g_failures = 0;
-
-void expect(bool ok, const char* what) {
-    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
-    if (!ok) g_failures++;
-}
+using radical::test::expect;
 
 template <class F>
 F icall(const char* name) {
-    void* fn = icalls::registered_for_test(name);
-    if (!fn) std::printf("FAIL: no icall %s\n", name), g_failures++;
-    return reinterpret_cast<F>(fn);
+    return radical::test::test_icall<F>(name);
 }
 
 GameObject* new_game_object(Transform* parent = nullptr) {
@@ -204,6 +197,5 @@ int main() {
         flush_graveyard();
     }
 
-    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
-    return g_failures ? 1 : 0;
+    return radical::test::summary("layers_active");
 }

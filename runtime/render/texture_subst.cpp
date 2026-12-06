@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -49,10 +50,13 @@ void split(const std::string& path, std::string& dir, std::string& name) {
 }
 
 bool exists(const std::string& path) {
-    // Only whether there is one: the file is then read through its checks.
+    // Only whether there is one: the file is then read through its checks. An open that fails for another reason than
+    // its absence (out of file descriptors) counts as there, so the read that follows fails and says why: slim data
+    // must never run as if it carried no pack.
+    errno = 0;
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (fp) std::fclose(fp);
-    return fp != nullptr;
+    return fp != nullptr || errno != ENOENT;
 }
 
 gfx::Format device_format(uint8_t f) {

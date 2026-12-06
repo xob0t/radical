@@ -86,8 +86,8 @@ void to_blittable(const MinMaxCurve& c, MinMaxCurveBlittable* out) {
     out->curve_multiplier = c.scalar;
     out->constant_min = c.min_scalar;
     out->constant_max = c.scalar;
-    out->curve_min = c.mode == kTwoCurves ? make_native_curve(c.min_curve) : 0;
-    out->curve_max = c.mode == kCurve || c.mode == kTwoCurves ? make_native_curve(c.max_curve) : 0;
+    out->curve_min = c.mode == kTwoCurves ? make_native_curve(c.min_curve()) : 0;
+    out->curve_max = c.mode == kCurve || c.mode == kTwoCurves ? make_native_curve(c.max_curve()) : 0;
 }
 
 void read_native_curve(intptr_t ptr, Curve& out) {
@@ -108,15 +108,20 @@ void from_blittable(const MinMaxCurveBlittable* in, MinMaxCurve& c) {
     if (!in) return;
     c.mode = uint8_t(in->mode);
     switch (c.mode) {
-        case kConstant: c.scalar = in->constant_max; break;
+        case kConstant:
+            c.scalar = in->constant_max;
+            c.curves.reset();
+            break;
         case kTwoConstants:
             c.scalar = in->constant_max;
             c.min_scalar = in->constant_min;
+            c.curves.reset();
             break;
         default:
             c.scalar = in->curve_multiplier;
-            read_native_curve(in->curve_max, c.max_curve);
-            if (c.mode == kTwoCurves) read_native_curve(in->curve_min, c.min_curve);
+            read_native_curve(in->curve_max, c.edit_max_curve());
+            if (c.mode == kTwoCurves) read_native_curve(in->curve_min, c.edit_min_curve());
+            else if (c.curves) c.curves.ensure().min_curve.reset();
             break;
     }
 }
@@ -419,8 +424,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_startColorBlittable_In
     const MinMaxGradient& g = ps->cfg().main.start_color;
     // Gradients have no native object here: gradient modes read as their colours' mode.
     out->mode = g.mode == kTwoColors ? kTwoColors : kColor;
-    out->color_min = g.mode == kColor || g.mode == kTwoColors ? g.min_color : g.max_gradient.eval(0);
-    out->color_max = g.mode == kColor || g.mode == kTwoColors ? g.max_color : g.max_gradient.eval(0);
+    out->color_min = g.mode == kColor || g.mode == kTwoColors ? g.min_color : g.max_gradient().eval(0);
+    out->color_max = g.mode == kColor || g.mode == kTwoColors ? g.max_color : g.max_gradient().eval(0);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_startColorBlittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)",
@@ -428,6 +433,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_startColorBlittable_In
     ParticleSystem* ps = sys(m);
     if (!ps || !in) return;
     MinMaxGradient& g = ps->edit().main.start_color;
+    g.gradients.reset();
     if (in->mode == kColor || in->mode == kTwoColors) {
         g.mode = uint8_t(in->mode);
         g.min_color = in->color_min;
@@ -621,48 +627,69 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_texture_Injected(Unit
 
 // --- Other modules ----------------------------------------------------------------------------------------------------
 
-PS_MODULE_PROP(VelocityOverLifetimeModule, velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, enabled, bool, "System.Boolean", v.enabled,
-               v.enabled = x, false)
-PS_MODULE_PROP(ForceOverLifetimeModule, force, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(InheritVelocityModule, inherit_velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
-               false)
-PS_MODULE_PROP(ColorOverLifetimeModule, color, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(ColorBySpeedModule, color_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, sizeMultiplier, float, "System.Single", multiplier(v.x),
-               set_multiplier(v.x, x), 0.0f)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, xMultiplier, float, "System.Single", multiplier(v.x),
-               set_multiplier(v.x, x), 0.0f)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, yMultiplier, float, "System.Single", multiplier(v.y),
-               set_multiplier(v.y, x), 0.0f)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, zMultiplier, float, "System.Single", multiplier(v.z),
-               set_multiplier(v.z, x), 0.0f)
-PS_MODULE_PROP(SizeOverLifetimeModule, size, separateAxes, bool, "System.Boolean", v.separate_axes,
-               v.separate_axes = x, false)
-PS_MODULE_PROP(SizeBySpeedModule, size_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(RotationOverLifetimeModule, rotation, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
-               false)
-PS_MODULE_PROP(NoiseModule, noise, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
-PS_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, enabled, bool, "System.Boolean", v.enabled,
-               v.enabled = x, false)
-PS_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, mode, int32_t, "UnityEngine.ParticleSystemAnimationMode",
-               v.mode, v.mode = x, 0)
-PS_MODULE_PROP(SubEmittersModule, sub_emitters, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+#define PS_OPT_MODULE_PROP(module, member, prop, getter_type, arg, expr_get, stmt_set, def)                        \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop "()", getter_type,                         \
+                  module##_get_##prop, (ModuleRef * m)) {                                                         \
+        ParticleSystem* ps = sys(m);                                                                              \
+        if (!ps) return def;                                                                                      \
+        const auto& v = ps->cfg().member.get();                                                                   \
+        return expr_get;                                                                                          \
+    }                                                                                                             \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop "(" arg ")", void, module##_set_##prop,    \
+                  (ModuleRef * m, getter_type x)) {                                                               \
+        if (ParticleSystem* ps = sys(m)) {                                                                        \
+            auto& v = ps->edit().member.ensure();                                                                 \
+            stmt_set;                                                                                             \
+        }                                                                                                         \
+    }
 
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
+                   false)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, enabled, bool, "System.Boolean", v.enabled,
+                   v.enabled = x, false)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(InheritVelocityModule, inherit_velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
+                   false)
+PS_OPT_MODULE_PROP(ColorOverLifetimeModule, color, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(ColorBySpeedModule, color_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, sizeMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, separateAxes, bool, "System.Boolean", v.separate_axes,
+                   v.separate_axes = x, false)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
+                   false)
+PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
+                   false)
+PS_OPT_MODULE_PROP(NoiseModule, noise, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, enabled, bool, "System.Boolean", v.enabled,
+                   v.enabled = x, false)
+PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, mode, int32_t,
+                   "UnityEngine.ParticleSystemAnimationMode", v.mode, v.mode = x, 0)
+PS_OPT_MODULE_PROP(SubEmittersModule, sub_emitters, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+
+#undef PS_OPT_MODULE_PROP
 #undef PS_MODULE_PROP
 
 RADICAL_ICALL("UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_spriteCount()", int32_t, sheet_sprite_count,
               (ModuleRef * m)) {
     ParticleSystem* ps = sys(m);
-    return ps ? int32_t(ps->cfg().texture_sheet.sprite_ids.size()) : 0;
+    return ps && ps->cfg().texture_sheet ? int32_t(ps->cfg().texture_sheet.raw()->sprite_ids.size()) : 0;
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/TextureSheetAnimationModule::GetSprite_Injected(UnityEngine.ParticleSystem/TextureSheetAnimationModule&,System.Int32)",
               intptr_t, sheet_get_sprite, (ModuleRef * m, int32_t i)) {
     ParticleSystem* ps = sys(m);
-    if (!ps || i < 0 || size_t(i) >= ps->cfg().texture_sheet.sprite_ids.size()) return 0;
-    return managed::return_object(find_object(ps->cfg().texture_sheet.sprite_ids[size_t(i)]));
+    if (!ps || !ps->cfg().texture_sheet) return 0;
+    const auto& ids = ps->cfg().texture_sheet.raw()->sprite_ids;
+    if (i < 0 || size_t(i) >= ids.size()) return 0;
+    return managed::return_object(find_object(ids[size_t(i)]));
 }
 // UVChannelFlags: the particles carry one UV set, so every channel reads as used.
 RADICAL_ICALL("UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_uvChannelMask()", int32_t, sheet_uv_mask,
@@ -675,13 +702,15 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/TextureSheetAnimationModule::set_uvCha
 RADICAL_ICALL("UnityEngine.ParticleSystem/SubEmittersModule::get_subEmittersCount()", int32_t, sub_count,
               (ModuleRef * m)) {
     ParticleSystem* ps = sys(m);
-    return ps ? int32_t(ps->cfg().sub_emitters.emitters.size()) : 0;
+    return ps && ps->cfg().sub_emitters ? int32_t(ps->cfg().sub_emitters.raw()->emitters.size()) : 0;
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/SubEmittersModule::GetSubEmitterSystem_Injected(UnityEngine.ParticleSystem/SubEmittersModule&,System.Int32)",
               intptr_t, sub_get_system, (ModuleRef * m, int32_t i)) {
     ParticleSystem* ps = sys(m);
-    if (!ps || i < 0 || size_t(i) >= ps->cfg().sub_emitters.emitters.size()) return 0;
-    return managed::return_object(find_object(ps->cfg().sub_emitters.emitters[size_t(i)].system_id));
+    if (!ps || !ps->cfg().sub_emitters) return 0;
+    const auto& em = ps->cfg().sub_emitters.raw()->emitters;
+    if (i < 0 || size_t(i) >= em.size()) return 0;
+    return managed::return_object(find_object(em[size_t(i)].system_id));
 }
 
 // Trails are not drawn: the module reads as it was serialized.

@@ -15,10 +15,9 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-#define OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
-#define FLD(T, path, kind, m) ser::Field{path, ser::FieldKind::kind, OFF(T, m), nullptr, nullptr, true}
-#define PPTR(T, path, m) ser::Field{path, ser::FieldKind::Struct, OFF(T, m), &u::PPtr::kFields, nullptr, true}
-#define VEC2(T, path, m) ser::Field{path, ser::FieldKind::Struct, OFF(T, m), &u::Vector2::kFields, nullptr, true}
+#define FLD(T, path, kind, m) RADICAL_SER_FIELD_OPT(T, path, kind, m)
+#define PPTR(T, path, m) RADICAL_SER_STRUCT_OPT(T, path, m, &u::PPtr::kFields)
+#define VEC2(T, path, m) RADICAL_SER_STRUCT_OPT(T, path, m, &u::Vector2::kFields)
 #define TABLE(T, name, fields) const ser::FieldTable T = {name, fields, sizeof(fields) / sizeof(fields[0])}
 
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
@@ -179,7 +178,7 @@ const ser::Field kColliderFields[] = {
     FLD(ColliderData, "m_AutoTiling", Bool, auto_tiling),
     FLD(ColliderData, "m_Radius", F32, radius),
     FLD(ColliderData, "m_Direction", I32, direction),
-    {"m_Points.m_Paths", ser::FieldKind::Array, OFF(ColliderData, paths), nullptr, &kPathVec, true},
+    RADICAL_SER_ARRAY_OPT(ColliderData, "m_Points.m_Paths", paths, &kPathVec),
     FLD(ColliderData, "m_UseDelaunayMesh", Bool, use_delaunay),
     VEC2(ColliderData, "m_AdjacentStartPoint", adjacent_start),
     VEC2(ColliderData, "m_AdjacentEndPoint", adjacent_end),
@@ -188,7 +187,7 @@ const ser::Field kColliderFields[] = {
 };
 // EdgeCollider2D's m_Points is a plain vector (PolygonCollider2D's is a Polygon2D with m_Paths): a table of its own.
 const ser::Field kEdgePointsFields[] = {
-    {"m_Points", ser::FieldKind::Array, OFF(ColliderData, points), nullptr, &kVec2Vec, true},
+    RADICAL_SER_ARRAY_OPT(ColliderData, "m_Points", points, &kVec2Vec),
 };
 TABLE(kColliderTable, "Collider2D", kColliderFields);
 TABLE(kEdgePointsTable, "EdgeCollider2D points", kEdgePointsFields);
@@ -198,10 +197,11 @@ Vector2 v2(const u::Vector2& v) { return {v.x, v.y}; }
 Object* load_collider(ser::ObjectHandle h) {
     ColliderData d;
     if (!assets::db().load_into(h, kColliderTable, &d)) return nullptr;
-    const auto cls = ClassID(h.info->class_id);
+    const int32_t cid = h.class_id();
+    const auto cls = ClassID(cid);
     if (cls == ClassID::EdgeCollider2D) assets::db().load_into(h, kEdgePointsTable, &d);
     auto* c = new Collider2D(cls);
-    c->managed_class = assets::engine_class(h.info->class_id);
+    c->managed_class = assets::engine_class(cid);
     c->enabled = d.enabled;
     c->density = d.density;
     c->include_layers = d.include_layers;
