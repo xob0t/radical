@@ -239,6 +239,11 @@ if(WIN32)
     SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
             runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread BUILD_DIR)
+  radical_add_test(gxp_cache
+    SOURCES tests/render/gxp_cache_test.cpp runtime/gfx/gxm/shader_cache.cpp
+            runtime/render/program_source.cpp runtime/render/builtin_cg.cpp
+            runtime/core/sha256.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
   # Shader parameter layout: vector widths however Unity wrote them.
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.

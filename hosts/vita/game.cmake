@@ -6,6 +6,8 @@
 #   radical-game.txt             the host's configuration: title ID, name, data folder (hosts/vita/game_main.cpp)
 #   cg/                          optional: the game's Cg programs (cg-programs.txt and its files, docs/vita-shaders.md),
 #                                packed as app0:cg/
+#   shader-cache/                optional: pre-compiled GXP blobs (RGXC entries, built ahead of time on Vita3K),
+#                                packed as app0:shader-cache/
 
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
@@ -162,6 +164,19 @@ if(EXISTS "${_G}/cg")
   foreach(f ${_CG_FILES})
     list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
     list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
+  endforeach()
+endif()
+
+if(EXISTS "${_G}/shader-cache.bin")
+  list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache.bin=shader-cache.bin")
+  list(APPEND _VPK_RESOURCES "${_G}/shader-cache.bin")
+endif()
+
+if(EXISTS "${_G}/shader-cache")
+  file(GLOB_RECURSE _SHADER_CACHE_FILES RELATIVE "${_G}/shader-cache" "${_G}/shader-cache/*")
+  foreach(f ${_SHADER_CACHE_FILES})
+    list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache/${f}=shader-cache/${f}")
+    list(APPEND _VPK_RESOURCES "${_G}/shader-cache/${f}")
   endforeach()
 endif()
 
