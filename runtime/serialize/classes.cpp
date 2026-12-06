@@ -6,14 +6,10 @@ namespace radical::serialize::unity {
 
 namespace {
 
-#define RF(T, path, kind, member) \
-    Field { path, FieldKind::kind, static_cast<uint32_t>(offsetof(T, member)) }
-#define RF_OPT(T, path, kind, member) \
-    Field { path, FieldKind::kind, static_cast<uint32_t>(offsetof(T, member)), nullptr, nullptr, true }
-#define RF_STRUCT(T, path, member, Sub) \
-    Field { path, FieldKind::Struct, static_cast<uint32_t>(offsetof(T, member)), &Sub::kFields }
-#define RF_ARRAY(T, path, member, ops) \
-    Field { path, FieldKind::Array, static_cast<uint32_t>(offsetof(T, member)), nullptr, &ops }
+#define RF(T, path, kind, member) RADICAL_SER_FIELD(T, path, kind, member)
+#define RF_OPT(T, path, kind, member) RADICAL_SER_FIELD_OPT(T, path, kind, member)
+#define RF_STRUCT(T, path, member, Sub) RADICAL_SER_STRUCT(T, path, member, &Sub::kFields)
+#define RF_ARRAY(T, path, member, ops) RADICAL_SER_ARRAY(T, path, member, &ops)
 #define TABLE(T, name, fields) \
     const FieldTable T::kFields = {name, fields, static_cast<uint32_t>(sizeof(fields) / sizeof(fields[0]))}
 

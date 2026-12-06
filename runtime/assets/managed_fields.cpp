@@ -216,13 +216,10 @@ TypeInfo unresolved_type(Il2CppClass* k, TypeInfo ti) {
     std::string name = managed::class_full_name(k);
     ti.kind = Kind::Unsupported;
     ti.why = name + " (no class metadata in this build: its serialized size is unknown)";
-    static std::mutex mu;
-    static std::unordered_set<std::string> logged;
-    std::lock_guard<std::mutex> lk(mu);
-    if (logged.insert(name).second)
-        RERROR("fields", "serialized field type %s has no class metadata in this build; objects with such a field "
-                         "stop reading there",
-               name.c_str());
+    RERROR_ONCE_KEY("fields", name.c_str(),
+                    "serialized field type %s has no class metadata in this build; objects with such a field "
+                    "stop reading there",
+                    name.c_str());
     return ti;
 }
 

@@ -74,6 +74,18 @@ int main() {
         for (int r = 0; r < 4; r++)
             for (int c = 0; c < 4; c++) identity = identity && near_eq(id.at(r, c), r == c ? 1.0f : 0.0f);
         expect(identity, what);
+
+        const Vector3 local_p{1.25f, -0.5f, 0.75f};
+        const Vector3 world_p = tip->transform_point(local_p);
+        const Vector3 rt_p = tip->inverse_transform_point(world_p);
+        std::snprintf(what, sizeof what, "depth %d: iterative inverse_transform_point round-trips", depth);
+        expect(near_eq(rt_p.x, local_p.x) && near_eq(rt_p.y, local_p.y) && near_eq(rt_p.z, local_p.z), what);
+
+        const Vector3 local_v{0.5f, 1.5f, -0.25f};
+        const Vector3 world_v = tip->transform_vector(local_v);
+        const Vector3 rt_v = tip->inverse_transform_vector(world_v);
+        std::snprintf(what, sizeof what, "depth %d: iterative inverse_transform_vector round-trips", depth);
+        expect(near_eq(rt_v.x, local_v.x) && near_eq(rt_v.y, local_v.y) && near_eq(rt_v.z, local_v.z), what);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
