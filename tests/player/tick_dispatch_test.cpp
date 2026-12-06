@@ -1,0 +1,594 @@
+// Headless tests of the active-started tick dispatch lists (FixedUpdate, Update, LateUpdate) in player.cpp:
+// 1. Disable -> compact out -> re-enable preserves creation order for both OnEnable and no-OnEnable (fast-path) scripts;
+// 2. Out-of-order activation (lower instance_id enabled after higher instance_id) sorts into instance_id order;
+// 3. Deferred Destroy + DestroyImmediate followed by end-of-frame flush prunes dead entries with no dangling pointers;
+// 4. Mutating the tick list during a running Update dispatch (disable, destroy_immediate, out-of-order re-enable,
+//    and new script activation) stays safe and converges to sorted order on the next frame.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "assets/assets.h"
+#include "core/object.h"
+#include "player/player.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using radical::test::expect;
+using radical::test::expect_eq;
+
+void push_be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x >> 24));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x));
+}
+void push_be64(std::vector<uint8_t>& v, uint64_t x) {
+    push_be32(v, uint32_t(x >> 32));
+    push_be32(v, uint32_t(x));
+}
+void push_le32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 24));
+}
+
+std::vector<uint8_t> build_empty_v22_serialized_file() {
+    std::vector<uint8_t> meta;
+    const char* ver = "6000.0.60f1";
+    meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+    push_le32(meta, 19);
+    meta.push_back(0);
+    push_le32(meta, 0);
+    push_le32(meta, 0);
+    push_le32(meta, 0);
+    push_le32(meta, 0);
+    push_le32(meta, 0);
+    meta.push_back(0);
+
+    const uint64_t data_offset = 48 + meta.size();
+    std::vector<uint8_t> out;
+    push_be32(out, 0);
+    push_be32(out, 0);
+    push_be32(out, 22);
+    push_be32(out, 0);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0);
+    push_be32(out, uint32_t(meta.size()));
+    push_be64(out, data_offset);
+    push_be64(out, data_offset);
+    push_be64(out, 0);
+    out.insert(out.end(), meta.begin(), meta.end());
+    return out;
+}
+
+bool write_bytes(const std::string& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return f.good();
+}
+
+// ---- minimal fake IL2CPP runtime ----
+
+struct FakeClass;
+struct FakeType {
+    int type_enum = IL2CPP_TYPE_CLASS;
+    FakeClass* klass = nullptr;
+    bool byref = false;
+};
+struct FakeMethod {
+    const char* name = "";
+    FakeClass* owner = nullptr;
+    std::vector<const FakeType*> params;
+    std::function<Il2CppObject*(void* self, void** args)> impl;
+};
+struct FakeField {
+    const char* name = "";
+    size_t offset = 0;
+};
+struct FakeClass {
+    const char* ns = "Game";
+    const char* name = "";
+    const char* image_name = "Assembly-CSharp.dll";
+    FakeClass* parent = nullptr;
+    int32_t instance_size = 64;
+    std::vector<FakeMethod> methods;
+    std::vector<FakeField> fields;
+};
+struct FakeImage {
+    const char* name = "";
+};
+struct FakeAssembly {
+    const FakeImage* image = nullptr;
+};
+
+FakeImage g_unity_img{"UnityEngine.CoreModule.dll"};
+FakeImage g_game_img{"Assembly-CSharp.dll"};
+FakeImage g_mscorlib_img{"mscorlib.dll"};
+FakeAssembly g_asm_arr[3] = {{&g_unity_img}, {&g_game_img}, {&g_mscorlib_img}};
+const Il2CppAssembly* g_asm_ptrs[3] = {
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[0]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[1]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_asm_arr[2]),
+};
+
+std::vector<FakeClass*> g_all_classes;
+std::unordered_map<const void*, FakeClass*> g_object_class;
+std::vector<void*> g_gc_handles;
+
+FakeClass* as_fake(Il2CppClass* k) { return reinterpret_cast<FakeClass*>(k); }
+const FakeClass* as_fake(const Il2CppClass* k) { return reinterpret_cast<const FakeClass*>(k); }
+Il2CppClass* as_il2cpp(FakeClass* k) { return reinterpret_cast<Il2CppClass*>(k); }
+const FakeMethod* as_method(const MethodInfo* m) { return reinterpret_cast<const FakeMethod*>(m); }
+FakeField* as_field(FieldInfo* f) { return reinterpret_cast<FakeField*>(f); }
+
+FakeClass g_sys_object;
+FakeClass g_ue_object;
+FakeClass g_ue_game_object;
+FakeClass g_ue_component;
+FakeClass g_ue_transform;
+FakeClass g_ue_rect_transform;
+FakeClass g_ue_behaviour;
+FakeClass g_ue_mono_behaviour;
+FakeClass g_ue_scriptable_object;
+FakeClass g_ue_camera;
+FakeClass g_ue_audio_listener;
+
+// Two ticker classes: one with NO OnEnable (exercises #273's fast path in awake_and_enable) and one WITH OnEnable.
+FakeClass g_ticker_no_enable;
+FakeClass g_ticker_with_enable;
+FakeClass g_controller_script;
+
+void register_class(FakeClass& c, const char* ns, const char* name, const char* img, FakeClass* parent) {
+    c.ns = ns;
+    c.name = name;
+    c.image_name = img;
+    c.parent = parent;
+    g_all_classes.push_back(&c);
+}
+
+void add_method(FakeClass& c, const char* name, std::function<Il2CppObject*(void*, void**)> impl) {
+    FakeMethod m;
+    m.name = name;
+    m.owner = &c;
+    m.impl = std::move(impl);
+    c.methods.push_back(std::move(m));
+}
+
+bool fake_is_subclass(const FakeClass* k, const FakeClass* base) {
+    for (const FakeClass* cur = k; cur; cur = cur->parent)
+        if (cur == base) return true;
+    return false;
+}
+
+// ---- Test scenario state ----
+
+constexpr int kFrames = 8;
+std::vector<std::string> g_fixed_log[kFrames];
+std::vector<std::string> g_update_log[kFrames];
+std::vector<std::string> g_late_log[kFrames];
+int g_on_enable_calls = 0;
+
+std::unordered_map<const void*, std::string> g_wrapper_label;
+
+// Scenario 1: disable -> compact -> re-enable preserving order (no-OnEnable and with-OnEnable)
+MonoBehaviour* g_no_en_a = nullptr;
+MonoBehaviour* g_no_en_b = nullptr;
+MonoBehaviour* g_no_en_c = nullptr;
+MonoBehaviour* g_with_en_a = nullptr;
+MonoBehaviour* g_with_en_b = nullptr;
+MonoBehaviour* g_with_en_c = nullptr;
+
+// Scenario 2: out-of-order add getting sorted
+MonoBehaviour* g_ooo_early = nullptr;
+MonoBehaviour* g_ooo_late = nullptr;
+
+// Scenario 3: destroy + flush pruning with no dangling pointer
+MonoBehaviour* g_dest_live = nullptr;
+MonoBehaviour* g_dest_deferred = nullptr;
+MonoBehaviour* g_dest_immediate = nullptr;
+
+// Scenario 4: list change during running Update dispatch
+MonoBehaviour* g_mut_reenable = nullptr;
+MonoBehaviour* g_mut_driver = nullptr;
+MonoBehaviour* g_mut_disable = nullptr;
+MonoBehaviour* g_mut_destroy = nullptr;
+MonoBehaviour* g_mut_survivor = nullptr;
+GameObject* g_mut_spawn_go = nullptr;
+MonoBehaviour* g_mut_spawned = nullptr;
+
+GameObject* make_go(const char* name, bool active = true) {
+    auto* go = new GameObject();
+    go->name = name;
+    go->managed_class = as_il2cpp(&g_ue_game_object);
+    auto* t = new Transform();
+    t->managed_class = as_il2cpp(&g_ue_transform);
+    go->add_component(t);
+    go->set_active_self(active);
+    return go;
+}
+
+MonoBehaviour* attach_ticker(const char* label, FakeClass& cls, bool enabled = true) {
+    GameObject* go = make_go(label, true);
+    MonoBehaviour* mb = player::create_script(go, as_il2cpp(&cls));
+    if (Il2CppObject* w = managed::wrapper_of(mb)) g_wrapper_label[w] = label;
+    mb->enabled = false;
+    if (enabled) player::set_behaviour_enabled(mb, true);
+    return mb;
+}
+
+std::string label_of(void* self) {
+    auto it = g_wrapper_label.find(self);
+    return it != g_wrapper_label.end() ? it->second : "?";
+}
+
+void log_phase(std::vector<std::string> (&arr)[kFrames], void* self) {
+    const int f = player::state.frame_count;
+    if (f >= 0 && f < kFrames) arr[f].push_back(label_of(self));
+}
+
+void on_scene_loaded(int32_t) {
+    // Controller drives frame-by-frame mutations in FixedUpdate (before Update) and Update (mid-dispatch).
+    GameObject* ctrl_go = make_go("Controller");
+    MonoBehaviour* ctrl = player::create_script(ctrl_go, as_il2cpp(&g_controller_script));
+    ctrl->enabled = false;
+    player::set_behaviour_enabled(ctrl, true);
+
+    // Scenario 1: 3 no-OnEnable + 3 with-OnEnable tickers in creation order.
+    g_no_en_a = attach_ticker("NoEnA", g_ticker_no_enable, true);
+    g_no_en_b = attach_ticker("NoEnB", g_ticker_no_enable, true);
+    g_no_en_c = attach_ticker("NoEnC", g_ticker_no_enable, true);
+    g_with_en_a = attach_ticker("WithEnA", g_ticker_with_enable, true);
+    g_with_en_b = attach_ticker("WithEnB", g_ticker_with_enable, true);
+    g_with_en_c = attach_ticker("WithEnC", g_ticker_with_enable, true);
+
+    // Scenario 2: Early created first (lower instance_id) but starts disabled; Late starts active.
+    g_ooo_early = attach_ticker("OooEarly", g_ticker_no_enable, false);
+    g_ooo_late = attach_ticker("OooLate", g_ticker_no_enable, true);
+
+    // Scenario 3: Live + deferred destroy + immediate destroy.
+    g_dest_live = attach_ticker("DestLive", g_ticker_no_enable, true);
+    g_dest_deferred = attach_ticker("DestDeferred", g_ticker_no_enable, true);
+    g_dest_immediate = attach_ticker("DestImmediate", g_ticker_no_enable, true);
+
+    // Scenario 4: ReEnable has LOWER instance_id than MutDriver (starts active on frame 0, disabled on frame 1,
+    // then re-enabled mid-Update on frame 4 to test out-of-order re-insert during iteration).
+    g_mut_reenable = attach_ticker("MutReEnable", g_ticker_no_enable, true);
+    g_mut_driver = attach_ticker("MutDriver", g_ticker_no_enable, true);
+    g_mut_disable = attach_ticker("MutDisable", g_ticker_no_enable, true);
+    g_mut_destroy = attach_ticker("MutDestroy", g_ticker_no_enable, true);
+    g_mut_survivor = attach_ticker("MutSurvivor", g_ticker_no_enable, true);
+    g_mut_spawn_go = make_go("MutSpawned", true);
+}
+
+void on_controller_fixed_update() {
+    const int f = player::state.frame_count;
+    // Frame 1: disable NoEnB, WithEnB, MutReEnable (compacted out over frames 1-2).
+    if (f == 1) {
+        player::set_behaviour_enabled(g_no_en_b, false);
+        player::set_behaviour_enabled(g_with_en_b, false);
+        player::set_behaviour_enabled(g_mut_reenable, false);
+        // Scenario 2: enable OooEarly out-of-order after OooLate is already in the tick list.
+        player::set_behaviour_enabled(g_ooo_early, true);
+        // Scenario 3: destroy deferred and immediate victims.
+        player::destroy(g_dest_deferred, 0.0f);
+        player::destroy_immediate(g_dest_immediate);
+    }
+    // Frame 3: re-enable NoEnB (no-OnEnable fast path!) and WithEnB after compaction.
+    if (f == 3) {
+        player::set_behaviour_enabled(g_no_en_b, true);
+        player::set_behaviour_enabled(g_with_en_b, true);
+    }
+}
+
+void on_ticker_update(void* self) {
+    log_phase(g_update_log, self);
+    // Scenario 4: on frame 4, MutDriver mutates the active Update list mid-dispatch.
+    if (player::state.frame_count == 4 && label_of(self) == "MutDriver") {
+        player::set_behaviour_enabled(g_mut_disable, false);
+        player::destroy_immediate(g_mut_destroy);
+        player::set_behaviour_enabled(g_mut_reenable, true);
+        g_mut_spawned = player::create_script(g_mut_spawn_go, as_il2cpp(&g_ticker_no_enable));
+        if (Il2CppObject* w = managed::wrapper_of(g_mut_spawned)) g_wrapper_label[w] = "MutSpawned";
+        g_mut_spawned->enabled = false;
+        player::set_behaviour_enabled(g_mut_spawned, true);
+    }
+}
+
+std::vector<std::string> filter_prefix(const std::vector<std::string>& v, const char* prefix) {
+    std::vector<std::string> out;
+    const size_t n = std::strlen(prefix);
+    for (const std::string& s : v)
+        if (s.compare(0, n, prefix) == 0) out.push_back(s);
+    return out;
+}
+
+std::string join(const std::vector<std::string>& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) out += ",";
+        out += v[i];
+    }
+    return out;
+}
+
+void install_fake_runtime() {
+    register_class(g_sys_object, "System", "Object", "mscorlib.dll", nullptr);
+    register_class(g_ue_object, "UnityEngine", "Object", "UnityEngine.CoreModule.dll", &g_sys_object);
+    register_class(g_ue_game_object, "UnityEngine", "GameObject", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_component, "UnityEngine", "Component", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_transform, "UnityEngine", "Transform", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_rect_transform, "UnityEngine", "RectTransform", "UnityEngine.CoreModule.dll", &g_ue_transform);
+    register_class(g_ue_behaviour, "UnityEngine", "Behaviour", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_mono_behaviour, "UnityEngine", "MonoBehaviour", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_scriptable_object, "UnityEngine", "ScriptableObject", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_audio_listener, "UnityEngine", "AudioListener", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+
+    g_ue_object.fields.push_back({"m_CachedPtr", 16});
+
+    register_class(g_ticker_no_enable, "Game", "TickerNoEnable", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_ticker_no_enable, "FixedUpdate", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_fixed_log, self);
+        return nullptr;
+    });
+    add_method(g_ticker_no_enable, "Update", [](void* self, void**) -> Il2CppObject* {
+        on_ticker_update(self);
+        return nullptr;
+    });
+    add_method(g_ticker_no_enable, "LateUpdate", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_late_log, self);
+        return nullptr;
+    });
+
+    register_class(g_ticker_with_enable, "Game", "TickerWithEnable", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_ticker_with_enable, "OnEnable", [](void*, void**) -> Il2CppObject* {
+        g_on_enable_calls++;
+        return nullptr;
+    });
+    add_method(g_ticker_with_enable, "FixedUpdate", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_fixed_log, self);
+        return nullptr;
+    });
+    add_method(g_ticker_with_enable, "Update", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_update_log, self);
+        return nullptr;
+    });
+    add_method(g_ticker_with_enable, "LateUpdate", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_late_log, self);
+        return nullptr;
+    });
+
+    register_class(g_controller_script, "Game", "Controller", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_controller_script, "FixedUpdate", [](void*, void**) -> Il2CppObject* {
+        on_controller_fixed_update();
+        return nullptr;
+    });
+
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* {
+        static int d = 0;
+        return reinterpret_cast<Il2CppDomain*>(&d);
+    };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* size) -> const Il2CppAssembly** {
+        if (size) *size = 3;
+        return g_asm_ptrs;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly* a) -> const Il2CppImage* {
+        return reinterpret_cast<const Il2CppImage*>(reinterpret_cast<const FakeAssembly*>(a)->image);
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage* img) -> const char* {
+        return img ? reinterpret_cast<const FakeImage*>(img)->name : "";
+    };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage* img, const char* ns, const char* name) -> Il2CppClass* {
+        const char* iname = reinterpret_cast<const FakeImage*>(img)->name;
+        for (FakeClass* c : g_all_classes)
+            if (std::strcmp(c->image_name, iname) == 0 && std::strcmp(c->ns, ns) == 0 &&
+                std::strcmp(c->name, name) == 0)
+                return as_il2cpp(c);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->name : ""; };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->ns : ""; };
+    il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+        return t ? as_il2cpp(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_image = [](Il2CppClass* k) -> const Il2CppImage* {
+        if (!k) return nullptr;
+        const char* n = as_fake(k)->image_name;
+        if (std::strcmp(n, g_unity_img.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_unity_img);
+        if (std::strcmp(n, g_mscorlib_img.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_mscorlib_img);
+        return reinterpret_cast<const Il2CppImage*>(&g_game_img);
+    };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+        return fake_is_subclass(as_fake(k), as_fake(base));
+    };
+    il2cpp::il2cpp_class_instance_size = [](Il2CppClass* k) -> int32_t {
+        return k ? as_fake(k)->instance_size : 16;
+    };
+    il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->methods.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<const MethodInfo*>(&as_fake(k)->methods[i]);
+    };
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+        if (!k) return nullptr;
+        for (FakeMethod& m : as_fake(k)->methods)
+            if (std::strcmp(m.name, name) == 0 && (argc < 0 || int(m.params.size()) == argc))
+                return reinterpret_cast<const MethodInfo*>(&m);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_fields = [](Il2CppClass* k, void** iter) -> FieldInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->fields.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<FieldInfo*>(&as_fake(k)->fields[i]);
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if (!k) return nullptr;
+        for (FakeField& f : as_fake(k)->fields)
+            if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
+        return nullptr;
+    };
+    il2cpp::il2cpp_field_get_name = [](FieldInfo* f) -> const char* { return f ? as_field(f)->name : ""; };
+    il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t { return f ? as_field(f)->offset : 0; };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo*) -> int { return 0; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo*) -> const Il2CppType* { return nullptr; };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+        return t ? reinterpret_cast<const FakeType*>(t)->type_enum : IL2CPP_TYPE_CLASS;
+    };
+    il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) -> bool {
+        return t && reinterpret_cast<const FakeType*>(t)->byref;
+    };
+    il2cpp::il2cpp_type_get_name = [](const Il2CppType*) -> char* {
+        char* s = static_cast<char*>(std::malloc(2));
+        s[0] = '?';
+        s[1] = 0;
+        return s;
+    };
+    il2cpp::il2cpp_free = [](void* p) { std::free(p); };
+    il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* { return m ? as_method(m)->name : ""; };
+    il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
+        return m ? as_il2cpp(as_method(m)->owner) : nullptr;
+    };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+        return m ? uint32_t(as_method(m)->params.size()) : 0;
+    };
+    il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t i) -> const Il2CppType* {
+        return reinterpret_cast<const Il2CppType*>(as_method(m)->params[i]);
+    };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+    il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
+        const size_t sz = (k && as_fake(k)->instance_size > 0) ? size_t(as_fake(k)->instance_size) : 64;
+        void* o = std::calloc(1, sz);
+        g_object_class[o] = const_cast<FakeClass*>(as_fake(k));
+        return static_cast<Il2CppObject*>(o);
+    };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+        auto it = g_object_class.find(o);
+        return it == g_object_class.end() ? nullptr : as_il2cpp(it->second);
+    };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t sz) -> void* { return std::calloc(1, sz); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** target, void* value) { *target = value; };
+    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* {
+        g_gc_handles.push_back(obj);
+        return reinterpret_cast<void*>(g_gc_handles.size());
+    };
+    il2cpp::il2cpp_gchandle_free = [](void* h) {
+        const size_t idx = reinterpret_cast<size_t>(h);
+        if (idx > 0 && idx <= g_gc_handles.size()) g_gc_handles[idx - 1] = nullptr;
+    };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args,
+                                       Il2CppException** exc) -> Il2CppObject* {
+        if (exc) *exc = nullptr;
+        const FakeMethod* fm = as_method(m);
+        return (fm && fm->impl) ? fm->impl(obj, args) : nullptr;
+    };
+
+    expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
+}
+
+}  // namespace
+
+int main() {
+    _putenv_s("RADICAL_FIXED_DT", "1");
+    _putenv_s("RADICAL_AUDIO", "null");
+    _putenv_s("RADICAL_WINDOW", "hidden");
+
+    install_fake_runtime();
+
+    radical::test::TempDir tmp("tick_dispatch_test");
+    const std::vector<uint8_t> empty_sf = build_empty_v22_serialized_file();
+    expect(write_bytes((tmp.path() / "globalgamemanagers").string(), empty_sf), "wrote synthetic globalgamemanagers");
+    expect(write_bytes((tmp.path() / "level0").string(), empty_sf), "wrote synthetic level0");
+    expect(assets::open(tmp.string(), ""), "assets::open opens synthetic empty scene");
+
+    player::set_scene_loaded_observer_for_test(on_scene_loaded);
+    player::Options opts;
+    opts.frames = kFrames;
+    opts.data_dir = tmp.string();
+    opts.work_dir = tmp.string();
+    opts.sandbox_dir = tmp.string();
+    opts.report_path = (tmp.path() / "icall-report.txt").string();
+    const int rc = player::run(opts);
+    player::set_scene_loaded_observer_for_test(nullptr);
+    expect_eq(rc, 0, "player::run completed 8 deterministic frames");
+
+    // 1. Disable -> compact -> re-enable keeping order (both no-OnEnable fast path and with-OnEnable slow path).
+    expect_eq(join(filter_prefix(g_update_log[0], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
+              "frame 0 no-OnEnable Update order");
+    expect_eq(join(filter_prefix(g_update_log[1], "NoEn")), std::string("NoEnA,NoEnC"),
+              "frame 1 disabled no-OnEnable skipped");
+    expect_eq(join(filter_prefix(g_update_log[2], "NoEn")), std::string("NoEnA,NoEnC"),
+              "frame 2 disabled no-OnEnable stays compacted out");
+    expect_eq(join(filter_prefix(g_update_log[3], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
+              "frame 3 re-enabled no-OnEnable (fast path) resumes Update in original order");
+    expect_eq(join(filter_prefix(g_fixed_log[4], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
+              "frame 4 re-enabled no-OnEnable resumes FixedUpdate in original order");
+    expect_eq(join(filter_prefix(g_late_log[3], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
+              "frame 3 re-enabled no-OnEnable resumes LateUpdate in original order");
+
+    expect_eq(join(filter_prefix(g_update_log[0], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
+              "frame 0 with-OnEnable Update order");
+    expect_eq(join(filter_prefix(g_update_log[2], "WithEn")), std::string("WithEnA,WithEnC"),
+              "frame 2 disabled with-OnEnable compacted out");
+    expect_eq(join(filter_prefix(g_update_log[3], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
+              "frame 3 re-enabled with-OnEnable resumes Update in original order");
+    expect_eq(join(filter_prefix(g_late_log[3], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
+              "frame 3 re-enabled with-OnEnable resumes LateUpdate in original order");
+    expect_eq(g_on_enable_calls, 4, "OnEnable fired 3 times at boot + 1 time on re-enable");
+
+    // 2. Out-of-order add getting sorted (OooEarly has lower instance_id than OooLate, enabled on frame 1).
+    expect_eq(join(filter_prefix(g_update_log[0], "Ooo")), std::string("OooLate"),
+              "frame 0 only OooLate runs before OooEarly is enabled");
+    // OooEarly is enabled in frame 1 FixedUpdate -> starts on frame 2 (after pending starts) -> sorted before OooLate!
+    expect_eq(join(filter_prefix(g_update_log[2], "Ooo")), std::string("OooEarly,OooLate"),
+              "frame 2 out-of-order add OooEarly sorts before OooLate in Update");
+    expect_eq(join(filter_prefix(g_fixed_log[2], "Ooo")), std::string("OooEarly,OooLate"),
+              "frame 2 out-of-order add OooEarly sorts before OooLate in FixedUpdate");
+    expect_eq(join(filter_prefix(g_late_log[2], "Ooo")), std::string("OooEarly,OooLate"),
+              "frame 2 out-of-order add OooEarly sorts before OooLate in LateUpdate");
+
+    // 3. Destroy (deferred + immediate) then flush pruning with no dangling pointers across subsequent frames.
+    expect_eq(join(filter_prefix(g_update_log[0], "Dest")), std::string("DestLive,DestDeferred,DestImmediate"),
+              "frame 0 all 3 destroy-test scripts tick");
+    expect_eq(join(filter_prefix(g_update_log[1], "Dest")), std::string("DestLive,DestDeferred"),
+              "frame 1 DestroyImmediate skipped immediately while deferred Destroy finishes current frame");
+    expect_eq(join(filter_prefix(g_update_log[2], "Dest")), std::string("DestLive"),
+              "frame 2 deferred Destroy pruned after end-of-frame flush");
+    expect_eq(join(filter_prefix(g_update_log[5], "Dest")), std::string("DestLive"),
+              "frame 5 only DestLive remains after flush and compaction with no dangling pointers");
+
+    // 4. List change during running Update dispatch (frame 4).
+    // On frame 4: MutDriver disables MutDisable, destroys MutDestroy immediately, re-enables MutReEnable, and spawns MutSpawned.
+    // MutDisable and MutDestroy must NOT run on frame 4; MutSurvivor must still run on frame 4!
+    expect_eq(join(filter_prefix(g_update_log[4], "Mut")), std::string("MutDriver,MutSurvivor"),
+              "frame 4 mid-Update disable/destroy skips targets while remaining live script still ticks");
+    // On frame 5: MutReEnable (lower id) + MutDriver + MutSurvivor + MutSpawned (higher id) tick in sorted order!
+    expect_eq(join(filter_prefix(g_update_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in Update");
+    expect_eq(join(filter_prefix(g_fixed_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in FixedUpdate");
+    expect_eq(join(filter_prefix(g_late_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in LateUpdate");
+
+    return radical::test::summary("tick_dispatch");
+}

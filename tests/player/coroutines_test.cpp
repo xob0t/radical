@@ -373,10 +373,8 @@ MonoBehaviour* attach_worker(GameObject* go, bool enabled = true) {
 void on_scene_loaded(int32_t) {
     g_driver_go = make_go("Driver");
     MonoBehaviour* drv = player::create_script(g_driver_go, as_il2cpp(&g_driver_script));
-    drv->did_awake = true;
-    drv->enabled = true;
-    drv->enabled_active = true;
-    drv->did_start = true;
+    drv->enabled = false;
+    player::set_behaviour_enabled(drv, true);
 
     g_main_go = make_go("Main");
     g_owner_a = attach_worker(g_main_go);
