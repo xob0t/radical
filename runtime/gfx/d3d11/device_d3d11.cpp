@@ -383,7 +383,8 @@ private:
     std::unordered_map<uint32_t, ID3D11SamplerState*> samplers_;
     struct CB {
         ID3D11Buffer* buf = nullptr;
-        size_t size = 0;
+        size_t size = 0;        // allocated D3D11 buffer byte width (high-water mark)
+        size_t valid_size = 0;  // 16-byte-aligned byte count valid in both buf and shadow
         std::vector<uint8_t> shadow;
         bool bound = false;
     };
@@ -992,13 +993,13 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(dev_->CreateBuffer(&bd, nullptr, &cb.buf))) return;
         cb.size = want;
-        cb.shadow.clear();
+        cb.valid_size = 0;
         cb.bound = false;
         rebind = true;
     }
-    if (!rebind && cb.shadow.size() == cb.size && std::memcmp(cb.shadow.data(), data, size) == 0) {
+    if (!rebind && cb.valid_size >= want && std::memcmp(cb.shadow.data(), data, size) == 0) {
         bool tail_zero = true;
-        for (size_t i = size; i < cb.size; i++) {
+        for (size_t i = size; i < want; i++) {
             if (cb.shadow[i] != 0) {
                 tail_zero = false;
                 break;
@@ -1006,16 +1007,17 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
         }
         if (tail_zero) return;
     }
-    cb.shadow.resize(cb.size);
+    if (cb.shadow.size() < want) cb.shadow.resize(want);
     std::memcpy(cb.shadow.data(), data, size);
-    if (cb.size > size) std::memset(cb.shadow.data() + size, 0, cb.size - size);
+    if (want > size) std::memset(cb.shadow.data() + size, 0, want - size);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-        cb.shadow.clear();  // the buffer wasn't written: don't let the next identical write skip it
+        cb.valid_size = 0;  // the buffer wasn't written: don't let the next identical write skip it
         return;
     }
-    std::memcpy(m.pData, cb.shadow.data(), cb.size);
+    std::memcpy(m.pData, cb.shadow.data(), want);
     ctx_->Unmap(cb.buf, 0);
+    cb.valid_size = want;
     counters().cb_uploads++;
     if (rebind) {
         if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);

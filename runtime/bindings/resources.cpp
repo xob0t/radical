@@ -42,37 +42,74 @@ Il2CppClass* class_of_object(Object* o) {
 
 // Generation-cached index of MonoBehaviour / Placeholder objects grouped by Il2CppClass*, so FindObjectsByType
 // checks managed::is_subclass once per distinct class (~100) instead of once per object (tens of thousands).
+// When the class generation just changed since the previous call (e.g. a game spawning/destroying scripts every
+// frame), fall back to a linear scan over the objects_of_class_raw(class_id) snapshot with a 64-entry direct-mapped
+// stack class cache instead of rebuilding the whole by_class hash map and per-class vectors only to discard them on
+// the next frame; once the generation stays stable across two calls, build the grouped index so repeated lookups are
+// O(distinct classes + matches).
 struct ClassGroupCache {
     ClassID class_id;
     std::mutex mutex;
-    uint64_t generation = ~uint64_t(0);
+    uint64_t cached_gen = ~uint64_t(0);
+    uint64_t last_seen_gen = ~uint64_t(0);
     std::unordered_map<Il2CppClass*, std::vector<Object*>> by_class;
     std::vector<Object*> untyped;
 
     explicit ClassGroupCache(ClassID id) : class_id(id) {}
 
     void collect(Il2CppClass* k, std::vector<Object*>& out) {
-        std::lock_guard<std::mutex> lock(mutex);
         const uint64_t gen = class_generation(class_id);
-        if (generation != gen) {
-            by_class.clear();
-            untyped.clear();
-            const ObjectSnapshot snap = objects_of_class_raw(class_id);
-            for (Object* o : snap) {
-                Il2CppClass* c = o->managed_class.load(std::memory_order_acquire);
-                if (c) by_class[c].push_back(o);
-                else untyped.push_back(o);
+        bool use_linear = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (cached_gen != gen) {
+                if (!by_class.empty()) by_class.clear();
+                if (!untyped.empty()) untyped.clear();
+                cached_gen = ~uint64_t(0);
+                if (last_seen_gen != gen) {
+                    last_seen_gen = gen;
+                    use_linear = true;
+                } else {
+                    const ObjectSnapshot snap = objects_of_class_raw(class_id);
+                    for (Object* o : snap) {
+                        Il2CppClass* c = o->managed_class.load(std::memory_order_acquire);
+                        if (c) by_class[c].push_back(o);
+                        else untyped.push_back(o);
+                    }
+                    cached_gen = gen;
+                }
             }
-            generation = gen;
+            if (!use_linear) {
+                for (const auto& [cls, objs] : by_class) {
+                    if (!managed::is_subclass(cls, k)) continue;
+                    for (Object* o : objs)
+                        if (!o->is_destroyed()) out.push_back(o);
+                }
+                for (Object* o : untyped) {
+                    if (o->is_destroyed()) continue;
+                    if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
+                }
+                return;
+            }
         }
-        for (const auto& [cls, objs] : by_class) {
-            if (!managed::is_subclass(cls, k)) continue;
-            for (Object* o : objs)
-                if (!o->is_destroyed()) out.push_back(o);
-        }
-        for (Object* o : untyped) {
-            if (o->is_destroyed()) continue;
-            if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
+        const ObjectSnapshot snap = objects_of_class_raw(class_id);
+        struct SeenClass {
+            Il2CppClass* cls = nullptr;
+            bool match = false;
+        };
+        SeenClass seen[64];
+        for (Object* o : snap) {
+            Il2CppClass* c = class_of_object(o);
+            if (!c) continue;
+            const size_t slot = (reinterpret_cast<uintptr_t>(c) >> 4) & 63u;
+            bool match;
+            if (seen[slot].cls == c) {
+                match = seen[slot].match;
+            } else {
+                match = managed::is_subclass(c, k);
+                seen[slot] = {c, match};
+            }
+            if (match) out.push_back(o);
         }
     }
 };
@@ -125,6 +162,14 @@ std::vector<Object*> find_objects_of_type(Il2CppClass* k) {
     std::sort(out.begin(), out.end(), [](const Object* a, const Object* b) { return a->slot < b->slot; });
     return out;
 }
+
+}  // namespace
+
+namespace radical::bindings {
+std::vector<Object*> find_objects_of_type_for_test(Il2CppClass* k) { return find_objects_of_type(k); }
+}  // namespace radical::bindings
+
+namespace {
 
 std::string normalize_resource_path(std::string p) {
     for (char& c : p)

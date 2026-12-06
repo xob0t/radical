@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "render/matrix.h"
 #include "render/objects.h"
 #include "gfx/device.h"
 #include "serialize/value.h"
@@ -269,6 +270,18 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp =
 // size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).
 void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptive, float threshold,
                       std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<uint16_t>& idx);
+
+// CPU-transform dynamic batching helpers for consecutive plain SpriteRenderers sharing material, textures, and
+// unmasked stencil state under axis-aligned transforms.
+struct SpriteBatchKey {
+    Material* mat = nullptr;
+    Texture* main_tex = nullptr;
+    Texture* alpha_tex = nullptr;
+    bool ok = false;
+};
+SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world);
+bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std::vector<Vector3>& out_pos,
+                            std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx);
 
 // Reference cleanup hooks called when a Texture, Material, Mesh, or Sprite is retired.
 void forget_texture_in_sprites(const Texture* t);

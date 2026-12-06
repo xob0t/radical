@@ -260,6 +260,8 @@ if(WIN32)
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
+  # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
+  radical_add_test(sprite_batch SOURCES tests/render/sprite_batch_test.cpp RUNTIME)
   # Scene renderer sorting (opaque/transparent, sortingLayer, sortingOrder, sortingFudge, creation tie-breaker) and SpriteMask interaction.
   radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
@@ -267,6 +269,8 @@ if(WIN32)
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Coroutines (WaitForSeconds/FixedUpdate/EndOfFrame, StopCoroutine) and Invoke scheduling/teardown.
   radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
+  # Active-started tick dispatch lists (FixedUpdate/Update/LateUpdate): re-enable order, out-of-order sort, destroy prune, mid-dispatch mutation.
+  radical_add_test(tick_dispatch SOURCES tests/player/tick_dispatch_test.cpp RUNTIME BUILD_DIR)
   # Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks.
   radical_add_test(instantiate SOURCES tests/player/instantiate_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
