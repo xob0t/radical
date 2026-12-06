@@ -115,6 +115,40 @@ int main() {
         delete c_t;
         delete p_t;
         delete c_go;
+
+        // Direct delete of a Transform whose child is an orphan Transform (no GameObject) with a grandchild.
+        auto* root_go = new_game_object();
+        auto* orphan_t = new Transform();
+        auto* grand_go = new_game_object();
+        orphan_t->set_parent(root_go->transform(), false);
+        grand_go->transform()->set_parent(orphan_t, false);
+        expect(!grand_go->active_in_hierarchy(), "cache: grandchild under orphan Transform is inactive");
+        delete root_go->transform();
+        expect(!grand_go->active_in_hierarchy(), "cache: deleting root Transform keeps grandchild under orphan inactive");
+        delete orphan_t;
+        expect(grand_go->active_in_hierarchy(), "cache: deleting orphan Transform reactivates detached grandchild");
+        delete root_go;
+        delete grand_go->transform();
+        delete grand_go;
+
+        // Deep hierarchy (2000 nodes) propagates active_in_hierarchy iteratively without stack overflow.
+        std::vector<GameObject*> chain;
+        chain.reserve(2000);
+        Transform* prev = nullptr;
+        for (int i = 0; i < 2000; i++) {
+            GameObject* node = new_game_object(prev);
+            chain.push_back(node);
+            prev = node->transform();
+        }
+        chain[0]->set_active_self(false);
+        expect(!chain.back()->active_in_hierarchy(), "cache: deep chain deactivates leaf iteratively");
+        chain[0]->set_active_self(true);
+        expect(chain.back()->active_in_hierarchy(), "cache: deep chain reactivates leaf iteratively");
+        for (int i = 1999; i >= 0; i--) {
+            retire_object(chain[size_t(i)]->transform());
+            retire_object(chain[size_t(i)]);
+        }
+        flush_graveyard();
     }
 
     // GetComponent(s)InChildren's active rule. The searched class is a stand-in: a component matches when its managed

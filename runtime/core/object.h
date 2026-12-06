@@ -498,7 +498,8 @@ public:
     void refresh_active_in_hierarchy(bool force_children = false);
 
     Transform* transform() const;
-    void add_component(Component* c);
+    void add_component(Component* c, bool refresh_active = true);
+    void apply_active_in_hierarchy(bool v) { active_in_hierarchy_ = v; }
 
 private:
     void unlink_game_object();
