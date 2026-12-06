@@ -20,9 +20,10 @@ gfx::Device* device();
 // What the player does at the points of a camera's rendering where Unity sends messages.
 // The renderer calls them in Unity's order; the player owns message dispatch.
 struct CameraHooks {
-    std::function<void(Camera*)> pre_render;     // OnPreRender, to scripts on the camera
+    std::function<void(Camera*)> pre_cull;       // Camera.onPreCull + OnPreCull, to scripts on the camera
+    std::function<void(Camera*)> pre_render;     // Camera.onPreRender + OnPreRender, to scripts on the camera
     std::function<void(Camera*)> render_object;  // OnRenderObject, to every script
-    std::function<void(Camera*)> post_render;    // OnPostRender, to scripts on the camera
+    std::function<void(Camera*)> post_render;    // Camera.onPostRender + OnPostRender, to scripts on the camera
     // OnRenderImage chain of the camera's scripts: how many there are, and run number i with
     // (source, destination); destination null means the screen.
     std::function<int(Camera*)> image_effect_count;

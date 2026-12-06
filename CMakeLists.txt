@@ -271,6 +271,8 @@ if(WIN32)
   radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
   # Active-started tick dispatch lists (FixedUpdate/Update/LateUpdate): re-enable order, out-of-order sort, destroy prune, mid-dispatch mutation.
   radical_add_test(tick_dispatch SOURCES tests/player/tick_dispatch_test.cpp RUNTIME BUILD_DIR)
+  # Camera.onPreCull/onPreRender/onPostRender static delegates (IL2CPP and dn2cpp), null short-circuit, caching, and mid-dispatch destruction.
+  radical_add_test(camera_events SOURCES tests/player/camera_events_test.cpp RUNTIME BUILD_DIR)
   # Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks.
   radical_add_test(instantiate SOURCES tests/player/instantiate_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
