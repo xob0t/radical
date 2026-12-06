@@ -47,6 +47,9 @@ public:
     // Opens globalgamemanagers, sharedassets*.assets for every scene in BuildSettings, resources.assets,
     // and all of their externals, without eagerly opening level* scene files. Idempotent.
     size_t discover_shared();
+    // Drops a file's parsed object table and evicts any decoded cache entries keyed into it.
+    // Call only after all ObjectHandles into f have been released (e.g. after load_scene() ends).
+    void release_object_table(SerializedFile* f);
     const std::vector<SerializedFile*>& files() const { return order_; }
     const std::string& data_dir() const { return data_dir_; }
     IFileSystem& file_system() { return fs_; }

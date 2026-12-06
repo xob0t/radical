@@ -563,6 +563,51 @@ void run_unit_tests() {
         const size_t n2 = db.discover();
         expect(n2 == 7 && has_file(db, "level1"), "discover: opens remaining level* files");
     }
+
+    // 6. Releasing a level file's object table reclaims index memory + evicts its cache entries, and reloads cleanly.
+    {
+        std::vector<uint8_t> bs_payload;
+        push_le32(bs_payload, 1);
+        push_unity_str(bs_payload, "Assets/Scene0.unity");
+        const auto lvl_file = build_ggm({{141, bs_payload}});
+
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", lvl_file);
+        fs.add("data/level0", lvl_file);
+
+        AssetDatabase db(fs, "data", "schemas");
+        SerializedFile* ggm = db.file("globalgamemanagers");
+        SerializedFile* lvl0 = db.file("level0");
+        expect(ggm && lvl0 && lvl0->objects().size() == 1, "release_object_table: level0 opens with 1 object");
+
+        const int64_t pid = lvl0->objects()[0].path_id;
+        const auto* ggm_bs = db.get<unity::BuildSettings>(ObjectHandle{ggm, &ggm->objects()[0]});
+        const auto* lvl_bs = db.get<unity::BuildSettings>(ObjectHandle{lvl0, &lvl0->objects()[0]});
+        expect(ggm_bs && lvl_bs && lvl_bs->scenes.size() == 1 && lvl_bs->scenes[0] == "Assets/Scene0.unity",
+               "release_object_table: cached decode works before release");
+        expect(lvl0->memory_stats().index.requested > 0, "release_object_table: non-zero index memory before release");
+        const size_t cache_before = db.memory_stats().cached_objects;
+
+        db.release_object_table(lvl0);
+        expect(lvl0->object_table_released() && lvl0->objects().empty(),
+               "release_object_table: clears objects vector and marks released");
+        expect(lvl0->memory_stats().index.requested == 0, "release_object_table: index memory drops to 0");
+        expect(db.memory_stats().cached_objects + 1 == cache_before,
+               "release_object_table: evicts level0 cache entry while keeping ggm entry");
+        expect(db.get<unity::BuildSettings>(ObjectHandle{ggm, &ggm->objects()[0]}) == ggm_bs,
+               "release_object_table: ggm cache entry remains intact");
+
+        std::string err;
+        expect(lvl0->ensure_object_table(&err), "release_object_table: ensure_object_table reloads cleanly");
+        expect(!lvl0->object_table_released() && lvl0->objects().size() == 1,
+               "release_object_table: reloaded object count matches");
+        const ObjectInfo* reloaded = lvl0->find(pid);
+        expect(reloaded != nullptr, "release_object_table: find(path_id) succeeds after reload");
+        const auto* lvl_bs2 = reloaded ? db.get<unity::BuildSettings>(ObjectHandle{lvl0, reloaded}) : nullptr;
+        expect(lvl_bs2 && lvl_bs2->scenes.size() == 1 && lvl_bs2->scenes[0] == "Assets/Scene0.unity",
+               "release_object_table: decoded object matches after reload");
+    }
 }
 
 }  // namespace
