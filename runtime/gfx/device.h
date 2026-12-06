@@ -391,6 +391,8 @@ struct Counters {
     uint64_t copies = 0;           // copy_texture and copy_backbuffer calls
 };
 Counters& counters();
+// Thread-safe snapshot of counters() (identical to counters() when RADICAL_RENDER_THREAD=0).
+Counters counters_snapshot();
 
 // SystemInfo.graphicsUVStartsAtTop: texture v = 0 is the top row of a render target. True on every backend: Direct3D
 // 11 natively, and the GXM backend draws in the same convention (Radical's projections and the Vita's Cg programs
@@ -404,6 +406,11 @@ void set_window_size(int width, int height);
 void set_window_title(const char* title);
 // The device if it was created already; never creates it.
 Device* existing_device();
+// Dedicated render thread (RADICAL_RENDER_THREAD=0/1, on by default). When on, device() wraps the
+// backend in a double-buffered command stream executed on a NativeThread.
+bool render_thread_enabled();
+void flush_render_thread();
+void shutdown_render_thread();
 // For the probes: the next n create_texture calls fail as if the device had no memory for them
 // (every backend checks take_injected_texture_failure() first). 0 turns it off.
 void inject_texture_failures(int n);

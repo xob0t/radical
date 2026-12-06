@@ -23,6 +23,7 @@
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "gfx/device.h"
+#include "gfx/threaded_device.h"
 
 namespace radical::gfx {
 
@@ -1607,7 +1608,7 @@ Device* device() {
             delete d;
         }
     }
-    return g_device;
+    return wrap_device_for_render_thread(g_device);
 }
 
 void set_window_size(int width, int height) {
@@ -1616,7 +1617,7 @@ void set_window_size(int width, int height) {
     g_height = height;
 }
 
-Device* existing_device() { return g_device; }
+Device* existing_device() { return existing_wrapped_device(g_device); }
 
 void* native_window() { return g_device ? g_device->hwnd : nullptr; }
 

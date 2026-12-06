@@ -107,7 +107,7 @@ DrawFrame g_draw_last{};
 
 DrawFrame draw_totals() {
     const auto& r = render::render_counters();
-    const auto& g = gfx::counters();
+    const gfx::Counters g = gfx::counters_snapshot();
     return {r.draw_mesh, r.draw_mesh_now, g.draws, g.buffer_writes, g.buffer_write_bytes, r.batches, r.batched_draws};
 }
 
@@ -691,9 +691,9 @@ void log_memory(const char* when) {
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(render::texture_pack::resident_bytes())), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
          mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)), blobs.blobs,
          blobs.uploaded, mib(double(blobs.heap.cost)), gv.pages, gi.pages, mib(double(gv.capacity + gi.capacity)),
-         mib(double(ot_total.cost)), (long long)gfx::counters().buffers_live[0],
-         (long long)gfx::counters().buffers_live[1],
-         mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
+         mib(double(ot_total.cost)), (long long)gfx::counters_snapshot().buffers_live[0],
+         (long long)gfx::counters_snapshot().buffers_live[1],
+         mib(double(gfx::counters_snapshot().buffer_bytes_live[0] + gfx::counters_snapshot().buffer_bytes_live[1])));
 
     // Detailed subsystem breakdown (asset index, cached serialized structs/blobs, schemas, object tables, per-class).
     serialize::AssetDatabase::MemoryStats dbm;
@@ -773,9 +773,9 @@ void log_memory_light(const char* when) {
          "%.2f MiB; device buffers %lld vertex + %lld index, %.2f MiB",
          when, figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
          live_object_count(), mib(double(render::texture_pack::resident_bytes())), gv.pages, gi.pages,
-         mib(double(gv.capacity + gi.capacity)), (long long)gfx::counters().buffers_live[0],
-         (long long)gfx::counters().buffers_live[1],
-         mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
+         mib(double(gv.capacity + gi.capacity)), (long long)gfx::counters_snapshot().buffers_live[0],
+         (long long)gfx::counters_snapshot().buffers_live[1],
+         mib(double(gfx::counters_snapshot().buffer_bytes_live[0] + gfx::counters_snapshot().buffer_bytes_live[1])));
 }
 
 bool periodic_full_memory_log() {
