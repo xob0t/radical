@@ -1155,7 +1155,7 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 350544e..a431d91 100644
+index 350544e..c5da31f 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 @@ -1712,6 +1712,32 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
@@ -1284,7 +1284,64 @@ index 350544e..a431d91 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -13063,8 +13101,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -11950,15 +11988,49 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
+ // `new T[,]` of the shape, keeping the identity unique per (elem, rank).
+ const Dn2CppTypeInfo* dn2cpp_find_array_ti_rank(const Dn2CppTypeInfo* elem, int32_t rank, bool nonSz)
+ {
+-    for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
++    // Index static array rows once: dn2cpp_array_ti / Type.MakeArrayType call this on hot paths
++    // where scanning the whole type registry linearly takes milliseconds per frame.
++    struct ArrayTiKey
+     {
+-        const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
+-        if ((cand->flags & DN2CPP_TF_ARRAY) != 0 && cand->elementType == elem
+-            && cand->arrayRank == rank
+-            && (rank != 1 || dn2cpp_is_md_array(cand) == nonSz))
+-            return cand;
++        const Dn2CppTypeInfo* elem;
++        int32_t rank;
++        bool nonSz;
++        bool operator==(const ArrayTiKey& o) const { return elem == o.elem && rank == o.rank && nonSz == o.nonSz; }
++    };
++    struct ArrayTiKeyHash
++    {
++        size_t operator()(const ArrayTiKey& k) const
++        {
++            uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.elem)) >> 3;
++            h *= 11400714819323198485ull;
++            return static_cast<size_t>(h ^ (h >> 32)) ^ (static_cast<size_t>(k.rank) * 2654435761u)
++                ^ (k.nonSz ? 1u : 0u);
++        }
++    };
++    using ArrayMap = std::unordered_map<ArrayTiKey, const Dn2CppTypeInfo*, ArrayTiKeyHash>;
++    static std::atomic<const ArrayMap*> s_arrays{nullptr};
++    const ArrayMap* map = s_arrays.load(std::memory_order_acquire);
++    if (map == nullptr)
++    {
++        std::lock_guard<std::mutex> lk(dn2cpp_never_destroyed<std::mutex>());
++        map = s_arrays.load(std::memory_order_acquire);
++        if (map == nullptr)
++        {
++            auto* built = new ArrayMap;
++            for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
++            {
++                const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
++                if ((cand->flags & DN2CPP_TF_ARRAY) == 0)
++                    continue;
++                const bool candNonSz = (cand->arrayRank == 1) && dn2cpp_is_md_array(cand);
++                built->emplace(ArrayTiKey{cand->elementType, cand->arrayRank, candNonSz}, cand);
++            }
++            s_arrays.store(built, std::memory_order_release);
++            map = built;
++        }
+     }
+-    return nullptr;
++    auto it = map->find(ArrayTiKey{elem, rank, rank == 1 && nonSz});
++    return it == map->end() ? nullptr : it->second;
+ }
+ 
+ const Dn2CppTypeInfo* dn2cpp_find_array_ti(const Dn2CppTypeInfo* elem)
+@@ -13063,8 +13135,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind >= 1 && kind <= 3)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -1294,7 +1351,7 @@ index 350544e..a431d91 100644
  }
  
  void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
-@@ -13131,8 +13169,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
+@@ -13131,8 +13203,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
      // Any other value type (struct / IntPtr / decimal / …): exact type, bitwise.
      if (v->type != elem)
          dn2cpp_throw_array_store_mismatch();
@@ -1304,7 +1361,7 @@ index 350544e..a431d91 100644
  }
  
  // Box the element of `elem` stored at `src` (`elemSize` bytes) — the
-@@ -13375,7 +13413,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13375,7 +13447,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -1314,7 +1371,7 @@ index 350544e..a431d91 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13473,8 +13512,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13473,8 +13546,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              Dn2CppObject* b = dn2cpp_array_box_element(
                  se, sp + static_cast<size_t>(k) * s.stride, static_cast<int32_t>(s.stride), false);
              char* slot = dp + static_cast<size_t>(k) * d.stride;
@@ -1324,7 +1381,7 @@ index 350544e..a431d91 100644
          }
          return;
      }
-@@ -13505,6 +13544,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13505,6 +13578,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -1332,7 +1389,7 @@ index 350544e..a431d91 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13517,7 +13557,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13517,7 +13591,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  std::memcpy(slot, v + 1, d.stride);
              }
