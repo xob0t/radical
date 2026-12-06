@@ -9,6 +9,7 @@
 // m_CommonParameters, and are merged in here, the way Unity's loader does.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -130,6 +131,9 @@ struct VariantCache {
     std::mutex lock;
     uint64_t generation = 0;
     std::unordered_map<std::string, int> chosen;
+    // Lock-free fast path for the common case of a material with no local keywords.
+    std::atomic<uint64_t> empty_gen{~uint64_t(0)};
+    std::atomic<int> empty_choice{-2};
 };
 
 struct StageProgram {

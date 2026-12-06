@@ -55,6 +55,7 @@ struct PhaseSlot {
 };
 PhaseSlot g_phase_slots[kPhaseSlots] = {PhaseSlot("startup")};
 std::atomic<uint32_t> g_phase_active{0};
+std::atomic<uint64_t> g_phase_gen{0};
 std::mutex g_phase_write;
 std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
 
@@ -215,9 +216,9 @@ void set_game_module(uintptr_t base, uintptr_t size) {
     g_game_size = size;
 }
 
-void set_phase(const std::string& phase) { set_phase(phase.data(), phase.size()); }
+uint64_t set_phase(const std::string& phase) { return set_phase(phase.data(), phase.size()); }
 
-void set_phase(const char* phase, size_t size) {
+uint64_t set_phase(const char* phase, size_t size) {
     std::lock_guard<std::mutex> lock(g_phase_write);
     const uint32_t next = (g_phase_active.load(std::memory_order_relaxed) + 1) % kPhaseSlots;
     PhaseSlot& slot = g_phase_slots[next];
@@ -229,7 +230,10 @@ void set_phase(const char* phase, size_t size) {
     slot.text[n].store('\0', std::memory_order_relaxed);
     slot.seq.store(s + 2, std::memory_order_release);  // even: stable
     g_phase_active.store(next, std::memory_order_release);
+    return g_phase_gen.fetch_add(1, std::memory_order_release) + 1;
 }
+
+uint64_t phase_generation() { return g_phase_gen.load(std::memory_order_acquire); }
 
 void set_phase_read_hook_for_test(PhaseReadHookForTest hook) {
     g_phase_read_hook.store(hook, std::memory_order_release);
