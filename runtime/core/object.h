@@ -530,9 +530,23 @@ std::vector<T*> objects_of_class(ClassID id) {
     return out;
 }
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
+struct ObjectTableMemory {
+    HeapBytes slots;
+    HeapBytes live;
+    HeapBytes classes;
+    HeapBytes moved;
+    size_t moved_count = 0;
+    HeapBytes total() const {
+        HeapBytes h;
+        h.add(slots);
+        h.add(live);
+        h.add(classes);
+        h.add(moved);
+        return h;
+    }
+};
+ObjectTableMemory object_table_memory();
 HeapBytes object_table_bytes();
-// Heap bytes of a std::string's characters (none while they fit in the string itself).
-inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
 // Returns false without changing the object if another live object already owns instance_id.

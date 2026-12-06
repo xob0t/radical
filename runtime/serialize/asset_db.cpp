@@ -231,4 +231,45 @@ std::vector<ObjectHandle> AssetDatabase::find_resources_prefix(const std::string
     return out;
 }
 
+AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
+    MemoryStats m;
+    m.total_files = order_.size();
+    for (const SerializedFile* f : order_) {
+        auto fm = f->memory_stats();
+        m.file_index.add(fm.index);
+        m.file_types.add(fm.types);
+        m.file_read_caches.add(fm.read_cache);
+        if (fm.has_read_cache) m.read_cache_files++;
+        m.total_indexed_objects += fm.object_count;
+    }
+    m.schemas = schemas_.memory_bytes();
+
+    // std::map node: color + 3 pointers + key/value pair.
+    for (const auto& kv : programs_) {
+        m.programs.add(sizeof(int) + 3 * sizeof(void*) + sizeof(kv));
+        if (kv.second) m.programs.add(kv.second->memory_bytes());
+    }
+
+    m.cached_objects = cache_.size();
+    m.cached_structs.add(cache_.bucket_count() * sizeof(void*));
+    m.cached_structs.add_repeated(cache_.size(), sizeof(void*) + sizeof(std::pair<const ObjectInfo* const, Cached>));
+    for (const auto& kv : cache_) {
+        if (kv.second.ptr && kv.second.mem) {
+            const size_t before_raw = m.cached_raw_blobs.blocks;
+            kv.second.mem(kv.second.ptr, m.cached_structs, m.cached_raw_blobs);
+            if (m.cached_raw_blobs.blocks > before_raw) m.cached_raw_count++;
+        }
+    }
+
+    m.resource_index.add(resource_index_.bucket_count() * sizeof(void*));
+    for (const auto& kv : resource_index_) {
+        m.resource_index.add(sizeof(void*) + sizeof(size_t) +
+                             sizeof(std::pair<const std::string, std::vector<std::pair<SerializedFile*, unity::PPtr>>>));
+        m.resource_index.add(string_heap_bytes(kv.first));
+        m.resource_index.add(kv.second.capacity() * sizeof(std::pair<SerializedFile*, unity::PPtr>));
+    }
+    m.scratch.add(scratch_.capacity());
+    return m;
+}
+
 }  // namespace radical::serialize

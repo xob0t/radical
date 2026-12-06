@@ -33,4 +33,6 @@ int32_t execution_order(const MonoBehaviour* mb);
 // How reading the managed fields of a MonoBehaviour loaded from data went; null for others.
 const FieldReadResult* field_result(const Object* mb);
 
+void scene_metadata_memory(HeapBytes& field_results, HeapBytes& exec_order, size_t& field_result_count);
+
 }  // namespace radical::assets

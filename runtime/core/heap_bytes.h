@@ -2,8 +2,12 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 
 namespace radical {
+
+// Heap bytes of a std::string's characters (none while they fit in the string's inline SSO buffer).
+inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 
 struct HeapBytes {
     size_t requested = 0;  // bytes asked for
@@ -19,6 +23,12 @@ struct HeapBytes {
         requested += n;
         blocks++;
         cost += (n + 8 + 15) & ~size_t(15);
+    }
+    void add_repeated(size_t count, size_t n) {
+        if (!count || !n) return;
+        requested += count * n;
+        blocks += count;
+        cost += count * ((n + 8 + 15) & ~size_t(15));
     }
     void add(const HeapBytes& o) {
         requested += o.requested;

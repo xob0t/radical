@@ -875,4 +875,20 @@ void shutdown() {
     }
 }
 
+MemoryStats memory_stats() {
+    MemoryStats m;
+    if (g_clip_tables_alive) {
+        for (const auto& [clip, audio] : g_clips) {
+            if (audio && audio->ready()) {
+                m.clips_ready++;
+                m.in_memory_bytes += audio->memory_bytes();
+                m.read_ahead_bytes += audio->read_ahead_bytes();
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        m.fsb5_banks = g_fsb5_banks.size();
+    }
+    return m;
+}
+
 }  // namespace radical::audio

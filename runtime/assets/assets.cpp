@@ -439,4 +439,18 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     return engine_class(h.info->class_id);
 }
 
+TableMemoryStats table_memory_stats() {
+    TableMemoryStats m;
+    // g_cache: std::map<Key, Entry>
+    m.cache.add_repeated(g_cache.size(), sizeof(int) + 3 * sizeof(void*) + sizeof(std::pair<const Key, Entry>));
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        m.origin.add(g_origin.bucket_count() * sizeof(void*));
+        m.origin.add_repeated(g_origin.size(), sizeof(void*) + sizeof(std::pair<const Object* const, ser::ObjectHandle>));
+    }
+    m.loaded.add(g_loaded.capacity() * sizeof(Object*));
+    scene_metadata_memory(m.field_results, m.exec_order, m.field_result_count);
+    return m;
+}
+
 }  // namespace radical::assets

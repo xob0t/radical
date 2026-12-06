@@ -298,4 +298,45 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
     return l;
 }
 
+SerializedFile::MemoryStats SerializedFile::memory_stats() const {
+    MemoryStats m;
+    m.object_count = objects_.size();
+    m.index.add(objects_.capacity() * sizeof(ObjectInfo));
+    m.index.add(by_path_id_.bucket_count() * sizeof(void*));
+    m.index.add_repeated(by_path_id_.size(), sizeof(void*) + sizeof(std::pair<const int64_t, uint32_t>));
+
+    m.types.add(sizeof(SerializedFile));
+    m.types.add(string_heap_bytes(name_));
+    m.types.add(string_heap_bytes(unity_version_));
+    m.types.add(string_heap_bytes(user_info_));
+    auto add_types = [&](const std::vector<SerializedType>& tv) {
+        m.types.add(tv.capacity() * sizeof(SerializedType));
+        for (const auto& t : tv) {
+            if (t.tree) m.types.add(t.tree->memory_bytes());
+            m.types.add(t.dependencies.capacity() * sizeof(int32_t));
+            m.types.add(string_heap_bytes(t.class_name));
+            m.types.add(string_heap_bytes(t.name_space));
+            m.types.add(string_heap_bytes(t.assembly_name));
+        }
+    };
+    add_types(types_);
+    add_types(ref_types_);
+    m.types.add(scripts_.capacity() * sizeof(ScriptRef));
+    m.types.add(externals_.capacity() * sizeof(External));
+    for (const auto& e : externals_) {
+        m.types.add(string_heap_bytes(e.temp_empty));
+        m.types.add(string_heap_bytes(e.path));
+    }
+    m.types.add(layouts_.capacity() * sizeof(TypeLayout));
+    m.types.add(layouts_by_class_.bucket_count() * sizeof(void*));
+    m.types.add_repeated(layouts_by_class_.size(), sizeof(void*) + sizeof(std::pair<const int32_t, TypeLayout>));
+
+    std::lock_guard<std::mutex> lock(read_cache_mutex_);
+    if (read_cache_.capacity() > 0) {
+        m.has_read_cache = true;
+        m.read_cache.add(read_cache_.capacity());
+    }
+    return m;
+}
+
 }  // namespace radical::serialize

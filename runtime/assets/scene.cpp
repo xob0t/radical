@@ -369,4 +369,16 @@ void forget_scene_metadata(const Object* o) {
         g_execution_order.erase(static_cast<const MonoBehaviour*>(o));
 }
 
+void scene_metadata_memory(HeapBytes& field_results, HeapBytes& exec_order, size_t& field_result_count) {
+    field_result_count = g_field_results.size();
+    field_results.add(g_field_results.bucket_count() * sizeof(void*));
+    for (const auto& kv : g_field_results) {
+        field_results.add(sizeof(void*) + sizeof(std::pair<const Object* const, FieldReadResult>));
+        field_results.add(string_heap_bytes(kv.second.summary));
+        field_results.add(string_heap_bytes(kv.second.error));
+    }
+    exec_order.add(g_execution_order.bucket_count() * sizeof(void*));
+    exec_order.add_repeated(g_execution_order.size(), sizeof(void*) + sizeof(std::pair<const MonoBehaviour* const, int32_t>));
+}
+
 }  // namespace radical::assets

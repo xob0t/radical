@@ -106,6 +106,15 @@ public:
     const TypeLayout& layout(const ObjectInfo& obj) const;
     const TypeLayout& layout_for_type(int32_t type_index, int32_t class_id) const;
 
+    struct MemoryStats {
+        HeapBytes index;
+        HeapBytes types;
+        HeapBytes read_cache;
+        size_t object_count = 0;
+        bool has_read_cache = false;
+    };
+    MemoryStats memory_stats() const;
+
 private:
     SerializedFile() = default;
     bool parse(SchemaSet* schemas, std::string* error);

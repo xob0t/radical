@@ -875,19 +875,22 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
     return ObjectSnapshot(std::move(out), true);
 }
 
-HeapBytes object_table_bytes() {
+ObjectTableMemory object_table_memory() {
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    HeapBytes h;
-    h.add(g_slots.capacity() * sizeof(Object*));
-    h.add(g_free_slots.capacity() * sizeof(uint32_t));
-    h.add(g_live.slots.capacity() * sizeof(Object*));
-    for (auto& c : g_classes) h.add(c.second.capacity() * sizeof(Object*));
+    ObjectTableMemory m;
+    m.slots.add(g_slots.capacity() * sizeof(Object*));
+    m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
+    m.live.add(g_live.slots.capacity() * sizeof(Object*));
+    for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
     // libstdc++'s unordered_map: one node per entry (next pointer and the pair; the hash of an
     // int isn't cached) and one bucket array.
-    for (size_t i = 0; i < g_moved.size(); i++) h.add(sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
-    h.add(g_moved.bucket_count() * sizeof(void*));
-    return h;
+    m.moved_count = g_moved.size();
+    m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
+    m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    return m;
 }
+
+HeapBytes object_table_bytes() { return object_table_memory().total(); }
 
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
