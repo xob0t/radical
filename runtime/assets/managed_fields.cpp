@@ -69,26 +69,43 @@ void init_globals() {
     if (!g.serialize_field) RWARN("fields", "UnityEngine.SerializeField not in this build: only public fields are read");
 }
 
+struct SerializationCallbacks {
+    const MethodInfo* before_serialize = nullptr;
+    const MethodInfo* after_deserialize = nullptr;
+    const MethodInfo* default_ctor = nullptr;
+};
+
+const SerializationCallbacks& callbacks_of(Il2CppClass* klass) {
+    static std::unordered_map<Il2CppClass*, SerializationCallbacks> cache;
+    auto it = cache.find(klass);
+    if (it != cache.end()) return it->second;
+    SerializationCallbacks cb;
+    cb.default_ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
+    if (g.serialization_callback_receiver && managed::is_subclass(klass, g.serialization_callback_receiver)) {
+        for (Il2CppClass* k = klass; k && !cb.before_serialize; k = il2cpp::il2cpp_class_get_parent(k)) {
+            cb.before_serialize = il2cpp::il2cpp_class_get_method_from_name(
+                k, "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize", 0);
+            if (!cb.before_serialize) cb.before_serialize = il2cpp::il2cpp_class_get_method_from_name(k, "OnBeforeSerialize", 0);
+        }
+        for (Il2CppClass* k = klass; k && !cb.after_deserialize; k = il2cpp::il2cpp_class_get_parent(k)) {
+            cb.after_deserialize = il2cpp::il2cpp_class_get_method_from_name(
+                k, "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize", 0);
+            if (!cb.after_deserialize) cb.after_deserialize = il2cpp::il2cpp_class_get_method_from_name(k, "OnAfterDeserialize", 0);
+        }
+    }
+    return cache.emplace(klass, cb).first->second;
+}
+
 void call_before_serialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
     if (!obj || !klass || !g.serialization_callback_receiver) return;
-    if (!managed::is_subclass(klass, g.serialization_callback_receiver)) return;
-    const MethodInfo* m = nullptr;
-    for (Il2CppClass* k = klass; k && !m; k = il2cpp::il2cpp_class_get_parent(k)) {
-        m = il2cpp::il2cpp_class_get_method_from_name(k, "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize", 0);
-        if (!m) m = il2cpp::il2cpp_class_get_method_from_name(k, "OnBeforeSerialize", 0);
-    }
-    if (m) managed::invoke(m, obj, nullptr, (what + ".OnBeforeSerialize").c_str());
+    if (const MethodInfo* m = callbacks_of(klass).before_serialize)
+        managed::invoke(m, obj, nullptr, (what + ".OnBeforeSerialize").c_str());
 }
 
 void call_after_deserialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
     if (!obj || !klass || !g.serialization_callback_receiver) return;
-    if (!managed::is_subclass(klass, g.serialization_callback_receiver)) return;
-    const MethodInfo* m = nullptr;
-    for (Il2CppClass* k = klass; k && !m; k = il2cpp::il2cpp_class_get_parent(k)) {
-        m = il2cpp::il2cpp_class_get_method_from_name(k, "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize", 0);
-        if (!m) m = il2cpp::il2cpp_class_get_method_from_name(k, "OnAfterDeserialize", 0);
-    }
-    if (m) managed::invoke(m, obj, nullptr, (what + ".OnAfterDeserialize").c_str());
+    if (const MethodInfo* m = callbacks_of(klass).after_deserialize)
+        managed::invoke(m, obj, nullptr, (what + ".OnAfterDeserialize").c_str());
 }
 
 FieldInfo* find_field_hier(Il2CppClass* klass, const char* name) {
@@ -362,8 +379,8 @@ const std::vector<FieldPlan>& plan_of(Il2CppClass* klass) {
 
 class Reader {
 public:
-    Reader(const uint8_t* data, size_t size, ser::SerializedFile* file, const std::string& what)
-        : r_(data, size), file_(file), what_(what) {}
+    Reader(const uint8_t* data, size_t size, ser::SerializedFile* file, const std::string& what, bool build_summary)
+        : r_(data, size), file_(file), what_(what), build_summary_(build_summary) {}
 
     ser::ByteReader& r() { return r_; }
     std::string error;
@@ -373,51 +390,85 @@ public:
     // Reads the fields of `klass` into memory where field offsets are relative to `base`
     // (an object, or an unboxed struct minus the object header). `holder` owns the memory, for
     // write barriers.
-    bool read_fields(Il2CppClass* klass, uint8_t* base, Il2CppObject* holder, int depth, const std::string& path) {
-        for (const FieldPlan& f : plan_of(klass)) {
-            std::string fpath = path.empty() ? f.name : path + "." + f.name;
+    bool read_fields(Il2CppClass* klass, uint8_t* base, Il2CppObject* holder, int depth) {
+        const auto& plan = plan_of(klass);
+        for (const FieldPlan& f : plan) {
+            path_stack_.push_back({f.name, -1});
             std::string value;
-            if (!read_value(f.type, base + f.offset, holder, depth, fpath, depth == 0 ? &value : nullptr)) return false;
+            std::string* text_out = (depth == 0 && build_summary_) ? &value : nullptr;
+            bool ok = read_value(f.type, base + f.offset, holder, depth, text_out);
+            if (!ok) {
+                path_stack_.pop_back();
+                return false;
+            }
             r_.align(4);
-            if (!r_.ok()) return fail(fpath, "ran past the end of the data");
+            if (!r_.ok()) {
+                bool res = fail("ran past the end of the data");
+                path_stack_.pop_back();
+                return res;
+            }
             if (depth == 0) {
                 top_fields++;
-                if (!summary.empty()) summary += "; ";
-                summary += fpath + "=" + value;
+                if (build_summary_) {
+                    if (!summary.empty()) summary += "; ";
+                    summary += f.name;
+                    summary += "=";
+                    summary += value;
+                }
             }
+            path_stack_.pop_back();
         }
         return true;
     }
 
 private:
-    bool fail(const std::string& path, const std::string& why) {
+    struct PathSeg {
+        const char* field = nullptr;
+        int32_t index = -1;
+    };
+
+    std::string format_path() const {
+        std::string out;
+        for (const PathSeg& seg : path_stack_) {
+            if (seg.field) {
+                if (!out.empty()) out += '.';
+                out += seg.field;
+            } else {
+                out += '[';
+                out += std::to_string(seg.index);
+                out += ']';
+            }
+        }
+        return out;
+    }
+
+    bool fail(const std::string& why, const char* suffix = nullptr) {
         if (error.empty()) {
             char at[64];
             std::snprintf(at, sizeof at, " (at byte %llu of %llu)", (unsigned long long)r_.pos(), (unsigned long long)r_.size());
-            error = path + ": " + why + at;
+            error = format_path() + (suffix ? suffix : "") + ": " + why + at;
         }
         return false;
     }
 
     // Reads one value of type ti into `slot` (the field or element storage).
-    bool read_value(const TypeInfo& ti, uint8_t* slot, Il2CppObject* holder, int depth, const std::string& path,
-                    std::string* text) {
+    bool read_value(const TypeInfo& ti, uint8_t* slot, Il2CppObject* holder, int depth, std::string* text) {
         switch (ti.kind) {
             case Kind::Skip:
                 return true;
             case Kind::Unsupported:
-                return fail(path, "unsupported type " + (ti.why.empty() ? managed::class_full_name(ti.klass) : ti.why));
+                return fail("unsupported type " + (ti.why.empty() ? managed::class_full_name(ti.klass) : ti.why));
             case Kind::Primitive: {
                 uint8_t buf[8] = {0};
                 r_.bytes(buf, size_t(ti.size));
                 if (ti.is_bool) buf[0] = buf[0] ? 1 : 0;
                 std::memcpy(slot, buf, size_t(ti.size));
                 if (text) *text = describe_primitive(ti, buf);
-                return r_.ok() || fail(path, "ran past the end of the data");
+                return r_.ok() || fail("ran past the end of the data");
             }
             case Kind::String: {
                 std::string s;
-                if (!r_.aligned_string(s)) return fail(path, "bad string");
+                if (!r_.aligned_string(s)) return fail("bad string");
                 Il2CppString* str = il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
                 managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(str));
                 if (text) *text = "\"" + s + "\"";
@@ -427,13 +478,14 @@ private:
                 ser::unity::PPtr p;
                 p.file_id = r_.i32();
                 p.path_id = r_.i64();
-                if (!r_.ok()) return fail(path, "ran past the end of the data");
+                if (!r_.ok()) return fail("ran past the end of the data");
                 Il2CppObject* value = nullptr;
                 if (!p.null()) {
                     Object* o = load(file_, p);
                     value = managed(o);
                     if (value && !managed::is_subclass(il2cpp::il2cpp_object_get_class(value), ti.klass)) {
-                        RWARN("fields", "%s.%s: PPtr (%d, %lld) is a %s, not a %s: left null", what_.c_str(), path.c_str(),
+                        std::string fpath = format_path();
+                        RWARN("fields", "%s.%s: PPtr (%d, %lld) is a %s, not a %s: left null", what_.c_str(), fpath.c_str(),
                               p.file_id, (long long)p.path_id,
                               managed::class_full_name(il2cpp::il2cpp_object_get_class(value)).c_str(),
                               managed::class_full_name(ti.klass).c_str());
@@ -452,11 +504,11 @@ private:
             case Kind::PlainStruct: {
                 r_.bytes(slot, size_t(ti.size));
                 if (text) *text = managed::class_full_name(ti.klass) + "{...}";
-                return r_.ok() || fail(path, "ran past the end of the data");
+                return r_.ok() || fail("ran past the end of the data");
             }
             case Kind::PropertyName: {
                 std::string s;
-                if (!r_.aligned_string(s)) return fail(path, "bad PropertyName string");
+                if (!r_.aligned_string(s)) return fail("bad PropertyName string");
                 const int32_t id = serialized_property_name_id(s);
                 std::memcpy(slot, &id, sizeof id);
                 if (text) *text = "PropertyName(" + s + ")";
@@ -465,25 +517,26 @@ private:
             case Kind::Struct: {
                 if (depth >= kMaxDepth) return true;
                 if (text) *text = managed::class_full_name(ti.klass) + "{...}";
-                return read_fields(ti.klass, slot - g.object_header, holder, depth + 1, path);
+                return read_fields(ti.klass, slot - g.object_header, holder, depth + 1);
             }
             case Kind::Class: {
                 if (depth >= kMaxDepth) return true;
                 Il2CppObject* obj = *reinterpret_cast<Il2CppObject**>(slot);
-                if (!obj) obj = construct(ti.klass, path);
-                if (!obj) return fail(path, "cannot create " + managed::class_full_name(ti.klass));
+                if (!obj) obj = construct(ti.klass);
+                if (!obj) return fail("cannot create " + managed::class_full_name(ti.klass));
                 managed::store_ref(holder, slot, obj);
                 if (text) *text = managed::class_full_name(ti.klass) + "{...}";
-                if (!read_fields(ti.klass, reinterpret_cast<uint8_t*>(obj), obj, depth + 1, path)) return false;
-                call_after_deserialize(obj, ti.klass, what_ + "." + path);
+                if (!read_fields(ti.klass, reinterpret_cast<uint8_t*>(obj), obj, depth + 1)) return false;
+                if (callbacks_of(ti.klass).after_deserialize)
+                    call_after_deserialize(obj, ti.klass, what_ + "." + format_path());
                 return true;
             }
             case Kind::RectOffset: {
                 int32_t vals[4] = {};
-                if (!r_.bytes(vals, sizeof vals)) return fail(path, "ran past the end of RectOffset");
+                if (!r_.bytes(vals, sizeof vals)) return fail("ran past the end of RectOffset");
                 Il2CppObject* ro = *reinterpret_cast<Il2CppObject**>(slot);
                 if (!ro) ro = il2cpp::il2cpp_object_new(ti.klass);
-                if (!ro) return fail(path, "cannot create UnityEngine.RectOffset");
+                if (!ro) return fail("cannot create UnityEngine.RectOffset");
                 if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
                     auto* rb = reinterpret_cast<uint8_t*>(ro);
                     size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
@@ -511,25 +564,25 @@ private:
             case Kind::AnimationCurve: {
                 int32_t count = r_.i32();
                 if (!r_.ok() || count < 0 || count > (1 << 20))
-                    return fail(path, "bad AnimationCurve key count " + std::to_string(count));
+                    return fail("bad AnimationCurve key count " + std::to_string(count));
                 // Unity 2018+ Keyframe: time, value, inSlope, outSlope (4 floats), weightedMode (int32),
                 // inWeight, outWeight (2 floats) = 28 bytes per keyframe.
                 const size_t key_bytes = size_t(count) * sizeof(NativeKeyframe);
                 if (r_.pos() + key_bytes + 12u > r_.size())
-                    return fail(path, "ran past the end of AnimationCurve");
+                    return fail("ran past the end of AnimationCurve");
                 std::vector<NativeKeyframe> keys(static_cast<size_t>(count));
                 if (count > 0 && !r_.bytes(keys.data(), key_bytes))
-                    return fail(path, "ran past the end of AnimationCurve");
+                    return fail("ran past the end of AnimationCurve");
                 const int32_t pre_inf = r_.i32();
                 const int32_t post_inf = r_.i32();
                 const int32_t rot_order = r_.i32();
-                if (!r_.ok()) return fail(path, "ran past the end of AnimationCurve");
+                if (!r_.ok()) return fail("ran past the end of AnimationCurve");
                 const int32_t pre_wrap = serialized_infinity_to_wrap_mode(pre_inf);
                 const int32_t post_wrap = serialized_infinity_to_wrap_mode(post_inf);
 
                 Il2CppObject* curve = *reinterpret_cast<Il2CppObject**>(slot);
                 if (!curve) curve = il2cpp::il2cpp_object_new(ti.klass);
-                if (!curve) return fail(path, "cannot create UnityEngine.AnimationCurve");
+                if (!curve) return fail("cannot create UnityEngine.AnimationCurve");
                 if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
                     auto* cb = reinterpret_cast<uint8_t*>(curve);
                     size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
@@ -563,19 +616,19 @@ private:
                 // Every serialized element takes at least a byte, except structs without
                 // serialized fields; the cap only guards the allocation against bad data.
                 if (!r_.ok() || count < 0 || count > (1 << 24))
-                    return fail(path, "bad element count " + std::to_string(count));
+                    return fail("bad element count " + std::to_string(count));
                 Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
-                if (!read_elements(ti.elem, arr, count, depth, path)) return false;
+                if (!read_elements(ti.elem, arr, count, depth)) return false;
                 r_.align(4);
                 if (ti.kind == Kind::Array) {
                     managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(arr));
                 } else {
                     Il2CppObject* list = *reinterpret_cast<Il2CppObject**>(slot);
-                    if (!list) list = construct(ti.klass, path);
-                    if (!list) return fail(path, "cannot create " + managed::class_full_name(ti.klass));
+                    if (!list) list = construct(ti.klass);
+                    if (!list) return fail("cannot create " + managed::class_full_name(ti.klass));
                     FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_items");
                     FieldInfo* size = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_size");
-                    if (!items || !size) return fail(path, "List<T> without _items/_size");
+                    if (!items || !size) return fail("List<T> without _items/_size");
                     uint8_t* lb = reinterpret_cast<uint8_t*>(list);
                     managed::store_ref(list, lb + il2cpp::il2cpp_field_get_offset(items),
                                        reinterpret_cast<Il2CppObject*>(arr));
@@ -591,31 +644,33 @@ private:
         return true;
     }
 
-    bool read_elements(Il2CppClass* elem, Il2CppArray* arr, int32_t count, int depth, const std::string& path) {
+    bool read_elements(Il2CppClass* elem, Il2CppArray* arr, int32_t count, int depth) {
         TypeInfo et = classify_class(elem, true);
         uint8_t* data = static_cast<uint8_t*>(managed::array_data(arr));
         int stride = il2cpp::il2cpp_class_array_element_size(elem);
         Il2CppObject* holder = reinterpret_cast<Il2CppObject*>(arr);
         if (et.kind == Kind::Primitive || et.kind == Kind::PlainStruct) {
             size_t bytes = size_t(count) * size_t(et.size);
-            if (stride != et.size) return fail(path, "element size mismatch");
-            if (!r_.bytes(data, bytes)) return fail(path + "[]", "ran past the end of the data");
+            if (stride != et.size) return fail("element size mismatch");
+            if (!r_.bytes(data, bytes)) return fail("ran past the end of the data", "[]");
             if (et.is_bool)
                 for (int32_t i = 0; i < count; i++) data[i] = data[i] ? 1 : 0;
             return true;
         }
         for (int32_t i = 0; i < count; i++) {
-            std::string ep = path + "[" + std::to_string(i) + "]";
-            if (!read_value(et, data + size_t(i) * size_t(stride), holder, depth, ep, nullptr)) return false;
+            path_stack_.push_back({nullptr, i});
+            bool ok = read_value(et, data + size_t(i) * size_t(stride), holder, depth, nullptr);
+            path_stack_.pop_back();
+            if (!ok) return false;
         }
         return true;
     }
 
-    Il2CppObject* construct(Il2CppClass* k, const std::string& path) {
+    Il2CppObject* construct(Il2CppClass* k) {
         Il2CppObject* obj = il2cpp::il2cpp_object_new(k);
         if (!obj) return nullptr;
-        if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(k, ".ctor", 0)) {
-            std::string w = what_ + "." + path + " .ctor";
+        if (const MethodInfo* ctor = callbacks_of(k).default_ctor) {
+            std::string w = what_ + "." + format_path() + " .ctor";
             managed::invoke(ctor, obj, nullptr, w.c_str());
         }
         return obj;
@@ -650,20 +705,22 @@ private:
 
     ser::ByteReader r_;
     ser::SerializedFile* file_;
-    std::string what_;
+    const std::string& what_;
+    bool build_summary_ = true;
+    std::vector<PathSeg> path_stack_;
 };
 
 }  // namespace
 
 FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const uint8_t* data, size_t size,
-                                    ser::SerializedFile* file, const std::string& what) {
+                                    ser::SerializedFile* file, const std::string& what, bool build_summary) {
     init_globals();
     FieldReadResult res;
-    Reader rd(data, size, file, what);
-    bool ok = rd.read_fields(klass, reinterpret_cast<uint8_t*>(obj), obj, 0, "");
+    Reader rd(data, size, file, what, build_summary);
+    bool ok = rd.read_fields(klass, reinterpret_cast<uint8_t*>(obj), obj, 0);
     res.consumed = rd.r().pos();
     res.fields = rd.top_fields;
-    res.summary = rd.summary;
+    res.summary = std::move(rd.summary);
     if (!ok) {
         res.error = rd.error;
         RWARN("fields", "%s: stopped: %s; later fields keep their constructor values", what.c_str(), res.error.c_str());
