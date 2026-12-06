@@ -238,14 +238,12 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage sta
     return out;
 }
 
+class D3D11Device;
+
 class D3DTexture : public Texture {
 public:
-    ~D3DTexture() override {
-        release(srv);
-        release(rtv);
-        release(dsv);
-        release(tex);
-    }
+    ~D3DTexture() override;
+    D3D11Device* owner = nullptr;
     ID3D11Texture2D* tex = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
@@ -319,6 +317,7 @@ public:
     bool copy_backbuffer(Texture* dst) override;
     bool grabs() const override { return true; }
     bool hdr_targets() const override { return true; }
+    void forget_texture(const D3DTexture* t);
 
     bool closed = false;
     HWND hwnd = nullptr;
@@ -366,6 +365,14 @@ private:
 };
 
 D3D11Device* g_device = nullptr;
+
+D3DTexture::~D3DTexture() {
+    if (owner && owner == g_device) owner->forget_texture(this);
+    release(srv);
+    release(rtv);
+    release(dsv);
+    release(tex);
+}
 bool g_tried = false;
 int g_width = 960, g_height = 544;
 std::string g_title = "Radical";
@@ -499,6 +506,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
 }
 
 D3D11Device::~D3D11Device() {
+    if (g_device == this) g_device = nullptr;
     for (auto& f : fences_) f.second->Release();
     for (ID3D11Query* q : spare_queries_) q->Release();
     for (auto& p : blend_states_) p.second->Release();
@@ -522,6 +530,7 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
     while (take_injected_texture_failure())
         if (!reclaim_memory(texture_memory_for(desc))) return nullptr;
     auto t = std::make_unique<D3DTexture>();
+    t->owner = this;
     t->desc = desc;
     DXGI_FORMAT fmt = dxgi_format(desc.format);
     if (fmt == DXGI_FORMAT_UNKNOWN || desc.width <= 0 || desc.height <= 0) return nullptr;
@@ -734,6 +743,35 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
         return nullptr;
     }
     return p;
+}
+
+void D3D11Device::forget_texture(const D3DTexture* t) {
+    if (!t) return;
+    bool cleared_rt = false;
+    if (color_ == t) {
+        color_ = nullptr;
+        targets_dirty_ = true;
+        cleared_rt = true;
+    }
+    if (depth_ == t) {
+        depth_ = nullptr;
+        targets_dirty_ = true;
+        cleared_rt = true;
+    }
+    if (cleared_rt && ctx_) {
+        ID3D11RenderTargetView* none_rtv = nullptr;
+        ctx_->OMSetRenderTargets(0, &none_rtv, nullptr);
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    for (int st = 0; st < 2; st++)
+        for (int slot = 0; slot < 16; slot++)
+            if (bound_[st][slot] == t) {
+                if (ctx_) {
+                    if (st == 0) ctx_->VSSetShaderResources(UINT(slot), 1, &none);
+                    else ctx_->PSSetShaderResources(UINT(slot), 1, &none);
+                }
+                bound_[st][slot] = nullptr;
+            }
 }
 
 void D3D11Device::set_render_target(Texture* color, Texture* depth) {

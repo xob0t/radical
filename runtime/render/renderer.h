@@ -80,6 +80,7 @@ Matrix4 transform_world_to_local(const Transform* t);
 
 RenderTexture* active_target();                 // RenderTexture.active
 void set_active_target(RenderTexture* rt);      // also sets the viewport to the whole target
+void unbind_render_target(RenderTexture* rt);   // unbinds if active or bound to the device
 Rect pixel_viewport();                          // the viewport, in Unity's pixel coordinates (origin bottom-left)
 bool set_pass(Material* m, int pass);           // Material.SetPass
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model);

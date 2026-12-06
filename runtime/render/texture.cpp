@@ -482,7 +482,7 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
 void RenderTexture::on_retire() {
     forget_temporary(this);
     forget_texture(this);
-    if (active_target() == this) set_active_target(nullptr);
+    unbind_render_target(this);
 }
 
 RenderTexture::~RenderTexture() {
@@ -490,28 +490,51 @@ RenderTexture::~RenderTexture() {
     if (!retired_) {
         forget_temporary(this);
         forget_texture(this);
-        if (active_target() == this) set_active_target(nullptr);
+        unbind_render_target(this);
     }
 }
 
-bool RenderTexture::create() {
+namespace {
+bool is_hdr_target_format(gfx::Format f) {
+    switch (f) {
+        case gfx::Format::R16F:
+        case gfx::Format::RG16F:
+        case gfx::Format::RGBA16F:
+        case gfx::Format::RG11B10F:
+        case gfx::Format::R32F:
+        case gfx::Format::RG32F:
+        case gfx::Format::RGBA32F:
+            return true;
+        default:
+            return false;
+    }
+}
+}  // namespace
+
+bool RenderTexture::create() { return create_on(device()); }
+
+bool RenderTexture::create_on(gfx::Device* dev) {
     released = false;
-    gfx::Device* dev = device();
     if (!dev || width <= 0 || height <= 0) return false;
     int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
     bool want_color = color_format != fmt::None;
     bool want_depth = depth_format != fmt::None;
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
-    if (cf == gfx::Format::RG11B10F) {
-        gfx::TextureDesc probe;
-        probe.width = width;
-        probe.height = height;
-        probe.format = cf;
-        probe.render_target = true;
-        if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA16F;  // sceGxm: no packed float
+    if (want_color && is_hdr_target_format(cf)) {
+        if (!dev->hdr_targets()) {
+            // Backends without HDR render targets (sceGxm): draw as RGBA8 without a format mismatch on later create().
+            cf = gfx::Format::RGBA8;
+        } else if (cf == gfx::Format::RG11B10F) {
+            gfx::TextureDesc probe;
+            probe.width = width;
+            probe.height = height;
+            probe.format = cf;
+            probe.render_target = true;
+            if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA16F;
+        }
     }
-    if (want_color && (!color || color->desc.width != width || color->desc.height != height || color->desc.format != cf ||
-                       color->desc.mips != levels)) {
+    if (want_color && (!color || color->desc.width != width || color->desc.height != height ||
+                       (color->desc.format != cf && created_color_format != cf) || color->desc.mips != levels)) {
         gfx::TextureDesc d;
         d.width = width;
         d.height = height;
@@ -519,8 +542,12 @@ bool RenderTexture::create() {
         d.format = cf;
         d.render_target = true;
         color = dev->create_texture(d, nullptr);
+        created_color_format = color ? cf : gfx::Format::Unknown;
     }
-    if (!want_color) color.reset();
+    if (!want_color) {
+        color.reset();
+        created_color_format = gfx::Format::Unknown;
+    }
     if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
         gfx::TextureDesc d;
         d.width = width;
@@ -534,13 +561,15 @@ bool RenderTexture::create() {
 }
 
 void RenderTexture::release() {
+    unbind_render_target(this);
     color.reset();
     depth.reset();
+    created_color_format = gfx::Format::Unknown;
+    released = false;
 }
 
 gfx::Texture* RenderTexture::gpu() {
-    released = false;  // a released texture that is used again is created again, as Unity's is
-    if (!created()) create();
+    if (released || !created()) create();
     return color.get();
 }
 
