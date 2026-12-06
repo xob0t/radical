@@ -6,10 +6,14 @@
 // - large reads bypass the cache without evicting cached small objects;
 // - a closing file's blocks are dropped;
 // - zero-length and out-of-range reads behave safely.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "serialize/block_cache.h"
@@ -279,7 +283,10 @@ void random_and_large() {
         size_t active_slots = 0;
         SerializedFile::shared_read_cache_memory(shared_bytes, active_slots);
         expect(active_slots >= 8 && active_slots <= 9, "the block cache holds blocks of the 8 files read (and this one)");
-        expect(shared_bytes.requested <= BlockCache::kBlock * 1024, "shared read cache memory stays within its 4 MiB");
+        const size_t expected_req = BlockCache::shared().arena_bytes() + BlockCache::shared().scratch_bytes();
+        expect(shared_bytes.requested == expected_req, "shared read cache memory accounts for arena plus scratch buffer");
+        expect(shared_bytes.requested <= BlockCache::kBlock * (BlockCache::kDefaultBlocks + BlockCache::kMaxRun),
+               "shared read cache memory stays within its arena + scratch bound");
     }
 
     const size_t held = BlockCache::shared().stats().blocks;
@@ -287,10 +294,10 @@ void random_and_large() {
     expect(BlockCache::shared().stats().blocks < held, "a closing file's blocks are dropped");
 }
 
-// A prefab's load: one object from each of three distant regions in turn, each region read in order. A single
-// window per file refilled for nearly every read; blocks read each region's bytes about once.
+// A prefab's load: one object from each of three distant regions in turn, each region read in order. Multi-stream
+// read-ahead doubles each region's run independently so 3 x 98 blocks take few reads in all.
 void interleaved_regions() {
-    const size_t kRegion = 300, kSize = 200, kGap = 1 << 20;
+    const size_t kRegion = 2000, kSize = 200, kGap = 1 << 20;  // 3 x 400 KiB = 3 x 98 blocks
     std::vector<uint64_t> offsets;
     std::vector<uint8_t> bytes = build_synthetic_file(3 * kRegion, kSize, 64, offsets, kRegion, kGap);
     size_t reads = 0, read_bytes = 0;
@@ -309,9 +316,137 @@ void interleaved_regions() {
             ok = ok && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[idx], kSize);
         }
     expect(ok, "interleaved reads return exact bytes");
-    const size_t data = 3 * kRegion * kSize;  // 176 KiB
-    expect(read_bytes <= 2 * data + 3 * BlockCache::kBlock, "interleaved regions read about their own bytes once");
-    expect(reads <= 3 * (kRegion * kSize / BlockCache::kBlock + 2), "and about one read per block");
+    const size_t data = 3 * kRegion * kSize;
+    expect(read_bytes <= data + 3 * BlockCache::kMaxRun * BlockCache::kBlock,
+           "interleaved regions read little past their ends");
+    expect(reads <= 30, "multi-stream read-ahead keeps 3 x 98 interleaved blocks to at most 30 reads");
+}
+
+// Non-sequential reference-order reads within a dense band cluster into aligned reads when the cache has room.
+void dense_band_clustering() {
+    const size_t kBlocks = 256;  // 1 MiB band
+    std::vector<uint8_t> raw(kBlocks * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 37 + 11) & 0xFF);
+    size_t reads = 0, read_bytes = 0;
+    CountingFile file(raw, &reads, &read_bytes);
+    BlockCache cache(4096);  // 16 MiB startup budget -> 64 KiB clusters
+    BlockCache::ReadAhead ra;
+    std::mutex io;
+    bool ok = true;
+    uint8_t tmp[64];
+    for (size_t step = 0; step < kBlocks; step++) {
+        const size_t blk = (step * 73) % kBlocks;
+        const uint64_t off = uint64_t(blk) * BlockCache::kBlock + 128;
+        ok = ok && cache.read(1, file, raw.size(), off, tmp, sizeof tmp, ra, io) &&
+             std::memcmp(tmp, raw.data() + off, sizeof tmp) == 0;
+    }
+    expect(ok, "dense band non-sequential reads return exact bytes");
+    expect(reads <= 24, "dense band clustering cuts 256 random-order blocks to <= 24 reads");
+    expect(read_bytes <= raw.size() + BlockCache::kBlock, "dense band clustering does not re-read cached blocks");
+}
+
+// Two (or more) threads missing on the same block re-check the map after acquiring `io` so the block is read once.
+void concurrent_dedup() {
+    std::vector<uint8_t> raw(16 * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 53 + 7) & 0xFF);
+
+    class SlowFile : public IFile {
+    public:
+        SlowFile(const std::vector<uint8_t>& d, std::atomic<size_t>& r) : data_(d), reads_(r) {}
+        uint64_t size() const override { return data_.size(); }
+        bool read(uint64_t offset, void* dst, size_t len) override {
+            reads_.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            if (offset > data_.size() || len > data_.size() - offset) return false;
+            std::memcpy(dst, data_.data() + offset, len);
+            return true;
+        }
+    private:
+        const std::vector<uint8_t>& data_;
+        std::atomic<size_t>& reads_;
+    };
+
+    std::atomic<size_t> reads{0};
+    SlowFile file(raw, reads);
+    BlockCache cache(64);
+    BlockCache::ReadAhead ra;
+    std::mutex io;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<bool> all_ok{true};
+    constexpr int kThreads = 4;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; t++) {
+        threads.emplace_back([&, t] {
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            uint8_t buf[256];
+            const uint64_t off = 3 * BlockCache::kBlock + uint64_t(t) * 64;
+            if (!cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) ||
+                std::memcmp(buf, raw.data() + off, sizeof buf) != 0)
+                all_ok.store(false);
+        });
+    }
+    while (ready.load() < kThreads) std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) th.join();
+    const BlockCache::Stats st = cache.stats();
+    expect(all_ok.load(), "concurrent readers on the same block all got exact bytes");
+    expect(reads.load() == 1 && st.misses == 1 && st.hits == kThreads - 1,
+           "re-checking the block map under the io lock reads a contested block once");
+}
+
+// Shrinking the cache keeps the most recently used blocks, drops the surplus arena, and frees the scratch buffer.
+void shrink_and_scratch() {
+    const size_t kBlocks = 64;
+    std::vector<uint8_t> raw(kBlocks * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 19 + 3) & 0xFF);
+    size_t reads = 0;
+    CountingFile file(raw, &reads);
+    BlockCache cache(64);
+    BlockCache::ReadAhead ra;
+    std::mutex io;
+    uint8_t buf[64];
+    for (size_t b = 0; b < kBlocks; b++) {
+        cache.read(1, file, raw.size(), b * BlockCache::kBlock, buf, sizeof buf, ra, io);
+    }
+    expect(cache.arena_bytes() == 64 * BlockCache::kBlock, "arena starts at 64 blocks");
+    expect(cache.scratch_bytes() > 0 && cache.scratch_bytes() <= BlockCache::kMaxRun * BlockCache::kBlock,
+           "multi-block read-ahead accounts for its reusable scratch buffer");
+
+    cache.release_scratch();
+    expect(cache.scratch_bytes() == 0, "release_scratch frees the scratch buffer");
+    expect(cache.stats().blocks == 64, "release_scratch keeps cached blocks");
+
+    cache.set_capacity(16);
+    expect(cache.arena_bytes() == 16 * BlockCache::kBlock, "set_capacity shrinks arena to 16 blocks");
+    expect(cache.stats().capacity == 16 && cache.stats().blocks == 16, "shrunk cache keeps 16 MRU blocks");
+    expect(cache.scratch_bytes() == 0, "set_capacity releases scratch buffer");
+
+    const size_t reads_after_shrink = reads;
+    bool hit_ok = true;
+    for (size_t b = kBlocks - 16; b < kBlocks; b++) {
+        hit_ok = hit_ok && cache.read(1, file, raw.size(), b * BlockCache::kBlock, buf, sizeof buf, ra, io) &&
+                 std::memcmp(buf, raw.data() + b * BlockCache::kBlock, sizeof buf) == 0;
+    }
+    expect(hit_ok && reads == reads_after_shrink, "the 16 MRU blocks still hit after shrinking");
+
+    const bool old_ok = cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io) &&
+                        std::memcmp(buf, raw.data(), sizeof buf) == 0;
+    expect(old_ok && reads == reads_after_shrink + 1, "an evicted older block re-reads cleanly after shrinking");
+
+    {
+        BlockCache::ScopedBoost boost(cache, 32);
+        expect(cache.stats().capacity == 32 && cache.arena_bytes() == 32 * BlockCache::kBlock,
+               "ScopedBoost temporarily grows a shrunk cache");
+        {
+            BlockCache::ScopedBoost nested(cache, 24);
+            expect(cache.stats().capacity == 32, "nested ScopedBoost does not shrink an already larger cache");
+        }
+        expect(cache.stats().capacity == 32, "nested ScopedBoost exit preserves outer boosted capacity");
+    }
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+           "ScopedBoost restores the prior capacity and frees surplus arena on exit");
 }
 
 // A scan in file order reads ahead: few reads for many blocks.
@@ -342,6 +477,9 @@ void sequential_scan() {
 int main() {
     random_and_large();
     interleaved_regions();
+    dense_band_clustering();
+    concurrent_dedup();
+    shrink_and_scratch();
     sequential_scan();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

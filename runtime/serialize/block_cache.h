@@ -22,12 +22,22 @@ namespace radical::serialize {
 class BlockCache {
 public:
     static constexpr size_t kBlock = 4096;
-    static constexpr uint32_t kMaxRun = 64;  // read-ahead: at most 64 blocks (256 KiB) per read
+    // 16 MiB during start-up so large prefab loads stay resident without thrashing, then shrunk to 1 MiB at frame 0 end
+    // (configurable via RADICAL_IO_CACHE_BLOCKS / RADICAL_IO_CACHE_POST_STARTUP_BLOCKS or set_initial_blocks()).
+    static constexpr size_t kDefaultBlocks = 4096;
+    static constexpr size_t kSceneLoadBlocks = 2048;
+    static constexpr size_t kPostStartupBlocks = 256;
+    static constexpr uint32_t kMaxRun = 64;         // read-ahead: at most 64 blocks (256 KiB) per read
+    static constexpr size_t kReadAheadStreams = 6;  // concurrent sequential/band streams tracked per file
 
     // One file's read-ahead state; the cache's lock guards it.
     struct ReadAhead {
-        uint64_t next = UINT64_MAX;  // the block after the last run read
-        uint32_t run = 0;            // that run's length
+        struct Stream {
+            uint64_t next = UINT64_MAX;    // the block after the last sequential run read
+            uint64_t anchor = UINT64_MAX;  // recent miss block in this band
+            uint32_t run = 0;              // that run's length
+        };
+        Stream streams[kReadAheadStreams];
     };
     struct Stats {
         uint64_t hits = 0, misses = 0;  // blocks found, and runs read
@@ -43,13 +53,40 @@ public:
               std::mutex& io);
     // Drops owner's blocks (its file is closing).
     void forget(uint64_t owner);
+    // Resizes the cache to `blocks` (at least 1). Shrinking keeps the most recently used blocks and frees the
+    // surplus arena and scratch read buffer back to the heap. Returns false (leaving the cache unchanged) if
+    // growing cannot allocate the larger arena.
+    bool set_capacity(size_t blocks);
+    // Releases any cached multi-block scratch read buffer.
+    void release_scratch();
+    // Shrinks shared() after start-up (frame 0 end) unless overridden by environment knobs.
+    static void shrink_after_startup();
+    // RAII temporary capacity boost for bulk loads (e.g. scene loads) after start-up; restores the prior capacity
+    // on scope exit. A no-op when the cache is already at least `min_blocks` or when pinned by RADICAL_IO_CACHE_BLOCKS.
+    class ScopedBoost {
+    public:
+        explicit ScopedBoost(BlockCache& cache, size_t min_blocks);
+        ~ScopedBoost();
+        ScopedBoost(const ScopedBoost&) = delete;
+        ScopedBoost& operator=(const ScopedBoost&) = delete;
+        static ScopedBoost for_scene_load();
+
+    private:
+        ScopedBoost() = default;
+        BlockCache* cache_ = nullptr;
+        size_t restore_blocks_ = 0;
+    };
     Stats stats() const;
-    // For the memory breakdown: owner's blocks, the arena's bytes (0 until first use), how many owners hold blocks.
+    // For the memory breakdown: owner's blocks, the arena's bytes (0 until first use), the scratch read buffer's
+    // bytes, and how many owners hold blocks.
     size_t blocks_of(uint64_t owner) const;
     size_t arena_bytes() const;
+    size_t scratch_bytes() const;
     size_t owners() const;
 
-    // The process's cache, 4 MiB.
+    // Sets the block count used when shared() is first constructed (unless RADICAL_IO_CACHE_BLOCKS overrides it).
+    static void set_initial_blocks(size_t blocks);
+    // The process's cache, kDefaultBlocks unless configured via RADICAL_IO_CACHE_BLOCKS or set_initial_blocks().
     static BlockCache& shared();
     // An owner key no other file has had.
     static uint64_t new_owner();
@@ -72,8 +109,13 @@ private:
     void unlink(int i);
     void push_front(int i);
     void insert_locked(const Key& k, const uint8_t* data, uint32_t len);
+    // Plans the [start_block, start_block + run) read for a miss at `k` (spanning through `last`).
+    void plan_read_locked(uint64_t owner, uint64_t k, uint64_t last, uint64_t file_blocks, ReadAhead& ra,
+                          uint64_t& start_block, uint64_t& run);
+    std::vector<uint8_t> take_scratch_locked(size_t n);
+    void return_scratch_locked(std::vector<uint8_t>&& buf, size_t tracked_cap);
 
-    const size_t capacity_;
+    size_t capacity_;
     mutable std::mutex m_;
     std::vector<uint8_t> arena_;  // capacity_ blocks, made on first use
     std::vector<Slot> slots_;
@@ -81,6 +123,9 @@ private:
     int head_ = -1, tail_ = -1;
     size_t used_ = 0;
     std::vector<int> free_;
+    // Reusable multi-block read buffer (at most 1 kept warm, counted in scratch_bytes()).
+    std::vector<std::vector<uint8_t>> scratch_pool_;
+    size_t scratch_in_flight_ = 0;
     Stats stats_;
 };
 
