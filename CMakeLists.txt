@@ -267,6 +267,8 @@ if(WIN32)
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Coroutines (WaitForSeconds/FixedUpdate/EndOfFrame, StopCoroutine) and Invoke scheduling/teardown.
   radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
+  # Active-started tick dispatch lists (FixedUpdate/Update/LateUpdate): re-enable order, out-of-order sort, destroy prune, mid-dispatch mutation.
+  radical_add_test(tick_dispatch SOURCES tests/player/tick_dispatch_test.cpp RUNTIME BUILD_DIR)
   # Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks.
   radical_add_test(instantiate SOURCES tests/player/instantiate_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.

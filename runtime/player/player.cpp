@@ -75,6 +75,10 @@ struct Messages {
     report::MessageSlot* on_enable_slot = nullptr;
     report::MessageSlot* on_disable_slot = nullptr;
     report::MessageSlot* start_slot = nullptr;
+    report::MessageSlot* fixed_update_slot = nullptr;
+    report::MessageSlot* update_slot = nullptr;
+    report::MessageSlot* late_update_slot = nullptr;
+    report::MessageSlot* on_render_object_slot = nullptr;
 };
 
 std::unordered_map<Il2CppClass*, Messages> g_messages;
@@ -116,6 +120,10 @@ const Messages& messages_of(Il2CppClass* klass) {
     if (m.on_enable) m.on_enable_slot = report::message_slot(m.full_name + ".OnEnable");
     if (m.on_disable) m.on_disable_slot = report::message_slot(m.full_name + ".OnDisable");
     if (m.start) m.start_slot = report::message_slot(m.full_name + ".Start");
+    if (m.fixed_update) m.fixed_update_slot = report::message_slot(m.full_name + ".FixedUpdate");
+    if (m.update) m.update_slot = report::message_slot(m.full_name + ".Update");
+    if (m.late_update) m.late_update_slot = report::message_slot(m.full_name + ".LateUpdate");
+    if (m.on_render_object) m.on_render_object_slot = report::message_slot(m.full_name + ".OnRenderObject");
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
         {"Awake", m.awake}, {"OnEnable", m.on_enable}, {"OnDisable", m.on_disable}, {"OnDestroy", m.on_destroy},
@@ -209,6 +217,151 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
 // A listed script that is still there to get messages (not destroyed since the list was made).
 inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
+inline bool script_order_less(const MonoBehaviour* a, const MonoBehaviour* b) {
+    if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+    return a->creation < b->creation;
+}
+
+// Active, started scripts for the per-frame tick messages (FixedUpdate, Update, LateUpdate, OnRenderObject),
+// maintained incrementally from lifecycle transitions (Start, OnEnable, OnDisable) and pruned before
+// flush_graveyard(). Avoids rescanning and sorting all live MonoBehaviours on every spawn/destroy and avoids
+// walking thousands of inactive or unstarted behaviours during every tick pass.
+struct ActiveTickList {
+    std::vector<DispatchEntry> entries;
+    std::unordered_set<const MonoBehaviour*> listed;
+    DispatchList snapshot;
+    bool dirty = false;
+    bool needs_sort = false;
+    uint64_t pruned_mb_gen = 0;
+
+    void add(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot) {
+        if (!mb || !listed.insert(mb).second) return;
+        if (!entries.empty() && script_order_less(mb, entries.back().mb)) needs_sort = true;
+        entries.push_back({mb, method, slot});
+        snapshot.reset();
+        dirty = true;
+    }
+
+    void mark_dirty() {
+        if (entries.empty()) return;
+        snapshot.reset();
+        dirty = true;
+    }
+
+    void prune_dead(uint64_t mb_gen) {
+        if (pruned_mb_gen == mb_gen) return;
+        pruned_mb_gen = mb_gen;
+        if (entries.empty()) {
+            snapshot.reset();
+            return;
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            MonoBehaviour* mb = entries[i].mb;
+            if (!mb || mb->destroyed) {
+                listed.erase(mb);
+                continue;
+            }
+            if (out != i) entries[out] = entries[i];
+            ++out;
+        }
+        if (out != entries.size()) {
+            entries.resize(out);
+            snapshot.reset();
+        }
+    }
+
+    DispatchList get_snapshot() {
+        if (entries.empty()) {
+            dirty = false;
+            return nullptr;
+        }
+        if (!dirty && snapshot) return snapshot;
+        size_t out = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            MonoBehaviour* mb = entries[i].mb;
+            if (!listed_alive(mb) || !mb->enabled_active) {
+                listed.erase(mb);
+                continue;
+            }
+            if (out != i) entries[out] = entries[i];
+            ++out;
+        }
+        entries.resize(out);
+        if (needs_sort) {
+            if (entries.size() > 1) {
+                std::sort(entries.begin(), entries.end(),
+                          [](const DispatchEntry& a, const DispatchEntry& b) { return script_order_less(a.mb, b.mb); });
+            }
+            needs_sort = false;
+        }
+        dirty = false;
+        pruned_mb_gen = class_generation(ClassID::MonoBehaviour);
+        snapshot = std::make_shared<const std::vector<DispatchEntry>>(entries);
+        return snapshot;
+    }
+};
+
+struct ActiveTickLists {
+    ActiveTickList fixed_update;
+    ActiveTickList update;
+    ActiveTickList late_update;
+    ActiveTickList on_render_object;
+} g_tick_lists;
+
+ActiveTickList* active_tick_list_for(const MethodInfo* Messages::*which) {
+    if (which == &Messages::fixed_update) return &g_tick_lists.fixed_update;
+    if (which == &Messages::update) return &g_tick_lists.update;
+    if (which == &Messages::late_update) return &g_tick_lists.late_update;
+    if (which == &Messages::on_render_object) return &g_tick_lists.on_render_object;
+    return nullptr;
+}
+
+void note_tick_active(MonoBehaviour* mb) {
+    if (!mb || !mb->did_start || !mb->enabled_active || !listed_alive(mb) || mb->persistent_asset ||
+        !mb->game_object || mb->game_object->persistent_asset)
+        return;
+    Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+    if (!klass) {
+        g_tick_lists.fixed_update.add(mb, nullptr, nullptr);
+        g_tick_lists.update.add(mb, nullptr, nullptr);
+        g_tick_lists.late_update.add(mb, nullptr, nullptr);
+        g_tick_lists.on_render_object.add(mb, nullptr, nullptr);
+        return;
+    }
+    const Messages& m = messages_of(klass);
+    if (m.fixed_update) g_tick_lists.fixed_update.add(mb, m.fixed_update, m.fixed_update_slot);
+    if (m.update) g_tick_lists.update.add(mb, m.update, m.update_slot);
+    if (m.late_update) g_tick_lists.late_update.add(mb, m.late_update, m.late_update_slot);
+    if (m.on_render_object) g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot);
+}
+
+void note_tick_inactive(MonoBehaviour* mb) {
+    if (!mb || !mb->did_start) return;
+    Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+    if (!klass) {
+        g_tick_lists.fixed_update.mark_dirty();
+        g_tick_lists.update.mark_dirty();
+        g_tick_lists.late_update.mark_dirty();
+        g_tick_lists.on_render_object.mark_dirty();
+        return;
+    }
+    const Messages& m = messages_of(klass);
+    if (m.fixed_update) g_tick_lists.fixed_update.mark_dirty();
+    if (m.update) g_tick_lists.update.mark_dirty();
+    if (m.late_update) g_tick_lists.late_update.mark_dirty();
+    if (m.on_render_object) g_tick_lists.on_render_object.mark_dirty();
+}
+
+void flush_graveyard_and_prune_ticks() {
+    const uint64_t mb_gen = class_generation(ClassID::MonoBehaviour);
+    g_tick_lists.fixed_update.prune_dead(mb_gen);
+    g_tick_lists.update.prune_dead(mb_gen);
+    g_tick_lists.late_update.prune_dead(mb_gen);
+    g_tick_lists.on_render_object.prune_dead(mb_gen);
+    flush_graveyard();
+}
+
 inline bool active_and_enabled(MonoBehaviour* mb) {
     return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
            !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
@@ -274,6 +427,7 @@ void awake_and_enable(MonoBehaviour* mb) {
     if (!run_awake && (!can_enable || !m.on_enable)) {
         if (can_enable) {
             mb->enabled_active = true;
+            if (mb->did_start) note_tick_active(mb);
             enqueue_pending_start(mb);
         }
         return;
@@ -293,6 +447,7 @@ void awake_and_enable(MonoBehaviour* mb) {
     if (mb->enabled && !mb->enabled_active && mb->game_object && !mb->game_object->destroying &&
         active_in_hierarchy(mb->game_object)) {
         mb->enabled_active = true;
+        if (mb->did_start) note_tick_active(mb);
         if (m.on_enable) {
             const char* phase_name = report::message_slot_name(m.on_enable_slot);
             icalls::set_phase(phase_name, std::strlen(phase_name));
@@ -308,6 +463,7 @@ void send_disable(MonoBehaviour* mb) {
     if (!mb || !mb->enabled_active) return;
     mb->enabled_active = false;
     mb->start_pending = false;
+    note_tick_inactive(mb);
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_disable) return;
     const char* phase_name = report::message_slot_name(m.on_disable_slot);
@@ -543,7 +699,7 @@ int g_scene_op_depth = 0;
 struct SceneOpScope {
     SceneOpScope() { g_scene_op_depth++; }
     ~SceneOpScope() {
-        if (--g_scene_op_depth == 0 && managed::dispatch_depth() == 0) flush_graveyard();
+        if (--g_scene_op_depth == 0 && managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
 };
 
@@ -1596,6 +1752,7 @@ void run_pending_starts(const std::string& where) {
             if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
+            note_tick_active(mb);
             const Messages& m = messages_of(mb->managed_class);
             // No Start: no game code runs, so nothing before this script can have changed; go on from here.
             if (!m.start) continue;
@@ -1622,8 +1779,9 @@ void run_pending_starts(const std::string& where) {
 }
 
 void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    DispatchList list = scripts_with(which, message);
-    if (list->empty()) return;
+    ActiveTickList* tick = active_tick_list_for(which);
+    DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
+    if (!list || list->empty()) return;
     std::string phase;
     bool phase_set = false;
     uint64_t phase_gen = 0;
@@ -1690,8 +1848,8 @@ void render_cameras(const std::string& where) {
     hooks.render_object = [&](Camera* cam) {
         if (camera_gone(cam)) return;
         // Every script gets OnRenderObject (send_all's rules), until one of them destroys the camera.
-        DispatchList list = scripts_with(&Messages::on_render_object, "OnRenderObject");
-        if (list->empty()) return;
+        DispatchList list = g_tick_lists.on_render_object.get_snapshot();
+        if (!list || list->empty()) return;
         std::string phase;
         bool phase_set = false;
         uint64_t phase_gen = 0;
@@ -4120,7 +4278,7 @@ int run(const Options& options) {
         player_loop::end_frame();
         // Safe point: rendering, the draw queue and every dispatch of the frame are done, so no
         // native frame holds a pointer to an object destroyed this frame (core/object.h).
-        flush_graveyard();
+        flush_graveyard_and_prune_ticks();
         gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
@@ -4151,7 +4309,7 @@ int run(const Options& options) {
         probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
     player_loop::log_summary();
-    flush_graveyard();
+    flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();
     stats::run_end();
