@@ -1326,7 +1326,9 @@ void apply_output_limiter(float* stereo, int frames, float& attenuation, float r
             attenuation = target_atten + (attenuation - target_atten) * release_coeff;
             if (target_atten == 0.0f && attenuation <= 1e-6f) attenuation = 0.0f;
         }
-        const float g = 1.0f - attenuation;
+        float g = 1.0f - attenuation;
+        // 1 - (1 - 1/peak) loses precision when peak is large; never let the frame exceed the ceiling.
+        if (peak * g > kLimiterThreshold) g = kLimiterThreshold / peak;
         stereo[2 * i] *= g;
         stereo[2 * i + 1] *= g;
     }
