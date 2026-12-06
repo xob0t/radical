@@ -206,7 +206,7 @@ int main() {
         auto make_node = [&](const char* nm, FakeClass* cls) {
             auto* g = new GameObject();
             g->name = nm;
-            g->active = true;
+            g->set_active_self(true);
             auto* t = new Transform();
             g->add_component(t);
             auto* b = new MonoBehaviour();
