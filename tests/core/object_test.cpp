@@ -604,6 +604,17 @@ int main() {
         go2->set_tag("Player");
         expect(player_id != 0 && go2->tag_id == player_id && go->tag() == "Player",
                "identical GameObject tags share a single interned tag_id");
+        // Tag reference stability across growth (deque storage) and non-inserting lookup semantics.
+        const std::string& stable_ref = go->tag();
+        const std::string* stable_ptr = &stable_ref;
+        expect(find_tag_id("") == -1 && find_tag_id("UndefinedTagNeverSet") == -1 && find_tag_id("Untagged") == 0,
+               "find_tag_id() returns -1 for empty/unknown tags and 0 for Untagged without inserting");
+        expect(find_tag_id("UndefinedTagNeverSet") == -1,
+               "repeated find_tag_id() on unknown tag still returns -1 (not inserted)");
+        expect(find_tag_id("Player") == int32_t(player_id), "find_tag_id() finds an interned tag");
+        for (int i = 0; i < 200; i++) intern_tag("DynamicTag_" + std::to_string(i));
+        expect(&go->tag() == stable_ptr && stable_ref == "Player",
+               "GameObject::tag() reference stays valid after interning 200+ additional tags");
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

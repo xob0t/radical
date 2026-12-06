@@ -1823,10 +1823,11 @@ bool active_in_hierarchy(const GameObject* go) {
 
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
-    const uint16_t want = intern_tag(tag);
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return out;
     for (Object* o : all_objects()) {
         auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && go->tag_id == want && active_in_hierarchy(go)) out.push_back(go);
+        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
     }
     std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
     return out;

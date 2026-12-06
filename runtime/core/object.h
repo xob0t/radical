@@ -123,17 +123,19 @@ public:
     uint32_t slot = 0;
     uint32_t class_index = 0;
     uint16_t hide_flags = 0;
+    // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    // Separate bytes (not bitfields) so off-main-thread begin_destroy() cannot race with main-thread flag writes.
+    bool destroying = false;
+    // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
+    // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
+    // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
+    bool destroyed = false;
+    // Main-thread lifecycle/origin flags packed into one byte.
     // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
     // False for scene objects, runtime-created objects, and Instantiate clones.
     bool persistent_asset : 1;
     // True for objects loaded from a scene file (levelN).
     bool from_scene_file : 1;
-    // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
-    bool destroying : 1;
-    // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
-    // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
-    // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
-    bool destroyed : 1;
     // Set once assets::finish() has registered this object's persistent id and metadata.
     bool asset_finished : 1;
 
@@ -151,11 +153,11 @@ protected:
     Object(ClassID class_id, DeferRegister);
     void register_object();
     void begin_destroy();
-    bool retired_ : 1;
+    bool retired_ = false;
 
 private:
     friend void retire_object(Object* o);
-    bool deferred_register_ : 1;
+    bool deferred_register_ = false;
     std::atomic<bool> registered_{false};
 };
 
@@ -442,7 +444,10 @@ public:
 };
 
 // Interned GameObject tag table (index 0 is always "Untagged").
+// Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;
+// lookup paths (CompareTag, TagHandle, FindGameObjectsWithTag) use non-inserting find_tag_id().
 uint16_t intern_tag(const std::string& tag);
+int32_t find_tag_id(const std::string& tag);
 const std::string& tag_from_id(uint16_t id);
 
 class GameObject final : public Object {

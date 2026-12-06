@@ -5,6 +5,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -320,20 +321,14 @@ Object::Object(ClassID id, DeferRegister)
     : class_id(id),
       persistent_asset(false),
       from_scene_file(false),
-      destroying(false),
-      destroyed(false),
       asset_finished(false),
-      retired_(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
     : class_id(id),
       persistent_asset(false),
       from_scene_file(false),
-      destroying(false),
-      destroyed(false),
       asset_finished(false),
-      retired_(false),
       deferred_register_(false) {
     register_object();
 }
@@ -358,7 +353,8 @@ void Object::set_effective_name(std::string n) {
 namespace {
 struct TagTable {
     std::mutex mu;
-    std::vector<std::string> names{"Untagged"};
+    // deque keeps element references valid across push_back (GameObject::tag() returns const std::string&).
+    std::deque<std::string> names{"Untagged"};
 };
 TagTable& tag_table() {
     static TagTable t;
@@ -375,6 +371,16 @@ uint16_t intern_tag(const std::string& tag) {
     if (t.names.size() >= 65535) return 0;
     t.names.push_back(tag);
     return uint16_t(t.names.size() - 1);
+}
+
+int32_t find_tag_id(const std::string& tag) {
+    if (tag.empty()) return -1;
+    if (tag == "Untagged") return 0;
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    for (size_t i = 1; i < t.names.size(); i++)
+        if (t.names[i] == tag) return int32_t(i);
+    return -1;
 }
 
 const std::string& tag_from_id(uint16_t id) {

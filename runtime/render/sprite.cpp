@@ -403,7 +403,10 @@ void Renderer::forget_material(const Material* m) {
         if (slot == m) slot = nullptr;
 }
 
-PropertySheet& Renderer::edit_property_block() { return ensure_rare().property_block; }
+PropertySheet& Renderer::edit_property_block() {
+    has_property_block = true;
+    return ensure_rare().property_block;
+}
 
 void Renderer::clear_property_block() {
     has_property_block = false;
