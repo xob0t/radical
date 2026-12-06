@@ -759,6 +759,151 @@ int main() {
         expect(mesh->vertex_count() == 0, "BakeMesh with render mode None: an empty mesh");
     }
 
+    // --- nonempty_systems() & renderer_of() -----------------------------------------------------------------------
+    {
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* ps = new ParticleSystem();
+        auto* r = new ParticleSystemRenderer();
+        go->add_component(ps);
+        go->add_component(r);
+        ps->edit().main.start_lifetime = MinMaxCurve(0.1f);
+        auto in_nonempty = [&](ParticleSystem* target) {
+            for (ParticleSystem* p : nonempty_systems())
+                if (p == target) return true;
+            return false;
+        };
+        expect(renderer_of(ps) == r, "renderer_of finds sibling ParticleSystemRenderer");
+        expect(!in_nonempty(ps), "empty ParticleSystem is not in nonempty_systems()");
+        emit(ps, 3);
+        expect(in_nonempty(ps), "emit() adds ParticleSystem to nonempty_systems()");
+        step(ps, 0.2f);
+        expect(ps->particles.empty() && !in_nonempty(ps), "dying particles remove system from nonempty_systems()");
+        emit(ps, 2);
+        expect(in_nonempty(ps), "second emit() re-adds system to nonempty_systems()");
+        clear(ps);
+        expect(!in_nonempty(ps), "clear() removes system from nonempty_systems()");
+        emit(ps, 1);
+        expect(in_nonempty(ps), "third emit() re-adds system before retire");
+        retire_object(ps);
+        expect(!in_nonempty(ps), "retire_object() removes system from nonempty_systems()");
+        expect(r->cached_system == nullptr, "retiring ParticleSystem clears sibling cached_system");
+        retire_object(r);
+        retire_object(go);
+        flush_graveyard();
+    }
+
+    // --- Death sub-emitter stays in nonempty_systems() after sub_instances empties while particles live -----------
+    {
+        GameObject* pgo = make_go("sub_nonempty_parent");
+        GameObject* cgo = make_go("sub_nonempty_child");
+        auto* parent = new ParticleSystem();
+        auto* child = new ParticleSystem();
+        auto* cr = new ParticleSystemRenderer();
+        pgo->add_component(parent);
+        cgo->add_component(child);
+        cgo->add_component(cr);
+        auto in_nonempty = [&](ParticleSystem* target) {
+            for (ParticleSystem* p : nonempty_systems())
+                if (p == target) return true;
+            return false;
+        };
+        SystemConfig& cc = child->edit();
+        cc.main.looping = false;
+        cc.main.duration = 0.2f;
+        cc.main.start_lifetime = MinMaxCurve(5.0f);
+        cc.emission.rate_over_time = MinMaxCurve(0.0f);
+        Burst cb;
+        cb.time = 0.0f;
+        cb.count = MinMaxCurve(4.0f);
+        cc.emission.bursts.push_back(cb);
+
+        SystemConfig& pc = parent->edit();
+        pc.main.looping = false;
+        pc.main.duration = 0.5f;
+        pc.main.start_lifetime = MinMaxCurve(0.03f);
+        pc.emission.rate_over_time = MinMaxCurve(0.0f);
+        Burst pb;
+        pb.time = 0.0f;
+        pb.count = MinMaxCurve(1.0f);
+        pc.emission.bursts.push_back(pb);
+        pc.sub_emitters.ensure().enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 2;  // Death
+        pc.sub_emitters.ensure().emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        play(parent);
+        step(parent, 0.02f);
+        step(parent, 0.02f);  // parent particle dies, triggers death sub-emitter burst of 4 particles
+        run(child, 0.3f);     // exceeds sub-emitter duration (0.2s), so sub_instances empties while 4 particles live
+        expect(child->particle_count() == 4 && child->sub_instances.empty(),
+               "death sub-emitter: 4 particles remain after sub_instances empties");
+        expect(in_nonempty(child),
+               "death sub-emitter: stays in nonempty_systems() when sub_instances empties with live particles");
+        // Also verify retiring the renderer clears sibling cached_renderer cleanly before graveyard flush.
+        expect(renderer_of(child) == cr && child->cached_renderer == cr, "renderer_of caches reciprocal link");
+        retire_object(cr);
+        expect(child->cached_renderer == nullptr, "retiring ParticleSystemRenderer clears sibling cached_renderer");
+        run(child, 5.0f);
+        expect(child->particles.empty() && !in_nonempty(child),
+               "death sub-emitter: leaves nonempty_systems() once all 4 particles die");
+        retire_object(child);
+        retire_object(parent);
+        retire_object(cgo);
+        retire_object(pgo);
+        flush_graveyard();
+    }
+
+    // --- Particle world culling bounds (renderer pivot, sprite pivot/aspect, frame cache) ---------------------------
+    {
+        GameObject* go = make_go("bounds_pivot");
+        auto* ps = new ParticleSystem();
+        auto* pr = new ParticleSystemRenderer();
+        go->add_component(ps);
+        go->add_component(pr);
+        ps->edit().main.simulation_space = 1;  // World
+        Particle p{};
+        p.position = {10, 0, 0};
+        p.start_size = {2, 2, 2};
+        p.lifetime = 1.0f;
+        p.start_lifetime = 1.0f;
+        ps->particles.push_back(p);
+
+        Vector3 c0{}, e0{};
+        expect(renderer_world_bounds(pr, c0, e0), "renderer_world_bounds succeeds for basic billboard");
+        expect(std::fabs(c0.x - 10.0f) < 1e-3f && e0.x >= 1.41f, "default pivot bounds cover rotated diagonal");
+
+        pr->pivot = {2.0f, 0.0f, 0.0f};
+        Vector3 c1{}, e1{};
+        expect(renderer_world_bounds(pr, c1, e1) && e1.x >= 5.0f,
+               "renderer_world_bounds expands for non-zero renderer pivot");
+
+        // Sprite-sheet pivot offset (pivot at left edge -> quad extends 1.0 * sx + pivot away from wp).
+        pr->pivot = {0.0f, 0.0f, 0.0f};
+        auto* sp = new render::Sprite();
+        sp->rect = {0, 0, 64, 32};
+        sp->pivot_norm = {0.0f, 0.5f};
+        ps->edit().texture_sheet.ensure().enabled = true;
+        ps->edit().texture_sheet.ensure().mode = 1;
+        ps->edit().texture_sheet.ensure().sprite_ids.push_back(sp->instance_id);
+        Vector3 c2{}, e2{};
+        expect(renderer_world_bounds(pr, c2, e2) && e2.x >= 2.0f,
+               "renderer_world_bounds expands for off-center texture-sheet sprite pivot");
+
+        // Frame-stamped cache returns identical bounds on second camera call within same frame.
+        Vector3 c3{}, e3{};
+        expect(renderer_world_bounds(pr, c3, e3, 42) && renderer_world_bounds(pr, c2, e2, 42) &&
+                   std::fabs(c3.x - c2.x) < 1e-5f && std::fabs(e3.x - e2.x) < 1e-5f,
+               "renderer_world_bounds frame-stamped cache matches fresh result");
+        retire_object(sp);
+        retire_object(pr);
+        retire_object(ps);
+        retire_object(go);
+        flush_graveyard();
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

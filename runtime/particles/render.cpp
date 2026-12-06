@@ -102,25 +102,181 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
     return ((frame % frames) + frames) % frames;
 }
 
+void ParticleSystem::unlink_cached_renderer() {
+    if (ParticleSystemRenderer* r = cached_renderer) {
+        cached_renderer = nullptr;
+        if (r->cached_system == this) r->cached_system = nullptr;
+    }
+}
+
+void ParticleSystemRenderer::unlink_cached_system() {
+    if (ParticleSystem* ps = cached_system) {
+        cached_system = nullptr;
+        if (ps->cached_renderer == this) ps->cached_renderer = nullptr;
+    }
+}
+
+ParticleSystemRenderer::~ParticleSystemRenderer() {
+    begin_destroy();
+    unlink_cached_system();
+}
+
+void ParticleSystemRenderer::on_retire() {
+    unlink_cached_system();
+    render::Renderer::on_retire();
+}
+
 ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->game_object) return nullptr;
-    for (Component* c : r->game_object->components)
-        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) return static_cast<ParticleSystem*>(c);
+    if (ParticleSystem* cached = r->cached_system) {
+        if (!cached->is_destroyed() && cached->game_object == r->game_object) return cached;
+        const_cast<ParticleSystemRenderer*>(r)->unlink_cached_system();
+    }
+    for (Component* c : r->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) {
+            auto* ps = static_cast<ParticleSystem*>(c);
+            ps->unlink_cached_renderer();
+            r->cached_system = ps;
+            ps->cached_renderer = const_cast<ParticleSystemRenderer*>(r);
+            return ps;
+        }
+    }
+    return nullptr;
+}
+
+ParticleSystemRenderer* renderer_of(const ParticleSystem* ps) {
+    if (!ps || ps->is_destroyed() || !ps->game_object) return nullptr;
+    if (ParticleSystemRenderer* cached = ps->cached_renderer) {
+        if (!cached->is_destroyed() && cached->game_object == ps->game_object) return cached;
+        const_cast<ParticleSystem*>(ps)->unlink_cached_renderer();
+    }
+    for (Component* c : ps->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystemRenderer) {
+            auto* r = static_cast<ParticleSystemRenderer*>(c);
+            r->unlink_cached_system();
+            ps->cached_renderer = r;
+            r->cached_system = const_cast<ParticleSystem*>(ps);
+            return r;
+        }
+    }
     return nullptr;
 }
 
 bool renderer_visible(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 5) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return false;
+    if (!player::active_in_hierarchy(r->game_object)) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
-    if (!player::active_in_hierarchy(r->game_object)) return false;
     return r->active_material(0) != nullptr;
 }
 
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r) {
     const Transform* t = r && r->game_object ? r->game_object->transform() : nullptr;
     return t ? t->position() : Vector3{0, 0, 0};
+}
+
+bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents, int64_t cache_stamp) {
+    if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
+    const ParticleSystem* ps = system_of(r);
+    if (!ps || ps->particles.empty()) return false;
+    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size()) {
+        if (!r->bounds_cache_valid) return false;
+        center = r->bounds_cache_center;
+        extents = r->bounds_cache_extents;
+        return true;
+    }
+    auto store = [&](bool ok) {
+        if (cache_stamp >= 0) {
+            r->bounds_cache_stamp = cache_stamp;
+            r->bounds_cache_count = ps->particles.size();
+            r->bounds_cache_valid = ok;
+            if (ok) {
+                r->bounds_cache_center = center;
+                r->bounds_cache_extents = extents;
+            }
+        }
+        return ok;
+    };
+    Frame f;
+    if (!make_frame(ps, f)) return store(false);
+    const SystemConfig& c = ps->cfg();
+    const SizeModule& size_mod = c.size.get();
+    const SizeBySpeedModule& size_speed = c.size_by_speed.get();
+    const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
+    const bool stretched = r->render_mode == 1;
+
+    // Worst-case quad reach per unit (sx, sy) across the renderer pivot and any Sprites-mode texture sheet.
+    // build_quads() places corners at wp + rr * sx * (r->pivot.x - (px - 0.5) +- 0.5) + uu * sy * (...).
+    float reach_x = 0.5f + std::fabs(r->pivot.x);
+    float reach_y = 0.5f + std::fabs(r->pivot.y);
+    float max_ax = 1.0f, max_ay = 1.0f;
+    const TextureSheetModule& ts = c.texture_sheet.get();
+    if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
+        float ax_hi = 0.0f, ay_hi = 0.0f;
+        bool any_missing = false;
+        for (int32_t sid : ts.sprite_ids) {
+            if (const render::Sprite* sp = live_sprite(sid)) {
+                float ax = 1.0f, ay = 1.0f;
+                const float w = sp->rect.width, h = sp->rect.height;
+                if (w > 0.0f && h > 0.0f) {
+                    if (w >= h) ay = h / w;
+                    else ax = w / h;
+                }
+                ax_hi = std::max(ax_hi, ax);
+                ay_hi = std::max(ay_hi, ay);
+                reach_x = std::max(reach_x, 0.5f + std::fabs(r->pivot.x - (sp->pivot_norm.x - 0.5f)));
+                reach_y = std::max(reach_y, 0.5f + std::fabs(r->pivot.y - (sp->pivot_norm.y - 0.5f)));
+            } else {
+                any_missing = true;
+            }
+        }
+        max_ax = any_missing ? 1.0f : (ax_hi > 0.0f ? ax_hi : 1.0f);
+        max_ay = any_missing ? 1.0f : (ay_hi > 0.0f ? ay_hi : 1.0f);
+    }
+
+    Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+    bool any = false;
+    for (const Particle& p : ps->particles) {
+        const float t = p.start_lifetime > 0.0f ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+        float sx = p.start_size.x;
+        float sy = c.main.size3d ? p.start_size.y : p.start_size.x;
+        float speed = 0.0f;
+        if (size_speed.enabled || stretched)
+            speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
+        if (size_mod.enabled) {
+            const float mx = size_mod.x.eval(t, rand01(p.seed, kSaltSizeX));
+            sx *= mx;
+            sy *= size_mod.separate_axes ? size_mod.y.eval(t, rand01(p.seed, kSaltSizeY)) : mx;
+        }
+        if (size_speed.enabled) {
+            const float fr = speed_fraction(speed, size_speed.range);
+            const float mx = size_speed.x.eval(fr, rand01(p.seed, kSaltSizeSpeedX));
+            sx *= mx;
+            sy *= size_speed.separate_axes ? size_speed.y.eval(fr, rand01(p.seed, kSaltSizeSpeedY)) : mx;
+        }
+        sx = std::fabs(sx) * scx * max_ax;
+        sy = std::fabs(sy) * scy * max_ay;
+        float hx, hy;
+        if (stretched) {
+            // Stretched billboard is centred on wp with half-axes (len/2, sy/2).
+            hx = 0.5f * (sx * std::fabs(r->length_scale) + speed * std::fabs(r->velocity_scale));
+            hy = 0.5f * sy;
+        } else {
+            hx = sx * reach_x;
+            hy = sy * reach_y;
+        }
+        // Conservative Euclidean radius covering any rotation and camera orientation.
+        const float rad = std::sqrt(hx * hx + hy * hy) * 1.001f;
+        const Vector3 wp = f.to_world(p.position);
+        lo = {std::min(lo.x, wp.x - rad), std::min(lo.y, wp.y - rad), std::min(lo.z, wp.z - rad)};
+        hi = {std::max(hi.x, wp.x + rad), std::max(hi.y, wp.y + rad), std::max(hi.z, wp.z + rad)};
+        any = true;
+    }
+    if (!any) return store(false);
+    center = (lo + hi) * 0.5f;
+    extents = (hi - lo) * 0.5f;
+    return store(true);
 }
 
 void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {

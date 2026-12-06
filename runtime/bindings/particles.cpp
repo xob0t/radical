@@ -328,6 +328,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
         p.fresh = false;
         ps->particles.push_back(p);
     }
+    particles::sync_nonempty(ps);
 }
 
 // --- MainModule -----------------------------------------------------------------------------------------------------
