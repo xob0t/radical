@@ -62,7 +62,9 @@ public:
     int64_t upload_failed_frame = INT64_MIN;
     std::unique_ptr<gfx::Texture> tex;
     // A texture from a serialized file: its pixels are read on first use.
-    serialize::ObjectHandle source;
+    // Stored as (file, path_id) rather than ObjectHandle so releasing a level file's object table
+    // never leaves a dangling ObjectInfo*.
+    serialize::ObjectRef source;
     bool source_loaded = false;
     // A texture pack's stand-in (render/texture_pack.h): the source's index, or -1. It has no
     // pixels; equivalent draws go to its pages, and anything else decodes the source.
@@ -240,8 +242,8 @@ public:
 
     // Heap bytes this mesh holds alone: the object and what it owns (not the shared blobs).
     HeapBytes native_bytes() const;
-    serialize::ObjectHandle source() const;
-    void set_source(serialize::ObjectHandle h);
+    serialize::ObjectRef source() const;
+    void set_source(serialize::ObjectRef r);
 
 private:
     struct SubMesh {
@@ -258,7 +260,7 @@ private:
         std::vector<MeshBlob*> channels;
         std::vector<SubMesh> submeshes;
         std::vector<Bounds> submesh_bounds;  // empty while they follow from the data
-        serialize::ObjectHandle source;
+        serialize::ObjectRef source;
     };
 
     MeshBlob* const* channel_slot(int ch) const;
