@@ -990,11 +990,10 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
 bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
     Il2CppClass* have = il2cpp::il2cpp_object_get_class(ref);
     if (!s.field_class || managed::is_subclass(have, s.field_class)) return true;
-    static std::unordered_set<uint64_t> logged;
     const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(have)) << 20) ^ reinterpret_cast<uintptr_t>(s.field_class);
-    if (logged.insert(key).second)
-        RWARN("anim", "'%s': an object curve gives a %s to a field of type %s; not written", target->name.c_str(),
-              have ? il2cpp::il2cpp_class_get_name(have) : "?", il2cpp::il2cpp_class_get_name(s.field_class));
+    RWARN_ONCE_KEY("anim", key, "'%s': an object curve gives a %s to a field of type %s; not written",
+                   target->name.c_str(), have ? il2cpp::il2cpp_class_get_name(have) : "?",
+                   il2cpp::il2cpp_class_get_name(s.field_class));
     return false;
 }
 
@@ -2028,10 +2027,8 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
         managed::invoke(r.method, w, r.kind == ParamKind::None ? nullptr : args, "AnimationEvent");
     }
     if (!received && e.message_options == 0) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(e.function).second)
-            RWARN("anim", "'%s' AnimationEvent '%s' on clip %s has no receiver", go->name.c_str(), e.function.c_str(),
-                  clip ? clip->name.c_str() : "?");
+        RWARN_ONCE_KEY("anim", e.function.c_str(), "'%s' AnimationEvent '%s' on clip %s has no receiver",
+                       go->name.c_str(), e.function.c_str(), clip ? clip->name.c_str() : "?");
     }
 }
 
@@ -2433,10 +2430,9 @@ bool find_state(AnimatorRuntime& rt, int32_t layer, uint32_t hash, int32_t* out_
 
 void warn_state(Animator* a, int32_t hash, const char* what) {
     if (!a->log_warnings) return;
-    static std::unordered_set<uint64_t> logged;
-    if (logged.insert((uint64_t(uint32_t(a->controller ? a->controller->instance_id : 0)) << 32) | uint32_t(hash)).second)
-        RLOG("anim", "%s: %s could not find state %08x in %s", a->name.c_str(), what, uint32_t(hash),
-             a->controller ? a->controller->name.c_str() : "?");
+    const uint64_t key = (uint64_t(uint32_t(a->controller ? a->controller->instance_id : 0)) << 32) | uint32_t(hash);
+    RLOG_ONCE_KEY("anim", key, "%s: %s could not find state %08x in %s", a->name.c_str(), what, uint32_t(hash),
+                  a->controller ? a->controller->name.c_str() : "?");
 }
 
 }  // namespace
@@ -2732,11 +2728,9 @@ int32_t param_for(Animator* a, AnimatorRuntime*& rt, int32_t hash, uint32_t want
     const bool ok = i >= 0 && (rt->data->parameters[size_t(i)].type == want ||
                                (want == kParamBool && rt->data->parameters[size_t(i)].type == kParamTrigger));
     if (!ok && a->log_warnings) {
-        static std::unordered_set<uint64_t> logged;
         const uint64_t key = (uint64_t(uint32_t(rt->controller_id)) << 32) | uint32_t(hash);
-        if (logged.insert(key).second)
-            RLOG("anim", "%s: %s: parameter %08x %s in %s", a->name.c_str(), what, uint32_t(hash),
-                 i < 0 ? "does not exist" : "has another type", a->controller ? a->controller->name.c_str() : "?");
+        RLOG_ONCE_KEY("anim", key, "%s: %s: parameter %08x %s in %s", a->name.c_str(), what, uint32_t(hash),
+                      i < 0 ? "does not exist" : "has another type", a->controller ? a->controller->name.c_str() : "?");
     }
     return ok ? i : -1;
 }

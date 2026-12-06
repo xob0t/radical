@@ -1183,12 +1183,14 @@ const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, cons
     if (pair.vs_cg && pair.ps_cg && std::memcmp(decl->gxm_vs_sha256, pair.vs_cg, 32) == 0 &&
         std::memcmp(decl->gxm_ps_sha256, pair.ps_cg, 32) == 0)
         return cache.emplace(key, decl).first->second;
-    static std::map<std::pair<const void*, const void*>, bool> warned;
-    if (warned.emplace(std::make_pair(vs, ps), true).second)
-        RWARN("texture-pack", "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
-              "(%s / %s): its draws decode their source", pair.vs_cg ? hex(pair.vs_cg, 8).c_str() : "(no port)",
-              pair.ps_cg ? hex(pair.ps_cg, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
-              hex(decl->gxm_ps_sha256, 8).c_str());
+    char key_buf[48];
+    std::snprintf(key_buf, sizeof key_buf, "%p:%p", static_cast<const void*>(vs), static_cast<const void*>(ps));
+    RWARN_ONCE_KEY("texture-pack", key_buf,
+                   "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
+                   "(%s / %s): its draws decode their source",
+                   pair.vs_cg ? hex(pair.vs_cg, 8).c_str() : "(no port)",
+                   pair.ps_cg ? hex(pair.ps_cg, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
+                   hex(decl->gxm_ps_sha256, 8).c_str());
     return cache.emplace(key, nullptr).first->second;
 }
 

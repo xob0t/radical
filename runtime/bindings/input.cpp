@@ -30,9 +30,9 @@ std::string utf8(const uint8_t* bytes, int32_t len) {
 }
 
 void warn_once(const char* what, const std::string& name) {
-    static std::set<std::string> seen;
-    if (seen.insert(std::string(what) + name).second)
-        RWARN("input", "%s '%s' is unknown (Unity throws ArgumentException): reads as 0", what, name.c_str());
+    const std::string key = std::string(what) + name;
+    RWARN_ONCE_KEY("input", key.c_str(), "%s '%s' is unknown (Unity throws ArgumentException): reads as 0", what,
+                   name.c_str());
 }
 
 bool key_by_name(const std::string& name, int which) {
@@ -82,11 +82,10 @@ void trace_key(const char* api, int code, bool result) {
     if (every > 1 && code == every)
         RLOG("input-trace", "%s %s = %d [%s]", api, input::keycode_name(code).c_str(), int(result),
              icalls::current_phase().c_str());
-    static std::set<std::string> first;
     static std::string last_true;  // key and frame of the last "true" line, to log once a frame
     std::string key = std::string(api) + " " + input::keycode_name(code);
     const std::string phase = icalls::current_phase();
-    if (first.insert(key).second) RLOG("input-trace", "first query: %s [%s]", key.c_str(), phase.c_str());
+    RLOG_ONCE_KEY("input-trace", key.c_str(), "first query: %s [%s]", key.c_str(), phase.c_str());
     if (result) {
         std::string tag = key + "@" + phase.substr(0, phase.find(' ', 6));  // "frame N"
         if (tag != last_true) RLOG("input-trace", "%s -> true [%s]", key.c_str(), phase.c_str());
@@ -231,9 +230,7 @@ RADICAL_ICALL("UnityEngine.Input::GetTouch_Injected(System.Int32,UnityEngine.Tou
     input::Touch t;
     if (!input::get_touch(index, t)) {
         // Unity throws ArgumentException ("Index out of bounds."); here it reads as zeros.
-        static bool warned = false;
-        if (!warned) RWARN("input", "Input.GetTouch(%d) with %d touches: index out of bounds", index, input::touch_count());
-        warned = true;
+        RWARN_ONCE("input", "Input.GetTouch(%d) with %d touches: index out of bounds", index, input::touch_count());
         std::memcpy(ret, &u, sizeof u);
         return;
     }
