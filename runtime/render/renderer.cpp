@@ -2851,6 +2851,8 @@ const std::vector<std::string>* merge_keywords(const std::vector<std::string>& m
     return &merged;
 }
 
+bool draw_batching_enabled() { return batching_enabled(); }
+
 bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
 
 bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
@@ -2944,11 +2946,24 @@ bool submit_transient_draw(const TransientDraw& draw) {
         call.first_index = uint32_t(ioff / elem);
     }
 
-    const std::vector<std::string>* kws = merge_keywords(draw.material->keywords, draw.extra_keywords);
-    Props props{draw.override_props, &draw.material->props, &sd, nullptr};
-    DrawEnv env = make_env(draw.world);
+    return submit_draw_call(draw.material, draw.override_props, draw.extra_keywords, draw.world, draw.camera_pass_only,
+                            call);
+}
+
+bool submit_draw_call(Material* material, const PropertySheet* override_props,
+                      const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
+                      const gfx::DrawCall& call) {
+    if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || call.index_count == 0)
+        return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+    Props props{override_props, &material->props, &sd, nullptr};
+    DrawEnv env = make_env(world);
     for (const ShaderPass& pass : sub->passes) {
-        if (draw.camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         draw_pass(sd, pass, props, *kws, env, call);
     }
     return true;

@@ -943,6 +943,154 @@ int main() {
                "cross-type sortingOrder: ParticleSystemRenderer (order 5) draws over TrailRenderer (4)");
     }
 
+    // 5i. TilemapRenderer chunk texture bucketing, cached GPU chunk buffers, and in-place animated quad updates.
+    {
+        auto make_unit_tile_sprite = [](render::Texture2D* tex, float w, float h) {
+            auto* sp = new render::Sprite();
+            sp->texture = tex;
+            sp->rect = {0, 0, w, h};
+            sp->pixels_per_unit = 1.0f;
+            sp->pivot_norm = {0.5f, 0.5f};
+            sp->build_fallback_quad();
+            return sp;
+        };
+        render::Sprite* tile_a = make_unit_tile_sprite(render::white_texture(), 1.0f, 1.0f);
+        render::Sprite* tile_b = make_unit_tile_sprite(render::black_texture(), 1.0f, 1.0f);
+        render::Sprite* wide_a = make_unit_tile_sprite(render::white_texture(), 3.0f, 3.0f);
+        render::Sprite* wide_b = make_unit_tile_sprite(render::black_texture(), 3.0f, 3.0f);
+
+        // Checkerboard of 2 textures across 4x2 non-overlapping 1x1 cells collapses from 8 alternating runs to 2 draws
+        // and reuses cached GPU buffers on subsequent frames without re-uploading vertex/index data.
+        {
+            SceneScope sc;
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->local_position = {-2.0f, 0.0f, 5.0f};
+            auto* tm = new render::Tilemap();
+            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+            tm->matrices.push_back(render::Matrix4::identity());
+            tm->colors.push_back(kRed);
+            tm->colors.push_back(kBlue);
+            tm->sprites.push_back(tile_a);
+            tm->sprites.push_back(tile_b);
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 4; x++) {
+                    auto& cell = tm->cell({x, y, 0});
+                    const bool odd = ((x + y) & 1) != 0;
+                    cell.sprite = odd ? 1 : 0;
+                    cell.color = odd ? 1 : 0;
+                    cell.matrix = 0;
+                }
+            }
+            go->add_component(tm);
+            auto* tr = new render::TilemapRenderer();
+            tr->mode = 0;
+            tr->set_shared_material(0, mat_trans);
+            go->add_component(tr);
+            go->set_active_self(true);
+            sc.track(go);
+
+            const uint64_t draws1 = gfx::counters().draws;
+            render::render_camera_scene(cam);
+            expect(gfx::counters().draws - draws1 == 2,
+                   "Tilemap chunk bucketing: 8 alternating-texture cells collapse to 2 GPU draws");
+
+            const uint64_t draws2 = gfx::counters().draws;
+            const uint64_t bufs2 = gfx::counters().buffers_created;
+            const uint64_t writes2 = gfx::counters().buffer_writes;
+            const uint64_t cbs2 = gfx::counters().cb_uploads;
+            render::render_camera_scene(cam);
+            expect(gfx::counters().draws - draws2 == 2 && gfx::counters().buffers_created == bufs2 &&
+                       (gfx::counters().buffer_writes - writes2) == (gfx::counters().cb_uploads - cbs2),
+                   "Tilemap chunk GPU cache: unchanged frame reuses GPU buffers with zero vertex/index writes");
+        }
+
+        // Overlapping sprites (3x3 on 1x1 grid) do NOT reorder across textures and preserve strict cell draw order.
+        {
+            SceneScope sc;
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->local_position = {-1.0f, 0.0f, 5.0f};
+            auto* tm = new render::Tilemap();
+            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+            tm->matrices.push_back(render::Matrix4::identity());
+            tm->colors.push_back(kRed);
+            tm->colors.push_back(kGreen);
+            tm->colors.push_back(kBlue);
+            tm->sprites.push_back(wide_a);
+            tm->sprites.push_back(wide_b);
+            auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;  // tex A, red
+            auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 1; c1.matrix = 0;  // tex B, green
+            auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 0; c2.color = 2; c2.matrix = 0;  // tex A, blue (on top!)
+            go->add_component(tm);
+            auto* tr = new render::TilemapRenderer();
+            tr->mode = 0;
+            tr->set_shared_material(0, mat_trans);
+            go->add_component(tr);
+            go->set_active_self(true);
+            sc.track(go);
+
+            const uint64_t draws0 = gfx::counters().draws;
+            render::render_camera_scene(cam);
+            const bool ok = read_rt_px(rt, 32, 32, px);
+            expect(ok && is_blue(px) && gfx::counters().draws - draws0 == 3,
+                   "Tilemap overlapping sprites: preserve strict cell order (3 draws, later cell wins)");
+        }
+
+        // Animated quad tile patches GPU vertex buffer in place without recreating buffers.
+        {
+            SceneScope sc;
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->local_position = {0.0f, 0.0f, 5.0f};
+            auto* tm = new render::Tilemap();
+            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+            tm->matrices.push_back(render::Matrix4::identity());
+            tm->colors.push_back(kRed);
+            render::Sprite* small_a = make_unit_tile_sprite(render::white_texture(), 1.0f, 1.0f);
+            render::Sprite* big_a = make_unit_tile_sprite(render::white_texture(), 10.0f, 10.0f);
+            render::Tilemap::CellData cd;
+            cd.sprite = small_a;
+            cd.color = kRed;
+            cd.animated = true;
+            cd.anim.sprites = {small_a, big_a};
+            cd.anim.speed = 1.0f;
+            tm->set_cell({0, 0, 0}, nullptr, cd);
+            go->add_component(tm);
+            auto* tr = new render::TilemapRenderer();
+            tr->mode = 0;
+            tr->set_shared_material(0, mat_trans);
+            go->add_component(tr);
+            go->set_active_self(true);
+            sc.track(go);
+
+            player::state.time = 0.0;
+            render::render_camera_scene(cam);
+            const uint64_t bufs_after_first = gfx::counters().buffers_created;
+            const uint64_t builds_after_first = render::tilemap_cache_stats(tr).builds;
+            const bool ok0 = read_rt_px(rt, 8, 32, left);  // outside 1x1 quad -> bg
+            player::state.time = 1.0;  // switch to 10x10 quad -> covers entire view
+            render::render_camera_scene(cam);
+            const bool ok1 = read_rt_px(rt, 8, 32, right);  // inside 10x10 quad -> red
+            expect(ok0 && is_bg(left) && ok1 && is_red(right) &&
+                       gfx::counters().buffers_created == bufs_after_first &&
+                       render::tilemap_cache_stats(tr).builds == builds_after_first + 1,
+                   "Tilemap animated quad: patches dynamic GPU VB in place without recreating buffers");
+            player::state.time = 0.0;
+            retire_object(small_a);
+            retire_object(big_a);
+        }
+
+        retire_object(tile_a);
+        retire_object(tile_b);
+        retire_object(wide_a);
+        retire_object(wide_b);
+        flush_graveyard();
+    }
+
     // Clean up persistent test objects.
     player::destroy_immediate(cam->game_object);
     flush_graveyard();
