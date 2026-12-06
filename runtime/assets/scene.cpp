@@ -14,6 +14,7 @@
 #include "player/report.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 #include "core/property_name.h"
 
 namespace radical::assets {
@@ -317,6 +318,9 @@ bool load_scene(int index, LoadedScene& out) {
     // Every object of the file, in file order: Unity creates the whole scene before any message.
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
+    // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
+    // holding the larger arena in steady state.
+    ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
     SceneLoadScope load_scope(f);
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});
