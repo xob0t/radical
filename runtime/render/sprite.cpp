@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -2125,6 +2126,11 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     }
 
     if (list.empty()) return;
+
+    // std::sort needs a strict weak order; a NaN distance (NaN transform or sort position) would compare tied
+    // with everything and let introsort run past the range. Give NaN a fixed place (farthest) first.
+    for (Drawable& d : list)
+        if (std::isnan(d.dist)) d.dist = std::numeric_limits<float>::infinity();
 
     std::sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
         if (a.transparent != b.transparent) return !a.transparent;
