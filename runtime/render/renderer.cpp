@@ -1055,8 +1055,7 @@ void bind_device_target(RenderTexture* rt) {
     dev->target_size(g_target_w, g_target_h);
 }
 
-// Snaps a pixel rect to whole-pixel edges once so adjacent cameras share the exact boundary pixel and the
-// viewport, temporary target size, and sub-rect UVs all agree (no 1-px gaps or half-texel blur).
+// Snaps a pixel rect to whole-pixel edges (camera_pixel_rect already snaps camera rects from normalized edges).
 Rect snap_pixel_rect(const Rect& r) {
     const int x0 = int(std::lround(r.x));
     const int y0 = int(std::lround(r.y));
@@ -1445,7 +1444,7 @@ bool hdr_screen_through_temporary(const Camera* cam) {
     if (!dev || !dev->grabs()) return false;
     int w, h;
     dev->backbuffer_size(w, h);
-    Rect pr = snap_pixel_rect(camera_pixel_rect(cam));
+    Rect pr = camera_pixel_rect(cam);
     return int(pr.x) == 0 && int(pr.y) == 0 && int(pr.width) == w && int(pr.height) == h;
 }
 
@@ -1560,9 +1559,15 @@ Rect camera_pixel_rect(const Camera* c) {
     const bool to_texture = c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed() &&
                             dynamic_cast<RenderTexture*>(c->target_texture);
     Rect r = c && !to_texture ? c->rect : Rect{0, 0, 1, 1};
-    float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
-    float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
-    return {x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h};
+    const float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
+    const float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
+    // Snap clamped normalized edges once so adjacent cameras sharing a normalized edge share the exact boundary pixel,
+    // and Camera.pixelRect/pixelWidth/aspect, viewports, temporary target sizes, and sub-rect UVs all agree.
+    const int px0 = int(std::lround(x0 * w));
+    const int py0 = int(std::lround(y0 * h));
+    const int px1 = int(std::lround(x1 * w));
+    const int py1 = int(std::lround(y1 * h));
+    return {float(px0), float(py0), float(std::max(0, px1 - px0)), float(std::max(0, py1 - py0))};
 }
 
 // A camera's view ignores its transform's scale, its own and its parents' (Unity's worldToCameraMatrix is the transform's
@@ -2050,7 +2055,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         RenderTexture* src = nullptr;
         bool own_src = false;
         const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
-        const Rect cam_pr = snap_pixel_rect(camera_pixel_rect(cam));
+        const Rect cam_pr = camera_pixel_rect(cam);
         const bool full_screen = !target && covers_whole_screen(cam_pr);
         const int cam_w = std::max(1, int(cam_pr.width));
         const int cam_h = std::max(1, int(cam_pr.height));

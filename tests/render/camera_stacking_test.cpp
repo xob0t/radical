@@ -23,6 +23,7 @@
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "render/shader.h"
+#include "scripting/icalls.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -536,8 +537,9 @@ int main() {
                "back buffer right half stays green without squeezing");
     }
 
-    // 9. Odd back-buffer sizes and side-by-side fractional rects: whole-pixel edge snapping keeps adjacent cameras
-    //    flush with zero 1-px gap, zero overlap, exact src sizing, and zero half-texel bleed across the seam.
+    // 9. Odd back-buffer sizes and side-by-side fractional rects: snapping clamped normalized edges in camera_pixel_rect
+    //    ensures cameras sharing a normalized edge share the exact boundary pixel (and Camera.pixelRect/pixelWidth/
+    //    aspect, viewports, temporary target sizes, and sub-rect UVs all agree with no half-texel bleed across the seam).
     {
         dev->resize(127, 65);
         int ow = 0, oh = 0;
@@ -614,7 +616,8 @@ int main() {
                    "odd width 127: extracted sub-rect texel 0 is pure green (no half-texel bleed from pixel 63)");
         }
 
-        // 9c. Three side-by-side fractional thirds on width 100: [0, 33), [33, 67), [67, 100) — zero 1-px gap at x=66!
+        // 9c. Three side-by-side fractional thirds sharing normalized edges 0.334 and 0.668 on width 100:
+        //     [0, 33), [33, 67), [67, 100) — exact shared boundaries with no gap or overlap.
         dev->resize(100, 64);
         Camera* t0 = make_camera(0, 2, false, {0.0f, 0.0f, 0.334f, 1.0f});
         Camera* t1 = make_camera(1, 2, false, {0.334f, 0.0f, 0.334f, 1.0f});
@@ -629,7 +632,70 @@ int main() {
         render::render_frame({t0, t1, t2}, h3, "camera_stacking_test");
         expect(int(vp_t0.x) == 0 && int(vp_t0.width) == 33 && int(vp_t1.x) == 33 && int(vp_t1.width) == 34 &&
                    int(vp_t2.x) == 67 && int(vp_t2.width) == 33,
-               "three fractional thirds tile [0,33), [33,67), [67,100) with zero 1-px gap");
+               "three fractional thirds sharing normalized edges tile [0,33), [33,67), [67,100)");
+
+        // 9d. Non-zero left origin {0.05, 0, 0.45, 1} beside {0.5, 0, 0.5, 1} on odd width 127:
+        //     snapping from (x0*w, (x0+w)*w) directly yields [6, 64) and [64, 127) (whereas reconstructing
+        //     x0*w + (x1-x0)*w yields 6.35 + 57.15 = 63.4999962 -> 63, leaving a 1-px gap at column 63).
+        //     Also verifies Camera.pixelWidth/pixelHeight/scaledPixelWidth/scaledPixelHeight/pixelRect/aspect match.
+        dev->resize(127, 65);
+        Camera* nz_left = make_camera(0, 2, false, {0.05f, 0.0f, 0.45f, 1.0f});
+        nz_left->background = {0.0f, 0.0f, 1.0f, 1.0f};
+        Camera* nz_right = make_camera(1, 2, false, {0.5f, 0.0f, 0.5f, 1.0f});
+        nz_right->background = {0.0f, 1.0f, 0.0f, 1.0f};
+        Camera* nz_post = make_camera(2, 3, false);
+
+        const Rect pr_l = render::camera_pixel_rect(nz_left);
+        const Rect pr_r = render::camera_pixel_rect(nz_right);
+        expect(pr_l.x == 6.0f && pr_l.y == 0.0f && pr_l.width == 58.0f && pr_l.height == 65.0f,
+               "odd width 127: camera_pixel_rect({0.05, 0, 0.45, 1}) snaps to [6, 64) (width 58)");
+        expect(pr_r.x == 64.0f && pr_r.y == 0.0f && pr_r.width == 63.0f && pr_r.height == 65.0f,
+               "odd width 127: camera_pixel_rect({0.5, 0, 0.5, 1}) snaps to [64, 127) (width 63)");
+        expect(std::fabs(render::camera_aspect(nz_left) - 58.0f / 65.0f) < 1e-6f,
+               "odd width 127: camera_aspect uses snapped rect width/height (58/65)");
+
+        using GetIntFn = int32_t (*)(intptr_t);
+        using GetFloatFn = float (*)(intptr_t);
+        using GetRectFn = void (*)(intptr_t, Rect*);
+        auto* fn_pw = reinterpret_cast<GetIntFn>(icalls::registered_for_test("UnityEngine.Camera::get_pixelWidth_Injected(System.IntPtr)"));
+        auto* fn_ph = reinterpret_cast<GetIntFn>(icalls::registered_for_test("UnityEngine.Camera::get_pixelHeight_Injected(System.IntPtr)"));
+        auto* fn_spw = reinterpret_cast<GetIntFn>(icalls::registered_for_test("UnityEngine.Camera::get_scaledPixelWidth_Injected(System.IntPtr)"));
+        auto* fn_sph = reinterpret_cast<GetIntFn>(icalls::registered_for_test("UnityEngine.Camera::get_scaledPixelHeight_Injected(System.IntPtr)"));
+        auto* fn_pr = reinterpret_cast<GetRectFn>(icalls::registered_for_test("UnityEngine.Camera::get_pixelRect_Injected(System.IntPtr,UnityEngine.Rect&)"));
+        auto* fn_asp = reinterpret_cast<GetFloatFn>(icalls::registered_for_test("UnityEngine.Camera::get_aspect_Injected(System.IntPtr)"));
+        expect(fn_pw && fn_ph && fn_spw && fn_sph && fn_pr && fn_asp, "Camera pixel geometry icalls registered");
+        if (fn_pw && fn_ph && fn_spw && fn_sph && fn_pr && fn_asp) {
+            const intptr_t lp = reinterpret_cast<intptr_t>(nz_left);
+            const intptr_t rp = reinterpret_cast<intptr_t>(nz_right);
+            Rect icall_pr{};
+            fn_pr(lp, &icall_pr);
+            expect(fn_pw(lp) == 58 && fn_ph(lp) == 65 && fn_spw(lp) == 58 && fn_sph(lp) == 65 &&
+                       icall_pr.x == 6.0f && icall_pr.y == 0.0f && icall_pr.width == 58.0f && icall_pr.height == 65.0f &&
+                       std::fabs(fn_asp(lp) - 58.0f / 65.0f) < 1e-6f,
+                   "Camera pixelWidth/pixelHeight/scaledPixel*/pixelRect/aspect icalls match snapped [6, 64)");
+            expect(fn_pw(rp) == 63 && fn_spw(rp) == 63,
+                   "Camera pixelWidth/scaledPixelWidth icalls match snapped [64, 127)");
+        }
+
+        uint8_t nz_col63[4] = {}, nz_col64[4] = {};
+        bool got_nz_seam = false;
+        render::CameraHooks h4;
+        h4.image_effect_count = [&](Camera* c) { return c == nz_post ? 1 : 0; };
+        h4.image_effect = [&](Camera* c, int, render::RenderTexture* in, render::RenderTexture* out) {
+            if (c == nz_post && in) {
+                bool a = read_rt_pixel(in, 63, oh / 2, nz_col63);
+                bool b = read_rt_pixel(in, 64, oh / 2, nz_col64);
+                got_nz_seam = a && b;
+            }
+            render::blit(in, out, nullptr, -1);
+        };
+        render::render_frame({nz_left, nz_right, nz_post}, h4, "camera_stacking_test");
+        if (has_blit_copy) {
+            expect(got_nz_seam && close_to(nz_col63[0], 0) && close_to(nz_col63[1], 0) && close_to(nz_col63[2], 255),
+                   "odd width 127 non-zero origin: column 63 is pure blue (no 1-px gap at seam)");
+            expect(got_nz_seam && close_to(nz_col64[0], 0) && close_to(nz_col64[1], 255) && close_to(nz_col64[2], 0),
+                   "odd width 127 non-zero origin: column 64 is pure green");
+        }
     }
 
     // 10. Screen-edge and partially off-screen camera rects: clamped edges snap cleanly to [0, bw] x [0, bh].
@@ -685,8 +751,8 @@ int main() {
     //     to transparent black instead of exposing stale pixels, and standalone HDR cameras fall back cleanly.
     {
         dev->resize(bb_w, bb_h);
-        gfx::disable_grabs_for_test(true);
-        expect(!dev->grabs(), "disable_grabs_for_test(true) makes dev->grabs() report false");
+        gfx::g_grabs_disabled_for_test = true;
+        expect(!dev->grabs(), "g_grabs_disabled_for_test=true makes dev->grabs() report false");
 
         // 11a. Non-clearing partial-rect effect camera after direct back-buffer draw: recycled temporary must be zeroed.
         render::RenderTexture* stale_half = render::get_temporary(
@@ -728,8 +794,8 @@ int main() {
         render::render_frame({hdr_cam}, hdr_hooks, "camera_stacking_test");
         expect(hdr_scene == nullptr, "grabs()==false: standalone HDR camera draws straight to back buffer");
 
-        gfx::disable_grabs_for_test(false);
-        expect(dev->grabs(), "disable_grabs_for_test(false) restores dev->grabs()");
+        gfx::g_grabs_disabled_for_test = false;
+        expect(dev->grabs(), "g_grabs_disabled_for_test=false restores dev->grabs()");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

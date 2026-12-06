@@ -321,7 +321,7 @@ public:
     }
     void copy_texture(Texture* src, Texture* dst) override;
     bool copy_backbuffer(Texture* dst) override;
-    bool grabs() const override { return !grabs_disabled_for_test(); }
+    bool grabs() const override { return !g_grabs_disabled_for_test; }
     bool hdr_targets() const override { return true; }
     bool gpu_profiling() const override { return gpu_profile_enabled_; }
     void gpu_frame_begin(int frame) override;

@@ -52,10 +52,11 @@ size_t attrib_format_bytes(AttribFormat f) {
 namespace {
 int g_injected_texture_failures = 0;
 int g_injected_buffer_update_failures = 0;
-bool g_grabs_disabled_for_test = false;
 ReclaimHandler g_reclaim;
 bool g_reclaiming = false;
 }  // namespace
+
+bool g_grabs_disabled_for_test = false;
 
 void set_reclaim_handler(ReclaimHandler handler) { g_reclaim = std::move(handler); }
 
@@ -82,9 +83,5 @@ bool take_injected_buffer_update_failure() {
     g_injected_buffer_update_failures--;
     return true;
 }
-
-void disable_grabs_for_test(bool disable) { g_grabs_disabled_for_test = disable; }
-
-bool grabs_disabled_for_test() { return g_grabs_disabled_for_test; }
 
 }  // namespace radical::gfx
