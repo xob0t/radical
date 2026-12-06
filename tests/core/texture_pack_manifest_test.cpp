@@ -391,6 +391,25 @@ int main() {
         s.finish(d);
         expect(hex(d, 32) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 of a million 'a's");
     }
+    // Padding boundaries (55, 56, 63, 64, 129 bytes) at unaligned pointer offsets.
+    {
+        std::vector<uint8_t> buf(133);
+        for (size_t i = 0; i < 129; i++) buf[i + 1] = uint8_t((i * 37 + 11) & 0xff);
+        const struct {
+            size_t n;
+            const char* want;
+        } cases[] = {
+            {55, "2900465fcb533e05a158fd2b3be0e5e3b03740d83060aa3580e0d98a96bf2384"},
+            {56, "31454ff48ef36af2f08fd511bdc37d9d5855ac23e992e5ff5445cb6b7674a674"},
+            {63, "5f6401b96532c36de4e65beec0409b69b1d181864c8009b7a04f43e5d56350d1"},
+            {64, "94eb5de4943613fd048dc93393ab06877405faa39c11f53e9386083339833e7e"},
+            {129, "4f1757ae4bffbae86d775b831765b75af154d52f7deaa46dd378051a2d3ad57f"},
+        };
+        for (const auto& c : cases) {
+            sha256(buf.data() + 1, c.n, d);
+            expect(hex(d, 32) == c.want, "SHA-256 unaligned boundary length");
+        }
+    }
     // XXH3-128, as core/xxh3.h gives it (XXH128_canonical_t's bytes): no bytes (xxHash's own test
     // value), and digests Python's xxhash 3.6.0 (xxHash 0.8.2) gives, `xxh3_128(data).hexdigest()`,
     // over lengths that take each of XXH3's paths (1-3, 4-8, 9-16, 17-128, 129-240, and longer, in
