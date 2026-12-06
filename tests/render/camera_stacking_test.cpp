@@ -53,7 +53,7 @@ bool near_rect(const Rect& a, const Rect& b) {
 Camera* make_camera(float depth, int clear_flags, bool allow_hdr, Rect rect = {0, 0, 1, 1}) {
     auto* go = new GameObject();
     go->add_component(new Transform());
-    go->active = true;
+    go->set_active_self(true);
     auto* c = new Camera();
     go->add_component(c);
     c->depth = depth;

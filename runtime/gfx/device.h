@@ -330,6 +330,49 @@ public:
     // Whether HDR cameras draw into half-float targets (Camera.allowHDR). sceGxm: no; its cameras keep 8-bit targets,
     // half the bandwidth, as the Vita's post-processing is off.
     virtual bool hdr_targets() const { return false; }
+
+    // --- opt-in GPU timestamp profiling (RADICAL_GPU_PROFILE=1; D3D11 timestamp queries) ---
+    // Scopes run between gpu_frame_begin and gpu_frame_end and resolve asynchronously a few frames later.
+    enum class GpuStage : uint8_t {
+        Frame = 0,     // whole render frame (first camera through final resolve, before present)
+        SceneDraw,     // camera clears, draw_items, scene components, render_object hooks
+        PostProcess,   // image-effect chain (OnRenderImage)
+        HdrCopy,       // HDR/temporary copies & blits (copy_screen_into, target<->temp blits)
+        UiCanvas,      // ScreenSpaceOverlay canvases
+        FinalResolve,  // final resolve blit to back buffer (screen_accum or HDR screen temp)
+        Count
+    };
+    struct GpuFrameTiming {
+        int frame = -1;
+        float stage_ms[int(GpuStage::Count)] = {};
+        uint32_t draws = 0;
+        uint32_t rt_switches = 0;
+        uint32_t state_changes = 0;
+        uint32_t texture_binds = 0;
+        uint32_t cb_uploads = 0;
+        uint32_t copies = 0;
+    };
+    virtual bool gpu_profiling() const { return false; }
+    virtual void gpu_frame_begin(int /*frame*/) {}
+    virtual void gpu_stage_begin(GpuStage /*stage*/) {}
+    virtual void gpu_stage_end(GpuStage /*stage*/) {}
+    virtual void gpu_frame_end() {}
+    virtual void gpu_collect_timings(std::vector<GpuFrameTiming>& /*out*/, bool /*flush*/ = false) {}
+    virtual uint64_t gpu_ring_skipped() const { return 0; }
+};
+
+// RAII bracket for a Device::GpuStage; zero cost when GPU profiling is off.
+struct ScopedGpuStage {
+    Device* dev = nullptr;
+    Device::GpuStage stage = Device::GpuStage::Frame;
+    ScopedGpuStage(Device* d, Device::GpuStage s) : dev(d && d->gpu_profiling() ? d : nullptr), stage(s) {
+        if (dev) dev->gpu_stage_begin(stage);
+    }
+    ~ScopedGpuStage() {
+        if (dev) dev->gpu_stage_end(stage);
+    }
+    ScopedGpuStage(const ScopedGpuStage&) = delete;
+    ScopedGpuStage& operator=(const ScopedGpuStage&) = delete;
 };
 
 // What the backend did, for the stats log. Backends keep these up to date.
@@ -340,6 +383,11 @@ struct Counters {
     uint64_t buffer_write_bytes = 0;
     int64_t buffers_live[2] = {0, 0};      // by BufferKind
     int64_t buffer_bytes_live[2] = {0, 0}; // by BufferKind, as allocated on the device
+    uint64_t rt_switches = 0;      // OMSetRenderTargets / render-target binds
+    uint64_t state_changes = 0;    // actual D3D/GPU *Set* state calls issued (after state caching)
+    uint64_t texture_binds = 0;    // actual SRV texture bind calls issued
+    uint64_t cb_uploads = 0;       // actual constant-buffer Map/Unmap uploads issued
+    uint64_t copies = 0;           // copy_texture and copy_backbuffer calls
 };
 Counters& counters();
 

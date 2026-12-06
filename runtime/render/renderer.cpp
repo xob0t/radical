@@ -1912,6 +1912,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         return a->depth < b->depth;
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
+    if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
         return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
@@ -1946,7 +1947,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             // Clear g_current around the flush so blit_quad writes the full back buffer, not the incoming camera's rect.
             Camera* saved_cur = g_current;
             g_current = nullptr;
-            blit(screen_accum, nullptr, nullptr, -1);
+            {
+                gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+                blit(screen_accum, nullptr, nullptr, -1);
+            }
             g_current = saved_cur;
             drew_to_backbuffer = true;
             release_temporary(screen_accum);
@@ -2042,8 +2046,17 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 int w, h;
                 camera_target_size(cam, w, h);
                 src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                if (src && (clears_color || !drew_to_backbuffer || copy_screen_into(src))) {
-                    if (!clears_color && !drew_to_backbuffer) init_temp_from_screen(src);
+                bool copied = clears_color;
+                if (src && !clears_color) {
+                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                    if (!drew_to_backbuffer) {
+                        init_temp_from_screen(src);
+                        copied = true;
+                    } else {
+                        copied = copy_screen_into(src);
+                    }
+                }
+                if (src && copied) {
                     own_src = true;
                     scene = src;
                 } else {
@@ -2056,7 +2069,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             camera_target_size(cam, w, h);
             src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
             own_src = true;
-            if (!clears_color) blit(target, src, nullptr, -1);
+            if (!clears_color) {
+                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                blit(target, src, nullptr, -1);
+            }
             scene = src;
         }
         std::vector<Item> items = resolve_queue(cam);
@@ -2069,6 +2085,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         g_gl.proj = camera_projection(cam);
         g_gl.world = Matrix4::identity();
         if (dev) {
+            gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
             int cf = cam->clear_flags;
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
@@ -2079,7 +2096,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
-        if (hooks.render_object) hooks.render_object(cam);
+        if (hooks.render_object) {
+            gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
+            hooks.render_object(cam);
+        }
         if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
             g_current = nullptr;
@@ -2128,7 +2148,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                                          : final_out;
                 g_active = in;
                 bind_device_target(in);
-                if (hooks.image_effect) hooks.image_effect(cam, i, in, out);
+                if (hooks.image_effect) {
+                    gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
+                    hooks.image_effect(cam, i, in, out);
+                }
                 if (in != src && !in->is_destroyed()) release_temporary(in);
                 if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
                     if (out && out != final_out && !out->is_destroyed()) release_temporary(out);
@@ -2148,8 +2171,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         } else if (own_src && src && !src->is_destroyed()) {
             // An HDR camera without image effects: its scene goes into the target, or back onto the screen, as it is
             // (clamped to the target's range by the store).
-            if (RenderTexture* t = live_target(cam)) blit(src, t, nullptr, -1);
-            else if (!cam->target_texture) {
+            if (RenderTexture* t = live_target(cam)) {
+                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                blit(src, t, nullptr, -1);
+            } else if (!cam->target_texture) {
+                gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
                 blit(src, nullptr, nullptr, -1);
                 drew_to_backbuffer = true;
             }
@@ -2161,8 +2187,12 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
     bind_device_target(g_active);
-    if (dev) render_overlay_canvases();
+    if (dev) {
+        gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
+        render_overlay_canvases();
+    }
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
+    if (dev && dev->gpu_profiling()) dev->gpu_frame_end();
     capture_render_shots(cams);
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
