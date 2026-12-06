@@ -73,6 +73,10 @@ Vector3 camera_viewport_to_screen(const Camera* c, const Vector3& v);
 // Without a camera, from (x, y, 0) along +z.
 void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& origin, Vector3& direction);
 Matrix4 transform_local_to_world(const Transform* t);
+// Single-node local TRS and affine composition onto an existing parent world matrix
+// (shared by transform_local_to_world and per-camera parent-matrix caches).
+Matrix4 transform_local_matrix(const Transform* c);
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c);
 
 // The shaders' clock: the seconds since the last Single scene load (Time.timeSinceLevelLoad), which _Time (t/20, t,
 // 2t, 3t), _SinTime and _CosTime (t/8, t/4, t/2, t) are made from.
