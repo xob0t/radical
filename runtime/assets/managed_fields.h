@@ -52,4 +52,20 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
                           const std::unordered_map<Object*, Object*>& remap);
 
+// Scoped deduplication pool for immutable serialized strings read by read_managed_fields() on the
+// current thread (for example across a SceneLoadScope). Pooled strings are rooted in temporary
+// managed string[] chunks for the scope's lifetime and released on destruction so no permanent
+// GC roots or C-heap tables remain after loading finishes.
+class StringPoolScope {
+public:
+    StringPoolScope();
+    ~StringPoolScope();
+    StringPoolScope(const StringPoolScope&) = delete;
+    StringPoolScope& operator=(const StringPoolScope&) = delete;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 }  // namespace radical::assets
