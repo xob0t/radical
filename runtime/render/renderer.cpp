@@ -2045,6 +2045,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
         if (!live_camera(cam)) continue;
         g_current = cam;
+        if (hooks.pre_cull) hooks.pre_cull(cam);
+        if (!live_camera(cam)) {
+            g_current = nullptr;
+            continue;
+        }
         if (hooks.pre_render) hooks.pre_render(cam);
         if (!live_camera(cam)) {
             g_current = nullptr;
