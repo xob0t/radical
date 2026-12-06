@@ -7,6 +7,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "bindings/marshal.h"
 #include "core/log.h"
@@ -20,17 +21,36 @@ using managed::ManagedSpanWrapper;
 
 namespace {
 
-std::string utf8(const uint8_t* bytes, int32_t len) {
-    return bytes && len > 0 ? std::string(reinterpret_cast<const char*>(bytes), size_t(len)) : std::string();
+std::string_view utf8_view(const uint8_t* bytes, int32_t len) {
+    return bytes && len > 0 ? std::string_view(reinterpret_cast<const char*>(bytes), size_t(len)) : std::string_view();
 }
 
-void warn_once(const char* what, const std::string& name) {
-    const std::string key = std::string(what) + name;
+std::string_view span_to_view(const ManagedSpanWrapper* s, char (&buf)[128], std::string& spill) {
+    if (!s || !s->begin || s->length <= 0) return std::string_view();
+    if (size_t(s->length) <= sizeof buf) {
+        const auto* u16 = static_cast<const uint16_t*>(s->begin);
+        bool ascii = true;
+        for (int32_t i = 0; i < s->length; i++) {
+            if (u16[i] >= 0x80u) {
+                ascii = false;
+                break;
+            }
+            buf[i] = char(u16[i]);
+        }
+        if (ascii) return std::string_view(buf, size_t(s->length));
+    }
+    spill = managed::to_utf8(s);
+    return spill;
+}
+
+void warn_once(const char* what, std::string_view name) {
+    std::string n(name);
+    const std::string key = std::string(what) + n;
     RWARN_ONCE_KEY("input", key.c_str(), "%s '%s' is unknown (Unity throws ArgumentException): reads as 0", what,
-                   name.c_str());
+                   n.c_str());
 }
 
-bool key_by_name(const std::string& name, int which) {
+bool key_by_name(std::string_view name, int which) {
     int code = input::keycode_from_key_name(name);
     if (!code) {
         warn_once("key name", name);
@@ -39,14 +59,14 @@ bool key_by_name(const std::string& name, int which) {
     return which == 0 ? input::get_key(code) : which == 1 ? input::get_key_down(code) : input::get_key_up(code);
 }
 
-float axis(const std::string& name, bool raw) {
+float axis(std::string_view name, bool raw) {
     bool found = false;
     float v = input::get_axis(name, raw, &found);
     if (!found) warn_once("Input axis", name);
     return v;
 }
 
-bool button(const std::string& name, int which) {
+bool button(std::string_view name, int which) {
     bool found = false;
     bool v = input::get_button(name, which, &found);
     if (!found) warn_once("Input button", name);
@@ -93,59 +113,65 @@ RADICAL_ICALL("UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)", bool, input_g
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, input_get_key_string, (ManagedSpanWrapper* name)) {
-    return key_by_name(managed::to_utf8(name), 0);
+    char buf[128];
+    std::string spill;
+    return key_by_name(span_to_view(name, buf, spill), 0);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_key_string_u8, (const uint8_t* name, int32_t len)) {
-    return key_by_name(utf8(name, len), 0);
+    return key_by_name(utf8_view(name, len), 0);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyDownString__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_key_down_string_u8, (const uint8_t* name, int32_t len)) {
-    return key_by_name(utf8(name, len), 1);
+    return key_by_name(utf8_view(name, len), 1);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyUpString__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_key_up_string_u8, (const uint8_t* name, int32_t len)) {
-    return key_by_name(utf8(name, len), 2);
+    return key_by_name(utf8_view(name, len), 2);
 }
 
 // --- axes and buttons ----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxis__Unmanaged(System.Byte*,System.Int32)", float,
               input_get_axis_u8, (const uint8_t* name, int32_t len)) {
-    return axis(utf8(name, len), false);
+    return axis(utf8_view(name, len), false);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw__Unmanaged(System.Byte*,System.Int32)", float,
               input_get_axis_raw_u8, (const uint8_t* name, int32_t len)) {
-    return axis(utf8(name, len), true);
+    return axis(utf8_view(name, len), true);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
               float, input_get_axis_raw, (ManagedSpanWrapper* name)) {
-    return axis(managed::to_utf8(name), true);
+    char buf[128];
+    std::string spill;
+    return axis(span_to_view(name, buf, spill), true);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButton__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_button_u8, (const uint8_t* name, int32_t len)) {
-    return button(utf8(name, len), 0);
+    return button(utf8_view(name, len), 0);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonDown__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_button_down_u8, (const uint8_t* name, int32_t len)) {
-    return button(utf8(name, len), 1);
+    return button(utf8_view(name, len), 1);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonDown_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, input_get_button_down, (ManagedSpanWrapper* name)) {
-    return button(managed::to_utf8(name), 1);
+    char buf[128];
+    std::string spill;
+    return button(span_to_view(name, buf, spill), 1);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonUp__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_button_up_u8, (const uint8_t* name, int32_t len)) {
-    return button(utf8(name, len), 2);
+    return button(utf8_view(name, len), 2);
 }
 
 // --- mouse -------------------------------------------------------------------------------

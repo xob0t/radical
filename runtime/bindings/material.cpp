@@ -149,32 +149,7 @@ RADICAL_ICALL("UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.
 
 RADICAL_ICALL("UnityEngine.Material::ComputeCRC_Injected(System.IntPtr)", int32_t, material_compute_crc, (intptr_t self)) {
     auto* m = object_cast<Material>(self);
-    if (!m) return 0;
-    uint32_t h = 2166136261u;
-    auto mix = [&](const void* p, size_t n) {
-        for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 16777619u;
-    };
-    mix(&m->shader, sizeof m->shader);
-    for (auto& p : m->props.all()) {
-        mix(&p.first, 4);
-        const PropValue::Type t = p.second.type();
-        mix(&t, sizeof t);
-        if (t == PropValue::Type::Texture) {
-            Texture* tex_ptr = p.second.texture();
-            float st[4];
-            p.second.copy_st(st);
-            mix(&tex_ptr, sizeof tex_ptr);
-            mix(st, sizeof st);
-        } else if (t == PropValue::Type::Array) {
-            if (p.second.array_size() > 0)
-                mix(p.second.array_data(), p.second.array_size() * sizeof(float));
-        } else {
-            float mat[16];
-            p.second.copy_matrix(mat);
-            mix(mat, sizeof mat);
-        }
-    }
-    return int32_t(h);
+    return m ? m->compute_crc() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetShaderKeywords_Injected(System.IntPtr)", Il2CppArray*, material_get_keywords,

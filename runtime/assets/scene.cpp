@@ -44,12 +44,55 @@ const ser::FieldTable kBehaviourTable = {"Behaviour", kBehaviourFields, 2};
 // that file and run a single O(n) pass over the scene's roots once all transforms are wired.
 ser::SerializedFile* g_loading_scene_file = nullptr;
 
+// While loading a prefab hierarchy outside g_loading_scene_file (e.g. from resources.assets), defer
+// active_in_hierarchy refreshes across the recursive load and run one O(n) pass from the batch's roots
+// when the outermost load finishes, avoiding O(n * depth) subtree re-walks.
+int g_hierarchy_load_depth = 0;
+std::vector<GameObject*> g_deferred_active_gos;
+
+void flush_deferred_active() {
+    if (g_deferred_active_gos.empty()) return;
+    std::vector<GameObject*> batch;
+    batch.swap(g_deferred_active_gos);
+    if (batch.size() == 1) {
+        if (batch[0] && !batch[0]->is_destroyed()) batch[0]->refresh_active_in_hierarchy(true);
+        return;
+    }
+    std::unordered_set<const GameObject*> in_batch;
+    in_batch.reserve(batch.size());
+    std::vector<GameObject*> unique_batch;
+    unique_batch.reserve(batch.size());
+    for (GameObject* go : batch) {
+        if (go && !go->is_destroyed() && in_batch.insert(go).second) unique_batch.push_back(go);
+    }
+    for (GameObject* go : unique_batch) {
+        if (go->is_destroyed()) continue;
+        Transform* t = go->transform();
+        GameObject* parent_go = (t && t->parent) ? t->parent->game_object : nullptr;
+        if (!parent_go || !in_batch.count(parent_go)) go->refresh_active_in_hierarchy(true);
+    }
+}
+
+struct HierarchyLoadScope {
+    bool active;
+    explicit HierarchyLoadScope(bool enable) : active(enable) {
+        if (active) g_hierarchy_load_depth++;
+    }
+    ~HierarchyLoadScope() {
+        if (active && --g_hierarchy_load_depth == 0) flush_deferred_active();
+    }
+    HierarchyLoadScope(const HierarchyLoadScope&) = delete;
+    HierarchyLoadScope& operator=(const HierarchyLoadScope&) = delete;
+};
+
 // A component's GameObject attaches it (in m_Component order); loading it is enough.
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
     if (!game_object.null()) load(h.file, game_object);
 }
 
 Object* load_game_object(ser::ObjectHandle h) {
+    const bool defer_prefab = h.file != g_loading_scene_file;
+    HierarchyLoadScope scope(defer_prefab);
     u::GameObject d;
     if (!db().load(h, d)) return nullptr;
     auto* go = new GameObject();
@@ -60,6 +103,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
+    if (defer_prefab) g_deferred_active_gos.push_back(go);
     if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
@@ -69,7 +113,7 @@ Object* load_game_object(ser::ObjectHandle h) {
                   (long long)p.path_id);
             continue;
         }
-        go->add_component(c, h.file != g_loading_scene_file);
+        go->add_component(c, false);
     }
     if (go->components.empty() || !dynamic_cast<Transform*>(go->components[0]))
         RWARN("scene", "GameObject '%s': first component is not a Transform", go->name.c_str());
@@ -77,6 +121,8 @@ Object* load_game_object(ser::ObjectHandle h) {
 }
 
 Object* load_transform(ser::ObjectHandle h) {
+    const bool defer_prefab = h.file != g_loading_scene_file;
+    HierarchyLoadScope scope(defer_prefab);
     u::Transform d;
     if (!db().load(h, d)) return nullptr;
     auto* t = new Transform();
@@ -90,11 +136,13 @@ Object* load_transform(ser::ObjectHandle h) {
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (defer_prefab && t->game_object) g_deferred_active_gos.push_back(t->game_object);
     return t;
 }
 
 Object* load_rect_transform(ser::ObjectHandle h) {
+    const bool defer_prefab = h.file != g_loading_scene_file;
+    HierarchyLoadScope scope(defer_prefab);
     u::RectTransform d;
     if (!db().load(h, d)) return nullptr;
     auto* t = new RectTransform();
@@ -113,7 +161,7 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (defer_prefab && t->game_object) g_deferred_active_gos.push_back(t->game_object);
     return t;
 }
 
@@ -322,17 +370,19 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     }
     const bool log_fields = log_fields_enabled();
     const bool want_summary = g_keep_field_results || log_fields;
-    std::string detailed_what;
-    if (log_fields)
-        detailed_what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
-    const std::string& what = log_fields ? detailed_what : meta.full_name;
+    FieldReadLabel label;
+    label.class_name = meta.full_name.c_str();
+    label.file_name = h.file->name().c_str();
+    label.path_id = h.info->path_id;
     const size_t raw_size = d.raw.size();
-    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what, want_summary);
+    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, label, want_summary);
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
     std::vector<uint8_t>().swap(d.raw);
-    if (log_fields)
+    if (log_fields) {
+        std::string what = label.format();
         RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, raw_size, fr.fields,
              fr.summary.empty() ? "" : ": ", fr.summary.c_str());
+    }
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
         // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.

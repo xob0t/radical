@@ -109,6 +109,8 @@ public:
     bool cstr(std::string& out);
     // A Unity string: int32 length, bytes, then align to 4.
     bool aligned_string(std::string& out);
+    // Zero-copy view into the reader's buffer for a Unity string (valid while the backing buffer lives).
+    bool aligned_string_view(const char*& data, uint32_t& len);
 
 private:
     bool raw(void* dst, size_t n);
