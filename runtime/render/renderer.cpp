@@ -1560,7 +1560,14 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
 
 // --- device ----------------------------------------------------------------------------------
 
+namespace {
+gfx::Device* g_test_device = nullptr;
+}
+
+void set_device_for_test(gfx::Device* dev) { g_test_device = dev; }
+
 gfx::Device* device() {
+    if (g_test_device) return g_test_device;
     static bool sized = false;
     if (!sized) {
         sized = true;
@@ -1755,26 +1762,65 @@ inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
 
 }  // namespace
 
+Matrix4 transform_local_matrix(const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = Matrix4::identity();
+        m.m[0] = s.x;
+        m.m[5] = s.y;
+        m.m[10] = s.z;
+        m.m[12] = p.x;
+        m.m[13] = p.y;
+        m.m[14] = p.z;
+        return m;
+    }
+    return Matrix4::trs(p, q, s);
+}
+
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = parent;
+        if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+            m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+            m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+            m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+        }
+        if (s.x != 1.0f) {
+            m.m[0] *= s.x;
+            m.m[1] *= s.x;
+            m.m[2] *= s.x;
+        }
+        if (s.y != 1.0f) {
+            m.m[4] *= s.y;
+            m.m[5] *= s.y;
+            m.m[6] *= s.y;
+        }
+        if (s.z != 1.0f) {
+            m.m[8] *= s.z;
+            m.m[9] *= s.z;
+            m.m[10] *= s.z;
+        }
+        return m;
+    }
+    return mul_affine(parent, Matrix4::trs(p, q, s));
+}
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
     Matrix4 m = Matrix4::identity();
     bool first = true;
     // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
     walk_ancestors_root_first(t, [&](const Transform* c) {
-        const Vector3 p = fast_local_position(c);
-        const Quaternion& q = c->local_rotation;
-        const Vector3& s = c->local_scale;
         if (first) {
-            m = Matrix4::trs(p, q, s);
+            m = transform_local_matrix(c);
             first = false;
-        } else if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
-            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
-                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
-                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
-                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
-            }
         } else {
-            m = mul_affine(m, Matrix4::trs(p, q, s));
+            m = compose_transform_local(m, c);
         }
     });
     return m;
@@ -2916,6 +2962,8 @@ const std::vector<std::string>* merge_keywords(const std::vector<std::string>& m
     return &merged;
 }
 
+bool draw_batching_enabled() { return batching_enabled(); }
+
 bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
 
 bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
@@ -3032,11 +3080,24 @@ bool submit_transient_draw(const TransientDraw& draw) {
         call.first_index = uint32_t(ioff / elem);
     }
 
-    const std::vector<std::string>* kws = merge_keywords(draw.material->keywords, draw.extra_keywords);
-    Props props{draw.override_props, &draw.material->props, &sd, nullptr};
-    DrawEnv env = make_env(draw.world);
+    return submit_draw_call(draw.material, draw.override_props, draw.extra_keywords, draw.world, draw.camera_pass_only,
+                            call);
+}
+
+bool submit_draw_call(Material* material, const PropertySheet* override_props,
+                      const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
+                      const gfx::DrawCall& call) {
+    if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || call.index_count == 0)
+        return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+    Props props{override_props, &material->props, &sd, nullptr};
+    DrawEnv env = make_env(world);
     for (const ShaderPass& pass : sub->passes) {
-        if (draw.camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         draw_pass(sd, pass, props, *kws, env, call);
     }
     return true;
