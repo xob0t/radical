@@ -895,7 +895,6 @@ void test_world_position_stays() {
                    "Instantiate(sceneChild, newParent, false) transforms local position by newParent only");
             player::destroy_immediate(child_local_clone);
         }
-
         player::destroy_immediate(old_parent);
     }
 
