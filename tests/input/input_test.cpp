@@ -258,7 +258,29 @@ void test_keycode_names() {
     expect_eq(input::keycode_from_key_name("joystick 1 button 0"), input::key::Joystick1Button0,
               "key name 'joystick 1 button 0'");
     expect_eq(input::keycode_from_key_name("mouse 0"), input::key::Mouse0, "key name 'mouse 0'");
+    expect_eq(input::keycode_from_key_name("LEFT SUPER"), 311, "key name 'LEFT SUPER' case-insensitive alias -> 311");
+    expect_eq(input::keycode_from_key_name("Right Super"), 312, "key name 'Right Super' -> 312");
+    expect_eq(input::keycode_from_key_name("JOYSTICK 8 BUTTON 19"), input::key::Joystick1Button0 + 7 * 20 + 19,
+              "key name 'JOYSTICK 8 BUTTON 19' uppercase");
+    expect_eq(input::keycode_from_key_name(std::string(80, 'x')), input::key::None,
+              "over-long unknown key name (>64B spill) -> None");
+    expect_eq(input::keycode_from_enum_name("RightCommand"), 309, "RightCommand alias -> 309");
+    expect_eq(input::keycode_from_enum_name("RIGHTAPPLE"), 309, "RIGHTAPPLE alias -> 309");
     expect_eq(input::keycode_name(13), std::string("Return"), "keycode_name(13) == 'Return'");
+
+    // Canonical "joystick <n> analog <a>" validation: rejects leading zeros, signs, and out-of-range ids.
+    bool found = false;
+    input::get_axis("joystick 1 analog 0", true, &found);
+    expect(found, "joystick 1 analog 0 is recognized");
+    input::get_axis("joystick 16 analog 27", true, &found);
+    expect(found, "joystick 16 analog 27 is recognized");
+    for (const char* bad : {"joystick 01 analog 0", "joystick 1 analog 00", "joystick +1 analog 0",
+                            "joystick 0 analog 0", "joystick 17 analog 0", "joystick 1 analog 28",
+                            "joystick 1 analog 0 ", "joystick 1 analog"}) {
+        found = true;
+        input::get_axis(bad, true, &found);
+        expect(!found, std::string("rejects malformed joystick axis name: ") + bad);
+    }
 }
 
 void test_input_script_playback(const std::string& script_path) {

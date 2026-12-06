@@ -244,6 +244,22 @@ class VitaPackage(Chain):
         (cache_dir / f"{key:016x}.gxp").write_bytes(entry)
         self.a.vita_shader_cache = str(cache_dir)
         self.chain()
+
+        # Without PC radical.exe / *_Data, a cache missing manifest.json or missing shader_sources is refused.
+        with self.assertRaises(SystemExit) as cm:
+            build.stage_package(self.p, self.a)
+        self.assertIn("re-run precompile_shaders.py", str(cm.exception))
+
+        (cache_dir / "manifest.json").write_text(json.dumps({"schema": 2, "count": 1}), encoding="utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            build.stage_package(self.p, self.a)
+        self.assertIn("re-run precompile_shaders.py", str(cm.exception))
+
+        # With a valid matching manifest.json, packaging succeeds.
+        (cache_dir / "manifest.json").write_text(
+            json.dumps({"schema": 2, "shader_sources": precomp.shader_sources_digest(), "count": 1}),
+            encoding="utf-8",
+        )
         build.stage_package(self.p, self.a)
         pkg = self.p.package
         pack_bytes = (pkg / "shader-cache.bin").read_bytes()
@@ -257,7 +273,7 @@ class VitaPackage(Chain):
         files, _ = vita.package_files(pkg)
         self.assertIn("shader-cache.bin", [n for _, n in files])
 
-        # Stale shader_cache_sources in provenance / build-info is refused by vita.package_files and build.check_stage.
+        # Stale shader_cache_sources in provenance / build-info is refused when PC exact-key check is unavailable.
         prov_path = pkg / vita.PROVENANCE
         prov = json.loads(prov_path.read_text(encoding="utf-8"))
         saved_prov = prov_path.read_text(encoding="utf-8")
@@ -268,16 +284,45 @@ class VitaPackage(Chain):
         with self.assertRaises(SystemExit) as ce:
             build.check_chain(self.p, self.a, "vpk")
         self.assertIn("other Radical shader sources", str(ce.exception))
+
+        # When PC --export-cg-jobs exact key check runs and confirms all exported keys are in shader-cache.bin,
+        # unrelated edits (differing shader_cache_sources) are accepted by check_chain and vita.package_files.
+        with mock.patch.object(build, "_verify_shader_cache_keys_if_possible", return_value=(1, [])):
+            verified = {}
+            build.check_chain(self.p, self.a, "vpk", _verified_out=verified)
+            self.assertEqual(verified["shader_cache_sha256"], prov["outputs"]["shader-cache.bin"])
+            vfiles, _ = vita.package_files(pkg, verified_shader_cache_sha256=verified["shader_cache_sha256"])
+            self.assertIn("shader-cache.bin", [n for _, n in vfiles])
+            with self.assertRaises(vita.Failed):
+                vita.package_files(pkg, verified_shader_cache_sha256="f" * 64)
+
+        # If exact key check reports a missing exported key, check_chain refuses with "re-run precompile_shaders.py".
+        missing_job = {"key": 0x1122334455667788, "stage": 1, "label": b"Sprites/Default pass 0 fs", "source": b"", "defines": []}
+        with mock.patch.object(build, "_verify_shader_cache_keys_if_possible", return_value=(2, [missing_job])):
+            with self.assertRaises(SystemExit) as ce:
+                build.check_chain(self.p, self.a, "vpk")
+            self.assertIn("missing 1/2", str(ce.exception))
+            self.assertIn("re-run precompile_shaders.py", str(ce.exception))
         prov_path.write_text(saved_prov, encoding="utf-8")
 
-        # Passing a --vita-shader-cache folder whose manifest.json names stale shader_sources fails fast.
+        # Passing a --vita-shader-cache folder whose manifest.json names stale shader_sources fails fast without PC check,
+        # succeeds when PC exact-key check confirms all keys are present, and fails if any exported key is missing.
         (cache_dir / "manifest.json").write_text(json.dumps({"shader_sources": "0" * 64}), encoding="utf-8")
         with self.assertRaises(SystemExit) as cm:
             build.stage_package(self.p, self.a)
         self.assertIn("different Radical shader sources", str(cm.exception))
-        (cache_dir / "manifest.json").unlink()
+        with mock.patch.object(build, "_verify_shader_cache_keys_if_possible", return_value=(1, [])):
+            build.stage_package(self.p, self.a)
+        with mock.patch.object(build, "_verify_shader_cache_keys_if_possible", return_value=(2, [missing_job])):
+            with self.assertRaises(SystemExit) as cm:
+                build.stage_package(self.p, self.a)
+            self.assertIn("missing 1/2", str(cm.exception))
+            self.assertIn("re-run precompile_shaders.py", str(cm.exception))
 
         # Re-running package without --vita-shader-cache after a cached package warns loudly.
+        (cache_dir / "manifest.json").write_text(
+            json.dumps({"shader_sources": precomp.shader_sources_digest()}), encoding="utf-8"
+        )
         build.stage_package(self.p, self.a)
         self.a.vita_shader_cache = None
         import io as _io

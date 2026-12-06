@@ -479,6 +479,41 @@ void shrink_and_scratch() {
     }
     expect(cache.stats().capacity == 16, "halved ScopedBoost restores baseline on exit");
     BlockCache::set_free_heap_probe(nullptr);
+
+    // Failed shrink under memory pressure must free the arena and drop cached blocks instead of staying boosted,
+    // while a failed grow must keep the existing smaller arena intact.
+    auto fail_alloc = [](size_t) -> void* { return nullptr; };
+    {
+        BlockCache::ScopedBoost boosted(cache, 64);
+        expect(cache.stats().capacity == 64 && cache.arena_bytes() == 64 * BlockCache::kBlock,
+               "ScopedBoost grows to 64 blocks before simulated OOM on shrink");
+        BlockCache::set_alloc_for_tests(fail_alloc);
+    }
+    BlockCache::set_alloc_for_tests(nullptr);
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 0 && cache.stats().blocks == 0,
+           "ScopedBoost exit frees boosted arena and drops cached blocks when shrink malloc fails");
+
+    // Subsequent read lazily reallocates at the shrunk capacity and returns exact bytes.
+    const bool after_drop_ok = cache.read(1, file, raw.size(), 2 * BlockCache::kBlock, buf, sizeof buf, ra, io) &&
+                               std::memcmp(buf, raw.data() + 2 * BlockCache::kBlock, sizeof buf) == 0;
+    expect(after_drop_ok && cache.arena_bytes() == 16 * BlockCache::kBlock && cache.stats().blocks >= 1,
+           "reads after dropped-arena shrink lazily reallocate at the shrunk capacity");
+
+    // Direct set_capacity grow failure leaves existing arena and cached blocks untouched.
+    const size_t blocks_before_grow_fail = cache.stats().blocks;
+    BlockCache::set_alloc_for_tests(fail_alloc);
+    expect(!cache.set_capacity(64), "failed grow returns false");
+    BlockCache::set_alloc_for_tests(nullptr);
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock &&
+               cache.stats().blocks == blocks_before_grow_fail,
+           "failed grow keeps the existing arena and cached blocks");
+
+    // Direct set_capacity shrink failure frees the arena and sets capacity to the smaller target.
+    BlockCache::set_alloc_for_tests(fail_alloc);
+    expect(cache.set_capacity(8), "shrink returns true when dropping arena on malloc failure");
+    BlockCache::set_alloc_for_tests(nullptr);
+    expect(cache.stats().capacity == 8 && cache.arena_bytes() == 0 && cache.stats().blocks == 0,
+           "direct shrink failure drops arena and lowers capacity to target");
 }
 
 // A scan in file order reads ahead: few reads for many blocks.

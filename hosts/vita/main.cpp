@@ -135,8 +135,14 @@ double mib(double b) { return b / 1048576.0; }
 
 void log_memory(const char* when) {
     SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
     fm.size = sizeof fm;
-    sceKernelGetFreeMemorySize(&fm);
+    size_t free_user = 0, free_cdram = 0, free_phycont = 0;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) {
+        free_user = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+        free_cdram = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
+        free_phycont = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_phycont));
+    }
     struct mallinfo mi = mallinfo();
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     RLOG("mem",
@@ -145,7 +151,7 @@ void log_memory(const char* when) {
          "phycont %.1f MiB",
          when, mib(mi.uordblks), mib(mi.arena), _newlib_heap_size_user >> 20, mib(g.cdram.used), mib(g.cdram.peak),
          mib(g.cdram.reserved), mib(g.lpddr.used), mib(g.lpddr.peak), mib(g.lpddr.reserved), mib(g.fixed),
-         mib(fm.size_user), mib(fm.size_cdram), mib(fm.size_phycont));
+         mib(double(free_user)), mib(double(free_cdram)), mib(double(free_phycont)));
 }
 
 // Read-back rows come bottom first (Unity's order); PNGs are top first. (What Vita3K needs for

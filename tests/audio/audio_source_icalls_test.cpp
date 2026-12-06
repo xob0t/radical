@@ -157,6 +157,32 @@ int main() {
     const float v_resumed = tail_sample();
     expect(std::fabs(v_resumed - expected_boosted) < 0.005f, "output resumes at boosted level after unpause");
 
+    // Generic Radical.Audio bus dynamics icalls resolve and clamp through a bus limiter.
+    auto set_bus = icall<void (*)(int32_t, int32_t, float, float)>(
+        "Radical.Audio::SetBus(System.Int32,System.Int32,System.Single,System.Single)");
+    auto clear_bus_fx =
+        icall<void (*)(int32_t, bool)>("Radical.Audio::ClearBusEffects(System.Int32,System.Boolean)");
+    auto add_bus_comp =
+        icall<void (*)(int32_t, float, float, float, float, float, bool, bool, int32_t)>(
+            "Radical.Audio::AddBusCompressor(System.Int32,System.Single,System.Single,System.Single,System.Single,"
+            "System.Single,System.Boolean,System.Boolean,System.Int32)");
+    auto add_bus_lim = icall<void (*)(int32_t, float, float, float, bool)>(
+        "Radical.Audio::AddBusLimiter(System.Int32,System.Single,System.Single,System.Single,System.Boolean)");
+    auto set_src_bus = icall<void (*)(void*, int32_t, float)>(
+        "Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,System.Single)");
+    expect(set_bus && clear_bus_fx && add_bus_comp && add_bus_lim && set_src_bus,
+           "all 5 Radical.Audio bus dynamics icalls resolve");
+    clear_bus_fx(0, false);  // probe no-op
+    set_listener_vol(1.0f);
+    set_bus(1, 0, 1.0f, 1.0f);
+    clear_bus_fx(1, true);
+    add_bus_lim(1, 40.0f, -12.0f, 0.0f, true);  // ceiling -12 dBFS (~0.2512)
+    m->set_source_bus(tone_src->source, 1, 4.0f);  // 0.125 * 4 = 0.5 -> clamped to ~0.2512
+    const float v_limited = tail_sample();
+    const float ceil_m12 = std::pow(10.0f, -12.0f / 20.0f);
+    expect(std::fabs(v_limited - ceil_m12) < 0.005f,
+           "bus limiter icall clamps routed voice to -12 dBFS ceiling");
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);
     std::_Exit(g_failures ? 1 : 0);
