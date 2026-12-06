@@ -36,6 +36,7 @@
 #include "render/ui.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 #include "serialize/pooled_fs.h"
 
 namespace radical::player::stats {
@@ -964,6 +965,7 @@ void frame_end(int frame, double work_seconds) {
             RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
             serialize::log_descriptor_stats(("frame " + std::to_string(frame) + " end").c_str());
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
+            if (frame == 0) serialize::BlockCache::shrink_after_startup();
         }
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
