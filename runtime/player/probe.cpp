@@ -619,6 +619,7 @@ void probe_prefs() {
 // Every MonoBehaviour in the data, loaded and its managed fields read.
 void probe_fields() {
     assets::set_keep_field_results(true);
+    assets::db().discover();
     for (serialize::SerializedFile* f : assets::db().files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
             if (f->object_class_id(o) != 114) continue;
@@ -1612,6 +1613,7 @@ void probe_programs() {
             if (!n.empty()) only.push_back(n);
     }
     serialize::AssetDatabase& db = assets::db();
+    db.discover();
     std::vector<std::string> names;
     for (serialize::SerializedFile* f : db.files())
         for (const serialize::ObjectInfo& info : f->objects()) {

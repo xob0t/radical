@@ -44,6 +44,9 @@ public:
     // Opens globalgamemanagers, every level the BuildSettings lists, and all of their externals.
     // Returns the number of files open.
     size_t discover();
+    // Opens globalgamemanagers, sharedassets*.assets for every scene in BuildSettings, resources.assets,
+    // and all of their externals, without eagerly opening level* scene files. Idempotent.
+    size_t discover_shared();
     const std::vector<SerializedFile*>& files() const { return order_; }
     const std::string& data_dir() const { return data_dir_; }
     IFileSystem& file_system() { return fs_; }
@@ -225,6 +228,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<IFile>> streams_;
     std::unordered_map<std::string, std::vector<std::pair<SerializedFile*, unity::PPtr>>> resource_index_;
     bool resource_index_built_ = false;
+    bool shared_discovered_ = false;
     std::vector<uint8_t> scratch_;
 };
 
