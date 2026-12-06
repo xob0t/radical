@@ -67,7 +67,6 @@ target_sources(radical_runtime PRIVATE
   runtime/render/bc_decode.cpp
   runtime/render/texture_budget.cpp
   runtime/render/texture_pack.cpp
-  runtime/render/texture_pack_check.cpp
   runtime/render/texture_pack_manifest.cpp
   runtime/render/texture_pack_file.cpp
   runtime/render/texture_pack_preload.cpp
@@ -83,7 +82,6 @@ target_sources(radical_runtime PRIVATE
   runtime/render/mesh_decode.cpp
   runtime/render/line.cpp
   runtime/bindings/line.cpp
-  runtime/render/probe.cpp
   runtime/render/program_source.cpp
   runtime/render/builtin_cg.cpp
   runtime/render/properties.cpp

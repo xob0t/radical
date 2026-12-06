@@ -52,6 +52,7 @@ public:
             desc.format != gfx::Format::RGBA8_SRGB) {
             t->desc.format = gfx::Format::RGBA8;
         }
+        if (desc.mips > 1) t->desc.mips = 1;
         return t;
     }
     void update_texture(gfx::Texture*, int, const void*, size_t) override {}
@@ -200,6 +201,19 @@ int main() {
         expect(r8->create_on(&fake) && fake.create_count == 1,
                "repeated create() after backend format substitution does not reallocate");
         r8->release();
+
+        // When the backend clamps mips to 1 (like GxmDevice), a mipmapped RT must not reallocate on repeated create().
+        fake.create_count = 0;
+        auto* mipped = new render::RenderTexture();
+        mipped->width = 32;
+        mipped->height = 32;
+        mipped->color_format = render::fmt::R8G8B8A8_UNorm;
+        mipped->use_mipmap = true;
+        expect(mipped->create_on(&fake) && fake.create_count == 1 && mipped->color && mipped->color->desc.mips == 1,
+               "mipmapped RT created on mip-clamping device");
+        expect(mipped->create_on(&fake) && fake.create_count == 1,
+               "repeated create() after backend mip clamp does not reallocate");
+        mipped->release();
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

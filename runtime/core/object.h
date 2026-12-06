@@ -5,12 +5,14 @@
 // Everything else goes through icalls, so the layout is otherwise ours.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -109,32 +111,41 @@ public:
     int32_t instance_id = 0;
     ClassID class_id;
     std::string name;
-    uint32_t hide_flags = 0;
-    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
-    // False for scene objects, runtime-created objects, and Instantiate clones.
-    bool persistent_asset = false;
+    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
+    // Atomic: written under managed.cpp's bind lock and read lock-free.
+    std::atomic<Il2CppClass*> managed_class{nullptr};
+    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
+    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
+    std::atomic<void*> wrapper_handle{nullptr};
+    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
+    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
+    std::atomic<uint32_t> wrapper_slot{0};
+    // Creation number (monotonic) and internal table indices (core/object.cpp).
+    uint32_t creation = 0;
+    uint32_t slot = 0;
+    uint32_t class_index = 0;
+    uint16_t hide_flags = 0;
     // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    // Separate bytes (not bitfields) so off-main-thread begin_destroy() cannot race with main-thread flag writes.
     bool destroying = false;
     // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
     // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
     // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
     bool destroyed = false;
-    bool is_destroyed() const { return destroyed; }
-    // Creation number (monotonic) and internal table indices (core/object.cpp).
-    uint32_t creation = 0;
-    uint32_t slot = 0;
-    uint32_t class_index = 0;
-    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
-    // Atomic: written under managed.cpp's bind lock and read lock-free.
-    std::atomic<Il2CppClass*> managed_class{nullptr};
-    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
-    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
-    std::atomic<uint32_t> wrapper_slot{0};
-    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
-    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
-    std::atomic<void*> wrapper_handle{nullptr};
+    // Main-thread lifecycle/origin flags packed into one byte.
+    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
+    // False for scene objects, runtime-created objects, and Instantiate clones.
+    bool persistent_asset : 1;
+    // True for objects loaded from a scene file (levelN).
+    bool from_scene_file : 1;
+    // Set once assets::finish() has registered this object's persistent id and metadata.
+    bool asset_finished : 1;
 
+    bool is_destroyed() const { return destroyed; }
     bool is_component() const;
+    // Unity's Object.name semantics: attached Components share their GameObject's name instead of duplicating it.
+    const std::string& effective_name() const;
+    void set_effective_name(std::string n);
     // Called once by retire_object() after begin_destroy() to unlink scene/component/engine references while
     // keeping the C++ object alive in the graveyard until flush_graveyard().
     virtual void on_retire() {}
@@ -148,8 +159,8 @@ protected:
 
 private:
     friend void retire_object(Object* o);
-    std::atomic<bool> registered_{false};
     bool deferred_register_ = false;
+    std::atomic<bool> registered_{false};
 };
 
 class Component : public Object {
@@ -195,6 +206,29 @@ protected:
     Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
 };
+
+// Visits `t` and every ancestor from root down to `t` (root-first), iteratively.
+// Uses a 64-entry stack buffer (no heap allocation for chains <= 64 deep) and falls back to
+// std::vector for deeper bone chains without risking stack overflow.
+template <class Fn>
+inline void walk_ancestors_root_first(const Transform* t, Fn&& fn) {
+    if (!t) return;
+    const Transform* small[64];
+    std::vector<const Transform*> big;
+    const Transform** chain = small;
+    size_t n = 0;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (n == 64) {
+            big.assign(small, small + 64);
+            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
+            chain = big.data();
+            n = big.size();
+            break;
+        }
+        small[n++] = cur;
+    }
+    for (size_t i = n; i-- > 0;) fn(chain[i]);
+}
 
 class RectTransform final : public Transform {
 public:
@@ -434,17 +468,27 @@ public:
     int32_t serialized_class_id = 0;
 };
 
+// Interned GameObject tag table (index 0 is always "Untagged").
+// Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;
+// lookup paths (CompareTag, TagHandle, FindGameObjectsWithTag) use non-inserting find_tag_id().
+uint16_t intern_tag(const std::string& tag);
+int32_t find_tag_id(const std::string& tag);
+const std::string& tag_from_id(uint16_t id);
+
 class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
     void on_retire() override;
     std::vector<Component*> components;  // components[0] is the Transform
-    bool active = true;
     int32_t layer = 0;
-    std::string tag = "Untagged";
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
+    uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
+    bool active = true;
+
+    const std::string& tag() const { return tag_from_id(tag_id); }
+    void set_tag(const std::string& t) { tag_id = intern_tag(t); }
 
     Transform* transform() const;
     void add_component(Component* c);
@@ -529,10 +573,67 @@ std::vector<T*> objects_of_class(ClassID id) {
     for (Object* o : v) out.push_back(static_cast<T*>(o));
     return out;
 }
+
+// Generation-keyed cache over objects_of_class<T>(id), returning an immutable shared_ptr snapshot.
+// Rebuilds only when class_generation(id) changes (an object of that class is made, destroyed, or retired).
+// Callers keep the returned shared_ptr alive across their loop so re-entrant creation/destruction cannot
+// invalidate the vector being iterated.
+template <class T>
+class ClassCache {
+public:
+    using Snapshot = std::shared_ptr<const std::vector<T*>>;
+
+    explicit ClassCache(ClassID id) : id_(id) {}
+
+    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, rebuilt); }
+
+    template <class Compare>
+    Snapshot get(Compare&& less, bool* rebuilt = nullptr) {
+        return get_impl(&less, rebuilt);
+    }
+
+    uint64_t generation() const { return generation_; }
+
+private:
+    template <class ComparePtr>
+    Snapshot get_impl(ComparePtr less, bool* rebuilt) {
+        const uint64_t gen = class_generation(id_);
+        if (list_ && gen == generation_) {
+            if (rebuilt) *rebuilt = false;
+            return list_;
+        }
+        std::vector<T*> out = objects_of_class<T>(id_);
+        if constexpr (!std::is_same_v<ComparePtr, std::nullptr_t>) {
+            std::sort(out.begin(), out.end(), *less);
+        }
+        generation_ = gen;
+        list_ = std::make_shared<const std::vector<T*>>(std::move(out));
+        if (rebuilt) *rebuilt = true;
+        return list_;
+    }
+
+    ClassID id_;
+    uint64_t generation_ = ~uint64_t(0);
+    Snapshot list_;
+};
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
+struct ObjectTableMemory {
+    HeapBytes slots;
+    HeapBytes live;
+    HeapBytes classes;
+    HeapBytes moved;
+    size_t moved_count = 0;
+    HeapBytes total() const {
+        HeapBytes h;
+        h.add(slots);
+        h.add(live);
+        h.add(classes);
+        h.add(moved);
+        return h;
+    }
+};
+ObjectTableMemory object_table_memory();
 HeapBytes object_table_bytes();
-// Heap bytes of a std::string's characters (none while they fit in the string itself).
-inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
 // Returns false without changing the object if another live object already owns instance_id.

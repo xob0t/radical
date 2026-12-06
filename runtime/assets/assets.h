@@ -81,4 +81,14 @@ int32_t class_id_of(const Object* o);
 // for MonoBehaviours, the engine class otherwise. Null when unknown.
 Il2CppClass* managed_class_of(serialize::ObjectHandle h);
 
+struct TableMemoryStats {
+    HeapBytes cache;
+    HeapBytes origin;
+    HeapBytes loaded;
+    HeapBytes field_results;
+    HeapBytes exec_order;
+    size_t field_result_count = 0;
+};
+TableMemoryStats table_memory_stats();
+
 }  // namespace radical::assets
