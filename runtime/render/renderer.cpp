@@ -70,6 +70,11 @@ void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
     std::vector<uint8_t> flipped(rgba.size());
     size_t row = size_t(w) * 4;
     for (int y = 0; y < h; y++) std::memcpy(&flipped[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
+    // The presented back buffer has no transparency on screen: force opaque alpha so cameras that
+    // clear to (0, 0, 0, 0) do not appear white in PNG viewers when no post-process overwrites alpha.
+    if (!rt) {
+        for (size_t i = 3; i < flipped.size(); i += 4) flipped[i] = 255;
+    }
     std::string path = shot_out_dir() + file;
     bool ok = image::write_png(path, flipped.data(), w, h);
     std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
