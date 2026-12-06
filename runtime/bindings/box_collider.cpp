@@ -57,8 +57,6 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-#define OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
-
 struct BoxData {
     u::PPtr game_object;
     bool enabled = true;
@@ -67,11 +65,11 @@ struct BoxData {
     u::Vector3 size{1, 1, 1};
 };
 const ser::Field kBoxFields[] = {
-    {"m_GameObject", ser::FieldKind::Struct, OFF(BoxData, game_object), &u::PPtr::kFields, nullptr, true},
-    {"m_Enabled", ser::FieldKind::Bool, OFF(BoxData, enabled), nullptr, nullptr, true},
-    {"m_IsTrigger", ser::FieldKind::Bool, OFF(BoxData, is_trigger), nullptr, nullptr, true},
-    {"m_Center", ser::FieldKind::Struct, OFF(BoxData, center), &u::Vector3::kFields, nullptr, true},
-    {"m_Size", ser::FieldKind::Struct, OFF(BoxData, size), &u::Vector3::kFields, nullptr, true},
+    RADICAL_SER_STRUCT_OPT(BoxData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(BoxData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD_OPT(BoxData, "m_IsTrigger", Bool, is_trigger),
+    RADICAL_SER_STRUCT_OPT(BoxData, "m_Center", center, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(BoxData, "m_Size", size, &u::Vector3::kFields),
 };
 const ser::FieldTable kBoxTable = {"BoxCollider", kBoxFields, sizeof(kBoxFields) / sizeof(kBoxFields[0])};
 

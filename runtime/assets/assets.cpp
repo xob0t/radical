@@ -319,7 +319,12 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
     g_next_persistent_id += 2;
     set_instance_id(o, g_next_persistent_id);
-    if (o->name.empty()) o->name = db().object_name(h);
+    // GameObject, MonoBehaviour and MonoScript factories already populated o->name before adopt(), and Unity
+    // Components do not serialize m_Name (effective_name() delegates to their GameObject). Skip redundant
+    // object_name() re-reads on every component / unnamed MonoBehaviour during scene loads.
+    if (o->name.empty() && o->class_id != ClassID::MonoBehaviour && o->class_id != ClassID::GameObject &&
+        o->class_id != ClassID::MonoScript && !o->is_component())
+        o->name = db().object_name(h);
     if (!o->managed_class.load(std::memory_order_acquire)) {
         Il2CppClass* expected = nullptr;
         o->managed_class.compare_exchange_strong(expected, engine_class(class_id_of(o)), std::memory_order_acq_rel);

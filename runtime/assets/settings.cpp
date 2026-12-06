@@ -293,4 +293,34 @@ int32_t sorting_layer_order(uint32_t unique_id) {
     return sorting_layer_order(settings(), unique_id);
 }
 
+int32_t sorting_layer_order_from_name(const Settings& s, const std::string& name) {
+    for (const SortingLayer& sl : s.sorting_layers)
+        if (sl.name == name) return sl.order;
+    return 0;
+}
+
+int32_t sorting_layer_order_from_name(const std::string& name) {
+    return sorting_layer_order_from_name(settings(), name);
+}
+
+int32_t sorting_layer_id(const Settings& s, const std::string& name) {
+    for (const SortingLayer& sl : s.sorting_layers)
+        if (sl.name == name) return int32_t(sl.unique_id);
+    return 0;
+}
+
+int32_t sorting_layer_id(const std::string& name) {
+    return sorting_layer_id(settings(), name);
+}
+
+std::string sorting_layer_name(const Settings& s, int32_t id, const char* fallback) {
+    for (const SortingLayer& sl : s.sorting_layers)
+        if (sl.unique_id == uint32_t(id)) return sl.name;
+    return fallback ? std::string(fallback) : std::string();
+}
+
+std::string sorting_layer_name(int32_t id, const char* fallback) {
+    return sorting_layer_name(settings(), id, fallback);
+}
+
 }  // namespace radical::assets

@@ -79,8 +79,16 @@ size_t AssetDatabase::discover() {
 SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (!from) return nullptr;
     if (file_id == 0) return from;
-    if (file_id < 0 || static_cast<size_t>(file_id) > from->externals().size()) return nullptr;
-    return file(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+    const size_t n = from->externals().size();
+    if (file_id < 0 || static_cast<size_t>(file_id) > n) return nullptr;
+    auto& slots = external_cache_[from];
+    if (slots.size() != n) slots.resize(n);
+    ExternalSlot& slot = slots[static_cast<size_t>(file_id - 1)];
+    if (!slot.resolved) {
+        slot.target = file(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+        slot.resolved = true;
+    }
+    return slot.target;
 }
 
 ObjectHandle AssetDatabase::find(SerializedFile* f, int64_t path_id) {

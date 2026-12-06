@@ -161,8 +161,7 @@ int axis_button(const std::string& name, int joy_num) {
     if (name.empty()) return key::None;
     int code = keycode_from_key_name(name);
     if (code == key::None) {
-        static std::map<std::string, int> warned;
-        if (warned[name]++ == 0) RWARN("input", "InputManager button '%s' is not a key name Unity knows", name.c_str());
+        RWARN_ONCE_KEY("input", name.c_str(), "InputManager button '%s' is not a key name Unity knows", name.c_str());
         return code;
     }
     if (joy_num > 0 && code >= key::JoystickButton0 && code < key::JoystickButton0 + kJoystickButtons)
