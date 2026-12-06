@@ -90,12 +90,12 @@ RADICAL_ICALL("UnityEngine.Shader::SetGlobalFloatImpl(System.Int32,System.Single
 
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalIntImpl(System.Int32)", int32_t, shader_get_global_int, (int32_t name)) {
     const PropValue* v = global_properties().find(name);
-    return v ? int32_t(v->v[0]) : 0;
+    return v ? int32_t(v->as_float()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalFloatImpl(System.Int32)", float, shader_get_global_float, (int32_t name)) {
     const PropValue* v = global_properties().find(name);
-    return v ? v->v[0] : 0.0f;
+    return v ? v->as_float() : 0.0f;
 }
 
 RADICAL_ICALL("UnityEngine.Shader::SetGlobalVectorImpl_Injected(System.Int32,UnityEngine.Vector4&)", void,
@@ -107,7 +107,7 @@ RADICAL_ICALL("UnityEngine.Shader::GetGlobalVectorImpl_Injected(System.Int32,Uni
               shader_get_global_vector, (int32_t name, Vector4* ret)) {
     if (!ret) return;
     const PropValue* v = global_properties().find(name);
-    if (v) std::memcpy(&ret->x, v->v, 16);
+    if (v) v->copy_vec4(&ret->x);
     else *ret = {0, 0, 0, 0};
 }
 
@@ -120,7 +120,7 @@ RADICAL_ICALL("UnityEngine.Shader::GetGlobalMatrixImpl_Injected(System.Int32,Uni
               shader_get_global_matrix, (int32_t name, Matrix4* ret)) {
     if (!ret) return;
     const PropValue* v = global_properties().find(name);
-    if (v) std::memcpy(ret->m, v->v, 64);
+    if (v) v->copy_matrix(ret->m);
     else *ret = Matrix4::identity();
 }
 
@@ -132,7 +132,7 @@ RADICAL_ICALL("UnityEngine.Shader::SetGlobalTextureImpl_Injected(System.Int32,Sy
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalTextureImpl_Injected(System.Int32)", intptr_t, shader_get_global_texture,
               (int32_t name)) {
     const PropValue* v = global_properties().find(name);
-    return managed::return_object(v && v->type == PropValue::Type::Texture ? v->texture : nullptr);
+    return managed::return_object(v ? v->texture() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Shader::FindBuiltin_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,

@@ -159,7 +159,7 @@ RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_cu
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_get_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
-    managed::set_out_string(ret, o ? o->effective_name() : std::string());
+    managed::set_out_string(ret, o ? o->effective_name().view() : std::string_view{});
 }
 
 RADICAL_ICALL("UnityEngine.Object::SetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -1400,8 +1400,16 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System
     if (!c || !key) return -1;
     std::lock_guard<std::mutex> lock(c->mutex);
     if (index < 0 || size_t(index) >= c->keys.size()) return -1;
+    NativeKeyframe moved = *key;
+    const float old_time = c->keys[size_t(index)].time;
     c->keys.erase(c->keys.begin() + index);
-    return c->add_key_locked(*key);
+    int32_t idx = c->add_key_locked(moved);
+    if (idx < 0) {
+        // Unity AnimationCurve.MoveKey: if another key already exists at key.time, keep the old key's time.
+        moved.time = old_time;
+        idx = c->add_key_locked(moved);
+    }
+    return idx;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::ClearKeys_Injected(System.IntPtr)", void, anim_curve_clear_keys,
