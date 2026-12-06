@@ -23,8 +23,6 @@ using render::Matrix4;
 
 namespace {
 
-constexpr float kDeg2Rad = um::kPi / 180.0f;
-
 // --- UnityEngine.Random -------------------------------------------------------------------------
 // One generator for the process, as Unity's. Unity seeds it from the clock at start-up; a
 // deterministic run (RADICAL_FIXED_DT) uses a fixed seed so frame N is the same on every run.
@@ -44,12 +42,12 @@ um::RandomState& rng() {
 
 RADICAL_ICALL("UnityEngine.Quaternion::AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)", void,
               quaternion_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
-    *ret = um::axis_angle(*axis, angle * kDeg2Rad);
+    *ret = um::axis_angle(*axis, angle * um::kDeg2Rad);
 }
 
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, quaternion_internal_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
-    *ret = um::axis_angle(*axis, angle * kDeg2Rad);
+    *ret = um::axis_angle(*axis, angle * um::kDeg2Rad);
 }
 
 // Quaternion.Euler: Unity rotates around z, then x, then y, so q = qy * qx * qz.
