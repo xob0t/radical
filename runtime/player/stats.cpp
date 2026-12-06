@@ -35,6 +35,7 @@
 #include "render/ui.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/pooled_fs.h"
 
 namespace radical::player::stats {
 
@@ -727,6 +728,7 @@ void log_draws(int first, int last) {
 
 // The record's end, and the texture pack's per-frame summary line.
 void end_record() {
+    serialize::log_descriptor_stats("end of run");
     if (render::texture_pack::active()) {
         if (g_load_counts.empty()) {
             RLOG("stats", "texture-pack per frame: no frame loaded a page");
@@ -878,6 +880,7 @@ void frame_end(int frame, double work_seconds) {
     for (int f : kStartupFrames)
         if (frame == f) {
             RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
+            serialize::log_descriptor_stats(("frame " + std::to_string(frame) + " end").c_str());
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
         }
     if (g_window_first < 0) g_window_first = frame;

@@ -4,103 +4,97 @@
 // (the audio streamer and the main thread share .resource files) need no lock and no seek.
 // The kernel reads straight into the caller's buffer: no stdio buffer, no extra copy.
 //
-// Descriptors are pooled (fd_pool.h): a large game's data is more files than the Vita lets a
-// process keep open, so at most kMaxOpen of them are open at once.
+// Descriptors are pooled (fd_pool.h, pooled_fs.h): a large game's data is more files than the
+// Vita lets a process keep open, so the loader's files share a budget of them.
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 
 #include "core/log.h"
 #include "core/profile.h"
-#include "serialize/fd_pool.h"
 #include "serialize/io.h"
+#include "serialize/pooled_fs.h"
 
 namespace radical::serialize {
 
 namespace {
 
-// Half of what a process gets: the game's own files (saves, its FMOD banks through FileStream), the log, the
-// texture pack's container, the run's files and the system modules the engine loads open theirs outside the pool.
-constexpr size_t kMaxOpen = 32;
+// A process gets about 64 descriptors. The budget is shared with the descriptors other code reports holding (the
+// game's own streams through the Win32 shim, the texture pack's container); the rest is left for what nobody counts:
+// the log, the system modules the engine loads, stdio files. An open that still fails with EMFILE gives back an idle
+// descriptor and tries again (fd_pool.h). RADICAL_IO_FD_CAP overrides the budget.
+constexpr size_t kBudget = 56;
 constexpr int kNotFound = int(0x80010002);  // SCE_ERROR_ERRNO_ENOENT
+constexpr int kTooMany = int(0x80010018);   // SCE_ERROR_ERRNO_EMFILE
 
-FdPool& pool() {
-    static FdPool p(
-        kMaxOpen,
-        [](const std::string& path) {
-            // RADICAL_PROFILE: how often, and how long, a file closed for another's descriptor is opened again.
-            static profile::Counter* const reopen = profile::counter("io: reopen");
-            profile::Scope timed(profile::enabled() ? reopen : nullptr);
-            return int(sceIoOpen(path.c_str(), SCE_O_RDONLY, 0));
-        },
-        [](int fd) { sceIoClose(SceUID(fd)); });
-    return p;
-}
-
-class SceIoFile : public IFile {
-public:
-    SceIoFile(FdPool::Slot* slot, uint64_t size) : slot_(slot), size_(size) {}
-    ~SceIoFile() override { pool().remove(slot_); }
-    uint64_t size() const override { return size_; }
-    bool read(uint64_t offset, void* dst, size_t len) override {
-        if (offset > size_ || len > size_ - offset) return false;
-        int fd = pool().acquire(slot_);
-        if (fd < 0) {
-            RERROR("io", "%s: reopening it failed: 0x%08x (%zu descriptors of the loader's %zu open)",
-                   slot_->path.c_str(), unsigned(fd), pool().open_count(), pool().cap());
-            return false;
-        }
+PooledFileSystem* make_file_system() {
+    const size_t forced = env_count("RADICAL_IO_FD_CAP");
+    const size_t limit = env_count("RADICAL_IO_FD_LIMIT");
+    DescriptorOps ops;
+    ops.open = [](const std::string& path) { return int(sceIoOpen(path.c_str(), SCE_O_RDONLY, 0)); };
+    ops.close = [](int fd) { sceIoClose(SceUID(fd)); };
+    ops.size = [](int fd) -> int64_t {
+        SceIoStat st;
+        if (sceIoGetstatByFd(SceUID(fd), &st) < 0 || st.st_size < 0) return -1;
+        return int64_t(st.st_size);
+    };
+    ops.pread = [](int fd, void* dst, size_t len, uint64_t offset) -> int64_t {
         static profile::Counter* const reads = profile::counter("io: read");
         profile::Scope timed(profile::enabled() ? reads : nullptr);
-        bool ok = true;
-        auto* p = static_cast<uint8_t*>(dst);
-        while (len) {
-            // The kernel takes at most 2 GiB - 1 per call; reads are split well below that.
-            SceSize chunk = SceSize(len > (64u << 20) ? (64u << 20) : len);
-            int n = sceIoPread(SceUID(fd), p, chunk, SceOff(offset));
-            if (n <= 0) {
-                RERROR("io", "sceIoPread of %u bytes at %llu failed: 0x%08x", unsigned(chunk),
-                       (unsigned long long)offset, unsigned(n));
-                ok = false;
-                break;
-            }
-            p += n;
-            offset += uint64_t(n);
-            len -= size_t(n);
+        return sceIoPread(SceUID(fd), dst, SceSize(len), SceOff(offset));
+    };
+    ops.not_found = kNotFound;
+    ops.too_many = kTooMany;
+    // RADICAL_PROFILE: how often, and how long, a file is opened (and opened again after its descriptor was closed for
+    // another's), on the main thread.
+    ops.on_open = [](bool reopen, bool begin) {
+        if (!profile::enabled()) return;
+        static thread_local profile::Scope* scope = nullptr;
+        static profile::Counter* const open = profile::counter("io: open");
+        static profile::Counter* const again = profile::counter("io: reopen");
+        if (begin) {
+            scope = new profile::Scope(reopen ? again : open);
+        } else {
+            delete scope;
+            scope = nullptr;
         }
-        pool().release(slot_);
-        return ok;
-    }
-
-private:
-    FdPool::Slot* slot_;
-    uint64_t size_;
-};
-
-class SceIoFileSystem : public IFileSystem {
-public:
-    std::unique_ptr<IFile> open(const std::string& path) override {
-        SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
-        if (fd < 0) {
-            // A file that isn't there is an answer; any other failure (out of descriptors) must not look like one.
-            if (int(fd) != kNotFound)
-                RERROR("io", "sceIoOpen %s failed: 0x%08x (%zu descriptors of the loader's %zu open)", path.c_str(),
-                       unsigned(fd), pool().open_count(), pool().cap());
-            return nullptr;
-        }
-        SceIoStat st;
-        if (sceIoGetstatByFd(fd, &st) < 0 || st.st_size < 0) {
-            sceIoClose(fd);
-            return nullptr;
-        }
-        return std::unique_ptr<IFile>(new SceIoFile(pool().add(path, int(fd)), uint64_t(st.st_size)));
-    }
-};
+    };
+    auto* fs = new PooledFileSystem(forced ? forced : kBudget, limit, std::move(ops));
+    set_pooled_file_system(fs);
+    if (forced || limit)
+        RLOG("io", "the loader's files share %zu descriptors%s, opens fail past %zu%s", forced ? forced : kBudget,
+             forced ? " (RADICAL_IO_FD_CAP)" : "", limit, limit ? " (RADICAL_IO_FD_LIMIT)" : " (no fake limit)");
+    return fs;
+}
 
 }  // namespace
 
 IFileSystem& default_file_system() {
-    static SceIoFileSystem fs;
-    return fs;
+    static PooledFileSystem* const fs = make_file_system();
+    return *fs;
+}
+
+int vita_open(const char* path, int flags, int mode, bool held) {
+    default_file_system();  // the pool exists, to give a descriptor back
+    for (int attempt = 0;; attempt++) {
+        const int fd = int(sceIoOpen(path, flags, SceMode(mode)));
+        if (fd != kTooMany || attempt >= 16 || !shed_descriptor()) {
+            if (fd == kTooMany) RERROR("io", "sceIoOpen %s: out of descriptors, and the loader has none idle", path);
+            if (fd >= 0 && held) external_descriptor_opened();
+            return fd;
+        }
+    }
+}
+
+int vita_close(int fd, bool held) {
+    const int rc = sceIoClose(SceUID(fd));
+    if (held && rc >= 0) external_descriptor_closed();
+    return rc;
 }
 
 }  // namespace radical::serialize
+
+// For code outside the engine's libraries (dn2cpp's Win32 shim), which may link without the loader.
+extern "C" int radical_io_open(const char* path, int flags, int mode, int held) {
+    return radical::serialize::vita_open(path, flags, mode, held != 0);
+}
+extern "C" int radical_io_close(int fd, int held) { return radical::serialize::vita_close(fd, held != 0); }
