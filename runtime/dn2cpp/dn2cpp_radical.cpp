@@ -3,6 +3,7 @@
 // backed by dn2cpp's runtime, Boehm GC, and RadicalBackend metadata tables.
 #include "dn2cpp_radical.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,6 +98,11 @@ struct Il2CppClass {
     std::atomic<bool> methods_loaded{false};
     std::vector<FieldInfo> fields;
     std::vector<MethodInfo> methods;
+    // Cached SZ-array allocation plan for il2cpp_array_new(this, length):
+    // 0 = uncached, 1 = ref, 2 = i4, 3 = struct (GC-scanned), 4 = pod (atomic), 5 = fallback.
+    const Dn2CppTypeInfo* sz_array_ti = nullptr;
+    int32_t sz_array_elem_size = 0;
+    std::atomic<uint8_t> sz_array_kind{0};
     // Dynamic class fields (when desc == nullptr).
     std::string dyn_ns;
     std::string dyn_name;
@@ -1289,9 +1295,74 @@ RADICAL_DN2CPP_EXPORT Il2CppChar* il2cpp_string_chars(Il2CppString* str) {
 
 RADICAL_DN2CPP_EXPORT Il2CppArray* il2cpp_array_new(Il2CppClass* element_class, uintptr_t length) {
     if (!element_class || !element_class->ti) return nullptr;
-    int32_t len = static_cast<int32_t>(length);
+    constexpr uint8_t kSzUncached = 0;
+    constexpr uint8_t kSzRef = 1;
+    constexpr uint8_t kSzI4 = 2;
+    constexpr uint8_t kSzStruct = 3;
+    constexpr uint8_t kSzPod = 4;
+    constexpr uint8_t kSzFallback = 5;
+
+    const bool valid_len = length <= static_cast<uintptr_t>(INT32_MAX);
+    const int32_t len = static_cast<int32_t>(length);
+    const uint8_t kind = element_class->sz_array_kind.load(std::memory_order_acquire);
+    if (valid_len && kind != kSzUncached && kind != kSzFallback) {
+        const Dn2CppTypeInfo* arr_ti = element_class->sz_array_ti;
+        switch (kind) {
+            case kSzRef:
+                return reinterpret_cast<Il2CppArray*>(dn2cpp_newarr_ref_t(len, arr_ti));
+            case kSzI4:
+                return reinterpret_cast<Il2CppArray*>(dn2cpp_newarr_i4_t(len, arr_ti));
+            case kSzStruct:
+                return reinterpret_cast<Il2CppArray*>(
+                    dn2cpp_newarr_n_t(len, element_class->sz_array_elem_size, arr_ti));
+            case kSzPod:
+                return reinterpret_cast<Il2CppArray*>(
+                    dn2cpp_newarr_n_atomic_t(len, element_class->sz_array_elem_size, arr_ti));
+            default:
+                break;
+        }
+    }
+
+    // First call per element class (or fallback for negative/unusual types): delegate to
+    // dn2cpp_array_create_instance so it runs full element/layout validation and resolves
+    // the exact SZ-array Dn2CppTypeInfo once, then cache the storage allocator on Il2CppClass.
     Dn2CppType* elem_ty = dn2cpp_get_type_from_handle(element_class->ti);
     Dn2CppObject* arr = dn2cpp_array_create_instance(elem_ty, &len, 1);
+    if (kind == kSzUncached && arr && valid_len) {
+        std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+        if (element_class->sz_array_kind.load(std::memory_order_relaxed) == kSzUncached) {
+            const Dn2CppTypeInfo* el = element_class->ti;
+            const Dn2CppTypeInfo* arr_ti = arr->type;
+            uint8_t next_kind = kSzFallback;
+            int32_t elem_size = 0;
+            if (arr_ti && !dn2cpp_is_md_array(arr_ti) && dn2cpp_signature_kind(el) == 0) {
+                const bool is_ref = dn2cpp_array_element_is_reference(el);
+                const bool is_enum = (el->flags & DN2CPP_TF_ENUM) != 0;
+                const Dn2CppTypeInfo* eff =
+                    is_enum ? (el->enumUnderlying != nullptr ? el->enumUnderlying : &dn2cpp_int32_type) : el;
+                const int32_t code = is_ref ? -1 : dn2cpp_prim_code(eff);
+                if (is_ref) {
+                    next_kind = kSzRef;
+                    elem_size = static_cast<int32_t>(sizeof(Dn2CppObject*));
+                } else if (!is_enum && code < 0 && el != &dn2cpp_intptr_type && el != &dn2cpp_uintptr_type) {
+                    if (el->instanceSize > 0) {
+                        next_kind = kSzStruct;
+                        elem_size = el->instanceSize;
+                    }
+                } else if (eff == &dn2cpp_int32_type || eff == &dn2cpp_uint32_type) {
+                    next_kind = kSzI4;
+                    elem_size = 4;
+                } else {
+                    next_kind = kSzPod;
+                    elem_size = (code >= 0) ? dn2cpp_prim_storage_width(code)
+                                            : static_cast<int32_t>(sizeof(intptr_t));
+                }
+            }
+            element_class->sz_array_ti = arr_ti;
+            element_class->sz_array_elem_size = elem_size;
+            element_class->sz_array_kind.store(next_kind, std::memory_order_release);
+        }
+    }
     return reinterpret_cast<Il2CppArray*>(arr);
 }
 
