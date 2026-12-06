@@ -586,24 +586,32 @@ public:
 
     explicit ClassCache(ClassID id) : id_(id) {}
 
-    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, rebuilt); }
+    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, nullptr, rebuilt); }
 
     template <class Compare>
     Snapshot get(Compare&& less, bool* rebuilt = nullptr) {
-        return get_impl(&less, rebuilt);
+        return get_impl(nullptr, &less, rebuilt);
+    }
+
+    template <class Keep, class Compare>
+    Snapshot get_filtered(Keep&& keep, Compare&& less, bool* rebuilt = nullptr) {
+        return get_impl(&keep, &less, rebuilt);
     }
 
     uint64_t generation() const { return generation_; }
 
 private:
-    template <class ComparePtr>
-    Snapshot get_impl(ComparePtr less, bool* rebuilt) {
+    template <class KeepPtr, class ComparePtr>
+    Snapshot get_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
         const uint64_t gen = class_generation(id_);
         if (list_ && gen == generation_) {
             if (rebuilt) *rebuilt = false;
             return list_;
         }
         std::vector<T*> out = objects_of_class<T>(id_);
+        if constexpr (!std::is_same_v<KeepPtr, std::nullptr_t>) {
+            out.erase(std::remove_if(out.begin(), out.end(), [&](const T* o) { return !(*keep)(o); }), out.end());
+        }
         if constexpr (!std::is_same_v<ComparePtr, std::nullptr_t>) {
             std::sort(out.begin(), out.end(), *less);
         }
