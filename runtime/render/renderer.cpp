@@ -352,16 +352,12 @@ gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_t
     st.front_ccw = into_texture;
     if (s.has_stencil) {
         auto resolve_face = [&](const StencilOpState& face, const StencilOpState& base) -> gfx::StencilFace {
-            auto pick = [&](const StateValue& a, const StateValue& b) -> uint8_t {
-                const StateValue& chosen = (a.prop >= 0 || a.value != 0.0f) ? a : b;
-                return u8(chosen);
-            };
             gfx::StencilFace f;
-            uint8_t comp = pick(face.comp, base.comp);
+            uint8_t comp = u8(stencil_face_value(face.comp, base.comp, 8.0f));
             f.comp = comp == 0 ? 8 : comp;  // 0 = Disabled -> Always
-            f.pass = pick(face.pass, base.pass);
-            f.fail = pick(face.fail, base.fail);
-            f.zfail = pick(face.zfail, base.zfail);
+            f.pass = u8(stencil_face_value(face.pass, base.pass, 0.0f));
+            f.fail = u8(stencil_face_value(face.fail, base.fail, 0.0f));
+            f.zfail = u8(stencil_face_value(face.zfail, base.zfail, 0.0f));
             return f;
         };
         st.stencil.ref = u8(s.stencil_ref);
