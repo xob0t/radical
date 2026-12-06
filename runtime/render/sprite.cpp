@@ -8,10 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "particles/particles.h"
 #include "player/player.h"
 #include "render/material.h"
@@ -1572,6 +1574,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     };
 
     // The list is kept between calls (no allocation per camera once it has grown); a nested call gets its own.
+    static profile::Counter* const c_cull_sort = profile::counter("render: cull_and_sort");
+    std::optional<profile::Scope> sc_cull;
+    if (profile::enabled()) sc_cull.emplace(c_cull_sort);
     static std::vector<Drawable> shared_list;
     static bool shared_busy = false;
     std::vector<Drawable> own_list;
@@ -1807,6 +1812,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (a.dist != b.dist) return a.dist > b.dist;
         return a.tie < b.tie;
     });
+    sc_cull.reset();
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
@@ -1823,39 +1829,52 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 }
             }
     if (masked) {
+        static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
+        profile::Scope sc_masks(c_masks);
         draw_sprite_masks(cam);
         if (!g_mask_ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
     }
+    static profile::Counter* const c_kind[8] = {
+        profile::counter("render: scene_sprites"),  profile::counter("render: scene_meshes"),
+        profile::counter("render: scene_canvases"), profile::counter("render: scene_particles"),
+        profile::counter("render: scene_tilemaps"), profile::counter("render: scene_shapes"),
+        profile::counter("render: scene_lines"),    profile::counter("render: scene_trails"),
+    };
     static std::vector<uint32_t> run_tiles;
-    for (size_t i = 0; i < list.size(); i++) {
-        const Drawable& d = list[i];
-        switch (d.kind) {
-            case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj), d.world); break;
-            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), d.world); break;
-            case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), d.world); break;
-            case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
-            case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
-            case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
-            case Drawable::ParticleR: {
-                auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
-                with_mask_test(pr, [&] { particles::draw_renderer(pr); });
-                break;
-            }
-            case Drawable::TilemapR: {
-                auto* r = static_cast<TilemapRenderer*>(d.obj);
-                if (d.sub == Tilemap::kNone) {
-                    with_mask_test(r, [&] { draw_tilemap(cam, r, nullptr, 0); });
+    for (size_t i = 0; i < list.size(); ) {
+        const Drawable::Kind kind = list[i].kind;
+        profile::Scope sc_kind(c_kind[int(kind)]);
+        while (i < list.size() && list[i].kind == kind) {
+            const Drawable& d = list[i];
+            switch (d.kind) {
+                case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj), d.world); break;
+                case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), d.world); break;
+                case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), d.world); break;
+                case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
+                case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
+                case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
+                case Drawable::ParticleR: {
+                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
+                    with_mask_test(pr, [&] { particles::draw_renderer(pr); });
                     break;
                 }
-                // Individual mode: the tiles of one renderer that sort next to each other draw together.
-                run_tiles.clear();
-                run_tiles.push_back(d.sub);
-                while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
-                       list[i + 1].sub != Tilemap::kNone)
-                    run_tiles.push_back(list[++i].sub);
-                with_mask_test(r, [&] { draw_tilemap(cam, r, run_tiles.data(), run_tiles.size()); });
-                break;
+                case Drawable::TilemapR: {
+                    auto* r = static_cast<TilemapRenderer*>(d.obj);
+                    if (d.sub == Tilemap::kNone) {
+                        with_mask_test(r, [&] { draw_tilemap(cam, r, nullptr, 0); });
+                        break;
+                    }
+                    // Individual mode: the tiles of one renderer that sort next to each other draw together.
+                    run_tiles.clear();
+                    run_tiles.push_back(d.sub);
+                    while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
+                           list[i + 1].sub != Tilemap::kNone)
+                        run_tiles.push_back(list[++i].sub);
+                    with_mask_test(r, [&] { draw_tilemap(cam, r, run_tiles.data(), run_tiles.size()); });
+                    break;
+                }
             }
+            i++;
         }
     }
     g_mask_ranges.clear();
