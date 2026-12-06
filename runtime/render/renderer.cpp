@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "assets/settings.h"
 #include "core/log.h"
 #include "core/sha256.h"
 #include "player/player.h"
@@ -1313,12 +1314,41 @@ Material* blit_material() {
 
 }  // namespace
 
-// The colour format a camera with image effects draws its scene into: half float for an HDR camera (allowHDR) where the
-// device has HDR targets, as Unity's DefaultHDR; else 8-bit RGBA.
-int32_t camera_effect_format(const Camera* cam) {
+// The colour format an HDR camera draws its scene into, as Unity's built-in pipeline: the graphics tier's HDR mode
+// (GraphicsSettings, the desktop tier), half float RGBA (FP16) or packed float RGB without alpha (R11G11B10). The
+// packed format keeps 6 mantissa bits for red and green and 5 for blue, so values from 0.5 up land on every other
+// 8-bit level, and the GPU rounds toward zero as it stores them: draws into it come out slightly darker than into an
+// 8-bit target, which a game's look is tuned with. None for an LDR camera (allowHDR off, the tier's HDR off, or a
+// device without HDR targets).
+int32_t camera_hdr_format(const Camera* cam) {
     gfx::Device* dev = device();
-    return cam && cam->allow_hdr && dev && dev->hdr_targets() ? fmt::R16G16B16A16_SFloat : fmt::R8G8B8A8_UNorm;
+    if (!cam || !cam->allow_hdr || !dev || !dev->hdr_targets()) return fmt::None;
+    const assets::Settings& s = assets::settings();
+    if (!s.tier_use_hdr) return fmt::None;
+    return s.tier_hdr_mode == 2 ? fmt::B10G11R11_UFloatPack32 : fmt::R16G16B16A16_SFloat;
 }
+
+// The colour format a camera with image effects draws its scene into: its HDR format, else 8-bit RGBA.
+int32_t camera_effect_format(const Camera* cam) {
+    int32_t f = camera_hdr_format(cam);
+    return f != fmt::None ? f : fmt::R8G8B8A8_UNorm;
+}
+
+namespace {
+// Whether a camera with a target texture and no image effects draws its scene into an HDR temporary and copies that
+// into the target, as Unity does for an HDR camera whose target isn't a float format.
+bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
+    if (!target || camera_hdr_format(cam) == fmt::None) return false;
+    // The copy into the target is Graphics.Blit's: without Hidden/BlitCopy, straight into the target as before.
+    if (!blit_material()) return false;
+    switch (target->color_format) {
+        case fmt::R16_SFloat: case fmt::R16G16_SFloat: case fmt::R16G16B16A16_SFloat: case fmt::R32_SFloat:
+        case fmt::R32G32_SFloat: case fmt::R32G32B32A32_SFloat: case fmt::B10G11R11_UFloatPack32: case fmt::None:
+            return false;
+    }
+    return true;
+}
+}  // namespace
 
 // --- device ----------------------------------------------------------------------------------
 
@@ -1830,7 +1860,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 scene = screen_accum;
             }
-        } else if (effects > 0) {
+        } else if (effects > 0 || hdr_through_temporary(cam, target)) {
             int w, h;
             camera_target_size(cam, w, h);
             src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
@@ -1896,6 +1926,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
+        } else if (own_src && src && !src->is_destroyed()) {
+            // An HDR camera without image effects: its scene goes into the target as it is (clamped to the target's
+            // range by the store).
+            if (RenderTexture* t = live_target(cam)) blit(src, t, nullptr, -1);
+            release_temporary(src);
         }
         g_current = nullptr;
     }

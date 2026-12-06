@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -44,6 +45,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::R16F: return DXGI_FORMAT_R16_FLOAT;
         case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
         case Format::RGBA16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case Format::RG11B10F: return DXGI_FORMAT_R11G11B10_FLOAT;
         case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
         case Format::RG32F: return DXGI_FORMAT_R32G32_FLOAT;
         case Format::RGBA32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -1089,6 +1091,15 @@ bool D3D11Device::pump_events() {
     return !closed;
 }
 
+// One channel of DXGI_FORMAT_R11G11B10_FLOAT: an unsigned float with a 5-bit exponent (bias 15) and `mantissa` bits.
+float small_float_to_float(uint32_t v, int mantissa) {
+    uint32_t e = v >> mantissa, m = v & ((1u << mantissa) - 1u);
+    float frac = float(m) / float(1u << mantissa);
+    if (e == 0) return std::ldexp(frac, -14);
+    if (e == 31) return m ? 0.0f : 65024.0f;  // NaN reads as 0, infinity as the largest value (clamped anyway)
+    return std::ldexp(1.0f + frac, int(e) - 15);
+}
+
 bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) {
     ID3D11Texture2D* src = t ? static_cast<D3DTexture*>(t)->tex : bb_tex_;
     if (!src || width <= 0 || height <= 0) return false;
@@ -1100,7 +1111,9 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
     // Half float (an HDR camera's target): each channel clamped to 0..1 and rounded to 8 bits, as Unity reads ARGBHalf
     // into an RGBA32 texture.
     bool half = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (!bgra && !rgba8 && !r8 && !half) {
+    // Packed float (an HDR camera's target with the R11G11B10 tier mode): the same, alpha 1.
+    bool packed = td.Format == DXGI_FORMAT_R11G11B10_FLOAT;
+    if (!bgra && !rgba8 && !r8 && !half && !packed) {
         RWARN("d3d11", "read_pixels: format %d not readable", int(td.Format));
         return false;
     }
@@ -1128,6 +1141,20 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
                 for (int i = 0; i < width; i++) {
                     d[i * 4] = s[i];
                     d[i * 4 + 1] = d[i * 4 + 2] = 0;
+                    d[i * 4 + 3] = 255;
+                }
+                continue;
+            }
+            if (packed) {
+                const uint32_t* px = reinterpret_cast<const uint32_t*>(s);
+                for (int i = 0; i < width; i++) {
+                    uint32_t v = px[i];
+                    const uint32_t ch[3] = {v & 0x7ffu, (v >> 11) & 0x7ffu, v >> 22};
+                    for (int c = 0; c < 3; c++) {
+                        float f = small_float_to_float(ch[c], c < 2 ? 6 : 5);
+                        f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+                        d[i * 4 + c] = uint8_t(f * 255.0f + 0.5f);
+                    }
                     d[i * 4 + 3] = 255;
                 }
                 continue;

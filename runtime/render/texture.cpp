@@ -502,6 +502,14 @@ bool RenderTexture::create() {
     bool want_color = color_format != fmt::None;
     bool want_depth = depth_format != fmt::None;
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
+    if (cf == gfx::Format::RG11B10F) {
+        gfx::TextureDesc probe;
+        probe.width = width;
+        probe.height = height;
+        probe.format = cf;
+        probe.render_target = true;
+        if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA16F;  // sceGxm: no packed float
+    }
     if (want_color && (!color || color->desc.width != width || color->desc.height != height || color->desc.format != cf ||
                        color->desc.mips != levels)) {
         gfx::TextureDesc d;

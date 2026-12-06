@@ -39,6 +39,10 @@ struct Settings {
     int32_t quality_level = 0;
     std::string quality_name;
     int32_t vsync_count = 1;
+    // GraphicsSettings, the desktop tier (Tier3): HDR cameras (allowHDR) draw in HDR only with useHDR, into hdrMode's
+    // format (CameraHDRMode: 1 FP16, 2 R11G11B10).
+    bool tier_use_hdr = true;
+    int32_t tier_hdr_mode = 1;
     // InputManager axes, for the input system later (no devices yet).
     std::vector<serialize::unity::InputAxis> input_axes;
     // TagManager

@@ -64,6 +64,27 @@ const ser::FieldTable kTagTable = {"TagManager", kTagFields, sizeof(kTagFields) 
 
 constexpr int32_t kTagManagerClassId = 78;
 
+// GraphicsSettings' desktop tier (m_TierSettings_Tier3, the tier Unity picks on D3D11): whether HDR cameras draw in HDR
+// and into which format.
+struct TierData {
+    int32_t hdr_mode = -1;
+    bool use_hdr = true;
+};
+const ser::Field kTierFields[] = {
+    {"hdrMode", ser::FieldKind::I32, static_cast<uint32_t>(offsetof(TierData, hdr_mode)), nullptr, nullptr, true},
+    {"useHDR", ser::FieldKind::Bool, static_cast<uint32_t>(offsetof(TierData, use_hdr)), nullptr, nullptr, true},
+};
+const ser::FieldTable kTierTable = {"TierSettings", kTierFields, 2};
+struct GraphicsData {
+    TierData tier3;
+};
+const ser::Field kGraphicsFields[] = {
+    {"m_TierSettings_Tier3", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(GraphicsData, tier3)), &kTierTable,
+     nullptr, true},
+};
+const ser::FieldTable kGraphicsTable = {"GraphicsSettings (tiers)", kGraphicsFields, 1};
+constexpr int32_t kGraphicsSettingsClassId = 30;
+
 Settings g_settings;
 bool g_tried = false;
 
@@ -202,6 +223,11 @@ Settings read_settings(ser::AssetDatabase& d) {
         }
     }
     if (const u::BuildSettings* bs = d.get<u::BuildSettings>(manager(d, u::BuildSettings::kClassId))) s.scenes = bs->scenes;
+    GraphicsData gd;
+    if (ser::ObjectHandle gs = manager(d, kGraphicsSettingsClassId); gs && d.load_into(gs, kGraphicsTable, &gd)) {
+        if (gd.tier3.hdr_mode == 1 || gd.tier3.hdr_mode == 2) s.tier_hdr_mode = gd.tier3.hdr_mode;
+        s.tier_use_hdr = gd.tier3.use_hdr;
+    }
     s.loaded = true;
 
     RLOG("settings", "PlayerSettings: company '%s', product '%s', default screen %dx%d, color space %s",
@@ -212,6 +238,8 @@ Settings read_settings(ser::AssetDatabase& d) {
          s.time_scale);
     RLOG("settings", "QualitySettings: level %d '%s', vSyncCount %d", s.quality_level, s.quality_name.c_str(),
          s.vsync_count);
+    RLOG("settings", "GraphicsSettings: desktop tier HDR %s, %s", s.tier_use_hdr ? "on" : "off",
+         s.tier_hdr_mode == 2 ? "R11G11B10" : "FP16");
     RLOG("settings",
          "InputManager: %zu axes; TagManager: %zu tags, %zu layers, %zu sorting layers; BuildSettings: %zu scenes",
          s.input_axes.size(), s.tags.size(), s.layers.size(), s.sorting_layers.size(), s.scenes.size());
