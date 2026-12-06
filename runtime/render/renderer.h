@@ -39,9 +39,11 @@ void render_camera_scene(Camera* cam);
 
 Camera* current_camera();
 int frame_number();
-// The colour format (GraphicsFormat) a camera with image effects draws its scene into: R16G16B16A16_SFloat for an
-// HDR camera (Camera.allowHDR) where the device has HDR targets, else R8G8B8A8_UNorm.
+// The colour format (GraphicsFormat) a camera with image effects draws its scene into: its tier's HDR format on a
+// device with HDR targets, B10G11R11_UFloatPack32 when an HDR camera wants the no-alpha R11G11B10 tier on a device
+// without HDR targets (backed by RGBX8 so sampled alpha reads 1), else R8G8B8A8_UNorm.
 int32_t camera_effect_format(const Camera* cam);
+int32_t camera_effect_format(const Camera* cam, const gfx::Device* dev);
 
 // What scripts asked the renderer to draw, for the stats log.
 struct RenderCounters {
