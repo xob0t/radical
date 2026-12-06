@@ -86,6 +86,11 @@ struct Matrix4 {
                 at(1, 0) * p.x + at(1, 1) * p.y + at(1, 2) * p.z + at(1, 3),
                 at(2, 0) * p.x + at(2, 1) * p.y + at(2, 2) * p.z + at(2, 3)};
     }
+    Vector3 vector(const Vector3& v) const {  // linear part only (rotation and scale, no translation)
+        return {at(0, 0) * v.x + at(0, 1) * v.y + at(0, 2) * v.z,
+                at(1, 0) * v.x + at(1, 1) * v.y + at(1, 2) * v.z,
+                at(2, 0) * v.x + at(2, 1) * v.y + at(2, 2) * v.z};
+    }
     Matrix4 inverse() const {
         const float* a = m;
         float inv[16];

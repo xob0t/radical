@@ -324,6 +324,31 @@ def schema_class_names(path):
     return names
 
 
+def uses_ui_toolkit(data_dir):
+    """Return the first UIElements MonoScript (type_name, assembly) in the game's serialized data, or None.
+
+    A scene or prefab can hold a UIDocument or other UIElements component without any game script referencing
+    UnityEngine.UIElementsModule in IL. Checking serialized MonoScript objects catches those scenes so dn2cpp keeps
+    UI Toolkit automatically."""
+    for path in serialized_files(data_dir):
+        try:
+            f = SerializedFile(path)
+        except (Unreadable, struct.error, ValueError, IndexError):
+            continue
+        for start, size, class_id in f.objects.values():
+            if class_id != MONO_SCRIPT:
+                continue
+            hit = monoscript_type(f, start, size)
+            if not hit:
+                continue
+            type_name, asm = hit
+            if (asm.lower() == "unityengine.uielementsmodule"
+                    or type_name == "UnityEngine.UIElements"
+                    or type_name.startswith("UnityEngine.UIElements.")):
+                return hit
+    return None
+
+
 def split_type(name):
     """("Namespace.Type", "Assembly") of an assembly-qualified type name."""
     t, _, asm = name.rpartition(", ")
@@ -331,7 +356,8 @@ def split_type(name):
 
 
 def scan(data_dir, class_names=None):
-    """The persistent calls' targets, {(assembly, type, method): {"modes", "count"}}, and the calls nothing resolved.
+    """The persistent calls' targets, {(assembly, type, method): {"modes", "arg_types", "count"}}, and the calls
+    nothing resolved.
 
     A call keeps the type of the object it targets (Unity reflects over target.GetType()). One without a target is a
     static method on the type it names. The type a call names is kept too: it is where the editor found the method."""
@@ -340,8 +366,11 @@ def scan(data_dir, class_names=None):
     targets, unresolved = {}, []
 
     def add(asm, type_name, call):
-        e = targets.setdefault((asm or "", type_name, call["method"]), {"modes": set(), "count": 0})
+        e = targets.setdefault((asm or "", type_name, call["method"]),
+                               {"modes": set(), "arg_types": set(), "count": 0})
         e["modes"].add(call["mode"])
+        if call["mode"] == "Object" and call["arg_type"]:
+            e["arg_types"].add(call["arg_type"])
         e["count"] += 1
 
     for path in serialized_files(data_dir):
@@ -381,11 +410,12 @@ def scan(data_dir, class_names=None):
 
 
 def write_tsv(targets, path):
-    """assembly, type, method, modes: the file RadicalDn2Cpp's --persistent-calls reads. Sorted, so its digest is
-    stable."""
-    lines = ["# assembly\ttype\tmethod\tmodes (tools/recovered/persistent_calls.py)"]
+    """assembly, type, method, modes, arg_types: the file RadicalDn2Cpp's --persistent-calls reads. Sorted, so its
+    digest is stable."""
+    lines = ["# assembly\ttype\tmethod\tmodes\targ_types (tools/recovered/persistent_calls.py)"]
     for (asm, type_name, method), e in sorted(targets.items()):
-        lines.append(f"{asm}\t{type_name}\t{method}\t{','.join(sorted(e['modes']))}")
+        arg_types = ";".join(sorted(e.get("arg_types") or ()))
+        lines.append(f"{asm}\t{type_name}\t{method}\t{','.join(sorted(e['modes']))}\t{arg_types}")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
