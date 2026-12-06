@@ -49,6 +49,7 @@
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
+#include "gfx/gxm/gxm_swizzle.h"
 
 namespace radical::gfx {
 
@@ -380,22 +381,6 @@ SceGxmTextureAddrMode addr_mode(Wrap w) {
 }
 
 bool is_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
-
-// GXM's swizzled layout for a power-of-two image of w x h elements (pixels, or 4x4 blocks):
-// Morton order with y in the even bits (checked on Vita3K by the BC1 probe, square textures)
-// over squares of the smaller side, the squares in order along the longer side (not checked).
-size_t swizzle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    uint32_t side = std::min(w, h);
-    uint32_t square = w > h ? x / side : y / side;
-    x %= side;
-    y %= side;
-    size_t m = 0;
-    for (uint32_t bit = 0; (1u << bit) < side; bit++) {
-        m |= size_t((y >> bit) & 1) << (2 * bit);
-        m |= size_t((x >> bit) & 1) << (2 * bit + 1);
-    }
-    return size_t(square) * side * side + m;
-}
 
 // Clear shaders live in shader_cache.cpp (gxm::kClearVertexCg / kClearFragmentCg) so build-time AOT
 // pre-compilation exports the exact same source and cache key.
@@ -1229,13 +1214,12 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     }
     const auto* src = static_cast<const uint8_t*>(data);
     if (t->swizzled) {
-        // Blocks of 4x4 in GXM's swizzled order.
+        // Blocks of 4x4 in GXM's swizzled order, staged per 8x8 tile in cache so writes to
+        // uncached CDRAM are sequential bursts instead of scattered 8/16-byte copies.
         const size_t bb = format_bytes(t->desc.format);
         const uint32_t bw = uint32_t(std::max(1, w / 4)), bh = uint32_t(std::max(1, h / 4));
         const size_t row = pitch ? pitch : size_t(bw) * bb;
-        for (uint32_t y = 0; y < bh; y++)
-            for (uint32_t x = 0; x < bw; x++)
-                std::memcpy(t->mem.ptr + swizzle_index(x, y, bw, bh) * bb, src + y * row + x * bb, bb);
+        gxm::swizzle_blocks(t->mem.ptr, src, bw, bh, row, bb);
         return;
     }
     const size_t row = size_t(w) * format_bytes(t->desc.format);
