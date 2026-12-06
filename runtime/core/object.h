@@ -109,36 +109,41 @@ public:
     int32_t instance_id = 0;
     ClassID class_id;
     std::string name;
-    uint32_t hide_flags = 0;
-    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
-    // False for scene objects, runtime-created objects, and Instantiate clones.
-    bool persistent_asset = false;
-    // True for objects loaded from a scene file (levelN).
-    bool from_scene_file = false;
+    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
+    // Atomic: written under managed.cpp's bind lock and read lock-free.
+    std::atomic<Il2CppClass*> managed_class{nullptr};
+    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
+    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
+    std::atomic<void*> wrapper_handle{nullptr};
+    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
+    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
+    std::atomic<uint32_t> wrapper_slot{0};
+    // Creation number (monotonic) and internal table indices (core/object.cpp).
+    uint32_t creation = 0;
+    uint32_t slot = 0;
+    uint32_t class_index = 0;
+    uint16_t hide_flags = 0;
     // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    // Separate bytes (not bitfields) so off-main-thread begin_destroy() cannot race with main-thread flag writes.
     bool destroying = false;
     // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
     // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
     // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
     bool destroyed = false;
-    bool is_destroyed() const { return destroyed; }
-    // Creation number (monotonic) and internal table indices (core/object.cpp).
-    uint32_t creation = 0;
-    uint32_t slot = 0;
-    uint32_t class_index = 0;
-    // Set once assets::finish() has registered this object's persistent id and metadata (lives in tail padding before managed_class).
-    bool asset_finished = false;
-    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
-    // Atomic: written under managed.cpp's bind lock and read lock-free.
-    std::atomic<Il2CppClass*> managed_class{nullptr};
-    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
-    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
-    std::atomic<uint32_t> wrapper_slot{0};
-    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
-    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
-    std::atomic<void*> wrapper_handle{nullptr};
+    // Main-thread lifecycle/origin flags packed into one byte.
+    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
+    // False for scene objects, runtime-created objects, and Instantiate clones.
+    bool persistent_asset : 1;
+    // True for objects loaded from a scene file (levelN).
+    bool from_scene_file : 1;
+    // Set once assets::finish() has registered this object's persistent id and metadata.
+    bool asset_finished : 1;
 
+    bool is_destroyed() const { return destroyed; }
     bool is_component() const;
+    // Unity's Object.name semantics: attached Components share their GameObject's name instead of duplicating it.
+    const std::string& effective_name() const;
+    void set_effective_name(std::string n);
     // Called once by retire_object() after begin_destroy() to unlink scene/component/engine references while
     // keeping the C++ object alive in the graveyard until flush_graveyard().
     virtual void on_retire() {}
@@ -152,8 +157,8 @@ protected:
 
 private:
     friend void retire_object(Object* o);
-    std::atomic<bool> registered_{false};
     bool deferred_register_ = false;
+    std::atomic<bool> registered_{false};
 };
 
 class Component : public Object {
@@ -438,17 +443,27 @@ public:
     int32_t serialized_class_id = 0;
 };
 
+// Interned GameObject tag table (index 0 is always "Untagged").
+// Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;
+// lookup paths (CompareTag, TagHandle, FindGameObjectsWithTag) use non-inserting find_tag_id().
+uint16_t intern_tag(const std::string& tag);
+int32_t find_tag_id(const std::string& tag);
+const std::string& tag_from_id(uint16_t id);
+
 class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
     void on_retire() override;
     std::vector<Component*> components;  // components[0] is the Transform
-    bool active = true;
     int32_t layer = 0;
-    std::string tag = "Untagged";
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
+    uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
+    bool active = true;
+
+    const std::string& tag() const { return tag_from_id(tag_id); }
+    void set_tag(const std::string& t) { tag_id = intern_tag(t); }
 
     Transform* transform() const;
     void add_component(Component* c);

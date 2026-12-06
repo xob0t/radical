@@ -457,7 +457,7 @@ Component* make_system() {
 
 Component* make_renderer() {
     auto* pr = new ParticleSystemRenderer();
-    if (render::Material* def = render::default_sprite_material()) pr->shared_materials.push_back(def);
+    if (render::Material* def = render::default_sprite_material()) pr->push_shared_material(def);
     return pr;
 }
 

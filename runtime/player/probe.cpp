@@ -544,7 +544,7 @@ void probe_scene() {
         check(native && go_native && listed && !go_native->components.empty() &&
                   go_native->components[0] == go_native->transform(),
               "%s on '%s' (tag %s): listed among its %zu components, Transform first", class_name(mb).c_str(),
-              name_of(go).c_str(), go_native ? go_native->tag.c_str() : "?", go_native ? go_native->components.size() : 0);
+              name_of(go).c_str(), go_native ? go_native->tag().c_str() : "?", go_native ? go_native->components.size() : 0);
     }
 }
 

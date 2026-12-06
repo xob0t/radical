@@ -362,11 +362,7 @@ RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(System.IntPtr,UnityEngi
 
 RADICAL_ICALL("UnityEngine.Renderer::set_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_set_bounds,
               (intptr_t self, const Bounds* b)) {
-    if (auto* r = object_cast<Renderer>(self); r && b) {
-        r->has_custom_bounds = true;
-        r->custom_bounds_center = b->center;
-        r->custom_bounds_extents = b->extents;
-    }
+    if (auto* r = object_cast<Renderer>(self); r && b) r->set_custom_bounds(b->center, b->extents);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
@@ -379,20 +375,16 @@ RADICAL_ICALL("UnityEngine.Renderer::get_localBounds_Injected(System.IntPtr,Unit
 
 RADICAL_ICALL("UnityEngine.Renderer::set_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
               renderer_set_local_bounds, (intptr_t self, const Bounds* b)) {
-    if (auto* r = object_cast<Renderer>(self); r && b) {
-        r->has_custom_bounds = true;
-        r->custom_bounds_center = b->center;
-        r->custom_bounds_extents = b->extents;
-    }
+    if (auto* r = object_cast<Renderer>(self); r && b) r->set_custom_bounds(b->center, b->extents);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::ResetBounds_Injected(System.IntPtr)", void, renderer_reset_bounds, (intptr_t self)) {
-    if (auto* r = object_cast<Renderer>(self)) r->has_custom_bounds = false;
+    if (auto* r = object_cast<Renderer>(self)) r->reset_custom_bounds();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::ResetLocalBounds_Injected(System.IntPtr)", void, renderer_reset_local_bounds,
               (intptr_t self)) {
-    if (auto* r = object_cast<Renderer>(self)) r->has_custom_bounds = false;
+    if (auto* r = object_cast<Renderer>(self)) r->reset_custom_bounds();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::GetMaterial_Injected(System.IntPtr)", intptr_t, renderer_get_material, (intptr_t self)) {
@@ -414,14 +406,13 @@ RADICAL_ICALL("UnityEngine.Renderer::SetMaterial_Injected(System.IntPtr,System.I
 RADICAL_ICALL("UnityEngine.Renderer::GetMaterialCount_Injected(System.IntPtr)", int32_t, renderer_get_material_count,
               (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);
-    if (!r) return 0;
-    return int32_t(std::max(r->shared_materials.size(), r->instanced_materials.size()));
+    return r ? int32_t(r->material_count()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::GetMaterialArray_Injected(System.IntPtr)", Il2CppArray*, renderer_get_material_array,
               (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);
-    size_t n = r ? std::max(r->shared_materials.size(), r->instanced_materials.size()) : 0;
+    size_t n = r ? r->material_count() : 0;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(material_class(), n);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     for (size_t i = 0; i < n; i++) {
@@ -434,7 +425,7 @@ RADICAL_ICALL("UnityEngine.Renderer::GetMaterialArray_Injected(System.IntPtr)", 
 RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterialArray_Injected(System.IntPtr)", Il2CppArray*,
               renderer_get_shared_material_array, (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);
-    size_t n = r ? r->shared_materials.size() : 0;
+    size_t n = r ? r->shared_material_count() : 0;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(material_class(), n);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     for (size_t i = 0; i < n; i++) {
@@ -448,8 +439,7 @@ RADICAL_ICALL("UnityEngine.Renderer::CopyMaterialArray_Injected(System.IntPtr,Un
               renderer_copy_material_array, (intptr_t self, Il2CppArray* out)) {
     auto* r = object_cast<Renderer>(self);
     if (!r || !out) return;
-    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out),
-                                std::max(r->shared_materials.size(), r->instanced_materials.size()));
+    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out), r->material_count());
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(out));
     for (size_t i = 0; i < n; i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &slots[i], managed::wrapper_of(r->get_or_clone_material(i)));
@@ -459,7 +449,7 @@ RADICAL_ICALL("UnityEngine.Renderer::CopySharedMaterialArray_Injected(System.Int
               renderer_copy_shared_material_array, (intptr_t self, Il2CppArray* out)) {
     auto* r = object_cast<Renderer>(self);
     if (!r || !out) return;
-    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out), r->shared_materials.size());
+    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out), r->shared_material_count());
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(out));
     for (size_t i = 0; i < n; i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &slots[i], managed::wrapper_of(r->shared_material(i)));
@@ -484,26 +474,26 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
     auto* r = object_cast<Renderer>(self);
     if (!r) return;
     MaterialPropertyBlock* mpb = property_block(mpb_ptr);
-    if (!mpb) {
+    if (!mpb || mpb->props.all().empty()) {
         // SetPropertyBlock(null) clears user overrides while SpriteRenderer keeps its sprite's _MainTex at draw time.
-        r->property_block.clear();
-        r->has_property_block = false;
+        r->clear_property_block();
         return;
     }
-    r->property_block = mpb->props;
+    PropertySheet& pb = r->edit_property_block();
+    pb = mpb->props;
     // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back unchanged for _MainTex,
     // keep _MainTex dynamic so subsequent sr.sprite assignments stay in sync.
     if (r->class_id == ClassID::SpriteRenderer) {
         auto* sr = static_cast<SpriteRenderer*>(r);
         if (sr->sprite && !sr->sprite->is_destroyed() && sr->sprite->texture) {
-            if (const PropValue* v = r->property_block.find(prop_main_tex())) {
+            if (const PropValue* v = pb.find(prop_main_tex())) {
                 if (v->type == PropValue::Type::Texture && v->texture == sr->sprite->texture) {
-                    r->property_block.erase(prop_main_tex());
+                    pb.erase(prop_main_tex());
                 }
             }
         }
     }
-    r->has_property_block = !r->property_block.all().empty();
+    r->has_property_block = !pb.all().empty();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.IntPtr,System.IntPtr)", void,
@@ -511,7 +501,8 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.I
     auto* r = object_cast<Renderer>(self);
     MaterialPropertyBlock* mpb = property_block(mpb_ptr);
     if (!r || !mpb) return;
-    mpb->props = r->has_property_block ? r->property_block : PropertySheet();
+    const PropertySheet* pb = r->property_block_if_any();
+    mpb->props = pb ? *pb : PropertySheet();
     if (r->class_id == ClassID::SpriteRenderer) {
         auto* sr = static_cast<SpriteRenderer*>(r);
         if (sr->sprite && !sr->sprite->is_destroyed()) {

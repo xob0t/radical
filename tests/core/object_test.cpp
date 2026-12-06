@@ -584,6 +584,39 @@ int main() {
         anchor.reset();
     }
 
+    // 12. Compact Object layout, Component::effective_name() delegation, and GameObject tag interning.
+    {
+        expect(sizeof(Object) <= 88, "Object stays compact (<= 88 bytes)");
+        auto go = std::make_unique<GameObject>();
+        go->name = "Hero";
+        auto tr = std::make_unique<Transform>();
+        go->add_component(tr.get());
+        expect(tr->name.empty() && tr->effective_name() == "Hero",
+               "Component::effective_name() delegates to GameObject::name without copying");
+        tr->set_effective_name("HeroRenamed");
+        expect(go->name == "HeroRenamed" && tr->effective_name() == "HeroRenamed" && tr->name.empty(),
+               "Component::set_effective_name() updates GameObject::name");
+        expect(go->tag_id == 0 && go->tag() == "Untagged", "default GameObject tag is interned Untagged (id 0)");
+        go->set_tag("Player");
+        const uint16_t player_id = go->tag_id;
+        auto go2 = std::make_unique<GameObject>();
+        go2->name = "Hero2";
+        go2->set_tag("Player");
+        expect(player_id != 0 && go2->tag_id == player_id && go->tag() == "Player",
+               "identical GameObject tags share a single interned tag_id");
+        // Tag reference stability across growth (deque storage) and non-inserting lookup semantics.
+        const std::string& stable_ref = go->tag();
+        const std::string* stable_ptr = &stable_ref;
+        expect(find_tag_id("") == -1 && find_tag_id("UndefinedTagNeverSet") == -1 && find_tag_id("Untagged") == 0,
+               "find_tag_id() returns -1 for empty/unknown tags and 0 for Untagged without inserting");
+        expect(find_tag_id("UndefinedTagNeverSet") == -1,
+               "repeated find_tag_id() on unknown tag still returns -1 (not inserted)");
+        expect(find_tag_id("Player") == int32_t(player_id), "find_tag_id() finds an interned tag");
+        for (int i = 0; i < 200; i++) intern_tag("DynamicTag_" + std::to_string(i));
+        expect(&go->tag() == stable_ptr && stable_ref == "Player",
+               "GameObject::tag() reference stays valid after interning 200+ additional tags");
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

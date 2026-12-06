@@ -310,7 +310,7 @@ int main() {
         auto tagged = [](const char* name, const char* tag, Transform* parent) {
             auto* go = new GameObject();
             go->name = name;
-            go->tag = tag;
+            go->set_tag(tag);
             auto* t = new Transform();
             go->add_component(t);
             if (parent) t->set_parent(parent, false);
@@ -327,7 +327,7 @@ int main() {
         std::vector<GameObject*> found = player::game_objects_with_tag("Enemy");
         expect(found.size() == 2 && ((found[0] == a && found[1] == b) || (found[0] == b && found[1] == a)),
                "FindGameObjectsWithTag: the two active Enemy objects");
-        expect(c->tag == "Enemy" && player::game_objects_with_tag("Nope").empty(), "an inactive parent hides a tagged child; an unused tag finds none");
+        expect(c->tag() == "Enemy" && player::game_objects_with_tag("Nope").empty(), "an inactive parent hides a tagged child; an unused tag finds none");
     }
 
     flush_graveyard();
