@@ -55,6 +55,7 @@ struct PhaseSlot {
 };
 PhaseSlot g_phase_slots[kPhaseSlots] = {PhaseSlot("startup")};
 std::atomic<uint32_t> g_phase_active{0};
+std::atomic<uint64_t> g_phase_gen{0};
 std::mutex g_phase_write;
 std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
 
@@ -229,7 +230,10 @@ void set_phase(const char* phase, size_t size) {
     slot.text[n].store('\0', std::memory_order_relaxed);
     slot.seq.store(s + 2, std::memory_order_release);  // even: stable
     g_phase_active.store(next, std::memory_order_release);
+    g_phase_gen.fetch_add(1, std::memory_order_release);
 }
+
+uint64_t phase_generation() { return g_phase_gen.load(std::memory_order_acquire); }
 
 void set_phase_read_hook_for_test(PhaseReadHookForTest hook) {
     g_phase_read_hook.store(hook, std::memory_order_release);
