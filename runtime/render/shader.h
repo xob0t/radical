@@ -114,21 +114,21 @@ struct ProgramVariant {
     mutable std::set<const ProgramVariant*> reported_no_cg;
 
     // Deferred materialization state: load_shader() records only keyword sets and blob indices, deferring
-    // parameter parsing, DXBC reflection/hashing/scanning, and device shader creation until first use.
+    // parameter parsing, DXBC reflection/hashing/scanning, and device shader creation until scene-load warm-up
+    // (or first selection for dynamically created/modified materials).
     struct Deferred {
         std::shared_ptr<const ShaderBlob> blob;
         std::shared_ptr<const StageCommonParams> common;
         int32_t blob_index = -1;
         int32_t param_blob_index = -1;
-        uint32_t dxbc_offset = 0;
-        uint32_t dxbc_size = 0;
         gfx::Stage stage = gfx::Stage::Vertex;
         std::string shader;
         int pass = 0;
         std::vector<std::string> keyword_names;
     };
     mutable std::shared_ptr<const Deferred> deferred;
-    mutable bool materialized = true;  // true for synthetic variants constructed directly in tests
+    // Main-thread only (shader load, scene warm-up, rendering, and probes). True for synthetic test variants.
+    mutable bool materialized = true;
 };
 
 // Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).
@@ -233,8 +233,13 @@ struct ShaderData {
     const SubShader* active() const;
 };
 
-// Loads a Shader object. Variant device programs and reflection are materialized lazily on first selection.
+// Loads a Shader object. Variant device programs and reflection are deferred until warmup_scene_shaders()
+// at scene load (or first selection for materials created or re-keyworded dynamically).
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);
+
+// Materializes and pairs the active shader variants for every live Material, then releases any transient
+// decompressed shader blob caches so uncompressed blobs are not retained in memory.
+void warmup_scene_shaders();
 
 // The subprogram for a set of enabled keywords (names): the variant whose keywords are all
 // enabled and that has the most of them.
