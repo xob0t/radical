@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef DN2CPP_USE_BOEHM_GC
@@ -1107,12 +1108,9 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
                   method->desc->name ? method->desc->name : "?");
     {
         static std::mutex logged_mutex;
-        static std::vector<const MethodInfo*> logged;
+        static std::unordered_set<const MethodInfo*> logged;
         std::lock_guard<std::mutex> lock(logged_mutex);
-        bool first = true;
-        for (const MethodInfo* m : logged) first = first && m != method;
-        if (first) {
-            logged.push_back(method);
+        if (logged.size() < 512 && logged.insert(method).second) {
             dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
         }
     }
@@ -1141,7 +1139,7 @@ bool is_boxed_as(const void* obj, const Dn2CppTypeInfo* ti) {
     const size_t min_size = sizeof(Dn2CppObject) + static_cast<size_t>(ti->instanceSize > 0 ? ti->instanceSize : 0);
     if (GC_size(obj) < min_size) return false;
 #else
-    if (ti->instanceSize < static_cast<int32_t>(sizeof(Dn2CppObject))) return false;
+#error "dn2cpp_radical requires DN2CPP_USE_BOEHM_GC for safe boxed value-type detection"
 #endif
     return reinterpret_cast<const Dn2CppObject*>(obj)->type == ti;
 }
