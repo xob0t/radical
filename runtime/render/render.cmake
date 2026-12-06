@@ -111,9 +111,14 @@ set_source_files_properties(runtime/render/renderer.cpp PROPERTIES COMPILE_OPTIO
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
   target_link_libraries(radical_runtime PUBLIC d3d11 dxgi)
+  set(RADICAL_HAS_GPU TRUE)
 elseif(VITA)
   target_sources(radical_runtime PRIVATE
     runtime/gfx/gxm/device_gxm.cpp
     runtime/gfx/gxm/shader_compiler.cpp
   )
+  set(RADICAL_HAS_GPU TRUE)
+elseif(UNIX)
+  target_sources(radical_runtime PRIVATE runtime/gfx/null/device_null.cpp)
+  set(RADICAL_HAS_GPU FALSE)
 endif()

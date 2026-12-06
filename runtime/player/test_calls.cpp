@@ -181,7 +181,7 @@ std::wstring canonical(const std::string& p) {
     return r;
 }
 
-#else
+#elif defined(__vita__)
 // The Vita's paths are always absolute ("ux0:data/..."): '\' separators, lower case (its file
 // systems ignore case), "." and ".." resolved lexically, no trailing separator; empty for a
 // relative path or a ".." above the device.
@@ -212,6 +212,37 @@ std::wstring canonical(const std::string& p) {
     for (size_t i = 0; i < parts.size(); i++) {
         if (i) r += L'\\';
         for (char c : parts[i]) r += wchar_t(std::towlower(wchar_t(uint8_t(c))));
+    }
+    return r;
+}
+#else
+// POSIX paths (Linux): absolute "/...", case-sensitive, "." and ".." resolved lexically,
+// stored with '\' separators so path_inside's boundary check shares the same separator.
+std::wstring canonical(const std::string& p) {
+    if (p.empty() || p[0] != '/') return std::wstring();
+    std::vector<std::string> parts;
+    std::string part;
+    auto flush = [&]() {
+        if (part == "..") {
+            if (parts.empty()) return false;
+            parts.pop_back();
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
+        part.clear();
+        return true;
+    };
+    for (size_t i = 1; i <= p.size(); i++) {
+        if (i == p.size() || p[i] == '/') {
+            if (!flush()) return std::wstring();
+        } else {
+            part += p[i];
+        }
+    }
+    std::wstring r = L"\\";
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) r += L'\\';
+        for (char c : parts[i]) r += wchar_t(uint8_t(c));
     }
     return r;
 }

@@ -22,6 +22,7 @@
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
+#include "test_env.h"
 #include "player/player.h"
 #include "render/formats.h"
 #include "render/line.h"
@@ -428,7 +429,7 @@ bool render_and_sample_lr(Camera* cam, render::RenderTexture* rt, uint8_t left[4
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_WINDOW", "hidden");
+    radical::test::set_env("RADICAL_WINDOW", "hidden");
 
     gfx::Device* dev = render::device();
     if (!dev) {
