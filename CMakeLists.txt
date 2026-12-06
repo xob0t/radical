@@ -222,6 +222,15 @@ if(WIN32)
   radical_add_test(fsb5_audio
     SOURCES tests/audio/fsb5_audio_test.cpp runtime/core/log.cpp
     LIBS radical_audio COMPILE_OPTIONS -Wno-unused-parameter)
+  foreach(audio_suite core streamer priming)
+    radical_add_test(audio_mixer_${audio_suite}
+      SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp runtime/core/log.cpp
+      INCLUDES tests/audio
+      LIBS radical_audio
+      COMPILE_OPTIONS -Wno-unused-parameter)
+  endforeach()
+  # Streamer and priming assertions check wall-clock timing that can flake under parallel ctest load.
+  set_tests_properties(audio_mixer_streamer audio_mixer_priming PROPERTIES RUN_SERIAL TRUE LABELS realtime)
   radical_add_test(cg_programs
     SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
             runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp
