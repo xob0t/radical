@@ -424,11 +424,15 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
 void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
     bool received = false;
     if (upwards) {
+        std::vector<int32_t> ancestors;
         for (GameObject* g = go; g;) {
-            received |= player::send_message(g, name, value, 1);
+            ancestors.push_back(g->instance_id);
             Transform* t = g->transform();
             g = t && t->parent ? t->parent->game_object : nullptr;
         }
+        for (int32_t id : ancestors)
+            if (auto* g = dynamic_cast<GameObject*>(find_object(id)))
+                received |= player::send_message(g, name, value, 1);
     } else {
         received = broadcast_message(go, name, value);
     }

@@ -9,6 +9,7 @@
 #include "player/player.h"
 #include "render/line.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -288,6 +289,71 @@ int main() {
         bool alive = true;
         for (int i = 0; i <= 10; i++) alive &= frame(moving, t3, 30.0 + 0.1 * i, {float(i), 0, 0});
         expect(alive, "autodestruct: a moving trail stays");
+
+        // D5a: TrailRenderer.Clear() must reset had_points so a cleared pooled trail does not autodestruct.
+        auto clear_icall = icall<void (*)(intptr_t)>("UnityEngine.TrailRenderer::Clear_Injected(System.IntPtr)");
+        auto set_pos_span = icall<void (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.TrailRenderer::SetPositions_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto set_pos_native = icall<void (*)(intptr_t, intptr_t, int32_t)>(
+            "UnityEngine.TrailRenderer::SetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)");
+        auto get_start_col = icall<void (*)(intptr_t, Color*)>(
+            "UnityEngine.LineRenderer::get_startColor_Injected(System.IntPtr,UnityEngine.Color&)");
+        auto set_start_col = icall<void (*)(intptr_t, const Color*)>(
+            "UnityEngine.LineRenderer::set_startColor_Injected(System.IntPtr,UnityEngine.Color&)");
+        auto get_end_col = icall<void (*)(intptr_t, Color*)>(
+            "UnityEngine.LineRenderer::get_endColor_Injected(System.IntPtr,UnityEngine.Color&)");
+        auto set_end_col = icall<void (*)(intptr_t, const Color*)>(
+            "UnityEngine.LineRenderer::set_endColor_Injected(System.IntPtr,UnityEngine.Color&)");
+        if (clear_icall && set_pos_span && set_pos_native && get_start_col && set_start_col && get_end_col && set_end_col) {
+            Transform* t4 = nullptr;
+            TrailRenderer* pooled = make_trail(t4);
+            pooled->time = 0.5f;
+            pooled->autodestruct = true;
+            frame(pooled, t4, 40.0, {0, 0, 0});
+            pooled->emitting = false;
+            clear_icall(reinterpret_cast<intptr_t>(pooled));
+            expect(!pooled->had_points && pooled->points.empty(), "TrailRenderer.Clear() resets had_points");
+            expect(frame(pooled, t4, 41.0, {0, 0, 0}), "a cleared pooled trail does not autodestruct");
+
+            // D5b: SetPositions with an empty array (length 0, null pointer) clears points.
+            pooled->emitting = true;
+            frame(pooled, t4, 42.0, {1, 0, 0});
+            expect(pooled->points.size() == 1, "trail has 1 point before empty SetPositions");
+            managed::ManagedSpanWrapper empty_span{nullptr, 0};
+            set_pos_span(reinterpret_cast<intptr_t>(pooled), &empty_span);
+            expect(pooled->points.empty(), "TrailRenderer.SetPositions(empty span with null begin) clears points");
+            frame(pooled, t4, 42.1, {2, 0, 0});
+            set_pos_native(reinterpret_cast<intptr_t>(pooled), 0, 0);
+            expect(pooled->points.empty(), "TrailRenderer.SetPositionsWithNativeContainer(0, 0) clears points");
+
+            // D6a: setting endColor on a 1-key gradient splits it into 2 keys instead of overwriting startColor.
+            auto* lr = new LineRenderer();
+            lr->color_gradient.color_count = 1;
+            lr->color_gradient.alpha_count = 1;
+            const Color red{1, 0, 0, 0.25f}, blue{0, 0, 1, 0.75f};
+            set_start_col(reinterpret_cast<intptr_t>(lr), &red);
+            set_end_col(reinterpret_cast<intptr_t>(lr), &blue);
+            Color got_start{}, got_end{};
+            get_start_col(reinterpret_cast<intptr_t>(lr), &got_start);
+            get_end_col(reinterpret_cast<intptr_t>(lr), &got_end);
+            expect(eq(got_start.r, 1) && eq(got_start.b, 0) && eq(got_start.a, 0.25f) &&
+                       eq(got_end.r, 0) && eq(got_end.b, 1) && eq(got_end.a, 0.75f) &&
+                       lr->color_gradient.color_count == 2 && lr->color_gradient.alpha_count == 2,
+                   "setting endColor on a 1-key gradient splits into 2 keys and keeps startColor");
+
+            // D6b: color_count/alpha_count of 0 is clamped to [1, 8] without underflow.
+            lr->color_gradient.color_count = 0;
+            lr->color_gradient.alpha_count = 0;
+            lr->color_gradient.colors[0] = {0.2f, 0.4f, 0.6f, 1};
+            lr->color_gradient.alphas[0] = 0.5f;
+            get_end_col(reinterpret_cast<intptr_t>(lr), &got_end);
+            expect(eq(got_end.r, 0.2f) && eq(got_end.g, 0.4f) && eq(got_end.b, 0.6f) && eq(got_end.a, 0.5f),
+                   "color_end clamps 0 key count to [1, 8] without underflow");
+            set_end_col(reinterpret_cast<intptr_t>(lr), &blue);
+            expect(lr->color_gradient.color_count == 2 && lr->color_gradient.alpha_count == 2 &&
+                       eq(lr->color_gradient.colors[0].r, 0.2f) && eq(lr->color_gradient.colors[1].b, 1),
+                   "set_color_end clamps 0 key count and splits cleanly");
+        }
     }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

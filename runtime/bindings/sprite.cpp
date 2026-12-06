@@ -966,9 +966,9 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.
     switch (type) {
         case 0: channel_info(r->indices, out); break;
         case 1: channel_info(r->segments, out); break;
-        case 2:  // GetBounds(): one Bounds the controller writes; the local bounds when SetLocalAABB isn't called
+        case 2:  // GetBounds(): one Bounds the controller writes, unified with SetLocalAABB
             *out = {r->bounds, 1, 0, int32_t(sizeof r->bounds)};
-            r->bounds_handed_out = true;
+            r->has_bounds = true;
             break;
         case 3: channel_info(r->positions, out); break;
         case 4: channel_info(r->uv0, out); break;
@@ -1000,9 +1000,9 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetLocalAABB_Injected(System
               sprite_shape_set_local_aabb, (intptr_t self, const Vector3* bounds)) {
     auto* r = object_cast<SpriteShapeRenderer>(self);
     if (!r || !bounds) return;
-    r->has_local_aabb = true;
-    r->aabb_center = bounds[0];
-    r->aabb_extents = bounds[1];
+    r->has_bounds = true;
+    r->bounds[0] = bounds[0];
+    r->bounds[1] = bounds[1];
 }
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetSplineMeshCount_Injected(System.IntPtr)", int32_t,

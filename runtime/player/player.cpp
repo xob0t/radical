@@ -249,10 +249,12 @@ void raise_cancellation(MonoBehaviour* mb) {
     if (!mb) return;
     mb->cancellation_raised.store(true);
     if (!mb->cancellation_token_created.exchange(false)) return;
-    static const MethodInfo* raise = managed::classes.mono_behaviour
-                                         ? il2cpp::il2cpp_class_get_method_from_name(managed::classes.mono_behaviour,
-                                                                                    "RaiseCancellation", 0)
-                                         : nullptr;
+    static const MethodInfo* raise = nullptr;
+    static Il2CppClass* raise_cls = nullptr;
+    if (managed::classes.mono_behaviour && raise_cls != managed::classes.mono_behaviour) {
+        raise_cls = managed::classes.mono_behaviour;
+        raise = il2cpp::il2cpp_class_get_method_from_name(raise_cls, "RaiseCancellation", 0);
+    }
     if (!raise || !mb->managed_class.load()) return;
     struct PhaseGuard {
         std::string saved = icalls::current_phase();
@@ -275,6 +277,7 @@ namespace {
 void send_destroy(MonoBehaviour* mb) {
     if (!mb || mb->destroyed || mb->on_destroy_sent) return;
     raise_cancellation(mb);
+    if (mb->destroyed || mb->on_destroy_sent) return;
     if (!mb->did_awake) return;
     mb->on_destroy_sent = true;
     const Messages& m = messages_of(mb->managed_class);

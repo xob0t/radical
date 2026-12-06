@@ -738,6 +738,18 @@ int main() {
         v = positions();
         expect(v.size() == 4 && near(v[2].x - v[0].x, 6) && near(v[2].y - v[0].y, 3),
                "a billboard on a non-uniformly scaled emitter: the transform's x and y scale its width and height");
+        // BakePosition without BakeRotationAndScale: emitter at x=10, scale 2, particle at local x=1 -> world x=12,
+        // so without rotation/scale (which divides by scale 2) the quad center must bake at x=6 (not 11).
+        ps->edit().main.scaling_mode = 0;
+        reconcile(ps);
+        ps->game_object->transform()->local_position = {10, 0, 0};
+        ps->game_object->transform()->local_scale = {2, 2, 2};
+        ps->particles[0].position = {1, 0, 0};
+        bake_mesh(r, nullptr, 2, mesh);
+        v = positions();
+        expect(v.size() == 4 && near(0.5f * (v[0].x + v[2].x), 6.0f),
+               "BakeMesh with BakePosition only (scale 2, pos 10, local 1) bakes center at x=6");
+        ps->particles[0].position = {0, 0, 0};
         ps->game_object->transform()->local_scale = {1, 1, 1};
         r->max_particle_size = max_size;
         r->render_mode = 5;

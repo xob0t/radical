@@ -1003,10 +1003,15 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
     for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
         const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
         const size_t base = first_vertex, at = first_index;
-        first_index += count;
-        first_vertex += vcount;
-        if (!count || !vcount) continue;
-        if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
+        if (!count || !vcount) {
+            if (count <= ss->indices.size() - std::min(at, ss->indices.size())) first_index += count;
+            else first_index = ss->indices.size();
+            if (vcount <= ss->positions.size() - std::min(base, ss->positions.size())) first_vertex += vcount;
+            else first_vertex = ss->positions.size();
+            continue;
+        }
+        if (at > ss->indices.size() || count > ss->indices.size() - at ||
+            base > ss->positions.size() || vcount > ss->positions.size() - base) {
             static bool warned = false;
             if (!warned) {
                 warned = true;
@@ -1016,6 +1021,8 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
             }
             break;
         }
+        first_index = at + count;
+        first_vertex = base + vcount;
         const uint16_t* idx = ss->indices.data() + at;
         uint16_t top = 0;
         for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
@@ -1158,21 +1165,18 @@ void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count,
     tangents.resize((channel_mask >> 2) & 1u ? vc : 0);
 }
 
-// SetLocalAABB's bounds; else what the controller wrote into GetBounds(); else the vertices the segments use.
+// Unified local bounds (SetLocalAABB / GetBounds()); else the vertices the segments use.
 void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_local_aabb) {
-        center = aabb_center;
-        extents = aabb_extents;
-        return;
-    }
-    if (bounds_handed_out) {
+    if (has_bounds) {
         center = bounds[0];
         extents = bounds[1];
         return;
     }
     size_t used = 0;
-    for (const Segment& seg : segments) used += size_t(std::max(0, seg.vertex_count));
-    used = std::min(used, positions.size());
+    for (const Segment& seg : segments) {
+        const size_t vc = size_t(std::max(0, seg.vertex_count));
+        used += std::min(vc, positions.size() - used);
+    }
     if (!used) {
         center = extents = {0, 0, 0};
         return;
