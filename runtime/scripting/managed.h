@@ -76,7 +76,7 @@ std::string method_full_name(const MethodInfo* method);  // Type::Name(Params)
 std::string method_short_name(const MethodInfo* method);  // Type::Name
 
 std::string utf16_to_utf8(const Il2CppChar* s, int32_t len);
-std::u16string utf8_to_utf16(const std::string& s);
+std::u16string utf8_to_utf16(std::string_view s);
 std::string to_utf8(const ManagedSpanWrapper* span);
 std::string to_utf8(Il2CppString* s);
 // Fills an out-string span with a copy allocated by bindings_malloc.
