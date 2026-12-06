@@ -935,7 +935,7 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
             v[0] = sc.x, v[1] = sc.y, v[2] = sc.z;
             break;
         }
-        case Kind::Active: v[0] = static_cast<GameObject*>(o)->active ? 1.0f : 0.0f; break;
+        case Kind::Active: v[0] = static_cast<GameObject*>(o)->active_self() ? 1.0f : 0.0f; break;
         case Kind::BehaviourEnabled: v[0] = static_cast<Behaviour*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::RendererEnabled: v[0] = static_cast<render::Renderer*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;

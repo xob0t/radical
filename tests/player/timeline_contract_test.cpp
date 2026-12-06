@@ -48,7 +48,7 @@ GameObject* make_go(const char* name, bool active = true, int32_t scene = 0) {
     auto* go = new GameObject();
     go->name = name;
     go->add_component(new Transform());
-    go->active = active;
+    go->set_active_self(active);
     go->scene_handle = scene;
     return go;
 }
@@ -186,20 +186,20 @@ int main() {
         pd->initial_time = 0.5;
         player::director_play(pd);
         animate();
-        expect(prop->active && near(x_of(a), 0.5), "Play: from initialTime, activation on and the pose at 0.5");
+        expect(prop->active_self() && near(x_of(a), 0.5), "Play: from initialTime, activation on and the pose at 0.5");
         player::director_advance(pd, 0.25);
         animate();
-        expect(near(pd->time, 0.75) && prop->active && near(x_of(a), 0.75) && !released(a),
+        expect(near(pd->time, 0.75) && prop->active_self() && near(x_of(a), 0.75) && !released(a),
                "advance: the clip still on, the pose at 0.75");
         player::director_stop(pd);
         animate();
         expect(pd->play_state == 0 && near(pd->time, 0.0), "Stop: stopped at time 0");
-        expect(!prop->active, "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
+        expect(!prop->active_self(), "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
         expect(released(a), "Stop: the graph releases its Animator binding");
         expect(near(x_of(a), 0.75), "Stop: an Animator without a controller keeps the last pose (no revert)");
         player::director_play(pd);
         animate();
-        expect(pd->play_state == 1 && near(pd->time, 0.5) && prop->active && near(x_of(a), 0.5),
+        expect(pd->play_state == 1 && near(pd->time, 0.5) && prop->active_self() && near(x_of(a), 0.5),
                "Play again: from initialTime, activation on again, the pose again");
         expect(player::director_of_graph(player::director_graph(pd)) == pd, "Play again: a valid graph");
         player::director_stop(pd);
@@ -214,10 +214,10 @@ int main() {
         player::director_play(pd);
         player::director_advance(pd, 0.75);
         animate();
-        const bool before = prop->active && near(x_of(a), 0.75);
+        const bool before = prop->active_self() && near(x_of(a), 0.75);
         player::director_rebuild_graph(pd);
         animate();
-        expect(before && !prop->active && released(a),
+        expect(before && !prop->active_self() && released(a),
                "RebuildGraph: the old graph's post-playback runs (Inactive) and its Animator binding is released");
         expect(near(x_of(a), 0.75), "RebuildGraph: the released Animator keeps the last pose");
         expect(pd->play_state == 1 && near(pd->time, 0.75), "RebuildGraph: time and playback stay");
@@ -225,7 +225,7 @@ int main() {
         pd->tracks_parsed = true;
         player::director_advance(pd, 0.25);
         animate();
-        expect(prop->active && near(x_of(a), 1.0) && !released(a),
+        expect(prop->active_self() && near(x_of(a), 1.0) && !released(a),
                "after RebuildGraph the next evaluation drives the tracks again");
         player::director_stop(pd);
     }
@@ -247,13 +247,13 @@ int main() {
         player::director_play(pd);
         player::director_advance(pd, 0.5);
         animate();
-        const bool playing = outside->active && inside->active && near(x_of(a), 0.5);
+        const bool playing = outside->active_self() && inside->active_self() && near(x_of(a), 0.5);
         const int32_t pd_id = pd->instance_id;
         const player::PlayableGraphHandle g = player::director_graph(pd);
         expect(player::unload_scene_runtime(gone), "the director's scene unloads");
         animate();
         expect(playing && !find_object(pd_id) && !player::director_of_graph(g), "the director and its graph are gone");
-        expect(!outside->active, "a target in another scene gets its post-playback (Inactive)");
+        expect(!outside->active_self(), "a target in another scene gets its post-playback (Inactive)");
         expect(released(a), "an Animator in another scene is released");
         expect(near(x_of(a), 0.5), "the released Animator in another scene keeps the last pose");
         player::unload_scene_runtime(keep);
@@ -270,23 +270,23 @@ int main() {
         player::director_play(pd);
         player::director_advance(pd, 1.75);
         animate();
-        const bool mid = last->active && near(x_of(a), 1.75);
+        const bool mid = last->active_self() && near(x_of(a), 1.75);
         if (wrap == 0) {
             player::director_advance(pd, 1.0);
             animate();
-            expect(mid && pd->play_state == 1 && near(pd->time, 2.0) && last->active && near(x_of(a), 2.0),
+            expect(mid && pd->play_state == 1 && near(pd->time, 2.0) && last->active_self() && near(x_of(a), 2.0),
                    "Hold: past the end it keeps the last frame: the clip running to the end still on, the pose at the "
                    "clip's end");
         } else if (wrap == 2) {
             player::director_advance(pd, 1.0);
             animate();
-            expect(mid && pd->play_state == 0 && !last->active && released(a),
+            expect(mid && pd->play_state == 0 && !last->active_self() && released(a),
                    "None: past the end it stops: post-playback (Inactive), the Animator binding released");
             expect(near(x_of(a), 2.0), "None: the end's pose is shown before the stop and stays (whatever the step)");
         } else {
             player::director_advance(pd, 0.5);  // 2.25 -> 0.25
             animate();
-            expect(mid && pd->play_state == 1 && near(pd->time, 0.25) && !last->active && near(x_of(a), 0.25),
+            expect(mid && pd->play_state == 1 && near(pd->time, 0.25) && !last->active_self() && near(x_of(a), 0.25),
                    "Loop: past the end it starts over: activation and pose from the start");
         }
         player::director_stop(pd);

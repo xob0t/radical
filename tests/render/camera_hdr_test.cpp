@@ -86,7 +86,7 @@ int main() {
         auto make_camera = [](float depth, int clear) {
             auto* go = new GameObject();
             go->add_component(new Transform());
-            go->active = true;
+            go->set_active_self(true);
             auto* c = new Camera();
             go->add_component(c);
             c->depth = depth;

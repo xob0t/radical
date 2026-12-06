@@ -324,7 +324,7 @@ RADICAL_ICALL("UnityEngine.GameObject::get_transform_Injected(System.IntPtr)", i
 RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", bool, game_object_get_active_self,
               (intptr_t self)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->active;
+    return go && go->active_self();
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
@@ -789,7 +789,7 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
         Transform* next = nullptr;
         for (Transform* ch : cur->children) {
             if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active) continue;
+            if (is_active_only && !ch->game_object->active_self()) continue;
             if (ch->game_object->name == part) {
                 next = ch;
                 break;
