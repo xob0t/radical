@@ -71,11 +71,25 @@ static_assert(sizeof(PropValue) <= 32, "PropValue must stay compact");
 // A set of named values: a material's properties, a MaterialPropertyBlock, the globals.
 class PropertySheet {
 public:
-    PropValue* find(int32_t id) {
-        for (auto& p : props_)
-            if (p.first == id) return &p.second;
-        return nullptr;
+    PropertySheet() = default;
+    PropertySheet(const PropertySheet& o) : props_(o.props_), version_(1) {}
+    PropertySheet& operator=(const PropertySheet& o) {
+        if (this != &o) {
+            props_ = o.props_;
+            ++version_;
+        }
+        return *this;
     }
+    PropertySheet(PropertySheet&& o) noexcept : props_(std::move(o.props_)), version_(1) { ++o.version_; }
+    PropertySheet& operator=(PropertySheet&& o) noexcept {
+        if (this != &o) {
+            props_ = std::move(o.props_);
+            ++version_;
+            ++o.version_;
+        }
+        return *this;
+    }
+
     const PropValue* find(int32_t id) const {
         for (const auto& p : props_)
             if (p.first == id) return &p.second;
@@ -88,16 +102,30 @@ public:
     void set_texture_st(int32_t id, const float st[4]);
     void set_array(int32_t id, const float* values, size_t floats);
     bool erase(int32_t id);
-    void clear() { props_.clear(); }
+    void clear() {
+        if (!props_.empty()) {
+            props_.clear();
+            ++version_;
+        }
+    }
     void shrink_to_fit() { props_.shrink_to_fit(); }
     bool empty() const { return props_.empty(); }
+    // Monotonic counter bumped whenever the sheet's entries or values change; starts at 1 so
+    // caches initialized to 0 miss on first query.
+    uint64_t version() const { return version_; }
     // Drops references to a texture being destroyed.
     void forget_texture(const Texture* t);
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
 
 private:
+    PropValue* find_mut(int32_t id) {
+        for (auto& p : props_)
+            if (p.first == id) return &p.second;
+        return nullptr;
+    }
     PropValue& find_or_add(int32_t id);
     std::vector<std::pair<int32_t, PropValue>> props_;  // few entries: a vector beats a map
+    uint64_t version_ = 1;
 };
 
 PropertySheet& global_properties();

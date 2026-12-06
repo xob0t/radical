@@ -648,12 +648,9 @@ private:
                 if (!r_.ok() || count < 0 || count > (1 << 24))
                     return fail("bad element count " + std::to_string(count));
                 if (ti.kind == Kind::Array) {
-                    Il2CppArray* arr = nullptr;
-                    if (count == 0) {
-                        Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(slot);
-                        if (existing && il2cpp::il2cpp_array_length(existing) == 0) arr = existing;
-                    }
-                    if (!arr) arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
+                    // Always allocate a fresh T[0] for array fields so reference identity and covariant GetType()
+                    // (e.g. a Base[] field initialized to new Derived[0] in .ctor) match Unity.
+                    Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
                     if (count > 0 && !read_elements(ti, arr, count, depth)) return false;
                     r_.align(4);
                     managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(arr));
@@ -859,13 +856,7 @@ private:
                     return;
                 }
                 uintptr_t len = il2cpp::il2cpp_array_length(src_arr);
-                Il2CppArray* dst_arr = nullptr;
-                if (len == 0) {
-                    Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(dst_slot);
-                    if (existing && existing != src_arr && il2cpp::il2cpp_array_length(existing) == 0)
-                        dst_arr = existing;
-                }
-                if (!dst_arr) dst_arr = il2cpp::il2cpp_array_new(ti.elem, len);
+                Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, len);
                 if (!dst_arr) return;
                 if (len > 0) clone_elements(ti, src_arr, dst_arr, len, depth);
                 managed::store_ref(dst_holder, dst_slot, reinterpret_cast<Il2CppObject*>(dst_arr));

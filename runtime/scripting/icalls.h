@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,23 @@ uint64_t set_phase(const char* phase, size_t size);
 uint64_t phase_generation();
 std::string current_phase();
 void current_phase_copy(char* out, size_t size);
+// Allocation-free RAII guard that captures the current phase on the stack and restores it on scope exit.
+class PhaseScope {
+public:
+    PhaseScope() {
+        current_phase_copy(saved_, sizeof saved_);
+        saved_len_ = std::strlen(saved_);
+    }
+    explicit PhaseScope(const std::string& next) : PhaseScope() { set_phase(next.data(), next.size()); }
+    PhaseScope(const char* next, size_t len) : PhaseScope() { set_phase(next, len); }
+    ~PhaseScope() { set_phase(saved_, saved_len_); }
+    PhaseScope(const PhaseScope&) = delete;
+    PhaseScope& operator=(const PhaseScope&) = delete;
+
+private:
+    char saved_[256];
+    size_t saved_len_ = 0;
+};
 // TEST-ONLY: called mid-copy inside current_phase_copy() to test ring wraparound under a paused reader.
 using PhaseReadHookForTest = void (*)();
 void set_phase_read_hook_for_test(PhaseReadHookForTest hook);

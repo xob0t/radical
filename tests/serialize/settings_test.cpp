@@ -179,6 +179,17 @@ std::vector<uint8_t> build_schema() {
         gs_nodes.insert(gs_nodes.end(), t.begin(), t.end());
     }
 
+    std::vector<NodeSpec> bs_nodes = {
+        {0, "BuildSettings", "Base", -1, 0},
+        {1, "vector", "scenes", -1, 0},
+        {2, "Array", "Array", -1, 0},
+        {3, "int", "size", 4, 0},
+        {3, "string", "data", -1, 0},
+        {4, "Array", "Array", -1, 0x4000},
+        {5, "int", "size", 4, 0},
+        {5, "char", "data", 1, 0},
+    };
+
     struct ClassDef {
         int32_t id;
         const char* name;
@@ -188,6 +199,7 @@ std::vector<uint8_t> build_schema() {
         {30, "GraphicsSettings", &gs_nodes},
         {78, "TagManager", &tm_nodes},
         {129, "PlayerSettings", &ps_nodes},
+        {141, "BuildSettings", &bs_nodes},
     };
     // Pre-intern all strings.
     for (const auto& c : classes) {
@@ -505,6 +517,51 @@ void run_unit_tests() {
         expect(s.company_name == "AppInfoCo", "full+empty company: falls back to app.info");
         expect(s.product_name == "GameY", "full+empty company: keeps non-empty PlayerSettings productName");
         expect(s.fullscreen_mode == 3, "full+empty company: keeps full PlayerSettings fields");
+    }
+
+    // 5. AssetDatabase::discover_shared() opens shared/global files without eagerly opening level* scene files.
+    {
+        std::vector<uint8_t> bs_payload;
+        push_le32(bs_payload, 2);
+        push_unity_str(bs_payload, "Assets/Scene0.unity");
+        push_unity_str(bs_payload, "Assets/Scene1.unity");
+
+        const auto empty_file = build_ggm({});
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", build_ggm({{141, bs_payload}}));
+        fs.add("data/globalgamemanagers.assets", empty_file);
+        fs.add("data/resources.assets", empty_file);
+        fs.add("data/sharedassets0.assets", empty_file);
+        fs.add("data/sharedassets1.assets", empty_file);
+        fs.add("data/level0", empty_file);
+        fs.add("data/level1", empty_file);
+
+        auto has_file = [](const AssetDatabase& db, const char* name) {
+            for (const SerializedFile* f : db.files())
+                if (f->name() == name) return true;
+            return false;
+        };
+
+        AssetDatabase db(fs, "data", "schemas");
+        expect(db.file("globalgamemanagers") != nullptr, "lazy open: globalgamemanagers opens");
+        expect(db.files().size() == 1, "lazy open: only globalgamemanagers opened initially");
+
+        const size_t n1 = db.discover_shared();
+        expect(n1 == 5, "discover_shared: opens ggm + ggm.assets + resources + sharedassets0..1");
+        expect(has_file(db, "sharedassets0.assets") && has_file(db, "sharedassets1.assets") &&
+                   has_file(db, "resources.assets") && has_file(db, "globalgamemanagers.assets"),
+               "discover_shared: all shared asset files opened");
+        expect(!has_file(db, "level0") && !has_file(db, "level1"),
+               "discover_shared: level* scene files stay unopened");
+        expect(db.discover_shared() == 5, "discover_shared: idempotent on repeat call");
+
+        expect(db.file("level0") != nullptr, "lazy open: level0 opens on demand");
+        expect(has_file(db, "level0") && !has_file(db, "level1"),
+               "lazy open: level1 still unopened after level0 loads");
+
+        const size_t n2 = db.discover();
+        expect(n2 == 7 && has_file(db, "level1"), "discover: opens remaining level* files");
     }
 }
 

@@ -131,6 +131,22 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.B
     m->set_loop(s->source, loop);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_ignoreListenerPause_Injected(System.IntPtr)", bool,
+              audio_source_get_ignore_listener_pause, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return s ? s->source.ignore_listener_pause : false;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_ignoreListenerPause_Injected(System.IntPtr,System.Boolean)", void,
+              audio_source_set_ignore_listener_pause, (intptr_t self, bool ignore)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    if (!s) return;
+    s->source.ignore_listener_pause = ignore;
+    if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_volume, (intptr_t self, float volume)) {
     audio::MainCall timed;
@@ -307,6 +323,31 @@ RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings
     audio::MainCall timed;
     audio::Mixer* m = audio::mixer();
     return m ? m->dsp_time() : 0.0;
+}
+
+// AudioListener.volume / AudioListener.pause: master mixer gain and global pause.
+RADICAL_ICALL("UnityEngine.AudioListener::get_volume()", float, audio_listener_get_volume, ()) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m ? m->listener_volume() : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::set_volume(System.Single)", void, audio_listener_set_volume,
+              (float volume)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_listener_volume(volume);
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::get_pause()", bool, audio_listener_get_pause, ()) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m ? m->listener_paused() : false;
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::set_pause(System.Boolean)", void, audio_listener_set_pause,
+              (bool paused)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_listener_pause(paused);
 }
 
 // --- AudioClip metadata properties -----------------------------------------------------------------

@@ -271,6 +271,7 @@ Semantic semantic_of(SceGxmParameterSemantic s) {
 bool texture_format(Format f, SceGxmTextureFormat& out) {
     switch (f) {
         case Format::RGBA8: case Format::RGBA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR; return true;
+        case Format::RGBX8: out = SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR; return true;
         case Format::BGRA8: case Format::BGRA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB; return true;
         case Format::R8: out = SCE_GXM_TEXTURE_FORMAT_U8_111R; return true;
         case Format::A8: out = SCE_GXM_TEXTURE_FORMAT_U8_R000; return true;
@@ -487,6 +488,7 @@ public:
     void copy_texture(Texture* src, Texture* dst) override;
 
     bool gpu_profiling() const override { return gpu_profile_enabled_; }
+    bool gpu_timings_are_cpu_submit() const override { return true; }
     void gpu_frame_begin(int frame) override;
     void gpu_stage_begin(GpuStage stage) override;
     void gpu_stage_end(GpuStage stage) override;
@@ -942,7 +944,7 @@ bool GxmDevice::init() {
     }
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
         gpu_profile_enabled_ = true;
-        RLOG("gxm", "GPU/GXM profiling on (RADICAL_GPU_PROFILE=1)");
+        RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
     }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
@@ -1310,7 +1312,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         return nullptr;
     }
     if (desc.render_target) {
-        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB) {
+        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB && desc.format != Format::RGBX8) {
             RWARN("gxm", "render target format %d drawn as RGBA8", int(desc.format));
             t->desc.format = Format::RGBA8;
             tf = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
@@ -2197,6 +2199,7 @@ void GxmDevice::draw(const DrawCall& c) {
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
+    gfx::Counters& ctr = counters();
     uint64_t state_calls = 0;
     if (state_cache_.vp != vp) {
         sceGxmSetVertexProgram(ctx_, vp);
@@ -2269,7 +2272,7 @@ void GxmDevice::draw(const DrawCall& c) {
     const size_t stencil_before = stencil_state_calls_;
     set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, bias_factor, bias_units, mode);
     if (stencil_state_calls_ != stencil_before) state_calls++;
-    counters().state_changes += state_calls;
+    ctr.state_changes += state_calls;
     if (scene_keep_) {
         if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
             check_lost(zfunc != SCE_GXM_DEPTH_FUNC_ALWAYS && zfunc != SCE_GXM_DEPTH_FUNC_NEVER,
@@ -2292,7 +2295,7 @@ void GxmDevice::draw(const DrawCall& c) {
                 RERROR("gxm", "reserving the %s uniforms failed: 0x%08x; draw skipped", s == 0 ? "vertex" : "fragment", unsigned(r));
             return;
         }
-        counters().cb_uploads++;
+        ctr.cb_uploads++;
         std::memset(ub, 0, p->default_uniform_bytes);
         for (const GxmProgram::Uniform& u : p->uniforms) {
             if (u.slot < 0 || u.slot >= kSlots) continue;
@@ -2341,7 +2344,7 @@ void GxmDevice::draw(const DrawCall& c) {
                 state_cache_.tex[s][sm.unit] = t;
                 state_cache_.smp[s][sm.unit] = smp;
             }
-            counters().texture_binds++;
+            ctr.texture_binds++;
         }
     }
     const double t4 = prof ? platform::now() : 0.0;
@@ -2364,7 +2367,7 @@ void GxmDevice::draw(const DrawCall& c) {
             sceGxmSetVertexStream(ctx_, g, ptr);
             state_cache_.vstreams[g] = ptr;
             state_cache_.vstream_set[g] = true;
-            counters().state_changes++;
+            ctr.state_changes++;
         }
     }
     if (ib) ib->last_use = scene_number_;
@@ -2381,7 +2384,7 @@ void GxmDevice::draw(const DrawCall& c) {
     if (color_) color_->last_use = scene_number_;
     if (depth_) depth_->last_use = scene_number_;
     draws_++;
-    counters().draws++;
+    ctr.draws++;
 }
 
 // --- frame -----------------------------------------------------------------------------------
@@ -2451,13 +2454,15 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     size_t stride;
     int tw, th;
     bool bgra = false;
+    bool opaque_alpha = false;
     if (lost_) return false;
     if (t) {
         if (!t->mem || t->swizzled) return false;
-        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::BGRA8 &&
-            t->desc.format != Format::BGRA8_SRGB)
+        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::RGBX8 &&
+            t->desc.format != Format::BGRA8 && t->desc.format != Format::BGRA8_SRGB)
             return false;
         bgra = t->desc.format == Format::BGRA8 || t->desc.format == Format::BGRA8_SRGB;
+        opaque_alpha = t->desc.format == Format::RGBX8;
         base = t->mem.ptr;
         stride = t->stride;
         tw = t->desc.width;
@@ -2512,6 +2517,8 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         std::memcpy(dst, src, size_t(width) * 4);
         if (bgra)
             for (int i = 0; i < width; i++) std::swap(dst[i * 4], dst[i * 4 + 2]);
+        if (opaque_alpha)
+            for (int i = 0; i < width; i++) dst[i * 4 + 3] = 255;
     }
     return true;
 }
@@ -2597,7 +2604,7 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
         const double draw_total_ms =
             (gxm_t_patch_ + gxm_t_state_ + gxm_t_uniforms_ + gxm_t_textures_ + gxm_t_draw_) * 1000.0;
         RLOG("gxm-profile",
-             "%llu draws (%.1f ms total, %.1f us/draw): patch %.1f ms (%.1f us), state %.1f ms (%.1f us), "
+             "CPU submit: %llu draws (%.1f ms total, %.1f us/draw): patch %.1f ms (%.1f us), state %.1f ms (%.1f us), "
              "uniforms %.1f ms (%.1f us), textures %.1f ms (%.1f us), vstream+draw %.1f ms (%.1f us); "
              "%llu scenes: begin+end %.1f ms (%.1f us/scene)",
              (unsigned long long)gxm_profile_draws_, draw_total_ms, draw_total_ms * 1000.0 / double(gxm_profile_draws_),

@@ -54,6 +54,66 @@ int Material::queue() const {
     return shader && shader->data ? shader->data->render_queue : 2000;
 }
 
+int32_t Material::compute_crc() const {
+    const int32_t shader_id = shader ? shader->instance_id : 0;
+    const uint64_t ver = props.version();
+    if (crc_props_version_ == ver && crc_shader_ == shader && crc_shader_id_ == shader_id) return cached_crc_;
+
+    uint32_t h = 2166136261u;
+    auto mix = [&](const void* p, size_t n) {
+        const auto* bytes = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; i++) h = (h ^ bytes[i]) * 16777619u;
+    };
+    mix(&shader, sizeof shader);
+    mix(&shader_id, sizeof shader_id);
+    for (const auto& p : props.all()) {
+        mix(&p.first, sizeof p.first);
+        const PropValue::Type t = p.second.type();
+        mix(&t, sizeof t);
+        switch (t) {
+            case PropValue::Type::Float:
+            case PropValue::Type::Int: {
+                const float f = p.second.as_float();
+                mix(&f, sizeof f);
+                break;
+            }
+            case PropValue::Type::Vector: {
+                float v[4];
+                p.second.copy_vec4(v);
+                mix(v, sizeof v);
+                break;
+            }
+            case PropValue::Type::Matrix: {
+                float m[16];
+                p.second.copy_matrix(m);
+                mix(m, sizeof m);
+                break;
+            }
+            case PropValue::Type::Texture: {
+                Texture* tex_ptr = p.second.texture();
+                const int32_t tex_id = tex_ptr ? tex_ptr->instance_id : 0;
+                float st[4];
+                p.second.copy_st(st);
+                mix(&tex_ptr, sizeof tex_ptr);
+                mix(&tex_id, sizeof tex_id);
+                mix(st, sizeof st);
+                break;
+            }
+            case PropValue::Type::Array: {
+                const uint32_t count = uint32_t(p.second.array_size());
+                mix(&count, sizeof count);
+                if (count > 0) mix(p.second.array_data(), size_t(count) * sizeof(float));
+                break;
+            }
+        }
+    }
+    crc_props_version_ = ver;
+    crc_shader_ = shader;
+    crc_shader_id_ = shader_id;
+    cached_crc_ = int32_t(h);
+    return cached_crc_;
+}
+
 namespace {
 
 std::vector<Shader*>& loaded_shaders() {
@@ -137,11 +197,17 @@ Shader* find_shader(const std::string& name) {
             if (db.load(h, s) && !s.name.empty()) idx.by_name.emplace(std::move(s.name), h);
         }
     };
-    // The game's files first, then the built-in resources the player always has.
+    // The already-opened files first, then the shared global/built-in resources the player always has.
     for (serialize::SerializedFile* f : db.files()) index_file(f);
-    for (const char* builtin : {"Resources/unity default resources", "Resources/unity_builtin_extra"})
-        index_file(db.file(builtin));
+    for (const char* common : {"globalgamemanagers.assets", "resources.assets",
+                               "Resources/unity default resources", "Resources/unity_builtin_extra"})
+        index_file(db.file(common));
     auto it = idx.by_name.find(name);
+    if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
+    // On miss, discover remaining sharedassets*.assets (never unloaded level* scene files, which do not ship shaders).
+    db.discover_shared();
+    for (serialize::SerializedFile* f : db.files()) index_file(f);
+    it = idx.by_name.find(name);
     if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
     return nullptr;
 }

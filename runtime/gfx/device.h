@@ -51,6 +51,7 @@ enum class Format : uint8_t {
     BC7,
     RGBA4,       // 16-bit, R in the low nibble (GXM U4U4U4U4_ABGR); not on D3D11
     RG11B10F,    // packed unsigned floats, no alpha (reads 1): R and G 6-bit mantissas, B 5-bit; not on sceGxm
+    RGBX8,       // 8-bit RGB, no alpha (reads 1): GXM X8U8U8U8_1BGR over an A8B8G8R8 colour surface; not on D3D11
 };
 size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats
 bool is_depth(Format f);
@@ -353,6 +354,8 @@ public:
         uint32_t copies = 0;
     };
     virtual bool gpu_profiling() const { return false; }
+    // True when stage_ms[] measures submitting-thread CPU time rather than hardware GPU timestamps (e.g. sceGxm).
+    virtual bool gpu_timings_are_cpu_submit() const { return false; }
     virtual void gpu_frame_begin(int /*frame*/) {}
     virtual void gpu_stage_begin(GpuStage /*stage*/) {}
     virtual void gpu_stage_end(GpuStage /*stage*/) {}

@@ -608,7 +608,7 @@ public:
     void refresh_active_in_hierarchy(bool force_children = false);
 
     Transform* transform() const;
-    void add_component(Component* c);
+    void add_component(Component* c, bool refresh_active = true);
 
     bool has_activity_observer() const { return has_activity_observer_; }
     void apply_active_in_hierarchy(bool v);
