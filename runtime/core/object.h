@@ -106,7 +106,7 @@ class GameObject;
 class CompactName {
 public:
     struct Entry {
-        uint32_t refs;
+        std::atomic<uint32_t> refs;
         uint32_t len;
         char data[1];
     };

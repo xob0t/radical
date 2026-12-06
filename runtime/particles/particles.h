@@ -546,6 +546,7 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
 Component* clone_component(const Component* src);
 // Instantiate: references into the cloned hierarchy (sub-emitters, custom simulation space, shape sprite renderer)
 // moved from the original's objects to their clones (instance id -> instance id).
+void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void* ctx);
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
 
 }  // namespace radical::particles

@@ -41,13 +41,13 @@ CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
     std::lock_guard<std::mutex> lock(pool.mtx);
     std::string_view sv(s, n);
     if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
-        ++it->second->refs;
+        it->second->refs.fetch_add(1, std::memory_order_relaxed);
         return it->second;
     }
     const size_t bytes = offsetof(Entry, data) + n + 1;
     auto* e = static_cast<Entry*>(std::malloc(bytes));
     if (!e) throw std::bad_alloc();
-    e->refs = 1;
+    new (&e->refs) std::atomic<uint32_t>(1);
     e->len = uint32_t(n);
     std::memcpy(e->data, s, n);
     e->data[n] = '\0';
@@ -62,17 +62,16 @@ CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
 
 CompactName::Entry* CompactName::intern_retain(Entry* e) {
     if (!e) return nullptr;
-    NameInternPool& pool = name_pool();
-    std::lock_guard<std::mutex> lock(pool.mtx);
-    ++e->refs;
+    e->refs.fetch_add(1, std::memory_order_relaxed);
     return e;
 }
 
 void CompactName::intern_release(Entry* e) {
     if (!e) return;
+    if (e->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
     NameInternPool& pool = name_pool();
     std::lock_guard<std::mutex> lock(pool.mtx);
-    if (--e->refs == 0) {
+    if (e->refs.load(std::memory_order_acquire) == 0) {
         pool.by_text.erase(std::string_view(e->data, e->len));
         std::free(e);
     }
