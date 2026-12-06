@@ -64,7 +64,7 @@ Stages and provenance follow the PC pipeline ([recovered.md](recovered.md), "Pip
 Build isolation and provenance guarantees in the `vpk` stage:
 - **Exact recorded inputs:** Validates package provenance before syncing, uploads only recorded files (checked by SHA-256), unpacks into a unique temp directory verified on the Vita host before atomic swap, and re-verifies package, Radical source, and `dn2cpp` digests before writing VPK provenance.
 - **Per-title build lock:** Holds an `flock` on `<root>/radical/locks/game-<title>.lock` with a unique owner token across orphan cleanup, sync, compile, and download.
-- **Fresh CMake configuration:** Clears the CMake cache on every build and passes explicit flags (`RADICAL_AOT_BACKEND=dn2cpp`, `DN2CPP_ROOT`, `RADICAL_VITA_HEAP_MB`, `RADICAL_DN2CPP_OPT`; no GC slice options), while `retime.py` preserves incremental Ninja rebuilds when tar restores older mtimes.
+- **Fresh CMake configuration:** Clears the CMake cache on every build and passes explicit flags (`RADICAL_AOT_BACKEND=dn2cpp`, `DN2CPP_ROOT`, `RADICAL_VITA_HEAP_MB`, `RADICAL_DN2CPP_OPT`, `RADICAL_VITA_TEST_CONTROLS`, `RADICAL_GC_INCREMENTAL`, `RADICAL_GC_TIME_SLICE_MS`), while `retime.py` preserves incremental Ninja rebuilds when tar restores older mtimes.
 - **`Application.platform`:** Chosen per port in `vita.platform` (`WindowsPlayer`, `LinuxPlayer`, `OSXPlayer`, or `Android`), since Unity 6 has no `PSP2` platform; `Radical.Runtime.Target()` returns `"vita"` so shared IL can distinguish hosts cleanly.
 
 ## The game VPK

@@ -8,6 +8,7 @@
 
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
+#include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
 
@@ -15,8 +16,8 @@ namespace radical::physics2d {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979f;
-constexpr float kDeg = kPi / 180.0f;
+using unity_math::kPi;
+constexpr float kDeg = unity_math::kDeg2Rad;
 // What an infinite query distance becomes: Box2D needs a finite segment.
 constexpr float kFar = 100000.0f;
 

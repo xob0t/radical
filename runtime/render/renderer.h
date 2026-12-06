@@ -80,6 +80,7 @@ Matrix4 transform_world_to_local(const Transform* t);
 
 RenderTexture* active_target();                 // RenderTexture.active
 void set_active_target(RenderTexture* rt);      // also sets the viewport to the whole target
+void unbind_render_target(RenderTexture* rt);   // unbinds if active or bound to the device
 Rect pixel_viewport();                          // the viewport, in Unity's pixel coordinates (origin bottom-left)
 bool set_pass(Material* m, int pass);           // Material.SetPass
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model);
@@ -198,7 +199,15 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
 void set_render_matrices(const Matrix4& view, const Matrix4& proj, const Matrix4& world);
 void get_render_matrices(Matrix4& view, Matrix4& proj, Matrix4& world);
 
-// Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp): runs inside the frame.
+// Optional render-probe callbacks (RADICAL_RENDER_PROBE, render/probe.cpp in radical_probes).
+// Hosts linked with radical_probes register them; Vita game builds and unit tests leave them null.
+struct RenderProbeHooks {
+    void (*before_cameras)(const std::vector<Camera*>& cameras) = nullptr;
+    void (*after_cameras)(const std::vector<Camera*>& cameras, const CameraHooks& hooks) = nullptr;
+};
+void set_render_probe_hooks(const RenderProbeHooks& hooks);
+
+// Implemented in render/probe.cpp (radical_probes).
 void probe_before_cameras(const std::vector<Camera*>& cameras);
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks);
 

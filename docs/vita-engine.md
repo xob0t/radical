@@ -7,7 +7,7 @@ Radical's C++ engine (`core`, `serialize`, `assets`, `render`, `audio`, `input`,
 | Path | What |
 |---|---|
 | `runtime/core/platform.h`, `platform_win32.cpp`, `platform_vita.cpp` | Clocks, sleeping, process memory, display modes and directories |
-| `runtime/serialize/io_vita.cpp` | `default_file_system()` on the Vita: `sceIo`, one `sceIoPread` per read, 64-bit offsets, no stdio buffer (PC keeps stdio) |
+| `runtime/serialize/io_vita.cpp` | `default_file_system()` on the Vita: `sceIo`, one `sceIoPread` per read, 64-bit offsets, no stdio buffer (PC keeps stdio). The loader's files share a budget of 56 descriptors (`fd_pool.h`, `pooled_fs.h`): the asset database keeps every file of the game, and a console gives a process about 64, too few for a large game's data (past them every `sceIoOpen` fails with 0x80010018, EMFILE, the shader compiler module's too). A file reopens when it is next read, the least recently read idle one closing first; a read waits when every descriptor is in use. Descriptors other code keeps open (the game's streams through the Win32 shim, the texture pack's containers) come out of the budget (`vita_open(..., held)`), and an open that still fails with EMFILE, the pool's or another's (`vita_open`, the shader compiler's module), gives back an idle descriptor and tries again. The log's `descriptors at frame 0 end` line has the counts. `RADICAL_IO_FD_CAP` overrides the budget and `RADICAL_IO_FD_LIMIT` fakes a process limit, on PC too, where the cap turns the pool on (see `pooled_fs.h`) |
 | `runtime/gfx/gxm/device_gxm.cpp` | The `sceGxm` backend of `gfx::Device` |
 | `runtime/gfx/gxm/shader_compiler.cpp` | Cg to GXP at run time through `SceShaccCg`, with a validated on-disk cache |
 | `runtime/gfx/gxm/gxm.h` | Backend extensions: memory figures, GPU-wait time, RGBA4444 packing, shader compiler |
@@ -102,6 +102,6 @@ Per-game probe runs, screenshots, shader timings, and memory plans live in each 
 
 ## Known GXM & Vita engine gaps
 
-- **GXM features not yet implemented:** mip chains (`GenerateMips` / linear mip layout), MSAA, cube/3D textures, BC7 decode, non-square BC swizzle validation, and hardware instancing.
+- **GXM features not yet implemented:** mip chains (`GenerateMips` / linear mip layout), MSAA, cube/3D textures, non-square BC swizzle validation, and hardware instancing.
 - **Memory & audio tuning:** platform-sized renderer batch rings (currently 4 + 1 MiB) and an audio output limiter to avoid hard clipping on loud mixes.
 - **Minor cleanup:** remaining `%zu` format strings in debug-only dumpers/probes if invoked on Vita.

@@ -85,426 +85,250 @@ include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, stat
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 
+# Diagnostic probes (--probe, RADICAL_RENDER_PROBE, synthetic texture-pack checks): kept out of
+# radical_runtime so Vita game VPKs and unit tests do not compile or link them.
+add_library(radical_probes STATIC EXCLUDE_FROM_ALL
+  runtime/player/probe.cpp
+  runtime/player/probe_texture_pack.cpp
+  runtime/player/probe_wrappers.cpp
+  runtime/render/probe.cpp
+  runtime/render/texture_pack_check.cpp
+)
+target_include_directories(radical_probes PRIVATE runtime)
+target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radical_xxhash)
+target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
   add_executable(radical hosts/pc/main.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime)
+  target_link_libraries(radical PRIVATE radical_runtime radical_probes)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).
   enable_testing()
-  add_executable(radical_language_test tests/core/language_test.cpp runtime/core/language.cpp)
-  target_include_directories(radical_language_test PRIVATE runtime)
-  target_compile_options(radical_language_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_language_test PRIVATE -static)
-  add_test(NAME language COMMAND radical_language_test)
-  add_executable(radical_abi_test tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
-  target_include_directories(radical_abi_test PRIVATE runtime)
-  target_compile_options(radical_abi_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_abi_test PRIVATE -static)
-  add_test(NAME abi COMMAND radical_abi_test)
-  add_executable(radical_gc_rules_test tests/scripting/gc_rules_test.cpp)
-  target_include_directories(radical_gc_rules_test PRIVATE runtime)
-  target_compile_options(radical_gc_rules_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_gc_rules_test PRIVATE -static)
-  add_test(NAME gc_rules COMMAND radical_gc_rules_test)
+  function(radical_add_test name)
+    cmake_parse_arguments(ARG
+      "RUNTIME;BUILD_DIR;NO_DEFAULT_WARNINGS;NO_DEFAULT_INCLUDES"
+      "TARGET"
+      "SOURCES;LIBS;INCLUDES;DEFINES;COMPILE_OPTIONS;LABELS"
+      ${ARGN})
+    set(tgt "${ARG_TARGET}")
+    if(NOT tgt)
+      set(tgt "radical_${name}_test")
+    endif()
+    add_executable(${tgt} ${ARG_SOURCES})
+    if(ARG_RUNTIME)
+      target_link_libraries(${tgt} PRIVATE radical_runtime)
+    endif()
+    if(NOT ARG_NO_DEFAULT_INCLUDES)
+      if(NOT ARG_RUNTIME)
+        target_include_directories(${tgt} PRIVATE runtime)
+      endif()
+      target_include_directories(${tgt} PRIVATE tests/common)
+    endif()
+    if(ARG_INCLUDES)
+      target_include_directories(${tgt} PRIVATE ${ARG_INCLUDES})
+    endif()
+    if(ARG_LIBS)
+      target_link_libraries(${tgt} PRIVATE ${ARG_LIBS})
+    endif()
+    if(ARG_DEFINES)
+      target_compile_definitions(${tgt} PRIVATE ${ARG_DEFINES})
+    endif()
+    if(NOT ARG_NO_DEFAULT_WARNINGS)
+      target_compile_options(${tgt} PRIVATE -Wall -Wextra)
+    endif()
+    if(ARG_COMPILE_OPTIONS)
+      target_compile_options(${tgt} PRIVATE ${ARG_COMPILE_OPTIONS})
+    endif()
+    target_link_options(${tgt} PRIVATE -static)
+    if(ARG_BUILD_DIR)
+      add_test(NAME ${name} COMMAND ${tgt} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    else()
+      add_test(NAME ${name} COMMAND ${tgt})
+    endif()
+    if(ARG_LABELS)
+      set_tests_properties(${name} PROPERTIES LABELS "${ARG_LABELS}")
+    endif()
+  endfunction()
+
+  radical_add_test(language SOURCES tests/core/language_test.cpp runtime/core/language.cpp)
+  radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
+  radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
   # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
-  add_executable(radical_vita_gc_test tests/dn2cpp/vita_gc_test.cpp)
-  target_include_directories(radical_vita_gc_test PRIVATE runtime)
-  target_compile_options(radical_vita_gc_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_vita_gc_test PRIVATE -static)
-  add_test(NAME vita_gc COMMAND radical_vita_gc_test)
+  radical_add_test(vita_gc SOURCES tests/dn2cpp/vita_gc_test.cpp)
   # The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) on upstream bdwgc, built as PC dn2cpp builds
   # build it (runtime/dn2cpp/dn2cpp_gc_pc.c). Needs a dn2cpp checkout for bdwgc (work/dn2cpp by default).
   set(RADICAL_TEST_DN2CPP_ROOT "${CMAKE_SOURCE_DIR}/work/dn2cpp" CACHE PATH "dn2cpp checkout for the GC tests")
   if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream/extra/gc.c")
     set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
-    add_executable(radical_gc_verify_test tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c)
-    target_include_directories(radical_gc_verify_test PRIVATE runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include")
-    target_compile_definitions(radical_gc_verify_test PRIVATE GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION
-      MANUAL_VDB GC_NOT_DLL)
-    target_compile_options(radical_gc_verify_test PRIVATE -O1)
-    target_link_options(radical_gc_verify_test PRIVATE -static)
-    add_test(NAME gc_verify COMMAND radical_gc_verify_test)
+    radical_add_test(gc_verify
+      SOURCES tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c
+      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+      INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
+      DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+      COMPILE_OPTIONS -O1)
   endif()
-  add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
-                 runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
-  target_include_directories(radical_texture_pack_manifest_test PRIVATE runtime)
-  target_link_libraries(radical_texture_pack_manifest_test PRIVATE radical_xxhash)
-  target_compile_options(radical_texture_pack_manifest_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_pack_manifest_test PRIVATE -static)
-  add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)
-  add_executable(radical_texture_subst_manifest_test tests/core/texture_subst_manifest_test.cpp
-                 runtime/render/texture_subst_manifest.cpp)
-  target_include_directories(radical_texture_subst_manifest_test PRIVATE runtime)
-  target_compile_options(radical_texture_subst_manifest_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_subst_manifest_test PRIVATE -static)
-  add_test(NAME texture_subst_manifest COMMAND radical_texture_subst_manifest_test)
+  radical_add_test(texture_pack_manifest
+    SOURCES tests/core/texture_pack_manifest_test.cpp runtime/render/texture_pack_manifest.cpp
+            runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp
+    LIBS radical_xxhash)
+  radical_add_test(texture_subst_manifest
+    SOURCES tests/core/texture_subst_manifest_test.cpp runtime/render/texture_subst_manifest.cpp)
   # Radical's xxHash (namespaced) and a plain xxhash.c, as another library linked into the same program (a game's
   # GameAssembly.dll, a native plugin) builds one: every object of radical_xxhash is linked (--whole-archive), so a
   # symbol both define would fail the link.
-  add_executable(radical_xxhash_link_test tests/core/xxhash_link_test.cpp ${xxhash_SOURCE_DIR}/xxhash.c)
-  target_include_directories(radical_xxhash_link_test PRIVATE runtime ${xxhash_SOURCE_DIR})
-  target_link_libraries(radical_xxhash_link_test PRIVATE -Wl,--whole-archive radical_xxhash -Wl,--no-whole-archive)
-  target_compile_options(radical_xxhash_link_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_xxhash_link_test PRIVATE -static)
-  add_test(NAME xxhash_link COMMAND radical_xxhash_link_test)
-  add_executable(radical_texture_pack_preload_test tests/core/texture_pack_preload_test.cpp
-                 runtime/render/texture_pack_preload.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
-  target_include_directories(radical_texture_pack_preload_test PRIVATE runtime)
-  target_link_libraries(radical_texture_pack_preload_test PRIVATE radical_native_thread radical_lz4)
-  target_compile_options(radical_texture_pack_preload_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_pack_preload_test PRIVATE -static)
-  add_test(NAME texture_pack_preload COMMAND radical_texture_pack_preload_test)
-  add_executable(radical_texture_budget_test tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
-  target_include_directories(radical_texture_budget_test PRIVATE runtime)
-  target_compile_options(radical_texture_budget_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_budget_test PRIVATE -static)
-  add_test(NAME texture_budget COMMAND radical_texture_budget_test)
-  add_executable(radical_exception_table_test tests/scripting/exception_table_test.cpp)
-  target_include_directories(radical_exception_table_test PRIVATE runtime)
-  target_compile_options(radical_exception_table_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_exception_table_test PRIVATE -static)
-  add_test(NAME exception_table COMMAND radical_exception_table_test)
-  add_executable(radical_unity_math_test tests/core/unity_math_test.cpp runtime/core/unity_math.cpp)
-  target_include_directories(radical_unity_math_test PRIVATE runtime)
-  target_compile_options(radical_unity_math_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_unity_math_test PRIVATE -static)
-  add_test(NAME unity_math COMMAND radical_unity_math_test)
-  add_executable(radical_frame_record_test tests/core/frame_record_test.cpp runtime/player/frame_record.cpp)
-  target_include_directories(radical_frame_record_test PRIVATE runtime)
-  target_link_libraries(radical_frame_record_test PRIVATE radical_native_thread)
-  target_compile_options(radical_frame_record_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_frame_record_test PRIVATE -static)
-  add_test(NAME frame_record COMMAND radical_frame_record_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_bench_test tests/core/bench_test.cpp)
-  target_include_directories(radical_bench_test PRIVATE runtime)
-  target_compile_options(radical_bench_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_bench_test PRIVATE -static)
-  add_test(NAME bench COMMAND radical_bench_test)
-  add_executable(radical_win32_shim_logic_test tests/core/win32_shim_logic_test.cpp)
-  target_include_directories(radical_win32_shim_logic_test PRIVATE runtime)
-  target_compile_options(radical_win32_shim_logic_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_win32_shim_logic_test PRIVATE -static)
-  add_test(NAME win32_shim_logic COMMAND radical_win32_shim_logic_test)
+  radical_add_test(xxhash_link
+    SOURCES tests/core/xxhash_link_test.cpp ${xxhash_SOURCE_DIR}/xxhash.c
+    INCLUDES ${xxhash_SOURCE_DIR}
+    LIBS -Wl,--whole-archive radical_xxhash -Wl,--no-whole-archive)
+  radical_add_test(texture_pack_preload
+    SOURCES tests/core/texture_pack_preload_test.cpp runtime/render/texture_pack_preload.cpp
+            runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp
+    LIBS radical_native_thread radical_lz4)
+  radical_add_test(texture_budget SOURCES tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
+  radical_add_test(exception_table SOURCES tests/scripting/exception_table_test.cpp)
+  radical_add_test(unity_math SOURCES tests/core/unity_math_test.cpp runtime/core/unity_math.cpp)
+  radical_add_test(frame_record
+    SOURCES tests/core/frame_record_test.cpp runtime/player/frame_record.cpp
+    LIBS radical_native_thread BUILD_DIR)
+  radical_add_test(bench SOURCES tests/core/bench_test.cpp)
+  radical_add_test(win32_shim_logic SOURCES tests/core/win32_shim_logic_test.cpp)
   # The Vita shim itself, compiled on the host so its non-sceIo paths stay buildable.
   add_library(radical_win32_shim_host_check OBJECT runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp)
   target_include_directories(radical_win32_shim_host_check PRIVATE runtime/dn2cpp)
   target_compile_options(radical_win32_shim_host_check PRIVATE -Wall -Wextra -Wno-unused-function)
-  add_executable(radical_log_test tests/core/log_test.cpp runtime/core/log.cpp)
-  target_include_directories(radical_log_test PRIVATE runtime)
-  target_link_libraries(radical_log_test PRIVATE radical_native_thread)
-  target_compile_options(radical_log_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_log_test PRIVATE -static)
-  add_test(NAME log COMMAND radical_log_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_profile_frame_test tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp)
-  target_include_directories(radical_profile_frame_test PRIVATE runtime)
-  target_link_libraries(radical_profile_frame_test PRIVATE radical_native_thread)
-  target_compile_options(radical_profile_frame_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_profile_frame_test PRIVATE -static)
-  add_test(NAME profile_frame COMMAND radical_profile_frame_test)
-  add_executable(radical_wake_signal_test tests/core/wake_signal_test.cpp)
-  target_include_directories(radical_wake_signal_test PRIVATE runtime)
-  target_link_libraries(radical_wake_signal_test PRIVATE radical_native_thread)
-  target_compile_options(radical_wake_signal_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_wake_signal_test PRIVATE -static)
-  add_test(NAME wake_signal COMMAND radical_wake_signal_test)
-  add_executable(radical_ring_space_test tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
-  target_include_directories(radical_ring_space_test PRIVATE runtime)
-  target_compile_options(radical_ring_space_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_ring_space_test PRIVATE -static)
-  add_test(NAME ring_space COMMAND radical_ring_space_test)
-  add_executable(radical_pc_unwind_test tests/core/pc_unwind_test.cpp)
-  target_include_directories(radical_pc_unwind_test PRIVATE hosts runtime)
-  target_compile_options(radical_pc_unwind_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_pc_unwind_test PRIVATE -static)
-  add_test(NAME pc_unwind COMMAND radical_pc_unwind_test)
-  add_executable(radical_object_test tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
-                 runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp)
-  target_include_directories(radical_object_test PRIVATE runtime)
-  target_link_libraries(radical_object_test PRIVATE radical_native_thread winmm)
-  target_compile_options(radical_object_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_object_test PRIVATE -static)
-  add_test(NAME object COMMAND radical_object_test)
-  add_executable(radical_serialize_read_cache_test tests/serialize/read_cache_test.cpp runtime/core/log.cpp)
-  target_include_directories(radical_serialize_read_cache_test PRIVATE runtime)
-  target_link_libraries(radical_serialize_read_cache_test PRIVATE radical_serialize radical_native_thread)
-  target_compile_options(radical_serialize_read_cache_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_serialize_read_cache_test PRIVATE -static)
-  add_test(NAME serialize_read_cache COMMAND radical_serialize_read_cache_test)
-  add_executable(radical_settings_test tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp)
-  target_include_directories(radical_settings_test PRIVATE runtime)
-  target_link_libraries(radical_settings_test PRIVATE radical_serialize radical_native_thread)
-  target_compile_options(radical_settings_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_settings_test PRIVATE -static)
-  add_test(NAME settings COMMAND radical_settings_test)
-  add_executable(radical_gxm_memory_test tests/core/gxm_memory_test.cpp)
-  target_include_directories(radical_gxm_memory_test PRIVATE runtime)
-  target_compile_options(radical_gxm_memory_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_gxm_memory_test PRIVATE -static)
-  add_test(NAME gxm_memory COMMAND radical_gxm_memory_test)
-  add_executable(radical_trophy_test tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp)
-  target_include_directories(radical_trophy_test PRIVATE runtime)
-  target_link_libraries(radical_trophy_test PRIVATE radical_native_thread)
-  target_compile_options(radical_trophy_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_trophy_test PRIVATE -static)
-  add_test(NAME trophy COMMAND radical_trophy_test)
-  add_executable(radical_fsb5_audio_test tests/audio/fsb5_audio_test.cpp runtime/core/log.cpp)
-  target_include_directories(radical_fsb5_audio_test PRIVATE runtime)
-  target_link_libraries(radical_fsb5_audio_test PRIVATE radical_audio)
-  target_compile_options(radical_fsb5_audio_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
-  target_link_options(radical_fsb5_audio_test PRIVATE -static)
-  add_test(NAME fsb5_audio COMMAND radical_fsb5_audio_test)
-  add_executable(radical_cg_programs_test tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
-                 runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp)
-  target_include_directories(radical_cg_programs_test PRIVATE runtime)
-  target_link_libraries(radical_cg_programs_test PRIVATE radical_serialize radical_native_thread)
-  target_compile_options(radical_cg_programs_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_cg_programs_test PRIVATE -static)
-  add_test(NAME cg_programs COMMAND radical_cg_programs_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(log SOURCES tests/core/log_test.cpp runtime/core/log.cpp LIBS radical_native_thread BUILD_DIR)
+  radical_add_test(profile_frame
+    SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
+    LIBS radical_native_thread)
+  radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
+  radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
+  radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
+  radical_add_test(object
+    SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+            runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+    LIBS radical_native_thread winmm)
+  radical_add_test(serialize_read_cache
+    SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
+  # The loader's descriptor pool (runtime/serialize/fd_pool.h, pooled_fs.h).
+  radical_add_test(fd_pool
+    SOURCES tests/serialize/fd_pool_test.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
+  radical_add_test(settings
+    SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
+  radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
+  radical_add_test(trophy
+    SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp
+    LIBS radical_native_thread)
+  radical_add_test(fsb5_audio
+    SOURCES tests/audio/fsb5_audio_test.cpp runtime/core/log.cpp
+    LIBS radical_audio COMPILE_OPTIONS -Wno-unused-parameter)
+  foreach(audio_suite core streamer priming)
+    radical_add_test(audio_mixer_${audio_suite}
+      SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp runtime/core/log.cpp
+      INCLUDES tests/audio
+      LIBS radical_audio
+      COMPILE_OPTIONS -Wno-unused-parameter)
+  endforeach()
+  # Streamer and priming assertions check wall-clock timing that can flake under parallel ctest load.
+  set_tests_properties(audio_mixer_streamer audio_mixer_priming PROPERTIES RUN_SERIAL TRUE LABELS realtime)
+  radical_add_test(cg_programs
+    SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
+            runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread BUILD_DIR)
   # Shader parameter layout: vector widths however Unity wrote them.
-  add_executable(radical_shader_params_test tests/render/shader_params_test.cpp)
-  target_link_libraries(radical_shader_params_test PRIVATE radical_runtime)
-  target_compile_options(radical_shader_params_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_shader_params_test PRIVATE -static)
-  add_test(NAME shader_params COMMAND radical_shader_params_test)
+  radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
+  # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
+  radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
-  # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
-  add_executable(radical_sprite_mask_test tests/render/sprite_mask_test.cpp)
-  target_link_libraries(radical_sprite_mask_test PRIVATE radical_runtime)
-  target_compile_options(radical_sprite_mask_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_sprite_mask_test PRIVATE -static)
-  add_test(NAME sprite_mask COMMAND radical_sprite_mask_test)
-  add_executable(radical_scene_lifetime_test tests/player/scene_lifetime_test.cpp)
-  target_link_libraries(radical_scene_lifetime_test PRIVATE radical_runtime)
-  target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_scene_lifetime_test PRIVATE -static)
-  add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
-  add_executable(radical_layers_active_test tests/core/layers_active_test.cpp)
-  target_link_libraries(radical_layers_active_test PRIVATE radical_runtime)
-  target_compile_options(radical_layers_active_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_layers_active_test PRIVATE -static)
-  add_test(NAME layers_active COMMAND radical_layers_active_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(layers_active SOURCES tests/core/layers_active_test.cpp RUNTIME BUILD_DIR)
   # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
-  add_executable(radical_box_collider_test tests/core/box_collider_test.cpp)
-  target_link_libraries(radical_box_collider_test PRIVATE radical_runtime)
-  target_compile_options(radical_box_collider_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_box_collider_test PRIVATE -static)
-  add_test(NAME box_collider COMMAND radical_box_collider_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(box_collider SOURCES tests/core/box_collider_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
-  add_executable(radical_director_test tests/player/director_test.cpp)
-  target_link_libraries(radical_director_test PRIVATE radical_runtime)
-  target_compile_options(radical_director_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_director_test PRIVATE -static)
-  add_test(NAME director COMMAND radical_director_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
-  add_executable(radical_timing_test tests/player/timing_test.cpp)
-  target_link_libraries(radical_timing_test PRIVATE radical_runtime)
-  target_compile_options(radical_timing_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_timing_test PRIVATE -static)
-  add_test(NAME timing COMMAND radical_timing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
   # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.
-  add_executable(radical_hidden_pacing_test tests/player/hidden_pacing_test.cpp)
-  target_link_libraries(radical_hidden_pacing_test PRIVATE radical_runtime)
-  target_compile_options(radical_hidden_pacing_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_hidden_pacing_test PRIVATE -static)
-  add_test(NAME hidden_pacing COMMAND radical_hidden_pacing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
+  radical_add_test(hidden_pacing SOURCES tests/player/hidden_pacing_test.cpp RUNTIME BUILD_DIR)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
-  add_executable(radical_send_message_test tests/player/send_message_test.cpp)
-  target_link_libraries(radical_send_message_test PRIVATE radical_runtime)
-  target_compile_options(radical_send_message_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_send_message_test PRIVATE -static)
-  add_test(NAME send_message COMMAND radical_send_message_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
-  target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)
-  target_compile_options(radical_player_loop_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_player_loop_test PRIVATE -static)
-  add_test(NAME player_loop COMMAND radical_player_loop_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
+  radical_add_test(send_message SOURCES tests/player/send_message_test.cpp RUNTIME BUILD_DIR)
+  # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
+  radical_add_test(player_loop SOURCES tests/player/player_loop_test.cpp RUNTIME BUILD_DIR)
   # Camera point conversions: world to viewport and screen, aspect, viewport rect and target texture.
-  add_executable(radical_camera_convert_test tests/render/camera_convert_test.cpp)
-  target_link_libraries(radical_camera_convert_test PRIVATE radical_runtime)
-  target_compile_options(radical_camera_convert_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_camera_convert_test PRIVATE -static)
-  add_test(NAME camera_convert COMMAND radical_camera_convert_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
-  add_executable(radical_rt_format_test tests/render/rt_format_test.cpp)
-  target_link_libraries(radical_rt_format_test PRIVATE radical_runtime)
-  target_compile_options(radical_rt_format_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_rt_format_test PRIVATE -static)
-  add_test(NAME rt_format COMMAND radical_rt_format_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
-  add_executable(radical_camera_hdr_test tests/render/camera_hdr_test.cpp)
-  target_link_libraries(radical_camera_hdr_test PRIVATE radical_runtime)
-  target_compile_options(radical_camera_hdr_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_camera_hdr_test PRIVATE -static)
-  add_test(NAME camera_hdr COMMAND radical_camera_hdr_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_camera_stacking_test tests/render/camera_stacking_test.cpp)
-  target_link_libraries(radical_camera_stacking_test PRIVATE radical_runtime)
-  target_compile_options(radical_camera_stacking_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_camera_stacking_test PRIVATE -static)
-  add_test(NAME camera_stacking COMMAND radical_camera_stacking_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(camera_stacking SOURCES tests/render/camera_stacking_test.cpp RUNTIME BUILD_DIR)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.
-  add_executable(radical_variant_select_test tests/render/variant_select_test.cpp)
-  target_link_libraries(radical_variant_select_test PRIVATE radical_runtime)
-  target_compile_options(radical_variant_select_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_variant_select_test PRIVATE -static)
-  add_test(NAME variant_select COMMAND radical_variant_select_test)
+  radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
-  add_executable(radical_grab_test tests/render/grab_test.cpp)
-  target_link_libraries(radical_grab_test PRIVATE radical_runtime)
-  target_compile_options(radical_grab_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_grab_test PRIVATE -static)
-  add_test(NAME grab COMMAND radical_grab_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_rect_dimensions_test tests/render/rect_dimensions_test.cpp)
-  target_link_libraries(radical_rect_dimensions_test PRIVATE radical_runtime)
-  target_compile_options(radical_rect_dimensions_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_rect_dimensions_test PRIVATE -static)
-  add_test(NAME rect_dimensions COMMAND radical_rect_dimensions_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(grab SOURCES tests/render/grab_test.cpp RUNTIME BUILD_DIR)
+  # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
+  radical_add_test(rect_dimensions SOURCES tests/render/rect_dimensions_test.cpp RUNTIME BUILD_DIR)
   # Canvas.renderMode and worldCamera of a nested canvas are its root's.
-  add_executable(radical_canvas_nested_test tests/render/canvas_nested_test.cpp)
-  target_link_libraries(radical_canvas_nested_test PRIVATE radical_runtime)
-  target_compile_options(radical_canvas_nested_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_canvas_nested_test PRIVATE -static)
-  add_test(NAME canvas_nested COMMAND radical_canvas_nested_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
-  add_executable(radical_camera_lens_test tests/render/camera_lens_test.cpp)
-  target_link_libraries(radical_camera_lens_test PRIVATE radical_runtime)
-  target_compile_options(radical_camera_lens_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_camera_lens_test PRIVATE -static)
-  add_test(NAME camera_lens COMMAND radical_camera_lens_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
-  add_executable(radical_audio_source_icalls_test tests/audio/audio_source_icalls_test.cpp)
-  target_link_libraries(radical_audio_source_icalls_test PRIVATE radical_runtime)
-  target_compile_options(radical_audio_source_icalls_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_audio_source_icalls_test PRIVATE -static)
-  add_test(NAME audio_source_icalls COMMAND radical_audio_source_icalls_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
-  add_executable(radical_deep_transform_test tests/render/deep_transform_test.cpp)
-  target_link_libraries(radical_deep_transform_test PRIVATE radical_runtime)
-  target_compile_options(radical_deep_transform_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_deep_transform_test PRIVATE -static)
-  add_test(NAME deep_transform COMMAND radical_deep_transform_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(deep_transform SOURCES tests/render/deep_transform_test.cpp RUNTIME BUILD_DIR)
   # Transform.LookAt (bindings/core.cpp).
-  add_executable(radical_transform_look_at_test tests/core/transform_look_at_test.cpp)
-  target_link_libraries(radical_transform_look_at_test PRIVATE radical_runtime)
-  target_compile_options(radical_transform_look_at_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_transform_look_at_test PRIVATE -static)
-  add_test(NAME transform_look_at COMMAND radical_transform_look_at_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(transform_look_at SOURCES tests/core/transform_look_at_test.cpp RUNTIME BUILD_DIR)
   # LineRenderer's strip and icalls (render/line.h).
-  add_executable(radical_line_test tests/render/line_test.cpp)
-  target_link_libraries(radical_line_test PRIVATE radical_runtime)
-  target_compile_options(radical_line_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_line_test PRIVATE -static)
-  add_test(NAME line_renderer COMMAND radical_line_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(line_renderer TARGET radical_line_test SOURCES tests/render/line_test.cpp RUNTIME BUILD_DIR)
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
-  add_executable(radical_mesh_decode_test tests/render/mesh_decode_test.cpp)
-  target_link_libraries(radical_mesh_decode_test PRIVATE radical_runtime)
-  target_compile_options(radical_mesh_decode_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_mesh_decode_test PRIVATE -static)
-  add_test(NAME mesh_decode COMMAND radical_mesh_decode_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_ugui_sprite_test tests/render/ugui_sprite_test.cpp)
-  target_link_libraries(radical_ugui_sprite_test PRIVATE radical_runtime)
-  target_compile_options(radical_ugui_sprite_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_ugui_sprite_test PRIVATE -static)
-  add_test(NAME ugui_sprite COMMAND radical_ugui_sprite_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_tilemap_test tests/render/tilemap_test.cpp)
-  target_link_libraries(radical_tilemap_test PRIVATE radical_runtime)
-  target_compile_options(radical_tilemap_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_tilemap_test PRIVATE -static)
-  add_test(NAME tilemap COMMAND radical_tilemap_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(mesh_decode SOURCES tests/render/mesh_decode_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(ugui_sprite SOURCES tests/render/ugui_sprite_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(tilemap SOURCES tests/render/tilemap_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
-  add_executable(radical_sprite_tiled_test tests/render/sprite_tiled_test.cpp)
-  target_link_libraries(radical_sprite_tiled_test PRIVATE radical_runtime)
-  target_compile_options(radical_sprite_tiled_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_sprite_tiled_test PRIVATE -static)
-  add_test(NAME sprite_tiled COMMAND radical_sprite_tiled_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_texture_subst_test tests/render/texture_subst_test.cpp)
-  target_link_libraries(radical_texture_subst_test PRIVATE radical_runtime)
-  target_compile_options(radical_texture_subst_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_subst_test PRIVATE -static)
-  add_test(NAME texture_subst COMMAND radical_texture_subst_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)
   # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
-  add_executable(radical_animator_test tests/animation/animator_test.cpp)
-  target_link_libraries(radical_animator_test PRIVATE radical_runtime)
-  target_compile_options(radical_animator_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_animator_test PRIVATE -static)
-  add_test(NAME animator COMMAND radical_animator_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(animator SOURCES tests/animation/animator_test.cpp RUNTIME BUILD_DIR)
   # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and
   # _GLIBCXX_ASSERTIONS bounds-checks std::vector/std::array; any out-of-range access or bad shift aborts the test.
-  add_executable(radical_crunch_fuzz_test tests/render/crunch_fuzz_test.cpp runtime/render/crunch.cpp)
-  target_include_directories(radical_crunch_fuzz_test PRIVATE runtime)
-  target_compile_definitions(radical_crunch_fuzz_test PRIVATE _GLIBCXX_ASSERTIONS)
-  target_compile_options(radical_crunch_fuzz_test PRIVATE -Wall -Wextra -fsanitize=undefined -fsanitize-trap=undefined
-                         -fno-sanitize-recover=all)
-  target_link_options(radical_crunch_fuzz_test PRIVATE -static)
-  add_test(NAME crunch_fuzz COMMAND radical_crunch_fuzz_test)
-  add_executable(radical_bc_decode_test tests/render/bc_decode_test.cpp runtime/render/bc_decode.cpp)
-  target_include_directories(radical_bc_decode_test PRIVATE runtime)
-  target_compile_options(radical_bc_decode_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_bc_decode_test PRIVATE -static)
-  add_test(NAME bc_decode COMMAND radical_bc_decode_test)
-  add_executable(radical_texture_mips_test tests/render/texture_mips_test.cpp)
-  target_link_libraries(radical_texture_mips_test PRIVATE radical_runtime)
-  target_compile_options(radical_texture_mips_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_texture_mips_test PRIVATE -static)
-  add_test(NAME texture_mips COMMAND radical_texture_mips_test)
+  radical_add_test(crunch_fuzz
+    SOURCES tests/render/crunch_fuzz_test.cpp runtime/render/crunch.cpp
+    DEFINES _GLIBCXX_ASSERTIONS
+    COMPILE_OPTIONS -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all)
+  radical_add_test(bc_decode SOURCES tests/render/bc_decode_test.cpp runtime/render/bc_decode.cpp)
+  radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
   # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
-  add_executable(radical_default_format_test tests/render/default_format_test.cpp runtime/render/formats.cpp
-                 runtime/render/crunch.cpp)
-  target_include_directories(radical_default_format_test PRIVATE runtime)
-  target_compile_options(radical_default_format_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_default_format_test PRIVATE -static)
-  add_test(NAME default_format COMMAND radical_default_format_test)
+  radical_add_test(default_format
+    SOURCES tests/render/default_format_test.cpp runtime/render/formats.cpp runtime/render/crunch.cpp)
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
-  add_executable(radical_physics2d_geometry_test tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
-  target_include_directories(radical_physics2d_geometry_test PRIVATE runtime)
-  target_compile_options(radical_physics2d_geometry_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_physics2d_geometry_test PRIVATE -static)
-  add_test(NAME physics2d_geometry COMMAND radical_physics2d_geometry_test)
-  add_executable(radical_physics2d_test tests/physics2d/physics2d_test.cpp)
-  target_link_libraries(radical_physics2d_test PRIVATE radical_runtime)
-  target_compile_options(radical_physics2d_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_physics2d_test PRIVATE -static)
-  add_test(NAME physics2d COMMAND radical_physics2d_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_executable(radical_particles_test tests/particles/particles_test.cpp)
-  target_link_libraries(radical_particles_test PRIVATE radical_runtime)
-  target_compile_options(radical_particles_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_particles_test PRIVATE -static)
-  add_test(NAME particles COMMAND radical_particles_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
+  radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(particles SOURCES tests/particles/particles_test.cpp RUNTIME BUILD_DIR)
   # Unity behaviour contracts that games' parity work depends on (each one broke silently once): the tracks of a
   # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
   # the methods Unity's native side calls. `ctest -L contract` runs just these.
   # byval_dispatch: the engine's by-value dispatch never picks a by-ref overload.
-  set(radical_contract_tests timeline_contract ugui_messages log_once byval_dispatch)
-  add_executable(radical_byval_dispatch_test tests/scripting/byval_dispatch_test.cpp)
-  add_executable(radical_timeline_contract_test tests/player/timeline_contract_test.cpp)
-  add_executable(radical_ugui_messages_test tests/render/ugui_messages_test.cpp)
-  add_executable(radical_log_once_test tests/core/log_once_test.cpp)
-  foreach(t IN LISTS radical_contract_tests)
-    target_link_libraries(radical_${t}_test PRIVATE radical_runtime)
-    target_compile_options(radical_${t}_test PRIVATE -Wall -Wextra)
-    target_link_options(radical_${t}_test PRIVATE -static)
-    add_test(NAME ${t} COMMAND radical_${t}_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  endforeach()
-  # The test-only seams (tests/common/test_seams.h): linked into these tests, never into radical.
-  foreach(t ugui_messages log_once)
-    target_sources(radical_${t}_test PRIVATE tests/common/test_seams.cpp)
-    target_include_directories(radical_${t}_test PRIVATE tests/common)
-  endforeach()
+  # The test-only seams (tests/common/test_seams.h) are linked into ugui_messages and log_once only, never into radical.
+  radical_add_test(timeline_contract SOURCES tests/player/timeline_contract_test.cpp RUNTIME BUILD_DIR LABELS contract)
+  radical_add_test(ugui_messages
+    SOURCES tests/render/ugui_messages_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
+  radical_add_test(log_once
+    SOURCES tests/core/log_once_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
+  radical_add_test(byval_dispatch SOURCES tests/scripting/byval_dispatch_test.cpp RUNTIME BUILD_DIR LABELS contract)
   # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
   if(RADICAL_TEST_PYTHON)
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
-    set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77)
-    list(APPEND radical_contract_tests native_invokers)
+    set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
   endif()
-  set_tests_properties(${radical_contract_tests} PROPERTIES LABELS contract)
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.
   get_property(radical_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

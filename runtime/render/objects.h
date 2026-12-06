@@ -119,6 +119,11 @@ public:
     int temporary_last_used = 0;  // frame
     std::unique_ptr<gfx::Texture> color;
     std::unique_ptr<gfx::Texture> depth;
+    // The colour format and mip count last requested from the device when `color` was made, so a backend that
+    // substitutes another format or clamps mips (e.g. sceGxm drawing non-RGBA8 targets as RGBA8 and forcing mips = 1)
+    // does not cause every later create() to reallocate.
+    gfx::Format created_color_format = gfx::Format::Unknown;
+    int created_mips = 0;
 
     // RenderTexture.Release(): IsCreated is false from then on, and the device textures go at the frame's end (a
     // draw queued earlier in the frame may still read them), unless Create() or a use brings it back first.
@@ -127,6 +132,7 @@ public:
     bool created() const { return color || depth; }
     bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
     bool create();  // (re)creates the device textures if missing or the size/format changed
+    bool create_on(gfx::Device* dev);
     void release();
     gfx::Texture* gpu() override;
 };

@@ -355,7 +355,7 @@ void run_unit_tests() {
         expect(one.get("6000.3.23f1") && one.exact("6000.3.23f1"), "schema folders: a single folder as before");
     }
 
-    // 0b. A fallback within one release (Rubinite's built-in resources are 6000.3.19f1, its data 6000.3.23f1) is a
+    // 0b. A fallback within one release (e.g. built-in resources from 6000.3.19f1 with data from 6000.3.23f1) is a
     // note, not a warning; across releases it stays a warning.
     {
         expect(SchemaSet::same_release("6000.3.19f1", "6000.3.23f1"), "same release: 6000.3.19f1 and 6000.3.23f1");
@@ -429,11 +429,11 @@ void run_unit_tests() {
             {129, make_player_settings(true)},
             {78, make_tag_manager()},
         }));
-        fs.add_text("data/app.info", "\xEF\xBB\xBF" "Cup Dog Games\r\nRubinite\r\n");
+        fs.add_text("data/app.info", "\xEF\xBB\xBF" "Example Studio\r\nExample Game\r\n");
         AssetDatabase db(fs, "data", "schemas");
         Settings s = read_settings(db);
-        expect(s.company_name == "Cup Dog Games", "partial+app.info: company from app.info");
-        expect(s.product_name == "Rubinite", "partial+app.info: product from app.info");
+        expect(s.company_name == "Example Studio", "partial+app.info: company from app.info");
+        expect(s.product_name == "Example Game", "partial+app.info: product from app.info");
         expect(s.default_screen_width == 1920 && s.default_screen_height == 1080,
                "partial+app.info: screen dimensions preserved before drift");
         expect(s.active_color_space == 1, "partial+app.info: activeColorSpace preserved before drift");

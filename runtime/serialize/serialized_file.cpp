@@ -1,5 +1,6 @@
 #include "serialize/serialized_file.h"
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -7,6 +8,7 @@
 #include <utility>
 
 #include "core/log.h"
+#include "serialize/block_cache.h"
 #include "serialize/schema.h"
 
 namespace radical::serialize {
@@ -101,34 +103,63 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
     if (!r.ok() || object_count < 0 || static_cast<size_t>(object_count) > r.remaining())
         return fail(error, "bad object count");
     objects_.resize(static_cast<size_t>(object_count));
-    for (ObjectInfo& o : objects_) {
+    objects_sorted_ = true;
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(object_count); ++idx) {
+        ObjectInfo& o = objects_[idx];
         if (big_id_enabled_) o.path_id = r.i64();
         else if (format_ < 14) o.path_id = r.i32();
         else {
             r.align(4);
             o.path_id = r.i64();
         }
-        uint64_t start = format_ >= 22 ? r.u64() : r.u32();
-        o.offset = data_offset_ + start;
-        o.size = r.u32();
-        int32_t type_id = r.i32();
+        if (idx > 0 && objects_[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
+        const uint64_t start = format_ >= 22 ? r.u64() : r.u32();
+        const uint64_t abs_offset = data_offset_ + start;
+        const uint32_t size = r.u32();
+        const int32_t type_id = r.i32();
+        int32_t type_index = -1;
+        int32_t class_id = 0;
+        int16_t script_type_index = -1;
         if (format_ < 16) {
-            o.class_id = r.u16();
+            class_id = r.u16();
             for (size_t i = 0; i < types_.size(); ++i)
-                if (types_[i].class_id == type_id) { o.type_index = static_cast<int32_t>(i); break; }
+                if (types_[i].class_id == type_id) { type_index = static_cast<int32_t>(i); break; }
         } else {
             if (type_id < 0 || static_cast<size_t>(type_id) >= types_.size()) return fail(error, "object type index out of range");
-            o.type_index = type_id;
-            o.class_id = types_[static_cast<size_t>(type_id)].class_id;
-            o.script_type_index = types_[static_cast<size_t>(type_id)].script_type_index;
+            type_index = type_id;
+            class_id = types_[static_cast<size_t>(type_id)].class_id;
+            script_type_index = types_[static_cast<size_t>(type_id)].script_type_index;
         }
         if (format_ < 11) r.u16();  // isDestroyed
         if (format_ >= 11 && format_ < 17) {
-            o.script_type_index = r.i16();
-            if (o.type_index >= 0) types_[static_cast<size_t>(o.type_index)].script_type_index = o.script_type_index;
+            script_type_index = r.i16();
+            if (type_index >= 0) types_[static_cast<size_t>(type_index)].script_type_index = script_type_index;
         }
         if (format_ == 15 || format_ == 16) r.u8();  // stripped
-        if (o.offset > file_->size() || o.size > file_->size() - o.offset) return fail(error, "object data out of range");
+        if (abs_offset > file_->size() || size > file_->size() - abs_offset) return fail(error, "object data out of range");
+
+        if (start < ObjectInfo::kOverflowOffset) {
+            o.rel_offset = static_cast<uint32_t>(start);
+        } else {
+            o.rel_offset = ObjectInfo::kOverflowOffset;
+            overflow_offsets_.push_back({idx, abs_offset});
+        }
+        uint32_t packed_size = size;
+        if (size >= ObjectInfo::kOverflowSize) {
+            packed_size = ObjectInfo::kOverflowSize;
+            overflow_sizes_.push_back({idx, size});
+        }
+        const bool inline_type =
+            type_index >= 0 && static_cast<uint32_t>(type_index) < ObjectInfo::kOverflowType &&
+            types_[static_cast<size_t>(type_index)].class_id == class_id &&
+            types_[static_cast<size_t>(type_index)].script_type_index == script_type_index;
+        uint32_t packed_type = ObjectInfo::kOverflowType;
+        if (inline_type) {
+            packed_type = static_cast<uint32_t>(type_index);
+        } else {
+            overflow_types_.push_back({idx, type_index, class_id, script_type_index});
+        }
+        o.size_and_type = (packed_type << ObjectInfo::kTypeShift) | packed_size;
     }
     if (!r.ok()) return fail(error, "truncated object table");
 
@@ -169,8 +200,14 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
     if (format_ >= 5) r.cstr(user_info_);
     if (!r.ok()) return fail(error, "truncated metadata");
 
-    by_path_id_.reserve(objects_.size());
-    for (uint32_t i = 0; i < objects_.size(); ++i) by_path_id_[objects_[i].path_id] = i;
+    if (!objects_sorted_) {
+        sorted_indices_.resize(objects_.size());
+        for (uint32_t i = 0; i < objects_.size(); ++i) sorted_indices_[i] = i;
+        std::sort(sorted_indices_.begin(), sorted_indices_.end(), [this](uint32_t a, uint32_t b) {
+            const int64_t pa = objects_[a].path_id, pb = objects_[b].path_id;
+            return pa != pb ? pa < pb : a < b;
+        });
+    }
     layouts_.resize(types_.size());
     return true;
 }
@@ -214,52 +251,89 @@ bool SerializedFile::parse_type(ByteReader& r, bool is_ref, SerializedType& t) {
 }
 
 const ObjectInfo* SerializedFile::find(int64_t path_id) const {
-    auto it = by_path_id_.find(path_id);
-    return it == by_path_id_.end() ? nullptr : &objects_[it->second];
+    if (objects_sorted_) {
+        auto it = std::lower_bound(objects_.begin(), objects_.end(), path_id,
+                                   [](const ObjectInfo& o, int64_t id) { return o.path_id < id; });
+        return (it != objects_.end() && it->path_id == path_id) ? &(*it) : nullptr;
+    }
+    auto it = std::upper_bound(sorted_indices_.begin(), sorted_indices_.end(), path_id,
+                               [this](int64_t id, uint32_t idx) { return id < objects_[idx].path_id; });
+    if (it == sorted_indices_.begin()) return nullptr;
+    --it;
+    return objects_[*it].path_id == path_id ? &objects_[*it] : nullptr;
 }
+
+const SerializedFile::OverflowType* SerializedFile::find_overflow_type(uint32_t index) const {
+    auto it = std::lower_bound(overflow_types_.begin(), overflow_types_.end(), index,
+                               [](const OverflowType& e, uint32_t idx) { return e.index < idx; });
+    return (it != overflow_types_.end() && it->index == index) ? &(*it) : nullptr;
+}
+
+uint64_t SerializedFile::object_offset(const ObjectInfo& obj) const {
+    if (obj.rel_offset != ObjectInfo::kOverflowOffset) return data_offset_ + obj.rel_offset;
+    const uint32_t idx = object_index(obj);
+    auto it = std::lower_bound(overflow_offsets_.begin(), overflow_offsets_.end(), idx,
+                               [](const auto& p, uint32_t i) { return p.first < i; });
+    return (it != overflow_offsets_.end() && it->first == idx) ? it->second : data_offset_;
+}
+
+uint32_t SerializedFile::object_size(const ObjectInfo& obj) const {
+    const uint32_t sz = obj.size_and_type & ObjectInfo::kSizeMask;
+    if (sz != ObjectInfo::kOverflowSize) return sz;
+    const uint32_t idx = object_index(obj);
+    auto it = std::lower_bound(overflow_sizes_.begin(), overflow_sizes_.end(), idx,
+                               [](const auto& p, uint32_t i) { return p.first < i; });
+    return (it != overflow_sizes_.end() && it->first == idx) ? it->second : 0;
+}
+
+int32_t SerializedFile::object_type_index(const ObjectInfo& obj) const {
+    const uint32_t ti = obj.size_and_type >> ObjectInfo::kTypeShift;
+    if (ti != ObjectInfo::kOverflowType) return static_cast<int32_t>(ti);
+    const OverflowType* ov = find_overflow_type(object_index(obj));
+    return ov ? ov->type_index : -1;
+}
+
+int32_t SerializedFile::object_class_id(const ObjectInfo& obj) const {
+    const uint32_t ti = obj.size_and_type >> ObjectInfo::kTypeShift;
+    if (ti != ObjectInfo::kOverflowType) return types_[ti].class_id;
+    const OverflowType* ov = find_overflow_type(object_index(obj));
+    return ov ? ov->class_id : 0;
+}
+
+int16_t SerializedFile::object_script_type_index(const ObjectInfo& obj) const {
+    const uint32_t ti = obj.size_and_type >> ObjectInfo::kTypeShift;
+    if (ti != ObjectInfo::kOverflowType) return types_[ti].script_type_index;
+    const OverflowType* ov = find_overflow_type(object_index(obj));
+    return ov ? ov->script_type_index : -1;
+}
+
+SerializedFile::~SerializedFile() { BlockCache::shared().forget(cache_owner_); }
 
 bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
     const uint64_t total = file_->size();
     if (offset > total || len > total - offset) return false;
     if (len == 0) return true;
-    constexpr size_t kWindow = 256 * 1024;
     constexpr size_t kMaxBuffered = 32 * 1024;
-    constexpr uint64_t kAlign = 16 * 1024;
     if (len > kMaxBuffered) return file_->read(offset, dst, len);
-    std::lock_guard<std::mutex> lock(read_cache_mutex_);
-    if (offset < cache_start_ || offset - cache_start_ > cache_len_ ||
-        len > cache_len_ - size_t(offset - cache_start_)) {
-        const uint64_t fill_start = offset & ~(kAlign - 1);
-        const uint64_t avail = total - fill_start;
-        const size_t chunk = avail < kWindow ? size_t(avail) : kWindow;
-        read_cache_.resize(chunk);
-        if (!file_->read(fill_start, read_cache_.data(), chunk)) {
-            cache_len_ = 0;
-            return false;
-        }
-        cache_start_ = fill_start;
-        cache_len_ = chunk;
-    }
-    std::memcpy(dst, read_cache_.data() + size_t(offset - cache_start_), len);
-    return true;
+    return BlockCache::shared().read(cache_owner_, *file_, total, offset, dst, len, read_ahead_, io_mutex_);
 }
 
 bool SerializedFile::read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const {
-    out.resize(obj.size);
-    return read_range(obj.offset, out.data(), obj.size);
+    const uint32_t sz = object_size(obj);
+    out.resize(sz);
+    return read_range(object_offset(obj), out.data(), sz);
 }
 
 const TypeLayout& SerializedFile::layout(const ObjectInfo& obj) const {
-    return layout_for_type(obj.type_index, obj.class_id);
+    return layout_for_type(object_type_index(obj), object_class_id(obj));
 }
 
 namespace {
 // Whether this is the first file to report class_id's hash mismatch with this schema version.
 bool first_mismatch(const std::string& schema_version, int32_t class_id) {
-    static std::mutex mu;
-    static std::set<std::pair<std::string, int32_t>> seen;
-    std::lock_guard<std::mutex> lock(mu);
-    return seen.insert({schema_version, class_id}).second;
+    static LogOnceKeySite site;
+    const std::string key = schema_version + "#" + std::to_string(class_id);
+    return log_once_claim_key(site, key.c_str());
 }
 }  // namespace
 
@@ -296,6 +370,56 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
                   schema_->class_name(class_id) ? schema_->class_name(class_id) : "?");
     }
     return l;
+}
+
+SerializedFile::MemoryStats SerializedFile::memory_stats() const {
+    MemoryStats m;
+    m.object_count = objects_.size();
+    m.index.add(objects_.capacity() * sizeof(ObjectInfo));
+    m.index.add(sorted_indices_.capacity() * sizeof(uint32_t));
+    m.index.add(overflow_offsets_.capacity() * sizeof(std::pair<uint32_t, uint64_t>));
+    m.index.add(overflow_sizes_.capacity() * sizeof(std::pair<uint32_t, uint32_t>));
+    m.index.add(overflow_types_.capacity() * sizeof(OverflowType));
+
+    m.types.add(sizeof(SerializedFile));
+    m.types.add(string_heap_bytes(name_));
+    m.types.add(string_heap_bytes(unity_version_));
+    m.types.add(string_heap_bytes(user_info_));
+    auto add_types = [&](const std::vector<SerializedType>& tv) {
+        m.types.add(tv.capacity() * sizeof(SerializedType));
+        for (const auto& t : tv) {
+            if (t.tree) m.types.add(t.tree->memory_bytes());
+            m.types.add(t.dependencies.capacity() * sizeof(int32_t));
+            m.types.add(string_heap_bytes(t.class_name));
+            m.types.add(string_heap_bytes(t.name_space));
+            m.types.add(string_heap_bytes(t.assembly_name));
+        }
+    };
+    add_types(types_);
+    add_types(ref_types_);
+    m.types.add(scripts_.capacity() * sizeof(ScriptRef));
+    m.types.add(externals_.capacity() * sizeof(External));
+    for (const auto& e : externals_) {
+        m.types.add(string_heap_bytes(e.temp_empty));
+        m.types.add(string_heap_bytes(e.path));
+    }
+    m.types.add(layouts_.capacity() * sizeof(TypeLayout));
+    m.types.add(layouts_by_class_.bucket_count() * sizeof(void*));
+    m.types.add_repeated(layouts_by_class_.size(), sizeof(void*) + sizeof(std::pair<const int32_t, TypeLayout>));
+
+    // This file's blocks in the shared cache (their memory is the cache's, counted once below).
+    const size_t blocks = BlockCache::shared().blocks_of(cache_owner_);
+    m.has_read_cache = blocks > 0;
+    if (blocks) m.read_cache.requested = blocks * BlockCache::kBlock;
+    return m;
+}
+
+void SerializedFile::shared_read_cache_memory(HeapBytes& bytes, size_t& active_slots) {
+    // The block cache's arena (one block, once made) and how many files hold blocks in it.
+    bytes = HeapBytes{};
+    const size_t arena = BlockCache::shared().arena_bytes();
+    if (arena) bytes.add(arena);
+    active_slots = BlockCache::shared().owners();
 }
 
 }  // namespace radical::serialize

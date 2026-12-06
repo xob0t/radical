@@ -213,46 +213,46 @@ void Texture2D::load_source() {
     if (source_loaded || !source) return;
     source_loaded = true;
     serialize::AssetDatabase& db = assets::db();
-    const serialize::unity::Texture2D* t = db.get<serialize::unity::Texture2D>(source);
-    if (!t) return;
+    serialize::unity::Texture2D t;
+    if (!db.load(source, t)) return;
     // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
     // falls through to the asset's own data. The reader is for the check of its own texels, on data the pack isn't
     // bound to.
     auto own = [&](std::vector<uint8_t>& out) {
-        return !t->stream_data.empty() ? db.read_stream(t->stream_data, out)
-                                       : t->image_data.size && db.read_blob(source.file, t->image_data, out);
+        return !t.stream_data.empty() ? db.read_stream(t.stream_data, out)
+                                      : t.image_data.size && db.read_blob(source.file, t.image_data, out);
     };
-    if (texture_subst::load(*this, source.file->name(), source.info->path_id, *t, own) == texture_subst::Load::Loaded)
+    if (texture_subst::load(*this, source.file->name(), source.info->path_id, t, own) == texture_subst::Load::Loaded)
         return;
     // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
     // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
-    const int mips = std::max(1, t->mip_count);
+    const int mips = std::max(1, t.mip_count);
     int skip = 0;
     uint64_t skip_bytes = 0;
     if (gfx::Device* dev = device(); dev && !readable) {
-        skip = std::min(fmt::fit_level(t->width, t->height, dev->max_texture_side()), mips - 1);
-        skip_bytes = skip ? fmt::mip_offset(t->texture_format, t->width, t->height, skip) : 0;
+        skip = std::min(fmt::fit_level(t.width, t.height, dev->max_texture_side()), mips - 1);
+        skip_bytes = skip ? fmt::mip_offset(t.texture_format, t.width, t.height, skip) : 0;
         if (!skip_bytes) skip = 0;  // a chain that can't be entered part way (crunched) is read whole
     }
     std::vector<uint8_t> raw;
     bool ok = false;
-    if (!t->stream_data.empty()) ok = db.read_stream(t->stream_data, skip_bytes, raw);
-    else if (t->image_data.size) ok = db.read_blob(source.file, t->image_data, skip_bytes, raw);
+    if (!t.stream_data.empty()) ok = db.read_stream(t.stream_data, skip_bytes, raw);
+    else if (t.image_data.size) ok = db.read_blob(source.file, t.image_data, skip_bytes, raw);
     if (!ok) {
         RWARN("texture", "%s: no pixel data", name.c_str());
         return;
     }
     gfx::Format f;
     std::vector<uint8_t> out;
-    if (!fmt::decode(t->texture_format, std::max(1, t->width >> skip), std::max(1, t->height >> skip), mips - skip,
+    if (!fmt::decode(t.texture_format, std::max(1, t.width >> skip), std::max(1, t.height >> skip), mips - skip,
                      std::move(raw), f, out)) {
-        RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t->texture_format);
-        reinitialize(t->width, t->height, false, 0xffff00ffu);
+        RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t.texture_format);
+        reinitialize(t.width, t.height, false, 0xffff00ffu);
         return;
     }
     if (skip)
-        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t->width,
-             t->height, skip, std::max(1, t->width >> skip), std::max(1, t->height >> skip));
+        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t.width,
+             t.height, skip, std::max(1, t.width >> skip), std::max(1, t.height >> skip));
     pixels = std::move(out);
     pixel_format = f;
     pixels_have_mips = true;
@@ -262,8 +262,9 @@ void Texture2D::load_source() {
 
 bool Texture2D::is_readable() {
     if (readable && source && !source_loaded) {
-        const auto* t = assets::db().get<serialize::unity::Texture2D>(source);
-        if (t && texture_subst::approved_readable(source.file->name(), source.info->path_id, *t)) load_source();
+        serialize::unity::Texture2D t;
+        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+            load_source();
     }
     return readable;
 }
@@ -313,8 +314,9 @@ void Texture2D::sampled_size(int& w, int& h) const {
     if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.info->path_id, w, h)) {
         if (!readable) return;
         // A readable asset is substituted only when the pack approves it (texture_subst.h).
-        const auto* t = assets::db().get<serialize::unity::Texture2D>(source);
-        if (t && texture_subst::approved_readable(source.file->name(), source.info->path_id, *t)) return;
+        serialize::unity::Texture2D t;
+        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+            return;
     }
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
     // that fits the device (gpu()).
@@ -482,7 +484,7 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
 void RenderTexture::on_retire() {
     forget_temporary(this);
     forget_texture(this);
-    if (active_target() == this) set_active_target(nullptr);
+    unbind_render_target(this);
 }
 
 RenderTexture::~RenderTexture() {
@@ -490,28 +492,52 @@ RenderTexture::~RenderTexture() {
     if (!retired_) {
         forget_temporary(this);
         forget_texture(this);
-        if (active_target() == this) set_active_target(nullptr);
+        unbind_render_target(this);
     }
 }
 
-bool RenderTexture::create() {
+namespace {
+bool is_hdr_target_format(gfx::Format f) {
+    switch (f) {
+        case gfx::Format::R16F:
+        case gfx::Format::RG16F:
+        case gfx::Format::RGBA16F:
+        case gfx::Format::RG11B10F:
+        case gfx::Format::R32F:
+        case gfx::Format::RG32F:
+        case gfx::Format::RGBA32F:
+            return true;
+        default:
+            return false;
+    }
+}
+}  // namespace
+
+bool RenderTexture::create() { return create_on(device()); }
+
+bool RenderTexture::create_on(gfx::Device* dev) {
     released = false;
-    gfx::Device* dev = device();
     if (!dev || width <= 0 || height <= 0) return false;
     int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
     bool want_color = color_format != fmt::None;
     bool want_depth = depth_format != fmt::None;
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
-    if (cf == gfx::Format::RG11B10F) {
-        gfx::TextureDesc probe;
-        probe.width = width;
-        probe.height = height;
-        probe.format = cf;
-        probe.render_target = true;
-        if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA16F;  // sceGxm: no packed float
+    if (want_color && is_hdr_target_format(cf)) {
+        if (!dev->hdr_targets()) {
+            // Backends without HDR render targets (sceGxm): draw as RGBA8 without a format mismatch on later create().
+            cf = gfx::Format::RGBA8;
+        } else if (cf == gfx::Format::RG11B10F) {
+            gfx::TextureDesc probe;
+            probe.width = width;
+            probe.height = height;
+            probe.format = cf;
+            probe.render_target = true;
+            if (!dev->texture_supported(probe)) cf = gfx::Format::RGBA16F;
+        }
     }
-    if (want_color && (!color || color->desc.width != width || color->desc.height != height || color->desc.format != cf ||
-                       color->desc.mips != levels)) {
+    if (want_color && (!color || color->desc.width != width || color->desc.height != height ||
+                       (color->desc.format != cf && created_color_format != cf) ||
+                       (color->desc.mips != levels && created_mips != levels))) {
         gfx::TextureDesc d;
         d.width = width;
         d.height = height;
@@ -519,8 +545,14 @@ bool RenderTexture::create() {
         d.format = cf;
         d.render_target = true;
         color = dev->create_texture(d, nullptr);
+        created_color_format = color ? cf : gfx::Format::Unknown;
+        created_mips = color ? levels : 0;
     }
-    if (!want_color) color.reset();
+    if (!want_color) {
+        color.reset();
+        created_color_format = gfx::Format::Unknown;
+        created_mips = 0;
+    }
     if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
         gfx::TextureDesc d;
         d.width = width;
@@ -534,13 +566,16 @@ bool RenderTexture::create() {
 }
 
 void RenderTexture::release() {
+    unbind_render_target(this);
     color.reset();
     depth.reset();
+    created_color_format = gfx::Format::Unknown;
+    created_mips = 0;
+    released = false;
 }
 
 gfx::Texture* RenderTexture::gpu() {
-    released = false;  // a released texture that is used again is created again, as Unity's is
-    if (!created()) create();
+    if (released || !created()) create();
     return color.get();
 }
 
@@ -549,23 +584,23 @@ gfx::Texture* RenderTexture::gpu() {
 namespace {
 
 Object* load_texture2d(serialize::ObjectHandle h) {
-    const serialize::unity::Texture2D* t = assets::db().get<serialize::unity::Texture2D>(h);
-    if (!t) return nullptr;
+    serialize::unity::Texture2D t;
+    if (!assets::db().load(h, t)) return nullptr;
     auto* tex = new Texture2D();
-    tex->name = t->name;
-    tex->width = t->width;
-    tex->height = t->height;
-    tex->mip_count = std::max(1, t->mip_count);
-    tex->texture_format = t->texture_format;
-    tex->graphics_format = fmt::from_texture_format(t->texture_format, false);
+    tex->name = std::move(t.name);
+    tex->width = t.width;
+    tex->height = t.height;
+    tex->mip_count = std::max(1, t.mip_count);
+    tex->texture_format = t.texture_format;
+    tex->graphics_format = fmt::from_texture_format(t.texture_format, false);
     // A readable asset the port's substitution pack approved stays readable until its stored texels are actually used
     // (texture_subst::load clears it then); a refused substitution leaves it as the asset says, with its CPU copy.
-    tex->readable = t->is_readable;
-    tex->filter = t->filter_mode;
-    tex->aniso = t->aniso;
-    tex->mip_bias = t->mip_bias;
-    tex->wrap_u = t->wrap_u;
-    tex->wrap_v = t->wrap_v;
+    tex->readable = t.is_readable;
+    tex->filter = t.filter_mode;
+    tex->aniso = t.aniso;
+    tex->mip_bias = t.mip_bias;
+    tex->wrap_u = t.wrap_u;
+    tex->wrap_v = t.wrap_v;
     tex->source = h;
     tex->managed_class = render_classes().texture2d;
     return tex;
