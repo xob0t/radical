@@ -188,3 +188,9 @@ void forget_mesh_in_ui(const Mesh* m);
 void forget_camera_in_ui(const Camera* c);
 
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::Canvas, ClassID::Canvas);
+RADICAL_OBJECT_CAST_CLASS_ID(render::CanvasGroup, ClassID::CanvasGroup);
+RADICAL_OBJECT_CAST_CLASS_ID(render::CanvasRenderer, ClassID::CanvasRenderer);
+}  // namespace radical

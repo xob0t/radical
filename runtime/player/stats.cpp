@@ -175,13 +175,15 @@ void finish_gpu_profile() {
         std::vector<float> v = g_gpu_stages[s];
         return quantile(v, 0.99);
     };
+    gfx::Device* dev = gfx::existing_device();
+    const uint64_t skipped = dev ? dev->gpu_ring_skipped() : 0;
     const double inv = 1.0 / double(g_gpu_frames);
     RLOG("gpu-profile",
-         "run (frames %d on, %llu frames): gpu_frame p50 %.3f p99 %.3f ms "
+         "run (frames %d on, %llu frames, %llu skipped ring full): gpu_frame p50 %.3f p99 %.3f ms "
          "(scene %.3f, postfx %.3f, hdr_copy %.3f, ui %.3f, resolve %.3f ms p50); "
          "per frame avg: draws %.1f, rt_switches %.1f, state_changes %.1f, tex_binds %.1f, cb_uploads %.1f, copies %.1f",
-         kSkipFrames, (unsigned long long)g_gpu_frames, p50(int(S::Frame)), p99(int(S::Frame)),
-         p50(int(S::SceneDraw)), p50(int(S::PostProcess)), p50(int(S::HdrCopy)),
+         kSkipFrames, (unsigned long long)g_gpu_frames, (unsigned long long)skipped, p50(int(S::Frame)),
+         p99(int(S::Frame)), p50(int(S::SceneDraw)), p50(int(S::PostProcess)), p50(int(S::HdrCopy)),
          p50(int(S::UiCanvas)), p50(int(S::FinalResolve)),
          double(g_gpu_draws) * inv, double(g_gpu_rt_switches) * inv, double(g_gpu_state_changes) * inv,
          double(g_gpu_tex_binds) * inv, double(g_gpu_cb_uploads) * inv, double(g_gpu_copies) * inv);

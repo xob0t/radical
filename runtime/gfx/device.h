@@ -358,6 +358,7 @@ public:
     virtual void gpu_stage_end(GpuStage /*stage*/) {}
     virtual void gpu_frame_end() {}
     virtual void gpu_collect_timings(std::vector<GpuFrameTiming>& /*out*/, bool /*flush*/ = false) {}
+    virtual uint64_t gpu_ring_skipped() const { return 0; }
 };
 
 // RAII bracket for a Device::GpuStage; zero cost when GPU profiling is off.
@@ -383,9 +384,9 @@ struct Counters {
     int64_t buffers_live[2] = {0, 0};      // by BufferKind
     int64_t buffer_bytes_live[2] = {0, 0}; // by BufferKind, as allocated on the device
     uint64_t rt_switches = 0;      // OMSetRenderTargets / render-target binds
-    uint64_t state_changes = 0;    // shader, pipeline-state, layout, VB/IB, sampler bind calls
-    uint64_t texture_binds = 0;    // set_texture SRV bind calls
-    uint64_t cb_uploads = 0;       // set_constants map/upload/bind calls
+    uint64_t state_changes = 0;    // actual D3D/GPU *Set* state calls issued (after state caching)
+    uint64_t texture_binds = 0;    // actual SRV texture bind calls issued
+    uint64_t cb_uploads = 0;       // actual constant-buffer Map/Unmap uploads issued
     uint64_t copies = 0;           // copy_texture and copy_backbuffer calls
 };
 Counters& counters();

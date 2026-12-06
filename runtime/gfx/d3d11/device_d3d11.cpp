@@ -10,6 +10,7 @@
 #include <dxgi1_2.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -238,8 +239,11 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage sta
     return out;
 }
 
+std::atomic<uint64_t> g_next_res_id{1};
+
 class D3DTexture : public Texture {
 public:
+    uint64_t id = g_next_res_id.fetch_add(1, std::memory_order_relaxed);
     ~D3DTexture() override {
         release(srv);
         release(rtv);
@@ -254,6 +258,7 @@ public:
 
 class D3DBuffer : public Buffer {
 public:
+    uint64_t id = g_next_res_id.fetch_add(1, std::memory_order_relaxed);
     ~D3DBuffer() override {
         if (buf) {
             counters().buffers_live[int(kind)]--;
@@ -266,6 +271,7 @@ public:
 
 class D3DProgram : public Program {
 public:
+    uint64_t id = g_next_res_id.fetch_add(1, std::memory_order_relaxed);
     ~D3DProgram() override {
         release(vs);
         release(ps);
@@ -325,6 +331,7 @@ public:
     void gpu_stage_end(GpuStage stage) override;
     void gpu_frame_end() override;
     void gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush) override;
+    uint64_t gpu_ring_skipped() const override { return gpu_ring_skipped_; }
 
     bool closed = false;
     HWND hwnd = nullptr;
@@ -349,17 +356,37 @@ private:
 
     D3DTexture* color_ = nullptr;  // null: back buffer
     D3DTexture* depth_ = nullptr;
+    uint64_t color_id_ = 0;
+    uint64_t depth_id_ = 0;
     bool targets_dirty_ = true;
     Viewport viewport_;
+    bool has_viewport_ = false;
+    Viewport scissor_;
+    bool has_scissor_ = false;
 
     std::unordered_map<uint64_t, ID3D11BlendState*> blend_states_;
     std::unordered_map<uint64_t, ID3D11RasterizerState*> raster_states_;
     std::unordered_map<uint64_t, ID3D11DepthStencilState*> depth_states_;
-    std::map<std::pair<const void*, std::string>, ID3D11InputLayout*> layouts_;
-    std::map<uint32_t, ID3D11SamplerState*> samplers_;
+    struct LayoutKey {
+        uint64_t vs_id = 0;
+        uint8_t n = 0;
+        uint64_t hash = 0;
+        uint64_t elems[32] = {};
+        bool operator==(const LayoutKey& o) const {
+            if (vs_id != o.vs_id || n != o.n || hash != o.hash) return false;
+            return n == 0 || std::memcmp(elems, o.elems, size_t(n) * sizeof(uint64_t)) == 0;
+        }
+    };
+    struct LayoutKeyHash {
+        size_t operator()(const LayoutKey& k) const noexcept { return size_t(k.hash); }
+    };
+    std::unordered_map<LayoutKey, ID3D11InputLayout*, LayoutKeyHash> layouts_;
+    std::unordered_map<uint32_t, ID3D11SamplerState*> samplers_;
     struct CB {
         ID3D11Buffer* buf = nullptr;
         size_t size = 0;
+        std::vector<uint8_t> shadow;
+        bool bound = false;
     };
     CB constants_[int(Stage::Count)][16];
     ID3D11Buffer* defaults_ = nullptr;  // constant attributes: zeros, then (1,1,1,1) for COLOR
@@ -368,6 +395,26 @@ private:
     std::vector<ID3D11Query*> spare_queries_;
     uint64_t next_fence_ = 1, done_fence_ = 0;
     const Texture* bound_[2][16] = {};  // vertex, fragment: what set_texture bound per slot
+    uint64_t bound_srv_id_[2][16] = {};
+    ID3D11SamplerState* bound_sampler_[2][16] = {};
+    ID3D11InputLayout* cur_layout_ = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY cur_topo_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    uint64_t cur_vs_id_ = 0;
+    uint64_t cur_ps_id_ = 0;
+    bool ps_bound_ = false;
+    ID3D11BlendState* cur_blend_ = nullptr;
+    ID3D11DepthStencilState* cur_ds_ = nullptr;
+    UINT cur_stencil_ref_ = 0;
+    ID3D11RasterizerState* cur_raster_ = nullptr;
+    struct BoundVB {
+        uint64_t id = 0;
+        UINT stride = 0;
+        UINT offset = 0;
+        bool set = false;
+    };
+    BoundVB cur_vb_[16];
+    uint64_t cur_ib_id_ = 0;
+    DXGI_FORMAT cur_ib_fmt_ = DXGI_FORMAT_UNKNOWN;
     bool fence_failed_ = false;
 
     // Opt-in D3D11 timestamp query ring (RADICAL_GPU_PROFILE=1).
@@ -385,6 +432,7 @@ private:
         std::vector<std::pair<ID3D11Query*, ID3D11Query*>> span_pool;
         std::vector<GpuSpan> spans;
         std::vector<size_t> open_stack;
+        int nested_depth = 0;
         int frame = -1;
         bool pending = false;
         Counters start_counters{};
@@ -394,6 +442,7 @@ private:
     bool gpu_frame_active_ = false;
     size_t gpu_write_idx_ = 0;
     size_t gpu_read_idx_ = 0;
+    uint64_t gpu_ring_skipped_ = 0;
     GpuFrameSlot gpu_ring_[kGpuRingSize];
 };
 
@@ -750,6 +799,7 @@ uint64_t D3D11Device::release_fence(Texture* t) {
                 if (st == 0) ctx_->VSSetShaderResources(UINT(slot), 1, &none);
                 else ctx_->PSSetShaderResources(UINT(slot), 1, &none);
                 bound_[st][slot] = nullptr;
+                bound_srv_id_[st][slot] = 0;
             }
     return insert_fence();
 }
@@ -792,15 +842,30 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
 }
 
 void D3D11Device::set_render_target(Texture* color, Texture* depth) {
-    color_ = static_cast<D3DTexture*>(color);
-    depth_ = static_cast<D3DTexture*>(depth);
+    auto* c = static_cast<D3DTexture*>(color);
+    auto* d = static_cast<D3DTexture*>(depth);
+    const uint64_t cid = c ? c->id : 0;
+    const uint64_t did = d ? d->id : 0;
+    if (!targets_dirty_ && color_ == c && depth_ == d && color_id_ == cid && depth_id_ == did) return;
+    color_ = c;
+    depth_ = d;
+    color_id_ = cid;
+    depth_id_ = did;
     targets_dirty_ = true;
-    // A texture can't be read and written at once: drop every bound texture.
-    ID3D11ShaderResourceView* none[16] = {};
-    ctx_->PSSetShaderResources(0, 16, none);
-    ctx_->VSSetShaderResources(0, 16, none);
-    for (auto& stage : bound_)
-        for (const Texture*& b : stage) b = nullptr;
+    // A texture can't be read and written at once: unbind only SRV slots holding the new target(s).
+    if (c || d) {
+        ID3D11ShaderResourceView* none = nullptr;
+        for (int st = 0; st < 2; st++)
+            for (int slot = 0; slot < 16; slot++) {
+                const uint64_t bid = bound_srv_id_[st][slot];
+                if (bid && (bid == cid || bid == did)) {
+                    if (st == 0) ctx_->VSSetShaderResources(UINT(slot), 1, &none);
+                    else ctx_->PSSetShaderResources(UINT(slot), 1, &none);
+                    bound_[st][slot] = nullptr;
+                    bound_srv_id_[st][slot] = 0;
+                }
+            }
+    }
 }
 
 void D3D11Device::bind_targets() {
@@ -827,14 +892,25 @@ void D3D11Device::target_size(int& width, int& height) const {
 }
 
 void D3D11Device::set_viewport(const Viewport& v) {
+    if (has_viewport_ && viewport_.x == v.x && viewport_.y == v.y && viewport_.width == v.width &&
+        viewport_.height == v.height)
+        return;
     viewport_ = v;
+    has_viewport_ = true;
     D3D11_VIEWPORT vp = {float(v.x), float(v.y), float(v.width), float(v.height), 0.0f, 1.0f};
     ctx_->RSSetViewports(1, &vp);
+    counters().state_changes++;
 }
 
 void D3D11Device::set_scissor(const Viewport& v) {
+    if (has_scissor_ && scissor_.x == v.x && scissor_.y == v.y && scissor_.width == v.width &&
+        scissor_.height == v.height)
+        return;
+    scissor_ = v;
+    has_scissor_ = true;
     D3D11_RECT r = {v.x, v.y, v.x + v.width, v.y + v.height};
     ctx_->RSSetScissorRects(1, &r);
+    counters().state_changes++;
 }
 
 void D3D11Device::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
@@ -865,6 +941,7 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
     if (slot < 0 || slot >= 16 || !size) return;
     CB& cb = constants_[int(stage)][slot];
     size_t want = (size + 15) & ~size_t(15);
+    bool rebind = !cb.bound;
     if (!cb.buf || cb.size < want) {
         release(cb.buf);
         D3D11_BUFFER_DESC bd = {};
@@ -874,15 +951,37 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(dev_->CreateBuffer(&bd, nullptr, &cb.buf))) return;
         cb.size = want;
+        cb.shadow.clear();
+        cb.bound = false;
+        rebind = true;
     }
+    if (!rebind && cb.shadow.size() == cb.size && std::memcmp(cb.shadow.data(), data, size) == 0) {
+        bool tail_zero = true;
+        for (size_t i = size; i < cb.size; i++) {
+            if (cb.shadow[i] != 0) {
+                tail_zero = false;
+                break;
+            }
+        }
+        if (tail_zero) return;
+    }
+    cb.shadow.resize(cb.size);
+    std::memcpy(cb.shadow.data(), data, size);
+    if (cb.size > size) std::memset(cb.shadow.data() + size, 0, cb.size - size);
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-    std::memcpy(m.pData, data, size);
-    if (cb.size > size) std::memset(static_cast<char*>(m.pData) + size, 0, cb.size - size);
+    if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        cb.shadow.clear();  // the buffer wasn't written: don't let the next identical write skip it
+        return;
+    }
+    std::memcpy(m.pData, cb.shadow.data(), cb.size);
     ctx_->Unmap(cb.buf, 0);
-    if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);
-    else ctx_->PSSetConstantBuffers(UINT(slot), 1, &cb.buf);
     counters().cb_uploads++;
+    if (rebind) {
+        if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);
+        else ctx_->PSSetConstantBuffers(UINT(slot), 1, &cb.buf);
+        cb.bound = true;
+        counters().state_changes++;
+    }
 }
 
 void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
@@ -890,11 +989,19 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     // Commit any pending render-target switch before binding an SRV so a previous target
     // is unbound from OM before being bound for sampling (otherwise D3D11 nulls the SRV).
     if (targets_dirty_) bind_targets();
-    ID3D11ShaderResourceView* srv = t ? static_cast<D3DTexture*>(t)->srv : nullptr;
+    const int st = stage == Stage::Vertex ? 0 : 1;
+    auto* dt = static_cast<D3DTexture*>(t);
+    const uint64_t tid = dt ? dt->id : 0;
+    if (bound_[st][slot] == t && bound_srv_id_[st][slot] == tid) return;
+    ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
     if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
     else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
-    bound_[stage == Stage::Vertex ? 0 : 1][slot] = t;
     counters().texture_binds++;
+    // D3D11 binds null instead of a texture that is the current render target. Record the slot as
+    // empty then, so binding the same texture again after the target changes isn't skipped.
+    const bool is_target = dt && (dt == color_ || dt == depth_);
+    bound_[st][slot] = is_target ? nullptr : t;
+    bound_srv_id_[st][slot] = is_target ? 0 : tid;
 }
 
 void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
@@ -916,6 +1023,9 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev_->CreateSamplerState(&sd, &ss);
     }
+    const int st = stage == Stage::Vertex ? 0 : 1;
+    if (bound_sampler_[st][slot] == ss) return;
+    bound_sampler_[st][slot] = ss;
     if (stage == Stage::Vertex) ctx_->VSSetSamplers(UINT(slot), 1, &ss);
     else ctx_->PSSetSamplers(UINT(slot), 1, &ss);
     counters().state_changes++;
@@ -1002,8 +1112,10 @@ ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
 }
 
 ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot) {
-    // The key: the program and the attributes it will read, with their formats and places.
-    std::string key;
+    // The key: the program's unique id (which fixes semantic names/indices) and the resolved (format, slot, offset) per input.
+    LayoutKey key;
+    key.vs_id = vs->id;
+    uint64_t h = 14695981039346656037ull ^ (vs->id * 1099511628211ull);
     D3D11_INPUT_ELEMENT_DESC elems[32];
     int n = 0;
     default_slot = -1;
@@ -1015,32 +1127,40 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
                 a = &attribs[i];
                 break;
             }
+        DXGI_FORMAT fmt;
+        UINT slot;
+        UINT offset;
+        if (a) {
+            fmt = attrib_dxgi(a->format, a->dim);
+            slot = a->stream;
+            offset = a->offset;
+        } else {
+            // Missing channel: a constant from the defaults buffer, white for colours.
+            default_slot = 15;
+            fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            slot = 15;
+            offset = in.semantic == Semantic::Color ? 16 : 0;
+        }
+        const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) | (uint64_t(offset) << 24);
+        key.elems[n] = packed;
+        h = (h ^ packed) * 1099511628211ull;
+
         D3D11_INPUT_ELEMENT_DESC& e = elems[n++];
         e.SemanticName = semantic_name(in.semantic);
         if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
         e.SemanticIndex = in.index;
         e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
         e.InstanceDataStepRate = 0;
-        if (a) {
-            e.Format = attrib_dxgi(a->format, a->dim);
-            e.InputSlot = a->stream;
-            e.AlignedByteOffset = a->offset;
-        } else {
-            // Missing channel: a constant from the defaults buffer, white for colours.
-            default_slot = 15;
-            e.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            e.InputSlot = 15;
-            e.AlignedByteOffset = in.semantic == Semantic::Color ? 16 : 0;
-        }
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "%s%u:%d:%u:%u;", e.SemanticName, e.SemanticIndex, int(e.Format), e.InputSlot,
-                      e.AlignedByteOffset);
-        key += buf;
+        e.Format = fmt;
+        e.InputSlot = slot;
+        e.AlignedByteOffset = offset;
     }
-    ID3D11InputLayout*& layout = layouts_[{vs, key}];
+    key.n = uint8_t(n);
+    key.hash = h ^ uint64_t(n);
+    ID3D11InputLayout*& layout = layouts_[key];
     if (!layout) {
         HRESULT hr = dev_->CreateInputLayout(elems, UINT(n), vs->blob.data(), vs->blob.size(), &layout);
-        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (%s)", hr, key.c_str());
+        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (vs=%p, elems=%d)", hr, (void*)vs, n);
     }
     return layout;
 }
@@ -1053,39 +1173,87 @@ void D3D11Device::draw(const DrawCall& c) {
     int default_slot = -1;
     ID3D11InputLayout* layout = input_layout(vs, c.attribs, c.attrib_count, default_slot);
     if (!layout) return;
-    ctx_->IASetInputLayout(layout);
+    if (cur_layout_ != layout) {
+        ctx_->IASetInputLayout(layout);
+        cur_layout_ = layout;
+        counters().state_changes++;
+    }
     for (int i = 0; i < c.stream_count && i < 15; i++) {
         auto* b = static_cast<D3DBuffer*>(c.streams[i].buffer);
-        ID3D11Buffer* buf = b ? b->buf : nullptr;
+        const uint64_t bid = b ? b->id : 0;
         UINT stride = c.streams[i].stride, offset = c.streams[i].offset;
-        ctx_->IASetVertexBuffers(UINT(i), 1, &buf, &stride, &offset);
+        BoundVB& cur = cur_vb_[i];
+        if (!cur.set || cur.id != bid || cur.stride != stride || cur.offset != offset) {
+            ID3D11Buffer* buf = b ? b->buf : nullptr;
+            ctx_->IASetVertexBuffers(UINT(i), 1, &buf, &stride, &offset);
+            cur = {bid, stride, offset, true};
+            counters().state_changes++;
+        }
     }
     if (default_slot >= 0) {
-        UINT stride = 0, offset = 0;
-        ctx_->IASetVertexBuffers(UINT(default_slot), 1, &defaults_, &stride, &offset);
+        BoundVB& cur = cur_vb_[default_slot];
+        if (!cur.set || cur.id != UINT64_MAX || cur.stride != 0 || cur.offset != 0) {
+            UINT stride = 0, offset = 0;
+            ctx_->IASetVertexBuffers(UINT(default_slot), 1, &defaults_, &stride, &offset);
+            cur = {UINT64_MAX, 0, 0, true};
+            counters().state_changes++;
+        }
     }
     D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     if (c.topology == Topology::Lines) topo = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
     else if (c.topology == Topology::LineStrip) topo = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
     else if (c.topology == Topology::Points) topo = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
-    ctx_->IASetPrimitiveTopology(topo);
-    ctx_->VSSetShader(vs->vs, nullptr, 0);
-    ctx_->PSSetShader(ps ? ps->ps : nullptr, nullptr, 0);
-    const float factor[4] = {0, 0, 0, 0};
-    ctx_->OMSetBlendState(blend_state(c.state.blend), factor, 0xffffffffu);
-    ctx_->OMSetDepthStencilState(depth_state(c.state), c.state.stencil.enabled ? c.state.stencil.ref : 0u);
-    ctx_->RSSetState(raster_state(c.state));
+    if (cur_topo_ != topo) {
+        ctx_->IASetPrimitiveTopology(topo);
+        cur_topo_ = topo;
+        counters().state_changes++;
+    }
+    if (cur_vs_id_ != vs->id) {
+        ctx_->VSSetShader(vs->vs, nullptr, 0);
+        cur_vs_id_ = vs->id;
+        counters().state_changes++;
+    }
+    const uint64_t ps_id = ps ? ps->id : 0;
+    if (!ps_bound_ || cur_ps_id_ != ps_id) {
+        ctx_->PSSetShader(ps ? ps->ps : nullptr, nullptr, 0);
+        cur_ps_id_ = ps_id;
+        ps_bound_ = true;
+        counters().state_changes++;
+    }
+    ID3D11BlendState* bs = blend_state(c.state.blend);
+    if (cur_blend_ != bs) {
+        const float factor[4] = {0, 0, 0, 0};
+        ctx_->OMSetBlendState(bs, factor, 0xffffffffu);
+        cur_blend_ = bs;
+        counters().state_changes++;
+    }
+    ID3D11DepthStencilState* ds = depth_state(c.state);
+    const UINT sref = c.state.stencil.enabled ? c.state.stencil.ref : 0u;
+    if (cur_ds_ != ds || cur_stencil_ref_ != sref) {
+        ctx_->OMSetDepthStencilState(ds, sref);
+        cur_ds_ = ds;
+        cur_stencil_ref_ = sref;
+        counters().state_changes++;
+    }
+    ID3D11RasterizerState* rs = raster_state(c.state);
+    if (cur_raster_ != rs) {
+        ctx_->RSSetState(rs);
+        cur_raster_ = rs;
+        counters().state_changes++;
+    }
     if (c.index_buffer) {
-        ctx_->IASetIndexBuffer(static_cast<D3DBuffer*>(c.index_buffer)->buf,
-                               c.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+        auto* ib = static_cast<D3DBuffer*>(c.index_buffer);
+        const DXGI_FORMAT fmt = c.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+        if (cur_ib_id_ != ib->id || cur_ib_fmt_ != fmt) {
+            ctx_->IASetIndexBuffer(ib->buf, fmt, 0);
+            cur_ib_id_ = ib->id;
+            cur_ib_fmt_ = fmt;
+            counters().state_changes++;
+        }
         ctx_->DrawIndexed(c.index_count, c.first_index, c.base_vertex);
     } else {
         ctx_->Draw(c.index_count, c.first_index);
     }
-    // Count D3D11 state-set API calls issued for this draw: layout + streams (+ default_slot) + topo + VS + PS +
-    // blend + depth-stencil + rasterizer (+ index buffer).
-    counters().state_changes += uint64_t(7 + std::min(c.stream_count, 15) + (default_slot >= 0 ? 1 : 0) +
-                                         (c.index_buffer ? 1 : 0));
     counters().draws++;
 }
 
@@ -1264,10 +1432,15 @@ bool D3D11Device::copy_backbuffer(Texture* dst) {
 void D3D11Device::gpu_frame_begin(int frame) {
     if (!gpu_profile_enabled_ || gpu_frame_active_) return;
     GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
-    if (slot.pending) return;  // ring full (GPU behind by kGpuRingSize frames): skip rather than stall
+    if (slot.pending) {
+        // Ring full (GPU behind by kGpuRingSize frames): skip rather than stall.
+        gpu_ring_skipped_++;
+        return;
+    }
     slot.frame = frame;
     slot.spans.clear();
     slot.open_stack.clear();
+    slot.nested_depth = 0;
     slot.start_counters = counters();
     ctx_->Begin(slot.disjoint);
     ctx_->End(slot.frame_begin);
@@ -1277,6 +1450,11 @@ void D3D11Device::gpu_frame_begin(int frame) {
 void D3D11Device::gpu_stage_begin(GpuStage stage) {
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
     GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    // Skip nested spans (e.g. HdrCopy inside PostProcess) so stage columns don't double-count.
+    if (!slot.open_stack.empty()) {
+        slot.nested_depth++;
+        return;
+    }
     size_t idx = slot.spans.size();
     if (idx >= kGpuMaxSpans) return;
     if (idx >= slot.span_pool.size()) {
@@ -1298,6 +1476,10 @@ void D3D11Device::gpu_stage_begin(GpuStage stage) {
 void D3D11Device::gpu_stage_end(GpuStage stage) {
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
     GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    if (slot.nested_depth > 0) {
+        slot.nested_depth--;
+        return;
+    }
     if (slot.open_stack.empty()) return;
     size_t idx = slot.open_stack.back();
     if (slot.spans[idx].stage != stage) return;
