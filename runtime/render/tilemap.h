@@ -209,3 +209,9 @@ void forget_sprite_in_tilemaps(const Sprite* s);
 void invalidate_tilemap_geometry();
 
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::Grid, ClassID::Grid);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Tilemap, ClassID::Tilemap);
+RADICAL_OBJECT_CAST_CLASS_ID(render::TilemapRenderer, ClassID::TilemapRenderer);
+}  // namespace radical

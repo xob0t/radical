@@ -511,15 +511,20 @@ const SubShader* ShaderData::active() const {
 }
 
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
-    auto data = std::make_shared<ShaderData>();
     Value value;
     serialize::WalkResult wr = db.walk(h, value);
     if (!wr.ok) {
         RWARN("shader", "%s path id %lld: %s", h.file->name().c_str(), (long long)h.info->path_id, wr.error.c_str());
-        return data;
+        return std::make_shared<ShaderData>();
     }
     const TypeTree* tree = h.file->layout(*h.info).tree;
-    V root{tree, &value};
+    if (!tree) return std::make_shared<ShaderData>();
+    return load_shader_value(*tree, value);
+}
+
+std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, const serialize::Value& value) {
+    auto data = std::make_shared<ShaderData>();
+    V root{&tree, &value};
     V pf = root["m_ParsedForm"];
     data->name = pf["m_Name"].s();
     data->fallback = pf["m_FallbackName"].s();
@@ -540,7 +545,12 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     V kws = pf["m_KeywordNames"];
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
     V kwflags = pf["m_KeywordFlags"];
-    for (size_t i = 0; i < kwflags.size(); i++) data->keyword_flags.push_back(uint8_t(kwflags.at(i).i()));
+    if (kwflags.v && kwflags.v->kind == Value::Kind::Bytes) {
+        data->keyword_flags.reserve(kwflags.v->s.size());
+        for (unsigned char c : kwflags.v->s) data->keyword_flags.push_back(uint8_t(c));
+    } else {
+        for (size_t i = 0; i < kwflags.size(); i++) data->keyword_flags.push_back(uint8_t(kwflags.at(i).i()));
+    }
 
     int platform_index = -1;
     V platforms = root["platforms"];
@@ -719,22 +729,37 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
 // material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
 // among the shader's keywords (a set's first, its default), then the first in the data.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
+    if (p.variants.empty()) return nullptr;
+    if (p.variants.size() == 1) return &p.variants[0];
     // The cache: one choice per set of material keywords, cleared when the global keywords change.
-    std::string key;
+    VariantCache* cache = p.cache.get();
+    const uint64_t generation = global_keywords_generation();
+    if (keywords.empty() && cache && cache->empty_gen.load(std::memory_order_acquire) == generation) {
+        const int idx = cache->empty_choice.load(std::memory_order_relaxed);
+        if (idx >= -1) return idx >= 0 ? &p.variants[size_t(idx)] : nullptr;
+    }
+    thread_local std::string key;
+    key.clear();
     for (const std::string& k : keywords) {
         key += k;
         key += '\n';
     }
-    VariantCache* cache = p.cache.get();
-    const uint64_t generation = global_keywords_generation();
     if (cache) {
         std::lock_guard<std::mutex> hold(cache->lock);
         if (cache->generation != generation) {
             cache->chosen.clear();
             cache->generation = generation;
+            cache->empty_choice.store(-2, std::memory_order_relaxed);
+            cache->empty_gen.store(~uint64_t(0), std::memory_order_release);
         }
         auto it = cache->chosen.find(key);
-        if (it != cache->chosen.end()) return it->second >= 0 ? &p.variants[size_t(it->second)] : nullptr;
+        if (it != cache->chosen.end()) {
+            if (keywords.empty()) {
+                cache->empty_choice.store(it->second, std::memory_order_relaxed);
+                cache->empty_gen.store(generation, std::memory_order_release);
+            }
+            return it->second >= 0 ? &p.variants[size_t(it->second)] : nullptr;
+        }
     }
     const std::vector<std::string>& globals = global_keywords();
     // Which of the shader's keywords are enabled, worked out once per call (variants are scored many times over).
@@ -768,7 +793,14 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
     }
     if (cache) {
         std::lock_guard<std::mutex> hold(cache->lock);
-        if (cache->generation == generation) cache->chosen[key] = best ? int(best - p.variants.data()) : -1;
+        if (cache->generation == generation) {
+            const int chosen_idx = best ? int(best - p.variants.data()) : -1;
+            cache->chosen[key] = chosen_idx;
+            if (keywords.empty()) {
+                cache->empty_choice.store(chosen_idx, std::memory_order_relaxed);
+                cache->empty_gen.store(generation, std::memory_order_release);
+            }
+        }
     }
     return best;
 }

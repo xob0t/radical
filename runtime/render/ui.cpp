@@ -68,7 +68,7 @@ const MethodInfo* dimensions_change_method(Il2CppClass* klass) {
 }
 
 void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
@@ -91,7 +91,7 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_r
     const bool resized = std::fabs(dw) > eps || std::fabs(dh) > eps;
     if (!rt || rt->is_destroyed() || (!resized && !parent_resized)) return;
     GameObject* go = rt->game_object;
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
@@ -385,7 +385,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
 void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
                       const Matrix4& world_to_canvas, float parent_alpha, bool is_root_node,
                       int32_t& depth_counter) {
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
 
     // Check for nested Canvas on non-root nodes.
     if (!is_root_node) {
@@ -896,23 +896,17 @@ void prepare_canvases() {
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
-const std::vector<Canvas*>& cached_canvases() {
-    static uint64_t cached_gen = ~uint64_t(0);
-    static std::vector<Canvas*> cached;
-    const uint64_t gen = class_generation(ClassID::Canvas);
-    if (cached_gen != gen) {
-        cached = objects_of_class<Canvas>(ClassID::Canvas);
-        cached_gen = gen;
-    }
-    return cached;
+ClassCache<Canvas>::Snapshot cached_canvases() {
+    static ClassCache<Canvas> cache(ClassID::Canvas);
+    return cache.get();
 }
 
 std::vector<Canvas*> canvases_for_camera(Camera* cam) {
     std::vector<Canvas*> out;
     if (!cam || cam->is_destroyed()) return out;
-    const std::vector<Canvas*>& all = cached_canvases();
-    if (all.empty()) return out;
-    for (Canvas* c : all) {
+    const auto all = cached_canvases();
+    if (all->empty()) return out;
+    for (Canvas* c : *all) {
         if (!live_active_canvas(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (canvas_is_overlay(c)) continue;
@@ -950,11 +944,11 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 }
 
 void render_overlay_canvases() {
-    const std::vector<Canvas*>& all = cached_canvases();
-    if (all.empty()) return;
+    const auto all = cached_canvases();
+    if (all->empty()) return;
 
     std::vector<Canvas*> overlays;
-    for (Canvas* c : all) {
+    for (Canvas* c : *all) {
         if (!live_active_canvas(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;

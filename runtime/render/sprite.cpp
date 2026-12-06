@@ -520,30 +520,15 @@ struct Frustum {
     }
 };
 
-struct CachedClassList {
-    uint64_t generation = ~uint64_t(0);
-    std::vector<Object*> objects;
-
-    const std::vector<Object*>& get(ClassID id) {
-        const uint64_t gen = class_generation(id);
-        if (generation != gen) {
-            const auto snap = objects_of_class_raw(id);
-            objects.assign(snap.begin(), snap.end());
-            generation = gen;
-        }
-        return objects;
-    }
-};
-
-CachedClassList g_cache_sprites;
-CachedClassList g_cache_meshes;
-CachedClassList g_cache_canvases;
-CachedClassList g_cache_particles;
-CachedClassList g_cache_tilemaps;
-CachedClassList g_cache_shapes;
-CachedClassList g_cache_lines;
-CachedClassList g_cache_trails;
-CachedClassList g_cache_masks;
+ClassCache<Object> g_cache_sprites(ClassID::SpriteRenderer);
+ClassCache<Object> g_cache_meshes(ClassID::MeshRenderer);
+ClassCache<Object> g_cache_canvases(ClassID::Canvas);
+ClassCache<Object> g_cache_particles(ClassID::ParticleSystemRenderer);
+ClassCache<Object> g_cache_tilemaps(ClassID::TilemapRenderer);
+ClassCache<Object> g_cache_shapes(ClassID::SpriteShapeRenderer);
+ClassCache<Object> g_cache_lines(ClassID::LineRenderer);
+ClassCache<Object> g_cache_trails(ClassID::TrailRenderer);
+ClassCache<Object> g_cache_masks(ClassID::SpriteMask);
 
 }  // namespace
 
@@ -975,7 +960,8 @@ bool mask_in_view(const SpriteMask* sm, const Camera* cam) {
 // The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
 void draw_sprite_masks(Camera* cam) {
     g_mask_ranges.clear();
-    const auto& masks = g_cache_masks.get(ClassID::SpriteMask);
+    const auto masks_snap = g_cache_masks.get();
+    const auto& masks = *masks_snap;
     if (masks.empty()) return;
     struct Seen {
         const SpriteMask* mask;
@@ -1191,15 +1177,22 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
     for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
         const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
         const size_t base = first_vertex, at = first_index;
-        first_index += count;
-        first_vertex += vcount;
-        if (!count || !vcount) continue;
-        if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
+        if (!count || !vcount) {
+            if (count <= ss->indices.size() - std::min(at, ss->indices.size())) first_index += count;
+            else first_index = ss->indices.size();
+            if (vcount <= ss->positions.size() - std::min(base, ss->positions.size())) first_vertex += vcount;
+            else first_vertex = ss->positions.size();
+            continue;
+        }
+        if (at > ss->indices.size() || count > ss->indices.size() - at ||
+            base > ss->positions.size() || vcount > ss->positions.size() - base) {
             RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
                        "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
                        ss->indices.size());
             break;
         }
+        first_index = at + count;
+        first_vertex = base + vcount;
         const uint16_t* idx = ss->indices.data() + at;
         uint16_t top = 0;
         for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
@@ -1338,21 +1331,18 @@ void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count,
     tangents.resize((channel_mask >> 2) & 1u ? vc : 0);
 }
 
-// SetLocalAABB's bounds; else what the controller wrote into GetBounds(); else the vertices the segments use.
+// Unified local bounds (SetLocalAABB / GetBounds()); else the vertices the segments use.
 void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_local_aabb) {
-        center = aabb_center;
-        extents = aabb_extents;
-        return;
-    }
-    if (bounds_handed_out) {
+    if (has_bounds) {
         center = bounds[0];
         extents = bounds[1];
         return;
     }
     size_t used = 0;
-    for (const Segment& seg : segments) used += size_t(std::max(0, seg.vertex_count));
-    used = std::min(used, positions.size());
+    for (const Segment& seg : segments) {
+        const size_t vc = size_t(std::max(0, seg.vertex_count));
+        used += std::min(vc, positions.size() - used);
+    }
     if (!used) {
         center = extents = {0, 0, 0};
         return;
@@ -1369,14 +1359,22 @@ void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents
 
 void render_camera_scene_components(Camera* cam) {
     if (!cam || cam->is_destroyed()) return;
-    const auto& sprites = g_cache_sprites.get(ClassID::SpriteRenderer);
-    const auto& meshes = g_cache_meshes.get(ClassID::MeshRenderer);
-    const auto& canvases_all = g_cache_canvases.get(ClassID::Canvas);
-    const auto& particle_renderers = g_cache_particles.get(ClassID::ParticleSystemRenderer);
-    const auto& tilemaps = g_cache_tilemaps.get(ClassID::TilemapRenderer);
-    const auto& shapes = g_cache_shapes.get(ClassID::SpriteShapeRenderer);
-    const auto& lines = g_cache_lines.get(ClassID::LineRenderer);
-    const auto& trails = g_cache_trails.get(ClassID::TrailRenderer);
+    const auto sprites_snap = g_cache_sprites.get();
+    const auto meshes_snap = g_cache_meshes.get();
+    const auto canvases_snap = g_cache_canvases.get();
+    const auto particles_snap = g_cache_particles.get();
+    const auto tilemaps_snap = g_cache_tilemaps.get();
+    const auto shapes_snap = g_cache_shapes.get();
+    const auto lines_snap = g_cache_lines.get();
+    const auto trails_snap = g_cache_trails.get();
+    const auto& sprites = *sprites_snap;
+    const auto& meshes = *meshes_snap;
+    const auto& canvases_all = *canvases_snap;
+    const auto& particle_renderers = *particles_snap;
+    const auto& tilemaps = *tilemaps_snap;
+    const auto& shapes = *shapes_snap;
+    const auto& lines = *lines_snap;
+    const auto& trails = *trails_snap;
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
     if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty() &&
         shapes.empty() && lines.empty() && trails.empty())
@@ -1635,7 +1633,7 @@ void render_camera_scene_components(Camera* cam) {
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
     bool masked = false;
-    if (!g_cache_masks.get(ClassID::SpriteMask).empty())
+    if (!g_cache_masks.get()->empty())
         for (const Drawable& d : list)
             if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
                 d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
