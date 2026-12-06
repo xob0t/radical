@@ -12,6 +12,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/player.h"
@@ -1913,35 +1914,109 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     std::vector<SpriteRenderer*> own_sprites;
     std::vector<SpriteRenderer*>& active_sprites = use_shared ? scratch_sprites : own_sprites;
     g_active_sprites.collect_in_mask(mask, active_sprites);
-    for (SpriteRenderer* sr : active_sprites) {
-        if (!sr->enabled || sr->force_rendering_off || sr->is_destroyed() || sr->persistent_asset) continue;
-        GameObject* go = sr->game_object;
-        if (!go || !go->active_in_hierarchy() || go->is_destroyed() || go->persistent_asset) continue;
-        if (!sr->sprite || sr->sprite->is_destroyed()) continue;
-        Transform* t = go->transform();
-        if (!t) continue;
-        const Matrix4 world = tcache.world_of(t);
-        Vector3 lc, le, wc, we;
-        sr->compute_local_bounds(lc, le);
-        transform_aabb(world, lc, le, wc, we);
-        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) continue;
-        Material* mat = sr->active_material(0);
-        if (!mat) mat = default_sprite_material();
-        int q = mat ? mat->queue() : 3000;
-        const Vector3 wp = (sr->sprite_sort_point == 0) ? wc : Vector3{world.m[12], world.m[13], world.m[14]};
-        Drawable d;
-        d.kind = Drawable::SpriteR;
-        d.obj = sr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(sr->sorting_layer_id));
-        d.sorting_order = sr->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wp);
-        d.tie = sr->creation;
-        d.order_idx = uint32_t(list.size());
-        d.world_idx = uint32_t(worlds.size());
-        worlds.push_back(world);
-        list.push_back(d);
+    Material* const default_mat = default_sprite_material();
+    const uint32_t sprite_count = uint32_t(active_sprites.size());
+    if (use_shared && jobs::worker_count() > 0 && sprite_count >= 128) {
+        struct CullChunk {
+            std::vector<Drawable> list;
+            std::vector<Matrix4> worlds;
+            TransformMatrixCache tcache;
+        };
+        static CullChunk cull_chunks[jobs::kMaxLanes];
+        const uint32_t chunks = std::min<uint32_t>(jobs::lane_count(), jobs::kMaxLanes);
+        jobs::parallel_for(chunks, 1, [&](uint32_t cb, uint32_t ce, uint32_t) {
+            for (uint32_t ci = cb; ci < ce; ci++) {
+                CullChunk& cc = cull_chunks[ci];
+                cc.list.clear();
+                cc.worlds.clear();
+                cc.tcache.reset();
+                const uint32_t b = uint32_t((uint64_t(ci) * sprite_count) / chunks);
+                const uint32_t e = uint32_t((uint64_t(ci + 1) * sprite_count) / chunks);
+                uint32_t c_sl_id = 0;
+                int32_t c_sl_order = assets::sorting_layer_order(0);
+                for (uint32_t i = b; i < e; i++) {
+                    SpriteRenderer* sr = active_sprites[i];
+                    if (!sr->enabled || sr->force_rendering_off || sr->is_destroyed() || sr->persistent_asset) continue;
+                    GameObject* go = sr->game_object;
+                    if (!go || !go->active_in_hierarchy() || go->is_destroyed() || go->persistent_asset) continue;
+                    if (!sr->sprite || sr->sprite->is_destroyed()) continue;
+                    Transform* t = go->transform();
+                    if (!t) continue;
+                    const Matrix4 world = cc.tcache.world_of(t);
+                    Vector3 lc, le, wc, we;
+                    sr->compute_local_bounds(lc, le);
+                    transform_aabb(world, lc, le, wc, we);
+                    if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) continue;
+                    Material* mat = sr->active_material(0);
+                    if (!mat) mat = default_mat;
+                    int q = mat ? mat->queue() : 3000;
+                    const Vector3 wp = (sr->sprite_sort_point == 0) ? wc : Vector3{world.m[12], world.m[13], world.m[14]};
+                    const uint32_t sid = uint32_t(sr->sorting_layer_id);
+                    if (sid != c_sl_id) {
+                        c_sl_id = sid;
+                        c_sl_order = assets::sorting_layer_order(sid);
+                    }
+                    Drawable d;
+                    d.kind = Drawable::SpriteR;
+                    d.obj = sr;
+                    d.transparent = q > 2500;
+                    d.sorting_layer_order = c_sl_order;
+                    d.sorting_order = sr->sorting_order;
+                    d.queue = q;
+                    d.dist = distance_of(wp);
+                    d.tie = sr->creation;
+                    cc.worlds.push_back(world);
+                    cc.list.push_back(d);
+                }
+            }
+        });
+        size_t total_vis = 0;
+        for (uint32_t ci = 0; ci < chunks; ci++) total_vis += cull_chunks[ci].list.size();
+        list.reserve(list.size() + total_vis);
+        worlds.reserve(worlds.size() + total_vis);
+        for (uint32_t ci = 0; ci < chunks; ci++) {
+            CullChunk& cc = cull_chunks[ci];
+            const uint32_t base_order = uint32_t(list.size());
+            const uint32_t base_world = uint32_t(worlds.size());
+            for (size_t j = 0; j < cc.list.size(); j++) {
+                Drawable d = cc.list[j];
+                d.order_idx = base_order + uint32_t(j);
+                d.world_idx = base_world + uint32_t(j);
+                list.push_back(d);
+            }
+            worlds.insert(worlds.end(), cc.worlds.begin(), cc.worlds.end());
+        }
+    } else {
+        for (SpriteRenderer* sr : active_sprites) {
+            if (!sr->enabled || sr->force_rendering_off || sr->is_destroyed() || sr->persistent_asset) continue;
+            GameObject* go = sr->game_object;
+            if (!go || !go->active_in_hierarchy() || go->is_destroyed() || go->persistent_asset) continue;
+            if (!sr->sprite || sr->sprite->is_destroyed()) continue;
+            Transform* t = go->transform();
+            if (!t) continue;
+            const Matrix4 world = tcache.world_of(t);
+            Vector3 lc, le, wc, we;
+            sr->compute_local_bounds(lc, le);
+            transform_aabb(world, lc, le, wc, we);
+            if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) continue;
+            Material* mat = sr->active_material(0);
+            if (!mat) mat = default_mat;
+            int q = mat ? mat->queue() : 3000;
+            const Vector3 wp = (sr->sprite_sort_point == 0) ? wc : Vector3{world.m[12], world.m[13], world.m[14]};
+            Drawable d;
+            d.kind = Drawable::SpriteR;
+            d.obj = sr;
+            d.transparent = q > 2500;
+            d.sorting_layer_order = sorting_layer_order_cached(uint32_t(sr->sorting_layer_id));
+            d.sorting_order = sr->sorting_order;
+            d.queue = q;
+            d.dist = distance_of(wp);
+            d.tie = sr->creation;
+            d.order_idx = uint32_t(list.size());
+            d.world_idx = uint32_t(worlds.size());
+            worlds.push_back(world);
+            list.push_back(d);
+        }
     }
 
     g_cache_meshes.for_each_in_mask(mask, [&](Component* comp) {
@@ -2132,7 +2207,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     for (Drawable& d : list)
         if (std::isnan(d.dist)) d.dist = std::numeric_limits<float>::infinity();
 
-    std::sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
+    auto drawable_less = [](const Drawable& a, const Drawable& b) {
         if (a.transparent != b.transparent) return !a.transparent;
         if (!a.transparent) {
             if (a.queue != b.queue) return a.queue < b.queue;
@@ -2146,7 +2221,45 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (a.dist != b.dist) return a.dist > b.dist;
         if (a.tie != b.tie) return a.tie < b.tie;
         return a.order_idx < b.order_idx;
-    });
+    };
+
+    if (use_shared && jobs::worker_count() > 0 && list.size() >= 256) {
+        static std::vector<Drawable> merge_buf;
+        const size_t n = list.size();
+        const uint32_t parts = std::min<uint32_t>(jobs::lane_count(), 4u);
+        size_t bounds[5] = {};
+        for (uint32_t p = 0; p <= parts; p++) bounds[p] = (n * p) / parts;
+        jobs::parallel_for(parts, 1, [&](uint32_t pb, uint32_t pe, uint32_t) {
+            for (uint32_t p = pb; p < pe; p++) {
+                std::sort(list.begin() + ptrdiff_t(bounds[p]), list.begin() + ptrdiff_t(bounds[p + 1]), drawable_less);
+            }
+        });
+        merge_buf.resize(n);
+        if (parts == 2) {
+            std::merge(list.begin(), list.begin() + ptrdiff_t(bounds[1]), list.begin() + ptrdiff_t(bounds[1]),
+                       list.end(), merge_buf.begin(), drawable_less);
+            list.swap(merge_buf);
+        } else if (parts == 3) {
+            std::merge(list.begin(), list.begin() + ptrdiff_t(bounds[1]), list.begin() + ptrdiff_t(bounds[1]),
+                       list.begin() + ptrdiff_t(bounds[2]), merge_buf.begin(), drawable_less);
+            std::copy(list.begin() + ptrdiff_t(bounds[2]), list.end(), merge_buf.begin() + ptrdiff_t(bounds[2]));
+            std::merge(merge_buf.begin(), merge_buf.begin() + ptrdiff_t(bounds[2]),
+                       merge_buf.begin() + ptrdiff_t(bounds[2]), merge_buf.end(), list.begin(), drawable_less);
+        } else {
+            jobs::parallel_for(2, 1, [&](uint32_t mb, uint32_t me, uint32_t) {
+                for (uint32_t m = mb; m < me; m++) {
+                    const size_t a0 = bounds[m * 2], a1 = bounds[m * 2 + 1], a2 = bounds[m * 2 + 2];
+                    std::merge(list.begin() + ptrdiff_t(a0), list.begin() + ptrdiff_t(a1),
+                               list.begin() + ptrdiff_t(a1), list.begin() + ptrdiff_t(a2),
+                               merge_buf.begin() + ptrdiff_t(a0), drawable_less);
+                }
+            });
+            std::merge(merge_buf.begin(), merge_buf.begin() + ptrdiff_t(bounds[2]),
+                       merge_buf.begin() + ptrdiff_t(bounds[2]), merge_buf.end(), list.begin(), drawable_less);
+        }
+    } else {
+        std::sort(list.begin(), list.end(), drawable_less);
+    }
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).

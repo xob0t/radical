@@ -69,7 +69,7 @@ target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-paramet
 # Engine threads that never run managed code (core/native_thread.h): the audio library's and the
 # texture pack loader's. On the Vita they aren't VM threads, so every Vita link with this library
 # wraps sceKernelCreateThread (hosts/vita/vita.cmake, runtime/dn2cpp/dn2cpp_vita.cmake).
-add_library(radical_native_thread STATIC runtime/core/native_thread.cpp)
+add_library(radical_native_thread STATIC runtime/core/native_thread.cpp runtime/core/job_system.cpp)
 target_include_directories(radical_native_thread PUBLIC runtime)
 target_compile_options(radical_native_thread PRIVATE -Wall -Wextra)
 find_package(Threads REQUIRED)
@@ -246,6 +246,7 @@ if(WIN32)
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
+  radical_add_test(job_system SOURCES tests/core/job_system_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   radical_add_test(render_thread
     SOURCES tests/render/render_thread_test.cpp runtime/gfx/threaded_device.cpp runtime/gfx/device.cpp

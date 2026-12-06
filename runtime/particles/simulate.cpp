@@ -4,7 +4,9 @@
 #include <cstring>
 #include <mutex>
 
+#include "core/job_system.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "particles/math.h"
 #include "particles/internal.h"
 #include "player/player.h"
@@ -180,8 +182,15 @@ Quaternion euler_deg(Vector3 e) {
     return axis(e.y, 1) * axis(e.x, 0) * axis(e.z, 2);
 }
 
+// Deferred global side effects when simulating independent systems on worker threads.
+struct StepEffects {
+    bool ever_emptied = false;
+    bool queue_stop = false;
+};
+
 // A point and direction of the shape in emitter space (before the emitter's scale).
-void sample_shape(ParticleSystem* ps, Rand& r, int32_t index, int32_t count, Vector3& pos, Vector3& dir) {
+void sample_shape(ParticleSystem* ps, const Frame& f, Rand& r, int32_t index, int32_t count, Vector3& pos,
+                  Vector3& dir) {
     const ShapeModule& s = ps->cfg().shape;
     pos = {0, 0, 0};
     dir = {0, 0, 1};
@@ -276,7 +285,9 @@ void sample_shape(ParticleSystem* ps, Rand& r, int32_t index, int32_t count, Vec
         case kSprite:
         case kSpriteRenderer: {
             const render::Sprite* sp = nullptr;
-            if (s.type == kSprite && s.sprite_id) {
+            if (f.shape_sprite_pre) {
+                sp = f.shape_sprite;
+            } else if (s.type == kSprite && s.sprite_id) {
                 sp = dynamic_cast<const render::Sprite*>(find_object(s.sprite_id));
             } else if (s.sprite_renderer_id) {
                 if (auto* sr = dynamic_cast<const render::SpriteRenderer*>(find_object(s.sprite_renderer_id)))
@@ -333,7 +344,8 @@ constexpr int32_t kMaxSubBatch = 256;
 constexpr size_t kMaxSubInstances = 64;
 
 void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t index, int32_t count,
-           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size);
+           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size,
+           StepEffects* deferred = nullptr);
 
 // What a sub-emitter passes on from its parent particle.
 struct SubSource {
@@ -478,7 +490,7 @@ Color mul_color(Color a, uint32_t rgba8) {
 // One new particle at normalized system time tn, aged `age` seconds. world_origin: a sub-emitter's spawn point (the
 // shape is placed there instead of at the emitter).
 void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t index, int32_t count,
-           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size) {
+           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size, StepEffects* deferred) {
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
     if (ps->particle_count() >= m.max_particles) return;
@@ -488,7 +500,7 @@ void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t inde
     const float life = m.start_lifetime.eval(tn, r.value());
     if (!(life > 0)) return;
     Vector3 spos, sdir;
-    sample_shape(ps, r, index, count, spos, sdir);
+    sample_shape(ps, f, r, index, count, spos, sdir);
     const float speed = m.start_speed.eval(tn, r.value());
     if (m.size3d) {
         p.start_size = {m.start_size.eval(tn, r.value()), m.start_size_y.eval(tn, r.value()),
@@ -535,13 +547,14 @@ void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t inde
     }
     grow_pool(ps, m.max_particles);
     ps->particles.push_back(p);
-    if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
+    if (!deferred && ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
     ps->emitted_total++;
 }
 
 // Emission over [t0, t1] of the cycle: rate over time and distance, and bursts.
 // `tail`: the step's time after t1 (a looping system's later cycle), added to every age.
-void emit_range(ParticleSystem* ps, const Frame& f, float t0, float t1, float distance, float tail) {
+void emit_range(ParticleSystem* ps, const Frame& f, float t0, float t1, float distance, float tail,
+                StepEffects* deferred = nullptr) {
     const SystemConfig& c = ps->cfg();
     const EmissionModule& e = c.emission;
     if (!e.enabled || ps->sub_emitter) return;
@@ -554,7 +567,8 @@ void emit_range(ParticleSystem* ps, const Frame& f, float t0, float t1, float di
         const int32_t n = int32_t(ps->rate_accum + kAccumSlack);
         ps->rate_accum -= n;
         for (int32_t k = 0; k < n; k++)
-            spawn(ps, f, tn, tail + span * (float(k) + 0.5f) / float(n), k, n, nullptr, 0xffffffffu, nullptr);
+            spawn(ps, f, tn, tail + span * (float(k) + 0.5f) / float(n), k, n, nullptr, 0xffffffffu, nullptr,
+                  deferred);
     }
     if (distance > 0) {
         const float rate = e.rate_over_distance.eval(tn, ps->rng.value());
@@ -562,7 +576,8 @@ void emit_range(ParticleSystem* ps, const Frame& f, float t0, float t1, float di
         const int32_t n = int32_t(ps->distance_accum + kAccumSlack);
         ps->distance_accum -= n;
         for (int32_t k = 0; k < n; k++)
-            spawn(ps, f, tn, tail + span * (float(k) + 0.5f) / float(n), k, n, nullptr, 0xffffffffu, nullptr);
+            spawn(ps, f, tn, tail + span * (float(k) + 0.5f) / float(n), k, n, nullptr, 0xffffffffu, nullptr,
+                  deferred);
     }
     if (ps->burst_cycles_done.size() != e.bursts.size()) ps->burst_cycles_done.assign(e.bursts.size(), 0);
     for (size_t b = 0; b < e.bursts.size(); b++) {
@@ -577,14 +592,14 @@ void emit_range(ParticleSystem* ps, const Frame& f, float t0, float t1, float di
             if (bu.probability < 1 && ps->rng.value() >= bu.probability) continue;
             const int32_t n = int32_t(std::max(0.0f, bu.count.eval(at / dur, ps->rng.value())));
             for (int32_t k = 0; k < n; k++)
-                spawn(ps, f, at / dur, tail + std::max(0.0f, t1 - at), k, n, nullptr, 0xffffffffu, nullptr);
+                spawn(ps, f, at / dur, tail + std::max(0.0f, t1 - at), k, n, nullptr, 0xffffffffu, nullptr, deferred);
         }
     }
 }
 
 // --- Particle update ----------------------------------------------------------------------------------------------
 
-void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
+void update_particles(ParticleSystem* ps, const Frame& f, float dt, StepEffects* deferred = nullptr) {
     if (ps->particles.empty()) return;
     const SystemConfig& c = ps->cfg();
     const float dur = std::max(c.main.duration, 1e-4f);
@@ -602,8 +617,8 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
     const RotationModule& rot = c.rotation.get();
     const RotationBySpeedModule& rbs = c.rotation_by_speed.get();
     SubTarget birth[4], death[4];
-    const int n_birth = resolve_subs(ps, 0, birth, 4);
-    const int n_death = resolve_subs(ps, 2, death, 4);
+    const int n_birth = deferred ? 0 : resolve_subs(ps, 0, birth, 4);
+    const int n_death = deferred ? 0 : resolve_subs(ps, 2, death, 4);
     const Mat3 vel_to_sim = vel.world_space ? f.world_to_sim : f.local_to_sim;
     const Mat3 force_to_sim = force.world_space ? f.world_to_sim : f.local_to_sim;
     // Orbits and radial speed turn about the emitter (plus the module's offset), in sim space.
@@ -718,7 +733,10 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
         }
         i++;
     }
-    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
+    if (v.empty() && ps->particles.empty()) {
+        if (deferred) deferred->ever_emptied = true;
+        else set_listed_nonempty(ps, false);
+    }
 }
 
 struct StopAction {
@@ -735,10 +753,11 @@ void queue_stop_action(ParticleSystem* ps) {
 }
 
 // The system finished: no particles and nothing more to emit.
-void check_finished(ParticleSystem* ps) {
+void check_finished(ParticleSystem* ps, StepEffects* deferred = nullptr) {
     if (!ps->playing || ps->emitting || ps->paused || !ps->particles.empty()) return;
     ps->playing = false;
-    queue_stop_action(ps);
+    if (deferred) deferred->queue_stop = true;
+    else queue_stop_action(ps);
 }
 
 void run_stop_actions() {
@@ -779,7 +798,7 @@ void restart_cycle(ParticleSystem* ps) {
 }
 
 // Advance the emitter's clock by dt and emit; wraps or ends the cycle.
-void emit_step(ParticleSystem* ps, const Frame& f, float dt, float distance) {
+void emit_step(ParticleSystem* ps, const Frame& f, float dt, float distance, StepEffects* deferred = nullptr) {
     const SystemConfig& c = ps->cfg();
     float t = dt;
     if (ps->delay_left > 0) {
@@ -794,7 +813,7 @@ void emit_step(ParticleSystem* ps, const Frame& f, float dt, float distance) {
     const float dist_per_sec = t > 0 ? distance / t : 0;
     for (int guard = 0; guard < 64; guard++) {
         const float end = std::min(t1, dur);
-        emit_range(ps, f, t0, end, dist_per_sec * (end - t0), std::max(0.0f, t1 - end));
+        emit_range(ps, f, t0, end, dist_per_sec * (end - t0), std::max(0.0f, t1 - end), deferred);
         if (t1 < dur) {
             ps->time = t1;
             return;
@@ -1119,6 +1138,40 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
     check_finished(ps);
 }
 
+void step_precomputed(ParticleSystem* ps, Frame& f, bool local_space, float dt, const Vector3& frame_velocity,
+                      const Vector3& step_pos, StepEffects& fx) {
+    f.emitter_pos = step_pos;
+    if (local_space) f.space_pos = step_pos;
+    f.prev_emitter_pos = ps->has_last_pos ? ps->last_world_pos : f.emitter_pos;
+    f.step_dt = dt;
+    const Vector3 moved = f.emitter_pos - f.prev_emitter_pos;
+    const float distance = length(moved);
+    const MainModule& m = ps->cfg().main;
+    if (m.emitter_velocity_mode == 2) ps->emitter_velocity = m.custom_emitter_velocity;
+    else ps->emitter_velocity = frame_velocity;
+    ps->last_world_pos = f.emitter_pos;
+    ps->has_last_pos = true;
+    update_particles(ps, f, dt, &fx);
+    if (ps->playing && ps->emitting) emit_step(ps, f, dt, distance, &fx);
+    check_finished(ps, &fx);
+}
+
+struct ParticleJob {
+    ParticleSystem* ps = nullptr;
+    Frame base_frame;
+    bool local_space = false;
+    bool coupled = false;
+    Vector3 start_pos{0, 0, 0};
+    Vector3 pos{0, 0, 0};
+    Vector3 velocity{0, 0, 0};
+    float sub_dt = 0;
+    int steps = 0;
+    StepEffects fx;
+};
+
+std::vector<ParticleJob> g_particle_jobs;
+std::vector<uint32_t> g_indep_indices;
+
 }  // namespace
 
 void step(ParticleSystem* ps, float dt) { step_impl(ps, dt, nullptr, nullptr); }
@@ -1133,6 +1186,8 @@ void sync_nonempty(ParticleSystem* ps) {
 }
 
 void update(float delta_time, float unscaled_delta_time, float max_step) {
+    static profile::Counter* const counter = profile::counter("particles: update");
+    profile::Scope timed(counter);
     // Systems made since the last frame: Play On Awake for the active ones.
     {
         std::lock_guard<std::mutex> lock(g_pending_mutex);
@@ -1146,6 +1201,11 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
 
     // A copy: a step can't change the list (stop actions wait), but reconcile() can drop the system it checks.
     g_active_scratch.assign(g_active.begin(), g_active.end());
+    g_particle_jobs.clear();
+    g_indep_indices.clear();
+    constexpr uint32_t kMinParallelSystems = 16;
+    const bool allow_parallel = g_active_scratch.size() >= kMinParallelSystems && jobs::worker_count() > 0;
+
     for (ParticleSystem* ps : g_active_scratch) {
         if (ps->active_slot < 0 || !simulated(ps)) continue;
         reconcile(ps);
@@ -1155,7 +1215,8 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
             ps->has_last_pos = false;
             continue;
         }
-        const MainModule& m = ps->cfg().main;
+        const SystemConfig& c = ps->cfg();
+        const MainModule& m = c.main;
         const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
         if (!(d > 0)) continue;
         // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
@@ -1169,13 +1230,106 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
         n = std::clamp(n, 1, 8);
         const float sub_dt = d / float(n);
-        for (int i = 0; i < n; i++) {
-            const float u = float(i + 1) / float(n);
-            // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
-            const Vector3 sub_pos = i + 1 == n ? pos : start_pos + (pos - start_pos) * u;
-            step_impl(ps, sub_dt, &velocity, &sub_pos);
+
+        if (!allow_parallel) {
+            for (int i = 0; i < n; i++) {
+                const float u = float(i + 1) / float(n);
+                // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
+                const Vector3 sub_pos = i + 1 == n ? pos : start_pos + (pos - start_pos) * u;
+                step_impl(ps, sub_dt, &velocity, &sub_pos);
+            }
+            continue;
         }
+
+        const bool has_subs =
+            c.sub_emitters && c.sub_emitters.raw()->enabled && !c.sub_emitters.raw()->emitters.empty();
+        const bool coupled = ps->sub_emitter || !ps->sub_instances.empty() || has_subs;
+
+        ParticleJob job;
+        job.ps = ps;
+        job.coupled = coupled;
+        job.start_pos = start_pos;
+        job.pos = pos;
+        job.velocity = velocity;
+        job.sub_dt = sub_dt;
+        job.steps = n;
+        if (!coupled) {
+            if (!make_frame_at(ps, job.base_frame, &pos)) continue;
+            bool custom_ok = false;
+            if (m.simulation_space == 2 && m.custom_space_id) {
+                Object* o = find_object(m.custom_space_id);
+                auto* custom = dynamic_cast<Transform*>(o);
+                custom_ok = custom && !custom->is_destroyed();
+            }
+            job.local_space = (m.simulation_space != 1) && !custom_ok;
+            // Pre-resolve sprite shape reference on main thread so workers never touch the object table.
+            const ShapeModule& sm = c.shape;
+            if (sm.enabled && (sm.type == kSprite || sm.type == kSpriteRenderer)) {
+                const render::Sprite* sp = nullptr;
+                if (sm.type == kSprite && sm.sprite_id) {
+                    sp = dynamic_cast<const render::Sprite*>(find_object(sm.sprite_id));
+                } else if (sm.sprite_renderer_id) {
+                    if (auto* sr = dynamic_cast<const render::SpriteRenderer*>(find_object(sm.sprite_renderer_id)))
+                        sp = sr->sprite;
+                }
+                job.base_frame.shape_sprite = sp;
+                job.base_frame.shape_sprite_pre = true;
+            }
+            g_indep_indices.push_back(uint32_t(g_particle_jobs.size()));
+        }
+        g_particle_jobs.push_back(job);
     }
+
+    if (allow_parallel && !g_particle_jobs.empty()) {
+        // Phase 2: simulate all independent particle systems in parallel across worker lanes.
+        const uint32_t ni = uint32_t(g_indep_indices.size());
+        if (ni >= kMinParallelSystems) {
+            const uint32_t lanes = jobs::lane_count();
+            const uint32_t grain = std::max<uint32_t>(1u, ni / (lanes * 4u));
+            jobs::parallel_for(ni, grain, [](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t k = begin; k < end; k++) {
+                    ParticleJob& job = g_particle_jobs[g_indep_indices[k]];
+                    for (int i = 0; i < job.steps; i++) {
+                        const float u = float(i + 1) / float(job.steps);
+                        const Vector3 sub_pos =
+                            i + 1 == job.steps ? job.pos : job.start_pos + (job.pos - job.start_pos) * u;
+                        step_precomputed(job.ps, job.base_frame, job.local_space, job.sub_dt, job.velocity, sub_pos,
+                                         job.fx);
+                    }
+                }
+            });
+        } else {
+            for (uint32_t k = 0; k < ni; k++) {
+                ParticleJob& job = g_particle_jobs[g_indep_indices[k]];
+                for (int i = 0; i < job.steps; i++) {
+                    const float u = float(i + 1) / float(job.steps);
+                    const Vector3 sub_pos =
+                        i + 1 == job.steps ? job.pos : job.start_pos + (job.pos - job.start_pos) * u;
+                    step_precomputed(job.ps, job.base_frame, job.local_space, job.sub_dt, job.velocity, sub_pos,
+                                     job.fx);
+                }
+            }
+        }
+
+        // Phase 3: apply global list updates, stop actions, and coupled sub-emitter systems in exact original order.
+        for (ParticleJob& job : g_particle_jobs) {
+            if (job.coupled) {
+                for (int i = 0; i < job.steps; i++) {
+                    const float u = float(i + 1) / float(job.steps);
+                    const Vector3 sub_pos =
+                        i + 1 == job.steps ? job.pos : job.start_pos + (job.pos - job.start_pos) * u;
+                    step_impl(job.ps, job.sub_dt, &job.velocity, &sub_pos);
+                }
+            } else {
+                if (job.fx.ever_emptied) set_listed_nonempty(job.ps, false);
+                set_listed_nonempty(job.ps, !job.ps->particles.empty());
+                if (job.fx.queue_stop) queue_stop_action(job.ps);
+            }
+        }
+        g_particle_jobs.clear();
+        g_indep_indices.clear();
+    }
+
     g_active_scratch.clear();
     run_stop_actions();
 }

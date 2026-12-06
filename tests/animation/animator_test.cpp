@@ -18,6 +18,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -26,6 +27,7 @@
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "animation/timeline.h"
+#include "core/job_system.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
 #include "render/line.h"
@@ -1223,6 +1225,96 @@ int main() {
             expect(is_looping(reinterpret_cast<intptr_t>(looping)) && !is_looping(reinterpret_cast<intptr_t>(once)),
                    "Motion.isLooping is the clip's Loop Time");
         }
+    }
+
+    // Parallel Animator evaluation: 16 animators across 20 steps with events + side-effect rollback match 0 workers.
+    {
+        auto run_anim_batch = [&](int workers) {
+            jobs::configure_for_tests(workers);
+            std::vector<uint8_t> bytes;
+            auto push_bytes = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                bytes.insert(bytes.end(), b, b + n);
+            };
+            std::vector<GameObject*> gos;
+            std::vector<Transform*> children;
+            std::vector<Animator*> anims;
+            std::vector<RuntimeAnimatorController*> ctrls;
+            std::vector<AnimationClip*> clips;
+            int fired = 0;
+
+            for (int i = 0; i < 16; i++) {
+                auto d = std::make_shared<anim::ClipData>();
+                add_streamed_curve(*d, {{0.0f, float(i)}, {0.5f, float(i) + 4.0f}, {1.0f, float(i) - 1.0f}}, true);
+                add_streamed_curve(*d, {{0.0f, 1.0f}, {1.0f, 2.5f + 0.1f * float(i & 3)}}, true);
+                anim::Binding bx;
+                bx.path = h("ch");
+                bx.attribute = 1;  // localPosition
+                bx.type_id = int32_t(ClassID::Transform);
+                bx.first_curve = 0;
+                anim::Binding bs;
+                bs.path = h("ch");
+                bs.attribute = 3;  // localScale
+                bs.type_id = int32_t(ClassID::Transform);
+                bs.first_curve = 1;
+                d->bindings = {bx, bs};
+                if (i == 5) {
+                    anim::Event ev;
+                    ev.time = 0.25f;
+                    ev.function = "TriggerRollback";
+                    d->events.push_back(ev);
+                }
+                AnimationClip* cl = make_clip("ParClip", 1.0f, true, d);
+                anim::StateMachine sm;
+                sm.states = {state("Run", 0)};
+                auto* c = make_ctrl({cl}, {}, {sm}, {anim::Layer{}});
+                GameObject* r = make_go("par_root", nullptr);
+                GameObject* ch = make_go("ch", r->transform());
+                auto* x = new Animator();
+                x->speed = 0.7f + 0.05f * float(i);
+                r->add_component(x);
+                x->controller = c;
+                x->ensure_initialized();
+                gos.push_back(r);
+                gos.push_back(ch);
+                children.push_back(ch->transform());
+                anims.push_back(x);
+                ctrls.push_back(c);
+                clips.push_back(cl);
+            }
+
+            // On animator #5's event, mutate animator #10's speed: speculative work for #6..15 must roll back and replay.
+            static Animator* s_rollback_target = nullptr;
+            static int s_par_fired = 0;
+            s_rollback_target = anims[10];
+            s_par_fired = 0;
+            anim::set_event_observer_for_test([](GameObject*, const anim::Event& e) {
+                s_par_fired++;
+                if (e.function == "TriggerRollback" && s_rollback_target) s_rollback_target->speed = 3.0f;
+            });
+            step(20, 0.05f);
+            fired = s_par_fired;
+            s_rollback_target = nullptr;
+            anim::set_event_observer_for_test(on_event);
+
+            push_bytes(&fired, sizeof fired);
+            for (Transform* t : children) {
+                push_bytes(&t->local_position, sizeof t->local_position);
+                push_bytes(&t->local_scale, sizeof t->local_scale);
+            }
+            for (Animator* x : anims) retire_object(x);
+            for (GameObject* g : gos) retire_object(g);
+            for (RuntimeAnimatorController* c : ctrls) retire_object(c);
+            for (AnimationClip* cl : clips) retire_object(cl);
+            flush_graveyard();
+            return bytes;
+        };
+        const std::vector<uint8_t> ref = run_anim_batch(0);
+        const std::vector<uint8_t> par1 = run_anim_batch(1);
+        const std::vector<uint8_t> par4 = run_anim_batch(4);
+        jobs::configure_for_tests(-1);
+        expect(!ref.empty() && ref == par1 && ref == par4,
+               "parallel Animator update (1 and 4 workers, with mid-batch side-effect rollback) is bit-for-bit identical");
     }
 
     delete move;
