@@ -1091,6 +1091,72 @@ void on_terminate() {
     std::abort();
 }
 
+// Batch AOT shader pre-compiler mode: when ux0:data/radical-engine/compile-jobs.bin is present
+// (staged by tools/recovered/precompile_shaders.py via vita_emu.sh --probes --cg-jobs), compile
+// every listed Cg job with SceShaccCg into ux0:data/radical-engine/shader-cache/<key>.gxp and exit.
+bool run_cg_jobs_batch(const std::string& jobs_path) {
+    SceIoStat st;
+    if (sceIoGetstat(jobs_path.c_str(), &st) < 0) return false;
+    const double t0 = platform::now();
+    RLOG("host", "cg-jobs batch mode: reading %s (%lld bytes)", jobs_path.c_str(), (long long)st.st_size);
+    std::vector<uint8_t> raw;
+    {
+        std::FILE* f = std::fopen(jobs_path.c_str(), "rb");
+        if (!f) {
+            RERROR("host", "cg-jobs: cannot open %s", jobs_path.c_str());
+            RLOG("host", "RESULT FAIL");
+            return true;
+        }
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (sz > 0) {
+            raw.resize(size_t(sz));
+            if (std::fread(raw.data(), 1, size_t(sz), f) != size_t(sz)) raw.clear();
+        }
+        std::fclose(f);
+    }
+    std::vector<gfx::gxm::CgCompileJob> jobs;
+    std::string why;
+    if (!gfx::gxm::decode_cg_jobs(raw.data(), raw.size(), jobs, why)) {
+        RERROR("host", "cg-jobs: invalid bundle %s: %s", jobs_path.c_str(), why.c_str());
+        RLOG("host", "RESULT FAIL");
+        return true;
+    }
+    if (!gfx::gxm::compiler_available(&why)) {
+        RERROR("host", "cg-jobs: SceShaccCg unavailable: %s", why.c_str());
+        RLOG("host", "RESULT FAIL");
+        return true;
+    }
+    size_t compiled = 0, cached = 0, failed = 0;
+    for (size_t i = 0; i < jobs.size(); i++) {
+        const gfx::gxm::CgCompileJob& j = jobs[i];
+        const uint64_t key = gfx::gxm::cache_key(j.stage, j.source, j.defines);
+        if (key != j.key) {
+            RERROR("host", "cg-jobs [%u/%u] %s: key mismatch (job %016llx vs runtime %016llx)", unsigned(i + 1),
+                   unsigned(jobs.size()), j.label.c_str(), (unsigned long long)j.key, (unsigned long long)key);
+            failed++;
+            continue;
+        }
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(j.stage, j.source, j.defines, r)) {
+            RERROR("host", "cg-jobs [%u/%u] %016llx %s: compile failed: %s", unsigned(i + 1), unsigned(jobs.size()),
+                   (unsigned long long)key, j.label.c_str(), r.log.c_str());
+            failed++;
+            continue;
+        }
+        if (r.from_cache) cached++;
+        else compiled++;
+        if ((i + 1) % 50 == 0 || i + 1 == jobs.size())
+            RLOG("host", "cg-jobs: %u/%u done (%u compiled, %u cached, %u failed, %.1f s)", unsigned(i + 1),
+                 unsigned(jobs.size()), unsigned(compiled), unsigned(cached), unsigned(failed), platform::now() - t0);
+    }
+    RLOG("host", "cg-jobs finished in %.1f s: %u total (%u compiled, %u cached, %u failed)", platform::now() - t0,
+         unsigned(jobs.size()), unsigned(compiled), unsigned(cached), unsigned(failed));
+    RLOG("host", "RESULT %s", failed == 0 ? "PASS" : "FAIL");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1105,6 +1171,11 @@ int main() {
     RLOG("host", "printf check: %lld %llu %zu %s", (long long)-5, 12345678901ull, size_t(7), "ok");
     log_memory("start");
     gfx::gxm::set_cache_dir(kOut + "/shader-cache");
+    if (run_cg_jobs_batch(kOut + "/compile-jobs.bin")) {
+        log_close();
+        sceKernelExitProcess(0);
+        return 0;
+    }
 
     // The player's screen is the Vita's; the device comes up on first use.
     player::state.screen_width = 960;
