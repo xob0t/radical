@@ -176,36 +176,54 @@ std::vector<RenderTexture*> g_temporaries;
 
 // Property ids of the values the engine fills.
 struct Builtins {
+    enum Kind : uint8_t {
+        None = 0,
+        ObjectToWorld, WorldToObject, MatrixVP, MatrixV, MatrixInvV, MatrixP, MatrixMVP, MatrixMV,
+        WorldTransformParams, Time, SinTime, CosTime, DeltaTime, ProjectionParams, ScreenParams,
+        ZBufferParams, OrthoParams, CameraPos, CameraProjection, CameraInvProjection, ColorSpaceDouble,
+    };
     int32_t object_to_world, world_to_object, matrix_vp, matrix_v, matrix_inv_v, matrix_p, matrix_mvp, matrix_mv,
         world_transform_params, time, sin_time, cos_time, delta_time, projection_params, screen_params, zbuffer_params,
         ortho_params, camera_pos, camera_projection, camera_inv_projection, color_space_double, lod_fade, main_tex,
         glstate_mvp, glstate_mv;
+    std::vector<uint8_t> kinds;  // indexed by property_id for O(1) dispatch
     Builtins() {
-        object_to_world = property_id("unity_ObjectToWorld");
-        world_to_object = property_id("unity_WorldToObject");
-        matrix_vp = property_id("unity_MatrixVP");
-        matrix_v = property_id("unity_MatrixV");
-        matrix_inv_v = property_id("unity_MatrixInvV");
-        matrix_p = property_id("glstate_matrix_projection");
-        matrix_mvp = property_id("unity_MatrixMVP");
-        matrix_mv = property_id("unity_MatrixMV");
-        glstate_mvp = property_id("glstate_matrix_mvp");
-        glstate_mv = property_id("glstate_matrix_modelview0");
-        world_transform_params = property_id("unity_WorldTransformParams");
-        time = property_id("_Time");
-        sin_time = property_id("_SinTime");
-        cos_time = property_id("_CosTime");
-        delta_time = property_id("unity_DeltaTime");
-        projection_params = property_id("_ProjectionParams");
-        screen_params = property_id("_ScreenParams");
-        zbuffer_params = property_id("_ZBufferParams");
-        ortho_params = property_id("unity_OrthoParams");
-        camera_pos = property_id("_WorldSpaceCameraPos");
-        camera_projection = property_id("unity_CameraProjection");
-        camera_inv_projection = property_id("unity_CameraInvProjection");
-        color_space_double = property_id("unity_ColorSpaceDouble");
-        lod_fade = property_id("unity_LODFade");
-        main_tex = property_id("_MainTex");
+        auto reg = [&](const char* name, Kind k) -> int32_t {
+            int32_t id = property_id(name);
+            if (k != None && id >= 0) {
+                if (size_t(id) >= kinds.size()) kinds.resize(size_t(id) + 1, None);
+                kinds[size_t(id)] = k;
+            }
+            return id;
+        };
+        object_to_world = reg("unity_ObjectToWorld", ObjectToWorld);
+        world_to_object = reg("unity_WorldToObject", WorldToObject);
+        matrix_vp = reg("unity_MatrixVP", MatrixVP);
+        matrix_v = reg("unity_MatrixV", MatrixV);
+        matrix_inv_v = reg("unity_MatrixInvV", MatrixInvV);
+        matrix_p = reg("glstate_matrix_projection", MatrixP);
+        matrix_mvp = reg("unity_MatrixMVP", MatrixMVP);
+        matrix_mv = reg("unity_MatrixMV", MatrixMV);
+        glstate_mvp = reg("glstate_matrix_mvp", MatrixMVP);
+        glstate_mv = reg("glstate_matrix_modelview0", MatrixMV);
+        world_transform_params = reg("unity_WorldTransformParams", WorldTransformParams);
+        time = reg("_Time", Time);
+        sin_time = reg("_SinTime", SinTime);
+        cos_time = reg("_CosTime", CosTime);
+        delta_time = reg("unity_DeltaTime", DeltaTime);
+        projection_params = reg("_ProjectionParams", ProjectionParams);
+        screen_params = reg("_ScreenParams", ScreenParams);
+        zbuffer_params = reg("_ZBufferParams", ZBufferParams);
+        ortho_params = reg("unity_OrthoParams", OrthoParams);
+        camera_pos = reg("_WorldSpaceCameraPos", CameraPos);
+        camera_projection = reg("unity_CameraProjection", CameraProjection);
+        camera_inv_projection = reg("unity_CameraInvProjection", CameraInvProjection);
+        color_space_double = reg("unity_ColorSpaceDouble", ColorSpaceDouble);
+        lod_fade = reg("unity_LODFade", None);
+        main_tex = reg("_MainTex", None);
+    }
+    uint8_t kind_of(int32_t id) const {
+        return (id >= 0 && size_t(id) < kinds.size()) ? kinds[size_t(id)] : uint8_t(None);
     }
 };
 const Builtins& builtins() {
@@ -215,23 +233,35 @@ const Builtins& builtins() {
 
 // "_MainTex_ST" and friends: values derived from a texture property.
 struct Derived {
-    enum Kind { None, ST, TexelSize, HDR } kind = None;
+    enum Kind : uint8_t { None, ST, TexelSize, HDR } kind = None;
+    uint8_t resolved = 0;
     int32_t base = -1;
 };
 const Derived& derived(int32_t id) {
-    static std::unordered_map<int32_t, Derived> cache;
-    auto it = cache.find(id);
-    if (it != cache.end()) return it->second;
+    static std::vector<Derived> cache;
+    static const Derived kEmpty{};
+    if (id < 0) return kEmpty;
+    if (size_t(id) < cache.size() && cache[size_t(id)].resolved) return cache[size_t(id)];
+    if (size_t(id) >= cache.size()) cache.resize(size_t(id) + 1);
     Derived d;
+    d.resolved = 1;
     const std::string& n = property_name(id);
     auto ends = [&](const char* s) {
         size_t l = std::strlen(s);
         return n.size() > l && n.compare(n.size() - l, l, s) == 0;
     };
-    if (ends("_ST")) d = {Derived::ST, property_id(n.substr(0, n.size() - 3))};
-    else if (ends("_TexelSize")) d = {Derived::TexelSize, property_id(n.substr(0, n.size() - 10))};
-    else if (ends("_HDR")) d = {Derived::HDR, property_id(n.substr(0, n.size() - 4))};
-    return cache.emplace(id, d).first->second;
+    if (ends("_ST")) {
+        d.kind = Derived::ST;
+        d.base = property_id(n.substr(0, n.size() - 3));
+    } else if (ends("_TexelSize")) {
+        d.kind = Derived::TexelSize;
+        d.base = property_id(n.substr(0, n.size() - 10));
+    } else if (ends("_HDR")) {
+        d.kind = Derived::HDR;
+        d.base = property_id(n.substr(0, n.size() - 4));
+    }
+    cache[size_t(id)] = d;
+    return cache[size_t(id)];
 }
 
 // A texture pack's substitution for one draw (render/texture_pack.h): what the device gets for one
@@ -289,6 +319,8 @@ namespace {
 
 bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
     const Builtins& b = builtins();
+    const uint8_t kind = b.kind_of(id);
+    if (kind == Builtins::None) return false;
     auto mat = [&](const Matrix4& m) {
         std::memcpy(out, m.m, 64);
         return true;
@@ -300,45 +332,61 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
         out[3] = w;
         return true;
     };
-    float t = shader_time(), dt = player::state.delta_time;
-    float n = e.camera ? e.camera->near_clip : 0.3f, f = e.camera ? e.camera->far_clip : 1000.0f;
-    if (id == b.object_to_world) return mat(e.world);
-    if (id == b.world_to_object) return mat(e.world.inverse());
-    if (id == b.matrix_vp) return mat(e.vp);
-    if (id == b.matrix_v) return mat(e.view);
-    if (id == b.matrix_inv_v) return mat(e.view.inverse());
-    if (id == b.matrix_p) return mat(e.proj_gpu);
-    if (id == b.matrix_mvp || id == b.glstate_mvp) return mat(e.vp * e.world);
-    if (id == b.matrix_mv || id == b.glstate_mv) return mat(e.view * e.world);
-    if (id == b.camera_projection) return mat(e.proj_gl);
-    if (id == b.camera_inv_projection) return mat(e.proj_gl.inverse());
-    if (id == b.world_transform_params) return vec(0, 0, 0, 1);
-    if (id == b.time) return vec(t / 20, t, t * 2, t * 3);
-    if (id == b.sin_time) return vec(std::sin(t / 8), std::sin(t / 4), std::sin(t / 2), std::sin(t));
-    if (id == b.cos_time) return vec(std::cos(t / 8), std::cos(t / 4), std::cos(t / 2), std::cos(t));
-    if (id == b.delta_time) return vec(dt, dt > 0 ? 1 / dt : 0, dt, dt > 0 ? 1 / dt : 0);
-    if (id == b.projection_params) return vec(e.into_texture ? -1.0f : 1.0f, n, f, 1 / f);
-    if (id == b.screen_params) {
-        float w = float(e.target_w), h = float(e.target_h);
-        return vec(w, h, 1 + 1 / w, 1 + 1 / h);
+    switch (kind) {
+        case Builtins::ObjectToWorld: return mat(e.world);
+        case Builtins::WorldToObject: return mat(e.world.inverse());
+        case Builtins::MatrixVP: return mat(e.vp);
+        case Builtins::MatrixV: return mat(e.view);
+        case Builtins::MatrixInvV: return mat(e.view.inverse());
+        case Builtins::MatrixP: return mat(e.proj_gpu);
+        case Builtins::MatrixMVP: return mat(e.vp * e.world);
+        case Builtins::MatrixMV: return mat(e.view * e.world);
+        case Builtins::CameraProjection: return mat(e.proj_gl);
+        case Builtins::CameraInvProjection: return mat(e.proj_gl.inverse());
+        case Builtins::WorldTransformParams: return vec(0, 0, 0, 1);
+        case Builtins::Time: {
+            const float t = shader_time();
+            return vec(t / 20, t, t * 2, t * 3);
+        }
+        case Builtins::SinTime: {
+            const float t = shader_time();
+            return vec(std::sin(t / 8), std::sin(t / 4), std::sin(t / 2), std::sin(t));
+        }
+        case Builtins::CosTime: {
+            const float t = shader_time();
+            return vec(std::cos(t / 8), std::cos(t / 4), std::cos(t / 2), std::cos(t));
+        }
+        case Builtins::DeltaTime: {
+            const float dt = player::state.delta_time;
+            return vec(dt, dt > 0 ? 1 / dt : 0, dt, dt > 0 ? 1 / dt : 0);
+        }
+        case Builtins::ProjectionParams: {
+            const float n = e.camera ? e.camera->near_clip : 0.3f, f = e.camera ? e.camera->far_clip : 1000.0f;
+            return vec(e.into_texture ? -1.0f : 1.0f, n, f, 1 / f);
+        }
+        case Builtins::ScreenParams: {
+            const float w = float(e.target_w), h = float(e.target_h);
+            return vec(w, h, 1 + 1 / w, 1 + 1 / h);
+        }
+        case Builtins::ZBufferParams: {
+            const float n = e.camera ? e.camera->near_clip : 0.3f, f = e.camera ? e.camera->far_clip : 1000.0f;
+            const float x = -1 + f / n;  // reversed Z
+            return vec(x, 1, x / f, 1 / f);
+        }
+        case Builtins::OrthoParams: {
+            const float size = e.camera ? e.camera->orthographic_size : 1;
+            const float aspect = e.target_h ? float(e.target_w) / float(e.target_h) : 1;
+            return vec(size * aspect, size, 0, e.camera && e.camera->orthographic ? 1.0f : 0.0f);
+        }
+        case Builtins::CameraPos: {
+            Vector3 p{0, 0, 0};
+            if (e.camera && e.camera->game_object && e.camera->game_object->transform())
+                p = e.camera->game_object->transform()->position();
+            return vec(p.x, p.y, p.z, 1);
+        }
+        case Builtins::ColorSpaceDouble: return vec(2, 2, 2, 2);  // gamma colour space
+        default: return false;
     }
-    if (id == b.zbuffer_params) {
-        float x = -1 + f / n;  // reversed Z
-        return vec(x, 1, x / f, 1 / f);
-    }
-    if (id == b.ortho_params) {
-        float size = e.camera ? e.camera->orthographic_size : 1;
-        float aspect = e.target_h ? float(e.target_w) / float(e.target_h) : 1;
-        return vec(size * aspect, size, 0, e.camera && e.camera->orthographic ? 1.0f : 0.0f);
-    }
-    if (id == b.camera_pos) {
-        Vector3 p{0, 0, 0};
-        if (e.camera && e.camera->game_object && e.camera->game_object->transform())
-            p = e.camera->game_object->transform()->position();
-        return vec(p.x, p.y, p.z, 1);
-    }
-    if (id == b.color_space_double) return vec(2, 2, 2, 2);  // gamma colour space
-    return false;
 }
 
 Texture* texture_of(int32_t id, const Props& p) {
@@ -363,7 +411,8 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
             return;
         }
         if (pv->type() == PropValue::Type::Texture) return;
-        pv->copy_matrix(v);
+        if (cp.matrix || pv->type() == PropValue::Type::Matrix) pv->copy_matrix(v);
+        else pv->copy_vec4(v);
         have = true;
     } else {
         const Derived& d = derived(cp.prop);
@@ -404,7 +453,10 @@ uint8_t g_reserved_stencil_bits = 0;
 
 gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_texture) {
     gfx::PipelineState st;
-    auto u8 = [&](const StateValue& sv) { return uint8_t(std::lround(state_float(sv, p))); };
+    auto u8 = [&](const StateValue& sv) -> uint8_t {
+        const float f = state_float(sv, p);
+        return uint8_t(int(f + (f >= 0.0f ? 0.5f : -0.5f)));
+    };
     st.blend.src = u8(s.src);
     st.blend.dst = u8(s.dst);
     st.blend.src_alpha = u8(s.src_alpha);
@@ -1413,11 +1465,19 @@ int32_t camera_hdr_format(const Camera* cam) {
     return s.tier_hdr_mode == 2 ? fmt::B10G11R11_UFloatPack32 : fmt::R16G16B16A16_SFloat;
 }
 
-// The colour format a camera with image effects draws its scene into: its HDR format, else 8-bit RGBA.
-int32_t camera_effect_format(const Camera* cam) {
-    int32_t f = camera_hdr_format(cam);
-    return f != fmt::None ? f : fmt::R8G8B8A8_UNorm;
+// The colour format a camera with image effects draws its scene into: its HDR format on devices with HDR targets,
+// B10G11R11_UFloatPack32 when an HDR camera wants the no-alpha R11G11B10 tier on a device without HDR targets (so
+// RenderTexture::create_on backs it with RGBX8 and shaders sampling camera alpha read 1, matching D3D11), else 8-bit
+// RGBA.
+int32_t camera_effect_format(const Camera* cam, const gfx::Device* dev) {
+    if (!cam || !cam->allow_hdr) return fmt::R8G8B8A8_UNorm;
+    const assets::Settings& s = assets::settings();
+    if (!s.tier_use_hdr) return fmt::R8G8B8A8_UNorm;
+    if (s.tier_hdr_mode == 2) return fmt::B10G11R11_UFloatPack32;
+    return (dev && dev->hdr_targets()) ? fmt::R16G16B16A16_SFloat : fmt::R8G8B8A8_UNorm;
 }
+
+int32_t camera_effect_format(const Camera* cam) { return camera_effect_format(cam, device()); }
 
 namespace {
 // Whether a camera with a target texture and no image effects draws its scene into an HDR temporary and copies that
@@ -1695,26 +1755,65 @@ inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
 
 }  // namespace
 
+Matrix4 transform_local_matrix(const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = Matrix4::identity();
+        m.m[0] = s.x;
+        m.m[5] = s.y;
+        m.m[10] = s.z;
+        m.m[12] = p.x;
+        m.m[13] = p.y;
+        m.m[14] = p.z;
+        return m;
+    }
+    return Matrix4::trs(p, q, s);
+}
+
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = parent;
+        if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+            m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+            m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+            m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+        }
+        if (s.x != 1.0f) {
+            m.m[0] *= s.x;
+            m.m[1] *= s.x;
+            m.m[2] *= s.x;
+        }
+        if (s.y != 1.0f) {
+            m.m[4] *= s.y;
+            m.m[5] *= s.y;
+            m.m[6] *= s.y;
+        }
+        if (s.z != 1.0f) {
+            m.m[8] *= s.z;
+            m.m[9] *= s.z;
+            m.m[10] *= s.z;
+        }
+        return m;
+    }
+    return mul_affine(parent, Matrix4::trs(p, q, s));
+}
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
     Matrix4 m = Matrix4::identity();
     bool first = true;
     // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
     walk_ancestors_root_first(t, [&](const Transform* c) {
-        const Vector3 p = fast_local_position(c);
-        const Quaternion& q = c->local_rotation;
-        const Vector3& s = c->local_scale;
         if (first) {
-            m = Matrix4::trs(p, q, s);
+            m = transform_local_matrix(c);
             first = false;
-        } else if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
-            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
-                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
-                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
-                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
-            }
         } else {
-            m = mul_affine(m, Matrix4::trs(p, q, s));
+            m = compose_transform_local(m, c);
         }
     });
     return m;
@@ -2874,6 +2973,29 @@ bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pas
         if (!vs || !ps) return false;
         PairPrograms pp = pair_programs(*vs, *ps);
         if (!programs_allow_batching(pp.vs, pp.ps) || !programs_allow_cpu_transform(vs, ps)) return false;
+        ++drawn_passes;
+    }
+    return drawn_passes == 1;
+}
+
+bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords,
+                                       bool camera_pass_only) {
+    if (!batching_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
+        !mat->shader->data)
+        return false;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || subshader_disables_batching(*sub)) return false;
+    const std::vector<std::string>* kws = merge_keywords(mat->keywords, extra_keywords);
+    int drawn_passes = 0;
+    for (const ShaderPass& pass : sub->passes) {
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (pass.type != 0) return false;
+        const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
+        const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
+        if (!vs || !ps) return false;
+        PairPrograms pp = pair_programs(*vs, *ps);
+        if (!programs_allow_batching(pp.vs, pp.ps)) return false;
         ++drawn_passes;
     }
     return drawn_passes == 1;

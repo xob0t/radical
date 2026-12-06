@@ -299,8 +299,14 @@ size_t vita_free_heap_bytes() {
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
 void log_memory(const char* when) {
     SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
     fm.size = sizeof fm;
-    sceKernelGetFreeMemorySize(&fm);
+    size_t free_user = 0, free_cdram = 0, free_phycont = 0;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) {
+        free_user = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+        free_cdram = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
+        free_phycont = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_phycont));
+    }
     struct mallinfo mi = mallinfo();
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
@@ -308,8 +314,8 @@ void log_memory(const char* when) {
          "%s: C heap %.1f MiB used of %.1f MiB taken (of %u MiB); GC heap %.1f MiB; GXM CDRAM %.1f MiB used (peak "
          "%.1f), LPDDR %.1f MiB used (peak %.1f); kernel free: user %.1f MiB, CDRAM %.1f MiB, phycont %.1f MiB",
          when, mib(mi.uordblks), mib(mi.arena), _newlib_heap_size_user >> 20, gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
-         mib(g.cdram.used), mib(g.cdram.peak), mib(g.lpddr.used), mib(g.lpddr.peak), mib(fm.size_user),
-         mib(fm.size_cdram), mib(fm.size_phycont));
+         mib(g.cdram.used), mib(g.cdram.peak), mib(g.lpddr.used), mib(g.lpddr.peak), mib(double(free_user)),
+         mib(double(free_cdram)), mib(double(free_phycont)));
 }
 
 // GC collections, timed from Boehm's collection events. The runtime registers its own callback (dn2cpp_gc.cpp), so

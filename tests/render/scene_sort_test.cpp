@@ -31,6 +31,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
+#include "render/ui.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -941,6 +942,179 @@ int main() {
         make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 5);
         expect(render_and_sample(cam, rt, px) && is_green(px),
                "cross-type sortingOrder: ParticleSystemRenderer (order 5) draws over TrailRenderer (4)");
+    }
+
+    // 5i. CanvasRenderer dynamic batching: consecutive compatible renderers on a Canvas merge into one draw while
+    // preserving hierarchy draw order, child affine transforms, vertex color multiplication, and batch breaks.
+    {
+        auto make_canvas_quad = [](float x0, float x1, float y0, float y1, bool unorm8_color) {
+            auto* m = new render::Mesh();
+            const float pos[12] = {x0, y0, 0.0f, x0, y1, 0.0f, x1, y1, 0.0f, x1, y0, 0.0f};
+            m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+            if (unorm8_color) {
+                const uint8_t col[16] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                         255, 255, 255, 255, 255, 255, 255, 255};
+                m->set_channel(3, gfx::AttribFormat::UNorm8, 4, col, 4);
+            } else {
+                const float col[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                m->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(col), 4);
+            }
+            const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+            m->set_indices(0, 0, idx, 6, false, 0);
+            return m;
+        };
+        auto add_cr_child = [&](Transform* parent, Vector3 local_pos, render::Mesh* m, Color tint,
+                                render::Material* mat, render::Texture* tex = nullptr) {
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->set_parent(parent, false);
+            t->local_position = local_pos;
+            auto* cr = new render::CanvasRenderer();
+            go->add_component(cr);
+            cr->color = tint;
+            cr->set_mesh(m);
+            cr->ensure_data().materials.push_back(mat);
+            cr->ensure_data().texture = tex;
+            go->set_active_self(true);
+            return cr;
+        };
+
+        render::Mesh* m_half = make_canvas_quad(-2.5f, 2.5f, -5.0f, 5.0f, true);
+        render::Mesh* m_full = make_canvas_quad(-5.0f, 5.0f, -5.0f, 5.0f, false);
+        auto* tex_a = render::white_texture();
+        auto* tex_b = render::black_texture();
+
+        {
+            SceneScope sc;
+            auto* cgo = new GameObject();
+            auto* ct = new Transform();
+            cgo->add_component(ct);
+            ct->local_position = {0.0f, 0.0f, 5.0f};
+            auto* cv = new render::Canvas();
+            cv->render_mode = 2;  // WorldSpace
+            cgo->add_component(cv);
+            cgo->set_active_self(true);
+            sc.track(cgo);
+
+            // Child 1: left half [-5, 0] RED (UNorm8 vertex colors * cr->color).
+            add_cr_child(ct, {-2.5f, 0.0f, 0.0f}, m_half, kRed, mat_trans, tex_a);
+            // Child 2: right half [0, 5] GREEN (drawn before child 3).
+            add_cr_child(ct, {2.5f, 0.0f, 0.0f}, m_half, kGreen, mat_trans, tex_a);
+            // Child 3: right half [0, 5] BLUE (overwrites child 2 in hierarchy order).
+            add_cr_child(ct, {2.5f, 0.0f, 0.0f}, m_half, kBlue, mat_trans, tex_a);
+
+            const uint64_t draws_before = gfx::counters().draws;
+            const uint64_t batches_before = render::render_counters().batches;
+            const uint64_t batched_before = render::render_counters().batched_draws;
+            render::render_camera_scene(cam);
+            const bool ok = read_rt_px(rt, 16, 32, left) && read_rt_px(rt, 48, 32, right);
+            expect(ok && is_red(left) && is_blue(right),
+                   "Canvas batching: 3 batched children preserve affine transforms, colors and draw order");
+            expect(gfx::counters().draws - draws_before == 1,
+                   "Canvas batching: 3 compatible CanvasRenderers merge into 1 GPU draw");
+            expect(render::render_counters().batches - batches_before == 1 &&
+                       render::render_counters().batched_draws - batched_before == 3,
+                   "Canvas batching: render_counters tracks 1 batch of 3 draws");
+        }
+
+        {
+            SceneScope sc;
+            auto* cgo = new GameObject();
+            auto* ct = new Transform();
+            cgo->add_component(ct);
+            ct->local_position = {0.0f, 0.0f, 5.0f};
+            auto* cv = new render::Canvas();
+            cv->render_mode = 2;  // WorldSpace
+            cgo->add_component(cv);
+            cgo->set_active_self(true);
+            sc.track(cgo);
+
+            // Texture change on middle child forces batch split: 3 separate draws, 0 merged batches.
+            add_cr_child(ct, {-2.5f, 0.0f, 0.0f}, m_half, kRed, mat_trans, tex_a);
+            add_cr_child(ct, {0.0f, 0.0f, 0.0f}, m_full, kGreen, mat_trans, tex_b);
+            add_cr_child(ct, {2.5f, 0.0f, 0.0f}, m_half, kBlue, mat_trans, tex_a);
+
+            const uint64_t draws_before = gfx::counters().draws;
+            const uint64_t batches_before = render::render_counters().batches;
+            render::render_camera_scene(cam);
+            const bool ok = read_rt_px(rt, 16, 32, left) && read_rt_px(rt, 48, 32, right);
+            expect(ok && is_green(left) && is_blue(right),
+                   "Canvas batching: texture change splits batch and preserves hierarchy draw order");
+            expect(gfx::counters().draws - draws_before == 3 &&
+                       render::render_counters().batches - batches_before == 0,
+                   "Canvas batching: alternating textures emit 3 draws and 0 merged batches");
+        }
+
+        retire_object(m_half);
+        retire_object(m_full);
+        flush_graveyard();
+    }
+
+    // 5j. Fast unrotated TRS/affine compose and per-camera TransformMatrixCache (including >64-deep chains
+    //     and parent mutation between frames).
+    {
+        auto mat_near = [](const render::Matrix4& a, const render::Matrix4& b) {
+            for (int i = 0; i < 16; i++)
+                if (std::fabs(a.m[i] - b.m[i]) > 1e-4f) return false;
+            return true;
+        };
+        SceneScope sc;
+        auto* root_go = new GameObject();
+        auto* root_t = new Transform();
+        root_go->add_component(root_t);
+        root_t->local_position = {1.5f, -2.0f, 3.0f};
+        root_t->local_scale = {-2.0f, 0.5f, 3.0f};  // non-uniform + negative scale, identity rotation
+        sc.track(root_go);
+
+        auto* mid_go = new GameObject();
+        auto* mid_t = new Transform();
+        mid_go->add_component(mid_t);
+        mid_t->set_parent(root_t, false);
+        mid_t->local_position = {4.0f, 2.0f, -1.0f};
+        mid_t->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg Z
+        mid_t->local_scale = {1.0f, -1.5f, 2.0f};
+
+        auto* leaf_go = new GameObject();
+        auto* leaf_t = new Transform();
+        leaf_go->add_component(leaf_t);
+        leaf_t->set_parent(mid_t, false);
+        leaf_t->local_position = {0.5f, 1.0f, 0.25f};
+        leaf_t->local_scale = {2.0f, 3.0f, -1.0f};
+
+        const render::Matrix4 ref_root =
+            render::Matrix4::trs(root_t->local_position, root_t->local_rotation, root_t->local_scale);
+        const render::Matrix4 ref_mid =
+            ref_root * render::Matrix4::trs(mid_t->local_position, mid_t->local_rotation, mid_t->local_scale);
+        const render::Matrix4 ref_leaf =
+            ref_mid * render::Matrix4::trs(leaf_t->local_position, leaf_t->local_rotation, leaf_t->local_scale);
+        expect(mat_near(render::transform_local_to_world(root_t), ref_root) &&
+                   mat_near(render::transform_local_to_world(mid_t), ref_mid) &&
+                   mat_near(render::transform_local_to_world(leaf_t), ref_leaf),
+               "fast unrotated TRS/affine compose matches full Matrix4::trs across negative/non-uniform/rotated chain");
+
+        // Deep hierarchy (>64 levels) exercises TransformMatrixCache's heap-spill ancestor walk and per-camera reset.
+        auto* deep_root = new GameObject();
+        auto* cur_t = new Transform();
+        deep_root->add_component(cur_t);
+        deep_root->set_active_self(true);
+        sc.track(deep_root);
+        for (int depth = 0; depth < 70; depth++) {
+            auto* child = new GameObject();
+            auto* ct = new Transform();
+            child->add_component(ct);
+            ct->set_parent(cur_t, false);
+            ct->local_position = {depth == 0 ? -2.5f : 0.0f, 0.0f, 0.0f};
+            child->set_active_self(true);
+            cur_t = ct;
+        }
+        make_sprite_go(sc, half_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, cur_t);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "TransformMatrixCache (>64 deep chain): sprite draws on left half");
+        // Mutating an ancestor between renders must invalidate cache immediately.
+        deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f};
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right),
+               "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
     }
 
     // Clean up persistent test objects.

@@ -120,12 +120,22 @@ void test_prewarm_respects_backend_and_limit() {
     expect(limited.prewarm(64 * 1024 * 1024) == 32 * 1024 * 1024, "prewarm respects explicit test limit");
 }
 
+void test_clamp_kernel_free_bytes() {
+    expect(clamp_kernel_free_bytes(0u) == 0, "clamp 0 -> 0");
+    expect(clamp_kernel_free_bytes(51u * 1024u * 1024u) == 51u * 1024u * 1024u, "clamp 51 MiB unchanged");
+    expect(clamp_kernel_free_bytes(0xFFF00000u) == 0, "clamp -1 MiB (4095 MiB wrapped) -> 0");
+    expect(clamp_kernel_free_bytes(0xFFFFFFFFu) == 0, "clamp -1 -> 0");
+    expect(clamp_kernel_free_bytes(0x80000000u) == 0, "clamp INT32_MIN -> 0");
+    expect(clamp_kernel_free_bytes(0x7FFFFFFFu) == 0x7FFFFFFFu, "clamp INT32_MAX unchanged");
+}
+
 }  // namespace
 
 int main() {
     test_prewarm_and_zero_midframe_blocks();
     test_prewarm_reclaimable_for_dedicated_alloc();
     test_prewarm_respects_backend_and_limit();
+    test_clamp_kernel_free_bytes();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

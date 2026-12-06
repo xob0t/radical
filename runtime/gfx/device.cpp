@@ -12,7 +12,8 @@ size_t format_bytes(Format f) {
         case Format::R8: case Format::A8: return 1;
         case Format::RG8: case Format::R16F: case Format::D16: case Format::RGBA4: return 2;
         case Format::RGBA8: case Format::RGBA8_SRGB: case Format::BGRA8: case Format::BGRA8_SRGB:
-        case Format::RG16F: case Format::R32F: case Format::D24S8: case Format::D32F: case Format::RG11B10F: return 4;
+        case Format::RGBX8: case Format::RG16F: case Format::R32F: case Format::D24S8: case Format::D32F:
+        case Format::RG11B10F: return 4;
         case Format::RGBA16F: case Format::RG32F: case Format::D32FS8: return 8;
         case Format::RGBA32F: return 16;
         case Format::BC1: case Format::BC4: return 8;

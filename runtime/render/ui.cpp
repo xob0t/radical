@@ -256,10 +256,191 @@ const UIPropIds& ui_props() {
     return p;
 }
 
+inline Matrix4 mul_affine_ui(const Matrix4& a, const Matrix4& b) {
+    Matrix4 o;
+    const float* am = a.m;
+    const float* bm = b.m;
+    for (int col = 0; col < 3; col++) {
+        const float b0 = bm[col * 4 + 0], b1 = bm[col * 4 + 1], b2 = bm[col * 4 + 2];
+        o.m[col * 4 + 0] = am[0] * b0 + am[4] * b1 + am[8] * b2;
+        o.m[col * 4 + 1] = am[1] * b0 + am[5] * b1 + am[9] * b2;
+        o.m[col * 4 + 2] = am[2] * b0 + am[6] * b1 + am[10] * b2;
+        o.m[col * 4 + 3] = 0.0f;
+    }
+    const float t0 = bm[12], t1 = bm[13], t2 = bm[14];
+    o.m[12] = am[0] * t0 + am[4] * t1 + am[8] * t2 + am[12];
+    o.m[13] = am[1] * t0 + am[5] * t1 + am[9] * t2 + am[13];
+    o.m[14] = am[2] * t0 + am[6] * t1 + am[10] * t2 + am[14];
+    o.m[15] = 1.0f;
+    return o;
+}
+
+inline Matrix4 compose_local_affine(const Matrix4& m, const Transform* c) {
+    const Vector3 p = c->class_id == ClassID::Transform ? c->local_position : c->effective_local_position();
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
+        if (p.x == 0.0f && p.y == 0.0f && p.z == 0.0f) return m;
+        Matrix4 o = m;
+        o.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+        o.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+        o.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+        return o;
+    }
+    return mul_affine_ui(m, Matrix4::trs(p, q, s));
+}
+
+void write_multiplied_colors(const CanvasMesh::Channel* col_ch, int32_t vc, const Color& tint, float eff_a,
+                             float* out) {
+    if (!col_ch || col_ch->dim < 3 || col_ch->data.empty()) {
+        for (int32_t i = 0; i < vc; i++) {
+            out[0] = tint.r;
+            out[1] = tint.g;
+            out[2] = tint.b;
+            out[3] = eff_a;
+            out += 4;
+        }
+        return;
+    }
+    if (col_ch->format == gfx::AttribFormat::UNorm8 && col_ch->dim == 4 && size_t(vc) * 4 <= col_ch->data.size()) {
+        const float sr = tint.r * (1.0f / 255.0f);
+        const float sg = tint.g * (1.0f / 255.0f);
+        const float sb = tint.b * (1.0f / 255.0f);
+        const float sa = eff_a * (1.0f / 255.0f);
+        const uint8_t* p = col_ch->data.data();
+        for (int32_t i = 0; i < vc; i++, p += 4, out += 4) {
+            out[0] = float(p[0]) * sr;
+            out[1] = float(p[1]) * sg;
+            out[2] = float(p[2]) * sb;
+            out[3] = float(p[3]) * sa;
+        }
+        return;
+    }
+    if (col_ch->format == gfx::AttribFormat::Float32 && col_ch->dim == 4 && size_t(vc) * 16 <= col_ch->data.size()) {
+        const auto* p = reinterpret_cast<const float*>(col_ch->data.data());
+        for (int32_t i = 0; i < vc; i++, p += 4, out += 4) {
+            out[0] = p[0] * tint.r;
+            out[1] = p[1] * tint.g;
+            out[2] = p[2] * tint.b;
+            out[3] = p[3] * eff_a;
+        }
+        return;
+    }
+    for (int32_t i = 0; i < vc; i++, out += 4) {
+        float c[4];
+        read_color(col_ch, i, c);
+        out[0] = c[0] * tint.r;
+        out[1] = c[1] * tint.g;
+        out[2] = c[2] * tint.b;
+        out[3] = c[3] * eff_a;
+    }
+}
+
+struct CanvasBatchExtra {
+    uint8_t ch = 0;
+    gfx::AttribFormat format = gfx::AttribFormat::Float32;
+    uint8_t dim = 0;
+    uint32_t stride = 0;
+    std::vector<uint8_t> bytes;
+};
+
+struct CanvasBatch {
+    Material* mat = nullptr;
+    Texture* main_tex = nullptr;
+    Texture* alpha_tex = nullptr;
+    bool has_rect_clipping = false;
+    Rect clip_rect{};
+    Vector2 clip_softness{};
+    bool is_alpha8 = false;
+    std::vector<float> pos;
+    std::vector<float> col;
+    std::vector<CanvasBatchExtra> extras;
+    size_t extra_count = 0;
+    std::vector<uint16_t> indices;
+    uint32_t vertex_count = 0;
+    uint32_t item_count = 0;
+
+    void clear_data() {
+        mat = nullptr;
+        main_tex = nullptr;
+        alpha_tex = nullptr;
+        pos.clear();
+        col.clear();
+        for (size_t i = 0; i < extra_count; i++) extras[i].bytes.clear();
+        extra_count = 0;
+        indices.clear();
+        vertex_count = 0;
+        item_count = 0;
+    }
+};
+
+void flush_canvas_batch(CanvasBatch& batch, const Matrix4& canvas_to_world) {
+    if (batch.vertex_count == 0 || batch.indices.empty() || !batch.mat || batch.mat->is_destroyed()) {
+        batch.clear_data();
+        return;
+    }
+    const UIPropIds& up = ui_props();
+    static PropertySheet overrides;
+    overrides.clear();
+    if (batch.main_tex && !batch.main_tex->is_destroyed()) overrides.set_texture(up.main_tex, batch.main_tex);
+    if (batch.alpha_tex && !batch.alpha_tex->is_destroyed()) overrides.set_texture(up.alpha_tex, batch.alpha_tex);
+
+    static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
+    const std::vector<std::string>* extra_kw = nullptr;
+    if (batch.has_rect_clipping) {
+        const float rect4[4] = {batch.clip_rect.x, batch.clip_rect.y, batch.clip_rect.x + batch.clip_rect.width,
+                                batch.clip_rect.y + batch.clip_rect.height};
+        overrides.set_vector(up.clip_rect, rect4);
+        overrides.set_float(up.ui_soft_x, batch.clip_softness.x);
+        overrides.set_float(up.ui_soft_y, batch.clip_softness.y);
+        extra_kw = &kClipRectKeyword;
+    } else {
+        const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
+        overrides.set_vector(up.clip_rect, huge);
+        overrides.set_float(up.ui_soft_x, 0.0f);
+        overrides.set_float(up.ui_soft_y, 0.0f);
+    }
+    const float add[4] = {batch.is_alpha8 ? 1.0f : 0.0f, batch.is_alpha8 ? 1.0f : 0.0f,
+                          batch.is_alpha8 ? 1.0f : 0.0f, 0.0f};
+    overrides.set_vector(up.tex_sample_add, add);
+
+    TransientStream streams[Mesh::kChannels];
+    int sc = 0;
+    streams[sc++] = {{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0}, batch.pos.data(), 12,
+                     batch.vertex_count};
+    streams[sc++] = {{gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 0}, batch.col.data(), 16,
+                     batch.vertex_count};
+    for (size_t i = 0; i < batch.extra_count && sc < Mesh::kChannels; i++) {
+        const CanvasBatchExtra& ex = batch.extras[i];
+        uint8_t idx = 0;
+        gfx::Semantic sem = mesh_channel_semantic(ex.ch, idx);
+        streams[sc++] = {{sem, idx, ex.format, ex.dim, 0, 0}, ex.bytes.data(), ex.stride, batch.vertex_count};
+    }
+
+    TransientDraw td;
+    td.material = batch.mat;
+    td.override_props = &overrides;
+    td.extra_keywords = extra_kw;
+    td.world = canvas_to_world;
+    td.streams = streams;
+    td.stream_count = sc;
+    td.indices = batch.indices.data();
+    td.index_count = uint32_t(batch.indices.size());
+    td.index32 = false;
+    td.topology = gfx::Topology::Triangles;
+    td.camera_pass_only = false;
+    submit_transient_draw(td);
+    if (batch.item_count > 1) {
+        render_counters().batches++;
+        render_counters().batched_draws += batch.item_count;
+    }
+    batch.clear_data();
+}
+
 // Returns true if at least one submesh reached the device. A UI.Mask's pop pass (stencil decrement) must run only
 // when its push pass drew, or the stencil reference of every later masked draw is off by one.
 bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Matrix4& canvas_to_world,
-                          float inherited_alpha, bool pop_pass) {
+                          float inherited_alpha, bool pop_pass, CanvasBatch* batch) {
     if (!cr || cr->is_destroyed() || cr->cull) return false;
     const CanvasRenderer::Data* d = cr->data();
     if (!d || d->mesh_data.empty()) return false;
@@ -273,7 +454,127 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     if (!pos_ch || pos_ch->format != gfx::AttribFormat::Float32 || pos_ch->dim < 2) return false;
     const int32_t vc = d->mesh_data.vertex_count;
     const size_t pos_elem = size_t(pos_ch->dim) * 4;
-    if (size_t(vc) * pos_elem > pos_ch->data.size()) return false;
+    if (vc <= 0 || size_t(vc) * pos_elem > pos_ch->data.size()) return false;
+
+    const UIPropIds& up = ui_props();
+    static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
+    const std::vector<std::string>* extra_kw = cr->has_rect_clipping ? &kClipRectKeyword : nullptr;
+    Texture* bound_main = (d->texture && !d->texture->is_destroyed()) ? d->texture : nullptr;
+    Texture* bound_alpha = (d->alpha_texture && !d->alpha_texture->is_destroyed()) ? d->alpha_texture : nullptr;
+
+    // Fast path: merge consecutive single-submesh triangle CanvasRenderers that share material/textures/clip/layout.
+    if (batch && !pop_pass && !cr->has_pop_instruction && d->secondary_textures.empty() &&
+        d->mesh_data.submeshes.size() == 1) {
+        const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+        Material* mat = mats[0];
+        if (sm.index_count > 0 && !sm.index32 && sm.topology == 0 && sm.data.size() >= size_t(sm.index_count) * 2 &&
+            vc <= 65535 && mat && !mat->is_destroyed() &&
+            ((batch->vertex_count > 0 && batch->mat == mat && batch->has_rect_clipping == cr->has_rect_clipping) ||
+             material_allows_geometry_batching(mat, extra_kw, false))) {
+            Texture* eff_tex = bound_main;
+            if (!eff_tex) {
+                if (const PropValue* pv = mat->props.find(up.main_tex))
+                    if (Texture* t = pv->texture(); t && !t->is_destroyed()) eff_tex = t;
+            }
+            bool is_alpha8 = false;
+            if (eff_tex && eff_tex->class_id == ClassID::Texture2D)
+                is_alpha8 = (static_cast<Texture2D*>(eff_tex)->texture_format == fmt::tex::Alpha8);
+
+            // Gather valid extra channels (excluding 0=pos, 3=color).
+            const CanvasMesh::Channel* ex_chs[Mesh::kChannels];
+            uint32_t ex_strides[Mesh::kChannels];
+            int ex_n = 0;
+            for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
+                if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n + 2 >= Mesh::kChannels) continue;
+                uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
+                if (size_t(vc) * stride > c.data.size()) continue;
+                ex_chs[ex_n] = &c;
+                ex_strides[ex_n] = stride;
+                ex_n++;
+            }
+
+            bool same = batch->vertex_count > 0 && batch->vertex_count + uint32_t(vc) <= 65535 &&
+                        batch->mat == mat && batch->main_tex == bound_main && batch->alpha_tex == bound_alpha &&
+                        batch->has_rect_clipping == cr->has_rect_clipping && batch->is_alpha8 == is_alpha8 &&
+                        int(batch->extra_count) == ex_n;
+            if (same && cr->has_rect_clipping) {
+                same = std::memcmp(&batch->clip_rect, &d->clip_rect, sizeof(Rect)) == 0 &&
+                       std::memcmp(&batch->clip_softness, &d->clipping_softness, sizeof(Vector2)) == 0;
+            }
+            if (same) {
+                for (int i = 0; i < ex_n; i++) {
+                    if (batch->extras[size_t(i)].ch != ex_chs[i]->ch ||
+                        batch->extras[size_t(i)].format != ex_chs[i]->format ||
+                        batch->extras[size_t(i)].dim != ex_chs[i]->dim) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (!same) {
+                if (batch->vertex_count > 0) flush_canvas_batch(*batch, canvas_to_world);
+                batch->mat = mat;
+                batch->main_tex = bound_main;
+                batch->alpha_tex = bound_alpha;
+                batch->has_rect_clipping = cr->has_rect_clipping;
+                batch->clip_rect = d->clip_rect;
+                batch->clip_softness = d->clipping_softness;
+                batch->is_alpha8 = is_alpha8;
+                if (batch->extras.size() < size_t(ex_n)) batch->extras.resize(size_t(ex_n));
+                batch->extra_count = size_t(ex_n);
+                for (int i = 0; i < ex_n; i++) {
+                    batch->extras[size_t(i)].ch = ex_chs[i]->ch;
+                    batch->extras[size_t(i)].format = ex_chs[i]->format;
+                    batch->extras[size_t(i)].dim = ex_chs[i]->dim;
+                    batch->extras[size_t(i)].stride = ex_strides[i];
+                    batch->extras[size_t(i)].bytes.clear();
+                }
+            }
+
+            const uint32_t base_v = batch->vertex_count;
+            const size_t pos_off = batch->pos.size();
+            batch->pos.resize(pos_off + size_t(vc) * 3);
+            float* pout = batch->pos.data() + pos_off;
+            const uint8_t* psrc = pos_ch->data.data();
+            const bool has_z = pos_ch->dim >= 3;
+            for (int32_t i = 0; i < vc; i++, psrc += pos_elem, pout += 3) {
+                const auto* fp = reinterpret_cast<const float*>(psrc);
+                const Vector3 cp = to_canvas.point(Vector3{fp[0], fp[1], has_z ? fp[2] : 0.0f});
+                pout[0] = cp.x;
+                pout[1] = cp.y;
+                pout[2] = cp.z;
+            }
+
+            const size_t col_off = batch->col.size();
+            batch->col.resize(col_off + size_t(vc) * 4);
+            write_multiplied_colors(d->mesh_data.find_channel(3), vc, cr->color, eff_a, batch->col.data() + col_off);
+
+            for (int i = 0; i < ex_n; i++) {
+                auto& dst = batch->extras[size_t(i)].bytes;
+                const size_t nbytes = size_t(vc) * ex_strides[i];
+                const size_t off = dst.size();
+                dst.resize(off + nbytes);
+                std::memcpy(dst.data() + off, ex_chs[i]->data.data(), nbytes);
+            }
+
+            const size_t idx_off = batch->indices.size();
+            const size_t ic = sm.index_count;
+            batch->indices.resize(idx_off + ic);
+            const auto* isrc = reinterpret_cast<const uint16_t*>(sm.data.data());
+            uint16_t* idst = batch->indices.data() + idx_off;
+            if (base_v == 0) {
+                std::memcpy(idst, isrc, ic * 2);
+            } else {
+                const uint16_t bv = uint16_t(base_v);
+                for (size_t i = 0; i < ic; i++) idst[i] = uint16_t(isrc[i] + bv);
+            }
+            batch->vertex_count += uint32_t(vc);
+            batch->item_count++;
+            return true;
+        }
+    }
+
+    if (batch && batch->vertex_count > 0) flush_canvas_batch(*batch, canvas_to_world);
 
     // Transform positions into root Canvas local space so _ClipRect and TMP scale match Unity.
     static std::vector<float> xform_pos;
@@ -281,24 +582,17 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     xform_pos.resize(size_t(vc) * 3);
     mul_col.resize(size_t(vc) * 4);
 
-    for (int32_t i = 0; i < vc; i++) {
-        const float* src = reinterpret_cast<const float*>(pos_ch->data.data() + size_t(i) * pos_elem);
-        Vector3 p{src[0], src[1], pos_ch->dim >= 3 ? src[2] : 0.0f};
-        Vector3 cp = to_canvas.point(p);
+    const uint8_t* psrc = pos_ch->data.data();
+    const bool has_z = pos_ch->dim >= 3;
+    for (int32_t i = 0; i < vc; i++, psrc += pos_elem) {
+        const auto* src = reinterpret_cast<const float*>(psrc);
+        Vector3 cp = to_canvas.point(Vector3{src[0], src[1], has_z ? src[2] : 0.0f});
         xform_pos[size_t(i) * 3 + 0] = cp.x;
         xform_pos[size_t(i) * 3 + 1] = cp.y;
         xform_pos[size_t(i) * 3 + 2] = cp.z;
     }
 
-    const CanvasMesh::Channel* col_ch = d->mesh_data.find_channel(3);
-    for (int32_t i = 0; i < vc; i++) {
-        float c[4];
-        read_color(col_ch, i, c);
-        mul_col[size_t(i) * 4 + 0] = c[0] * cr->color.r;
-        mul_col[size_t(i) * 4 + 1] = c[1] * cr->color.g;
-        mul_col[size_t(i) * 4 + 2] = c[2] * cr->color.b;
-        mul_col[size_t(i) * 4 + 3] = c[3] * eff_a;
-    }
+    write_multiplied_colors(d->mesh_data.find_channel(3), vc, cr->color, eff_a, mul_col.data());
 
     TransientStream streams[Mesh::kChannels];
     int sc = 0;
@@ -314,25 +608,20 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         streams[sc++] = {{sem, idx, c.format, c.dim, 0, 0}, c.data.data(), stride, uint32_t(vc)};
     }
 
-    const UIPropIds& up = ui_props();
     // Scratch reused across draws (submit_transient_draw consumes it synchronously).
     static PropertySheet overrides;
     overrides.clear();
-    Texture* bound_main = (d->texture && !d->texture->is_destroyed()) ? d->texture : nullptr;
     if (bound_main) overrides.set_texture(up.main_tex, bound_main);
-    if (d->alpha_texture && !d->alpha_texture->is_destroyed()) overrides.set_texture(up.alpha_tex, d->alpha_texture);
+    if (bound_alpha) overrides.set_texture(up.alpha_tex, bound_alpha);
     for (const auto& st : d->secondary_textures)
         if (st.texture && !st.texture->is_destroyed()) overrides.set_texture(property_id(st.name), st.texture);
 
-    static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
-    const std::vector<std::string>* extra_kw = nullptr;
     if (cr->has_rect_clipping) {
         const float rect4[4] = {d->clip_rect.x, d->clip_rect.y, d->clip_rect.x + d->clip_rect.width,
                                 d->clip_rect.y + d->clip_rect.height};
         overrides.set_vector(up.clip_rect, rect4);
         overrides.set_float(up.ui_soft_x, d->clipping_softness.x);
         overrides.set_float(up.ui_soft_y, d->clipping_softness.y);
-        extra_kw = &kClipRectKeyword;
     } else {
         const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
         overrides.set_vector(up.clip_rect, huge);
@@ -354,36 +643,36 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
                 if (Texture* t = pv->texture(); t && !t->is_destroyed()) eff_tex = t;
         }
         bool is_alpha8 = false;
-        if (auto* t2d = dynamic_cast<Texture2D*>(eff_tex))
-            is_alpha8 = (t2d->texture_format == fmt::tex::Alpha8);
+        if (eff_tex && eff_tex->class_id == ClassID::Texture2D)
+            is_alpha8 = (static_cast<Texture2D*>(eff_tex)->texture_format == fmt::tex::Alpha8);
         const float add[4] = {is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, 0.0f};
         overrides.set_vector(up.tex_sample_add, add);
 
-        TransientDraw d;
-        d.material = mat;
-        d.override_props = &overrides;
-        d.extra_keywords = extra_kw;
-        d.world = canvas_to_world;
-        d.streams = streams;
-        d.stream_count = sc;
-        d.indices = sm.data.data();
-        d.index_count = sm.index_count;
-        d.index32 = sm.index32;
+        TransientDraw td;
+        td.material = mat;
+        td.override_props = &overrides;
+        td.extra_keywords = extra_kw;
+        td.world = canvas_to_world;
+        td.streams = streams;
+        td.stream_count = sc;
+        td.indices = sm.data.data();
+        td.index_count = sm.index_count;
+        td.index32 = sm.index32;
         switch (sm.topology) {
-            case 3: d.topology = gfx::Topology::Lines; break;
-            case 4: d.topology = gfx::Topology::LineStrip; break;
-            case 5: d.topology = gfx::Topology::Points; break;
-            default: d.topology = gfx::Topology::Triangles; break;
+            case 3: td.topology = gfx::Topology::Lines; break;
+            case 4: td.topology = gfx::Topology::LineStrip; break;
+            case 5: td.topology = gfx::Topology::Points; break;
+            default: td.topology = gfx::Topology::Triangles; break;
         }
-        d.camera_pass_only = false;  // UI/Default and TMP passes have no LightMode tag or use pass 0
-        drew |= submit_transient_draw(d);
+        td.camera_pass_only = false;  // UI/Default and TMP passes have no LightMode tag or use pass 0
+        drew |= submit_transient_draw(td);
     }
     return drew;
 }
 
 void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
-                      const Matrix4& world_to_canvas, float parent_alpha, bool is_root_node,
-                      int32_t& depth_counter) {
+                      const Matrix4& node_to_canvas, float parent_alpha, bool is_root_node,
+                      int32_t& depth_counter, CanvasBatch& batch) {
     if (!go || go->is_destroyed() || !go->active_self()) return;
 
     // Check for nested Canvas on non-root nodes.
@@ -413,27 +702,27 @@ void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
     }
 
     Transform* t = go->transform();
-    Matrix4 to_canvas = Matrix4::identity();
     bool pushed = false;
     if (cr && t) {
         cr->relative_depth = depth_counter;
         cr->absolute_depth = depth_counter++;
-        to_canvas = world_to_canvas * transform_local_to_world(t);
-        pushed = draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, false);
+        pushed = draw_canvas_renderer(cr, node_to_canvas, canvas_to_world, local_alpha, false, &batch);
     }
 
     if (t) {
         for (Transform* ch : t->children) {
-            if (ch && !ch->is_destroyed() && ch->game_object)
-                walk_canvas_node(ch->game_object, drawing_canvas, canvas_to_world, world_to_canvas, local_alpha, false,
-                                 depth_counter);
+            if (ch && !ch->is_destroyed() && ch->game_object && ch->game_object->active_self()) {
+                const Matrix4 child_to_canvas = compose_local_affine(node_to_canvas, ch);
+                walk_canvas_node(ch->game_object, drawing_canvas, canvas_to_world, child_to_canvas, local_alpha, false,
+                                 depth_counter, batch);
+            }
         }
     }
 
     // Pop instruction (UnityEngine.UI.Mask clears stencil after drawing masked children), only if the push drew:
     // a culled Mask graphic (cullTransparentMesh with alpha 0, a destroyed material) never incremented the stencil.
     if (pushed && cr->has_pop_instruction && cr->data() && !cr->data()->pop_materials.empty()) {
-        draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, true);
+        draw_canvas_renderer(cr, node_to_canvas, canvas_to_world, local_alpha, true, &batch);
     }
 }
 
@@ -943,14 +1232,32 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
     global_properties().set_float(ui_props().gui_ztest, is_overlay ? 8.0f : 4.0f);
 
     Matrix4 canvas_to_world = transform_local_to_world(root_t);
-    Matrix4 world_to_canvas = canvas_to_world.inverse();
+    Matrix4 start_to_canvas = Matrix4::identity();
+    if (canvas != root) {
+        Transform* canvas_t = canvas->game_object ? canvas->game_object->transform() : nullptr;
+        if (canvas_t) start_to_canvas = canvas_to_world.inverse() * transform_local_to_world(canvas_t);
+    }
     float parent_alpha = 1.0f;
     if (canvas->game_object->transform() && canvas->game_object->transform()->parent &&
         canvas->game_object->transform()->parent->game_object) {
         parent_alpha = compute_inherited_alpha(canvas->game_object->transform()->parent->game_object);
     }
+    static CanvasBatch shared_batch;
+    static bool batch_busy = false;
+    CanvasBatch own_batch;
+    const bool use_shared = !batch_busy;
+    CanvasBatch& batch = use_shared ? shared_batch : own_batch;
+    struct Release {
+        bool active;
+        ~Release() {
+            if (active) batch_busy = false;
+        }
+    } release{use_shared};
+    batch_busy = true;
+    batch.clear_data();
     int32_t depth = 0;
-    walk_canvas_node(canvas->game_object, canvas, canvas_to_world, world_to_canvas, parent_alpha, true, depth);
+    walk_canvas_node(canvas->game_object, canvas, canvas_to_world, start_to_canvas, parent_alpha, true, depth, batch);
+    flush_canvas_batch(batch, canvas_to_world);
 }
 
 void render_overlay_canvases() {

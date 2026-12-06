@@ -656,6 +656,8 @@ int main() {
         c.inherit_velocity.ensure().curve = MinMaxCurve(1.0f);
         play(ps);
         const float dt = 1.0f / 30.0f;
+        update(dt, dt, 0.03f);  // first update establishes baseline position at {0, 0, 0}
+        clear(ps);
         for (int i = 1; i <= 10; i++) {
             ps->game_object->transform()->local_position = {float(i), 0, 0};
             update(dt, dt, 0.03f);
@@ -665,8 +667,136 @@ int main() {
             lo = std::fmin(lo, p.velocity.x);
             hi = std::fmax(hi, p.velocity.x);
         }
-        expect(std::fabs(lo - 30) < 1 && std::fabs(hi - 30) < 1, "inherited velocity over sub-stepped frames");
+        expect(!ps->particles.empty() && std::fabs(lo - 30) < 1 && std::fabs(hi - 30) < 1,
+               "inherited velocity over sub-stepped frames");
         stop(ps, 0);
+    }
+    {
+        // Pooled Play-On-Awake reactivation: SetActive(true) at the previous pooled position, then
+        // transform.position = newPos before the first ParticleSystem update (as Unity object pools do).
+        // Burst at t=0 must spawn at newPos (not the old pooled position), with zero phantom distance
+        // emission or inherited velocity — at both 50 fps (1 step) and 18 fps (2 sub-steps).
+        GameObject* go = make_go("pooled-burst", {2, 0, 0});
+        go->set_active_self(false);
+        auto* ps = new ParticleSystem();
+        go->add_component(ps);
+        SystemConfig& c = ps->edit();
+        c.main.play_on_awake = true;
+        c.main.looping = false;
+        c.main.duration = 0.5f;
+        c.main.start_lifetime = MinMaxCurve(0.5f);
+        c.main.start_speed = MinMaxCurve(0.0f);
+        c.main.simulation_space = 1;  // World
+        c.shape.enabled = false;
+        c.emission.rate_over_time = MinMaxCurve(0.0f);
+        c.emission.rate_over_distance = MinMaxCurve(5.0f);
+        Burst b;
+        b.time = 0.0f;
+        b.count = MinMaxCurve(4.0f);
+        c.emission.bursts.push_back(b);
+        c.inherit_velocity.ensure().enabled = true;
+        c.inherit_velocity.ensure().curve = MinMaxCurve(1.0f);
+        reconcile(ps);
+
+        // First spawn at (2, 0, 0).
+        player::set_active(go, true);
+        update(0.02f, 0.02f, 0.03f);
+        bool first_ok = ps->particle_count() == 4;
+        for (const Particle& p : ps->particles)
+            first_ok = first_ok && near(p.position.x, 2.0f) && near(p.velocity.x, 0.0f);
+        expect(first_ok, "pooled Play-On-Awake first spawn emits burst at current position");
+
+        // Return to pool (still sitting at (2, 0, 0)), then recycle at (10, 0, 0) with SetActive BEFORE move (50 fps).
+        player::set_active(go, false);
+        player::set_active(go, true);
+        go->transform()->local_position = {10, 0, 0};
+        update(0.02f, 0.02f, 0.03f);
+        bool recycle50_ok = ps->particle_count() == 4;
+        for (const Particle& p : ps->particles)
+            recycle50_ok = recycle50_ok && near(p.position.x, 10.0f) && near(p.velocity.x, 0.0f);
+        expect(recycle50_ok, "pooled Play-On-Awake SetActive-before-move emits at new position (50 fps)");
+
+        // Recycle again from (10, 0, 0) to (25, 0, 0) at 18 fps (two sub-steps per frame).
+        player::set_active(go, false);
+        player::set_active(go, true);
+        go->transform()->local_position = {25, 0, 0};
+        update(1.0f / 18.0f, 1.0f / 18.0f, 0.03f);
+        bool recycle18_ok = ps->particle_count() == 4;
+        for (const Particle& p : ps->particles)
+            recycle18_ok = recycle18_ok && near(p.position.x, 25.0f) && near(p.velocity.x, 0.0f);
+        expect(recycle18_ok, "pooled Play-On-Awake SetActive-before-move emits at new position (18 fps)");
+        player::set_active(go, false);
+    }
+    {
+        // Explicit Play() followed by transform move before the first update must not treat placement as motion.
+        ParticleSystem* ps = make_system("play-before-move", {1, 0, 0});
+        SystemConfig& c = ps->edit();
+        c.main.simulation_space = 1;
+        c.main.looping = false;
+        c.emission.rate_over_distance = MinMaxCurve(4.0f);
+        Burst b;
+        b.time = 0.0f;
+        b.count = MinMaxCurve(3.0f);
+        c.emission.bursts.push_back(b);
+        play(ps);
+        ps->game_object->transform()->local_position = {12, 0, 0};
+        update(0.02f, 0.02f, 0.03f);
+        bool ok = ps->particle_count() == 3;
+        for (const Particle& p : ps->particles) ok = ok && near(p.position.x, 12.0f);
+        expect(ok, "explicit Play() before transform move emits burst at moved position without teleport trail");
+        stop(ps, 0);
+    }
+    {
+        // Moving emitter under sub-stepping (18 fps, max_step 0.03 -> 2 sub-steps/frame) vs 54 fps (1 step/frame):
+        // sub-steps must interpolate emitter position across the frame rather than teleporting on sub-step 0 and
+        // clumping sub-step 1 at the frame end.
+        auto run_moving = [](float dt, float max_step, float rate_time, float rate_dist) {
+            ParticleSystem* ps = make_system("substep-move", {0, 0, 0});
+            SystemConfig& c = ps->edit();
+            c.main.simulation_space = 1;
+            c.main.start_lifetime = MinMaxCurve(5.0f);
+            c.emission.rate_over_time = MinMaxCurve(rate_time);
+            c.emission.rate_over_distance = MinMaxCurve(rate_dist);
+            play(ps);
+            update(dt, dt, max_step);
+            clear(ps);
+            // Move steadily at 18 units/s for one 18-fps frame (1.0 unit total).
+            const int frames = int(std::lround((1.0f / 18.0f) / dt));
+            for (int i = 1; i <= frames; i++) {
+                ps->game_object->transform()->local_position = {float(i) / float(frames), 0, 0};
+                update(dt, dt, max_step);
+            }
+            std::vector<float> xs;
+            for (const Particle& p : ps->particles) xs.push_back(p.position.x);
+            stop(ps, 0);
+            return xs;
+        };
+        const std::vector<float> low_time = run_moving(1.0f / 18.0f, 0.03f, 360.0f, 0.0f);
+        const std::vector<float> hi_time = run_moving(1.0f / 54.0f, 0.03f, 360.0f, 0.0f);
+        int lo_first_half = 0, lo_second_half = 0;
+        float lo_max = -1e9f;
+        for (float x : low_time) {
+            if (x < 0.5f) lo_first_half++;
+            else lo_second_half++;
+            lo_max = std::fmax(lo_max, x);
+        }
+        // Without sub-step interpolation, sub-step 1 would clump all 10 of its particles at x == 1.0.
+        int clumped_at_end = 0;
+        for (float x : low_time)
+            if (x > 0.99f) clumped_at_end++;
+        expect(low_time.size() == hi_time.size() && lo_first_half == 10 && lo_second_half == 10 &&
+                   clumped_at_end == 0 && lo_max > 0.9f && lo_max < 0.99f,
+               "sub-stepped 18 fps rate-over-time spreads evenly across both halves of a frame's motion");
+
+        const std::vector<float> low_dist = run_moving(1.0f / 18.0f, 0.03f, 0.0f, 20.0f);
+        const std::vector<float> hi_dist = run_moving(1.0f / 54.0f, 0.03f, 0.0f, 20.0f);
+        int dist_first = 0, dist_second = 0;
+        for (float x : low_dist) {
+            if (x < 0.5f) dist_first++;
+            else dist_second++;
+        }
+        expect(low_dist.size() == hi_dist.size() && dist_first == 10 && dist_second == 10,
+               "sub-stepped 18 fps rate-over-distance matches 54 fps count and spreads across both halves");
     }
     {
         ParticleSystem* ps = make_system("gravity-random");

@@ -184,6 +184,77 @@ int main() {
             expect(sd && sd->keyword_flags.size() == 2 && sd->keyword_flags[0] == 1 && sd->keyword_flags[1] == 0,
                    "load_shader_value keeps Array fallback for m_KeywordFlags");
         }
+
+        // Direct FieldTable deserialization (Unity 2019.3+/Unity 6 nested offsets layout) matches load_shader_value.
+        {
+            radical::serialize::TypeTree t;
+            t.add_node(0, "Shader", "Base", -1, 0, 1, 0);
+            t.add_node(1, "SerializedShader", "m_ParsedForm", -1, 0, 1, 0);
+            t.add_node(2, "string", "m_Name", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "char", "data", 1, 0, 1, 0);
+            t.add_node(2, "string", "m_FallbackName", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "char", "data", 1, 0, 1, 0);
+            t.add_node(2, "vector", "m_KeywordNames", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "string", "data", -1, 0, 1, 0);
+            t.add_node(5, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(6, "int", "size", 4, 0, 1, 0);
+            t.add_node(6, "char", "data", 1, 0, 1, 0);
+            t.add_node(2, "vector", "m_KeywordFlags", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "UInt8", "data", 1, 0, 1, 0);
+            // Nested offsets/compressedLengths/decompressedLengths triggers the FieldTable path.
+            for (const char* arr_name : {"offsets", "compressedLengths", "decompressedLengths"}) {
+                t.add_node(1, "vector", arr_name, -1, 0, 1, 0);
+                t.add_node(2, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+                t.add_node(3, "int", "size", 4, 0, 1, 0);
+                t.add_node(3, "vector", "data", -1, 0, 1, 0);
+                t.add_node(4, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+                t.add_node(5, "int", "size", 4, 0, 1, 0);
+                t.add_node(5, "unsigned int", "data", 4, 0, 1, 0);
+            }
+            t.add_node(1, "vector", "platforms", -1, 0, 1, 0);
+            t.add_node(2, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(3, "int", "size", 4, 0, 1, 0);
+            t.add_node(3, "unsigned int", "data", 4, 0, 1, 0);
+            t.add_node(1, "vector", "compressedBlob", -1, 0, 1, 0);
+            t.add_node(2, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(3, "int", "size", 4, 0, 1, 0);
+            t.add_node(3, "UInt8", "data", 1, 0, 1, 0);
+            t.finish();
+
+            std::vector<uint8_t> bytes;
+            push_str(bytes, "Test/FieldTableShader");
+            push_str(bytes, "Sprites/Default");
+            push_i32(bytes, 2);
+            push_str(bytes, "FT_LOCAL");
+            push_str(bytes, "FT_GLOBAL");
+            push_i32(bytes, 2);
+            bytes.push_back(1);
+            bytes.push_back(0);
+            align4(bytes);
+            // Empty offsets / compressedLengths / decompressedLengths / platforms / compressedBlob.
+            for (int k = 0; k < 5; k++) push_i32(bytes, 0);
+
+            radical::serialize::ByteReader r(bytes.data(), bytes.size(), false);
+            radical::serialize::Value val;
+            expect(radical::serialize::walk(t, r, val).ok, "walk succeeds on nested Shader TypeTree");
+            auto sd_val = load_shader_value(t, val);
+            auto sd_ft = load_shader_bytes(t, bytes.data(), bytes.size(), false);
+            expect(sd_ft && sd_val && sd_ft->name == sd_val->name && sd_ft->name == "Test/FieldTableShader",
+                   "load_shader_bytes reads shader name via FieldTable");
+            expect(sd_ft && sd_val && sd_ft->fallback == sd_val->fallback && sd_ft->fallback == "Sprites/Default",
+                   "load_shader_bytes reads fallback via FieldTable");
+            expect(sd_ft && sd_val && sd_ft->keyword_names == sd_val->keyword_names &&
+                       sd_ft->keyword_flags == sd_val->keyword_flags,
+                   "load_shader_bytes matches load_shader_value keyword names and flags");
+        }
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
