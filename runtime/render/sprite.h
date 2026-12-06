@@ -97,7 +97,7 @@ public:
     void compute_world_bounds(Vector3& center, Vector3& extents) const;
 
 protected:
-    Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) { base_flags |= kBaseRenderer; }
 };
 
 class SpriteRenderer final : public Renderer {
@@ -253,3 +253,13 @@ void forget_mesh_in_sprites(const Mesh* m);
 void forget_sprite_in_renderers(const Sprite* s);
 
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::Sprite, ClassID::Sprite);
+RADICAL_OBJECT_CAST_BASE_FLAG(render::Renderer, Object::kBaseRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteRenderer, ClassID::SpriteRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshFilter, ClassID::MeshFilter);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshRenderer, ClassID::MeshRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteShapeRenderer, ClassID::SpriteShapeRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteMask, ClassID::SpriteMask);
+}  // namespace radical

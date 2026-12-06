@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -120,6 +121,15 @@ public:
     // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
     bool destroyed = false;
     bool is_destroyed() const { return destroyed; }
+    // Bitmask of non-final base classes in this Object's inheritance chain, set by each base class constructor.
+    // Sits in the padding byte after `destroyed` so Object size is unchanged.
+    static constexpr uint8_t kBaseComponent = 1u << 0;
+    static constexpr uint8_t kBaseTransform = 1u << 1;
+    static constexpr uint8_t kBaseBehaviour = 1u << 2;
+    static constexpr uint8_t kBaseRenderer = 1u << 3;
+    static constexpr uint8_t kBaseTexture = 1u << 4;
+    static constexpr uint8_t kBaseCollider2D = 1u << 5;
+    uint8_t base_flags = 0;
     // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
     uint32_t slot = 0;
@@ -154,19 +164,25 @@ private:
 
 class Component : public Object {
 public:
-    explicit Component(ClassID id) : Object(id, DeferRegister{}) { register_object(); }
+    explicit Component(ClassID id) : Object(id, DeferRegister{}) {
+        base_flags |= kBaseComponent;
+        register_object();
+    }
     ~Component() override;
     void on_retire() override;
     GameObject* game_object = nullptr;
 
 protected:
-    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
+    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) { base_flags |= kBaseComponent; }
     void unlink_component();
 };
 
 class Transform : public Component {
 public:
-    Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
+    Transform() : Component(ClassID::Transform, DeferRegister{}) {
+        base_flags |= kBaseTransform;
+        register_object();
+    }
     ~Transform() override;
     void on_retire() override;
     Vector3 local_position{0, 0, 0};
@@ -192,7 +208,7 @@ public:
     bool is_child_of(const Transform* ancestor) const;
 
 protected:
-    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) { base_flags |= kBaseTransform; }
     void unlink_transform();
 };
 
@@ -215,12 +231,15 @@ public:
 
 class Behaviour : public Component {
 public:
-    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) { register_object(); }
+    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) {
+        base_flags |= kBaseBehaviour;
+        register_object();
+    }
     ~Behaviour() override { begin_destroy(); }
     bool enabled = true;
 
 protected:
-    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) { base_flags |= kBaseBehaviour; }
 };
 
 class Camera final : public Behaviour {
@@ -541,9 +560,85 @@ bool set_instance_id(Object* o, int32_t instance_id);
 // Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
 // zero and for pointers that are not live objects of ours.
 Object* object_from_ptr(intptr_t ptr);
+
+// Fast type-checked casts from Object* using ClassID / base_flags where specialized, falling back
+// to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
+template <class T>
+struct ObjectCastTraits {
+    static T* cast(Object* o) { return dynamic_cast<T*>(o); }
+    static const T* cast(const Object* o) { return dynamic_cast<const T*>(o); }
+};
+
+template <>
+struct ObjectCastTraits<Object> {
+    static Object* cast(Object* o) { return o; }
+    static const Object* cast(const Object* o) { return o; }
+};
+
+#define RADICAL_OBJECT_CAST_CLASS_ID(Type, Id)                                \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return o->class_id == (Id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return o->class_id == (Id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
+    }
+
+#define RADICAL_OBJECT_CAST_BASE_FLAG(Type, Flag)                                        \
+    template <>                                                                          \
+    struct ObjectCastTraits<Type> {                                                      \
+        static Type* cast(Object* o) {                                                   \
+            return (o->base_flags & (Flag)) ? static_cast<Type*>(o) : nullptr;           \
+        }                                                                                \
+        static const Type* cast(const Object* o) {                                       \
+            return (o->base_flags & (Flag)) ? static_cast<const Type*>(o) : nullptr;     \
+        }                                                                                \
+    }
+
+RADICAL_OBJECT_CAST_BASE_FLAG(Component, Object::kBaseComponent);
+RADICAL_OBJECT_CAST_BASE_FLAG(Transform, Object::kBaseTransform);
+RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
+RADICAL_OBJECT_CAST_BASE_FLAG(Behaviour, Object::kBaseBehaviour);
+RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
+RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
+RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
+RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);
+template <>
+struct ObjectCastTraits<RuntimeAnimatorController> {
+    static bool matches(const Object* o) {
+        return o->class_id == ClassID::AnimatorController || o->class_id == ClassID::AnimatorOverrideController;
+    }
+    static RuntimeAnimatorController* cast(Object* o) {
+        return matches(o) ? static_cast<RuntimeAnimatorController*>(o) : nullptr;
+    }
+    static const RuntimeAnimatorController* cast(const Object* o) {
+        return matches(o) ? static_cast<const RuntimeAnimatorController*>(o) : nullptr;
+    }
+};
+RADICAL_OBJECT_CAST_CLASS_ID(Animator, ClassID::Animator);
+RADICAL_OBJECT_CAST_CLASS_ID(GameObject, ClassID::GameObject);
+
+template <class T>
+T* fast_object_cast(Object* o) {
+    if (!o) return nullptr;
+    T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
+template <class T>
+const T* fast_object_cast(const Object* o) {
+    if (!o) return nullptr;
+    const T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<const T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
 template <class T>
 T* object_cast(intptr_t ptr) {
-    return dynamic_cast<T*>(object_from_ptr(ptr));
+    return fast_object_cast<T>(object_from_ptr(ptr));
 }
 
 // Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).

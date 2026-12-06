@@ -278,6 +278,7 @@ void Rigidbody2D::on_retire() {
 }
 
 Collider2D::Collider2D(ClassID shape) : Behaviour(shape, DeferRegister{}) {
+    base_flags |= kBaseCollider2D;
     registry_add(g_colliders, this);
     g_pending.insert(this);
     register_object();

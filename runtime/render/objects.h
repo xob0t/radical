@@ -38,7 +38,7 @@ public:
     }
 
 protected:
-    Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
+    Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) { base_flags |= kBaseTexture; }
 };
 
 class Texture2D final : public Texture {
@@ -340,3 +340,12 @@ void forget_mesh(Mesh* m);
 void forget_camera_in_render(Camera* c);
 
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_BASE_FLAG(render::Texture, Object::kBaseTexture);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Texture2D, ClassID::Texture2D);
+RADICAL_OBJECT_CAST_CLASS_ID(render::RenderTexture, ClassID::RenderTexture);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Mesh, ClassID::Mesh);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Shader, ClassID::Shader);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Material, ClassID::Material);
+}  // namespace radical

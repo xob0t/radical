@@ -463,3 +463,8 @@ Component* clone_component(const Component* src);
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
 
 }  // namespace radical::particles
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystem, ClassID::ParticleSystem);
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystemRenderer, ClassID::ParticleSystemRenderer);
+}  // namespace radical

@@ -360,3 +360,10 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 
 }  // namespace radical::physics2d
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PhysicsMaterial2D, ClassID::PhysicsMaterial2D);
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::Rigidbody2D, ClassID::Rigidbody2D);
+RADICAL_OBJECT_CAST_BASE_FLAG(physics2d::Collider2D, Object::kBaseCollider2D);
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PlatformEffector2D, ClassID::PlatformEffector2D);
+}  // namespace radical
