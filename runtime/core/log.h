@@ -110,9 +110,10 @@ bool log_once_claim(LogOnceFlag& flag);
 struct LogOnceKeySite {
     std::atomic<void*> state{nullptr};
 };
-bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, size_t cap = kLogOnceKeyCap);
-bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t cap = kLogOnceKeyCap);
-bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, size_t cap = kLogOnceKeyCap);
+bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, const char* tag = nullptr, size_t cap = kLogOnceKeyCap);
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, const char* tag = nullptr, size_t cap = kLogOnceKeyCap);
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, const char* tag = nullptr,
+                        size_t cap = kLogOnceKeyCap);
 
 // Bounded keyed logging: emits the line at most once per distinct key at `site` (capped at kLogOnceKeyCap keys
 // per reset epoch). Returns true if this call claimed `key` and logged the line.
@@ -181,20 +182,20 @@ void log_set_inflight_hook_for_test(LogInflightHookForTest hook);
         static ::radical::LogOnceFlag radical_log_once_flag_;                             \
         if (::radical::log_once_claim(radical_log_once_flag_)) RERROR(tag, __VA_ARGS__);  \
     } while (0)
-#define RLOG_ONCE_KEY(tag, key, ...)                                                              \
-    do {                                                                                          \
-        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
-        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RLOG(tag, __VA_ARGS__); \
+#define RLOG_ONCE_KEY(tag, key, ...)                                                                   \
+    do {                                                                                               \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                                   \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key), (tag))) RLOG(tag, __VA_ARGS__); \
     } while (0)
-#define RWARN_ONCE_KEY(tag, key, ...)                                                             \
-    do {                                                                                          \
-        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
-        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RWARN(tag, __VA_ARGS__); \
+#define RWARN_ONCE_KEY(tag, key, ...)                                                                  \
+    do {                                                                                               \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                                   \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key), (tag))) RWARN(tag, __VA_ARGS__); \
     } while (0)
-#define RERROR_ONCE_KEY(tag, key, ...)                                                            \
-    do {                                                                                          \
-        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
-        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RERROR(tag, __VA_ARGS__); \
+#define RERROR_ONCE_KEY(tag, key, ...)                                                                 \
+    do {                                                                                               \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                                   \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key), (tag))) RERROR(tag, __VA_ARGS__); \
     } while (0)
 
 }  // namespace radical

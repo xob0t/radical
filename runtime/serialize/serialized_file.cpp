@@ -333,7 +333,7 @@ namespace {
 bool first_mismatch(const std::string& schema_version, int32_t class_id) {
     static LogOnceKeySite site;
     const std::string key = schema_version + "#" + std::to_string(class_id);
-    return log_once_claim_key(site, key.c_str());
+    return log_once_claim_key(site, key.c_str(), "serialize");
 }
 }  // namespace
 

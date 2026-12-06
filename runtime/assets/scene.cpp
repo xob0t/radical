@@ -54,6 +54,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     auto* go = new GameObject();
     go->name = std::move(d.name);
     go->layer = int32_t(d.layer);
+    if (go->layer != 0) bump_layer_generation();
     go->set_active_self(d.active);
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
@@ -348,6 +349,14 @@ const bool g_registered = (register_factory(ClassID::GameObject, load_game_objec
 
 }  // namespace
 
+void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
+    for (GameObject* go : game_objects) {
+        if (!go) continue;
+        Transform* tr = go->transform();
+        if (!tr || !tr->parent || !tr->parent->game_object) go->refresh_active_in_hierarchy(true);
+    }
+}
+
 bool load_scene(int index, LoadedScene& out) {
     out = LoadedScene();
     out.file = "level" + std::to_string(index);
@@ -375,10 +384,7 @@ bool load_scene(int index, LoadedScene& out) {
         }
     }
     // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
-    for (GameObject* go : out.game_objects) {
-        Transform* tr = go->transform();
-        if (!tr || !tr->parent || !tr->parent->game_object) go->refresh_active_in_hierarchy(true);
-    }
+    refresh_loaded_scene_active(out.game_objects);
     // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
     // (a Placeholder) only gets its game_object when that GameObject loads.
     std::unordered_set<Object*> seen_standalone;

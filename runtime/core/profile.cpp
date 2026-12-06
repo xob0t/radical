@@ -6,10 +6,18 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/log.h"
 #include "core/platform.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#endif
 
 namespace radical::profile {
 
@@ -19,10 +27,14 @@ std::atomic<Counter*> g_counters{nullptr};
 std::mutex g_names;  // counter() by name
 // The thread whose scopes are timed (set_main_thread): one thread, so the scope stack needs no
 // thread-local storage. Scopes on other threads time nothing.
-// Epoch-tagged thread_local lets on_main() avoid pthread_self()/GetCurrentThreadId() on hot lookups
-// while still handling re-binding set_main_thread() across threads.
-std::atomic<uint64_t> g_main_epoch{0};
-thread_local uint64_t t_main_epoch = 0;
+// Avoid thread_local on hot paths (MinGW and vitasdk emit slow __emutls_get_address calls).
+#ifdef _WIN32
+DWORD g_main_tid = 0;
+#elif defined(__vita__)
+SceUID g_main_tid = -1;
+#else
+std::thread::id g_main;
+#endif
 std::atomic<bool> g_main_set{false};
 std::atomic<bool> g_enabled{false};
 std::atomic<double> g_slow_ms{50.0};
@@ -56,8 +68,13 @@ double read_env_slow_ms() {
 }  // namespace
 
 bool on_main() {
-    const uint64_t e = t_main_epoch;
-    return e != 0 && e == g_main_epoch.load(std::memory_order_relaxed);
+#ifdef _WIN32
+    return g_main_set.load(std::memory_order_acquire) && GetCurrentThreadId() == g_main_tid;
+#elif defined(__vita__)
+    return g_main_set.load(std::memory_order_acquire) && sceKernelGetThreadId() == g_main_tid;
+#else
+    return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main;
+#endif
 }
 bool main_thread_set() { return g_main_set.load(std::memory_order_acquire); }
 
@@ -74,7 +91,13 @@ bool enabled() {
 
 void set_main_thread() {
     const bool on = read_env_enabled();
-    t_main_epoch = g_main_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef _WIN32
+    g_main_tid = GetCurrentThreadId();
+#elif defined(__vita__)
+    g_main_tid = sceKernelGetThreadId();
+#else
+    g_main = std::this_thread::get_id();
+#endif
     g_started_ms = platform::process_age_ms();
     g_enabled.store(on, std::memory_order_relaxed);
     g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);

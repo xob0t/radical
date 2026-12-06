@@ -499,13 +499,25 @@ public:
 
     Transform* transform() const;
     void add_component(Component* c, bool refresh_active = true);
-    void apply_active_in_hierarchy(bool v) { active_in_hierarchy_ = v; }
+
+    bool has_activity_observer() const { return has_activity_observer_; }
+    void apply_active_in_hierarchy(bool v);
 
 private:
     void unlink_game_object();
     bool active_ = true;
     bool active_in_hierarchy_ = true;
+    bool has_activity_observer_ = false;
 };
+
+// Hooks notified when a GameObject with an observed component (e.g. SpriteRenderer) flips
+// active_in_hierarchy(), or when an observed component is attached/unlinked, or when an object is
+// marked persistent_asset after attach (prefab finishing).
+using GameObjectActivityHook = void (*)(GameObject* go);
+using ComponentAttachHook = void (*)(Component* c);
+void set_game_object_activity_hook(GameObjectActivityHook hook);
+void set_component_attach_hook(ComponentAttachHook hook);
+void notify_persistent_asset_changed(Object* o);
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object
@@ -573,6 +585,9 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);
+// Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
+uint64_t layer_generation();
+void bump_layer_generation();
 // Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
 // for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>

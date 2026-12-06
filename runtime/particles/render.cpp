@@ -102,19 +102,72 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
     return ((frame % frames) + frames) % frames;
 }
 
+void ParticleSystem::unlink_cached_renderer() {
+    if (ParticleSystemRenderer* r = cached_renderer) {
+        cached_renderer = nullptr;
+        if (r->cached_system == this) r->cached_system = nullptr;
+    }
+}
+
+void ParticleSystemRenderer::unlink_cached_system() {
+    if (ParticleSystem* ps = cached_system) {
+        cached_system = nullptr;
+        if (ps->cached_renderer == this) ps->cached_renderer = nullptr;
+    }
+}
+
+ParticleSystemRenderer::~ParticleSystemRenderer() {
+    begin_destroy();
+    unlink_cached_system();
+}
+
+void ParticleSystemRenderer::on_retire() {
+    unlink_cached_system();
+    render::Renderer::on_retire();
+}
+
 ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->game_object) return nullptr;
-    for (Component* c : r->game_object->components)
-        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) return static_cast<ParticleSystem*>(c);
+    if (ParticleSystem* cached = r->cached_system) {
+        if (!cached->is_destroyed() && cached->game_object == r->game_object) return cached;
+        const_cast<ParticleSystemRenderer*>(r)->unlink_cached_system();
+    }
+    for (Component* c : r->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) {
+            auto* ps = static_cast<ParticleSystem*>(c);
+            ps->unlink_cached_renderer();
+            r->cached_system = ps;
+            ps->cached_renderer = const_cast<ParticleSystemRenderer*>(r);
+            return ps;
+        }
+    }
+    return nullptr;
+}
+
+ParticleSystemRenderer* renderer_of(const ParticleSystem* ps) {
+    if (!ps || ps->is_destroyed() || !ps->game_object) return nullptr;
+    if (ParticleSystemRenderer* cached = ps->cached_renderer) {
+        if (!cached->is_destroyed() && cached->game_object == ps->game_object) return cached;
+        const_cast<ParticleSystem*>(ps)->unlink_cached_renderer();
+    }
+    for (Component* c : ps->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystemRenderer) {
+            auto* r = static_cast<ParticleSystemRenderer*>(c);
+            r->unlink_cached_system();
+            ps->cached_renderer = r;
+            r->cached_system = const_cast<ParticleSystem*>(ps);
+            return r;
+        }
+    }
     return nullptr;
 }
 
 bool renderer_visible(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 5) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return false;
+    if (!player::active_in_hierarchy(r->game_object)) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
-    if (!player::active_in_hierarchy(r->game_object)) return false;
     return r->active_material(0) != nullptr;
 }
 

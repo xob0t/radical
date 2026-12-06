@@ -1109,9 +1109,17 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
     {
         static std::mutex logged_mutex;
         static std::unordered_set<const MethodInfo*> logged;
+        static bool cap_notified = false;
         std::lock_guard<std::mutex> lock(logged_mutex);
-        if (logged.size() < 512 && logged.insert(method).second) {
-            dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
+        if (logged.find(method) == logged.end()) {
+            if (logged.size() < 512) {
+                logged.insert(method);
+                dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
+            } else if (!cap_notified) {
+                cap_notified = true;
+                dn2cpp_diag_printf(
+                    "il2cpp_runtime_invoke: more than 512 distinct no-invoker methods; further ones not logged");
+            }
         }
     }
     // The backend roots System.ExecutionEngineException and hands its type over in the module registration; a module
