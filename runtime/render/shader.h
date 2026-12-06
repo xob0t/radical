@@ -243,8 +243,11 @@ struct ShaderData {
 // Loads a Shader object. Variant device programs and reflection are deferred until warmup_scene_shaders()
 // at scene load (or first selection for materials created or re-keyworded dynamically).
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);
-// Decodes an already-walked Shader value tree (used by load_shader and unit tests).
+// Decodes an already-walked Shader value tree (used for pre-2019.3 flat-blob layouts and unit tests).
 std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, const serialize::Value& value);
+// Decodes raw serialized Shader bytes directly via compiled FieldTables when the layout uses nested platform blobs.
+std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
+                                              bool big_endian = false);
 
 // Materializes and pairs the active shader variants for every live Material, then releases any transient
 // decompressed shader blob caches so uncompressed blobs are not retained in memory.
