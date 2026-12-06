@@ -451,6 +451,8 @@ private:
     std::vector<float> block_buf_;
     int block_used_ = 0;  // frames of block_buf_ already handed out
     float master_ = 1, master_target_ = 1;
+    double limiter_gain_ = 1.0;
+    double limiter_release_coeff_ = 0.0;
     bool paused_all_ = false;
     std::atomic<int64_t> clock_{0};
     Stats stats_;

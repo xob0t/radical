@@ -27,7 +27,8 @@ int finish_suite(const char* name) {
 std::shared_ptr<ClipAudio> ramp_clip(const char* name, int frames, int rate, int base) {
     std::vector<int16_t> pcm(size_t(frames) * 2);
     for (int i = 0; i < frames; i++) {
-        pcm[2 * i] = int16_t((base + i) % 30000 + 1);
+        // Peak 28000 / 32768 = 0.8545 (-1.37 dBFS), below the -1 dBFS output limiter threshold.
+        pcm[2 * i] = int16_t((base + i) % 28000 + 1);
         pcm[2 * i + 1] = int16_t(-pcm[2 * i]);
     }
     return ClipAudio::from_pcm16(name, std::move(pcm), 2, rate);

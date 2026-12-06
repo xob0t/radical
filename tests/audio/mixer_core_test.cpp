@@ -34,13 +34,13 @@ void test_play_scheduled_intro_loop() {
         if (exact) {
             int64_t bad = 0;
             for (int64_t i = 0; i < L; i++)
-                if (rig.l(s0 + i) != s16((int(i) % 30000) + 1) || rig.r(s0 + i) != -s16((int(i) % 30000) + 1)) bad++;
+                if (rig.l(s0 + i) != s16((int(i) % 28000) + 1) || rig.r(s0 + i) != -s16((int(i) % 28000) + 1)) bad++;
             check(bad == 0 && rig.l(s0 - 1) == 0, "44100 Hz: intro starts at dsp frame %lld exactly, all %lld frames bit-exact",
                   (long long)s0, (long long)L);
             check(join == s0 + L, "44100 Hz: loop scheduled at frame %lld = intro start + %lld", (long long)join,
                   (long long)(join - s0));
             for (int64_t i = 0; i < 2 * Lloop; i++)
-                if (rig.l(join + i) != s16(int((i % Lloop + 7) % 30000) + 1)) bad++;
+                if (rig.l(join + i) != s16(int((i % Lloop + 7) % 28000) + 1)) bad++;
             check(bad == 0, "44100 Hz: loop follows with no gap or overlap, and wraps bit-exactly twice");
         } else {
             // Resampled: compare with the ideal continuous sine at the output rate.
@@ -182,7 +182,7 @@ void test_realtime_in_memory_stream() {
     for (int at = 0; at < 200000; at += 512) m.render(&out[size_t(at) * 2], 512);
     int64_t bad = 0;
     for (int64_t i = 0; i < 199000; i++)
-        if (out[size_t(2 * i)] != s16(int((i + 3) % 30000) + 1)) bad++;
+        if (out[size_t(2 * i)] != s16(int((i + 3) % 28000) + 1)) bad++;
     check(bad == 0, "in-memory clip plays bit-exactly with the mixer filling its own stream");
 }
 
@@ -439,15 +439,17 @@ void test_nan_and_gain_clamping() {
     const bool ok_small_listener = std::fabs(rig5.l(1024 + 100) - want_02) < 1e-5f;
 
     Rig rig6(44100);
+    std::vector<int16_t> small_pcm(4000 * 2, 10);
+    auto small_c = ClipAudio::from_pcm16("small", std::move(small_pcm), 2, 44100);
     rig6.mixer.set_listener_volume(100.0f);
     rig6.run(1024);  // settle listener ramp to 100.0
     Source big_src;
     big_src.volume = 100.0f;
-    rig6.mixer.play_one_shot(big_src, c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024
+    rig6.mixer.play_one_shot(big_src, small_c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024 (< -1 dBFS)
     rig6.run(1024);
-    const float want_cap = 1024.0f * s16(111);
+    const float want_cap = 1024.0f * s16(10);
     const bool ok_combined_cap = std::isfinite(rig6.l(1024 + 100)) &&
-                                 std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-2f;
+                                 std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-4f;
 
     Rig rig7(44100);
     Source bad_src;
@@ -493,7 +495,7 @@ void test_loop_off_at_boundary() {
     r2.run(3072);
     r2.mixer.set_loop(s2, false);
     r2.run(1024);
-    const float last = s16((L2 - 1 + 100) % 30000 + 1);
+    const float last = s16((L2 - 1 + 100) % 28000 + 1);
     check(r2.l(3072) == last && std::fabs(r2.l(3073) - 0.5f * last) < 1e-6f && r2.l(3074) == 0,
           "pitch 0.5: interpolates from the last frame down to silence, then ends");
     // Turned back on before the end: the pass continues seamlessly.
@@ -554,6 +556,83 @@ void test_listener_pause() {
           "the scheduled sound starts 2048 frames of unpaused time later, as Unity documents");
 }
 
+void test_output_peak_limiter() {
+    std::printf("Output peak limiter (-1 dBFS threshold, instant attack, ~100 ms release):\n");
+    constexpr float kThreshold = 0.89125094f;  // -1 dBFS
+
+    // 1. Sub-threshold signal passes bit-exact (limiter does nothing below -1 dBFS).
+    {
+        Rig rig(48000);
+        std::vector<int16_t> pcm(2048 * 2);
+        for (int i = 0; i < 2048; i++) {
+            pcm[2 * i] = int16_t(28000);      // 0.8545 (-1.37 dBFS < -1 dBFS)
+            pcm[2 * i + 1] = int16_t(-14000);
+        }
+        auto clip = ClipAudio::from_pcm16("sub", std::move(pcm), 2, 48000);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        rig.run(2048);
+        int bad = 0;
+        for (int i = 0; i < 2048; i++) {
+            if (rig.l(i) != s16(28000) || rig.r(i) != s16(-14000)) bad++;
+        }
+        check(bad == 0, "sub-threshold signal (-1.37 dBFS) passes bit-exact (%d mismatches)", bad);
+    }
+
+    // 2. +6 dBFS input (2.0 linear) stays <= 0 dBFS (specifically <= -1 dBFS) with instant attack and
+    //    stereo-linked gain, then releases smoothly (~100 ms) back to unity bit-exact.
+    {
+        Rig rig(48000);
+        constexpr int kBurst = 2048;
+        constexpr int kTail = 48000 * 2;  // 2 s quiet tail (~20 release time constants)
+        std::vector<int16_t> pcm(size_t(kBurst + kTail) * 2);
+        for (int i = 0; i < kBurst; i++) {
+            pcm[2 * i] = int16_t(32767);       // ~1.0 -> with listener_volume=2.0 -> +6 dBFS (2.0)
+            pcm[2 * i + 1] = int16_t(16384);   // 0.5 -> +0 dBFS (1.0)
+        }
+        for (int i = kBurst; i < kBurst + kTail; i++) {
+            pcm[2 * i] = int16_t(4096);        // 0.125 -> with listener_volume=2.0 -> 0.25 (-12 dBFS)
+            pcm[2 * i + 1] = int16_t(-4096);
+        }
+        auto clip = ClipAudio::from_pcm16("hot", std::move(pcm), 2, 48000);
+        rig.mixer.set_listener_volume(2.0f);
+        rig.run(1024);  // settle listener ramp to 2.0
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        rig.run(kBurst + kTail);
+
+        float max_abs = 0.0f;
+        for (int i = 1024; i < 1024 + kBurst + kTail; i++) {
+            max_abs = std::max(max_abs, std::max(std::fabs(rig.l(i)), std::fabs(rig.r(i))));
+        }
+        check(max_abs <= 1.0f && max_abs <= kThreshold + 1e-4f,
+              "+6 dBFS burst peak stays <= -1 dBFS (<= 0 dBFS): max=%.6f (threshold=%.6f)",
+              double(max_abs), double(kThreshold));
+
+        // Stereo-linked gain preserves the 2:1 L/R ratio on the burst.
+        const float burst_l = rig.l(1024 + 100);
+        const float burst_r = rig.r(1024 + 100);
+        const float ratio = burst_l > 0.0f ? (burst_r / burst_l) : 0.0f;
+        check(std::fabs(ratio - 0.5f) < 1e-3f,
+              "stereo-linked limiter preserves L/R balance (R/L=%.5f, want 0.5)", double(ratio));
+
+        // Release (~100 ms = 4800 frames): right after burst, gain is still attenuated (~0.446);
+        // after 1 time constant (~4800 frames), gain has recovered ~63% toward 1.0;
+        // by end of 2 s tail, gain is back to 1.0 bit-exact.
+        const float quiet_unattenuated = 2.0f * s16(4096);  // 0.25 exact
+        const float g_immediate = rig.l(1024 + kBurst + 1) / quiet_unattenuated;
+        const float g_100ms = rig.l(1024 + kBurst + 4800) / quiet_unattenuated;
+        const float tail_sample = rig.l(1024 + kBurst + kTail - 10);
+        check(g_immediate < 0.55f && g_100ms > 0.70f && g_100ms < 0.90f,
+              "~100 ms release recovers smoothly (g0=%.3f, g@100ms=%.3f)", double(g_immediate), double(g_100ms));
+        check(tail_sample == quiet_unattenuated,
+              "limiter returns to unity bit-exact after release (tail=%.8f, want=%.8f)",
+              double(tail_sample), double(quiet_unattenuated));
+    }
+}
+
 void test_device_loss_fallback() {
     std::printf("Device loss (fake WASAPI port):\n");
     for (auto fail : {FakePort::Padding, FakePort::GetBuffer, FakePort::ReleaseBuffer, FakePort::NoEvents}) {
@@ -597,6 +676,7 @@ int main() {
     test_loop_off_at_boundary();
     test_voice_stealing_by_audibility();
     test_listener_pause();
+    test_output_peak_limiter();
     test_device_loss_fallback();
     return finish_suite("audio_mixer_core");
 }
