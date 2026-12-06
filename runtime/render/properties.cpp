@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <unordered_map>
 
 namespace radical::render {
@@ -9,8 +10,8 @@ namespace radical::render {
 namespace {
 
 struct NameTable {
-    std::unordered_map<std::string, int32_t> ids;
-    std::vector<std::string> names;
+    std::deque<std::string> names;  // pointer-stable so string_view keys in ids stay valid forever
+    std::unordered_map<std::string_view, int32_t> ids;
     NameTable() {
         names.push_back("");  // id 0: no name
         // Unity's table starts with its built-in names; ours with the ones drawing uses most.
@@ -18,12 +19,12 @@ struct NameTable {
                               "unity_MatrixV", "glstate_matrix_projection", "_Time", "_ProjectionParams", "_ScreenParams"})
             add(n);
     }
-    int32_t add(const std::string& n) {
+    int32_t add(std::string_view n) {
         auto it = ids.find(n);
         if (it != ids.end()) return it->second;
         int32_t id = int32_t(names.size());
-        names.push_back(n);
-        ids.emplace(n, id);
+        names.emplace_back(n);
+        ids.emplace(std::string_view(names.back()), id);
         return id;
     }
 };
@@ -35,7 +36,52 @@ NameTable& table() {
 
 }  // namespace
 
-int32_t property_id(const std::string& name) { return table().add(name); }
+int32_t property_id(std::string_view name) { return table().add(name); }
+
+int32_t property_id_utf16(const uint16_t* data, int32_t length) {
+    if (!data || length <= 0) return table().add(std::string_view{});
+    if (length <= 256) {
+        char buf[256];
+        bool ascii = true;
+        for (int32_t i = 0; i < length; i++) {
+            const uint16_t ch = data[i];
+            if (ch >= 0x80u) {
+                ascii = false;
+                break;
+            }
+            buf[i] = char(ch);
+        }
+        if (ascii) return table().add(std::string_view(buf, size_t(length)));
+    }
+    std::string utf8;
+    utf8.reserve(size_t(length));
+    for (int32_t i = 0; i < length; i++) {
+        uint32_t cp = data[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < length) {
+            uint32_t lo = data[i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            }
+        }
+        if (cp < 0x80u) {
+            utf8.push_back(char(cp));
+        } else if (cp < 0x800u) {
+            utf8.push_back(char(0xC0u | (cp >> 6)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            utf8.push_back(char(0xE0u | (cp >> 12)));
+            utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else {
+            utf8.push_back(char(0xF0u | (cp >> 18)));
+            utf8.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+            utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return table().add(utf8);
+}
 
 const std::string& property_name(int32_t id) {
     NameTable& t = table();
@@ -43,69 +89,231 @@ const std::string& property_name(int32_t id) {
     return t.names[size_t(id)];
 }
 
-PropValue* PropertySheet::find(int32_t id) {
-    for (auto& p : props_)
-        if (p.first == id) return &p.second;
-    return nullptr;
-}
+PropValue::PropValue() { u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = 0.0f; }
 
-const PropValue* PropertySheet::find(int32_t id) const {
-    for (auto& p : props_)
-        if (p.first == id) return &p.second;
-    return nullptr;
-}
+PropValue::~PropValue() { free_heap(); }
 
-PropValue& PropertySheet::set(int32_t id, PropValue::Type type) {
-    PropValue* v = find(id);
-    if (!v) {
-        props_.emplace_back(id, PropValue());
-        v = &props_.back().second;
+void PropValue::free_heap() {
+    if (type_ == Type::Matrix) {
+        delete[] u_.mat;
+        u_.mat = nullptr;
+    } else if (type_ == Type::Array) {
+        delete[] u_.arr.data;
+        u_.arr.data = nullptr;
+        u_.arr.count = 0;
+        u_.arr.capacity = 0;
     }
-    v->type = type;
-    return *v;
 }
 
-void PropertySheet::set_float(int32_t id, float f) {
-    PropValue& v = set(id, PropValue::Type::Float);
-    v.v[0] = v.v[1] = v.v[2] = v.v[3] = f;
+PropValue::PropValue(const PropValue& o) : type_(o.type_) {
+    switch (type_) {
+        case Type::Float:
+        case Type::Int:
+        case Type::Vector:
+            std::memcpy(u_.vec, o.u_.vec, sizeof u_.vec);
+            break;
+        case Type::Texture:
+            u_.tex = o.u_.tex;
+            break;
+        case Type::Matrix:
+            if (o.u_.mat) {
+                u_.mat = new float[16];
+                std::memcpy(u_.mat, o.u_.mat, 16 * sizeof(float));
+            } else {
+                u_.mat = nullptr;
+            }
+            break;
+        case Type::Array:
+            u_.arr.count = o.u_.arr.count;
+            if (o.u_.arr.data && o.u_.arr.count > 0) {
+                u_.arr.data = new float[o.u_.arr.count];
+                u_.arr.capacity = o.u_.arr.count;
+                std::memcpy(u_.arr.data, o.u_.arr.data, size_t(o.u_.arr.count) * sizeof(float));
+            } else {
+                u_.arr.data = nullptr;
+                u_.arr.capacity = 0;
+            }
+            break;
+    }
 }
 
-void PropertySheet::set_vector(int32_t id, const float f[4]) {
-    PropValue& v = set(id, PropValue::Type::Vector);
-    std::memcpy(v.v, f, 16);
+PropValue& PropValue::operator=(const PropValue& o) {
+    if (this == &o) return *this;
+    switch (o.type_) {
+        case Type::Float:
+        case Type::Int:
+        case Type::Vector:
+            free_heap();
+            type_ = o.type_;
+            std::memcpy(u_.vec, o.u_.vec, sizeof u_.vec);
+            break;
+        case Type::Texture:
+            free_heap();
+            type_ = Type::Texture;
+            u_.tex = o.u_.tex;
+            break;
+        case Type::Matrix:
+            if (o.u_.mat) set_matrix(o.u_.mat);
+            else {
+                free_heap();
+                type_ = Type::Matrix;
+                u_.mat = nullptr;
+            }
+            break;
+        case Type::Array:
+            set_array(o.u_.arr.data, size_t(o.u_.arr.count));
+            break;
+    }
+    return *this;
 }
 
-void PropertySheet::set_matrix(int32_t id, const float m[16]) {
-    PropValue& v = set(id, PropValue::Type::Matrix);
-    std::memcpy(v.v, m, 64);
+PropValue::PropValue(PropValue&& o) noexcept : type_(o.type_), u_(o.u_) {
+    o.type_ = Type::Float;
+    o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
 }
+
+PropValue& PropValue::operator=(PropValue&& o) noexcept {
+    if (this == &o) return *this;
+    free_heap();
+    type_ = o.type_;
+    u_ = o.u_;
+    o.type_ = Type::Float;
+    o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
+    return *this;
+}
+
+float PropValue::vec_component(int idx) const {
+    if (idx < 0 || idx >= 4) return 0.0f;
+    if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) return u_.vec[idx];
+    if (type_ == Type::Matrix && u_.mat) return u_.mat[idx];
+    return 0.0f;
+}
+
+void PropValue::copy_vec4(float dst[4]) const {
+    if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) {
+        std::memcpy(dst, u_.vec, 16);
+    } else if (type_ == Type::Matrix && u_.mat) {
+        std::memcpy(dst, u_.mat, 16);
+    } else {
+        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+    }
+}
+
+void PropValue::copy_matrix(float dst[16]) const {
+    if (type_ == Type::Matrix && u_.mat) {
+        std::memcpy(dst, u_.mat, 64);
+    } else if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) {
+        std::memcpy(dst, u_.vec, 16);
+        std::memset(dst + 4, 0, 48);
+    } else {
+        std::memset(dst, 0, 64);
+    }
+}
+
+void PropValue::copy_st(float dst[4]) const {
+    if (type_ == Type::Texture) {
+        std::memcpy(dst, u_.tex.st, 16);
+    } else {
+        dst[0] = 1.0f;
+        dst[1] = 1.0f;
+        dst[2] = 0.0f;
+        dst[3] = 0.0f;
+    }
+}
+
+size_t PropValue::heap_bytes() const {
+    if (type_ == Type::Matrix && u_.mat) return 16 * sizeof(float);
+    if (type_ == Type::Array && u_.arr.data) return size_t(u_.arr.capacity) * sizeof(float);
+    return 0;
+}
+
+void PropValue::set_float(float f) {
+    free_heap();
+    type_ = Type::Float;
+    u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = f;
+}
+
+void PropValue::set_vector(const float v[4]) {
+    free_heap();
+    type_ = Type::Vector;
+    std::memcpy(u_.vec, v, 16);
+}
+
+void PropValue::set_matrix(const float m[16]) {
+    if (type_ == Type::Matrix && u_.mat) {
+        std::memcpy(u_.mat, m, 64);
+        return;
+    }
+    float* buf = new float[16];
+    std::memcpy(buf, m, 64);
+    free_heap();
+    type_ = Type::Matrix;
+    u_.mat = buf;
+}
+
+void PropValue::set_texture(Texture* t, const float st[4]) {
+    free_heap();
+    type_ = Type::Texture;
+    u_.tex.ptr = t;
+    std::memcpy(u_.tex.st, st, 16);
+}
+
+void PropValue::set_array(const float* values, size_t floats) {
+    const uint32_t n = uint32_t(floats);
+    if (type_ == Type::Array && n <= u_.arr.capacity) {
+        u_.arr.count = n;
+        if (n > 0) {
+            if (values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
+            else std::memset(u_.arr.data, 0, size_t(n) * sizeof(float));
+        }
+        return;
+    }
+    float* buf = nullptr;
+    if (n > 0) {
+        buf = new float[n];
+        if (values) std::memcpy(buf, values, size_t(n) * sizeof(float));
+        else std::memset(buf, 0, size_t(n) * sizeof(float));
+    }
+    free_heap();
+    type_ = Type::Array;
+    u_.arr.data = buf;
+    u_.arr.count = n;
+    u_.arr.capacity = n;
+}
+
+PropValue& PropertySheet::find_or_add(int32_t id) {
+    if (PropValue* v = find(id)) return *v;
+    props_.emplace_back(id, PropValue());
+    return props_.back().second;
+}
+
+void PropertySheet::set_float(int32_t id, float f) { find_or_add(id).set_float(f); }
+
+void PropertySheet::set_vector(int32_t id, const float f[4]) { find_or_add(id).set_vector(f); }
+
+void PropertySheet::set_matrix(int32_t id, const float m[16]) { find_or_add(id).set_matrix(m); }
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
-    PropValue* existing = find(id);
+    PropValue& v = find_or_add(id);
     float st[4] = {1, 1, 0, 0};
-    if (existing && existing->type == PropValue::Type::Texture) std::memcpy(st, existing->st, 16);
-    PropValue& v = set(id, PropValue::Type::Texture);
-    v.texture = t;
-    std::memcpy(v.st, st, 16);
+    v.copy_st(st);
+    v.set_texture(t, st);
 }
 
 void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
-    PropValue* existing = find(id);
-    Texture* t = existing && existing->type == PropValue::Type::Texture ? existing->texture : nullptr;
-    PropValue& v = set(id, PropValue::Type::Texture);
-    v.texture = t;
-    std::memcpy(v.st, st, 16);
+    PropValue& v = find_or_add(id);
+    Texture* t = v.texture();
+    v.set_texture(t, st);
 }
 
 void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
-    PropValue& v = set(id, PropValue::Type::Array);
-    v.array.assign(values, values + floats);
+    find_or_add(id).set_array(values, floats);
 }
 
 bool PropertySheet::erase(int32_t id) {
-    for (size_t i = 0; i < props_.size(); i++)
-        if (props_[i].first == id) {
-            props_.erase(props_.begin() + long(i));
+    for (auto it = props_.begin(); it != props_.end(); ++it)
+        if (it->first == id) {
+            props_.erase(it);
             return true;
         }
     return false;
@@ -113,7 +321,7 @@ bool PropertySheet::erase(int32_t id) {
 
 void PropertySheet::forget_texture(const Texture* t) {
     for (auto& p : props_)
-        if (p.second.type == PropValue::Type::Texture && p.second.texture == t) p.second.texture = nullptr;
+        if (p.second.texture() == t) p.second.clear_texture();
 }
 
 PropertySheet& global_properties() {

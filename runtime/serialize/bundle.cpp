@@ -111,7 +111,9 @@ std::unique_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
     if (!r.ok()) { fail(error, "truncated bundle header"); return nullptr; }
     if (total > f.size()) { fail(error, "bundle size exceeds file"); return nullptr; }
     if (b->format_ >= 7) r.align(16);
+    if (info_compressed > f.size() || info_size > (64u << 20)) { fail(error, "blocks info out of range"); return nullptr; }
     uint64_t info_at = (flags & kBlocksInfoAtEnd) ? f.size() - info_compressed : r.pos();
+    if (info_at > f.size() || info_compressed > f.size() - info_at) { fail(error, "blocks info out of range"); return nullptr; }
 
     std::vector<uint8_t> packed(info_compressed), info(info_size);
     if (!f.read(info_at, packed.data(), packed.size())) { fail(error, "blocks info read failed"); return nullptr; }

@@ -5,8 +5,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +17,66 @@
 #include "core/profile.h"
 
 namespace radical {
+
+namespace {
+
+// Ref-counted intern pool for CompactName: repeated scene/prefab names share one heap block, and
+// entries are freed when their last CompactName drops them. Allocated once and intentionally
+// leaked at process exit so static destruction order cannot race with global/test Objects.
+struct NameInternPool {
+    std::mutex mtx;
+    std::unordered_map<std::string_view, CompactName::Entry*> by_text;
+};
+
+NameInternPool& name_pool() {
+    static NameInternPool* p = new NameInternPool();
+    return *p;
+}
+
+}  // namespace
+
+CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
+    if (!s || n == 0) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    std::string_view sv(s, n);
+    if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
+        ++it->second->refs;
+        return it->second;
+    }
+    const size_t bytes = offsetof(Entry, data) + n + 1;
+    auto* e = static_cast<Entry*>(std::malloc(bytes));
+    if (!e) throw std::bad_alloc();
+    e->refs = 1;
+    e->len = uint32_t(n);
+    std::memcpy(e->data, s, n);
+    e->data[n] = '\0';
+    try {
+        pool.by_text.emplace(std::string_view(e->data, e->len), e);
+    } catch (...) {
+        std::free(e);
+        throw;
+    }
+    return e;
+}
+
+CompactName::Entry* CompactName::intern_retain(Entry* e) {
+    if (!e) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    ++e->refs;
+    return e;
+}
+
+void CompactName::intern_release(Entry* e) {
+    if (!e) return;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    if (--e->refs == 0) {
+        pool.by_text.erase(std::string_view(e->data, e->len));
+        std::free(e);
+    }
+}
 
 namespace {
 
@@ -109,18 +171,24 @@ std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
 // Open addressing (linear probing, backward-shift deletion) over object pointers.
+// 70% max load factor with 1.5x growth and Lemire fast-range indexing keeps probe chains short
+// while avoiding 2x overshoot on large scenes.
 struct PointerSet {
     std::vector<const Object*> slots;
     size_t used = 0;
-    static size_t hash(const Object* p) {
+    static uint32_t hash(const Object* p) {
         uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
         x *= 0x9E3779B97F4A7C15ull;
-        return size_t(x ^ (x >> 29));
+        return uint32_t((x ^ (x >> 29)) >> 32);
     }
-    size_t mask() const { return slots.size() - 1; }
+    size_t home_of(const Object* p) const {
+        return size_t((uint64_t(hash(p)) * uint64_t(slots.size())) >> 32);
+    }
+    size_t next_idx(size_t i) const { return (i + 1 == slots.size()) ? 0 : (i + 1); }
     void insert(const Object* p) {
-        if ((used + 1) * 2 > slots.size()) {
-            std::vector<const Object*> grown(slots.empty() ? 1024 : slots.size() * 2, nullptr);
+        if ((used + 1) * 10 > slots.size() * 7) {
+            const size_t next_cap = slots.empty() ? 1024 : (slots.size() + (slots.size() >> 1));
+            std::vector<const Object*> grown(next_cap, nullptr);
             std::vector<const Object*> old;
             old.swap(slots);
             slots.swap(grown);
@@ -131,24 +199,27 @@ struct PointerSet {
         used++;
     }
     void place(const Object* p) {
-        size_t i = hash(p) & mask();
-        while (slots[i]) i = (i + 1) & mask();
+        size_t i = home_of(p);
+        while (slots[i]) i = next_idx(i);
         slots[i] = p;
     }
     bool contains(const Object* p) const {
         if (slots.empty()) return false;
-        for (size_t i = hash(p) & mask(); slots[i]; i = (i + 1) & mask())
+        for (size_t i = home_of(p); slots[i]; i = next_idx(i))
             if (slots[i] == p) return true;
         return false;
     }
     void erase(const Object* p) {
         if (slots.empty()) return;
-        size_t i = hash(p) & mask();
-        while (slots[i] && slots[i] != p) i = (i + 1) & mask();
+        const size_t cap = slots.size();
+        size_t i = home_of(p);
+        while (slots[i] && slots[i] != p) i = next_idx(i);
         if (!slots[i]) return;
-        for (size_t j = (i + 1) & mask(); slots[j]; j = (j + 1) & mask()) {
-            size_t home = hash(slots[j]) & mask();
-            if (((j - home) & mask()) >= ((j - i) & mask())) {
+        for (size_t j = next_idx(i); slots[j]; j = next_idx(j)) {
+            size_t home = home_of(slots[j]);
+            size_t dist_home = (j >= home) ? (j - home) : (cap - home + j);
+            size_t dist_hole = (j >= i) ? (j - i) : (cap - i + j);
+            if (dist_home >= dist_hole) {
                 slots[i] = slots[j];
                 i = j;
             }
@@ -158,29 +229,102 @@ struct PointerSet {
     }
 };
 PointerSet g_live;
-std::atomic<uint64_t> g_destroy_epoch{0};
-struct LiveCache {
-    Object* ptrs[4] = {};
-    uint8_t next = 0;
-    uint64_t epoch = ~uint64_t(0);
-};
-thread_local LiveCache t_live_cache;
+// Start epochs at 1 so zero-initialized cache entries never match.
+// Worker threads validate against g_worker_*_epoch (bumped on every destroy/re-id).
+// The main thread owns g_main_cache exclusively: main-thread destroys/re-ids evict only the
+// affected slot in O(1) without invalidating the rest of the cache; off-main destroys/re-ids
+// bump g_main_*_epoch so the main thread's cache invalidates atomically with zero data races.
+std::atomic<uint64_t> g_worker_destroy_epoch{1};
+std::atomic<uint64_t> g_worker_id_epoch{1};
+std::atomic<uint64_t> g_main_destroy_epoch{1};
+std::atomic<uint64_t> g_main_id_epoch{1};
 
-void cache_live_object(Object* o, uint64_t epoch) {
-    if (t_live_cache.epoch != epoch) {
-        t_live_cache.ptrs[0] = o;
-        t_live_cache.ptrs[1] = t_live_cache.ptrs[2] = t_live_cache.ptrs[3] = nullptr;
-        t_live_cache.next = 1;
-        t_live_cache.epoch = epoch;
+struct ObjectThreadCache {
+    static constexpr size_t kLiveSize = 512;
+    static constexpr size_t kLiveShift = 55;  // top 9 bits of 64-bit Fibonacci hash -> [0, 511]
+    static constexpr size_t kIdSize = 256;
+    static constexpr size_t kIdShift = 24;  // top 8 bits of 32-bit Knuth hash -> [0, 255]
+
+    struct LiveEntry {
+        Object* ptr = nullptr;
+        uint64_t epoch = 0;
+    };
+    struct IdEntry {
+        Object* ptr = nullptr;
+        uint64_t epoch = 0;
+        int32_t id = 0;
+    };
+
+    LiveEntry live[kLiveSize] = {};
+    IdEntry ids[kIdSize] = {};
+
+    static size_t live_index(const Object* p) {
+        const uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 4;
+        return size_t((x * 11400714819323198485ull) >> kLiveShift);
+    }
+    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> kIdShift); }
+};
+ObjectThreadCache g_main_cache;
+thread_local ObjectThreadCache t_obj_cache;
+
+void cache_live_object(Object* o) {
+    if (profile::on_main()) {
+        ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
+        e.ptr = o;
+        e.epoch = g_main_destroy_epoch.load(std::memory_order_relaxed);
         return;
     }
-    for (Object* p : t_live_cache.ptrs)
-        if (p == o) return;
-    t_live_cache.ptrs[t_live_cache.next] = o;
-    t_live_cache.next = uint8_t((t_live_cache.next + 1) & 3u);
+    ObjectThreadCache::LiveEntry& e = t_obj_cache.live[ObjectThreadCache::live_index(o)];
+    e.ptr = o;
+    e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
+}
+
+void cache_id_object(int32_t id, Object* o) {
+    if (profile::on_main()) {
+        ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
+        e.id = id;
+        e.ptr = o;
+        e.epoch = g_main_id_epoch.load(std::memory_order_relaxed);
+        return;
+    }
+    ObjectThreadCache::IdEntry& e = t_obj_cache.ids[ObjectThreadCache::id_index(id)];
+    e.id = id;
+    e.ptr = o;
+    e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
+}
+
+void evict_main_live(const Object* o) {
+    ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
+    if (e.ptr == o) {
+        e.ptr = nullptr;
+        e.epoch = 0;
+    }
+}
+
+void evict_main_id(int32_t id) {
+    ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
+    if (e.id == id) {
+        e.ptr = nullptr;
+        e.epoch = 0;
+        e.id = 0;
+    }
 }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
+std::atomic<GameObjectActivityHook> g_activity_hook{nullptr};
+std::atomic<ComponentAttachHook> g_component_attach_hook{nullptr};
+
+bool is_activity_observed_component(const Component* c) {
+    return c && c->class_id == ClassID::SpriteRenderer;
+}
+
+void notify_activity_changed(GameObject* go) {
+    if (GameObjectActivityHook hook = g_activity_hook.load(std::memory_order_acquire)) hook(go);
+}
+
+void notify_component_attach(Component* c) {
+    if (ComponentAttachHook hook = g_component_attach_hook.load(std::memory_order_acquire)) hook(c);
+}
 
 // Graveyard: logically destroyed Objects wait here until a safe point (frame boundary or top-level
 // scene load/unload) so raw Object* pointers held across managed callbacks remain valid to check
@@ -310,6 +454,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::EdgeCollider2D: return "EdgeCollider2D";
         case ClassID::CapsuleCollider2D: return "CapsuleCollider2D";
         case ClassID::PlatformEffector2D: return "PlatformEffector2D";
+        case ClassID::BoxCollider: return "BoxCollider";
         case ClassID::ParticleSystem: return "ParticleSystem";
         case ClassID::ParticleSystemRenderer: return "ParticleSystemRenderer";
         case ClassID::Placeholder: return "Placeholder";
@@ -333,21 +478,21 @@ Object::Object(ClassID id)
     register_object();
 }
 
-const std::string& Object::effective_name() const {
+const CompactName& Object::effective_name() const {
     if (is_component()) {
         if (const GameObject* go = static_cast<const Component*>(this)->game_object) return go->name;
     }
     return name;
 }
 
-void Object::set_effective_name(std::string n) {
+void Object::set_effective_name(std::string_view n) {
     if (is_component()) {
         if (GameObject* go = static_cast<Component*>(this)->game_object) {
-            go->name = std::move(n);
+            go->name = n;
             return;
         }
     }
-    name = std::move(n);
+    name = n;
 }
 
 namespace {
@@ -484,10 +629,16 @@ void Object::register_object() {
     g_live_count++;
     registered_.store(true, std::memory_order_release);
     committed = true;
-    cache_live_object(this, g_destroy_epoch.load(std::memory_order_relaxed));
+    cache_live_object(this);
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
+void set_game_object_activity_hook(GameObjectActivityHook hook) {
+    g_activity_hook.store(hook, std::memory_order_release);
+}
+void set_component_attach_hook(ComponentAttachHook hook) {
+    g_component_attach_hook.store(hook, std::memory_order_release);
+}
 
 void set_allow_destroy_under_snapshot_for_test(bool allow) {
     g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
@@ -523,7 +674,15 @@ void Object::begin_destroy() {
         g_live_count--;
         if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
-        g_destroy_epoch.fetch_add(1, std::memory_order_release);
+        g_worker_destroy_epoch.fetch_add(1, std::memory_order_release);
+        g_worker_id_epoch.fetch_add(1, std::memory_order_release);
+        if (profile::on_main()) {
+            evict_main_live(this);
+            evict_main_id(instance_id);
+        } else {
+            g_main_destroy_epoch.fetch_add(1, std::memory_order_release);
+            g_main_id_epoch.fetch_add(1, std::memory_order_release);
+        }
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
         const uint32_t idx = class_index;
         if (idx < c.size() && c[idx] == this) {
@@ -662,11 +821,87 @@ void flush_graveyard() {
 
 size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquire); }
 
+namespace {
+
+bool is_transform_component(const Component* c) {
+    return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform);
+}
+
+void propagate_active_to_children(Transform* root, bool root_active, bool force) {
+    if (!root || root->children.empty()) return;
+    std::vector<std::pair<Transform*, bool>> stack;
+    stack.reserve(root->children.size());
+    for (Transform* ch : root->children)
+        if (ch) stack.emplace_back(ch, root_active);
+    while (!stack.empty()) {
+        auto [node, parent_active] = stack.back();
+        stack.pop_back();
+        GameObject* g = node->game_object;
+        bool node_active = false;
+        if (g) {
+            node_active = parent_active && g->active_self();
+            if (g->active_in_hierarchy() == node_active && !force) continue;
+            g->apply_active_in_hierarchy(node_active);
+        }
+        for (Transform* ch : node->children)
+            if (ch) stack.emplace_back(ch, node_active);
+    }
+}
+
+}  // namespace
+
+void notify_persistent_asset_changed(Object* o) {
+    if (!o) return;
+    if (o->class_id == ClassID::GameObject) {
+        auto* go = static_cast<GameObject*>(o);
+        if (go->has_activity_observer()) notify_activity_changed(go);
+    } else if (o->is_component()) {
+        auto* c = static_cast<Component*>(o);
+        if (is_activity_observed_component(c)) notify_component_attach(c);
+    }
+}
+
+void GameObject::apply_active_in_hierarchy(bool v) {
+    const bool changed = (active_in_hierarchy_ != v);
+    active_in_hierarchy_ = v;
+    if (changed && has_activity_observer_) notify_activity_changed(this);
+}
+
+void GameObject::refresh_active_in_hierarchy(bool force_children) {
+    bool v = active_;
+    if (v) {
+        for (Transform* t = transform(); t; t = t->parent) {
+            GameObject* g = t->game_object;
+            if (!g || !g->active_) {
+                v = false;
+                break;
+            }
+        }
+    }
+    const bool changed = (active_in_hierarchy_ != v);
+    active_in_hierarchy_ = v;
+    if (changed && has_activity_observer_) notify_activity_changed(this);
+    if (!changed && !force_children) return;
+    propagate_active_to_children(transform(), v, force_children);
+}
+
+void GameObject::set_active_self(bool active) {
+    if (active_ == active) return;
+    active_ = active;
+    refresh_active_in_hierarchy(false);
+}
+
 void Component::unlink_component() {
     if (game_object) {
-        auto& comps = game_object->components;
+        GameObject* old_go = game_object;
+        auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
+        if (is_activity_observed_component(this)) notify_component_attach(this);
+        if (is_transform_component(this)) {
+            propagate_active_to_children(static_cast<Transform*>(this), false, false);
+            old_go->refresh_active_in_hierarchy(false);
+        }
     }
 }
 
@@ -683,10 +918,15 @@ void Transform::unlink_transform() {
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
     }
-    for (Transform* child : children) {
+    std::vector<Transform*> detached;
+    detached.swap(children);
+    for (Transform* child : detached) {
         if (child && child->parent == this) child->parent = nullptr;
     }
-    children.clear();
+    if (game_object) game_object->refresh_active_in_hierarchy(false);
+    for (Transform* child : detached) {
+        if (child && child->game_object) child->game_object->refresh_active_in_hierarchy(false);
+    }
 }
 
 void Transform::on_retire() {
@@ -701,10 +941,17 @@ Transform::~Transform() {
 
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
-    for (Component* c : components) {
-        if (c && c->game_object == this) c->game_object = nullptr;
+    Transform* tr = transform();
+    const bool notify_obs = has_activity_observer_;
+    std::vector<Component*> old_comps;
+    old_comps.swap(components);
+    for (Component* c : old_comps) {
+        if (c && c->game_object == this) {
+            c->game_object = nullptr;
+            if (notify_obs && is_activity_observed_component(c)) notify_component_attach(c);
+        }
     }
-    components.clear();
+    if (tr) propagate_active_to_children(tr, false, false);
 }
 
 void GameObject::on_retire() { unlink_game_object(); }
@@ -783,12 +1030,21 @@ Transform* GameObject::transform() const {
 
 void GameObject::add_component(Component* c) {
     if (!c || c->game_object == this) return;
-    if (c->game_object) {
-        auto& old = c->game_object->components;
+    GameObject* old_go = c->game_object;
+    if (old_go) {
+        auto& old = old_go->components;
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
     components.push_back(c);
+    if (is_activity_observed_component(c)) {
+        has_activity_observer_ = true;
+        notify_component_attach(c);
+    }
+    if (is_transform_component(c)) {
+        if (old_go) old_go->refresh_active_in_hierarchy(false);
+        refresh_active_in_hierarchy(true);
+    }
 }
 
 static Vector3 transform_point_from(const Transform* start, Vector3 p) {
@@ -932,6 +1188,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         const Vector3 lz = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_z) : world_z);
         local_scale = {lx.x, ly.y, lz.z};
     }
+    if (game_object) game_object->refresh_active_in_hierarchy(false);
 }
 
 bool Transform::is_child_of(const Transform* ancestor) const {
@@ -944,8 +1201,8 @@ bool Transform::is_child_of(const Transform* ancestor) const {
 Rect RectTransform::rect() const {
     float width = size_delta.x;
     float height = size_delta.y;
-    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
-        Rect pr = prt->rect();
+    if (parent && parent->class_id == ClassID::RectTransform) {
+        Rect pr = static_cast<const RectTransform*>(parent)->rect();
         width += (anchor_max.x - anchor_min.x) * pr.width;
         height += (anchor_max.y - anchor_min.y) * pr.height;
     }
@@ -953,8 +1210,8 @@ Rect RectTransform::rect() const {
 }
 
 Vector2 RectTransform::anchor_pivot_in_parent() const {
-    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
-        Rect pr = prt->rect();
+    if (parent && parent->class_id == ClassID::RectTransform) {
+        Rect pr = static_cast<const RectTransform*>(parent)->rect();
         return {pr.x + (anchor_min.x * (1.0f - pivot.x) + anchor_max.x * pivot.x) * pr.width,
                 pr.y + (anchor_min.y * (1.0f - pivot.y) + anchor_max.y * pivot.y) * pr.height};
     }
@@ -971,6 +1228,12 @@ void RectTransform::set_local_position(const Vector3& lp) {
     Vector2 ap = anchor_pivot_in_parent();
     anchored_position = {lp.x - ap.x, lp.y - ap.y};
 }
+
+static std::atomic<uint64_t> g_layer_generation{0};
+
+uint64_t layer_generation() { return g_layer_generation.load(std::memory_order_acquire); }
+
+void bump_layer_generation() { g_layer_generation.fetch_add(1, std::memory_order_release); }
 
 int32_t instance_id_offset() {
     // Object is not standard-layout (it has a vtable), but GCC and Clang define offsetof for
@@ -1065,6 +1328,15 @@ ObjectTableMemory object_table_memory() {
         m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
         m.moved.add(g_moved.bucket_count() * sizeof(void*));
     }
+    {
+        NameInternPool& pool = name_pool();
+        std::lock_guard<std::mutex> plock(pool.mtx);
+        if (!pool.by_text.empty() || pool.by_text.bucket_count() > 0) {
+            m.slots.add_repeated(pool.by_text.size(),
+                                 sizeof(void*) + sizeof(std::pair<const std::string_view, CompactName::Entry*>));
+            m.slots.add(pool.by_text.bucket_count() * sizeof(void*));
+        }
+    }
     return m;
 }
 
@@ -1073,8 +1345,20 @@ HeapBytes object_table_bytes() { return object_table_memory().total(); }
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
 Object* find_object(int32_t instance_id) {
+    if (instance_id == 0) return nullptr;
+    const bool main = profile::on_main();
+    const uint64_t ep = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_acquire);
+    ObjectThreadCache::IdEntry& e =
+        (main ? g_main_cache : t_obj_cache).ids[ObjectThreadCache::id_index(instance_id)];
+    if (e.id == instance_id && e.epoch == ep) return e.ptr;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    return find_object_locked(instance_id);
+    Object* o = find_object_locked(instance_id);
+    if (o) {
+        e.id = instance_id;
+        e.ptr = o;
+        e.epoch = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_relaxed);
+    }
+    return o;
 }
 
 bool set_instance_id(Object* o, int32_t instance_id) {
@@ -1086,23 +1370,31 @@ bool set_instance_id(Object* o, int32_t instance_id) {
               class_id_name(existing->class_id));
         return false;
     }
-    if (o->instance_id != slot_id(o->slot)) erase_moved_locked(o->instance_id, o);
+    const int32_t old_id = o->instance_id;
+    if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     o->instance_id = instance_id;
     if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
+    g_worker_id_epoch.fetch_add(1, std::memory_order_release);
+    if (profile::on_main()) {
+        evict_main_id(old_id);
+    } else {
+        g_main_id_epoch.fetch_add(1, std::memory_order_release);
+    }
+    cache_id_object(instance_id, o);
     return true;
 }
 
 Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
-    const uint64_t ep = g_destroy_epoch.load(std::memory_order_acquire);
-    if (t_live_cache.epoch == ep &&
-        (t_live_cache.ptrs[0] == o || t_live_cache.ptrs[1] == o || t_live_cache.ptrs[2] == o ||
-         t_live_cache.ptrs[3] == o))
-        return o;
+    const bool main = profile::on_main();
+    const uint64_t ep = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_acquire);
+    ObjectThreadCache::LiveEntry& e = (main ? g_main_cache : t_obj_cache).live[ObjectThreadCache::live_index(o)];
+    if (e.ptr == o && e.epoch == ep) return o;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     if (!g_live.contains(o)) return nullptr;
-    cache_live_object(o, g_destroy_epoch.load(std::memory_order_relaxed));
+    e.ptr = o;
+    e.epoch = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_relaxed);
     return o;
 }
 

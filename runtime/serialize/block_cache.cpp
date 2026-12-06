@@ -31,7 +31,9 @@ void BlockCache::set_initial_blocks(size_t blocks) {
 }
 
 BlockCache& BlockCache::shared() {
-    static BlockCache cache([] {
+    // Never destroyed: SerializedFiles owned by other globals (the asset database) call forget() from
+    // their destructors at exit, which may run after a function-local static here would be gone.
+    static BlockCache& cache = *new BlockCache([] {
         size_t blocks = env_count("RADICAL_IO_CACHE_BLOCKS");
         if (!blocks) blocks = g_initial_blocks.load(std::memory_order_acquire);
         if (!blocks) blocks = kDefaultBlocks;

@@ -236,6 +236,26 @@ float LineParameters::width_at(float t) const {
 float LineParameters::max_half_width() const {
     float m = 0;
     for (const NativeKeyframe& k : width_curve.keys) m = std::max(m, std::fabs(k.value));
+    // Cover cubic Hermite overshoot between keys: f(u) = c0 + u*(c1 + u*(c2 + u*c3)) on [0, 1].
+    for (const particles::Curve::Seg& s : width_curve.segs) {
+        auto check = [&](float u) {
+            if (u > 0.0f && u < 1.0f) {
+                const float v = s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
+                m = std::max(m, std::fabs(v));
+            }
+        };
+        const float a = 3.0f * s.c3, b = 2.0f * s.c2, c = s.c1;
+        if (std::fabs(a) > 1e-12f) {
+            const float disc = b * b - 4.0f * a * c;
+            if (disc >= 0.0f) {
+                const float sq = std::sqrt(disc);
+                check((-b - sq) / (2.0f * a));
+                check((-b + sq) / (2.0f * a));
+            }
+        } else if (std::fabs(b) > 1e-12f) {
+            check(-c / b);
+        }
+    }
     return std::fabs(width_multiplier) * m * 0.5f;
 }
 
@@ -317,6 +337,29 @@ Vector3 line_world_center(const LineRenderer* r) {
     return t ? transform_local_to_world(t).point(c) : c;
 }
 
+bool line_world_bounds(const LineRenderer* r, Vector3& center, Vector3& extents) {
+    if (!r || r->positions.empty()) return false;
+    Vector3 lc, le;
+    if (r->get_custom_bounds(lc, le)) {
+        r->compute_world_bounds(center, extents);
+        return true;
+    }
+    const bool local = !r->use_world_space;
+    Transform* t = (local && r->game_object) ? r->game_object->transform() : nullptr;
+    const Matrix4 to_world = t ? transform_local_to_world(t) : Matrix4::identity();
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& p : r->positions) {
+        const Vector3 w = t ? to_world.point(p) : p;
+        lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
+        hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};
+    }
+    // Strip half-width is in world units and sharp-corner miters cap at 4x in build_strip.
+    const float pad = r->max_half_width() * 4.0f;
+    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    extents = {(hi.x - lo.x) * 0.5f + pad, (hi.y - lo.y) * 0.5f + pad, (hi.z - lo.z) * 0.5f + pad};
+    return true;
+}
+
 bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, LineGeometry& out) {
     out.positions.clear();
     out.uv.clear();
@@ -391,6 +434,27 @@ void TrailRenderer::compute_local_bounds(Vector3& center, Vector3& extents) cons
         true, max_half_width(), center, extents);
 }
 
+bool trail_world_bounds(const TrailRenderer* r, Vector3& center, Vector3& extents) {
+    if (!r || r->points.empty()) return false;
+    Vector3 lc, le;
+    if (r->get_custom_bounds(lc, le)) {
+        r->compute_world_bounds(center, extents);
+        return true;
+    }
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    auto grow = [&](const Vector3& w) {
+        lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
+        hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};
+    };
+    for (const TrailRenderer::Point& p : r->points) grow(p.position);
+    if (r->emitting && r->game_object)
+        if (Transform* tr = r->game_object->transform()) grow(tr->position());
+    const float pad = r->max_half_width() * 4.0f;
+    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    extents = {(hi.x - lo.x) * 0.5f + pad, (hi.y - lo.y) * 0.5f + pad, (hi.z - lo.z) * 0.5f + pad};
+    return true;
+}
+
 void update_trails() {
     // Every trail, kept until one is made or destroyed (class_generation); holding a shared_ptr snapshot across the
     // loop guarantees re-entrant creation/destruction cannot invalidate iteration.
@@ -399,7 +463,7 @@ void update_trails() {
     for (TrailRenderer* tr : *trails) {
         if (tr->is_destroyed() || !tr->enabled) continue;
         GameObject* go = tr->game_object;
-        if (!go || !go->active || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;
+        if (!go || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;
         tr->update();  // may queue a destroy (applied after the loop, at flush_pending_destroys)
     }
 }

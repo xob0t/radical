@@ -1,6 +1,8 @@
 // Shader and Material objects: loading from data, Shader.Find, shader defaults.
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "assets/assets.h"
 #include "core/log.h"
@@ -100,6 +102,8 @@ Object* load_material(serialize::ObjectHandle h) {
         mat->props.set_vector(property_id(c.name), v);
     }
     mat->apply_shader_defaults();
+    mat->props.shrink_to_fit();
+    mat->keywords.shrink_to_fit();
     return mat;
 }
 
@@ -113,19 +117,32 @@ Shader* find_shader(const std::string& name) {
         if (o->name == name) return static_cast<Shader*>(o);
     if (!assets::is_open()) return nullptr;
     serialize::AssetDatabase& db = assets::db();
-    // The game's files first, then the built-in resources the player always has.
-    std::vector<serialize::SerializedFile*> files = db.files();
-    for (const char* builtin : {"Resources/unity default resources", "Resources/unity_builtin_extra"})
-        if (serialize::SerializedFile* f = db.file(builtin))
-            if (std::find(files.begin(), files.end(), f) == files.end()) files.push_back(f);
-    for (serialize::SerializedFile* f : files) {
+    struct ShaderFileIndex {
+        const serialize::AssetDatabase* db = nullptr;
+        std::unordered_set<const serialize::SerializedFile*> indexed_files;
+        std::unordered_map<std::string, serialize::ObjectHandle> by_name;
+    };
+    static ShaderFileIndex idx;
+    if (idx.db != &db) {
+        idx.db = &db;
+        idx.indexed_files.clear();
+        idx.by_name.clear();
+    }
+    auto index_file = [&](serialize::SerializedFile* f) {
+        if (!f || !idx.indexed_files.insert(f).second) return;
         for (const serialize::ObjectInfo& info : f->objects()) {
             if (f->object_class_id(info) != 48) continue;
             serialize::ObjectHandle h{f, &info};
             serialize::unity::Shader s;
-            if (db.load(h, s) && s.name == name) return dynamic_cast<Shader*>(assets::load(h));
+            if (db.load(h, s) && !s.name.empty()) idx.by_name.emplace(std::move(s.name), h);
         }
-    }
+    };
+    // The game's files first, then the built-in resources the player always has.
+    for (serialize::SerializedFile* f : db.files()) index_file(f);
+    for (const char* builtin : {"Resources/unity default resources", "Resources/unity_builtin_extra"})
+        index_file(db.file(builtin));
+    auto it = idx.by_name.find(name);
+    if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
     return nullptr;
 }
 

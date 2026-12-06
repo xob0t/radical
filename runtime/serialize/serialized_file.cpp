@@ -114,6 +114,8 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
         }
         if (idx > 0 && objects_[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
         const uint64_t start = format_ >= 22 ? r.u64() : r.u32();
+        if (data_offset_ > file_->size() || start > file_->size() - data_offset_)
+            return fail(error, "object data out of range");
         const uint64_t abs_offset = data_offset_ + start;
         const uint32_t size = r.u32();
         const int32_t type_id = r.i32();
@@ -333,7 +335,7 @@ namespace {
 bool first_mismatch(const std::string& schema_version, int32_t class_id) {
     static LogOnceKeySite site;
     const std::string key = schema_version + "#" + std::to_string(class_id);
-    return log_once_claim_key(site, key.c_str());
+    return log_once_claim_key(site, key.c_str(), "serialize");
 }
 }  // namespace
 

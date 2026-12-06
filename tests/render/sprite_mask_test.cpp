@@ -9,6 +9,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "scripting/icalls.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -106,6 +107,45 @@ int main() {
         expect(&stencil_face_value(prop_face, common_comp, 8.0f) == &prop_face, "a face's own property wins");
         StateValue common_pass{0, 5}, unset_pass{0, -1};
         expect(&stencil_face_value(unset_pass, common_pass, 0.0f) == &common_pass, "an unset face's pass (Keep) takes Pass");
+        StateValue zero_comp{0, -1};
+        expect(&stencil_face_value(zero_comp, common_comp, 8.0f) == &common_comp,
+               "a face with comp 0 (Disabled/unset) takes the common Comp");
+    }
+
+    // SpriteShapeRenderer: GetBounds() writes must not be shadowed forever by an earlier SetLocalAABB call.
+    {
+        struct SpriteChannelInfo {
+            void* buffer;
+            int32_t count;
+            int32_t offset;
+            int32_t stride;
+        };
+        auto set_aabb = reinterpret_cast<void (*)(intptr_t, const Vector3*)>(
+            icalls::registered_for_test("UnityEngine.U2D.SpriteShapeRenderer::SetLocalAABB_Injected(System.IntPtr,UnityEngine.Bounds&)"));
+        auto get_data = reinterpret_cast<void (*)(intptr_t, int32_t, SpriteChannelInfo*)>(
+            icalls::registered_for_test(
+                "UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.IntPtr,UnityEngine.U2D.SpriteShapeDataType,UnityEngine.U2D.SpriteChannelInfo&)"));
+        expect(set_aabb && get_data, "SpriteShapeRenderer bounds icalls registered");
+        if (set_aabb && get_data) {
+            auto* ss = new SpriteShapeRenderer();
+            const Vector3 aabb1[2] = {{1, 2, 3}, {4, 5, 6}};
+            set_aabb(reinterpret_cast<intptr_t>(ss), aabb1);
+            Vector3 c{}, e{};
+            ss->compute_local_bounds(c, e);
+            expect(c.x == 1 && c.y == 2 && c.z == 3 && e.x == 4 && e.y == 5 && e.z == 6,
+                   "SetLocalAABB sets SpriteShapeRenderer local bounds");
+            SpriteChannelInfo info{};
+            get_data(reinterpret_cast<intptr_t>(ss), 2, &info);
+            expect(info.buffer != nullptr && info.count == 1 && info.stride == 24, "GetBounds() returns a Bounds buffer");
+            if (info.buffer) {
+                auto* b = static_cast<Vector3*>(info.buffer);
+                b[0] = {7, 8, 9};
+                b[1] = {10, 11, 12};
+                ss->compute_local_bounds(c, e);
+                expect(c.x == 7 && c.y == 8 && c.z == 9 && e.x == 10 && e.y == 11 && e.z == 12,
+                       "GetBounds() writes update bounds even after an earlier SetLocalAABB");
+            }
+        }
     }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

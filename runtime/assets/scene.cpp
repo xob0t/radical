@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,10 +51,12 @@ Object* load_game_object(ser::ObjectHandle h) {
     auto* go = new GameObject();
     go->name = std::move(d.name);
     go->layer = int32_t(d.layer);
-    go->active = d.active;
+    if (go->layer != 0) bump_layer_generation();
+    go->set_active_self(d.active);
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
+    if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
         auto* c = dynamic_cast<Component*>(o);
@@ -79,9 +82,11 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
+    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -100,9 +105,11 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
+    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -218,6 +225,55 @@ Object* load_animator(ser::ObjectHandle h) {
     return a;
 }
 
+bool env_flag_enabled(const char* name) {
+    const char* v = std::getenv(name);
+    return v && std::strcmp(v, "1") == 0;
+}
+
+bool log_fields_enabled() {
+    static const bool on = env_flag_enabled("RADICAL_LOG_FIELDS");
+    return on;
+}
+
+bool log_scene_dump_enabled() {
+    static const bool on = env_flag_enabled("RADICAL_LOG_SCENE_DUMP");
+    return on;
+}
+
+struct ScriptClassMeta {
+    std::string full_name;
+    std::string ctor_what;
+    std::string on_enable_what;
+    bool is_mono_behaviour = false;
+    const MethodInfo* ctor = nullptr;
+    const MethodInfo* on_enable = nullptr;
+};
+
+const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
+    static std::unordered_map<Il2CppClass*, ScriptClassMeta> cache;
+    auto it = cache.find(klass);
+    if (it != cache.end()) return it->second;
+    ScriptClassMeta m;
+    m.full_name = managed::class_full_name(klass);
+    m.ctor_what = m.full_name + "..ctor";
+    m.on_enable_what = m.full_name + ".OnEnable";
+    m.is_mono_behaviour = managed::is_subclass(klass, managed::classes.mono_behaviour);
+    m.ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
+    if (!m.is_mono_behaviour) {
+        for (Il2CppClass* k = klass; k && !m.on_enable; k = il2cpp::il2cpp_class_get_parent(k)) {
+            void* iter = nullptr;
+            while (const MethodInfo* fn = il2cpp::il2cpp_class_get_methods(k, &iter)) {
+                if (il2cpp::il2cpp_method_get_param_count(fn) == 0 && il2cpp::il2cpp_method_is_instance(fn) &&
+                    std::strcmp(il2cpp::il2cpp_method_get_name(fn), "OnEnable") == 0) {
+                    m.on_enable = fn;
+                    break;
+                }
+            }
+        }
+    }
+    return cache.emplace(klass, std::move(m)).first->second;
+}
+
 Object* load_mono_behaviour(ser::ObjectHandle h) {
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
@@ -237,10 +293,10 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
         return p;
     }
     Il2CppClass* klass = script->script_class;
-    std::string cname = managed::class_full_name(klass);
-    if (!managed::is_subclass(klass, managed::classes.mono_behaviour))
+    const ScriptClassMeta& meta = script_class_meta(klass);
+    if (!meta.is_mono_behaviour && log_fields_enabled())
         RLOG("scene", "%s path id %lld: %s is not a MonoBehaviour (a ScriptableObject asset); no messages are sent to it",
-             h.file->name().c_str(), (long long)h.info->path_id, cname.c_str());
+             h.file->name().c_str(), (long long)h.info->path_id, meta.full_name.c_str());
     auto* mb = new MonoBehaviour();
     mb->enabled = d.enabled;
     mb->name = std::move(d.name);
@@ -250,45 +306,33 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     // Unity constructs script instances (field initialisers run), then reads the fields over them.
     Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
     managed::bind_wrapper(mb, obj);
-    if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0)) {
-        std::string what = cname + "..ctor";
+    if (meta.ctor) {
         std::string phase_before = icalls::current_phase();
-        icalls::set_phase(what);
-        report::note_message_begin(what);
-        bool ok = managed::invoke(ctor, obj, nullptr, what.c_str());
-        report::note_message(what, ok);
+        icalls::set_phase(meta.ctor_what);
+        report::note_message_begin(meta.ctor_what);
+        bool ok = managed::invoke(meta.ctor, obj, nullptr, meta.ctor_what.c_str());
+        report::note_message(meta.ctor_what, ok);
         icalls::set_phase(phase_before);
     }
-    std::string what = cname + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
+    const bool log_fields = log_fields_enabled();
+    const bool want_summary = g_keep_field_results || log_fields;
+    std::string what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
     const size_t raw_size = d.raw.size();
-    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what);
+    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what, want_summary);
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
     std::vector<uint8_t>().swap(d.raw);
-    RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, raw_size, fr.fields,
-         fr.summary.empty() ? "" : ": ", fr.summary.c_str());
+    if (log_fields)
+        RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, raw_size, fr.fields,
+             fr.summary.empty() ? "" : ": ", fr.summary.c_str());
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
-    if (!managed::is_subclass(klass, managed::classes.mono_behaviour)) {
+    if (!meta.is_mono_behaviour && meta.on_enable) {
         // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
-        const MethodInfo* on_enable = nullptr;
-        for (Il2CppClass* k = klass; k && !on_enable; k = il2cpp::il2cpp_class_get_parent(k)) {
-            void* iter = nullptr;
-            while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
-                if (il2cpp::il2cpp_method_get_param_count(m) == 0 && il2cpp::il2cpp_method_is_instance(m) &&
-                    std::strcmp(il2cpp::il2cpp_method_get_name(m), "OnEnable") == 0) {
-                    on_enable = m;
-                    break;
-                }
-            }
-        }
-        if (on_enable) {
-            std::string ew = cname + ".OnEnable";
-            std::string phase_before = icalls::current_phase();
-            icalls::set_phase(ew);
-            report::note_message_begin(ew);
-            bool ok = managed::invoke(on_enable, obj, nullptr, ew.c_str());
-            report::note_message(ew, ok);
-            icalls::set_phase(phase_before);
-        }
+        std::string phase_before = icalls::current_phase();
+        icalls::set_phase(meta.on_enable_what);
+        report::note_message_begin(meta.on_enable_what);
+        bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
+        report::note_message(meta.on_enable_what, ok);
+        icalls::set_phase(phase_before);
     }
     attach(h, d.game_object);
     return mb;
@@ -345,16 +389,18 @@ bool load_scene(int index, LoadedScene& out) {
                      [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->execution_order < b->execution_order; });
     RLOG("scene", "%s (%s): %zu objects, %zu GameObjects, %zu scripts", out.file.c_str(), out.path.c_str(),
          f->objects().size(), out.game_objects.size(), out.scripts.size());
-    for (GameObject* go : out.game_objects) {
-        std::string comps;
-        for (Component* c : go->components)
-            comps += std::string(comps.empty() ? "" : ", ") +
-                     (c->managed_class ? managed::class_full_name(c->managed_class) : class_id_name(c->class_id));
-        Transform* t = go->transform();
-        RLOG("scene", "  '%s' id %d %s layer %d tag %s pos (%g, %g, %g)%s: %s", go->name.c_str(), go->instance_id,
-             go->active ? "active" : "inactive", go->layer, go->tag().c_str(), t ? t->local_position.x : 0.0f,
-             t ? t->local_position.y : 0.0f, t ? t->local_position.z : 0.0f,
-             t && t->parent && t->parent->game_object ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
+    if (log_scene_dump_enabled()) {
+        for (GameObject* go : out.game_objects) {
+            std::string comps;
+            for (Component* c : go->components)
+                comps += std::string(comps.empty() ? "" : ", ") +
+                         (c->managed_class ? managed::class_full_name(c->managed_class) : class_id_name(c->class_id));
+            Transform* t = go->transform();
+            RLOG("scene", "  '%s' id %d %s layer %d tag %s pos (%g, %g, %g)%s: %s", go->name.c_str(), go->instance_id,
+                 go->active_self() ? "active" : "inactive", go->layer, go->tag().c_str(), t ? t->local_position.x : 0.0f,
+                 t ? t->local_position.y : 0.0f, t ? t->local_position.z : 0.0f,
+                 t && t->parent && t->parent->game_object ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
+        }
     }
     return true;
 }
