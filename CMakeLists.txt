@@ -168,6 +168,14 @@ if(WIN32)
       INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
       DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
       COMPILE_OPTIONS -O1)
+    if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
+      radical_add_test(invoke_valuetype
+        SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+        NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+        INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
+        DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+        COMPILE_OPTIONS -O1)
+    endif()
   endif()
   radical_add_test(texture_pack_manifest
     SOURCES tests/core/texture_pack_manifest_test.cpp runtime/render/texture_pack_manifest.cpp
