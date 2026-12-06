@@ -126,6 +126,17 @@ if(WIN32)
     target_compile_options(radical_gc_verify_test PRIVATE -O1)
     target_link_options(radical_gc_verify_test PRIVATE -static)
     add_test(NAME gc_verify COMMAND radical_gc_verify_test)
+    if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
+      add_executable(radical_invoke_valuetype_test tests/dn2cpp/invoke_valuetype_test.cpp
+                     runtime/dn2cpp/dn2cpp_gc_pc.c)
+      target_include_directories(radical_invoke_valuetype_test PRIVATE runtime/dn2cpp
+                                 "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include")
+      target_compile_definitions(radical_invoke_valuetype_test PRIVATE DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC
+                                 NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL)
+      target_compile_options(radical_invoke_valuetype_test PRIVATE -O1)
+      target_link_options(radical_invoke_valuetype_test PRIVATE -static)
+      add_test(NAME invoke_valuetype COMMAND radical_invoke_valuetype_test)
+    endif()
   endif()
   add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
                  runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
