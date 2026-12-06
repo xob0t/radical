@@ -398,6 +398,74 @@ RADICAL_ICALL("UnityEngine.LayerMask::LayerToName_Injected(System.Int32,UnityEng
     managed::set_out_string(ret, assets::layer_to_name(assets::settings(), layer));
 }
 
+// GameObject.SendMessage(methodName, value, options) (player::send_message). Rubinite's SpriteSlicer2D tells sliced
+// sprites so; I2 Localization's EventCallback calls its targets with it.
+RADICAL_ICALL("UnityEngine.GameObject::SendMessage_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    player::send_message(game_object_of(self), managed::to_utf8(name), value, options);
+}
+
+namespace {
+// BroadcastMessage: the GameObject and every descendant; SendMessageUpwards: it and every ancestor. A receiver
+// anywhere satisfies RequireReceiver, which is checked once over the whole walk, as Unity does.
+bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* value) {
+    if (!go) return false;
+    bool received = player::send_message(go, name, value, 1);
+    if (Transform* t = go->transform()) {
+        std::vector<int32_t> children;
+        for (Transform* c : t->children)
+            if (c && c->game_object) children.push_back(c->game_object->instance_id);
+        for (int32_t id : children)
+            received |= broadcast_message(dynamic_cast<GameObject*>(find_object(id)), name, value);
+    }
+    return received;
+}
+
+void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
+    bool received = false;
+    if (upwards) {
+        for (GameObject* g = go; g;) {
+            received |= player::send_message(g, name, value, 1);
+            Transform* t = g->transform();
+            g = t && t->parent ? t->parent->game_object : nullptr;
+        }
+    } else {
+        received = broadcast_message(go, name, value);
+    }
+    if (!received && options == 0) player::log_no_receiver(name);
+}
+
+GameObject* component_game_object(intptr_t self) {
+    Component* c = object_cast<Component>(self);
+    return c ? c->game_object : nullptr;
+}
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.GameObject::BroadcastMessage_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_broadcast_message, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(self), managed::to_utf8(name), value, options, false);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::SendMessageUpwards_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message_upwards, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(self), managed::to_utf8(name), value, options, true);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessage_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    player::send_message(component_game_object(self), managed::to_utf8(name), value, options);
+}
+
+RADICAL_ICALL("UnityEngine.Component::BroadcastMessage_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_broadcast_message, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    message_walk(component_game_object(self), managed::to_utf8(name), value, options, false);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessageUpwards_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message_upwards, (intptr_t self, ManagedSpanWrapper* name, Il2CppObject* value, int32_t options)) {
+    message_walk(component_game_object(self), managed::to_utf8(name), value, options, true);
+}
+
 RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32_t, game_object_get_layer, (intptr_t self)) {
     GameObject* go = object_cast<GameObject>(self);
     return go ? go->layer : 0;
@@ -530,6 +598,13 @@ RADICAL_ICALL("UnityEngine.MonoBehaviour::CancelInvoke_Injected(System.IntPtr,Un
 RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_CancelInvokeAll_Injected(System.IntPtr)", void,
               mono_behaviour_cancel_invoke_all, (intptr_t self)) {
     player::cancel_invoke(object_cast<MonoBehaviour>(self));
+}
+
+// MonoBehaviour.destroyCancellationToken made its CancellationTokenSource: cancel it when the script is destroyed
+// (player.cpp, MonoBehaviour.RaiseCancellation). UniTask's GetCancellationTokenOnDestroy stops its loops through it.
+RADICAL_ICALL("UnityEngine.MonoBehaviour::OnCancellationTokenCreated_Injected(System.IntPtr)", void,
+              mono_behaviour_on_cancellation_token_created, (intptr_t self)) {
+    player::note_cancellation_token_created(object_cast<MonoBehaviour>(self));
 }
 
 RADICAL_ICALL("UnityEngine.MonoBehaviour::IsInvoking_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
