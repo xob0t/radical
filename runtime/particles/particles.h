@@ -470,6 +470,11 @@ public:
     bool enable_gpu_instancing = true, apply_active_color_space = true;
     int32_t mesh_id = 0;
     mutable ParticleSystem* cached_system = nullptr;
+    // Per-frame world-bounds cache for multi-camera frustum culling (stamped by render frame).
+    mutable int64_t bounds_cache_stamp = -1;
+    mutable size_t bounds_cache_count = 0;
+    mutable bool bounds_cache_valid = false;
+    mutable Vector3 bounds_cache_center{0, 0, 0}, bounds_cache_extents{0, 0, 0};
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -525,6 +530,10 @@ ParticleSystemRenderer* renderer_of(const ParticleSystem* ps);
 bool renderer_visible(const ParticleSystemRenderer* r);
 // Where the renderer sorts among scene renderers (its system's world position).
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
+// Conservative world-space AABB for frustum culling; returns false if bounds cannot be safely bounded.
+// Pass a non-negative `cache_stamp` (e.g. player frame count) to reuse results across cameras within one frame.
+bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents,
+                           int64_t cache_stamp = -1);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
