@@ -2033,7 +2033,7 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
     }
 }
 
-bool animator_runs(const Animator* a) {
+inline bool animator_runs(const Animator* a) {
     return a && !a->destroying && !a->persistent_asset && a->enabled && a->game_object &&
            !a->game_object->persistent_asset && !a->game_object->destroying && player::active_in_hierarchy(a->game_object);
 }
@@ -2041,9 +2041,10 @@ bool animator_runs(const Animator* a) {
 // An Animator that stopped running since the last frame loses its state unless keepAnimatorStateOnDisable is set
 // (Unity drops its playables in OnDisable), and writes its defaults first when writeDefaultValuesOnDisable is.
 void note_inactive(Animator* a) {
+    AnimatorRuntime* raw = a->runtime.get();
+    if (!raw || !raw->was_active) return;
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
-    if (!rt || !rt->was_active) return;
     rt->was_active = false;
     if (a->write_defaults_on_disable) {
         const int32_t id = a->instance_id;
@@ -2334,7 +2335,11 @@ void apply_timelines() {
 // retirement changes the generation, so no list outlives it into the next frame.
 std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
     static ClassCache<Animator> cache(ClassID::Animator);
-    return cache.get([](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+    return cache.get_filtered(
+        [](const Animator* a) {
+            return a && !a->persistent_asset && (!a->game_object || !a->game_object->persistent_asset);
+        },
+        [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
 }
 
 // The controller's first run after a director let go of its Animator (release_timeline): what only the tracks

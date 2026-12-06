@@ -152,7 +152,10 @@ struct ScriptOrder {
 
 const ScriptOrder& script_order() {
     bool rebuilt = false;
-    g_script_order.all = g_script_order.cache.get(
+    g_script_order.all = g_script_order.cache.get_filtered(
+        [](const MonoBehaviour* mb) {
+            return mb && !mb->persistent_asset && (!mb->game_object || !mb->game_object->persistent_asset);
+        },
         [](const MonoBehaviour* a, const MonoBehaviour* b) {
             if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
             return a->creation < b->creation;
@@ -192,9 +195,9 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
 }
 
 // A listed script that is still there to get messages (not destroyed since the list was made).
-bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
+inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
-bool active_and_enabled(MonoBehaviour* mb) {
+inline bool active_and_enabled(MonoBehaviour* mb) {
     return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
            !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
 }
