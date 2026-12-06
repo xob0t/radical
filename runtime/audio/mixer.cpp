@@ -397,7 +397,7 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     }
     block_buf_.assign(size_t(config_.block) * 2, 0.0f);
     block_used_ = config_.block;
-    limiter_release_coeff_ = config_.rate > 0 ? std::exp(-1.0 / (0.100 * double(config_.rate))) : 0.0;
+    limiter_release_coeff_ = config_.rate > 0 ? std::exp(-1.0f / (0.100f * float(config_.rate))) : 0.0f;
     if (!config_.frame_driven &&
         !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High)) {
@@ -1301,25 +1301,35 @@ void Mixer::mix_block(float* out) {
         master_ = to;
     }
 
-    // Output peak limiter: -1 dBFS threshold, instant attack, ~100 ms stereo-linked release.
-    // Sub-threshold frames with unity gain are untouched so Unity parity stays bit-exact.
-    constexpr double kLimiterThreshold = 0.8912509381337456;  // 10^(-1 / 20) = -1 dBFS
-    for (int i = 0; i < n; i++) {
-        const double peak = double(std::max(std::fabs(out[2 * i]), std::fabs(out[2 * i + 1])));
-        if (peak <= kLimiterThreshold && limiter_gain_ == 1.0) continue;
-        const double target = peak > kLimiterThreshold ? (kLimiterThreshold / peak) : 1.0;
-        if (target < limiter_gain_) {
-            limiter_gain_ = target;
-        } else {
-            limiter_gain_ = target - (target - limiter_gain_) * limiter_release_coeff_;
-            if (target == 1.0 && limiter_gain_ >= 1.0 - 1e-6) limiter_gain_ = 1.0;
-        }
-        const float g = float(limiter_gain_);
-        out[2 * i] *= g;
-        out[2 * i + 1] *= g;
-    }
+    // Output peak limiter: 0 dBFS threshold, instant attack, ~100 ms stereo-linked release.
+    apply_output_limiter(out, n, limiter_attenuation_, limiter_release_coeff_);
     stats_.blocks++;
     if (!paused_all_) clock_.store(now + n, std::memory_order_release);
+}
+
+void apply_output_limiter(float* stereo, int frames, float& attenuation, float release_coeff) {
+    constexpr float kLimiterThreshold = 1.0f;  // 0 dBFS
+    for (int i = 0; i < frames; i++) {
+        const float a = std::fabs(stereo[2 * i]);
+        const float b = std::fabs(stereo[2 * i + 1]);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            stereo[2 * i] = 0.0f;
+            stereo[2 * i + 1] = 0.0f;
+            continue;
+        }
+        const float peak = a > b ? a : b;
+        if (peak <= kLimiterThreshold && attenuation == 0.0f) continue;
+        const float target_atten = peak > kLimiterThreshold ? (1.0f - kLimiterThreshold / peak) : 0.0f;
+        if (target_atten > attenuation) {
+            attenuation = target_atten;
+        } else {
+            attenuation = target_atten + (attenuation - target_atten) * release_coeff;
+            if (target_atten == 0.0f && attenuation <= 1e-6f) attenuation = 0.0f;
+        }
+        const float g = 1.0f - attenuation;
+        stereo[2 * i] *= g;
+        stereo[2 * i + 1] *= g;
+    }
 }
 
 void Mixer::finish_voice(Voice& v) {

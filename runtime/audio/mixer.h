@@ -451,8 +451,8 @@ private:
     std::vector<float> block_buf_;
     int block_used_ = 0;  // frames of block_buf_ already handed out
     float master_ = 1, master_target_ = 1;
-    double limiter_gain_ = 1.0;
-    double limiter_release_coeff_ = 0.0;
+    float limiter_attenuation_ = 0.0f;
+    float limiter_release_coeff_ = 0.0f;
     bool paused_all_ = false;
     std::atomic<int64_t> clock_{0};
     Stats stats_;
@@ -515,5 +515,10 @@ private:
     StartDelay start_ring_[kStartRing];
     std::atomic<uint32_t> start_head_{0}, start_tail_{0};
 };
+
+// Output peak limiter (0 dBFS threshold, instant attack, ~100 ms stereo-linked release).
+// Tracks attenuation = (1 - gain) in float so exponential decay toward 0 converges cleanly without float32 ULP stall.
+// Non-finite samples are zeroed without updating attenuation; sub-threshold samples at unity pass bit-exact.
+void apply_output_limiter(float* stereo, int frames, float& attenuation, float release_coeff);
 
 }  // namespace radical::audio

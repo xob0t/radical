@@ -50,7 +50,7 @@ void test_stream_underrun() {
     check(head && silent_gap, "a plays its prefill, then silence while the stream has nothing");
     check(tail, "after the stream catches up, a plays clip frame t at its output frame s0 + t (no delay)");
     bool join = true;
-    for (int64_t f = 0; f < 5000; f++) join &= out[size_t(2 * (s0 + spec.samples + f))] == s16(int(f + 9) % 28000 + 1);
+    for (int64_t f = 0; f < 5000; f++) join &= out[size_t(2 * (s0 + spec.samples + f))] == s16(int(f + 9) % 30000 + 1);
     check(join && out[size_t(2 * (s0 + spec.samples - 1))] == clip_l(spec.samples - 1),
           "the loop scheduled at a's end still joins sample for sample (underruns counted: %llu)",
           (unsigned long long)m.stats().underruns.load());
@@ -582,11 +582,10 @@ std::vector<uint8_t> make_vorbis_quiet_then_loud(int64_t samples, int64_t quiet)
             if (at + i < quiet) {
                 l = r = 0.001f * float(std::sin(2 * kPi * 440.0 * double(at + i) / 44100.0));
             } else {
-                // Keep white-noise peaks below the -1 dBFS output limiter threshold after Vorbis decode.
                 rng = rng * 1664525u + 1013904223u;
-                l = float(int32_t(rng)) / 2147483648.0f * 0.7f;
+                l = float(int32_t(rng)) / 2147483648.0f * 0.9f;
                 rng = rng * 1664525u + 1013904223u;
-                r = float(int32_t(rng)) / 2147483648.0f * 0.7f;
+                r = float(int32_t(rng)) / 2147483648.0f * 0.9f;
             }
             buf[0][i] = l;
             buf[1][i] = r;
