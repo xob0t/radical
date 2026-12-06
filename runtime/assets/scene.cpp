@@ -50,6 +50,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     auto* go = new GameObject();
     go->name = std::move(d.name);
     go->layer = int32_t(d.layer);
+    if (go->layer != 0) bump_layer_generation();
     go->set_active_self(d.active);
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;

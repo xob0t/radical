@@ -310,6 +310,7 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     const bool scene = is_scene_file(h.file);
     o->from_scene_file = scene;
     o->persistent_asset = !scene;
+    if (o->persistent_asset) notify_persistent_asset_changed(o);
     if (sc) {
         sc->origins[o] = h;
     } else {
@@ -553,6 +554,7 @@ void forget_object(const Object* o) {
 void replace_object(const Object* old_obj, Object* new_obj) {
     if (!old_obj || !new_obj || old_obj == new_obj) return;
     new_obj->persistent_asset = old_obj->persistent_asset;
+    if (new_obj->persistent_asset) notify_persistent_asset_changed(new_obj);
     new_obj->from_scene_file = old_obj->from_scene_file;
     new_obj->asset_finished = old_obj->asset_finished;
     ser::ObjectHandle h;
