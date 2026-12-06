@@ -218,6 +218,8 @@ struct ShaderData {
 
 // Loads a Shader object. Programs are created on the device at once.
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);
+// Decodes an already-walked Shader value tree (used by load_shader and unit tests).
+std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, const serialize::Value& value);
 
 // The subprogram for a set of enabled keywords (names): the variant whose keywords are all
 // enabled and that has the most of them.
