@@ -67,6 +67,7 @@
 // set, or a bad RADICAL_INPUT_SCRIPT, or a --game-assembly or --plugins that fails its checks; 3 a native
 // crash.
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <atomic>
 #include <cerrno>
@@ -174,8 +175,48 @@ std::vector<std::wstring> dlls_in(const std::wstring& dir) {
     return out;
 }
 
+// Hardware-accelerated SHA-256 via Windows CNG (SHA-NI / AVX2); returns false to fall back to software Sha256.
+bool sha256_file_cng(const std::wstring& path, uint8_t digest[32]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    DWORD obj_len = 0, got_prop = 0;
+    bool ok = false;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof obj_len, &got_prop, 0) >= 0 &&
+        obj_len > 0) {
+        std::vector<uint8_t> hash_obj(obj_len);
+        f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (f != INVALID_HANDLE_VALUE &&
+            BCryptCreateHash(alg, &hash, hash_obj.data(), obj_len, nullptr, 0, 0) >= 0) {
+            std::vector<uint8_t> buf(4 << 20);
+            ok = true;
+            for (;;) {
+                DWORD n = 0;
+                if (!ReadFile(f, buf.data(), DWORD(buf.size()), &n, nullptr)) {
+                    ok = false;
+                    break;
+                }
+                if (n == 0) break;
+                if (BCryptHashData(hash, buf.data(), n, 0) < 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && BCryptFinishHash(hash, digest, 32, 0) < 0) ok = false;
+        }
+    }
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
 // SHA-256 of a file as lowercase hex; empty if it can't be read.
 std::string sha256_file(const std::wstring& path) {
+    uint8_t digest[32];
+    if (sha256_file_cng(path, digest)) return hex(digest, sizeof digest);
     std::FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return std::string();
     Sha256 h;
@@ -185,7 +226,6 @@ std::string sha256_file(const std::wstring& path) {
     bool ok = !std::ferror(f);
     std::fclose(f);
     if (!ok) return std::string();
-    uint8_t digest[32];
     h.finish(digest);
     return hex(digest, sizeof digest);
 }
