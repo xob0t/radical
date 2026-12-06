@@ -268,6 +268,7 @@ Semantic semantic_of(SceGxmParameterSemantic s) {
 bool texture_format(Format f, SceGxmTextureFormat& out) {
     switch (f) {
         case Format::RGBA8: case Format::RGBA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR; return true;
+        case Format::RGBX8: out = SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR; return true;
         case Format::BGRA8: case Format::BGRA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB; return true;
         case Format::R8: out = SCE_GXM_TEXTURE_FORMAT_U8_111R; return true;
         case Format::A8: out = SCE_GXM_TEXTURE_FORMAT_U8_R000; return true;
@@ -1202,7 +1203,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         return nullptr;
     }
     if (desc.render_target) {
-        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB) {
+        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB && desc.format != Format::RGBX8) {
             RWARN("gxm", "render target format %d drawn as RGBA8", int(desc.format));
             t->desc.format = Format::RGBA8;
             tf = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
@@ -2226,13 +2227,15 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     size_t stride;
     int tw, th;
     bool bgra = false;
+    bool opaque_alpha = false;
     if (lost_) return false;
     if (t) {
         if (!t->mem || t->swizzled) return false;
-        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::BGRA8 &&
-            t->desc.format != Format::BGRA8_SRGB)
+        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::RGBX8 &&
+            t->desc.format != Format::BGRA8 && t->desc.format != Format::BGRA8_SRGB)
             return false;
         bgra = t->desc.format == Format::BGRA8 || t->desc.format == Format::BGRA8_SRGB;
+        opaque_alpha = t->desc.format == Format::RGBX8;
         base = t->mem.ptr;
         stride = t->stride;
         tw = t->desc.width;
@@ -2287,6 +2290,8 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         std::memcpy(dst, src, size_t(width) * 4);
         if (bgra)
             for (int i = 0; i < width; i++) std::swap(dst[i * 4], dst[i * 4 + 2]);
+        if (opaque_alpha)
+            for (int i = 0; i < width; i++) dst[i * 4 + 3] = 255;
     }
     return true;
 }
