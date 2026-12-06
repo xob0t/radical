@@ -232,6 +232,7 @@ if(WIN32)
     SOURCES tests/serialize/bundle_and_typetree_test.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_lz4 radical_native_thread)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
+  radical_add_test(gxm_swizzle SOURCES tests/core/gxm_swizzle_test.cpp)
   radical_add_test(trophy
     SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp
     LIBS radical_native_thread)
