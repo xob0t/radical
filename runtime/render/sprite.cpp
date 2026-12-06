@@ -527,8 +527,8 @@ struct TileSegment {
 // Splits one axis of length `len` starting at `start` into the fixed borders and the tiled middle. `natural` is the
 // natural length of the sprite's middle section on this axis, `b0` and `b1` its borders (all in units), and
 // `outer0..outer1` / `inner0..inner1` the UV bounds of the whole sprite and of its middle.
-// Continuous mode repeats the middle at its natural size with one tile centered on the middle region (so at the
-// natural size the middle shows its whole UV span between the borders) and crops the end tiles; Adaptive mode
+// Continuous mode repeats the middle at its natural size from the middle region's lower edge (so at the natural
+// size the middle shows its whole UV span between the borders) and crops the last tile; Adaptive mode
 // stretches whole tiles and adds one once the stretch beyond a whole number of tiles reaches `threshold`.
 void tile_axis(float start, float len, float natural, float b0, float b1, float outer0, float inner0, float inner1,
                float outer1, bool adaptive, float threshold, std::vector<TileSegment>& out) {
@@ -554,10 +554,9 @@ void tile_axis(float start, float len, float natural, float b0, float b1, float 
             const float step = mid / float(n);
             for (int i = 0; i < n; i++) out.push_back({lo + step * float(i), lo + step * float(i + 1), inner0, inner1});
         } else {
-            // A tile is centered on the middle region; the others repeat outward from it.
-            const float center = (lo + hi) * 0.5f;
-            const float first = center - m * 0.5f - m * std::ceil(std::max(0.0f, mid * 0.5f - m * 0.5f) / m - 1e-5f);
-            for (float a = first; a < hi - 1e-6f; a += m) {
+            // Whole tiles from the middle region's lower edge (left, bottom), as Unity lays them; the last one is
+            // cropped.
+            for (float a = lo; a < hi - 1e-6f; a += m) {
                 const float b = a + m;
                 const float c0 = std::max(a, lo), c1 = std::min(b, hi);
                 if (c1 <= c0) continue;

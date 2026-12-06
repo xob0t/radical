@@ -67,11 +67,19 @@ void test_continuous() {
 
     build_tiled_mesh(sp, {4, 1}, false, 0.5f, pos, uv, idx);
     q = quads(pos, uv);
-    expect(q.size() == 3, "twice the width: a centered tile and two half tiles");
-    if (q.size() == 3) {
-        expect(near(q[1].x0, -1) && near(q[1].x1, 1) && near(q[1].u0, 0) && near(q[1].u1, 1), "the middle tile is whole");
-        expect(near(q[0].x0, -2) && near(q[0].u0, 0.5f) && near(q[0].u1, 1), "the left tile shows its right half");
-        expect(near(q[2].x1, 2) && near(q[2].u0, 0) && near(q[2].u1, 0.5f), "the right tile shows its left half");
+    expect(q.size() == 2 && near(q[0].x0, -2) && near(q[0].x1, 0) && near(q[1].x1, 2) && near(q[0].u0, 0) &&
+               near(q[1].u1, 1),
+           "twice the width: two whole tiles");
+
+    // Tiles start at the lower edge, as Unity's do: 1.5 times the width is a whole tile, then half of the next.
+    build_tiled_mesh(sp, {3, 1}, false, 0.5f, pos, uv, idx);
+    q = quads(pos, uv);
+    expect(q.size() == 2, "1.5 times the width: two tiles");
+    if (q.size() == 2) {
+        expect(near(q[0].x0, -1.5f) && near(q[0].x1, 0.5f) && near(q[0].u0, 0) && near(q[0].u1, 1),
+               "the first tile is whole, from the left edge");
+        expect(near(q[1].x0, 0.5f) && near(q[1].x1, 1.5f) && near(q[1].u0, 0) && near(q[1].u1, 0.5f),
+               "the last tile shows its left half");
     }
 
     build_tiled_mesh(sp, {6, 1}, false, 0.5f, pos, uv, idx);
