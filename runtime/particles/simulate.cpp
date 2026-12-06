@@ -1171,7 +1171,8 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         const float sub_dt = d / float(n);
         for (int i = 0; i < n; i++) {
             const float u = float(i + 1) / float(n);
-            const Vector3 sub_pos = start_pos + (pos - start_pos) * u;
+            // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
+            const Vector3 sub_pos = i + 1 == n ? pos : start_pos + (pos - start_pos) * u;
             step_impl(ps, sub_dt, &velocity, &sub_pos);
         }
     }
