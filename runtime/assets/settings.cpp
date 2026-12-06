@@ -92,7 +92,7 @@ ser::ObjectHandle manager(ser::AssetDatabase& d, int32_t class_id) {
     ser::SerializedFile* ggm = d.file("globalgamemanagers");
     if (!ggm) return {};
     for (const ser::ObjectInfo& o : ggm->objects())
-        if (o.class_id == class_id) return {ggm, &o};
+        if (ggm->object_class_id(o) == class_id) return {ggm, &o};
     return {};
 }
 

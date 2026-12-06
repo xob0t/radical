@@ -109,6 +109,13 @@ public:
     size_t op_count() const;
     // Readable listing, for debugging.
     std::string describe() const;
+    HeapBytes memory_bytes() const {
+        HeapBytes h;
+        h.add(sizeof(Program));
+        h.add(blocks_.capacity() * sizeof(std::vector<Op>));
+        for (const auto& b : blocks_) h.add(b.capacity() * sizeof(Op));
+        return h;
+    }
 
 private:
     bool run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t object_offset) const;
