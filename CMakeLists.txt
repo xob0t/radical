@@ -258,6 +258,8 @@ if(WIN32)
   radical_add_test(layers_active SOURCES tests/core/layers_active_test.cpp RUNTIME BUILD_DIR)
   # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
   radical_add_test(box_collider SOURCES tests/core/box_collider_test.cpp RUNTIME BUILD_DIR)
+  # PlayerPrefs.DeleteKey and PlayerPrefs.DeleteAll icalls and persistence.
+  radical_add_test(prefs_delete SOURCES tests/core/prefs_delete_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
