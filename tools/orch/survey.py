@@ -31,6 +31,16 @@ BOX_SIZE = (240, 135)
 TILE_HALF = (480, 270)
 TILE_CAPTION_H = 30
 RADICAL_ROOT = Path(__file__).resolve().parents[2]
+FORBIDDEN_EXTRA_ARGS = ("--frames", "--work", "--schemas")
+
+
+def _validate_extra_args(args: Sequence[str], context: str) -> None:
+    for arg in args:
+        if arg in FORBIDDEN_EXTRA_ARGS or any(arg.startswith(f"{flag}=") for flag in FORBIDDEN_EXTRA_ARGS):
+            raise SurveyError(
+                f"{context}: extra_args must not contain managed flag '{arg}' "
+                f"({', '.join(FORBIDDEN_EXTRA_ARGS)} are controlled by survey.py)"
+            )
 
 
 class SurveyError(RuntimeError):
@@ -159,6 +169,7 @@ def load_config(
     default_script = defaults.get("script")
     default_window = _parse_window(defaults.get("timing_window"))
     default_extra_args = [str(a) for a in (defaults.get("extra_args") or [])]
+    _validate_extra_args(default_extra_args, f"{config_path}: defaults")
     default_timeout = int(defaults["timeout_s"]) if defaults.get("timeout_s") is not None else None
 
     raw_scenes = raw.get("scenes")
@@ -189,9 +200,11 @@ def load_config(
             else default_window
         )
         scene_env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()}
+        scene_extra_args = [str(a) for a in (entry.get("extra_args") or [])]
+        _validate_extra_args(scene_extra_args, f"{config_path}: scene '{name}'")
         extra_args = [
             *default_extra_args,
-            *[str(a) for a in (entry.get("extra_args") or [])],
+            *scene_extra_args,
         ]
         timeout_s = (
             int(entry["timeout_s"])
@@ -430,6 +443,7 @@ def build_radical_invocation(
         argv.extend(["--game-assembly", str(cfg.game_assembly)])
     if cfg.il2cpp_data is not None:
         argv.extend(["--il2cpp-data", str(cfg.il2cpp_data)])
+    _validate_extra_args(scene.extra_args, f"scene '{scene.name}'")
     argv.extend(scene.extra_args)
 
     subst = {
@@ -480,7 +494,8 @@ def _run_process(
     timeout_s: int | None,
     idle: bool,
 ) -> int:
-    env = dict(os.environ)
+    # Strip inherited RADICAL_* env vars so ambient shell settings cannot leak into survey runs.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RADICAL_")}
     env.update(env_overrides)
     kwargs: dict[str, Any] = {}
     if idle:

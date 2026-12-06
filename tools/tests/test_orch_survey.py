@@ -6,10 +6,12 @@
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -277,6 +279,79 @@ class SurveyToolTest(unittest.TestCase):
             self.assertIn("RADICAL_AUDIO=null", buf.getvalue())
             self.assertIn("--frames 100", buf.getvalue())
             self.assertFalse((tmp / "out").exists())
+
+    def test_rejects_forbidden_extra_args(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for bad in (
+                ["--frames", "50"],
+                ["--frames=50"],
+                ["--work", "alt"],
+                ["--work=alt"],
+                ["--schemas", "alt"],
+                ["--schemas=alt"],
+            ):
+                # Forbidden in scene extra_args
+                cfg_path = tmp / "cfg_scene.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "game": str(tmp),
+                            "scenes": [{"name": "S1", "frames": 100, "extra_args": bad}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(survey.SurveyError) as ctx:
+                    survey.load_config(cfg_path)
+                self.assertIn("extra_args", str(ctx.exception))
+
+                # Forbidden in defaults.extra_args
+                cfg_def = tmp / "cfg_def.json"
+                cfg_def.write_text(
+                    json.dumps(
+                        {
+                            "game": str(tmp),
+                            "defaults": {"frames": 100, "extra_args": bad},
+                            "scenes": [{"name": "S1"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(survey.SurveyError) as ctx2:
+                    survey.load_config(cfg_def)
+                self.assertIn("extra_args", str(ctx2.exception))
+
+    def test_run_process_strips_inherited_radical_env_vars(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_file = Path(d) / "env.json"
+            probe_code = (
+                "import json, os; "
+                f"open({str(out_file)!r}, 'w').write(json.dumps({{"
+                "'leak': os.environ.get('RADICAL_LEAKED_VAR'), "
+                "'window': os.environ.get('RADICAL_WINDOW'), "
+                "'audio': os.environ.get('RADICAL_AUDIO'), "
+                "'keep': os.environ.get('SURVEY_UNRELATED_KEEP')"
+                "}))"
+            )
+            fake_env = {
+                "RADICAL_LEAKED_VAR": "should-be-stripped",
+                "RADICAL_WINDOW": "visible",
+                "SURVEY_UNRELATED_KEEP": "kept",
+            }
+            with mock.patch.dict(os.environ, fake_env, clear=False):
+                rc = survey._run_process(
+                    [sys.executable, "-I", "-c", probe_code],
+                    {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null"},
+                    timeout_s=30,
+                    idle=False,
+                )
+            self.assertEqual(rc, 0)
+            seen = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertIsNone(seen["leak"])
+            self.assertEqual(seen["window"], "hidden")
+            self.assertEqual(seen["audio"], "null")
+            self.assertEqual(seen["keep"], "kept")
 
 
 if __name__ == "__main__":

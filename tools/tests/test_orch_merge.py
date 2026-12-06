@@ -7,11 +7,14 @@ import datetime as dt
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 _spec = importlib.util.spec_from_file_location(
@@ -42,6 +45,27 @@ def _commit_file(repo: Path, rel: str, content: str, msg: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _orch_refs(repo: Path) -> list[str]:
+    out = _git(repo, "for-each-ref", "--format=%(refname)", "refs/orch/")
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        res = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return f'"{pid}"' in res.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 class FakeGhRepo:
     """In-memory GitHub PR simulator backed by a real local bare git repo."""
 
@@ -50,6 +74,7 @@ class FakeGhRepo:
         self.author_clone = author_clone
         self.prs: dict[int, dict] = {}
         self.merge_calls: list[dict] = []
+        self.freeze_parent_heads: set[int] = set()
 
     def add_pr(
         self,
@@ -148,7 +173,11 @@ class FakeGhRepo:
         pr["state"] = "MERGED"
         # Advance any open PR whose headRefName is base_branch (simulating GitHub updating the parent PR).
         for other in self.prs.values():
-            if other["state"] == "OPEN" and other["headRefName"] == base_branch:
+            if (
+                other["state"] == "OPEN"
+                and other["headRefName"] == base_branch
+                and other["number"] not in self.freeze_parent_heads
+            ):
                 other["headRefOid"] = new_base_sha
                 _git(self.bare, "update-ref", f"refs/pull/{other['number']}/head", new_base_sha)
 
@@ -224,15 +253,17 @@ class MergeToolTest(unittest.TestCase):
         )
         self.assertFalse(res["dry_run"])
         self.assertTrue(res["fast_forwarded"])
+        self.assertEqual(res["tested_base_sha"], self.base_sha)
         self.assertEqual(
             self.gh_repo.merge_calls,
             [{"pr": 42, "method": "squash", "matched_sha": sha}],
         )
         # Main checkout was fast-forwarded and has the landed file.
         self.assertEqual((self.checkout / "hello.txt").read_text(encoding="utf-8"), "world\n")
-        # Scratch worktree and temp ref were cleaned up.
+        # Scratch worktree and temp refs were cleaned up.
         wt_list = _git(self.checkout, "worktree", "list")
         self.assertEqual(len(wt_list.splitlines()), 1)
+        self.assertEqual(_orch_refs(self.checkout), [])
 
     def test_land_refuses_sha_mismatch(self):
         self._make_branch_pr(42, "feat/clean", "main", {"hello.txt": "world\n"})
@@ -241,6 +272,17 @@ class MergeToolTest(unittest.TestCase):
             merge.land_pr("owner/repo", 42, wrong_sha, checkout=self.checkout, gh=self.gh_repo.client())
         self.assertIn("headRefOid mismatch", str(ctx.exception))
         self.assertEqual(self.gh_repo.merge_calls, [])
+
+    def test_land_refuses_mismatched_fetched_ref(self):
+        sha = self._make_branch_pr(42, "feat/stale-ref", "main", {"hello.txt": "v1\n"})
+        # Tamper with refs/pull/42/head on the remote so fetched ref differs from pr_view's headRefOid.
+        _git(self.bare, "update-ref", "refs/pull/42/head", self.base_sha)
+
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_pr("owner/repo", 42, sha, checkout=self.checkout, gh=self.gh_repo.client())
+        self.assertIn("does not match expected SHA", str(ctx.exception))
+        self.assertEqual(self.gh_repo.merge_calls, [])
+        self.assertEqual(_orch_refs(self.checkout), [])
 
     def test_land_refuses_draft_and_stacked_pr(self):
         sha_draft = self._make_branch_pr(50, "feat/draft", "main", {"d.txt": "1\n"}, draft=True)
@@ -272,6 +314,7 @@ class MergeToolTest(unittest.TestCase):
         self.assertIn("b.txt", msg)
         self.assertEqual(self.gh_repo.merge_calls, [])
         self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1)
+        self.assertEqual(_orch_refs(self.checkout), [])
 
     def test_land_aborts_when_test_cmd_fails(self):
         sha = self._make_branch_pr(44, "feat/failtest", "main", {"x.txt": "1\n"})
@@ -288,15 +331,139 @@ class MergeToolTest(unittest.TestCase):
         self.assertIn("exit code 3", str(ctx.exception))
         self.assertEqual(self.gh_repo.merge_calls, [])
         self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1)
+        self.assertEqual(_orch_refs(self.checkout), [])
 
-    def test_land_skips_fast_forward_when_checkout_dirty(self):
-        sha = self._make_branch_pr(45, "feat/dirtyff", "main", {"f.txt": "ok\n"})
+    def test_land_skips_fast_forward_on_dirty_other_branch_tracked_edits_and_post_merge_error(self):
+        # 1. Untracked file in checkout.
+        sha1 = self._make_branch_pr(45, "feat/dirty-untracked", "main", {"f1.txt": "ok\n"})
         (self.checkout / "untracked.tmp").write_text("dirty\n", encoding="utf-8")
-        out = io.StringIO()
-        res = merge.land_pr("owner/repo", 45, sha, checkout=self.checkout, gh=self.gh_repo.client(), out=out)
-        self.assertFalse(res["fast_forwarded"])
-        self.assertIn("not clean", res["fast_forward_note"])
-        self.assertEqual(len(self.gh_repo.merge_calls), 1)
+        out1 = io.StringIO()
+        res1 = merge.land_pr("owner/repo", 45, sha1, checkout=self.checkout, gh=self.gh_repo.client(), out=out1)
+        self.assertFalse(res1["fast_forwarded"])
+        self.assertIn("merged; fast-forward skipped (", res1["fast_forward_note"])
+        self.assertIn("not clean", res1["fast_forward_note"])
+        (self.checkout / "untracked.tmp").unlink()
+
+        # 2. Tracked file edited in checkout.
+        sha2 = self._make_branch_pr(46, "feat/dirty-tracked", "main", {"f2.txt": "ok\n"})
+        (self.checkout / "README.md").write_text("local tracked edit\n", encoding="utf-8")
+        out2 = io.StringIO()
+        res2 = merge.land_pr("owner/repo", 46, sha2, checkout=self.checkout, gh=self.gh_repo.client(), out=out2)
+        self.assertFalse(res2["fast_forwarded"])
+        self.assertIn("merged; fast-forward skipped (", res2["fast_forward_note"])
+        self.assertIn("not clean", res2["fast_forward_note"])
+        _git(self.checkout, "checkout", "--", "README.md")
+
+        # 3. Checkout on another branch.
+        _git(self.checkout, "checkout", "-b", "topic/other")
+        sha3 = self._make_branch_pr(47, "feat/other-branch", "main", {"f3.txt": "ok\n"})
+        out3 = io.StringIO()
+        res3 = merge.land_pr("owner/repo", 47, sha3, checkout=self.checkout, gh=self.gh_repo.client(), out=out3)
+        self.assertFalse(res3["fast_forwarded"])
+        self.assertIn("merged; fast-forward skipped (", res3["fast_forward_note"])
+        self.assertIn("topic/other", res3["fast_forward_note"])
+        _git(self.checkout, "checkout", "main")
+
+        # 4. Post-merge fast-forward fetch failure must report skipped and NOT fail (exit code 0).
+        sha4 = self._make_branch_pr(48, "feat/ff-fetch-err", "main", {"f4.txt": "ok\n"})
+        gh = self.gh_repo.client()
+        orig_pr_merge = gh.pr_merge
+
+        def merge_then_break_remote(*args, **kwargs):
+            orig_pr_merge(*args, **kwargs)
+            _git(self.checkout, "remote", "set-url", "origin", str(self.bare.parent / "missing.git"))
+
+        gh.pr_merge = merge_then_break_remote
+        out4 = io.StringIO()
+        with mock.patch.object(merge, "GhClient", return_value=gh):
+            with mock.patch("sys.stdout", out4):
+                rc = merge.main(["land", "owner/repo", "48", sha4, "--checkout", str(self.checkout)])
+        self.assertEqual(rc, 0)
+        self.assertIn("merged; fast-forward skipped (git fetch failed:", out4.getvalue())
+
+    def test_land_aborts_when_main_moves_before_merge(self):
+        sha = self._make_branch_pr(49, "feat/race-main", "main", {"r.txt": "1\n"})
+        # Simulate origin/main advancing after test-merge starts (during --test-cmd) and before gh pr merge.
+        advance_script = (
+            f"import subprocess; "
+            f"subprocess.run(['git', '-C', {str(self.author)!r}, 'checkout', 'main'], check=True); "
+            f"open({str(self.author / 'race.txt')!r}, 'w').write('moved\\n'); "
+            f"subprocess.run(['git', '-C', {str(self.author)!r}, 'add', 'race.txt'], check=True); "
+            f"subprocess.run(['git', '-C', {str(self.author)!r}, '-c', 'user.name=t', '-c', 'user.email=t@t', "
+            f"'commit', '-m', 'main moved'], check=True); "
+            f"subprocess.run(['git', '-C', {str(self.author)!r}, 'push', 'origin', 'main'], check=True)"
+        )
+        cmd = f'{sys.executable} -I -c "{advance_script}"'
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_pr(
+                "owner/repo",
+                49,
+                sha,
+                checkout=self.checkout,
+                test_cmds=[cmd],
+                gh=self.gh_repo.client(),
+                out=io.StringIO(),
+            )
+        self.assertIn("moved since pre-flight test-merge", str(ctx.exception))
+        self.assertEqual(self.gh_repo.merge_calls, [])
+        self.assertEqual(_orch_refs(self.checkout), [])
+
+    def test_land_cleans_up_after_interrupt_in_test_cmd(self):
+        sha = self._make_branch_pr(52, "feat/interrupt", "main", {"i.txt": "1\n"})
+
+        def interrupting_runner(argv, **kwargs):
+            if kwargs.get("shell"):
+                raise KeyboardInterrupt()
+            return merge.default_runner(argv, **kwargs)
+
+        with self.assertRaises(KeyboardInterrupt):
+            merge.land_pr(
+                "owner/repo",
+                52,
+                sha,
+                checkout=self.checkout,
+                test_cmds=["echo interrupted"],
+                gh=self.gh_repo.client(),
+                runner=interrupting_runner,
+                out=io.StringIO(),
+            )
+        self.assertEqual(self.gh_repo.merge_calls, [])
+        self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1)
+        self.assertEqual(_orch_refs(self.checkout), [])
+
+    def test_land_test_timeout_kills_process_tree_and_cleans_up(self):
+        sha = self._make_branch_pr(53, "feat/timeout", "main", {"t.txt": "1\n"})
+        pid_file = Path(self._tmp.name) / "grandchild.pid"
+        # Spawn a child Python process that sleeps for 60s and records its PID so we verify the whole tree is killed.
+        spawn_code = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)']); "
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(60)"
+        )
+        cmd = f'{sys.executable} -I -c "{spawn_code}"'
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_pr(
+                "owner/repo",
+                53,
+                sha,
+                checkout=self.checkout,
+                test_cmds=[cmd],
+                test_timeout_s=1.0,
+                gh=self.gh_repo.client(),
+                out=io.StringIO(),
+            )
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertEqual(self.gh_repo.merge_calls, [])
+        self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1)
+        self.assertEqual(_orch_refs(self.checkout), [])
+        if pid_file.is_file():
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give the OS a brief moment to reap the killed child process.
+            deadline = time.monotonic() + 3.0
+            while _pid_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(_pid_alive(child_pid), f"grandchild PID {child_pid} survived timeout kill")
 
     def test_land_dry_run_does_not_mutate(self):
         sha = self._make_branch_pr(46, "feat/dry", "main", {"dry.txt": "ok\n"})
@@ -314,7 +481,49 @@ class MergeToolTest(unittest.TestCase):
         self.assertTrue(res["dry_run"])
         self.assertEqual(self.gh_repo.merge_calls, [])
         self.assertIn("--squash --match-head-commit " + sha, out.getvalue())
+        self.assertIn("+refs/heads/main:refs/orch/base", out.getvalue())
         self.assertFalse((self.checkout / "dry.txt").exists())
+
+    def test_land_stack_requires_expected_sha_or_unpinned(self):
+        sha10 = self._make_branch_pr(10, "stack/p1", "main", {"p1.txt": "1\n"})
+        sha11 = self._make_branch_pr(11, "stack/p2", "stack/p1", {"p2.txt": "2\n"})
+
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11],
+                expected_shas={10: sha10},
+                checkout=self.checkout,
+                gh=self.gh_repo.client(),
+            )
+        self.assertIn("#11", str(ctx.exception))
+        self.assertIn("--unpinned", str(ctx.exception))
+
+        # Unknown PR in expected_shas is rejected.
+        with self.assertRaises(merge.OrchError) as ctx2:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11],
+                expected_shas={10: sha10, 11: sha11, 99: sha11},
+                checkout=self.checkout,
+                gh=self.gh_repo.client(),
+            )
+        self.assertIn("#99", str(ctx2.exception))
+
+        # Explicit unpinned=True succeeds.
+        res = merge.land_stack(
+            "owner/repo",
+            10,
+            [11],
+            unpinned=True,
+            checkout=self.checkout,
+            gh=self.gh_repo.client(),
+            sleep_fn=lambda _: None,
+            out=io.StringIO(),
+        )
+        self.assertTrue(res["fast_forwarded"])
 
     def test_land_stack_three_pr_chain_merge_order(self):
         sha10 = self._make_branch_pr(10, "stack/p1", "main", {"p1.txt": "1\n"}, title="Layer 1")
@@ -351,31 +560,233 @@ class MergeToolTest(unittest.TestCase):
         # All three files landed in main checkout.
         for fn in ("p1.txt", "p2.txt", "p3.txt"):
             self.assertTrue((self.checkout / fn).is_file())
+        self.assertEqual(_orch_refs(self.checkout), [])
+
+    def test_land_stack_aborts_on_push_to_parent_mid_stack(self):
+        # Variant A: an unreviewed commit lands on parent branch BEFORE child merges, changing ^1 and tree.
+        sha10 = self._make_branch_pr(10, "stack/p1", "main", {"p1.txt": "1\n"})
+        sha11 = self._make_branch_pr(11, "stack/p2", "stack/p1", {"p2.txt": "2\n"})
+        gh = self.gh_repo.client()
+        orig_pr_merge = gh.pr_merge
+
+        def inject_parent_push_before_child(repo, pr, **kwargs):
+            if pr == 11:
+                _git(self.author, "checkout", "stack/p1")
+                rogue_sha = _commit_file(self.author, "rogue.txt", "unreviewed\n", "rogue push")
+                _git(self.author, "push", "origin", "stack/p1")
+                self.gh_repo.prs[10]["headRefOid"] = rogue_sha
+                _git(self.bare, "update-ref", "refs/pull/10/head", rogue_sha)
+            return orig_pr_merge(repo, pr, **kwargs)
+
+        gh.pr_merge = inject_parent_push_before_child
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11],
+                expected_shas={10: sha10, 11: sha11},
+                checkout=self.checkout,
+                gh=gh,
+                sleep_fn=lambda _: None,
+                out=io.StringIO(),
+            )
+        self.assertIn("unexpected parents", str(ctx.exception))
+        # Parent #10 must NOT have been squashed into main!
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [(11, "merge")])
+        self.assertEqual(_orch_refs(self.checkout), [])
+
+        # Variant B: an unreviewed commit lands on parent branch AFTER child merges (advancing parent past merge commit).
+        self.gh_repo.merge_calls.clear()
+        sha20 = self._make_branch_pr(20, "stack/q1", "main", {"q1.txt": "1\n"})
+        sha21 = self._make_branch_pr(21, "stack/q2", "stack/q1", {"q2.txt": "2\n"})
+        gh2 = self.gh_repo.client()
+        orig_pr_merge2 = gh2.pr_merge
+
+        def inject_parent_push_after_child(repo, pr, **kwargs):
+            res = orig_pr_merge2(repo, pr, **kwargs)
+            if pr == 21:
+                _git(self.author, "fetch", "origin")
+                _git(self.author, "checkout", "-B", "stack/q1", "origin/stack/q1")
+                rogue_sha = _commit_file(self.author, "rogue2.txt", "unreviewed2\n", "rogue push after merge")
+                _git(self.author, "push", "origin", "stack/q1")
+                self.gh_repo.prs[20]["headRefOid"] = rogue_sha
+                _git(self.bare, "update-ref", "refs/pull/20/head", rogue_sha)
+            return res
+
+        gh2.pr_merge = inject_parent_push_after_child
+        with self.assertRaises(merge.OrchError) as ctx2:
+            merge.land_stack(
+                "owner/repo",
+                20,
+                [21],
+                expected_shas={20: sha20, 21: sha21},
+                checkout=self.checkout,
+                gh=gh2,
+                sleep_fn=lambda _: None,
+                out=io.StringIO(),
+            )
+        self.assertIn("unexpected parents", str(ctx2.exception))
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [(21, "merge")])
+
+    def test_land_stack_aborts_when_main_moves_before_squash(self):
+        sha10 = self._make_branch_pr(10, "stack/m1", "main", {"m1.txt": "1\n"})
+        sha11 = self._make_branch_pr(11, "stack/m2", "stack/m1", {"m2.txt": "2\n"})
+        gh = self.gh_repo.client()
+        orig_pr_merge = gh.pr_merge
+
+        def move_main_after_child(repo, pr, **kwargs):
+            res = orig_pr_merge(repo, pr, **kwargs)
+            if pr == 11:
+                _git(self.author, "checkout", "main")
+                _commit_file(self.author, "other_land.txt", "concurrent\n", "main advanced")
+                _git(self.author, "push", "origin", "main")
+            return res
+
+        gh.pr_merge = move_main_after_child
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11],
+                expected_shas={10: sha10, 11: sha11},
+                checkout=self.checkout,
+                gh=gh,
+                sleep_fn=lambda _: None,
+                out=io.StringIO(),
+            )
+        msg = str(ctx.exception)
+        self.assertIn("moved since pre-flight test-merge", msg)
+        self.assertIn("already merged in stack: #11->#10", msg)
+        self.assertIn("resume command:", msg)
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [(11, "merge")])
+
+    def test_land_stack_child_merge_failure_and_resume_skips_merged(self):
+        sha10 = self._make_branch_pr(10, "stack/r1", "main", {"r1.txt": "1\n"})
+        sha11 = self._make_branch_pr(11, "stack/r2", "stack/r1", {"r2.txt": "2\n"})
+        sha12 = self._make_branch_pr(12, "stack/r3", "stack/r2", {"r3.txt": "3\n"})
+        gh = self.gh_repo.client()
+        orig_pr_merge = gh.pr_merge
+
+        def fail_on_pr11(repo, pr, **kwargs):
+            if pr == 11:
+                raise merge.OrchError("simulated GitHub merge error on #11")
+            return orig_pr_merge(repo, pr, **kwargs)
+
+        gh.pr_merge = fail_on_pr11
+        out1 = io.StringIO()
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11, 12],
+                expected_shas={10: sha10, 11: sha11, 12: sha12},
+                checkout=self.checkout,
+                gh=gh,
+                sleep_fn=lambda _: None,
+                out=out1,
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("already merged in stack: #12->#11", err_msg)
+        self.assertIn("resume command:", err_msg)
+        new_sha11 = self.gh_repo.prs[11]["headRefOid"]
+        self.assertIn(f"11={new_sha11}", err_msg)
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [(12, "merge")])
+
+        # Resume with updated expected_shas: #12 is already MERGED into #11 and must be skipped.
+        self.gh_repo.merge_calls.clear()
+        gh.pr_merge = orig_pr_merge
+        out2 = io.StringIO()
+        res = merge.land_stack(
+            "owner/repo",
+            10,
+            [11, 12],
+            expected_shas={10: sha10, 11: new_sha11, 12: sha12},
+            checkout=self.checkout,
+            gh=gh,
+            sleep_fn=lambda _: None,
+            out=out2,
+        )
+        self.assertTrue(res["fast_forwarded"])
+        self.assertEqual([s["pr"] for s in res["skipped_children"]], [12])
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [
+            (11, "merge"),
+            (10, "squash"),
+        ])
+        for fn in ("r1.txt", "r2.txt", "r3.txt"):
+            self.assertTrue((self.checkout / fn).is_file())
+
+    def test_land_stack_head_wait_timeout_with_backoff(self):
+        sha10 = self._make_branch_pr(10, "stack/w1", "main", {"w1.txt": "1\n"})
+        sha11 = self._make_branch_pr(11, "stack/w2", "stack/w1", {"w2.txt": "2\n"})
+        self.gh_repo.freeze_parent_heads.add(10)
+
+        sleeps: list[float] = []
+        with self.assertRaises(merge.OrchError) as ctx:
+            merge.land_stack(
+                "owner/repo",
+                10,
+                [11],
+                expected_shas={10: sha10, 11: sha11},
+                head_wait_timeout_s=10.0,
+                checkout=self.checkout,
+                gh=self.gh_repo.client(),
+                sleep_fn=sleeps.append,
+                out=io.StringIO(),
+            )
+        msg = str(ctx.exception)
+        self.assertIn("did not advance", msg)
+        self.assertIn("within 10s", msg)
+        self.assertIn("already merged in stack: #11->#10", msg)
+        self.assertIn("resume command:", msg)
+        self.assertEqual(sleeps, [0.5, 1.0, 2.0, 4.0, 2.5])
+        self.assertEqual([(c["pr"], c["method"]) for c in self.gh_repo.merge_calls], [(11, "merge")])
 
     def test_land_stack_preflight_conflict_aborts_before_github_mutates(self):
-        self._make_branch_pr(20, "stack/a", "main", {"shared.txt": "layer1\n"})
-        self._make_branch_pr(21, "stack/b", "stack/a", {"other.txt": "layer2\n"})
+        sha20 = self._make_branch_pr(20, "stack/a", "main", {"shared.txt": "layer1\n"})
+        sha21 = self._make_branch_pr(21, "stack/b", "stack/a", {"other.txt": "layer2\n"})
         # Advance main with a conflicting edit to shared.txt.
         _git(self.author, "checkout", "main")
         _commit_file(self.author, "shared.txt", "main-conflict\n", "main edit")
         _git(self.author, "push", "origin", "main")
 
         with self.assertRaises(merge.OrchError) as ctx:
-            merge.land_stack("owner/repo", 20, [21], checkout=self.checkout, gh=self.gh_repo.client())
+            merge.land_stack(
+                "owner/repo",
+                20,
+                [21],
+                expected_shas={20: sha20, 21: sha21},
+                checkout=self.checkout,
+                gh=self.gh_repo.client(),
+            )
         self.assertIn("shared.txt", str(ctx.exception))
         self.assertEqual(self.gh_repo.merge_calls, [])
+        self.assertEqual(_orch_refs(self.checkout), [])
 
     def test_land_stack_bad_topology_and_dry_run(self):
-        self._make_branch_pr(30, "stack/root", "main", {"r.txt": "1\n"})
-        self._make_branch_pr(31, "stack/unrelated", "main", {"u.txt": "2\n"})
+        sha30 = self._make_branch_pr(30, "stack/root", "main", {"r.txt": "1\n"})
+        sha31 = self._make_branch_pr(31, "stack/unrelated", "main", {"u.txt": "2\n"})
         with self.assertRaises(merge.OrchError) as ctx:
-            merge.land_stack("owner/repo", 30, [31], checkout=self.checkout, gh=self.gh_repo.client())
+            merge.land_stack(
+                "owner/repo",
+                30,
+                [31],
+                expected_shas={30: sha30, 31: sha31},
+                checkout=self.checkout,
+                gh=self.gh_repo.client(),
+            )
         self.assertIn("not the head branch", str(ctx.exception))
 
-        self._make_branch_pr(32, "stack/child", "stack/root", {"c.txt": "3\n"})
+        sha32 = self._make_branch_pr(32, "stack/child", "stack/root", {"c.txt": "3\n"})
         out = io.StringIO()
         res = merge.land_stack(
-            "owner/repo", 30, [32], checkout=self.checkout, dry_run=True, gh=self.gh_repo.client(), out=out
+            "owner/repo",
+            30,
+            [32],
+            expected_shas={30: sha30, 32: sha32},
+            checkout=self.checkout,
+            dry_run=True,
+            gh=self.gh_repo.client(),
+            out=out,
         )
         self.assertTrue(res["dry_run"])
         self.assertEqual(res["child_merge_order"], [32])

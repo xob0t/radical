@@ -3,7 +3,8 @@
 
     python -I tools/orch/merge.py status <owner/repo>
     python -I tools/orch/merge.py land <owner/repo> <pr> <expected_head_sha> [--test-cmd ...] [--checkout <path>]
-    python -I tools/orch/merge.py land-stack <owner/repo> <parent_pr> <child_pr> [<child_pr> ...] [--checkout <path>]
+    python -I tools/orch/merge.py land-stack <owner/repo> <parent_pr> <child_pr> [<child_pr> ...] \
+        --expected-sha <pr>=<sha> ... [--checkout <path>]
 
 All commands support --dry-run (for mutating commands) and accept explicit repo and checkout paths without
 hardcoding local paths or project names.
@@ -18,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ from typing import Any, Callable, Sequence
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 GIT_TEST_IDENTITY = ["-c", "user.name=radical-orch", "-c", "user.email=orch@radical.local"]
+DEFAULT_HEAD_WAIT_TIMEOUT_S = 60.0
 
 PR_VIEW_FIELDS = (
     "number,title,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus"
@@ -53,12 +56,62 @@ class CmdResult:
 Runner = Callable[..., CmdResult]
 
 
-def _idle_popen_kwargs(idle: bool) -> dict[str, Any]:
-    if not idle:
-        return {}
+def _popen_kwargs(idle: bool, new_process_group: bool) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
     if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "IDLE_PRIORITY_CLASS", 0x00000040)}
-    return {"preexec_fn": lambda: os.nice(19)}
+        flags = 0
+        if idle:
+            flags |= getattr(subprocess, "IDLE_PRIORITY_CLASS", 0x00000040)
+        if new_process_group:
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if flags:
+            kwargs["creationflags"] = flags
+    else:
+        if new_process_group:
+            kwargs["start_new_session"] = True
+        if idle:
+            kwargs["preexec_fn"] = lambda: os.nice(19)
+    return kwargs
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
 
 def default_runner(
@@ -68,9 +121,34 @@ def default_runner(
     shell: bool = False,
     idle: bool = False,
     env: dict[str, str] | None = None,
+    timeout: float | None = None,
+    new_process_group: bool = False,
 ) -> CmdResult:
-    kwargs = _idle_popen_kwargs(idle)
-    proc = subprocess.run(
+    kwargs = _popen_kwargs(idle=idle, new_process_group=new_process_group)
+    if new_process_group or timeout is not None:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd) if cwd is not None else None,
+            shell=shell,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            **kwargs,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            raise
+        except KeyboardInterrupt:
+            _kill_process_tree(proc)
+            raise
+        return CmdResult(proc.returncode, stdout or "", stderr or "")
+
+    proc_res = subprocess.run(
         argv,
         cwd=str(cwd) if cwd is not None else None,
         shell=shell,
@@ -81,7 +159,7 @@ def default_runner(
         env=env,
         **kwargs,
     )
-    return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+    return CmdResult(proc_res.returncode, proc_res.stdout, proc_res.stderr)
 
 
 def format_cmd(argv: Sequence[str] | str) -> str:
@@ -212,6 +290,32 @@ def _conflict_files(runner: Runner, worktree: Path) -> list[str]:
     return sorted(set(files))
 
 
+def _check_remote_base_unchanged(
+    runner: Runner,
+    checkout: Path,
+    remote: str,
+    base: str,
+    tested_base_sha: str,
+) -> None:
+    ref_name = f"refs/heads/{base}"
+    res = _git(runner, checkout, "ls-remote", remote, ref_name)
+    remote_sha: str | None = None
+    for line in res.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == ref_name:
+            remote_sha = parts[0].lower()
+            break
+    if not remote_sha:
+        raise OrchError(
+            f"could not resolve {ref_name} on remote '{remote}' via git ls-remote before merge"
+        )
+    if remote_sha != tested_base_sha:
+        raise OrchError(
+            f"remote {remote}/{base} moved since pre-flight test-merge "
+            f"(tested {tested_base_sha}, remote is now {remote_sha}); aborting merge"
+        )
+
+
 def _fast_forward_checkout(
     runner: Runner,
     checkout: Path,
@@ -219,32 +323,43 @@ def _fast_forward_checkout(
     base: str,
     out: Any,
 ) -> tuple[bool, str]:
-    branch_res = _git(runner, checkout, "rev-parse", "--abbrev-ref", "HEAD", check=False)
-    if branch_res.returncode != 0:
-        msg = f"skipped fast-forward of {checkout}: could not determine current branch"
+    def _skip(reason: str) -> tuple[bool, str]:
+        msg = f"merged; fast-forward skipped ({reason})"
         print(msg, file=out)
         return False, msg
-    branch = branch_res.stdout.strip()
-    if branch != base:
-        msg = f"skipped fast-forward of {checkout}: on branch '{branch}' (not '{base}')"
+
+    try:
+        branch_res = _git(runner, checkout, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+        if branch_res.returncode != 0:
+            return _skip("could not determine current branch")
+        branch = branch_res.stdout.strip()
+        if branch != base:
+            return _skip(f"on branch '{branch}', not '{base}'")
+        status_res = _git(runner, checkout, "status", "--porcelain", check=False)
+        if status_res.returncode != 0 or status_res.stdout.strip():
+            return _skip("working tree is not clean")
+        fetch_res = _git(
+            runner,
+            checkout,
+            "fetch",
+            remote,
+            f"+refs/heads/{base}:refs/remotes/{remote}/{base}",
+            check=False,
+        )
+        if fetch_res.returncode != 0:
+            detail = (fetch_res.stderr or fetch_res.stdout).strip() or f"exit code {fetch_res.returncode}"
+            return _skip(f"git fetch failed: {detail}")
+        ff = _git(runner, checkout, "merge", "--ff-only", f"{remote}/{base}", check=False)
+        if ff.returncode != 0:
+            detail = (ff.stderr or ff.stdout).strip() or f"exit code {ff.returncode}"
+            return _skip(f"git merge --ff-only failed: {detail}")
+        head_res = _git(runner, checkout, "rev-parse", "--short=12", "HEAD", check=False)
+        new_head = head_res.stdout.strip() if head_res.returncode == 0 else "HEAD"
+        msg = f"fast-forwarded {checkout} ({base}) to {new_head}"
         print(msg, file=out)
-        return False, msg
-    status_res = _git(runner, checkout, "status", "--porcelain", check=False)
-    if status_res.returncode != 0 or status_res.stdout.strip():
-        msg = f"skipped fast-forward of {checkout}: working tree is not clean"
-        print(msg, file=out)
-        return False, msg
-    _git(runner, checkout, "fetch", remote, base)
-    ff = _git(runner, checkout, "merge", "--ff-only", f"{remote}/{base}", check=False)
-    if ff.returncode != 0:
-        detail = (ff.stderr or ff.stdout).strip()
-        msg = f"skipped fast-forward of {checkout}: git merge --ff-only failed ({detail})"
-        print(msg, file=out)
-        return False, msg
-    new_head = _git(runner, checkout, "rev-parse", "--short=12", "HEAD").stdout.strip()
-    msg = f"fast-forwarded {checkout} ({base}) to {new_head}"
-    print(msg, file=out)
-    return True, msg
+        return True, msg
+    except Exception as exc:
+        return _skip(str(exc))
 
 
 def _run_test_commands(
@@ -253,10 +368,23 @@ def _run_test_commands(
     test_cmds: Sequence[str],
     idle: bool,
     out: Any,
+    *,
+    timeout_s: float | None = None,
 ) -> None:
     for cmd in test_cmds:
         print(f"running test command in {worktree}: {cmd}", file=out)
-        res = runner(cmd, cwd=worktree, shell=True, idle=idle)
+        try:
+            res = runner(
+                cmd,
+                cwd=worktree,
+                shell=True,
+                idle=idle,
+                timeout=timeout_s,
+                new_process_group=True,
+            )
+        except subprocess.TimeoutExpired as exc:
+            t_str = f"{timeout_s:g}s" if timeout_s is not None else "timeout"
+            raise OrchError(f"test command timed out after {t_str}: {cmd}") from exc
         if res.stdout:
             print(res.stdout, end="" if res.stdout.endswith("\n") else "\n", file=out)
         if res.stderr:
@@ -265,11 +393,21 @@ def _run_test_commands(
             raise OrchError(f"test command failed with exit code {res.returncode}: {cmd}")
 
 
-def _cleanup_worktree(runner: Runner, checkout: Path, scratch: Path, temp_refs: Sequence[str]) -> None:
-    if scratch.exists():
-        _git(runner, checkout, "worktree", "remove", "--force", str(scratch), check=False)
-        if scratch.exists():
-            shutil.rmtree(scratch, ignore_errors=True)
+def _cleanup_worktree(
+    runner: Runner,
+    checkout: Path,
+    scratch: Path | None,
+    temp_refs: Sequence[str],
+) -> None:
+    if scratch is not None and scratch.exists():
+        for attempt in range(3):
+            _git(runner, checkout, "worktree", "remove", "--force", str(scratch), check=False)
+            if scratch.exists():
+                shutil.rmtree(scratch, ignore_errors=True)
+            if not scratch.exists():
+                break
+            if attempt < 2:
+                time.sleep(0.1)
     _git(runner, checkout, "worktree", "prune", check=False)
     for ref in temp_refs:
         _git(runner, checkout, "update-ref", "-d", ref, check=False)
@@ -284,6 +422,12 @@ def _check_pr_ready(pr_info: dict[str, Any], *, allow_draft: bool) -> None:
         raise OrchError(f"PR #{num} is a draft; pass --allow-draft to override")
 
 
+def _validate_timeout(value: float | None, flag: str) -> float | None:
+    if value is not None and value <= 0:
+        raise OrchError(f"{flag} must be a positive number of seconds (got {value})")
+    return value
+
+
 def land_pr(
     repo: str,
     pr: int,
@@ -291,6 +435,7 @@ def land_pr(
     *,
     checkout: str | Path | None = None,
     test_cmds: Sequence[str] = (),
+    test_timeout_s: float | None = None,
     remote: str = "origin",
     base: str = "main",
     dry_run: bool = False,
@@ -305,6 +450,7 @@ def land_pr(
     out = out or sys.stdout
     repo = validate_repo(repo)
     expected_sha = validate_sha(expected_sha)
+    test_timeout_s = _validate_timeout(test_timeout_s, "--test-timeout")
     gh = gh or GhClient(runner=runner)
 
     info = gh.pr_view(repo, pr)
@@ -324,6 +470,7 @@ def land_pr(
 
     checkout_path = resolve_checkout(checkout, runner)
     temp_ref = f"refs/orch/pr-{pr}"
+    base_ref = "refs/orch/base"
     merge_cmd = gh.merge_argv(
         repo, pr, method="squash", expected_sha=expected_sha, delete_branch=delete_branch
     )
@@ -331,11 +478,12 @@ def land_pr(
     if dry_run:
         print(f"[dry-run] PR #{pr} ({info.get('title', '')}) verified at head {expected_sha}", file=out)
         print(f"[dry-run] git -C {checkout_path} fetch --force {remote} +refs/pull/{pr}/head:{temp_ref}", file=out)
-        print(f"[dry-run] git -C {checkout_path} fetch {remote} {base}", file=out)
-        print(f"[dry-run] git -C {checkout_path} worktree add --detach <scratch> {remote}/{base}", file=out)
+        print(f"[dry-run] git -C {checkout_path} fetch --force {remote} +refs/heads/{base}:{base_ref}", file=out)
+        print(f"[dry-run] git -C {checkout_path} worktree add --detach <scratch> {base_ref}", file=out)
         print(f"[dry-run] git -C <scratch> merge --no-commit --no-ff {expected_sha}", file=out)
         for cmd in test_cmds:
-            print(f"[dry-run] test-cmd (idle={idle}): {cmd}", file=out)
+            print(f"[dry-run] test-cmd (idle={idle}, timeout={test_timeout_s}): {cmd}", file=out)
+        print(f"[dry-run] git -C {checkout_path} ls-remote {remote} refs/heads/{base} (verify unchanged)", file=out)
         print(f"[dry-run] {format_cmd(merge_cmd)}", file=out)
         print(f"[dry-run] fast-forward {checkout_path} ({base}) if clean and on '{base}'", file=out)
         return {
@@ -347,24 +495,30 @@ def land_pr(
             "checkout": str(checkout_path),
         }
 
-    # Force-fetch the PR ref and base branch.
-    _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/pull/{pr}/head:{temp_ref}")
-    _git(runner, checkout_path, "fetch", remote, base)
-    fetched_sha = _git(runner, checkout_path, "rev-parse", f"{temp_ref}^{{commit}}").stdout.strip().lower()
-    if fetched_sha != expected_sha:
-        _git(runner, checkout_path, "update-ref", "-d", temp_ref, check=False)
-        raise OrchError(
-            f"fetched refs/pull/{pr}/head ({fetched_sha}) does not match expected SHA {expected_sha}"
-        )
-
-    scratch_parent = Path(work_dir).resolve() if work_dir else None
-    if scratch_parent is not None:
-        scratch_parent.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix=f"orch-pr{pr}-", dir=scratch_parent))
-    # git worktree add wants a non-existent or empty target; remove the empty dir created by mkdtemp
-    scratch.rmdir()
+    temp_refs: list[str] = []
+    scratch: Path | None = None
     try:
-        _git(runner, checkout_path, "worktree", "add", "--detach", str(scratch), f"{remote}/{base}")
+        # Force-fetch the PR ref and base branch with explicit refspecs.
+        _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/pull/{pr}/head:{temp_ref}")
+        temp_refs.append(temp_ref)
+        fetched_sha = _git(runner, checkout_path, "rev-parse", f"{temp_ref}^{{commit}}").stdout.strip().lower()
+        if fetched_sha != expected_sha:
+            raise OrchError(
+                f"fetched refs/pull/{pr}/head ({fetched_sha}) does not match expected SHA {expected_sha}"
+            )
+
+        _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/heads/{base}:{base_ref}")
+        temp_refs.append(base_ref)
+        tested_base_sha = _git(runner, checkout_path, "rev-parse", f"{base_ref}^{{commit}}").stdout.strip().lower()
+
+        scratch_parent = Path(work_dir).resolve() if work_dir else None
+        if scratch_parent is not None:
+            scratch_parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix=f"orch-pr{pr}-", dir=scratch_parent))
+        # git worktree add wants a non-existent or empty target; remove the empty dir created by mkdtemp
+        scratch.rmdir()
+
+        _git(runner, checkout_path, "worktree", "add", "--detach", str(scratch), tested_base_sha)
         merge_res = _git(
             runner, scratch, *GIT_TEST_IDENTITY, "merge", "--no-commit", "--no-ff", expected_sha, check=False
         )
@@ -374,17 +528,24 @@ def land_pr(
             if conflicts:
                 file_list = "\n".join(f"  - {f}" for f in conflicts)
                 raise OrchError(
-                    f"test-merge of PR #{pr} onto {remote}/{base} conflicted in {len(conflicts)} file(s):\n{file_list}"
+                    f"test-merge of PR #{pr} onto {remote}/{base} ({tested_base_sha[:12]}) "
+                    f"conflicted in {len(conflicts)} file(s):\n{file_list}"
                 )
             detail = (merge_res.stderr or merge_res.stdout).strip()
             raise OrchError(f"test-merge of PR #{pr} onto {remote}/{base} failed:\n{detail}")
 
-        print(f"test-merge of PR #{pr} ({expected_sha[:12]}) onto {remote}/{base} succeeded cleanly", file=out)
+        print(
+            f"test-merge of PR #{pr} ({expected_sha[:12]}) onto {remote}/{base} ({tested_base_sha[:12]}) succeeded cleanly",
+            file=out,
+        )
         if test_cmds:
-            _run_test_commands(runner, scratch, test_cmds, idle=idle, out=out)
+            _run_test_commands(
+                runner, scratch, test_cmds, idle=idle, out=out, timeout_s=test_timeout_s
+            )
     finally:
-        _cleanup_worktree(runner, checkout_path, scratch, [temp_ref])
+        _cleanup_worktree(runner, checkout_path, scratch, temp_refs)
 
+    _check_remote_base_unchanged(runner, checkout_path, remote, base, tested_base_sha)
     gh.pr_merge(repo, pr, method="squash", expected_sha=expected_sha, delete_branch=delete_branch)
     print(f"squash-merged PR #{pr} ({expected_sha[:12]}) into {repo}:{base}", file=out)
     ff_ok, ff_msg = _fast_forward_checkout(runner, checkout_path, remote, base, out)
@@ -394,6 +555,7 @@ def land_pr(
         "pr": pr,
         "head_sha": expected_sha,
         "base": base,
+        "tested_base_sha": tested_base_sha,
         "fast_forwarded": ff_ok,
         "fast_forward_note": ff_msg,
     }
@@ -413,14 +575,131 @@ def _parse_expected_shas(items: Sequence[str]) -> dict[int, str]:
     return pins
 
 
+def _verify_parent_layer_merge(
+    runner: Runner,
+    checkout_path: Path,
+    remote: str,
+    *,
+    target_parent: int,
+    child: int,
+    old_parent_sha: str,
+    child_sha: str,
+    new_parent_sha: str,
+    expected_tree: str,
+) -> None:
+    verify_ref = f"refs/orch/verify-pr-{target_parent}"
+    try:
+        _git(
+            runner,
+            checkout_path,
+            "fetch",
+            "--force",
+            remote,
+            f"+refs/pull/{target_parent}/head:{verify_ref}",
+        )
+        fetched_sha = _git(
+            runner, checkout_path, "rev-parse", f"{verify_ref}^{{commit}}"
+        ).stdout.strip().lower()
+        if fetched_sha != new_parent_sha:
+            raise OrchError(
+                f"parent PR #{target_parent} fetched ref ({fetched_sha}) does not match "
+                f"GitHub headRefOid ({new_parent_sha}) after merging child #{child}; aborting before squash"
+            )
+
+        parents_line = _git(
+            runner, checkout_path, "rev-list", "--parents", "-n", "1", new_parent_sha
+        ).stdout.strip()
+        tokens = [t.lower() for t in parents_line.split()]
+        if (
+            len(tokens) != 3
+            or tokens[0] != new_parent_sha
+            or tokens[1] != old_parent_sha
+            or tokens[2] != child_sha
+        ):
+            actual_parents = tokens[1:] if len(tokens) > 1 else []
+            raise OrchError(
+                f"parent PR #{target_parent} head {new_parent_sha} after merging child #{child} "
+                f"has unexpected parents {actual_parents} (expected ^1={old_parent_sha}, ^2={child_sha}); "
+                "aborting before squash"
+            )
+
+        actual_tree = _git(
+            runner, checkout_path, "rev-parse", f"{new_parent_sha}^{{tree}}"
+        ).stdout.strip().lower()
+        if actual_tree != expected_tree:
+            raise OrchError(
+                f"parent PR #{target_parent} tree {actual_tree} after merging child #{child} "
+                f"does not match pre-flight tree {expected_tree}; aborting before squash"
+            )
+    finally:
+        _git(runner, checkout_path, "update-ref", "-d", verify_ref, check=False)
+
+
+def _format_stack_resume_cmd(
+    *,
+    repo: str,
+    parent_pr: int,
+    child_prs: Sequence[int],
+    ordered_prs: Sequence[int],
+    live_sha_of: dict[int, str],
+    unpinned: bool,
+    checkout_path: Path,
+    checkout_was_explicit: bool,
+    remote: str,
+    base: str,
+    test_cmds: Sequence[str],
+    test_timeout_s: float | None,
+    head_wait_timeout_s: float,
+    idle: bool,
+    allow_draft: bool,
+    delete_branch: bool,
+) -> str:
+    argv: list[str] = [
+        "python",
+        "-I",
+        "tools/orch/merge.py",
+        "land-stack",
+        repo,
+        str(parent_pr),
+        *(str(c) for c in child_prs),
+    ]
+    if unpinned:
+        argv.append("--unpinned")
+    else:
+        for pr_num in ordered_prs:
+            argv.extend(["--expected-sha", f"{pr_num}={live_sha_of[pr_num]}"])
+    if checkout_was_explicit:
+        argv.extend(["--checkout", str(checkout_path)])
+    if remote != "origin":
+        argv.extend(["--remote", remote])
+    if base != "main":
+        argv.extend(["--base", base])
+    for cmd in test_cmds:
+        argv.extend(["--test-cmd", cmd])
+    if test_timeout_s is not None:
+        argv.extend(["--test-timeout", f"{test_timeout_s:g}"])
+    if head_wait_timeout_s != DEFAULT_HEAD_WAIT_TIMEOUT_S:
+        argv.extend(["--head-wait-timeout", f"{head_wait_timeout_s:g}"])
+    if idle:
+        argv.append("--idle")
+    if allow_draft:
+        argv.append("--allow-draft")
+    if delete_branch:
+        argv.append("--delete-branch")
+    return format_cmd(argv)
+
+
 def land_stack(
     repo: str,
     parent_pr: int,
     child_prs: Sequence[int],
     *,
     expected_shas: dict[int, str] | None = None,
+    unpinned: bool = False,
     checkout: str | Path | None = None,
     test_cmds: Sequence[str] = (),
+    test_timeout_s: float | None = None,
+    head_wait_timeout_s: float = DEFAULT_HEAD_WAIT_TIMEOUT_S,
     remote: str = "origin",
     base: str = "main",
     dry_run: bool = False,
@@ -431,23 +710,51 @@ def land_stack(
     gh: GhClient | None = None,
     runner: Runner = default_runner,
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
     out: Any = None,
 ) -> dict[str, Any]:
     out = out or sys.stdout
     repo = validate_repo(repo)
+    test_timeout_s = _validate_timeout(test_timeout_s, "--test-timeout")
+    if head_wait_timeout_s < 0:
+        raise OrchError(f"--head-wait-timeout must be >= 0 (got {head_wait_timeout_s})")
     if not child_prs:
         raise OrchError("land-stack requires at least one child PR; use 'land' for a single PR")
     ordered_prs = [parent_pr, *child_prs]
     if len(set(ordered_prs)) != len(ordered_prs):
         raise OrchError(f"duplicate PR numbers in stack: {ordered_prs}")
 
+    pins = {
+        int(pr_num): validate_sha(sha, f"--expected-sha for #{pr_num}")
+        for pr_num, sha in (expected_shas or {}).items()
+    }
+    unknown_pins = sorted(set(pins) - set(ordered_prs))
+    if unknown_pins:
+        raise OrchError(
+            f"--expected-sha specifies PR(s) not in stack: {', '.join(f'#{p}' for p in unknown_pins)}"
+        )
+    if not unpinned:
+        missing_pins = [p for p in ordered_prs if p not in pins]
+        if missing_pins:
+            missing_str = ", ".join(f"#{p}" for p in missing_pins)
+            raise OrchError(
+                f"land-stack requires --expected-sha for every PR in the stack (missing: {missing_str}); "
+                "pass --expected-sha <pr>=<40-char-sha> for each PR or pass --unpinned to opt out"
+            )
+
     gh = gh or GhClient(runner=runner)
-    pins = expected_shas or {}
 
     infos: dict[int, dict[str, Any]] = {}
+    already_merged_candidates: set[int] = set()
     for pr_num in ordered_prs:
         info = gh.pr_view(repo, pr_num)
-        _check_pr_ready(info, allow_draft=allow_draft)
+        state = info.get("state")
+        if pr_num == parent_pr:
+            _check_pr_ready(info, allow_draft=allow_draft)
+        elif state == "MERGED":
+            already_merged_candidates.add(pr_num)
+        else:
+            _check_pr_ready(info, allow_draft=allow_draft)
         live_sha = str(info.get("headRefOid", "")).lower()
         if pr_num in pins and live_sha != pins[pr_num]:
             raise OrchError(
@@ -475,10 +782,18 @@ def land_stack(
         parent_of[child] = head_to_pr[c_base]
         head_to_pr[str(c_info["headRefName"])] = child
 
+    for child in child_prs:
+        if child not in already_merged_candidates and parent_of[child] in already_merged_candidates:
+            raise OrchError(
+                f"child PR #{child} is OPEN but its parent PR #{parent_of[child]} is already MERGED"
+            )
+
     checkout_path = resolve_checkout(checkout, runner)
     # Merge deepest children first (reverse topological order) so each child merges into its parent's branch
     # before that parent merges into its own parent, and finally squash the root parent into base.
     merge_order = list(reversed(child_prs))
+    pending_merge_order = [c for c in merge_order if c not in already_merged_candidates]
+    base_ref = "refs/orch/base"
 
     if dry_run:
         print(f"[dry-run] validated stack in {repo} (base '{base}'):", file=out)
@@ -488,20 +803,23 @@ def land_stack(
         )
         for c in child_prs:
             ci = infos[c]
+            suffix = " [already MERGED - will verify ancestor and skip]" if c in already_merged_candidates else ""
             print(
-                f"  child  #{c}: {ci['headRefName']} ({ci['headRefOid'][:12]}) -> #{parent_of[c]} ({ci['baseRefName']})",
+                f"  child  #{c}: {ci['headRefName']} ({ci['headRefOid'][:12]}) -> #{parent_of[c]} ({ci['baseRefName']}){suffix}",
                 file=out,
             )
-        print(f"[dry-run] pre-flight test-merge all {len(ordered_prs)} PRs onto {remote}/{base} in scratch worktree", file=out)
+        print(f"[dry-run] git -C {checkout_path} fetch --force {remote} +refs/heads/{base}:{base_ref}", file=out)
+        print(f"[dry-run] pre-flight layer merges + combined stack onto {base_ref} in scratch worktree", file=out)
         for cmd in test_cmds:
-            print(f"[dry-run] test-cmd (idle={idle}): {cmd}", file=out)
-        for c in merge_order:
+            print(f"[dry-run] test-cmd (idle={idle}, timeout={test_timeout_s}): {cmd}", file=out)
+        for c in pending_merge_order:
             cmd = gh.merge_argv(
                 repo, c, method="merge", expected_sha=str(infos[c]["headRefOid"]).lower(), delete_branch=delete_branch
             )
             print(f"[dry-run] merge child #{c} into #{parent_of[c]}: {format_cmd(cmd)}", file=out)
+        print(f"[dry-run] git -C {checkout_path} ls-remote {remote} refs/heads/{base} (verify unchanged)", file=out)
         print(
-            f"[dry-run] re-read #{parent_pr} live headRefOid and squash-merge into {base} with --squash --match-head-commit <new_sha>",
+            f"[dry-run] squash-merge #{parent_pr} into {base} with --squash --match-head-commit <verified_sha>",
             file=out,
         )
         print(f"[dry-run] fast-forward {checkout_path} ({base}) if clean and on '{base}'", file=out)
@@ -509,35 +827,68 @@ def land_stack(
             "dry_run": True,
             "repo": repo,
             "parent_pr": parent_pr,
-            "child_merge_order": merge_order,
+            "child_merge_order": pending_merge_order,
+            "skipped_children": [c for c in merge_order if c in already_merged_candidates],
             "base": base,
         }
 
-    # Pre-flight: force-fetch every PR in the stack and verify full combined merge + tests BEFORE mutating GitHub.
+    # Pre-flight: force-fetch base and every PR in the stack, verify already-merged children,
+    # compute expected tree for every layer merge, and test-merge the combined stack onto base + run tests.
     temp_refs: list[str] = []
-    _git(runner, checkout_path, "fetch", remote, base)
-    for pr_num in ordered_prs:
-        ref = f"refs/orch/pr-{pr_num}"
-        _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/pull/{pr_num}/head:{ref}")
-        temp_refs.append(ref)
-        fetched_sha = _git(runner, checkout_path, "rev-parse", f"{ref}^{{commit}}").stdout.strip().lower()
-        expected = str(infos[pr_num]["headRefOid"]).lower()
-        if fetched_sha != expected:
-            for r in temp_refs:
-                _git(runner, checkout_path, "update-ref", "-d", r, check=False)
-            raise OrchError(
-                f"fetched refs/pull/{pr_num}/head ({fetched_sha}) does not match live GitHub head {expected}"
-            )
+    scratch: Path | None = None
+    expected_layer_tree: dict[tuple[int, int], str] = {}
+    skipped_children: list[dict[str, Any]] = []
+    live_sha_of: dict[int, str] = {p: str(infos[p]["headRefOid"]).lower() for p in ordered_prs}
 
-    scratch_parent = Path(work_dir).resolve() if work_dir else None
-    if scratch_parent is not None:
-        scratch_parent.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix=f"orch-stack-{parent_pr}-", dir=scratch_parent))
-    scratch.rmdir()
     try:
-        _git(runner, checkout_path, "worktree", "add", "--detach", str(scratch), f"{remote}/{base}")
+        _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/heads/{base}:{base_ref}")
+        temp_refs.append(base_ref)
+        tested_base_sha = _git(runner, checkout_path, "rev-parse", f"{base_ref}^{{commit}}").stdout.strip().lower()
+
         for pr_num in ordered_prs:
-            sha = str(infos[pr_num]["headRefOid"]).lower()
+            ref = f"refs/orch/pr-{pr_num}"
+            _git(runner, checkout_path, "fetch", "--force", remote, f"+refs/pull/{pr_num}/head:{ref}")
+            temp_refs.append(ref)
+            fetched_sha = _git(runner, checkout_path, "rev-parse", f"{ref}^{{commit}}").stdout.strip().lower()
+            expected = live_sha_of[pr_num]
+            if fetched_sha != expected:
+                raise OrchError(
+                    f"fetched refs/pull/{pr_num}/head ({fetched_sha}) does not match live GitHub head {expected}"
+                )
+
+        # Verify any MERGED children are actually ancestors of their expected parent's current head.
+        for child in merge_order:
+            if child in already_merged_candidates:
+                target_parent = parent_of[child]
+                child_sha = live_sha_of[child]
+                parent_sha = live_sha_of[target_parent]
+                anc = _git(
+                    runner, checkout_path, "merge-base", "--is-ancestor", child_sha, parent_sha, check=False
+                )
+                if anc.returncode != 0:
+                    raise OrchError(
+                        f"child PR #{child} is MERGED, but its head {child_sha} is not an ancestor "
+                        f"of parent PR #{target_parent} head {parent_sha}"
+                    )
+                skipped_children.append({"pr": child, "parent": target_parent, "head_sha": child_sha})
+                print(
+                    f"skipping child PR #{child} ({child_sha[:12]}): already merged into #{target_parent}",
+                    file=out,
+                )
+
+        scratch_parent = Path(work_dir).resolve() if work_dir else None
+        if scratch_parent is not None:
+            scratch_parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix=f"orch-stack-{parent_pr}-", dir=scratch_parent))
+        scratch.rmdir()
+
+        _git(runner, checkout_path, "worktree", "add", "--detach", str(scratch), tested_base_sha)
+
+        # Simulate each pending layer merge in exact execution order to record its expected tree SHA.
+        sim_head: dict[int, str] = dict(live_sha_of)
+        for child in pending_merge_order:
+            target_parent = parent_of[child]
+            _git(runner, scratch, "checkout", "--detach", sim_head[target_parent])
             mres = _git(
                 runner,
                 scratch,
@@ -545,8 +896,8 @@ def land_stack(
                 "merge",
                 "--no-ff",
                 "-m",
-                f"preflight merge PR #{pr_num}",
-                sha,
+                f"preflight merge PR #{child} into #{target_parent}",
+                sim_head[child],
                 check=False,
             )
             if mres.returncode != 0:
@@ -555,40 +906,127 @@ def land_stack(
                 if conflicts:
                     file_list = "\n".join(f"  - {f}" for f in conflicts)
                     raise OrchError(
-                        f"stack pre-flight merge of PR #{pr_num} onto {remote}/{base} conflicted in {len(conflicts)} file(s):\n{file_list}"
+                        f"stack pre-flight merge of PR #{child} into #{target_parent} "
+                        f"conflicted in {len(conflicts)} file(s):\n{file_list}"
                     )
                 detail = (mres.stderr or mres.stdout).strip()
-                raise OrchError(f"stack pre-flight merge of PR #{pr_num} failed:\n{detail}")
+                raise OrchError(
+                    f"stack pre-flight merge of PR #{child} into #{target_parent} failed:\n{detail}"
+                )
+            sim_head[target_parent] = _git(runner, scratch, "rev-parse", "HEAD").stdout.strip().lower()
+            expected_layer_tree[(target_parent, child)] = _git(
+                runner, scratch, "rev-parse", "HEAD^{tree}"
+            ).stdout.strip().lower()
+
+        # Test-merge the combined stack onto tested_base_sha and run any test commands.
+        _git(runner, scratch, "checkout", "--detach", tested_base_sha)
+        base_mres = _git(
+            runner,
+            scratch,
+            *GIT_TEST_IDENTITY,
+            "merge",
+            "--no-commit",
+            "--no-ff",
+            sim_head[parent_pr],
+            check=False,
+        )
+        if base_mres.returncode != 0:
+            conflicts = _conflict_files(runner, scratch)
+            _git(runner, scratch, "merge", "--abort", check=False)
+            if conflicts:
+                file_list = "\n".join(f"  - {f}" for f in conflicts)
+                raise OrchError(
+                    f"stack pre-flight merge of {ordered_prs} onto {remote}/{base} ({tested_base_sha[:12]}) "
+                    f"conflicted in {len(conflicts)} file(s):\n{file_list}"
+                )
+            detail = (base_mres.stderr or base_mres.stdout).strip()
+            raise OrchError(
+                f"stack pre-flight merge of {ordered_prs} onto {remote}/{base} failed:\n{detail}"
+            )
+
         print(
-            f"stack pre-flight merge of {ordered_prs} onto {remote}/{base} succeeded cleanly",
+            f"stack pre-flight merge of {ordered_prs} onto {remote}/{base} ({tested_base_sha[:12]}) succeeded cleanly",
             file=out,
         )
         if test_cmds:
-            _run_test_commands(runner, scratch, test_cmds, idle=idle, out=out)
+            _run_test_commands(
+                runner, scratch, test_cmds, idle=idle, out=out, timeout_s=test_timeout_s
+            )
     finally:
         _cleanup_worktree(runner, checkout_path, scratch, temp_refs)
 
-    # Execute GitHub merges: each child into its parent via merge commit, deepest first.
-    # Track each PR's latest known head SHA so both linear chains and fan-out stacks wait for
-    # the exact parent branch update after every child merge.
-    live_sha_of: dict[int, str] = {p: str(infos[p]["headRefOid"]).lower() for p in ordered_prs}
+    # Execute GitHub merges: each pending child into its parent via merge commit, deepest first.
     merged_children: list[dict[str, Any]] = []
-    for child in merge_order:
-        child_sha = live_sha_of[child]
-        target_parent = parent_of[child]
-        gh.pr_merge(repo, child, method="merge", expected_sha=child_sha, delete_branch=delete_branch)
-        print(f"merge-committed child PR #{child} ({child_sha[:12]}) into #{target_parent}", file=out)
-        refreshed_target = _wait_for_head_update(
-            gh, repo, target_parent, live_sha_of[target_parent], sleep_fn=sleep_fn
-        )
-        _check_pr_ready(refreshed_target, allow_draft=allow_draft)
-        live_sha_of[target_parent] = str(refreshed_target["headRefOid"]).lower()
-        merged_children.append({"pr": child, "parent": target_parent, "head_sha": child_sha})
+    try:
+        for child in pending_merge_order:
+            child_sha = live_sha_of[child]
+            target_parent = parent_of[child]
+            old_parent_sha = live_sha_of[target_parent]
+            gh.pr_merge(repo, child, method="merge", expected_sha=child_sha, delete_branch=delete_branch)
+            merged_children.append({"pr": child, "parent": target_parent, "head_sha": child_sha})
+            print(f"merge-committed child PR #{child} ({child_sha[:12]}) into #{target_parent}", file=out)
 
-    # Squash-merge the root parent PR (now containing all children) into base.
-    parent_new_sha = live_sha_of[parent_pr]
-    gh.pr_merge(repo, parent_pr, method="squash", expected_sha=parent_new_sha, delete_branch=delete_branch)
-    print(f"squash-merged parent PR #{parent_pr} ({parent_new_sha[:12]}) into {repo}:{base}", file=out)
+            refreshed_target = _wait_for_head_update(
+                gh,
+                repo,
+                target_parent,
+                old_parent_sha,
+                timeout_s=head_wait_timeout_s,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+            _check_pr_ready(refreshed_target, allow_draft=allow_draft)
+            new_parent_sha = str(refreshed_target["headRefOid"]).lower()
+            _verify_parent_layer_merge(
+                runner,
+                checkout_path,
+                remote,
+                target_parent=target_parent,
+                child=child,
+                old_parent_sha=old_parent_sha,
+                child_sha=child_sha,
+                new_parent_sha=new_parent_sha,
+                expected_tree=expected_layer_tree[(target_parent, child)],
+            )
+            live_sha_of[target_parent] = new_parent_sha
+
+        # Verify base did not move before squashing the root parent PR into base.
+        _check_remote_base_unchanged(runner, checkout_path, remote, base, tested_base_sha)
+        parent_new_sha = live_sha_of[parent_pr]
+        gh.pr_merge(repo, parent_pr, method="squash", expected_sha=parent_new_sha, delete_branch=delete_branch)
+        print(f"squash-merged parent PR #{parent_pr} ({parent_new_sha[:12]}) into {repo}:{base}", file=out)
+    except OrchError as exc:
+        if merged_children or skipped_children:
+            merged_summary = ", ".join(
+                f"#{m['pr']}->#{m['parent']} ({m['head_sha'][:12]})"
+                for m in [*skipped_children, *merged_children]
+            )
+            resume_cmd = _format_stack_resume_cmd(
+                repo=repo,
+                parent_pr=parent_pr,
+                child_prs=child_prs,
+                ordered_prs=ordered_prs,
+                live_sha_of=live_sha_of,
+                unpinned=unpinned,
+                checkout_path=checkout_path,
+                checkout_was_explicit=checkout is not None,
+                remote=remote,
+                base=base,
+                test_cmds=test_cmds,
+                test_timeout_s=test_timeout_s,
+                head_wait_timeout_s=head_wait_timeout_s,
+                idle=idle,
+                allow_draft=allow_draft,
+                delete_branch=delete_branch,
+            )
+            report = (
+                f"{exc}\n"
+                f"already merged in stack: {merged_summary}\n"
+                f"resume command: {resume_cmd}"
+            )
+            print(report, file=out)
+            raise OrchError(report) from exc
+        raise
 
     ff_ok, ff_msg = _fast_forward_checkout(runner, checkout_path, remote, base, out)
     return {
@@ -596,7 +1034,9 @@ def land_stack(
         "repo": repo,
         "parent_pr": parent_pr,
         "parent_final_sha": parent_new_sha,
+        "tested_base_sha": tested_base_sha,
         "merged_children": merged_children,
+        "skipped_children": skipped_children,
         "base": base,
         "fast_forwarded": ff_ok,
         "fast_forward_note": ff_msg,
@@ -609,20 +1049,28 @@ def _wait_for_head_update(
     pr: int,
     old_sha: str,
     *,
-    attempts: int = 5,
-    delay_s: float = 1.0,
+    timeout_s: float = DEFAULT_HEAD_WAIT_TIMEOUT_S,
+    initial_delay_s: float = 0.5,
+    max_delay_s: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
+    start = clock_fn()
+    slept = 0.0
+    delay = max(0.05, initial_delay_s)
     info = gh.pr_view(repo, pr)
-    for _ in range(attempts - 1):
-        if str(info.get("headRefOid", "")).lower() != old_sha:
-            return info
-        sleep_fn(delay_s)
+    while str(info.get("headRefOid", "")).lower() == old_sha:
+        elapsed = max(clock_fn() - start, slept)
+        remaining = timeout_s - elapsed
+        if remaining <= 0:
+            raise OrchError(
+                f"PR #{pr} headRefOid did not advance after merging child PR within {timeout_s:g}s (still {old_sha})"
+            )
+        wait = min(delay, remaining)
+        sleep_fn(wait)
+        slept += wait
+        delay = min(delay * 2.0, max_delay_s)
         info = gh.pr_view(repo, pr)
-    if str(info.get("headRefOid", "")).lower() == old_sha:
-        raise OrchError(
-            f"PR #{pr} headRefOid did not advance after merging child PRs (still {old_sha})"
-        )
     return info
 
 
@@ -743,6 +1191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_land.add_argument("pr", type=int, help="PR number")
     p_land.add_argument("expected_head_sha", help="Full 40-char expected head commit SHA")
     p_land.add_argument("--test-cmd", action="append", default=[], help="Test command to run in scratch worktree (repeatable)")
+    p_land.add_argument("--test-timeout", type=float, default=None, help="Per --test-cmd timeout in seconds (default: none)")
     p_land.add_argument("--checkout", help="Main checkout path (for fetch, scratch worktree, and fast-forward)")
     p_land.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
     p_land.add_argument("--base", default="main", help="Target base branch (default: main)")
@@ -763,9 +1212,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--expected-sha",
         action="append",
         default=[],
-        help="Optional pin <pr>=<40-char-sha> (repeatable)",
+        help="Required pin <pr>=<40-char-sha> for every PR in the stack (repeatable; or pass --unpinned)",
+    )
+    p_stack.add_argument(
+        "--unpinned",
+        action="store_true",
+        help="Allow landing a stack without --expected-sha pins for every PR",
     )
     p_stack.add_argument("--test-cmd", action="append", default=[], help="Test command to run on combined stack in scratch worktree")
+    p_stack.add_argument("--test-timeout", type=float, default=None, help="Per --test-cmd timeout in seconds (default: none)")
+    p_stack.add_argument(
+        "--head-wait-timeout",
+        type=float,
+        default=DEFAULT_HEAD_WAIT_TIMEOUT_S,
+        help=f"Seconds to wait with backoff for parent head updates after each child merge (default: {DEFAULT_HEAD_WAIT_TIMEOUT_S:g})",
+    )
     p_stack.add_argument("--checkout", help="Main checkout path (for fetch, scratch worktree, and fast-forward)")
     p_stack.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
     p_stack.add_argument("--base", default="main", help="Target base branch (default: main)")
@@ -795,6 +1256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.expected_head_sha,
                 checkout=args.checkout,
                 test_cmds=args.test_cmd,
+                test_timeout_s=args.test_timeout,
                 remote=args.remote,
                 base=args.base,
                 dry_run=args.dry_run,
@@ -810,8 +1272,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.parent_pr,
                 args.child_prs,
                 expected_shas=pins,
+                unpinned=args.unpinned,
                 checkout=args.checkout,
                 test_cmds=args.test_cmd,
+                test_timeout_s=args.test_timeout,
+                head_wait_timeout_s=args.head_wait_timeout,
                 remote=args.remote,
                 base=args.base,
                 dry_run=args.dry_run,
@@ -833,6 +1298,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OrchError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
     return 0
 
 
