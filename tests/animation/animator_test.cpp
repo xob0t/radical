@@ -30,6 +30,7 @@
 #include "physics2d/physics2d.h"
 #include "render/line.h"
 #include "render/sprite.h"
+#include "scripting/icalls.h"
 
 using namespace radical;
 
@@ -1157,6 +1158,19 @@ int main() {
         expect(near(line->width_multiplier, 3.0f) && near(line->color_gradient.colors[1].g, 0.5f) &&
                    near(line->color_gradient.alphas[0], 0.75f),
                "a LineRenderer's width multiplier and colour gradient keys are animated");
+    }
+
+    // Motion.isLooping: the clip's Loop Time.
+    {
+        auto is_looping = reinterpret_cast<bool (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Motion::get_isLooping_Injected(System.IntPtr)"));
+        expect(is_looping != nullptr, "Motion.isLooping is registered");
+        if (is_looping) {
+            AnimationClip* looping = make_clip("Loops", 1.0f, true, std::make_shared<anim::ClipData>());
+            AnimationClip* once = make_clip("Once", 1.0f, false, std::make_shared<anim::ClipData>());
+            expect(is_looping(reinterpret_cast<intptr_t>(looping)) && !is_looping(reinterpret_cast<intptr_t>(once)),
+                   "Motion.isLooping is the clip's Loop Time");
+        }
     }
 
     delete move;
