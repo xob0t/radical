@@ -135,8 +135,20 @@ void add_curve_bytes(const particles::Curve& c, HeapBytes& h) {
 }
 
 void add_minmax_curve_bytes(const particles::MinMaxCurve& c, HeapBytes& h) {
-    add_curve_bytes(c.max_curve, h);
-    add_curve_bytes(c.min_curve, h);
+    if (!c.curves) return;
+    const auto& cv = *c.curves.raw();
+    h.add(sizeof(particles::MinMaxCurve::Curves));
+    add_curve_bytes(cv.max_curve, h);
+    if (cv.min_curve) {
+        h.add(sizeof(particles::Curve));
+        add_curve_bytes(*cv.min_curve.raw(), h);
+    }
+}
+
+void add_minmax_gradient_bytes(const particles::MinMaxGradient& g, HeapBytes& h) {
+    if (!g.gradients) return;
+    h.add(sizeof(particles::MinMaxGradient::Gradients));
+    if (g.gradients.raw()->min_gradient) h.add(sizeof(particles::Gradient));
 }
 
 void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
@@ -151,55 +163,97 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
     add_minmax_curve_bytes(c.main.start_rotation_y, h);
     add_minmax_curve_bytes(c.main.start_rotation, h);
     add_minmax_curve_bytes(c.main.gravity_modifier, h);
+    add_minmax_gradient_bytes(c.main.start_color, h);
     add_minmax_curve_bytes(c.emission.rate_over_time, h);
     add_minmax_curve_bytes(c.emission.rate_over_distance, h);
     h.add(c.emission.bursts.capacity() * sizeof(particles::Burst));
     for (const auto& b : c.emission.bursts) add_minmax_curve_bytes(b.count, h);
     add_minmax_curve_bytes(c.shape.radius.speed, h);
     add_minmax_curve_bytes(c.shape.arc.speed, h);
-    add_minmax_curve_bytes(c.velocity.x, h);
-    add_minmax_curve_bytes(c.velocity.y, h);
-    add_minmax_curve_bytes(c.velocity.z, h);
-    add_minmax_curve_bytes(c.velocity.orbital_x, h);
-    add_minmax_curve_bytes(c.velocity.orbital_y, h);
-    add_minmax_curve_bytes(c.velocity.orbital_z, h);
-    add_minmax_curve_bytes(c.velocity.offset_x, h);
-    add_minmax_curve_bytes(c.velocity.offset_y, h);
-    add_minmax_curve_bytes(c.velocity.offset_z, h);
-    add_minmax_curve_bytes(c.velocity.radial, h);
-    add_minmax_curve_bytes(c.velocity.speed_modifier, h);
-    add_minmax_curve_bytes(c.limit_velocity.x, h);
-    add_minmax_curve_bytes(c.limit_velocity.y, h);
-    add_minmax_curve_bytes(c.limit_velocity.z, h);
-    add_minmax_curve_bytes(c.limit_velocity.magnitude, h);
-    add_minmax_curve_bytes(c.limit_velocity.drag, h);
-    add_minmax_curve_bytes(c.force.x, h);
-    add_minmax_curve_bytes(c.force.y, h);
-    add_minmax_curve_bytes(c.force.z, h);
-    add_minmax_curve_bytes(c.inherit_velocity.curve, h);
-    add_minmax_curve_bytes(c.size.x, h);
-    add_minmax_curve_bytes(c.size.y, h);
-    add_minmax_curve_bytes(c.size.z, h);
-    add_minmax_curve_bytes(c.size_by_speed.x, h);
-    add_minmax_curve_bytes(c.size_by_speed.y, h);
-    add_minmax_curve_bytes(c.size_by_speed.z, h);
-    add_minmax_curve_bytes(c.rotation.x, h);
-    add_minmax_curve_bytes(c.rotation.y, h);
-    add_minmax_curve_bytes(c.rotation.z, h);
-    add_minmax_curve_bytes(c.rotation_by_speed.x, h);
-    add_minmax_curve_bytes(c.rotation_by_speed.y, h);
-    add_minmax_curve_bytes(c.rotation_by_speed.z, h);
-    add_minmax_curve_bytes(c.noise.strength, h);
-    add_minmax_curve_bytes(c.noise.strength_y, h);
-    add_minmax_curve_bytes(c.noise.strength_z, h);
-    add_minmax_curve_bytes(c.noise.scroll_speed, h);
-    add_minmax_curve_bytes(c.noise.position_amount, h);
-    add_minmax_curve_bytes(c.noise.rotation_amount, h);
-    add_minmax_curve_bytes(c.noise.size_amount, h);
-    add_minmax_curve_bytes(c.texture_sheet.frame_over_time, h);
-    add_minmax_curve_bytes(c.texture_sheet.start_frame, h);
-    h.add(c.texture_sheet.sprite_ids.capacity() * sizeof(int32_t));
-    h.add(c.sub_emitters.emitters.capacity() * sizeof(particles::SubEmitter));
+    if (const auto* v = c.velocity.raw()) {
+        h.add(sizeof(particles::VelocityModule));
+        add_minmax_curve_bytes(v->x, h);
+        add_minmax_curve_bytes(v->y, h);
+        add_minmax_curve_bytes(v->z, h);
+        add_minmax_curve_bytes(v->orbital_x, h);
+        add_minmax_curve_bytes(v->orbital_y, h);
+        add_minmax_curve_bytes(v->orbital_z, h);
+        add_minmax_curve_bytes(v->offset_x, h);
+        add_minmax_curve_bytes(v->offset_y, h);
+        add_minmax_curve_bytes(v->offset_z, h);
+        add_minmax_curve_bytes(v->radial, h);
+        add_minmax_curve_bytes(v->speed_modifier, h);
+    }
+    if (const auto* l = c.limit_velocity.raw()) {
+        h.add(sizeof(particles::LimitVelocityModule));
+        add_minmax_curve_bytes(l->x, h);
+        add_minmax_curve_bytes(l->y, h);
+        add_minmax_curve_bytes(l->z, h);
+        add_minmax_curve_bytes(l->magnitude, h);
+        add_minmax_curve_bytes(l->drag, h);
+    }
+    if (const auto* f = c.force.raw()) {
+        h.add(sizeof(particles::ForceModule));
+        add_minmax_curve_bytes(f->x, h);
+        add_minmax_curve_bytes(f->y, h);
+        add_minmax_curve_bytes(f->z, h);
+    }
+    if (const auto* iv = c.inherit_velocity.raw()) {
+        h.add(sizeof(particles::InheritVelocityModule));
+        add_minmax_curve_bytes(iv->curve, h);
+    }
+    if (const auto* cm = c.color.raw()) {
+        h.add(sizeof(particles::ColorModule));
+        add_minmax_gradient_bytes(cm->gradient, h);
+    }
+    if (const auto* cm = c.color_by_speed.raw()) {
+        h.add(sizeof(particles::ColorBySpeedModule));
+        add_minmax_gradient_bytes(cm->gradient, h);
+    }
+    if (const auto* s = c.size.raw()) {
+        h.add(sizeof(particles::SizeModule));
+        add_minmax_curve_bytes(s->x, h);
+        add_minmax_curve_bytes(s->y, h);
+        add_minmax_curve_bytes(s->z, h);
+    }
+    if (const auto* s = c.size_by_speed.raw()) {
+        h.add(sizeof(particles::SizeBySpeedModule));
+        add_minmax_curve_bytes(s->x, h);
+        add_minmax_curve_bytes(s->y, h);
+        add_minmax_curve_bytes(s->z, h);
+    }
+    if (const auto* r = c.rotation.raw()) {
+        h.add(sizeof(particles::RotationModule));
+        add_minmax_curve_bytes(r->x, h);
+        add_minmax_curve_bytes(r->y, h);
+        add_minmax_curve_bytes(r->z, h);
+    }
+    if (const auto* r = c.rotation_by_speed.raw()) {
+        h.add(sizeof(particles::RotationBySpeedModule));
+        add_minmax_curve_bytes(r->x, h);
+        add_minmax_curve_bytes(r->y, h);
+        add_minmax_curve_bytes(r->z, h);
+    }
+    if (const auto* n = c.noise.raw()) {
+        h.add(sizeof(particles::NoiseModule));
+        add_minmax_curve_bytes(n->strength, h);
+        add_minmax_curve_bytes(n->strength_y, h);
+        add_minmax_curve_bytes(n->strength_z, h);
+        add_minmax_curve_bytes(n->scroll_speed, h);
+        add_minmax_curve_bytes(n->position_amount, h);
+        add_minmax_curve_bytes(n->rotation_amount, h);
+        add_minmax_curve_bytes(n->size_amount, h);
+    }
+    if (const auto* ts = c.texture_sheet.raw()) {
+        h.add(sizeof(particles::TextureSheetModule));
+        add_minmax_curve_bytes(ts->frame_over_time, h);
+        add_minmax_curve_bytes(ts->start_frame, h);
+        h.add(ts->sprite_ids.capacity() * sizeof(int32_t));
+    }
+    if (const auto* sub = c.sub_emitters.raw()) {
+        h.add(sizeof(particles::SubEmittersModule));
+        h.add(sub->emitters.capacity() * sizeof(particles::SubEmitter));
+    }
 }
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {

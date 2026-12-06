@@ -97,8 +97,10 @@ struct Reader {
         out.scalar = f32(v, "scalar", out.scalar);
         out.min_scalar = f32(v, "minScalar", out.min_scalar);
         if (out.mode == kCurve || out.mode == kTwoCurves) {
-            curve(at(v, "maxCurve"), out.max_curve);
-            if (out.mode == kTwoCurves) curve(at(v, "minCurve"), out.min_curve);
+            curve(at(v, "maxCurve"), out.edit_max_curve());
+            if (out.mode == kTwoCurves) curve(at(v, "minCurve"), out.edit_min_curve());
+        } else {
+            out.curves.reset();
         }
     }
     void gradient(const ser::Value* v, Gradient& g) const {
@@ -124,9 +126,12 @@ struct Reader {
         out.mode = uint8_t(i32(v, "minMaxState", out.mode));
         out.min_color = color(at(v, "minColor"), out.min_color);
         out.max_color = color(at(v, "maxColor"), out.max_color);
-        if (out.mode == kGradient || out.mode == kTwoGradients || out.mode == kRandomColor)
-            gradient(at(v, "maxGradient"), out.max_gradient);
-        if (out.mode == kTwoGradients) gradient(at(v, "minGradient"), out.min_gradient);
+        if (out.mode == kGradient || out.mode == kTwoGradients || out.mode == kRandomColor) {
+            gradient(at(v, "maxGradient"), out.edit_max_gradient());
+            if (out.mode == kTwoGradients) gradient(at(v, "minGradient"), out.edit_min_gradient());
+        } else {
+            out.gradients.reset();
+        }
     }
     void multi_mode(const ser::Value* parent, const char* name, MultiModeValue& out) const {
         const ser::Value* v = at(parent, name);
@@ -223,9 +228,9 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
     }
 
     const ser::Value* vel = r.at(root, "VelocityModule");
-    VelocityModule& vm = c.velocity;
-    vm.enabled = r.flag(vel, "enabled", false);
-    if (vm.enabled) {
+    if (r.flag(vel, "enabled", false)) {
+        VelocityModule& vm = c.velocity.ensure();
+        vm.enabled = true;
         r.min_max(vel, "x", vm.x);
         r.min_max(vel, "y", vm.y);
         r.min_max(vel, "z", vm.z);
@@ -241,9 +246,9 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
     }
 
     const ser::Value* lim = r.at(root, "ClampVelocityModule");
-    LimitVelocityModule& lm = c.limit_velocity;
-    lm.enabled = r.flag(lim, "enabled", false);
-    if (lm.enabled) {
+    if (r.flag(lim, "enabled", false)) {
+        LimitVelocityModule& lm = c.limit_velocity.ensure();
+        lm.enabled = true;
         r.min_max(lim, "x", lm.x);
         r.min_max(lim, "y", lm.y);
         r.min_max(lim, "z", lm.z);
@@ -257,72 +262,82 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
     }
 
     const ser::Value* fo = r.at(root, "ForceModule");
-    c.force.enabled = r.flag(fo, "enabled", false);
-    if (c.force.enabled) {
-        r.min_max(fo, "x", c.force.x);
-        r.min_max(fo, "y", c.force.y);
-        r.min_max(fo, "z", c.force.z);
-        c.force.world_space = r.flag(fo, "inWorldSpace", false);
-        c.force.randomize_per_frame = r.flag(fo, "randomizePerFrame", false);
+    if (r.flag(fo, "enabled", false)) {
+        ForceModule& fm = c.force.ensure();
+        fm.enabled = true;
+        r.min_max(fo, "x", fm.x);
+        r.min_max(fo, "y", fm.y);
+        r.min_max(fo, "z", fm.z);
+        fm.world_space = r.flag(fo, "inWorldSpace", false);
+        fm.randomize_per_frame = r.flag(fo, "randomizePerFrame", false);
     }
 
     const ser::Value* iv = r.at(root, "InheritVelocityModule");
-    c.inherit_velocity.enabled = r.flag(iv, "enabled", false);
-    if (c.inherit_velocity.enabled) {
-        c.inherit_velocity.mode = r.i32(iv, "m_Mode", 0);
-        r.min_max(iv, "m_Curve", c.inherit_velocity.curve);
+    if (r.flag(iv, "enabled", false)) {
+        InheritVelocityModule& im = c.inherit_velocity.ensure();
+        im.enabled = true;
+        im.mode = r.i32(iv, "m_Mode", 0);
+        r.min_max(iv, "m_Curve", im.curve);
     }
 
     const ser::Value* col = r.at(root, "ColorModule");
-    c.color.enabled = r.flag(col, "enabled", false);
-    if (c.color.enabled) r.min_max_gradient(col, "gradient", c.color.gradient);
+    if (r.flag(col, "enabled", false)) {
+        ColorModule& cm = c.color.ensure();
+        cm.enabled = true;
+        r.min_max_gradient(col, "gradient", cm.gradient);
+    }
     const ser::Value* cbs = r.at(root, "ColorBySpeedModule");
-    c.color_by_speed.enabled = r.flag(cbs, "enabled", false);
-    if (c.color_by_speed.enabled) {
-        r.min_max_gradient(cbs, "gradient", c.color_by_speed.gradient);
-        c.color_by_speed.range = r.vec2(cbs, "range", {0, 1});
+    if (r.flag(cbs, "enabled", false)) {
+        ColorBySpeedModule& cm = c.color_by_speed.ensure();
+        cm.enabled = true;
+        r.min_max_gradient(cbs, "gradient", cm.gradient);
+        cm.range = r.vec2(cbs, "range", {0, 1});
     }
 
     const ser::Value* sz = r.at(root, "SizeModule");
-    c.size.enabled = r.flag(sz, "enabled", false);
-    if (c.size.enabled) {
-        r.min_max(sz, "curve", c.size.x);
-        r.min_max(sz, "y", c.size.y);
-        r.min_max(sz, "z", c.size.z);
-        c.size.separate_axes = r.flag(sz, "separateAxes", false);
+    if (r.flag(sz, "enabled", false)) {
+        SizeModule& sm = c.size.ensure();
+        sm.enabled = true;
+        r.min_max(sz, "curve", sm.x);
+        r.min_max(sz, "y", sm.y);
+        r.min_max(sz, "z", sm.z);
+        sm.separate_axes = r.flag(sz, "separateAxes", false);
     }
     const ser::Value* sbs = r.at(root, "SizeBySpeedModule");
-    c.size_by_speed.enabled = r.flag(sbs, "enabled", false);
-    if (c.size_by_speed.enabled) {
-        r.min_max(sbs, "curve", c.size_by_speed.x);
-        r.min_max(sbs, "y", c.size_by_speed.y);
-        r.min_max(sbs, "z", c.size_by_speed.z);
-        c.size_by_speed.separate_axes = r.flag(sbs, "separateAxes", false);
-        c.size_by_speed.range = r.vec2(sbs, "range", {0, 1});
+    if (r.flag(sbs, "enabled", false)) {
+        SizeBySpeedModule& sm = c.size_by_speed.ensure();
+        sm.enabled = true;
+        r.min_max(sbs, "curve", sm.x);
+        r.min_max(sbs, "y", sm.y);
+        r.min_max(sbs, "z", sm.z);
+        sm.separate_axes = r.flag(sbs, "separateAxes", false);
+        sm.range = r.vec2(sbs, "range", {0, 1});
     }
 
     const ser::Value* rot = r.at(root, "RotationModule");
-    c.rotation.enabled = r.flag(rot, "enabled", false);
-    if (c.rotation.enabled) {
-        r.min_max(rot, "x", c.rotation.x);
-        r.min_max(rot, "y", c.rotation.y);
-        r.min_max(rot, "curve", c.rotation.z);
-        c.rotation.separate_axes = r.flag(rot, "separateAxes", false);
+    if (r.flag(rot, "enabled", false)) {
+        RotationModule& rm = c.rotation.ensure();
+        rm.enabled = true;
+        r.min_max(rot, "x", rm.x);
+        r.min_max(rot, "y", rm.y);
+        r.min_max(rot, "curve", rm.z);
+        rm.separate_axes = r.flag(rot, "separateAxes", false);
     }
     const ser::Value* rbs = r.at(root, "RotationBySpeedModule");
-    c.rotation_by_speed.enabled = r.flag(rbs, "enabled", false);
-    if (c.rotation_by_speed.enabled) {
-        r.min_max(rbs, "x", c.rotation_by_speed.x);
-        r.min_max(rbs, "y", c.rotation_by_speed.y);
-        r.min_max(rbs, "curve", c.rotation_by_speed.z);
-        c.rotation_by_speed.separate_axes = r.flag(rbs, "separateAxes", false);
-        c.rotation_by_speed.range = r.vec2(rbs, "range", {0, 1});
+    if (r.flag(rbs, "enabled", false)) {
+        RotationBySpeedModule& rm = c.rotation_by_speed.ensure();
+        rm.enabled = true;
+        r.min_max(rbs, "x", rm.x);
+        r.min_max(rbs, "y", rm.y);
+        r.min_max(rbs, "curve", rm.z);
+        rm.separate_axes = r.flag(rbs, "separateAxes", false);
+        rm.range = r.vec2(rbs, "range", {0, 1});
     }
 
     const ser::Value* no = r.at(root, "NoiseModule");
-    NoiseModule& nm = c.noise;
-    nm.enabled = r.flag(no, "enabled", false);
-    if (nm.enabled) {
+    if (r.flag(no, "enabled", false)) {
+        NoiseModule& nm = c.noise.ensure();
+        nm.enabled = true;
         r.min_max(no, "strength", nm.strength);
         r.min_max(no, "strengthY", nm.strength_y);
         r.min_max(no, "strengthZ", nm.strength_z);
@@ -339,9 +354,9 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
     }
 
     const ser::Value* uv = r.at(root, "UVModule");
-    TextureSheetModule& ts = c.texture_sheet;
-    ts.enabled = r.flag(uv, "enabled", false);
-    if (ts.enabled) {
+    if (r.flag(uv, "enabled", false)) {
+        TextureSheetModule& ts = c.texture_sheet.ensure();
+        ts.enabled = true;
         ts.mode = r.i32(uv, "mode", 0);
         ts.time_mode = r.i32(uv, "timeMode", 0);
         ts.fps = r.f32(uv, "fps", 30);
@@ -367,8 +382,9 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
     }
 
     const ser::Value* sub = r.at(root, "SubModule");
-    c.sub_emitters.enabled = r.flag(sub, "enabled", false);
-    if (c.sub_emitters.enabled) {
+    if (r.flag(sub, "enabled", false)) {
+        SubEmittersModule& sm = c.sub_emitters.ensure();
+        sm.enabled = true;
         if (const ser::Value* list = r.at(sub, "subEmitters"); list && list->kind == ser::Value::Kind::Array) {
             for (const ser::Value& e : list->items) {
                 SubEmitter se;
@@ -376,7 +392,7 @@ void read_config(const Reader& r, const ser::Value& v, SystemConfig& c) {
                 se.type = r.i32(&e, "type", 0);
                 se.properties = r.i32(&e, "properties", 0);
                 se.probability = r.f32(&e, "emitProbability", 1);
-                if (se.system_id) c.sub_emitters.emitters.push_back(se);
+                if (se.system_id) sm.emitters.push_back(se);
             }
         }
     }
@@ -498,12 +514,14 @@ void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int3
     const SystemConfig& c = ps->cfg();
     bool changed = mapped(c.main.custom_space_id) != c.main.custom_space_id ||
                    mapped(c.shape.sprite_renderer_id) != c.shape.sprite_renderer_id;
-    for (const SubEmitter& e : c.sub_emitters.emitters) changed = changed || mapped(e.system_id) != e.system_id;
+    if (c.sub_emitters)
+        for (const SubEmitter& e : c.sub_emitters.raw()->emitters) changed = changed || mapped(e.system_id) != e.system_id;
     if (!changed) return;
     SystemConfig& w = ps->edit();
     w.main.custom_space_id = mapped(w.main.custom_space_id);
     w.shape.sprite_renderer_id = mapped(w.shape.sprite_renderer_id);
-    for (SubEmitter& e : w.sub_emitters.emitters) e.system_id = mapped(e.system_id);
+    if (w.sub_emitters)
+        for (SubEmitter& e : w.sub_emitters.ensure().emitters) e.system_id = mapped(e.system_id);
 }
 
 }  // namespace radical::particles
