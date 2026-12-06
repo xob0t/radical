@@ -21,7 +21,6 @@ const std::string& property_name(int32_t id);
 
 struct PropValue {
     enum class Type : uint8_t { Float, Int, Vector, Matrix, Texture, Array };
-    Type type = Type::Float;
 
     PropValue();
     ~PropValue();
@@ -30,17 +29,18 @@ struct PropValue {
     PropValue(PropValue&& o) noexcept;
     PropValue& operator=(PropValue&& o) noexcept;
 
+    Type type() const { return type_; }
     float as_float() const { return vec_component(0); }
     float vec_component(int idx) const;
     void copy_vec4(float dst[4]) const;
     void copy_matrix(float dst[16]) const;
-    Texture* texture() const { return type == Type::Texture ? u_.tex.ptr : nullptr; }
+    Texture* texture() const { return type_ == Type::Texture ? u_.tex.ptr : nullptr; }
     void clear_texture() {
-        if (type == Type::Texture) u_.tex.ptr = nullptr;
+        if (type_ == Type::Texture) u_.tex.ptr = nullptr;
     }
     void copy_st(float dst[4]) const;
-    const float* array_data() const { return type == Type::Array ? u_.arr.data : nullptr; }
-    size_t array_size() const { return type == Type::Array ? size_t(u_.arr.count) : 0; }
+    const float* array_data() const { return type_ == Type::Array ? u_.arr.data : nullptr; }
+    size_t array_size() const { return type_ == Type::Array ? size_t(u_.arr.count) : 0; }
     size_t heap_bytes() const;
 
     void set_float(float f);
@@ -51,6 +51,7 @@ struct PropValue {
 
 private:
     void free_heap();
+    Type type_ = Type::Float;
     union Storage {
         float vec[4];
         struct {
@@ -61,6 +62,7 @@ private:
         struct {
             float* data;
             uint32_t count;
+            uint32_t capacity;
         } arr;
     } u_{};
 };

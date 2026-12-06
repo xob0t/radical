@@ -596,16 +596,24 @@ public:
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
     uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
-    bool active = true;
 
     const std::string& tag() const { return tag_from_id(tag_id); }
     void set_tag(const std::string& t) { tag_id = intern_tag(t); }
+
+    bool active_self() const { return active_; }
+    bool active_in_hierarchy() const { return active_in_hierarchy_; }
+    void set_active_self(bool active);
+    // Recomputes active_in_hierarchy_ from ancestors and propagates to descendants whose cached state changes
+    // (or unconditionally when force_children is true, e.g. after out-of-order scene/clone wiring).
+    void refresh_active_in_hierarchy(bool force_children = false);
 
     Transform* transform() const;
     void add_component(Component* c);
 
 private:
     void unlink_game_object();
+    bool active_ = true;
+    bool active_in_hierarchy_ = true;
 };
 
 // Lifetime invariant (graveyard):

@@ -94,18 +94,19 @@ PropValue::PropValue() { u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = 0.0f; }
 PropValue::~PropValue() { free_heap(); }
 
 void PropValue::free_heap() {
-    if (type == Type::Matrix) {
+    if (type_ == Type::Matrix) {
         delete[] u_.mat;
         u_.mat = nullptr;
-    } else if (type == Type::Array) {
+    } else if (type_ == Type::Array) {
         delete[] u_.arr.data;
         u_.arr.data = nullptr;
         u_.arr.count = 0;
+        u_.arr.capacity = 0;
     }
 }
 
-PropValue::PropValue(const PropValue& o) : type(o.type) {
-    switch (type) {
+PropValue::PropValue(const PropValue& o) : type_(o.type_) {
+    switch (type_) {
         case Type::Float:
         case Type::Int:
         case Type::Vector:
@@ -126,9 +127,11 @@ PropValue::PropValue(const PropValue& o) : type(o.type) {
             u_.arr.count = o.u_.arr.count;
             if (o.u_.arr.data && o.u_.arr.count > 0) {
                 u_.arr.data = new float[o.u_.arr.count];
+                u_.arr.capacity = o.u_.arr.count;
                 std::memcpy(u_.arr.data, o.u_.arr.data, size_t(o.u_.arr.count) * sizeof(float));
             } else {
                 u_.arr.data = nullptr;
+                u_.arr.capacity = 0;
             }
             break;
     }
@@ -136,24 +139,24 @@ PropValue::PropValue(const PropValue& o) : type(o.type) {
 
 PropValue& PropValue::operator=(const PropValue& o) {
     if (this == &o) return *this;
-    switch (o.type) {
+    switch (o.type_) {
         case Type::Float:
         case Type::Int:
         case Type::Vector:
             free_heap();
-            type = o.type;
+            type_ = o.type_;
             std::memcpy(u_.vec, o.u_.vec, sizeof u_.vec);
             break;
         case Type::Texture:
             free_heap();
-            type = Type::Texture;
+            type_ = Type::Texture;
             u_.tex = o.u_.tex;
             break;
         case Type::Matrix:
             if (o.u_.mat) set_matrix(o.u_.mat);
             else {
                 free_heap();
-                type = Type::Matrix;
+                type_ = Type::Matrix;
                 u_.mat = nullptr;
             }
             break;
@@ -164,32 +167,32 @@ PropValue& PropValue::operator=(const PropValue& o) {
     return *this;
 }
 
-PropValue::PropValue(PropValue&& o) noexcept : type(o.type), u_(o.u_) {
-    o.type = Type::Float;
+PropValue::PropValue(PropValue&& o) noexcept : type_(o.type_), u_(o.u_) {
+    o.type_ = Type::Float;
     o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
 }
 
 PropValue& PropValue::operator=(PropValue&& o) noexcept {
     if (this == &o) return *this;
     free_heap();
-    type = o.type;
+    type_ = o.type_;
     u_ = o.u_;
-    o.type = Type::Float;
+    o.type_ = Type::Float;
     o.u_.vec[0] = o.u_.vec[1] = o.u_.vec[2] = o.u_.vec[3] = 0.0f;
     return *this;
 }
 
 float PropValue::vec_component(int idx) const {
     if (idx < 0 || idx >= 4) return 0.0f;
-    if (type == Type::Float || type == Type::Int || type == Type::Vector) return u_.vec[idx];
-    if (type == Type::Matrix && u_.mat) return u_.mat[idx];
+    if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) return u_.vec[idx];
+    if (type_ == Type::Matrix && u_.mat) return u_.mat[idx];
     return 0.0f;
 }
 
 void PropValue::copy_vec4(float dst[4]) const {
-    if (type == Type::Float || type == Type::Int || type == Type::Vector) {
+    if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) {
         std::memcpy(dst, u_.vec, 16);
-    } else if (type == Type::Matrix && u_.mat) {
+    } else if (type_ == Type::Matrix && u_.mat) {
         std::memcpy(dst, u_.mat, 16);
     } else {
         dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
@@ -197,9 +200,9 @@ void PropValue::copy_vec4(float dst[4]) const {
 }
 
 void PropValue::copy_matrix(float dst[16]) const {
-    if (type == Type::Matrix && u_.mat) {
+    if (type_ == Type::Matrix && u_.mat) {
         std::memcpy(dst, u_.mat, 64);
-    } else if (type == Type::Float || type == Type::Int || type == Type::Vector) {
+    } else if (type_ == Type::Float || type_ == Type::Int || type_ == Type::Vector) {
         std::memcpy(dst, u_.vec, 16);
         std::memset(dst + 4, 0, 48);
     } else {
@@ -208,7 +211,7 @@ void PropValue::copy_matrix(float dst[16]) const {
 }
 
 void PropValue::copy_st(float dst[4]) const {
-    if (type == Type::Texture) {
+    if (type_ == Type::Texture) {
         std::memcpy(dst, u_.tex.st, 16);
     } else {
         dst[0] = 1.0f;
@@ -219,57 +222,63 @@ void PropValue::copy_st(float dst[4]) const {
 }
 
 size_t PropValue::heap_bytes() const {
-    if (type == Type::Matrix && u_.mat) return 16 * sizeof(float);
-    if (type == Type::Array && u_.arr.data) return size_t(u_.arr.count) * sizeof(float);
+    if (type_ == Type::Matrix && u_.mat) return 16 * sizeof(float);
+    if (type_ == Type::Array && u_.arr.data) return size_t(u_.arr.capacity) * sizeof(float);
     return 0;
 }
 
 void PropValue::set_float(float f) {
     free_heap();
-    type = Type::Float;
+    type_ = Type::Float;
     u_.vec[0] = u_.vec[1] = u_.vec[2] = u_.vec[3] = f;
 }
 
 void PropValue::set_vector(const float v[4]) {
     free_heap();
-    type = Type::Vector;
+    type_ = Type::Vector;
     std::memcpy(u_.vec, v, 16);
 }
 
 void PropValue::set_matrix(const float m[16]) {
-    if (type != Type::Matrix) {
-        free_heap();
-        type = Type::Matrix;
-        u_.mat = new float[16];
-    } else if (!u_.mat) {
-        u_.mat = new float[16];
+    if (type_ == Type::Matrix && u_.mat) {
+        std::memcpy(u_.mat, m, 64);
+        return;
     }
-    std::memcpy(u_.mat, m, 64);
+    float* buf = new float[16];
+    std::memcpy(buf, m, 64);
+    free_heap();
+    type_ = Type::Matrix;
+    u_.mat = buf;
 }
 
 void PropValue::set_texture(Texture* t, const float st[4]) {
     free_heap();
-    type = Type::Texture;
+    type_ = Type::Texture;
     u_.tex.ptr = t;
     std::memcpy(u_.tex.st, st, 16);
 }
 
 void PropValue::set_array(const float* values, size_t floats) {
     const uint32_t n = uint32_t(floats);
-    if (type == Type::Array && u_.arr.count == n) {
-        if (n > 0 && values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
+    if (type_ == Type::Array && n <= u_.arr.capacity) {
+        u_.arr.count = n;
+        if (n > 0) {
+            if (values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
+            else std::memset(u_.arr.data, 0, size_t(n) * sizeof(float));
+        }
         return;
     }
-    free_heap();
-    type = Type::Array;
-    u_.arr.count = n;
+    float* buf = nullptr;
     if (n > 0) {
-        u_.arr.data = new float[n];
-        if (values) std::memcpy(u_.arr.data, values, size_t(n) * sizeof(float));
-        else std::memset(u_.arr.data, 0, size_t(n) * sizeof(float));
-    } else {
-        u_.arr.data = nullptr;
+        buf = new float[n];
+        if (values) std::memcpy(buf, values, size_t(n) * sizeof(float));
+        else std::memset(buf, 0, size_t(n) * sizeof(float));
     }
+    free_heap();
+    type_ = Type::Array;
+    u_.arr.data = buf;
+    u_.arr.count = n;
+    u_.arr.capacity = n;
 }
 
 PropValue& PropertySheet::find_or_add(int32_t id) {

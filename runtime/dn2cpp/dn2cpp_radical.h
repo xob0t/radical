@@ -114,6 +114,12 @@ struct RadicalClassDesc {
     bool is_generic;
 };
 
+static_assert(sizeof(void*) == 4 || sizeof(void*) == 8, "Unexpected pointer width");
+static_assert(sizeof(RadicalTypeDesc) == (sizeof(void*) == 4 ? 16u : 32u));
+static_assert(sizeof(RadicalFieldDesc) == (sizeof(void*) == 4 ? 24u : 40u));
+static_assert(sizeof(RadicalMethodDesc) == (sizeof(void*) == 4 ? 24u : 40u));
+static_assert(sizeof(RadicalClassDesc) == (sizeof(void*) == 4 ? 76u : 128u));
+
 struct RadicalAssemblyDesc {
     const char* assembly_name;   // e.g. "Assembly-CSharp"
     const char* image_name;      // e.g. "Assembly-CSharp.dll"
