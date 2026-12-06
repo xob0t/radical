@@ -36,7 +36,7 @@ int32_t sorting_layer_id_of(const std::string& name) {
 RADICAL_ICALL("UnityEngine.Canvas::get_renderMode_Injected(System.IntPtr)", int32_t, canvas_get_render_mode,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->render_mode : 0;
+    return c ? c->effective_render_mode() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_renderMode_Injected(System.IntPtr,UnityEngine.RenderMode)", void,
@@ -219,7 +219,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerName_Injected(System.IntPtr,U
 RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", intptr_t, canvas_get_world_camera,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return managed::return_object(c ? c->live_world_camera() : nullptr);
+    return managed::return_object(c ? c->effective_world_camera() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System.IntPtr)", void,
