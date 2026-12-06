@@ -265,6 +265,31 @@ int main() {
         expect(shared_bytes.requested <= 4 * 256 * 1024, "shared read cache memory stays <= 1 MiB");
     }
 
+    // Multiple non-overlapping windows of one large file stay resident in the 4-slot LRU pool
+    // instead of thrashing a single per-file slot on interleaved region reads.
+    {
+        std::vector<uint64_t> large_offs;
+        // 3500 * 200 B = ~700 KiB: spans >2 separate 256 KiB windows.
+        std::vector<uint8_t> large_bytes = build_synthetic_file(3500, 200, 1024, large_offs);
+        size_t lreads = 0;
+        std::string lerr;
+        auto lsf = SerializedFile::open(std::make_unique<CountingFile>(large_bytes, &lreads), "multi_region.assets",
+                                        nullptr, &lerr);
+        expect(lsf != nullptr, ("open multi-region file: " + lerr).c_str());
+        if (lsf) {
+            lreads = 0;
+            const ObjectInfo* low = lsf->find(1);
+            const ObjectInfo* mid = lsf->find(1700);
+            const ObjectInfo* high = lsf->find(3400);
+            bool ok = low && mid && high;
+            for (int r = 0; r < 10 && ok; r++) {
+                ok = lsf->read_object(*low, buf) && lsf->read_object(*mid, buf) && lsf->read_object(*high, buf);
+            }
+            expect(ok, "interleaved reads across 3 distant windows of one file succeed");
+            expect(lreads <= 3, "3 distant windows of one file stay cached in LRU pool without thrashing");
+        }
+    }
+
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

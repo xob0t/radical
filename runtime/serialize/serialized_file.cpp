@@ -352,23 +352,20 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
 
     ReadCachePool& pool = read_cache_pool();
     std::lock_guard<std::mutex> lock(pool.mu);
-    ReadCacheSlot* own_slot = nullptr;
     ReadCacheSlot* victim = &pool.slots[0];
     for (ReadCacheSlot& s : pool.slots) {
-        if (s.owner == this) {
-            own_slot = &s;
-            if (s.len > 0 && offset >= s.start && offset - s.start <= s.len &&
-                len <= s.len - size_t(offset - s.start)) {
-                s.lru = ++pool.tick;
-                std::memcpy(dst, s.buf.data() + size_t(offset - s.start), len);
-                return true;
-            }
+        if (s.owner == this && s.len > 0 && offset >= s.start && offset - s.start <= s.len &&
+            len <= s.len - size_t(offset - s.start)) {
+            s.lru = ++pool.tick;
+            std::memcpy(dst, s.buf.data() + size_t(offset - s.start), len);
+            return true;
         }
         if (victim->owner != nullptr && (s.owner == nullptr || s.lru < victim->lru)) victim = &s;
     }
 
-    // Prefer reusing this file's existing slot so one file seeking never evicts other hot files.
-    ReadCacheSlot* slot = own_slot ? own_slot : victim;
+    // Use LRU across all slots so recursive scene loads (which jump between object-type regions in one
+    // file) can keep multiple hot windows instead of thrashing a single slot per file.
+    ReadCacheSlot* slot = victim;
     const uint64_t fill_start = offset & ~(kAlign - 1);
     const uint64_t avail = total - fill_start;
     const size_t chunk = avail < kWindow ? size_t(avail) : kWindow;
