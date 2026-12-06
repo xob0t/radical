@@ -168,6 +168,14 @@ if(WIN32)
       INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
       DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
       COMPILE_OPTIONS -O1)
+    if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
+      radical_add_test(invoke_valuetype
+        SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+        NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+        INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
+        DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+        COMPILE_OPTIONS -O1)
+    endif()
   endif()
   radical_add_test(texture_pack_manifest
     SOURCES tests/core/texture_pack_manifest_test.cpp runtime/render/texture_pack_manifest.cpp
@@ -211,6 +219,10 @@ if(WIN32)
     LIBS radical_native_thread winmm)
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
+  # The loader's descriptor pool (runtime/serialize/fd_pool.h, pooled_fs.h).
+  radical_add_test(fd_pool
+    SOURCES tests/serialize/fd_pool_test.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
   radical_add_test(settings
     SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
@@ -260,6 +272,7 @@ if(WIN32)
   radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
   radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
   radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.

@@ -22,18 +22,16 @@
 #include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "bindings/marshal.h"
 #include "scripting/managed.h"
 #include "core/property_name.h"
 
 using namespace radical;
+using bindings::class_of;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-Il2CppClass* class_of(Il2CppReflectionType* type) {
-    return type ? il2cpp::il2cpp_class_from_system_type(type) : nullptr;
-}
 
 GameObject* game_object_of(intptr_t self) {
     Object* o = object_from_ptr(self);
@@ -324,7 +322,7 @@ RADICAL_ICALL("UnityEngine.GameObject::get_transform_Injected(System.IntPtr)", i
 RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", bool, game_object_get_active_self,
               (intptr_t self)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->active;
+    return go && go->active_self();
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
@@ -414,11 +412,15 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
 void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
     bool received = false;
     if (upwards) {
+        std::vector<int32_t> ancestors;
         for (GameObject* g = go; g;) {
-            received |= player::send_message(g, name, value, 1);
+            ancestors.push_back(g->instance_id);
             Transform* t = g->transform();
             g = t && t->parent ? t->parent->game_object : nullptr;
         }
+        for (int32_t id : ancestors)
+            if (auto* g = dynamic_cast<GameObject*>(find_object(id)))
+                received |= player::send_message(g, name, value, 1);
     } else {
         received = broadcast_message(go, name, value);
     }
@@ -463,7 +465,12 @@ RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32
 
 RADICAL_ICALL("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.Int32)", void, game_object_set_layer,
               (intptr_t self, int32_t layer)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->layer = layer;
+    if (GameObject* go = object_cast<GameObject>(self)) {
+        if (go->layer != layer) {
+            go->layer = layer;
+            bump_layer_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)", void,
@@ -779,7 +786,7 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
         Transform* next = nullptr;
         for (Transform* ch : cur->children) {
             if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active) continue;
+            if (is_active_only && !ch->game_object->active_self()) continue;
             if (ch->game_object->name == part) {
                 next = ch;
                 break;
@@ -790,18 +797,16 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
     return managed::return_object(cur);
 }
 
-static render::Matrix4 compute_local_to_world(const Transform* t) { return render::transform_local_to_world(t); }
-
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_l2w, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t);
+    if (ret) *ret = render::transform_local_to_world(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_w2l, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t).inverse();
+    if (ret) *ret = render::transform_world_to_local(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
@@ -1286,32 +1291,13 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
 
 namespace {
 
-constexpr int32_t kBlittableNativeOwnedMemory = 3;
-constexpr int32_t kBlittableEmpty = 4;
-
-// BindingsAllocator.NativeOwnedMemory: what `data` points at for DataIsNativeOwnedMemory.
-struct NativeOwnedMemory {
-    void* data;
-};
-
 void anim_curve_get_keys_impl(intptr_t self, BlittableArrayWrapper* ret) {
     if (!ret) return;
-    ret->data = nullptr;
-    ret->size = 0;
-    ret->update_flags = kBlittableEmpty;
+    bindings::fill_blittable_array(ret, nullptr, 0, 0);
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
     std::lock_guard<std::mutex> lock(c->mutex);
-    if (c->keys.empty()) return;
-    // One block, freed whole by FreeNativeOwnedMemory: the header, then the keys it points at.
-    const size_t n = c->keys.size();
-    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + n * sizeof(NativeKeyframe)));
-    auto* keys = block + sizeof(NativeOwnedMemory);
-    std::memcpy(keys, c->keys.data(), n * sizeof(NativeKeyframe));
-    reinterpret_cast<NativeOwnedMemory*>(block)->data = keys;
-    ret->data = block;
-    ret->size = int32_t(n);
-    ret->update_flags = kBlittableNativeOwnedMemory;
+    bindings::fill_blittable_array(ret, c->keys);
 }
 
 void anim_curve_set_keys_impl(intptr_t self, ManagedSpanWrapper* span) {

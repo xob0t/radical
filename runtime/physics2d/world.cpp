@@ -13,6 +13,7 @@
 #include "assets/assets.h"
 #include "box2d/box2d.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "physics2d/geometry.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
@@ -24,8 +25,8 @@ namespace radical::physics2d {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979f;
-constexpr float kDeg = kPi / 180.0f;
+using unity_math::kPi;
+constexpr float kDeg = unity_math::kDeg2Rad;
 
 b2World* g_world = nullptr;
 // What the next sync looks at again: everything, the bodies and colliders under these GameObjects (by id), and new or
@@ -329,19 +330,9 @@ PhysicsMaterial2D* material(int32_t id) {
 // --- Transforms -------------------------------------------------------------------------------------------------
 
 Affine world_affine(const Transform* t) {
-    // Origin and the X and Y axes carried up the parent chain together.
-    Vector3 p = t->effective_local_position();
-    Vector3 ex{1, 0, 0}, ey{0, 1, 0};
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        const Vector3 s = cur->local_scale;
-        ex = rotate(cur->local_rotation, {ex.x * s.x, ex.y * s.y, ex.z * s.z});
-        ey = rotate(cur->local_rotation, {ey.x * s.x, ey.y * s.y, ey.z * s.z});
-        if (cur != t) {
-            p = rotate(cur->local_rotation, {p.x * s.x, p.y * s.y, p.z * s.z});
-            const Vector3 lp = cur->effective_local_position();
-            p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
-        }
-    }
+    const Vector3 p = t->position();
+    const Vector3 ex = t->transform_vector({1, 0, 0});
+    const Vector3 ey = t->transform_vector({0, 1, 0});
     return {ex.x, ex.y, ey.x, ey.y, p.x, p.y};
 }
 
@@ -488,8 +479,8 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             for (const geom::Path& piece : geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st))
                 polygon(piece, -1);
             if (st.dropped || st.forced_ears || st.self_crossings) {
-                static int logged = 0;
-                if (logged++ < 32)
+                static LogOnceLimit logged;
+                if (log_once_take(logged, 32) < 32)
                     RLOG("physics2d", "PolygonCollider2D %d '%s': %d loops, %d crossing splits, %d holes, %d forced ears, "
                          "%d pieces dropped", c->instance_id, c->game_object ? c->game_object->name.c_str() : "",
                          st.loops, st.self_crossings, st.holes, st.forced_ears, st.dropped);
@@ -740,17 +731,18 @@ void structural() {
         }
     }
     g_pending.clear();
-    // In creation order (instance ids), not by address: the order bodies and fixtures enter the world is the order
-    // Box2D solves their contacts in, and heap addresses differ from run to run.
-    const auto by_id = [](const Object* a, const Object* b) { return a->instance_id < b->instance_id; };
-    std::sort(bodies.begin(), bodies.end(), by_id);
+    // In creation order (Object::creation), not by address or instance_id (runtime ids are negative and decreasing):
+    // the order bodies and fixtures enter the world is the order Box2D solves their contacts in, and heap addresses
+    // differ from run to run.
+    const auto by_creation = [](const Object* a, const Object* b) { return a->creation < b->creation; };
+    std::sort(bodies.begin(), bodies.end(), by_creation);
     bodies.erase(std::unique(bodies.begin(), bodies.end()), bodies.end());
     for (Rigidbody2D* rb : bodies) update_body(rb);
     // destroy_body re-queues its colliders: take them in this pass.
     for (Object* o : g_pending)
         if (alive(o) && is_collider(o->class_id)) colliders.push_back(static_cast<Collider2D*>(o));
     g_pending.clear();
-    std::sort(colliders.begin(), colliders.end(), by_id);
+    std::sort(colliders.begin(), colliders.end(), by_creation);
     colliders.erase(std::unique(colliders.begin(), colliders.end()), colliders.end());
     for (Collider2D* c : colliders) update_collider(c);
 }
@@ -1181,12 +1173,15 @@ void log_events() {
         const char* v = std::getenv("RADICAL_PHYSICS2D_LOG");
         return v && *v == '1';
     }();
-    static int logged = 0;
+    static LogOnceLimit logged;
     for (const Event& e : g_events) {
         const bool stay = e.kind == EventKind::TriggerStay || e.kind == EventKind::CollisionStay;
         if (stay && !all) continue;
-        if (!all && logged >= 64) return;
-        if (!all && ++logged == 64) RLOG("physics2d", "(further events not logged; RADICAL_PHYSICS2D_LOG=1 logs all)");
+        if (!all) {
+            const uint32_t n = log_once_take(logged, 64);
+            if (n >= 64) return;
+            if (n == 63) RLOG("physics2d", "(further events not logged; RADICAL_PHYSICS2D_LOG=1 logs all)");
+        }
         RLOG("physics2d", "%s: %s / %s%s", kind_name(e.kind), collider_label(e.collider_a).c_str(),
              collider_label(e.collider_b).c_str(),
              e.contacts.empty() ? "" : (", normal (" + std::to_string(e.contacts[0].normal.x) + ", " +

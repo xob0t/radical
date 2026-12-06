@@ -1043,7 +1043,7 @@ void bind_device_target(RenderTexture* rt) {
     gfx::Device* dev = device();
     if (!dev) return;
     if (rt) {
-        if (!rt->created()) rt->create();
+        if (rt->released || !rt->created()) rt->create();
         dev->set_render_target(rt->color.get(), rt->depth.get());
         g_target_is_texture = true;
         g_target_rt = rt;
@@ -1183,12 +1183,14 @@ const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, cons
     if (pair.vs_cg && pair.ps_cg && std::memcmp(decl->gxm_vs_sha256, pair.vs_cg, 32) == 0 &&
         std::memcmp(decl->gxm_ps_sha256, pair.ps_cg, 32) == 0)
         return cache.emplace(key, decl).first->second;
-    static std::map<std::pair<const void*, const void*>, bool> warned;
-    if (warned.emplace(std::make_pair(vs, ps), true).second)
-        RWARN("texture-pack", "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
-              "(%s / %s): its draws decode their source", pair.vs_cg ? hex(pair.vs_cg, 8).c_str() : "(no port)",
-              pair.ps_cg ? hex(pair.ps_cg, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
-              hex(decl->gxm_ps_sha256, 8).c_str());
+    char key_buf[48];
+    std::snprintf(key_buf, sizeof key_buf, "%p:%p", static_cast<const void*>(vs), static_cast<const void*>(ps));
+    RWARN_ONCE_KEY("texture-pack", key_buf,
+                   "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
+                   "(%s / %s): its draws decode their source",
+                   pair.vs_cg ? hex(pair.vs_cg, 8).c_str() : "(no port)",
+                   pair.ps_cg ? hex(pair.ps_cg, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
+                   hex(decl->gxm_ps_sha256, 8).c_str());
     return cache.emplace(key, nullptr).first->second;
 }
 
@@ -1615,29 +1617,56 @@ void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& orig
     direction = d;
 }
 
+namespace {
+
+inline Vector3 fast_local_position(const Transform* c) {
+    return c->class_id == ClassID::Transform ? c->local_position : c->effective_local_position();
+}
+
+// Affine 4x4 * 4x4 (bottom row of both matrices is [0, 0, 0, 1]).
+inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
+    Matrix4 o;
+    const float* am = a.m;
+    const float* bm = b.m;
+    for (int col = 0; col < 3; col++) {
+        const float b0 = bm[col * 4 + 0], b1 = bm[col * 4 + 1], b2 = bm[col * 4 + 2];
+        o.m[col * 4 + 0] = am[0] * b0 + am[4] * b1 + am[8] * b2;
+        o.m[col * 4 + 1] = am[1] * b0 + am[5] * b1 + am[9] * b2;
+        o.m[col * 4 + 2] = am[2] * b0 + am[6] * b1 + am[10] * b2;
+        o.m[col * 4 + 3] = 0.0f;
+    }
+    const float t0 = bm[12], t1 = bm[13], t2 = bm[14];
+    o.m[12] = am[0] * t0 + am[4] * t1 + am[8] * t2 + am[12];
+    o.m[13] = am[1] * t0 + am[5] * t1 + am[9] * t2 + am[13];
+    o.m[14] = am[2] * t0 + am[6] * t1 + am[10] * t2 + am[14];
+    o.m[15] = 1.0f;
+    return o;
+}
+
+}  // namespace
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
-    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity. Every ancestor
-    // counts, however deep: a sprite's bone chain can nest a hundred transforms (64 fit without allocating).
-    const Transform* small[64];
-    std::vector<const Transform*> big;
-    const Transform** chain = small;
-    int n = 0;
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        if (n == 64) {
-            big.assign(small, small + 64);
-            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
-            chain = big.data();
-            n = int(big.size());
-            break;
-        }
-        small[n++] = cur;
-    }
     Matrix4 m = Matrix4::identity();
-    for (int i = n - 1; i >= 0; i--) {
-        const Transform* c = chain[i];
-        m = m * Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
-    }
+    bool first = true;
+    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
+    walk_ancestors_root_first(t, [&](const Transform* c) {
+        const Vector3 p = fast_local_position(c);
+        const Quaternion& q = c->local_rotation;
+        const Vector3& s = c->local_scale;
+        if (first) {
+            m = Matrix4::trs(p, q, s);
+            first = false;
+        } else if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
+            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+            }
+        } else {
+            m = mul_affine(m, Matrix4::trs(p, q, s));
+        }
+    });
     return m;
 }
 
@@ -1898,6 +1927,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         return a->depth < b->depth;
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
+    if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
         return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
@@ -1968,7 +1998,12 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 int w, h;
                 camera_target_size(cam, w, h);
                 src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                if (src && (clears_color || copy_screen_into(src))) {
+                bool copied = clears_color;
+                if (src && !clears_color) {
+                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                    copied = copy_screen_into(src);
+                }
+                if (src && copied) {
                     own_src = true;
                     scene = src;
                 } else {
@@ -1981,7 +2016,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             camera_target_size(cam, w, h);
             src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
             own_src = true;
-            if (!clears_color) blit(target, src, nullptr, -1);
+            if (!clears_color) {
+                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                blit(target, src, nullptr, -1);
+            }
             scene = src;
         }
         std::vector<Item> items = resolve_queue(cam);
@@ -1995,6 +2033,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         g_gl.proj = camera_projection(cam);
         g_gl.world = Matrix4::identity();
         if (dev) {
+            gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
             int cf = cam->clear_flags;
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
@@ -2004,7 +2043,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
-        if (hooks.render_object) hooks.render_object(cam);
+        if (hooks.render_object) {
+            gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
+            hooks.render_object(cam);
+        }
         if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
             g_current = nullptr;
@@ -2032,7 +2074,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                                          : final_out;
                 g_active = in;
                 bind_device_target(in);
-                if (hooks.image_effect) hooks.image_effect(cam, i, in, out);
+                if (hooks.image_effect) {
+                    gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
+                    hooks.image_effect(cam, i, in, out);
+                }
                 if (in != src && !in->is_destroyed()) release_temporary(in);
                 if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
                     if (out && out != final_out && !out->is_destroyed()) release_temporary(out);
@@ -2045,22 +2090,34 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         } else if (own_src && src && !src->is_destroyed()) {
             // An HDR camera without image effects: its scene goes into the target, or back onto the screen, as it is
             // (clamped to the target's range by the store).
-            if (RenderTexture* t = live_target(cam)) blit(src, t, nullptr, -1);
-            else if (!cam->target_texture) blit(src, nullptr, nullptr, -1);
+            if (RenderTexture* t = live_target(cam)) {
+                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                blit(src, t, nullptr, -1);
+            } else if (!cam->target_texture) {
+                gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+                blit(src, nullptr, nullptr, -1);
+            }
             release_temporary(src);
         }
         g_current = nullptr;
     }
     if (screen_accum && !screen_accum->is_destroyed()) {
-        blit(screen_accum, nullptr, nullptr, -1);
+        {
+            gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+            blit(screen_accum, nullptr, nullptr, -1);
+        }
         release_temporary(screen_accum);
         screen_accum = nullptr;
     }
     if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
     bind_device_target(g_active);
-    if (dev) render_overlay_canvases();
+    if (dev) {
+        gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
+        render_overlay_canvases();
+    }
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
+    if (dev && dev->gpu_profiling()) dev->gpu_frame_end();
     capture_render_shots(cams);
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
@@ -2093,6 +2150,15 @@ void set_active_target(RenderTexture* rt) {
     g_active = rt;
     bind_device_target(rt);
     set_pixel_viewport({0, 0, float(g_target_w), float(g_target_h)});
+}
+
+void unbind_render_target(RenderTexture* rt) {
+    if (!rt) return;
+    if (g_active == rt) {
+        set_active_target(nullptr);
+    } else if (g_target_rt == rt) {
+        bind_device_target(nullptr);
+    }
 }
 
 bool set_pass(Material* m, int pass) {

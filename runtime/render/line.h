@@ -64,6 +64,9 @@ public:
 // The centre of the line's positions in world space (for sorting), in one pass over them.
 Vector3 line_world_center(const LineRenderer* r);
 
+// World-space AABB for frustum culling, with width/miter padded in world units (never scaled by transform).
+bool line_world_bounds(const LineRenderer* r, Vector3& center, Vector3& extents);
+
 // The line's strip for a camera looking along `cam_forward` (world space). False when there's nothing to draw.
 bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, LineGeometry& out);
 
@@ -103,4 +106,12 @@ void update_trails();
 // The trail's strip for a camera looking along `cam_forward`. False when there's nothing to draw.
 bool build_trail_geometry(TrailRenderer* r, const Vector3& cam_forward, LineGeometry& out);
 
+// World-space AABB for frustum culling, with width/miter padded in world units (never scaled by transform).
+bool trail_world_bounds(const TrailRenderer* r, Vector3& center, Vector3& extents);
+
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::LineRenderer, ClassID::LineRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::TrailRenderer, ClassID::TrailRenderer);
+}  // namespace radical

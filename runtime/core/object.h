@@ -5,12 +5,15 @@
 // Everything else goes through icalls, so the layout is otherwise ours.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -204,6 +207,29 @@ protected:
     Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
 };
+
+// Visits `t` and every ancestor from root down to `t` (root-first), iteratively.
+// Uses a 64-entry stack buffer (no heap allocation for chains <= 64 deep) and falls back to
+// std::vector for deeper bone chains without risking stack overflow.
+template <class Fn>
+inline void walk_ancestors_root_first(const Transform* t, Fn&& fn) {
+    if (!t) return;
+    const Transform* small[64];
+    std::vector<const Transform*> big;
+    const Transform** chain = small;
+    size_t n = 0;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (n == 64) {
+            big.assign(small, small + 64);
+            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
+            chain = big.data();
+            n = big.size();
+            break;
+        }
+        small[n++] = cur;
+    }
+    for (size_t i = n; i-- > 0;) fn(chain[i]);
+}
 
 class RectTransform final : public Transform {
 public:
@@ -460,17 +486,38 @@ public:
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
     uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
-    bool active = true;
 
     const std::string& tag() const { return tag_from_id(tag_id); }
     void set_tag(const std::string& t) { tag_id = intern_tag(t); }
 
+    bool active_self() const { return active_; }
+    bool active_in_hierarchy() const { return active_in_hierarchy_; }
+    void set_active_self(bool active);
+    // Recomputes active_in_hierarchy_ from ancestors and propagates to descendants whose cached state changes
+    // (or unconditionally when force_children is true, e.g. after out-of-order scene/clone wiring).
+    void refresh_active_in_hierarchy(bool force_children = false);
+
     Transform* transform() const;
     void add_component(Component* c);
 
+    bool has_activity_observer() const { return has_activity_observer_; }
+    void apply_active_in_hierarchy(bool v);
+
 private:
     void unlink_game_object();
+    bool active_ = true;
+    bool active_in_hierarchy_ = true;
+    bool has_activity_observer_ = false;
 };
+
+// Hooks notified when a GameObject with an observed component (e.g. SpriteRenderer) flips
+// active_in_hierarchy(), or when an observed component is attached/unlinked, or when an object is
+// marked persistent_asset after attach (prefab finishing).
+using GameObjectActivityHook = void (*)(GameObject* go);
+using ComponentAttachHook = void (*)(Component* c);
+void set_game_object_activity_hook(GameObjectActivityHook hook);
+void set_component_attach_hook(ComponentAttachHook hook);
+void notify_persistent_asset_changed(Object* o);
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object
@@ -538,6 +585,9 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);
+// Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
+uint64_t layer_generation();
+void bump_layer_generation();
 // Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
 // for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>
@@ -548,6 +598,57 @@ std::vector<T*> objects_of_class(ClassID id) {
     for (Object* o : v) out.push_back(static_cast<T*>(o));
     return out;
 }
+
+// Generation-keyed cache over objects_of_class<T>(id), returning an immutable shared_ptr snapshot.
+// Rebuilds only when class_generation(id) changes (an object of that class is made, destroyed, or retired).
+// Callers keep the returned shared_ptr alive across their loop so re-entrant creation/destruction cannot
+// invalidate the vector being iterated.
+template <class T>
+class ClassCache {
+public:
+    using Snapshot = std::shared_ptr<const std::vector<T*>>;
+
+    explicit ClassCache(ClassID id) : id_(id) {}
+
+    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, nullptr, rebuilt); }
+
+    template <class Compare>
+    Snapshot get(Compare&& less, bool* rebuilt = nullptr) {
+        return get_impl(nullptr, &less, rebuilt);
+    }
+
+    template <class Keep, class Compare>
+    Snapshot get_filtered(Keep&& keep, Compare&& less, bool* rebuilt = nullptr) {
+        return get_impl(&keep, &less, rebuilt);
+    }
+
+    uint64_t generation() const { return generation_; }
+
+private:
+    template <class KeepPtr, class ComparePtr>
+    Snapshot get_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
+        const uint64_t gen = class_generation(id_);
+        if (list_ && gen == generation_) {
+            if (rebuilt) *rebuilt = false;
+            return list_;
+        }
+        std::vector<T*> out = objects_of_class<T>(id_);
+        if constexpr (!std::is_same_v<KeepPtr, std::nullptr_t>) {
+            out.erase(std::remove_if(out.begin(), out.end(), [&](const T* o) { return !(*keep)(o); }), out.end());
+        }
+        if constexpr (!std::is_same_v<ComparePtr, std::nullptr_t>) {
+            std::sort(out.begin(), out.end(), *less);
+        }
+        generation_ = gen;
+        list_ = std::make_shared<const std::vector<T*>>(std::move(out));
+        if (rebuilt) *rebuilt = true;
+        return list_;
+    }
+
+    ClassID id_;
+    uint64_t generation_ = ~uint64_t(0);
+    Snapshot list_;
+};
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
 struct ObjectTableMemory {
     HeapBytes slots;
@@ -574,9 +675,140 @@ bool set_instance_id(Object* o, int32_t instance_id);
 // Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
 // zero and for pointers that are not live objects of ours.
 Object* object_from_ptr(intptr_t ptr);
+
+// Fast type-checked casts from Object* using ClassID where specialized (zero bytes added to Object),
+// falling back to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
+template <class T>
+struct ObjectCastTraits {
+    static T* cast(Object* o) { return dynamic_cast<T*>(o); }
+    static const T* cast(const Object* o) { return dynamic_cast<const T*>(o); }
+};
+
+template <>
+struct ObjectCastTraits<Object> {
+    static Object* cast(Object* o) { return o; }
+    static const Object* cast(const Object* o) { return o; }
+};
+
+#define RADICAL_OBJECT_CAST_CLASS_ID(Type, Id)                                \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return o->class_id == (Id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return o->class_id == (Id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
+    }
+
+#define RADICAL_OBJECT_CAST_PRED(Type, Pred)                                  \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return (Pred)(o->class_id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return (Pred)(o->class_id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
+    }
+
+inline bool class_is_component_base(ClassID id) {
+    switch (id) {
+        case ClassID::Object:
+        case ClassID::GameObject:
+        case ClassID::AnimationClip:
+        case ClassID::AudioClip:
+        case ClassID::AnimatorController:
+        case ClassID::MonoScript:
+        case ClassID::AnimatorOverrideController:
+        case ClassID::TextAsset:
+        case ClassID::Material:
+        case ClassID::Texture:
+        case ClassID::Texture2D:
+        case ClassID::Mesh:
+        case ClassID::Shader:
+        case ClassID::RenderTexture:
+        case ClassID::Sprite:
+        case ClassID::PhysicsMaterial2D:
+            return false;
+        default:
+            return true;
+    }
+}
+
+inline bool class_is_transform_base(ClassID id) {
+    return id == ClassID::Transform || id == ClassID::RectTransform;
+}
+
+inline bool class_is_behaviour_base(ClassID id) {
+    switch (id) {
+        case ClassID::Behaviour:
+        case ClassID::Camera:
+        case ClassID::AudioListener:
+        case ClassID::AudioSource:
+        case ClassID::Animator:
+        case ClassID::MonoBehaviour:
+        case ClassID::PlayableDirector:
+        case ClassID::Grid:
+        case ClassID::Tilemap:
+        case ClassID::Canvas:
+        case ClassID::CanvasGroup:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+        case ClassID::PlatformEffector2D:
+        case ClassID::BoxCollider:
+            return true;
+        default:
+            return false;
+    }
+}
+
+RADICAL_OBJECT_CAST_PRED(Component, class_is_component_base);
+RADICAL_OBJECT_CAST_PRED(Transform, class_is_transform_base);
+RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
+RADICAL_OBJECT_CAST_PRED(Behaviour, class_is_behaviour_base);
+RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
+RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
+RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
+RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);
+template <>
+struct ObjectCastTraits<RuntimeAnimatorController> {
+    static bool matches(const Object* o) {
+        return o->class_id == ClassID::AnimatorController || o->class_id == ClassID::AnimatorOverrideController;
+    }
+    static RuntimeAnimatorController* cast(Object* o) {
+        return matches(o) ? static_cast<RuntimeAnimatorController*>(o) : nullptr;
+    }
+    static const RuntimeAnimatorController* cast(const Object* o) {
+        return matches(o) ? static_cast<const RuntimeAnimatorController*>(o) : nullptr;
+    }
+};
+RADICAL_OBJECT_CAST_CLASS_ID(Animator, ClassID::Animator);
+RADICAL_OBJECT_CAST_CLASS_ID(GameObject, ClassID::GameObject);
+
+template <class T>
+T* fast_object_cast(Object* o) {
+    if (!o) return nullptr;
+    T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
+template <class T>
+const T* fast_object_cast(const Object* o) {
+    if (!o) return nullptr;
+    const T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<const T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
 template <class T>
 T* object_cast(intptr_t ptr) {
-    return dynamic_cast<T*>(object_from_ptr(ptr));
+    return fast_object_cast<T>(object_from_ptr(ptr));
 }
 
 // Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).

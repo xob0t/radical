@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "render/objects.h"
@@ -18,37 +19,12 @@ MaterialPropertyBlock* property_block(intptr_t p);
 
 using namespace radical;
 using namespace radical::render;
+using bindings::Bounds;
+using bindings::fill_blittable_array;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-struct Bounds {
-    Vector3 center;
-    Vector3 extents;
-};
-
-constexpr int32_t kBlittableNativeOwnedMemory = 3;
-constexpr int32_t kBlittableEmpty = 4;
-
-struct NativeOwnedMemory {
-    void* data;
-};
-
-void fill_blittable_array(BlittableArrayWrapper* ret, const void* src, size_t count, size_t elem_bytes) {
-    if (!ret) return;
-    ret->data = nullptr;
-    ret->size = 0;
-    ret->update_flags = kBlittableEmpty;
-    if (!src || count == 0 || elem_bytes == 0) return;
-    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + count * elem_bytes));
-    auto* payload = block + sizeof(NativeOwnedMemory);
-    std::memcpy(payload, src, count * elem_bytes);
-    reinterpret_cast<NativeOwnedMemory*>(block)->data = payload;
-    ret->data = block;
-    ret->size = int32_t(count);
-    ret->update_flags = kBlittableNativeOwnedMemory;
-}
 
 Il2CppClass* vector2_class() {
     static Il2CppClass* k = managed::find_class("UnityEngine", "Vector2");
@@ -299,29 +275,17 @@ RADICAL_ICALL("UnityEngine.SortingLayer::GetSortingLayerIDsInternal_Injected(Uni
 
 RADICAL_ICALL("UnityEngine.SortingLayer::NameToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               sorting_layer_name_to_id, (ManagedSpanWrapper* name)) {
-    std::string n = managed::to_utf8(name);
-    for (const assets::SortingLayer& sl : assets::settings().sorting_layers)
-        if (sl.name == n) return int32_t(sl.unique_id);
-    return 0;
+    return assets::sorting_layer_id(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.SortingLayer::GetLayerValueFromName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               sorting_layer_get_value_from_name, (ManagedSpanWrapper* name)) {
-    std::string n = managed::to_utf8(name);
-    for (const assets::SortingLayer& sl : assets::settings().sorting_layers)
-        if (sl.name == n) return sl.order;
-    return 0;
+    return assets::sorting_layer_order_from_name(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.SortingLayer::IDToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               sorting_layer_id_to_name, (int32_t id, ManagedSpanWrapper* ret)) {
-    for (const assets::SortingLayer& sl : assets::settings().sorting_layers) {
-        if (sl.unique_id == uint32_t(id)) {
-            managed::set_out_string(ret, sl.name);
-            return;
-        }
-    }
-    managed::set_out_string(ret, id == 0 ? "Default" : "");
+    managed::set_out_string(ret, assets::sorting_layer_name(id, id == 0 ? "Default" : ""));
 }
 
 // --- Renderer -------------------------------------------------------------------------------
@@ -957,9 +921,9 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.
     switch (type) {
         case 0: channel_info(r->indices, out); break;
         case 1: channel_info(r->segments, out); break;
-        case 2:  // GetBounds(): one Bounds the controller writes; the local bounds when SetLocalAABB isn't called
+        case 2:  // GetBounds(): one Bounds the controller writes, unified with SetLocalAABB
             *out = {r->bounds, 1, 0, int32_t(sizeof r->bounds)};
-            r->bounds_handed_out = true;
+            r->has_bounds = true;
             break;
         case 3: channel_info(r->positions, out); break;
         case 4: channel_info(r->uv0, out); break;
@@ -991,9 +955,9 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetLocalAABB_Injected(System
               sprite_shape_set_local_aabb, (intptr_t self, const Vector3* bounds)) {
     auto* r = object_cast<SpriteShapeRenderer>(self);
     if (!r || !bounds) return;
-    r->has_local_aabb = true;
-    r->aabb_center = bounds[0];
-    r->aabb_extents = bounds[1];
+    r->has_bounds = true;
+    r->bounds[0] = bounds[0];
+    r->bounds[1] = bounds[1];
 }
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetSplineMeshCount_Injected(System.IntPtr)", int32_t,

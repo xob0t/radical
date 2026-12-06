@@ -42,7 +42,7 @@ F icall(const char* name) {
 GameObject* new_game_object(bool active = true) {
     auto* go = new GameObject();
     go->add_component(new Transform());
-    go->active = active;
+    go->set_active_self(active);
     return go;
 }
 
@@ -125,14 +125,14 @@ int main() {
         pd->activation_tracks = {track(to_active, 0, 0.0, 1.0), track(to_inactive, 1, 0.0, 1.0),
                                  track(to_revert, 2, 0.0, 1.0), track(leave, 3, 0.0, 1.0)};
         player::director_play(pd);
-        const bool all_on = to_active->active && to_inactive->active && to_revert->active && leave->active;
+        const bool all_on = to_active->active_self() && to_inactive->active_self() && to_revert->active_self() && leave->active_self();
         if (how == 0) player::director_stop(pd);
         else if (how == 1) player::director_rebuild_graph(pd);
         else player::destroy_immediate(pd);
         char msg[160];
         std::snprintf(msg, sizeof msg, "%s runs the post-playback: Active on, Inactive off, Revert back, LeaveAsIs on",
                       what[how]);
-        expect(all_on && to_active->active && !to_inactive->active && !to_revert->active && leave->active, msg);
+        expect(all_on && to_active->active_self() && !to_inactive->active_self() && !to_revert->active_self() && leave->active_self(), msg);
     }
 
     // 3. Time steps: the root's speed and Pause, and a negative speed at either end.
