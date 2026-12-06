@@ -104,3 +104,8 @@ void update_trails();
 bool build_trail_geometry(TrailRenderer* r, const Vector3& cam_forward, LineGeometry& out);
 
 }  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::LineRenderer, ClassID::LineRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::TrailRenderer, ClassID::TrailRenderer);
+}  // namespace radical

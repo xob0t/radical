@@ -158,26 +158,85 @@ struct PointerSet {
     }
 };
 PointerSet g_live;
-std::atomic<uint64_t> g_destroy_epoch{0};
-struct LiveCache {
-    Object* ptrs[4] = {};
-    uint8_t next = 0;
-    uint64_t epoch = ~uint64_t(0);
-};
-thread_local LiveCache t_live_cache;
+// Start epochs at 1 so zero-initialized cache entries never match.
+// Worker threads validate against g_worker_*_epoch (bumped on every destroy/re-id).
+// The main thread owns g_main_cache exclusively: main-thread destroys/re-ids evict only the
+// affected slot in O(1) without invalidating the rest of the cache; off-main destroys/re-ids
+// bump g_main_*_epoch so the main thread's cache invalidates atomically with zero data races.
+std::atomic<uint64_t> g_worker_destroy_epoch{1};
+std::atomic<uint64_t> g_worker_id_epoch{1};
+std::atomic<uint64_t> g_main_destroy_epoch{1};
+std::atomic<uint64_t> g_main_id_epoch{1};
 
-void cache_live_object(Object* o, uint64_t epoch) {
-    if (t_live_cache.epoch != epoch) {
-        t_live_cache.ptrs[0] = o;
-        t_live_cache.ptrs[1] = t_live_cache.ptrs[2] = t_live_cache.ptrs[3] = nullptr;
-        t_live_cache.next = 1;
-        t_live_cache.epoch = epoch;
+struct ObjectThreadCache {
+    static constexpr size_t kLiveSize = 512;
+    static constexpr size_t kLiveShift = 55;  // top 9 bits of 64-bit Fibonacci hash -> [0, 511]
+    static constexpr size_t kIdSize = 256;
+    static constexpr size_t kIdShift = 24;  // top 8 bits of 32-bit Knuth hash -> [0, 255]
+
+    struct LiveEntry {
+        Object* ptr = nullptr;
+        uint64_t epoch = 0;
+    };
+    struct IdEntry {
+        Object* ptr = nullptr;
+        uint64_t epoch = 0;
+        int32_t id = 0;
+    };
+
+    LiveEntry live[kLiveSize] = {};
+    IdEntry ids[kIdSize] = {};
+
+    static size_t live_index(const Object* p) {
+        const uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 4;
+        return size_t((x * 11400714819323198485ull) >> kLiveShift);
+    }
+    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> kIdShift); }
+};
+ObjectThreadCache g_main_cache;
+thread_local ObjectThreadCache t_obj_cache;
+
+void cache_live_object(Object* o) {
+    if (profile::on_main()) {
+        ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
+        e.ptr = o;
+        e.epoch = g_main_destroy_epoch.load(std::memory_order_relaxed);
         return;
     }
-    for (Object* p : t_live_cache.ptrs)
-        if (p == o) return;
-    t_live_cache.ptrs[t_live_cache.next] = o;
-    t_live_cache.next = uint8_t((t_live_cache.next + 1) & 3u);
+    ObjectThreadCache::LiveEntry& e = t_obj_cache.live[ObjectThreadCache::live_index(o)];
+    e.ptr = o;
+    e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
+}
+
+void cache_id_object(int32_t id, Object* o) {
+    if (profile::on_main()) {
+        ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
+        e.id = id;
+        e.ptr = o;
+        e.epoch = g_main_id_epoch.load(std::memory_order_relaxed);
+        return;
+    }
+    ObjectThreadCache::IdEntry& e = t_obj_cache.ids[ObjectThreadCache::id_index(id)];
+    e.id = id;
+    e.ptr = o;
+    e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
+}
+
+void evict_main_live(const Object* o) {
+    ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
+    if (e.ptr == o) {
+        e.ptr = nullptr;
+        e.epoch = 0;
+    }
+}
+
+void evict_main_id(int32_t id) {
+    ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
+    if (e.id == id) {
+        e.ptr = nullptr;
+        e.epoch = 0;
+        e.id = 0;
+    }
 }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
@@ -484,7 +543,7 @@ void Object::register_object() {
     g_live_count++;
     registered_.store(true, std::memory_order_release);
     committed = true;
-    cache_live_object(this, g_destroy_epoch.load(std::memory_order_relaxed));
+    cache_live_object(this);
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
@@ -523,7 +582,15 @@ void Object::begin_destroy() {
         g_live_count--;
         if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
-        g_destroy_epoch.fetch_add(1, std::memory_order_release);
+        g_worker_destroy_epoch.fetch_add(1, std::memory_order_release);
+        g_worker_id_epoch.fetch_add(1, std::memory_order_release);
+        if (profile::on_main()) {
+            evict_main_live(this);
+            evict_main_id(instance_id);
+        } else {
+            g_main_destroy_epoch.fetch_add(1, std::memory_order_release);
+            g_main_id_epoch.fetch_add(1, std::memory_order_release);
+        }
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
         const uint32_t idx = class_index;
         if (idx < c.size() && c[idx] == this) {
@@ -1073,8 +1140,20 @@ HeapBytes object_table_bytes() { return object_table_memory().total(); }
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
 Object* find_object(int32_t instance_id) {
+    if (instance_id == 0) return nullptr;
+    const bool main = profile::on_main();
+    const uint64_t ep = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_acquire);
+    ObjectThreadCache::IdEntry& e =
+        (main ? g_main_cache : t_obj_cache).ids[ObjectThreadCache::id_index(instance_id)];
+    if (e.id == instance_id && e.epoch == ep) return e.ptr;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    return find_object_locked(instance_id);
+    Object* o = find_object_locked(instance_id);
+    if (o) {
+        e.id = instance_id;
+        e.ptr = o;
+        e.epoch = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_relaxed);
+    }
+    return o;
 }
 
 bool set_instance_id(Object* o, int32_t instance_id) {
@@ -1086,23 +1165,31 @@ bool set_instance_id(Object* o, int32_t instance_id) {
               class_id_name(existing->class_id));
         return false;
     }
-    if (o->instance_id != slot_id(o->slot)) erase_moved_locked(o->instance_id, o);
+    const int32_t old_id = o->instance_id;
+    if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     o->instance_id = instance_id;
     if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
+    g_worker_id_epoch.fetch_add(1, std::memory_order_release);
+    if (profile::on_main()) {
+        evict_main_id(old_id);
+    } else {
+        g_main_id_epoch.fetch_add(1, std::memory_order_release);
+    }
+    cache_id_object(instance_id, o);
     return true;
 }
 
 Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
-    const uint64_t ep = g_destroy_epoch.load(std::memory_order_acquire);
-    if (t_live_cache.epoch == ep &&
-        (t_live_cache.ptrs[0] == o || t_live_cache.ptrs[1] == o || t_live_cache.ptrs[2] == o ||
-         t_live_cache.ptrs[3] == o))
-        return o;
+    const bool main = profile::on_main();
+    const uint64_t ep = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_acquire);
+    ObjectThreadCache::LiveEntry& e = (main ? g_main_cache : t_obj_cache).live[ObjectThreadCache::live_index(o)];
+    if (e.ptr == o && e.epoch == ep) return o;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     if (!g_live.contains(o)) return nullptr;
-    cache_live_object(o, g_destroy_epoch.load(std::memory_order_relaxed));
+    e.ptr = o;
+    e.epoch = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_relaxed);
     return o;
 }
 

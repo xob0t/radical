@@ -23,4 +23,6 @@ Vector3 box_collider_closest_point(const BoxCollider* c, const Vector3& world);
 // 0) for a collider out of the scene, as Unity returns.
 void box_collider_bounds(const BoxCollider* c, Vector3& center, Vector3& extents);
 
+RADICAL_OBJECT_CAST_CLASS_ID(BoxCollider, ClassID::BoxCollider);
+
 }  // namespace radical
