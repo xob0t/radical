@@ -55,13 +55,16 @@ int main() {
     auto get_doppler = icall<GetF>("UnityEngine.AudioSource::get_dopplerLevel_Injected(System.IntPtr)");
     auto set_awake = icall<SetB>("UnityEngine.AudioSource::set_playOnAwake_Injected(System.IntPtr,System.Boolean)");
     auto get_awake = icall<GetB>("UnityEngine.AudioSource::get_playOnAwake_Injected(System.IntPtr)");
+    auto get_ignore_pause = icall<GetB>("UnityEngine.AudioSource::get_ignoreListenerPause_Injected(System.IntPtr)");
+    auto set_ignore_pause =
+        icall<SetB>("UnityEngine.AudioSource::set_ignoreListenerPause_Injected(System.IntPtr,System.Boolean)");
     auto get_listener_vol = icall<GetStaticF>("UnityEngine.AudioListener::get_volume()");
     auto set_listener_vol = icall<SetStaticF>("UnityEngine.AudioListener::set_volume(System.Single)");
     auto get_listener_pause = icall<GetStaticB>("UnityEngine.AudioListener::get_pause()");
     auto set_listener_pause = icall<SetStaticB>("UnityEngine.AudioListener::set_pause(System.Boolean)");
     if (!set_samples || !get_samples || !set_vol || !set_loop || !play_helper || !set_blend || !get_blend ||
-        !set_doppler || !get_doppler || !set_awake || !get_awake || !get_listener_vol || !set_listener_vol ||
-        !get_listener_pause || !set_listener_pause) {
+        !set_doppler || !get_doppler || !set_awake || !get_awake || !get_ignore_pause || !set_ignore_pause ||
+        !get_listener_vol || !set_listener_vol || !get_listener_pause || !set_listener_pause) {
         expect(false, "the AudioSource and AudioListener icalls are registered");
         return 1;
     }
@@ -136,6 +139,19 @@ int main() {
     expect(get_listener_pause(), "AudioListener.pause reads back true");
     const float v_paused = tail_sample();
     expect(std::fabs(v_paused) < 1e-6f, "AudioListener.pause silences mixed output");
+
+    // AudioSource.ignoreListenerPause keeps a source audible while AudioListener.pause is true.
+    expect(!get_ignore_pause(tone_self), "ignoreListenerPause defaults to false");
+    set_ignore_pause(tone_self, true);
+    expect(get_ignore_pause(tone_self), "ignoreListenerPause reads back true");
+    const float v_ignored = tail_sample();
+    expect(std::fabs(v_ignored - expected_boosted) < 0.005f,
+           "ignoreListenerPause keeps source playing while AudioListener.pause is true");
+    set_ignore_pause(tone_self, false);
+    expect(!get_ignore_pause(tone_self), "ignoreListenerPause reads back false");
+    const float v_paused_again = tail_sample();
+    expect(std::fabs(v_paused_again) < 1e-6f, "turning ignoreListenerPause off pauses source again");
+
     set_listener_pause(false);
     expect(!get_listener_pause(), "AudioListener.pause reads back false");
     const float v_resumed = tail_sample();
