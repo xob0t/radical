@@ -109,6 +109,18 @@ int main() {
         expect(lines_with("Input.GetTouch(") == 1, "Input.GetTouch past the touch count every frame: one line");
         expect(lines_with("TileBase.GetTileData can't be called") == 1,
                "SetTile with no way to call GetTileData, every frame and on many cells: one line");
+
+        // Resettable for tests: after log_reset_once_for_test(), each migrated site logs once more.
+        log_reset_once_for_test();
+        for (int i = 0; i < 4; i++) {
+            unload(reinterpret_cast<intptr_t>(asset));
+            get_touch(3, touch);
+            const render::Vector3Int cell{i, 0, 0};
+            set_tile(reinterpret_cast<intptr_t>(tm), &cell, reinterpret_cast<intptr_t>(tile));
+        }
+        expect(lines_with("Resources.UnloadAsset") == 2, "Resources.UnloadAsset logs once more after reset");
+        expect(lines_with("Input.GetTouch(") == 2, "Input.GetTouch logs once more after reset");
+        expect(lines_with("TileBase.GetTileData can't be called") == 2, "SetTile logs once more after reset");
     }
 
     // 3. A managed exception recorded from many threads at once (a callback on a worker, a finalizer): one record, every
@@ -126,6 +138,84 @@ int main() {
             if (r.text == text) records++, count = r.count;
         expect(records == 1 && count == 1600, "8 threads x 200 of one exception: one record counting all 1600");
         expect(lines_with("thrown on every worker") == 1, "and one log line");
+    }
+
+    // 4. RLOG_ONCE / RWARN_ONCE / RERROR_ONCE: thread-safe and resettable.
+    {
+        auto emit_once_macros = [] {
+            RLOG_ONCE("once-test", "macro-info-once");
+            RWARN_ONCE("once-test", "macro-warn-once");
+            RERROR_ONCE("once-test", "macro-error-once");
+        };
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; t++)
+            workers.emplace_back([&] {
+                for (int i = 0; i < 100; i++) emit_once_macros();
+            });
+        for (std::thread& w : workers) w.join();
+        expect(lines_with("macro-info-once") == 1, "RLOG_ONCE under 8-thread contention: one line");
+        expect(lines_with("macro-warn-once") == 1, "RWARN_ONCE under 8-thread contention: one line");
+        expect(lines_with("macro-error-once") == 1, "RERROR_ONCE under 8-thread contention: one line");
+
+        log_reset_once_for_test();
+        emit_once_macros();
+        emit_once_macros();
+        expect(lines_with("macro-info-once") == 2, "RLOG_ONCE logs once more after reset");
+        expect(lines_with("macro-warn-once") == 2, "RWARN_ONCE logs once more after reset");
+        expect(lines_with("macro-error-once") == 2, "RERROR_ONCE logs once more after reset");
+    }
+
+    // 5. log_once_key() / R*_ONCE_KEY: thread-safe, per-site isolated, bounded at kLogOnceKeyCap (512), and resettable.
+    {
+        static LogOnceKeySite site_str, site_u64, site_other;
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; t++)
+            workers.emplace_back([&] {
+                for (int i = 0; i < 50; i++) {
+                    log_once_key(site_str, LogLevel::Warn, "once-test", "shared-str-key", "keyed-str-line %s", "A");
+                    log_once_key(site_u64, LogLevel::Info, "once-test", uint64_t(42), "keyed-u64-line %d", 42);
+                }
+            });
+        for (std::thread& w : workers) w.join();
+        // Same key at a separate site is independent.
+        log_once_key(site_other, LogLevel::Warn, "once-test", "shared-str-key", "keyed-other-site");
+        expect(lines_with("keyed-str-line A") == 1, "log_once_key(const char*) under 8-thread contention: one line");
+        expect(lines_with("keyed-u64-line 42") == 1, "log_once_key(uint64_t) under 8-thread contention: one line");
+        expect(lines_with("keyed-other-site") == 1, "separate LogOnceKeySite with same key logs independently");
+
+        // Per-site cap (kLogOnceKeyCap == 512): 600 distinct keys emit strictly kLogOnceKeyCap lines.
+        static LogOnceKeySite cap_site;
+        int emitted = 0;
+        for (size_t i = 0; i < kLogOnceKeyCap + 88; i++) {
+            if (log_once_key(cap_site, LogLevel::Info, "once-test", uint64_t(i + 1), "cap-entry-%zu", i)) emitted++;
+        }
+        expect(emitted == int(kLogOnceKeyCap), "log_once_key enforces kLogOnceKeyCap (512) per site");
+        expect(lines_with("cap-entry-") == int(kLogOnceKeyCap), "cap site wrote exactly 512 lines");
+
+        // Reset clears both seen keys and the per-site cap.
+        log_reset_once_for_test();
+        expect(log_once_key(cap_site, LogLevel::Info, "once-test", uint64_t(1), "cap-after-reset"),
+               "log_once_key logs again after log_reset_once_for_test()");
+        expect(lines_with("cap-after-reset") == 1, "cap-after-reset line written");
+    }
+
+    // 6. LogOnceLimit / log_once_take: thread-safe and resettable.
+    {
+        static LogOnceLimit limit_site;
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; t++)
+            workers.emplace_back([&] {
+                for (int i = 0; i < 50; i++) {
+                    if (log_once_take(limit_site, 5) < 5) RLOG("once-test", "limit-line");
+                }
+            });
+        for (std::thread& w : workers) w.join();
+        expect(lines_with("limit-line") == 5, "LogOnceLimit under 8-thread contention emits exactly limit lines");
+        log_reset_once_for_test();
+        for (int i = 0; i < 10; i++) {
+            if (log_once_take(limit_site, 3) < 3) RLOG("once-test", "limit-line");
+        }
+        expect(lines_with("limit-line") == 8, "LogOnceLimit resets cleanly with log_reset_once_for_test()");
     }
 
     flush_graveyard();

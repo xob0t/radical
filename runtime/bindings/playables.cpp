@@ -36,8 +36,7 @@ static_assert(sizeof(ManagedHandle) == sizeof(void*) * 2, "PlayableGraph/Playabl
 
 // Logs each limitation once (Unity throws for an invalid handle; here the read is 0 and a write is dropped).
 void once(const std::string& what) {
-    static std::set<std::string> seen;
-    if (seen.insert(what).second) RWARN("playables", "%s", what.c_str());
+    RWARN_ONCE_KEY("playables", what.c_str(), "%s", what.c_str());
 }
 
 PlayableDirector* director_of(const ManagedHandle* h, const char* api) {

@@ -189,11 +189,7 @@ void draw_mesh(Il2CppObject* mesh, const Matrix4& m, Il2CppObject* mat, Il2CppOb
         else if (t == "UnityEngine.Rendering.ShadowCastingMode" || t == "UnityEngine.Rendering.LightProbeUsage") args.push_back(&zero_c);
         else args.push_back(nullptr);  // Transform probeAnchor, LightProbeProxyVolume
     }
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        RLOG("render-probe", "     using %s", managed::method_full_name(best).c_str());
-    }
+    RLOG_ONCE("render-probe", "     using %s", managed::method_full_name(best).c_str());
     managed::invoke(best, nullptr, args.data(), "Graphics.DrawMesh");
 }
 
