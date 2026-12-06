@@ -272,6 +272,7 @@ if(WIN32)
   radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
   radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
   radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.

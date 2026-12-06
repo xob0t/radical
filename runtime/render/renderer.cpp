@@ -1043,7 +1043,7 @@ void bind_device_target(RenderTexture* rt) {
     gfx::Device* dev = device();
     if (!dev) return;
     if (rt) {
-        if (!rt->created()) rt->create();
+        if (rt->released || !rt->created()) rt->create();
         dev->set_render_target(rt->color.get(), rt->depth.get());
         g_target_is_texture = true;
         g_target_rt = rt;
@@ -2106,6 +2106,15 @@ void set_active_target(RenderTexture* rt) {
     g_active = rt;
     bind_device_target(rt);
     set_pixel_viewport({0, 0, float(g_target_w), float(g_target_h)});
+}
+
+void unbind_render_target(RenderTexture* rt) {
+    if (!rt) return;
+    if (g_active == rt) {
+        set_active_target(nullptr);
+    } else if (g_target_rt == rt) {
+        bind_device_target(nullptr);
+    }
 }
 
 bool set_pass(Material* m, int pass) {
