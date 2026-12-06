@@ -2,11 +2,16 @@
 // draws into: half float on the PC's device (hidden window, tests/common/hidden_window.cpp), 8-bit without HDR; and
 // reading such a target back (ReadPixels from an effect's source) as RGBA8, clamped as Unity reads ARGBHalf; and a
 // depth-only HDR effect camera stacked on an earlier camera, whose source (the screen drawn so far) is half float too.
+// With the graphics tier's R11G11B10 mode: the packed float format instead, read back with alpha 1 and rounded as
+// it stores (214/255 lands on 213, as Unity's light mask does), and a camera with a target texture and no effects
+// draws its scene into such a temporary (copied into the target with Hidden/BlitCopy, whose programs need a game's
+// data, so the copy itself isn't checked here), while an LDR camera draws straight into the target.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 #include <string>
 
+#include "assets/settings.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "render/formats.h"
@@ -36,6 +41,10 @@ F icall(const char* name) {
 }  // namespace
 
 int main() {
+    // Hidden/BlitCopy by name only (no programs: its copies draw nothing here), so the renderer takes the paths that
+    // copy with it.
+    auto* blit_copy = new render::Shader();
+    blit_copy->name = "Hidden/BlitCopy";
     auto get_hdr = icall<bool (*)(intptr_t)>("UnityEngine.Camera::get_allowHDR_Injected(System.IntPtr)");
     auto set_hdr = icall<void (*)(intptr_t, bool)>("UnityEngine.Camera::set_allowHDR_Injected(System.IntPtr,System.Boolean)");
     if (!get_hdr || !set_hdr) return 1;
@@ -98,6 +107,79 @@ int main() {
         source_format = -1;
         render::render_frame({main_cam, fx_cam}, hooks, "camera_hdr_test");
         expect(source_format == render::fmt::R8G8B8A8_UNorm, "without HDR, an 8-bit one");
+        fx_cam->allow_hdr = true;
+
+        // The tier's R11G11B10 mode (GraphicsSettings; the settings are the defaults here, no game is open).
+        auto& tier = const_cast<assets::Settings&>(assets::settings());
+        tier.tier_hdr_mode = 2;
+        expect(render::camera_effect_format(cam) == render::fmt::B10G11R11_UFloatPack32,
+               "R11G11B10 tier: an HDR camera with image effects draws into the packed float format");
+        source_format = -1;
+        render::render_frame({main_cam, fx_cam}, hooks, "camera_hdr_test");
+        expect(source_format == render::fmt::B10G11R11_UFloatPack32, "R11G11B10 tier: the stacked camera's source too");
+
+        render::RenderTexture* packed = render::get_temporary(8, 8, render::fmt::B10G11R11_UFloatPack32, render::fmt::None, 1, 1, 0, 2, 1);
+        bool made_packed = packed && packed->gpu() && packed->color && packed->color->desc.format == gfx::Format::RG11B10F;
+        expect(made_packed, "a packed float target");
+        if (made_packed) {
+            dev->set_render_target(packed->color.get(), nullptr);
+            dev->set_viewport(gfx::Viewport{0, 0, 8, 8});
+            const float c[4] = {2.0f, 0.25f, 0.0f, 0.0f};
+            dev->clear(true, c, false, 0, false, 0);
+            dev->set_render_target(nullptr, nullptr);
+            std::vector<uint8_t> px;
+            bool read = render::read_back(packed, 0, 0, 2, 2, px);
+            expect(read && px.size() >= 4 && px[0] == 255 && px[1] == 64 && px[2] == 0 && px[3] == 255,
+                   "a packed float target reads back clamped, alpha 1");
+            render::release_temporary(packed);
+        }
+
+        // A camera drawing into an R8 texture without effects (a light mask): an HDR one draws into the packed
+        // temporary, an LDR one into the texture.
+        auto* mask = new render::RenderTexture();
+        mask->width = 4;
+        mask->height = 4;
+        mask->color_format = render::fmt::R8_UNorm;
+        mask->depth_format = render::fmt::None;
+        bool mask_made = mask->create();
+        expect(mask_made, "an R8 target texture");
+        if (mask_made) {
+            Camera* mask_cam = make_camera(-5, 2);
+            mask_cam->target_texture = mask;
+            mask_cam->background = {214.0f / 255.0f, 0, 0, 1};
+            render::CameraHooks seen;
+            int32_t drawn_into = -1;
+            int value = -1;
+            bool into_mask = false;
+            seen.render_object = [&](Camera*) {
+                render::RenderTexture* t = render::active_target();
+                drawn_into = t ? t->color_format : -1;
+                into_mask = t == mask;
+                std::vector<uint8_t> px;
+                value = t && render::read_back(t, 1, 1, 1, 1, px) && !px.empty() ? int(px[0]) : -1;
+            };
+            render::render_frame({mask_cam}, seen, "camera_hdr_test");
+            expect(drawn_into == render::fmt::B10G11R11_UFloatPack32,
+                   "R11G11B10 tier: an HDR camera with an R8 target draws its scene into the packed temporary");
+            expect(value == 213, "its clear of 214/255 is stored as 213/255");
+            mask_cam->allow_hdr = false;
+            render::render_frame({mask_cam}, seen, "camera_hdr_test");
+            expect(into_mask && value == 214, "an LDR camera draws 214 into the target");
+            mask_cam->allow_hdr = true;
+            tier.tier_hdr_mode = 1;
+            render::render_frame({mask_cam}, seen, "camera_hdr_test");
+            expect(drawn_into == render::fmt::R16G16B16A16_SFloat && value == 214, "FP16 tier: half float, 214");
+            tier.tier_use_hdr = false;
+            render::render_frame({mask_cam}, seen, "camera_hdr_test");
+            expect(into_mask, "tier HDR off: straight into the target");
+            tier.tier_use_hdr = true;
+            tier.tier_hdr_mode = 2;
+            mask->color_format = render::fmt::R16G16B16A16_SFloat;
+            mask->create();
+            render::render_frame({mask_cam}, seen, "camera_hdr_test");
+            expect(into_mask, "R11G11B10 tier, a float target texture: straight into it");
+            tier.tier_hdr_mode = 1;
+        }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

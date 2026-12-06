@@ -245,8 +245,8 @@ gfx::Format to_device(int32_t gf) {
         case R8G8_SRGB: case R8G8_UNorm: return gfx::Format::RG8;
         case R16_SFloat: return gfx::Format::R16F;
         case R16G16_SFloat: return gfx::Format::RG16F;
-        case R16G16B16A16_SFloat: case B10G11R11_UFloatPack32: case A2B10G10R10_UNormPack32: case R16G16B16A16_UNorm:
-            return gfx::Format::RGBA16F;
+        case B10G11R11_UFloatPack32: return gfx::Format::RG11B10F;  // RenderTexture::create: half float where unsupported
+        case R16G16B16A16_SFloat: case A2B10G10R10_UNormPack32: case R16G16B16A16_UNorm: return gfx::Format::RGBA16F;
         case R32_SFloat: return gfx::Format::R32F;
         case R32G32_SFloat: return gfx::Format::RG32F;
         case R32G32B32A32_SFloat: return gfx::Format::RGBA32F;

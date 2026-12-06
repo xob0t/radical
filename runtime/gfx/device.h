@@ -50,6 +50,7 @@ enum class Format : uint8_t {
     BC5,
     BC7,
     RGBA4,       // 16-bit, R in the low nibble (GXM U4U4U4U4_ABGR); not on D3D11
+    RG11B10F,    // packed unsigned floats, no alpha (reads 1): R and G 6-bit mantissas, B 5-bit; not on sceGxm
 };
 size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats
 bool is_depth(Format f);

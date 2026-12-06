@@ -1,6 +1,7 @@
 // Unit tests for runtime/assets/settings.cpp:
 // - PlayerSettings partial/EOF resilience on Unity 6000.3 with <data_dir>/app.info fallback
 // - TagManager m_SortingLayers parsing (name, uniqueID, 0-based order) and sorting_layer_order()
+// - GraphicsSettings: the desktop tier's (Tier3) HDR mode and useHDR
 //
 // Also accepts optional `--smoke <data_dir> <schema_dir>` to inspect a real Unity game's settings.
 #include <cstdio>
@@ -100,7 +101,8 @@ struct NodeSpec {
     uint32_t meta_flag;
 };
 
-// Builds a minimal RTTS v1 schema for Unity 6000.3.23f1 with PlayerSettings (129) and TagManager (78).
+// Builds a minimal RTTS v1 schema for Unity 6000.3.23f1 with PlayerSettings (129), TagManager (78) and
+// GraphicsSettings (30, its three tiers only).
 std::vector<uint8_t> build_schema() {
     std::vector<std::string> strings;
     std::unordered_map<std::string, uint32_t> str_idx;
@@ -162,12 +164,28 @@ std::vector<uint8_t> build_schema() {
         {4, "unsigned int", "uniqueID", 4, 0x4000},
     };
 
+    std::vector<NodeSpec> gs_nodes = {{0, "GraphicsSettings", "Base", -1, 0}};
+    for (const char* tier : {"m_TierSettings_Tier1", "m_TierSettings_Tier2", "m_TierSettings_Tier3"}) {
+        const std::vector<NodeSpec> t = {
+            {1, "TierGraphicsSettings", tier, -1, 0},
+            {2, "int", "renderingPath", 4, 0},
+            {2, "int", "hdrMode", 4, 0},
+            {2, "int", "realtimeGICPUUsage", 4, 0},
+            {2, "bool", "useCascadedShadowMaps", 1, 0},
+            {2, "bool", "prefer32BitShadowMaps", 1, 0},
+            {2, "bool", "enableLPPV", 1, 0},
+            {2, "bool", "useHDR", 1, 0x4000},
+        };
+        gs_nodes.insert(gs_nodes.end(), t.begin(), t.end());
+    }
+
     struct ClassDef {
         int32_t id;
         const char* name;
         const std::vector<NodeSpec>* nodes;
     };
     const ClassDef classes[] = {
+        {30, "GraphicsSettings", &gs_nodes},
         {78, "TagManager", &tm_nodes},
         {129, "PlayerSettings", &ps_nodes},
     };
@@ -188,7 +206,7 @@ std::vector<uint8_t> build_schema() {
     push_le32(out, uint32_t(strings.size()));
     for (const std::string& s : strings) push_rtts_str(out, s);
     push_le32(out, 0);  // common strings
-    push_le32(out, 2);  // classes
+    push_le32(out, uint32_t(sizeof(classes) / sizeof(classes[0])));  // classes
     for (const auto& c : classes) {
         push_le32(out, uint32_t(c.id));
         push_le32(out, sid(c.name));
@@ -304,6 +322,21 @@ std::vector<uint8_t> make_player_settings(bool corrupt_late_string, const char* 
     return b;
 }
 
+// GraphicsSettings' three tiers: (hdrMode, useHDR) each, the other fields as Unity's defaults.
+std::vector<uint8_t> make_graphics_settings(const int32_t hdr_mode[3], const bool use_hdr[3]) {
+    std::vector<uint8_t> b;
+    for (int i = 0; i < 3; i++) {
+        push_le32(b, 1);  // renderingPath: Forward
+        push_le32(b, uint32_t(hdr_mode[i]));
+        push_le32(b, 25);  // realtimeGICPUUsage
+        b.push_back(1);
+        b.push_back(0);
+        b.push_back(1);
+        b.push_back(use_hdr[i] ? 1 : 0);
+    }
+    return b;
+}
+
 void run_unit_tests() {
     const std::vector<uint8_t> schema_bytes = build_schema();
 
@@ -407,6 +440,38 @@ void run_unit_tests() {
         expect(s.run_in_background == true, "partial+app.info: runInBackground preserved before drift");
         expect(s.fullscreen_mode == 1, "partial+app.info: unread trailing field keeps default");
         expect(s.sorting_layers.size() == 3, "partial+app.info: sorting layers still loaded");
+    }
+
+    // 2b. GraphicsSettings: the desktop tier (Tier3) decides, not Tier1; no GraphicsSettings keeps FP16 with HDR on.
+    {
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        const int32_t modes[3] = {1, 1, 2};
+        const bool on[3] = {false, true, true};
+        fs.add("data/globalgamemanagers", build_ggm({
+            {129, make_player_settings(false)},
+            {30, make_graphics_settings(modes, on)},
+        }));
+        AssetDatabase db(fs, "data", "schemas");
+        Settings s = read_settings(db);
+        expect(s.tier_hdr_mode == 2, "graphics: Tier3's hdrMode R11G11B10");
+        expect(s.tier_use_hdr, "graphics: Tier3's useHDR");
+
+        MapFileSystem fs2;
+        fs2.add("schemas/6000.3.23f1.bin", schema_bytes);
+        const int32_t modes2[3] = {2, 2, 1};
+        const bool off[3] = {true, true, false};
+        fs2.add("data/globalgamemanagers", build_ggm({{30, make_graphics_settings(modes2, off)}}));
+        AssetDatabase db2(fs2, "data", "schemas");
+        Settings s2 = read_settings(db2);
+        expect(s2.tier_hdr_mode == 1 && !s2.tier_use_hdr, "graphics: Tier3's FP16 with HDR off");
+
+        MapFileSystem fs3;
+        fs3.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs3.add("data/globalgamemanagers", build_ggm({{129, make_player_settings(false)}}));
+        AssetDatabase db3(fs3, "data", "schemas");
+        Settings s3 = read_settings(db3);
+        expect(s3.tier_hdr_mode == 1 && s3.tier_use_hdr, "graphics: none keeps FP16 with HDR on");
     }
 
     // 3. Missing PlayerSettings object altogether -> pure app.info fallback.
