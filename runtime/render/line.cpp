@@ -399,7 +399,7 @@ void update_trails() {
     for (TrailRenderer* tr : *trails) {
         if (tr->is_destroyed() || !tr->enabled) continue;
         GameObject* go = tr->game_object;
-        if (!go || !go->active || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;
+        if (!go || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;
         tr->update();  // may queue a destroy (applied after the loop, at flush_pending_destroys)
     }
 }
