@@ -420,8 +420,16 @@ const std::vector<FieldPlan>& plan_of(Il2CppClass* klass) {
 
 class Reader {
 public:
-    Reader(const uint8_t* data, size_t size, ser::SerializedFile* file, const std::string& what, bool build_summary)
-        : r_(data, size), file_(file), what_(what), build_summary_(build_summary) {}
+    Reader(const uint8_t* data, size_t size, ser::SerializedFile* file, const std::string& what, bool build_summary,
+           int64_t path_id)
+        : r_(data, size), file_(file), what_(what), build_summary_(build_summary), path_id_(path_id) {}
+
+    const std::string& label() const {
+        if (path_id_ == 0 || !file_) return what_;
+        if (label_.empty())
+            label_ = what_ + " (" + file_->name() + " path id " + std::to_string(path_id_) + ")";
+        return label_;
+    }
 
     ser::ByteReader& r() { return r_; }
     std::string error;
@@ -526,7 +534,7 @@ private:
                     value = managed(o);
                     if (value && !managed::is_subclass(il2cpp::il2cpp_object_get_class(value), ti.klass)) {
                         std::string fpath = format_path();
-                        RWARN("fields", "%s.%s: PPtr (%d, %lld) is a %s, not a %s: left null", what_.c_str(), fpath.c_str(),
+                        RWARN("fields", "%s.%s: PPtr (%d, %lld) is a %s, not a %s: left null", label().c_str(), fpath.c_str(),
                               p.file_id, (long long)p.path_id,
                               managed::class_full_name(il2cpp::il2cpp_object_get_class(value)).c_str(),
                               managed::class_full_name(ti.klass).c_str());
@@ -569,7 +577,7 @@ private:
                 if (text) *text = managed::class_full_name(ti.klass) + "{...}";
                 if (!read_fields(ti.klass, reinterpret_cast<uint8_t*>(obj), obj, depth + 1)) return false;
                 if (callbacks_of(ti.klass).after_deserialize)
-                    call_after_deserialize(obj, ti.klass, what_ + "." + format_path());
+                    call_after_deserialize(obj, ti.klass, label() + "." + format_path());
                 return true;
             }
             case Kind::RectOffset: {
@@ -731,7 +739,7 @@ private:
         Il2CppObject* obj = il2cpp::il2cpp_object_new(k);
         if (!obj) return nullptr;
         if (const MethodInfo* ctor = callbacks_of(k).default_ctor) {
-            std::string w = what_ + "." + format_path() + " .ctor";
+            std::string w = label() + "." + format_path() + " .ctor";
             managed::invoke(ctor, obj, nullptr, w.c_str());
         }
         return obj;
@@ -768,31 +776,36 @@ private:
     ser::SerializedFile* file_;
     const std::string& what_;
     bool build_summary_ = true;
+    int64_t path_id_ = 0;
+    mutable std::string label_;
     std::vector<PathSeg> path_stack_;
 };
 
 }  // namespace
 
 FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const uint8_t* data, size_t size,
-                                    ser::SerializedFile* file, const std::string& what, bool build_summary) {
+                                    ser::SerializedFile* file, const std::string& what, bool build_summary,
+                                    int64_t path_id) {
     init_globals();
     FieldReadResult res;
-    Reader rd(data, size, file, what, build_summary);
+    Reader rd(data, size, file, what, build_summary, path_id);
     bool ok = rd.read_fields(klass, reinterpret_cast<uint8_t*>(obj), obj, 0);
     res.consumed = rd.r().pos();
     res.fields = rd.top_fields;
     res.summary = std::move(rd.summary);
     if (!ok) {
         res.error = rd.error;
-        RWARN("fields", "%s: stopped: %s; later fields keep their constructor values", what.c_str(), res.error.c_str());
+        RWARN("fields", "%s: stopped: %s; later fields keep their constructor values", rd.label().c_str(),
+              res.error.c_str());
     } else if (res.consumed != size) {
         res.error = "read " + std::to_string(res.consumed) + " of " + std::to_string(size) +
                     " bytes: the field rules and the data disagree";
-        RWARN("fields", "%s: %s", what.c_str(), res.error.c_str());
+        RWARN("fields", "%s: %s", rd.label().c_str(), res.error.c_str());
     } else {
         res.complete = true;
     }
-    call_after_deserialize(obj, klass, what);
+    if (obj && klass && g.serialization_callback_receiver && callbacks_of(klass).after_deserialize)
+        call_after_deserialize(obj, klass, rd.label());
     return res;
 }
 

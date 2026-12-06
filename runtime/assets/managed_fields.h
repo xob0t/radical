@@ -41,11 +41,12 @@ struct FieldReadResult {
 };
 
 // Reads into `obj` (an instance of `klass`). `file` resolves the PPtrs. `what` names the
-// object in log lines. When `build_summary` is false, per-field formatting into FieldReadResult::summary
-// is skipped (errors and warnings are still reported).
+// object in log lines; when `path_id` is non-zero and `file` is set, warnings and callback labels
+// lazily append " (<file> path id <path_id>)" only when they fire. When `build_summary` is false,
+// per-field formatting into FieldReadResult::summary is skipped (errors and warnings are still reported).
 FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const uint8_t* data, size_t size,
                                     serialize::SerializedFile* file, const std::string& what,
-                                    bool build_summary = true);
+                                    bool build_summary = true, int64_t path_id = 0);
 
 // Deep-copies Unity-serialized managed fields from `src` to `dst` (both instances of `klass`),
 // remapping any UnityEngine.Object reference whose native Object* appears in `remap`.

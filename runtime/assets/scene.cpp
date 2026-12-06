@@ -322,16 +322,14 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     }
     const bool log_fields = log_fields_enabled();
     const bool want_summary = g_keep_field_results || log_fields;
-    std::string detailed_what;
-    if (log_fields)
-        detailed_what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
-    const std::string& what = log_fields ? detailed_what : meta.full_name;
     const size_t raw_size = d.raw.size();
-    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what, want_summary);
+    FieldReadResult fr =
+        read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, meta.full_name, want_summary, h.info->path_id);
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
     std::vector<uint8_t>().swap(d.raw);
     if (log_fields)
-        RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, raw_size, fr.fields,
+        RLOG("fields", "%s (%s path id %lld): %zu of %zu bytes, %zu fields%s%s", meta.full_name.c_str(),
+             h.file->name().c_str(), (long long)h.info->path_id, fr.consumed, raw_size, fr.fields,
              fr.summary.empty() ? "" : ": ", fr.summary.c_str());
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
