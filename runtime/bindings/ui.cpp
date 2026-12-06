@@ -13,24 +13,6 @@ using namespace radical;
 using namespace radical::render;
 using managed::ManagedSpanWrapper;
 
-namespace {
-
-std::string sorting_layer_name_of(int32_t id) {
-    const auto& layers = assets::settings().sorting_layers;
-    for (const auto& l : layers)
-        if (int32_t(l.unique_id) == id) return l.name;
-    return "Default";
-}
-
-int32_t sorting_layer_id_of(const std::string& name) {
-    const auto& layers = assets::settings().sorting_layers;
-    for (const auto& l : layers)
-        if (l.name == name) return int32_t(l.unique_id);
-    return 0;
-}
-
-}  // namespace
-
 // --- Canvas --------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Canvas::get_renderMode_Injected(System.IntPtr)", int32_t, canvas_get_render_mode,
@@ -208,12 +190,12 @@ RADICAL_ICALL("UnityEngine.Canvas::set_additionalShaderChannels_Injected(System.
 RADICAL_ICALL("UnityEngine.Canvas::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, canvas_get_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     auto* c = object_cast<Canvas>(self);
-    managed::set_out_string(ret, c ? sorting_layer_name_of(c->sorting_layer_id) : "Default");
+    managed::set_out_string(ret, c ? assets::sorting_layer_name(c->sorting_layer_id, "Default") : "Default");
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, canvas_set_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* name)) {
-    if (auto* c = object_cast<Canvas>(self)) c->sorting_layer_id = sorting_layer_id_of(managed::to_utf8(name));
+    if (auto* c = object_cast<Canvas>(self)) c->sorting_layer_id = assets::sorting_layer_id(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", intptr_t, canvas_get_world_camera,

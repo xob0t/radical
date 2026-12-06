@@ -8,22 +8,17 @@
 #include <set>
 #include <string>
 
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "input/input.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
 using namespace radical;
+using bindings::string_class;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-struct Vector2 {
-    float x, y;
-};
-struct Vector3 {
-    float x, y, z;
-};
 
 std::string utf8(const uint8_t* bytes, int32_t len) {
     return bytes && len > 0 ? std::string(reinterpret_cast<const char*>(bytes), size_t(len)) : std::string();
@@ -56,11 +51,6 @@ bool button(const std::string& name, int which) {
     bool v = input::get_button(name, which, &found);
     if (!found) warn_once("Input button", name);
     return v;
-}
-
-Il2CppClass* string_class() {
-    static Il2CppClass* k = managed::find_class("System", "String");
-    return k;
 }
 
 }  // namespace

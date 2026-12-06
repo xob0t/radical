@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "bindings/marshal.h"
 #include "box2d/box2d.h"
 #include "core/log.h"
 #include "physics2d/physics2d.h"
@@ -23,15 +24,13 @@ namespace radical {
 namespace {
 
 using namespace physics2d;
+using bindings::BlittableListWrapper;
+using bindings::Bounds;
+using bindings::fill_span;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
 constexpr float kDeg = 3.14159265358979f / 180.0f;
-
-struct BlittableListWrapper {
-    BlittableArrayWrapper array;
-    int32_t list_size;
-};
 
 // UnityEngine.RaycastHit2D.
 struct RaycastHit2D {
@@ -48,16 +47,6 @@ struct ColliderDistance2D {
 };
 static_assert(sizeof(ColliderDistance2D) == 32, "UnityEngine.ColliderDistance2D layout");
 
-struct Bounds {
-    Vector3 center, extents;
-};
-
-// BlittableArrayWrapper.UpdateFlags.
-constexpr int32_t kSizeChanged = 1, kNativeOwnedMemory = 3, kDataIsEmpty = 4;
-struct NativeOwnedMemory {
-    void* data;
-};
-
 Collider2D* col(intptr_t p) { return object_cast<Collider2D>(p); }
 Rigidbody2D* body(intptr_t p) { return object_cast<Rigidbody2D>(p); }
 PlatformEffector2D* effector(intptr_t p) { return object_cast<PlatformEffector2D>(p); }
@@ -71,40 +60,12 @@ RaycastHit2D to_managed(const Hit& h) {
 
 template <class T>
 void fill_array_wrapper(BlittableArrayWrapper* ret, const std::vector<T>& items) {
-    if (!ret) return;
-    ret->data = nullptr;
-    ret->size = 0;
-    ret->update_flags = kDataIsEmpty;
-    if (items.empty()) return;
-    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + items.size() * sizeof(T)));
-    std::memcpy(block + sizeof(NativeOwnedMemory), items.data(), items.size() * sizeof(T));
-    reinterpret_cast<NativeOwnedMemory*>(block)->data = block + sizeof(NativeOwnedMemory);
-    ret->data = block;
-    ret->size = int32_t(items.size());
-    ret->update_flags = kNativeOwnedMemory;
+    bindings::fill_blittable_array(ret, items);
 }
 
 template <class T>
 int32_t fill_list(BlittableListWrapper* w, const std::vector<T>& items) {
-    if (!w) return 0;
-    const int32_t n = int32_t(items.size());
-    if (w->array.data && w->array.size >= n) {
-        if (n) std::memcpy(w->array.data, items.data(), size_t(n) * sizeof(T));
-        w->list_size = n;
-        w->array.update_flags = kSizeChanged;
-        return n;
-    }
-    fill_array_wrapper(&w->array, items);
-    w->list_size = n;
-    return n;
-}
-
-template <class T>
-int32_t fill_span(ManagedSpanWrapper* span, const std::vector<T>& items) {
-    if (!span || !span->begin || span->length <= 0) return 0;
-    const int32_t n = std::min<int32_t>(span->length, int32_t(items.size()));
-    std::memcpy(span->begin, items.data(), size_t(n) * sizeof(T));
-    return n;
+    return bindings::fill_blittable_list(w, items);
 }
 
 std::vector<RaycastHit2D> to_managed(const std::vector<Hit>& hits) {

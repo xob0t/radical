@@ -56,6 +56,25 @@ struct FieldTable {
     uint32_t count;
 };
 
+// Field-table helper macros for declaring serialize::Field entries in loaders.
+#define RADICAL_SER_OFF(T, member) static_cast<uint32_t>(offsetof(T, member))
+#define RADICAL_SER_FIELD(T, path, kind, member) \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::kind, RADICAL_SER_OFF(T, member)}
+#define RADICAL_SER_FIELD_OPT(T, path, kind, member)                                                  \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::kind, RADICAL_SER_OFF(T, member), \
+                                nullptr, nullptr, true}
+#define RADICAL_SER_STRUCT(T, path, member, sub_table) \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::Struct, RADICAL_SER_OFF(T, member), sub_table}
+#define RADICAL_SER_STRUCT_OPT(T, path, member, sub_table)                                                    \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::Struct, RADICAL_SER_OFF(T, member),    \
+                                sub_table, nullptr, true}
+#define RADICAL_SER_ARRAY(T, path, member, ops)                                                            \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::Array, RADICAL_SER_OFF(T, member),  \
+                                nullptr, ops}
+#define RADICAL_SER_ARRAY_OPT(T, path, member, ops)                                                        \
+    ::radical::serialize::Field{path, ::radical::serialize::FieldKind::Array, RADICAL_SER_OFF(T, member),  \
+                                nullptr, ops, true}
+
 // Bytes inside an object, by absolute file offset.
 struct BlobRef {
     uint64_t file_offset = 0;
