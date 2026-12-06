@@ -76,17 +76,13 @@ void test_player_prefs() {
         "UnityEngine.PlayerPrefs::GetString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)");
     auto has_key = test_icall<bool (*)(ManagedSpanWrapper*)>(
         "UnityEngine.PlayerPrefs::HasKey_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto delete_key = test_icall<void (*)(ManagedSpanWrapper*)>(
+        "UnityEngine.PlayerPrefs::DeleteKey_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto delete_all = test_icall<void (*)()>("UnityEngine.PlayerPrefs::DeleteAll()");
     auto save = test_icall<void (*)()>("UnityEngine.PlayerPrefs::Save()");
-    if (!set_int || !set_float || !set_str || !get_int || !get_float || !get_str || !has_key || !save) return;
-
-    // Note: UnityEngine.PlayerPrefs::DeleteKey_Injected / DeleteAll are not yet registered in runtime/bindings/prefs.cpp.
-    if (!icalls::registered_for_test(
-            "UnityEngine.PlayerPrefs::DeleteKey_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)")) {
-        std::printf("XFAIL: PlayerPrefs.DeleteKey_Injected is not registered (runtime/bindings/prefs.cpp)\n");
-    }
-    if (!icalls::registered_for_test("UnityEngine.PlayerPrefs::DeleteAll()")) {
-        std::printf("XFAIL: PlayerPrefs.DeleteAll is not registered (runtime/bindings/prefs.cpp)\n");
-    }
+    if (!set_int || !set_float || !set_str || !get_int || !get_float || !get_str || !has_key || !delete_key ||
+        !delete_all || !save)
+        return;
 
     auto put_i = [&](const std::string& k, int32_t v) {
         Utf16Span ks(k);
@@ -117,6 +113,10 @@ void test_player_prefs() {
     auto exists = [&](const std::string& k) {
         Utf16Span ks(k);
         return has_key(&ks.span);
+    };
+    auto del = [&](const std::string& k) {
+        Utf16Span ks(k);
+        delete_key(&ks.span);
     };
 
     radical::test::TempDir tmp("prefs_test");
@@ -194,6 +194,51 @@ void test_player_prefs() {
     player::save_player_prefs();
     player::reload_player_prefs();
     expect_eq(read_i("flushed_on_shutdown", 0), 555, "save_player_prefs persisted dirty key");
+
+    // DeleteKey: missing key is a no-op; unsaved deletion is discarded on reload; saved deletion persists.
+    del("does_not_exist");
+    expect(exists("int_max") && exists(k_special) && exists(""), "DeleteKey(missing) leaves existing keys intact");
+    del("int_max");
+    expect(!exists("int_max"), "DeleteKey removes key from in-memory table");
+    expect_eq(read_i("int_max", -1), -1, "GetInt after DeleteKey returns default");
+    expect(exists("int_min"), "DeleteKey leaves sibling keys intact");
+    player::reload_player_prefs();
+    expect(exists("int_max") && read_i("int_max", 0) == INT32_MAX, "unsaved DeleteKey is discarded on reload");
+
+    del("int_max");
+    del(k_special);
+    del("");
+    save();
+    player::reload_player_prefs();
+    expect(!exists("int_max"), "saved DeleteKey('int_max') persists across reload");
+    expect(!exists(k_special), "saved DeleteKey(special key) persists across reload");
+    expect(!exists(""), "saved DeleteKey('') persists across reload");
+    expect(exists("int_min") && read_i("int_min", 0) == INT32_MIN, "un-deleted sibling persists across reload");
+
+    // DeleteKey marks dirty so shutdown flush (save_player_prefs) persists without explicit Save().
+    del("flushed_on_shutdown");
+    player::save_player_prefs();
+    player::reload_player_prefs();
+    expect(!exists("flushed_on_shutdown"), "DeleteKey persisted by save_player_prefs() dirty flush");
+
+    // DeleteAll: unsaved clear discarded on reload; saved clear persists empty store; subsequent SetInt persists.
+    delete_all();
+    expect(!exists("int_min") && !exists("morph"), "DeleteAll clears all in-memory keys");
+    player::reload_player_prefs();
+    expect(exists("int_min") && exists("morph"), "unsaved DeleteAll is discarded on reload");
+
+    delete_all();
+    save();
+    player::reload_player_prefs();
+    expect(!exists("int_min") && !exists("morph") && !exists(k_utf8),
+           "saved DeleteAll persists empty store across reload");
+    expect_eq(read_s("morph", "gone"), std::string("gone"), "GetString after saved DeleteAll returns default");
+
+    expect(put_i("after_clear", 99), "SetInt after DeleteAll");
+    player::save_player_prefs();
+    player::reload_player_prefs();
+    expect(exists("after_clear") && read_i("after_clear", 0) == 99,
+           "new key set after DeleteAll persists via save_player_prefs");
 
     player::state.prefs_path.clear();
     player::reload_player_prefs();
