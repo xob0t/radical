@@ -609,8 +609,8 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     if (!h) return nullptr;
     const int32_t cid = h.class_id();
     if (cid == ser::unity::MonoBehaviour::kClassId) {
-        if (Entry* e = g_cache.find(key_of(h)); e && e->object) {
-            if (Il2CppClass* k = e->object->managed_class.load(std::memory_order_acquire)) return k;
+        if (Object** cached = g_cache.find(h.file, h.info->path_id); cached && *cached) {
+            if (Il2CppClass* k = (*cached)->managed_class.load(std::memory_order_acquire)) return k;
         }
         ser::unity::MonoBehaviour mb;
         if (!db().load(h, mb, false)) return nullptr;
