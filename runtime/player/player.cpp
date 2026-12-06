@@ -1426,7 +1426,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         GameObject* target = live_game_object(tr.target_id);
         if (!target || target->destroying) continue;
         if (!tr.captured_initial) {
-            tr.initial_active = target->active;
+            tr.initial_active = target->active_self();
             tr.captured_initial = true;
         }
         // A clip is on for start <= t < end. A timeline whose duration is based on its clips ends one tick before
@@ -1814,13 +1814,6 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
     return received;
 }
 
-bool active_in_hierarchy(const GameObject* go) {
-    if (!go) return false;
-    for (Transform* t = go->transform(); t; t = t->parent)
-        if (!t->game_object || !t->game_object->active) return false;
-    return go->active;
-}
-
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
     for (Object* o : all_objects()) {
@@ -2159,6 +2152,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+            go->refresh_active_in_hierarchy(true);
             assets::replace_object(old, rt);
             remap_director_bindings(old->instance_id, rt->instance_id);
             retire_object(old);  // freed at the next safe point: callers may still hold `old`
@@ -2166,6 +2160,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             rt->name = go->name;
             go->components.insert(go->components.begin(), rt);
+            go->refresh_active_in_hierarchy(true);
         }
         return rt;
     } else if (auto it = component_makers().find(managed::class_full_name(klass));
@@ -2213,7 +2208,7 @@ namespace {
 void collect_components_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root,
                                  std::vector<Component*>& out) {
     if (!go) return;
-    if (!is_root && !include_inactive && !go->active) return;
+    if (!is_root && !include_inactive && !go->active_self()) return;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
     if (Transform* t = go->transform()) {
@@ -2225,7 +2220,7 @@ void collect_components_children(GameObject* go, Il2CppClass* klass, bool includ
 
 Component* find_component_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root) {
     if (!go) return nullptr;
-    if (!is_root && !include_inactive && !go->active) return nullptr;
+    if (!is_root && !include_inactive && !go->active_self()) return nullptr;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) return c;
     if (Transform* t = go->transform()) {
@@ -2342,10 +2337,10 @@ void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
 }  // namespace
 
 void set_active(GameObject* go, bool active) {
-    if (!go || go->active == active || go->destroying) return;
+    if (!go || go->active_self() == active || go->destroying) return;
     physics2d::mark_dirty(go);
     if (go->persistent_asset) {
-        go->active = active;
+        go->set_active_self(active);
         return;
     }
     std::vector<GameObject*> tree;
@@ -2361,7 +2356,7 @@ void set_active(GameObject* go, bool active) {
                 mb_was_active.push_back({c->instance_id, wa});
         }
     }
-    go->active = active;
+    go->set_active_self(active);
     dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
 }
 
@@ -2468,7 +2463,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
         dst_go->tag = src_go->tag;
-        dst_go->active = src_go->active;
+        dst_go->set_active_self(src_go->active_self());
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
         dst_go->managed_class = src_go->managed_class.load(std::memory_order_acquire);
@@ -2652,6 +2647,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             new_root_t->local_rotation = *rot;
         }
     }
+    if (!new_root_go->destroyed) new_root_go->refresh_active_in_hierarchy(true);
 
     // Pass 3: deep-clone managed fields of all MonoBehaviours with internal PPtr remapping.
     // OnBeforeSerialize of one source may destroy a later source or clone: those are skipped.

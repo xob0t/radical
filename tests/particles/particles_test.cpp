@@ -472,7 +472,7 @@ int main() {
     // --- Play On Awake and activation -------------------------------------------------------------------------------
     {
         GameObject* go = make_go("awake");
-        go->active = false;
+        go->set_active_self(false);
         auto* ps = new ParticleSystem();
         go->add_component(ps);
         ps->edit().emission.rate_over_time = MinMaxCurve(10.0f);
@@ -684,13 +684,13 @@ int main() {
         const size_t before = active_system_count();
         for (int i = 0; i < 20; i++) {
             GameObject* go = make_go("inactive");
-            go->active = false;
+            go->set_active_self(false);
             go->add_component(new ParticleSystem());
         }
         update(0.02f, 0.02f, 0.03f);
         expect(active_system_count() == before, "systems on inactive GameObjects stay out of the update list");
         GameObject* go = make_go("activated");
-        go->active = false;
+        go->set_active_self(false);
         auto* ps = new ParticleSystem();
         go->add_component(ps);
         update(0.02f, 0.02f, 0.03f);

@@ -43,7 +43,7 @@ int main() {
     expect(!player::send_message(go, "OnHit", nullptr, 0), "a GameObject with no scripts receives nothing");
     expect(!player::send_message(go, "OnHit", nullptr, 0), "twice");
     expect(!player::send_message(go, "OnQuiet", nullptr, 1), "DontRequireReceiver: nothing received, nothing logged");
-    go->active = false;
+    go->set_active_self(false);
     expect(!player::send_message(go, "OnHit", nullptr, 1), "an inactive GameObject receives nothing");
     expect(!player::send_message(go, "OnHit", nullptr, 0), "and with RequireReceiver says so");
     expect(!player::send_message(nullptr, "OnHit", nullptr, 1), "no GameObject: nothing");
