@@ -8,6 +8,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "player/player.h"
 #include "render/renderer.h"
 #include "serialize/value.h"
@@ -17,18 +18,12 @@ namespace radical::render {
 namespace {
 
 namespace ser = serialize;
-
-Vector3 sub(const Vector3& a, const Vector3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-Vector3 add(const Vector3& a, const Vector3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-Vector3 mul(const Vector3& a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-Vector3 cross(const Vector3& a, const Vector3& b) {
-    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-float length(const Vector3& a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
-Vector3 normalized(const Vector3& a) {
-    const float l = length(a);
-    return l > 1e-12f ? mul(a, 1.0f / l) : Vector3{0, 0, 0};
-}
+using unity_math::add;
+using unity_math::cross;
+using unity_math::length;
+using unity_math::normalized;
+using unity_math::scale;
+using unity_math::sub;
 
 // --- loading ----------------------------------------------------------------------------------------------------
 
@@ -280,8 +275,8 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
             default: u = (dist[n - 1] > 0 ? dist[i] / dist[n - 1] : t[i]) * p.texture_scale.x; break;  // Stretch, Static
         }
         const Color c = p.color_gradient.eval(t[i]);
-        out.positions.push_back(sub(pts[i], mul(side, half)));
-        out.positions.push_back(add(pts[i], mul(side, half)));
+        out.positions.push_back(sub(pts[i], scale(side, half)));
+        out.positions.push_back(add(pts[i], scale(side, half)));
         out.uv.push_back({u, 0});
         out.uv.push_back({u, p.texture_scale.y});
         out.colors.push_back(c);
@@ -397,17 +392,11 @@ void TrailRenderer::compute_local_bounds(Vector3& center, Vector3& extents) cons
 }
 
 void update_trails() {
-    // Every trail, kept until one is made or destroyed (class_generation); a retirement changes the generation, so the
-    // list never outlives a trail into the next frame.
-    static uint64_t generation = ~uint64_t(0);
-    static std::vector<TrailRenderer*> trails;
-    const uint64_t gen = class_generation(ClassID::TrailRenderer);
-    if (gen != generation) {
-        trails = objects_of_class<TrailRenderer>(ClassID::TrailRenderer);
-        generation = gen;
-    }
-    for (size_t i = 0; i < trails.size(); i++) {
-        TrailRenderer* tr = trails[i];
+    // Every trail, kept until one is made or destroyed (class_generation); holding a shared_ptr snapshot across the
+    // loop guarantees re-entrant creation/destruction cannot invalidate iteration.
+    static ClassCache<TrailRenderer> cache(ClassID::TrailRenderer);
+    const auto trails = cache.get();
+    for (TrailRenderer* tr : *trails) {
         if (tr->is_destroyed() || !tr->enabled) continue;
         GameObject* go = tr->game_object;
         if (!go || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;

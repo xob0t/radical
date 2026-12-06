@@ -142,3 +142,7 @@ private:
 };
 
 }  // namespace radical::audio
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(audio::AudioSourceComponent, ClassID::AudioSource);
+}  // namespace radical

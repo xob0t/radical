@@ -215,6 +215,11 @@ private:
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
     std::unordered_map<std::string, bool> missing_;
     std::vector<SerializedFile*> order_;
+    struct ExternalSlot {
+        bool resolved = false;
+        SerializedFile* target = nullptr;
+    };
+    std::unordered_map<const SerializedFile*, std::vector<ExternalSlot>> external_cache_;
     std::unordered_map<const ObjectInfo*, Cached> cache_;
     std::map<std::pair<const void*, const void*>, std::unique_ptr<Program>> programs_;
     std::unordered_map<std::string, std::unique_ptr<IFile>> streams_;

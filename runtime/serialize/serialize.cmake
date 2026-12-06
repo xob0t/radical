@@ -6,6 +6,8 @@
 
 add_library(radical_serialize STATIC
   runtime/serialize/io.cpp
+  runtime/serialize/pooled_fs.cpp
+  runtime/serialize/block_cache.cpp
   runtime/serialize/typetree.cpp
   runtime/serialize/schema.cpp
   runtime/serialize/serialized_file.cpp

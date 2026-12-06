@@ -38,6 +38,14 @@ public:
 // PC, sceIo on the Vita (io_vita.cpp: positioned reads with 64-bit offsets, no stdio buffer).
 IFileSystem& default_file_system();
 
+#ifdef __vita__
+// sceIoOpen for a file outside the loader (io_vita.cpp). A process has few descriptors and the loader's pool keeps
+// some: on EMFILE this gives one of the pool's idle ones back and tries again. With `held`, the descriptor stays open
+// a while (a stream, a container) and comes out of the pool's budget until vita_close(fd, true).
+int vita_open(const char* path, int flags, int mode, bool held);
+int vita_close(int fd, bool held);
+#endif
+
 // A file held in memory (tests, decompressed bundle members).
 class MemoryFile : public IFile {
 public:
