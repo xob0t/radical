@@ -685,15 +685,20 @@ const SubShader* ShaderData::active() const {
 }
 
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
-    auto data = std::make_shared<ShaderData>();
     Value value;
     serialize::WalkResult wr = db.walk(h, value);
     if (!wr.ok) {
         RWARN("shader", "%s path id %lld: %s", h.file->name().c_str(), (long long)h.info->path_id, wr.error.c_str());
-        return data;
+        return std::make_shared<ShaderData>();
     }
     const TypeTree* tree = h.file->layout(*h.info).tree;
-    V root{tree, &value};
+    if (!tree) return std::make_shared<ShaderData>();
+    return load_shader_value(*tree, value);
+}
+
+std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, const serialize::Value& value) {
+    auto data = std::make_shared<ShaderData>();
+    V root{&tree, &value};
     V pf = root["m_ParsedForm"];
     data->name = pf["m_Name"].s();
     data->fallback = pf["m_FallbackName"].s();
@@ -714,7 +719,12 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     V kws = pf["m_KeywordNames"];
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
     V kwflags = pf["m_KeywordFlags"];
-    for (size_t i = 0; i < kwflags.size(); i++) data->keyword_flags.push_back(uint8_t(kwflags.at(i).i()));
+    if (kwflags.v && kwflags.v->kind == Value::Kind::Bytes) {
+        data->keyword_flags.reserve(kwflags.v->s.size());
+        for (unsigned char c : kwflags.v->s) data->keyword_flags.push_back(uint8_t(c));
+    } else {
+        for (size_t i = 0; i < kwflags.size(); i++) data->keyword_flags.push_back(uint8_t(kwflags.at(i).i()));
+    }
 
     int platform_index = -1;
     V platforms = root["platforms"];
