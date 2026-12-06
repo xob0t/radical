@@ -340,10 +340,9 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
     if (!dev) return nullptr;
     const CgProgram* program = find_cg_program(key);
     if (!program) {
-        static std::set<std::string> warned;
-        if (warned.insert(key.shader).second)
-            RWARN("shader", "%s: no Cg program of pass %d for the Vita (built-in or the game's): it draws nothing",
-                  key.shader.c_str(), key.pass);
+        RWARN_ONCE_KEY("shader", key.shader.c_str(),
+                       "%s: no Cg program of pass %d for the Vita (built-in or the game's): it draws nothing",
+                       key.shader.c_str(), key.pass);
         return nullptr;
     }
     return make_cg_program(dev, *program, key, layout);
