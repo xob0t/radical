@@ -190,10 +190,8 @@ public:
     std::vector<Segment> segments;
     Texture2D* fill_texture = nullptr;
     std::vector<Sprite*> sprites;
-    bool has_local_aabb = false;
-    Vector3 aabb_center{0, 0, 0}, aabb_extents{0, 0, 0};
-    Vector3 bounds[2] = {{0, 0, 0}, {0, 0, 0}};  // GetBounds(): one UnityEngine.Bounds (center, extents)
-    bool bounds_handed_out = false;              // GetBounds() was asked for: the controller writes it
+    Vector3 bounds[2] = {{0, 0, 0}, {0, 0, 0}};  // unified local bounds (SetLocalAABB and GetBounds())
+    bool has_bounds = false;                     // true once SetLocalAABB or GetBounds() has been called
     uint32_t shader_user_value = 0;
 
     // SetMeshDataCount / SetMeshChannelInfo: room for the vertices and indices, the channels in `channel_mask`
@@ -275,3 +273,29 @@ void forget_mesh_in_sprites(const Mesh* m);
 void forget_sprite_in_renderers(const Sprite* s);
 
 }  // namespace radical::render
+
+namespace radical {
+inline bool class_is_renderer_base(ClassID id) {
+    switch (id) {
+        case ClassID::SpriteRenderer:
+        case ClassID::MeshRenderer:
+        case ClassID::Renderer:
+        case ClassID::SpriteShapeRenderer:
+        case ClassID::SpriteMask:
+        case ClassID::TilemapRenderer:
+        case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
+        case ClassID::ParticleSystemRenderer:
+            return true;
+        default:
+            return false;
+    }
+}
+RADICAL_OBJECT_CAST_CLASS_ID(render::Sprite, ClassID::Sprite);
+RADICAL_OBJECT_CAST_PRED(render::Renderer, class_is_renderer_base);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteRenderer, ClassID::SpriteRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshFilter, ClassID::MeshFilter);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshRenderer, ClassID::MeshRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteShapeRenderer, ClassID::SpriteShapeRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteMask, ClassID::SpriteMask);
+}  // namespace radical

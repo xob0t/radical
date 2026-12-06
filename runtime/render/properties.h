@@ -8,13 +8,15 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace radical::render {
 
 class Texture;
 
-int32_t property_id(const std::string& name);
+int32_t property_id(std::string_view name);
+int32_t property_id_utf16(const uint16_t* data, int32_t length);
 const std::string& property_name(int32_t id);
 
 struct PropValue {
@@ -29,8 +31,16 @@ struct PropValue {
 // A set of named values: a material's properties, a MaterialPropertyBlock, the globals.
 class PropertySheet {
 public:
-    PropValue* find(int32_t id);
-    const PropValue* find(int32_t id) const;
+    PropValue* find(int32_t id) {
+        for (auto& p : props_)
+            if (p.first == id) return &p.second;
+        return nullptr;
+    }
+    const PropValue* find(int32_t id) const {
+        for (const auto& p : props_)
+            if (p.first == id) return &p.second;
+        return nullptr;
+    }
     PropValue& set(int32_t id, PropValue::Type type);
     void set_float(int32_t id, float v);
     void set_vector(int32_t id, const float v[4]);

@@ -221,7 +221,7 @@ int main() {
         Node sleeping = node("sleeping", root.t);
         sleeping.mb->did_awake = false;
         Node inactive = node("inactive", root.t);
-        inactive.go->active = false;
+        inactive.go->set_active_self(false);
         Node under_inactive = node("under-inactive", inactive.t);
         Node target = node("target", nullptr);
         reset();
@@ -232,7 +232,7 @@ int main() {
         expect(count(inactive.mb, "OnTransformParentChanged") == 0 &&
                    count(under_inactive.mb, "OnTransformParentChanged") == 0,
                "scripts on an inactive child and under it don't");
-        root.go->active = false;
+        root.go->set_active_self(false);
         reset();
         set_parent(ptr(root.t), 0, true);
         expect(g_invoked.empty() && g_messages.empty(), "nothing goes out when the moved root is inactive");
@@ -276,7 +276,7 @@ int main() {
         expect(changed() == 0 && get_alpha(g) == 0.3f, "a disabled group's changes are stored but don't notify");
         set_enabled(g, true);
         expect(changed() == 1, "enabling the group notifies");
-        child.go->active = false;
+        child.go->set_active_self(false);
         set_alpha(g, 0.9f);
         expect(count(root.mb, "OnCanvasGroupChanged") == 1 && count(child.mb, "OnCanvasGroupChanged") == 0,
                "an inactive child doesn't get it");
