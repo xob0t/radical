@@ -859,10 +859,12 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
 
 ParticleSystem::~ParticleSystem() {
     begin_destroy();
+    unlink_cached_renderer();
     forget(this);
 }
 
 void ParticleSystem::on_retire() {
+    unlink_cached_renderer();
     forget(this);
     particles.clear();
     particles.shrink_to_fit();

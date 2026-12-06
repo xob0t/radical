@@ -401,6 +401,8 @@ struct Rand {
     float value() { return float(next() >> 8) * (1.0f / 16777216.0f); }  // [0, 1)
 };
 
+class ParticleSystemRenderer;
+
 class ParticleSystem final : public Component {
 public:
     ParticleSystem();
@@ -441,6 +443,8 @@ public:
     Vector3 emitter_velocity{0, 0, 0};
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
+    mutable ParticleSystemRenderer* cached_renderer = nullptr;
+    void unlink_cached_renderer();
 
     int32_t particle_count() const { return int32_t(particles.size()); }
 };
@@ -448,7 +452,9 @@ public:
 class ParticleSystemRenderer final : public render::Renderer {
 public:
     ParticleSystemRenderer() : render::Renderer(ClassID::ParticleSystemRenderer, DeferRegister{}) { register_object(); }
-    ~ParticleSystemRenderer() override { begin_destroy(); }
+    ~ParticleSystemRenderer() override;
+    void on_retire() override;
+    void unlink_cached_system();
 
     int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
                                    // 3 VerticalBillboard, 4 Mesh (not drawn), 5 None
@@ -526,3 +532,8 @@ Component* clone_component(const Component* src);
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
 
 }  // namespace radical::particles
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystem, ClassID::ParticleSystem);
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystemRenderer, ClassID::ParticleSystemRenderer);
+}  // namespace radical
