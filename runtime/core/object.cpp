@@ -730,11 +730,78 @@ void flush_graveyard() {
 
 size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquire); }
 
+namespace {
+
+bool is_transform_component(const Component* c) {
+    return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform);
+}
+
+void propagate_active_to_children(Transform* node, bool parent_active, bool force) {
+    if (!node) return;
+    for (Transform* ch : node->children) {
+        if (!ch) continue;
+        GameObject* g = ch->game_object;
+        if (!g) {
+            propagate_active_to_children(ch, false, force);
+            continue;
+        }
+        const bool next = parent_active && g->active_self();
+        if (g->active_in_hierarchy() == next && !force) continue;
+        g->refresh_active_in_hierarchy(force);
+    }
+}
+
+}  // namespace
+
+void GameObject::refresh_active_in_hierarchy(bool force_children) {
+    bool v = active_;
+    if (v) {
+        for (Transform* t = transform(); t; t = t->parent) {
+            GameObject* g = t->game_object;
+            if (!g || !g->active_) {
+                v = false;
+                break;
+            }
+        }
+    }
+    const bool changed = (active_in_hierarchy_ != v);
+    active_in_hierarchy_ = v;
+    if (!changed && !force_children) return;
+    Transform* root = transform();
+    if (!root) return;
+    auto walk = [](auto&& self, Transform* node, bool parent_active, bool force) -> void {
+        for (Transform* ch : node->children) {
+            if (!ch) continue;
+            GameObject* g = ch->game_object;
+            if (!g) {
+                self(self, ch, false, force);
+                continue;
+            }
+            const bool nv = parent_active && g->active_;
+            if (g->active_in_hierarchy_ == nv && !force) continue;
+            g->active_in_hierarchy_ = nv;
+            self(self, ch, nv, force);
+        }
+    };
+    walk(walk, root, v, force_children);
+}
+
+void GameObject::set_active_self(bool active) {
+    if (active_ == active) return;
+    active_ = active;
+    refresh_active_in_hierarchy(false);
+}
+
 void Component::unlink_component() {
     if (game_object) {
-        auto& comps = game_object->components;
+        GameObject* old_go = game_object;
+        auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
+        if (is_transform_component(this)) {
+            propagate_active_to_children(static_cast<Transform*>(this), false, false);
+            old_go->refresh_active_in_hierarchy(false);
+        }
     }
 }
 
@@ -751,10 +818,15 @@ void Transform::unlink_transform() {
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
     }
-    for (Transform* child : children) {
+    std::vector<Transform*> detached;
+    detached.swap(children);
+    for (Transform* child : detached) {
         if (child && child->parent == this) child->parent = nullptr;
     }
-    children.clear();
+    if (game_object) game_object->refresh_active_in_hierarchy(false);
+    for (Transform* child : detached) {
+        if (child && child->game_object) child->game_object->refresh_active_in_hierarchy(false);
+    }
 }
 
 void Transform::on_retire() {
@@ -769,10 +841,12 @@ Transform::~Transform() {
 
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
+    Transform* tr = transform();
     for (Component* c : components) {
         if (c && c->game_object == this) c->game_object = nullptr;
     }
     components.clear();
+    if (tr) propagate_active_to_children(tr, false, false);
 }
 
 void GameObject::on_retire() { unlink_game_object(); }
@@ -851,12 +925,17 @@ Transform* GameObject::transform() const {
 
 void GameObject::add_component(Component* c) {
     if (!c || c->game_object == this) return;
-    if (c->game_object) {
-        auto& old = c->game_object->components;
+    GameObject* old_go = c->game_object;
+    if (old_go) {
+        auto& old = old_go->components;
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
     components.push_back(c);
+    if (is_transform_component(c)) {
+        if (old_go) old_go->refresh_active_in_hierarchy(false);
+        refresh_active_in_hierarchy(true);
+    }
 }
 
 static Vector3 transform_point_from(const Transform* start, Vector3 p) {
@@ -1000,6 +1079,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         const Vector3 lz = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_z) : world_z);
         local_scale = {lx.x, ly.y, lz.z};
     }
+    if (game_object) game_object->refresh_active_in_hierarchy(false);
 }
 
 bool Transform::is_child_of(const Transform* ancestor) const {
