@@ -1552,7 +1552,14 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
 
 // --- device ----------------------------------------------------------------------------------
 
+namespace {
+gfx::Device* g_test_device = nullptr;
+}
+
+void set_device_for_test(gfx::Device* dev) { g_test_device = dev; }
+
 gfx::Device* device() {
+    if (g_test_device) return g_test_device;
     static bool sized = false;
     if (!sized) {
         sized = true;

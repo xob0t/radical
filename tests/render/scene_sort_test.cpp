@@ -1192,6 +1192,101 @@ int main() {
             retire_object(big_a);
         }
 
+        // Animated tile starting on a 4-vertex strip mesh (0,1,2,2,1,3) rebuilds IB when switching to a standard quad
+        // (0,1,2,0,2,3) so the full quad renders cleanly instead of a bowtie.
+        {
+            SceneScope sc;
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->local_position = {0.0f, 0.0f, 5.0f};
+            auto* tm = new render::Tilemap();
+            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+            tm->matrices.push_back(render::Matrix4::identity());
+            tm->colors.push_back(kRed);
+            render::Sprite* strip_a = make_unit_tile_sprite(render::white_texture(), 10.0f, 10.0f);
+            strip_a->positions = {{-5, -5, 0}, {-5, 5, 0}, {5, -5, 0}, {5, 5, 0}};
+            strip_a->indices = {0, 1, 2, 2, 1, 3};
+            strip_a->recompute_bounds();
+            render::Sprite* quad_a = make_unit_tile_sprite(render::white_texture(), 10.0f, 10.0f);
+            render::Tilemap::CellData cd;
+            cd.sprite = strip_a;
+            cd.color = kRed;
+            cd.animated = true;
+            cd.anim.sprites = {strip_a, quad_a};
+            cd.anim.speed = 1.0f;
+            tm->set_cell({0, 0, 0}, nullptr, cd);
+            go->add_component(tm);
+            auto* tr = new render::TilemapRenderer();
+            tr->mode = 0;
+            tr->set_shared_material(0, mat_trans);
+            go->add_component(tr);
+            go->set_active_self(true);
+            sc.track(go);
+
+            player::state.time = 0.0;
+            render::render_camera_scene(cam);
+            const uint64_t bufs_after_first = gfx::counters().buffers_created;
+            player::state.time = 1.0;
+            render::render_camera_scene(cam);
+            uint8_t top[4] = {}, bot[4] = {};
+            const bool ok = read_rt_px(rt, 16, 32, left) && read_rt_px(rt, 48, 32, right) &&
+                            read_rt_px(rt, 32, 16, top) && read_rt_px(rt, 32, 48, bot);
+            expect(ok && is_red(left) && is_red(right) && is_red(top) && is_red(bot) &&
+                       gfx::counters().buffers_created > bufs_after_first,
+                   "Tilemap animated strip->quad: rebuilds IB and renders full quad without bowtie");
+            player::state.time = 0.0;
+            retire_object(strip_a);
+            retire_object(quad_a);
+        }
+
+        // Bucketed chunk with an animated tile that grows past cell bounds rebuilds unbucketed so cell order holds.
+        {
+            SceneScope sc;
+            auto* go = new GameObject();
+            auto* t = new Transform();
+            go->add_component(t);
+            t->local_position = {-1.0f, 0.0f, 5.0f};
+            auto* tm = new render::Tilemap();
+            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+            tm->matrices.push_back(render::Matrix4::identity());
+            tm->colors.push_back(kRed);
+            tm->colors.push_back(kGreen);
+            tm->colors.push_back(kBlue);
+            tm->sprites.push_back(tile_a);
+            tm->sprites.push_back(tile_b);
+            render::Tilemap::CellData cd;
+            cd.sprite = tile_a;
+            cd.color = kBlue;
+            cd.animated = true;
+            cd.anim.sprites = {tile_a, wide_a};  // frame 0: 1x1 (no overlap), frame 1: 3x3 (overlaps cell (1,0))
+            cd.anim.speed = 1.0f;
+            auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;  // tex A, red (first)
+            auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 1; c1.matrix = 0;  // tex B, green (second)
+            tm->set_cell({2, 0, 0}, nullptr, cd);                                      // tex A, blue (third, on top!)
+            go->add_component(tm);
+            auto* tr = new render::TilemapRenderer();
+            tr->mode = 0;
+            tr->set_shared_material(0, mat_trans);
+            go->add_component(tr);
+            go->set_active_self(true);
+            sc.track(go);
+
+            player::state.time = 0.0;
+            const uint64_t draws0 = gfx::counters().draws;
+            render::render_camera_scene(cam);
+            expect(gfx::counters().draws - draws0 == 2,
+                   "Tilemap bucketed animated growth: starts bucketed (2 draws)");
+
+            player::state.time = 1.0;  // cell (2,0) grows to 3x3, overlapping cell (1,0) at camera center
+            const uint64_t draws1 = gfx::counters().draws;
+            render::render_camera_scene(cam);
+            const bool ok = read_rt_px(rt, 32, 32, px);  // center = cell (1,0); if still bucketed, tex B green would draw AFTER tex A blue!
+            expect(ok && is_blue(px) && gfx::counters().draws - draws1 == 3,
+                   "Tilemap bucketed animated growth: rebuilds unbucketed (3 draws) so cell (2,0) blue draws over (1,0) green");
+            player::state.time = 0.0;
+        }
+
         retire_object(tile_a);
         retire_object(tile_b);
         retire_object(wide_a);

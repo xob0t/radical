@@ -1302,7 +1302,7 @@ bool GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
 
 bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_t size) {
     auto* b = static_cast<GxmBuffer*>(buf);
-    if (!b || !size || offset >= b->size || size > b->size - offset) return false;
+    if (!b || !data || !size || offset >= b->size || size > b->size - offset) return false;
     if (b->usage == BufferUsage::Dynamic && offset == 0 && b->last_use && !fence_done(b->last_use)) {
         // Starting over while draws in flight still read the old contents: new memory.
         Allocation fresh = alloc(1, b->size, 16, false, AllocKind::Buffer);

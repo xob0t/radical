@@ -14,6 +14,8 @@ namespace radical::render {
 
 // The device, with the window sized to the player's screen. Null if there is no GPU.
 gfx::Device* device();
+// Test-only override for render::device(); pass nullptr to restore gfx::device().
+void set_device_for_test(gfx::Device* dev);
 
 // --- frame and cameras -------------------------------------------------------------------
 
