@@ -799,6 +799,130 @@ void test_bus_dynamics() {
         check(std::fabs((ducked_db - unducked_db) - (-9.76f)) < 0.25f,
               "sidechain bus 20 ducks consumer bus 5 by ~-9.76 dB (got %+.2f dB)", double(ducked_db - unducked_db));
     }
+
+    // 4. Fast-attack compressor transient accuracy against fmodstudio.dll (DC step -60 -> -6 dB, thresh -20, ratio 4).
+    {
+        const float a_low = 0.001f;                        // -60 dBFS
+        const float a_high = std::pow(10.0f, -6.0f / 20.0f);  // -6 dBFS
+        const int onset = 2048;
+        std::vector<int16_t> step_pcm((onset + 1024) * 2);
+        for (int i = 0; i < onset + 1024; i++) {
+            const float v = i < onset ? a_low : a_high;
+            const int16_t s = int16_t(std::lround(v * 32767.0f));
+            step_pcm[2 * i] = s;
+            step_pcm[2 * i + 1] = s;
+        }
+        auto step_clip = ClipAudio::from_pcm16("comp_step", std::move(step_pcm), 2, kRate);
+        const float high_in_db = 20.0f * std::log10(float(std::lround(a_high * 32767.0f)) / 32768.0f);
+
+        // 0.1 ms attack (FMOD: +0=-7.93, +1=-10.24, +4=-12.29, +8=-12.68, +31=-12.73 dB).
+        {
+            Rig rig(kRate);
+            rig.mixer.set_bus(3, 0, 1.0f, 1.0f);
+            Mixer::BusEffect fx;
+            fx.kind = Mixer::BusEffect::Kind::Compressor;
+            fx.threshold_db = -20.0f;
+            fx.ratio = 4.0f;
+            fx.attack_ms = 0.1f;
+            fx.release_ms = 100.0f;
+            fx.makeup_db = 0.0f;
+            fx.linked = true;
+            rig.mixer.add_bus_effect(3, fx);
+            Source s;
+            s.clip = step_clip;
+            rig.mixer.set_source_bus(s, 3, 1.0f);
+            rig.mixer.play(s);
+            rig.run(onset + 1024);
+            auto gr_at = [&](int off) {
+                return 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(onset + off)))) - high_in_db;
+            };
+            check(gr_at(0) <= -6.0f && gr_at(0) >= -8.5f,
+                  "comp 0.1 ms attack at +0 samples clamps transient near FMOD -7.93 dB (got %+.2f dB)", double(gr_at(0)));
+            check(std::fabs(gr_at(4) - (-12.29f)) < 0.5f,
+                  "comp 0.1 ms attack at +4 samples matches FMOD -12.29 dB (got %+.2f dB)", double(gr_at(4)));
+            check(std::fabs(gr_at(8) - (-12.68f)) < 0.25f,
+                  "comp 0.1 ms attack at +8 samples matches FMOD -12.68 dB (got %+.2f dB)", double(gr_at(8)));
+            check(std::fabs(gr_at(31) - (-12.73f)) < 0.25f,
+                  "comp 0.1 ms attack at +31 samples matches FMOD -12.73 dB (got %+.2f dB)", double(gr_at(31)));
+        }
+
+        // 1.0 ms attack (FMOD: +0=0.00, +4=-3.03, +8=-6.00, +16=-8.92, +31=-11.12, +48=-12.14, +64=-12.49 dB).
+        {
+            Rig rig(kRate);
+            rig.mixer.set_bus(4, 0, 1.0f, 1.0f);
+            Mixer::BusEffect fx;
+            fx.kind = Mixer::BusEffect::Kind::Compressor;
+            fx.threshold_db = -20.0f;
+            fx.ratio = 4.0f;
+            fx.attack_ms = 1.0f;
+            fx.release_ms = 100.0f;
+            fx.makeup_db = 0.0f;
+            fx.linked = true;
+            rig.mixer.add_bus_effect(4, fx);
+            Source s;
+            s.clip = step_clip;
+            rig.mixer.set_source_bus(s, 4, 1.0f);
+            rig.mixer.play(s);
+            rig.run(onset + 1024);
+            auto gr_at = [&](int off) {
+                return 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(onset + off)))) - high_in_db;
+            };
+            check(std::fabs(gr_at(0)) < 0.1f, "comp 1.0 ms attack at +0 samples is ~0 dB (got %+.2f dB)", double(gr_at(0)));
+            check(std::fabs(gr_at(4) - (-3.03f)) < 0.5f,
+                  "comp 1.0 ms attack at +4 samples matches FMOD -3.03 dB (got %+.2f dB)", double(gr_at(4)));
+            check(std::fabs(gr_at(8) - (-6.00f)) < 0.3f,
+                  "comp 1.0 ms attack at +8 samples matches FMOD -6.00 dB (got %+.2f dB)", double(gr_at(8)));
+            check(std::fabs(gr_at(16) - (-8.92f)) < 0.3f,
+                  "comp 1.0 ms attack at +16 samples matches FMOD -8.92 dB (got %+.2f dB)", double(gr_at(16)));
+            check(std::fabs(gr_at(31) - (-11.12f)) < 0.3f,
+                  "comp 1.0 ms attack at +31 samples matches FMOD -11.12 dB (got %+.2f dB)", double(gr_at(31)));
+            check(std::fabs(gr_at(48) - (-12.14f)) < 0.3f,
+                  "comp 1.0 ms attack at +48 samples matches FMOD -12.14 dB (got %+.2f dB)", double(gr_at(48)));
+            check(std::fabs(gr_at(64) - (-12.49f)) < 0.3f,
+                  "comp 1.0 ms attack at +64 samples matches FMOD -12.49 dB (got %+.2f dB)", double(gr_at(64)));
+        }
+    }
+
+    // 5. clear_bus_effects(reset_state=false) preserves compressor envelope; reset_state=true snaps gains on reuse.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(6, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Compressor;
+        fx.threshold_db = -20.0f;
+        fx.ratio = 4.0f;
+        fx.attack_ms = 50.0f;   // slow attack so a state reset would visibly pop back toward 0 dB GR
+        fx.release_ms = 200.0f;
+        fx.makeup_db = 0.0f;
+        fx.linked = true;
+        rig.mixer.add_bus_effect(6, fx);
+        const float a = std::pow(10.0f, -10.0f / 20.0f);
+        Source s;
+        s.clip = dc_clip("state_dc", 16384, a, a);
+        rig.mixer.set_source_bus(s, 6, 1.0f);
+        rig.mixer.play(s);
+        rig.run(8192);
+        const float before_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(8191))));
+
+        // Re-add with reset_state=false: envelope must stay compressed on the very next sample.
+        rig.mixer.clear_bus_effects(6, false);
+        rig.mixer.add_bus_effect(6, fx);
+        rig.run(1024);
+        const float after_keep_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(8192))));
+        check(std::fabs(after_keep_db - before_db) < 0.25f,
+              "clear_bus_effects(reset_state=false) preserves envelope across re-add (before %+.2f, after %+.2f dB)",
+              double(before_db), double(after_keep_db));
+
+        // Reuse bus 6 with reset_state=true and new gain=0.25, post_gain=0.5: must snap on sample 0 without ramping.
+        rig.mixer.clear_bus_effects(6, true);
+        rig.mixer.set_bus(6, 0, 0.25f, 0.5f);
+        rig.run(1024);
+        const float reused_sample0 = std::fabs(rig.l(8192 + 1024));
+        const float expected_snap = a * 0.25f * 0.5f;
+        check(std::fabs(reused_sample0 - expected_snap) < 0.002f,
+              "clear_bus_effects(reset_state=true) snaps bus gains on reuse (sample0=%.5f, want %.5f)",
+              double(reused_sample0), double(expected_snap));
+    }
 }
 
 void test_device_loss_fallback() {

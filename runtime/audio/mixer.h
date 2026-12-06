@@ -484,6 +484,7 @@ private:
     int configured_bus_count_ = 0;
     bool bus_order_dirty_ = false;
     bool bus_has_audio_[kMaxBuses] = {};
+    std::atomic<uint64_t> bus_cycle_mask_{0};
     float master_ = 1, master_target_ = 1;
     float limiter_attenuation_ = 0.0f;
     float limiter_release_coeff_ = 0.0f;
