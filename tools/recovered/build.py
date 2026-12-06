@@ -961,6 +961,9 @@ def check_chain(p, a, stage):
                         raise Refused(f"{s}: built with different --dn2cpp-trim-reflection; run from il2cpp on")
                     if bool(rec.get("dn2cpp_no_root_all", False)) != bool(getattr(a, "dn2cpp_no_root_all", False)):
                         raise Refused(f"{s}: built with different --dn2cpp-no-root-all; run from il2cpp on")
+                    want_ui = bool(getattr(a, "dn2cpp_keep_ui_toolkit", False)) or bool(getattr(p.pack, "keep_ui_toolkit", False))
+                    if bool(rec.get("dn2cpp_keep_ui_toolkit", False)) != want_ui:
+                        raise Refused(f"{s}: built with different --dn2cpp-keep-ui-toolkit / pack.keep_ui_toolkit; run from il2cpp on")
                 check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
             rec_tc = rec.get("toolchain") or {}
             expected_tc = set(stage_toolchain(p, s))
@@ -1494,6 +1497,22 @@ def persistent_calls_list(p):
     return {"path": out.as_posix(), "sha256": sha256(out), "targets": len(targets)}
 
 
+def _explicit_keep_ui_toolkit(p, a):
+    return bool(getattr(a, "dn2cpp_keep_ui_toolkit", False)) or bool(getattr(p.pack, "keep_ui_toolkit", False))
+
+
+def _data_ui_toolkit_hit(p):
+    """First UIElements MonoScript (type_name, assembly) in the game's serialized data, or None."""
+    game = p.game
+    if not game or p.pack is None or p.pack.data is None:
+        return None
+    data = Path(game) / p.pack.data
+    if not data.is_dir():
+        return None
+    import persistent_calls
+    return persistent_calls.uses_ui_toolkit(data)
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1531,6 +1550,16 @@ def dn2cpp_transpile(p, a):
         cmd += ["--trim-reflection"]
     if getattr(a, "dn2cpp_no_root_all", False):
         cmd += ["--no-root-all"]
+    keep_ui = _explicit_keep_ui_toolkit(p, a)
+    p.dn2cpp_ui_toolkit_from_data = None
+    if not keep_ui:
+        hit = _data_ui_toolkit_hit(p)
+        if hit is not None:
+            keep_ui = True
+            p.dn2cpp_ui_toolkit_from_data = f"{hit[0]} ({hit[1]})"
+            log(f"  ui toolkit: kept because game data references MonoScript {p.dn2cpp_ui_toolkit_from_data}")
+    if keep_ui:
+        cmd += ["--keep-ui-toolkit"]
     for ref in refs:
         cmd += ["-r", ref]
     for name in pack_names:
@@ -1595,6 +1624,10 @@ def dn2cpp_convert_vita(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if _explicit_keep_ui_toolkit(p, a):
+        extra["dn2cpp_keep_ui_toolkit"] = True
+    if getattr(p, "dn2cpp_ui_toolkit_from_data", None):
+        extra["dn2cpp_ui_toolkit_from_data"] = p.dn2cpp_ui_toolkit_from_data
     if getattr(p, "dn2cpp_source", None):
         extra["dn2cpp_source"] = p.dn2cpp_source  # readable: {"pinned": false} marks a RADICAL_DN2CPP_UNPINNED build
     write_record(p, a, "il2cpp", after, cpp, extra=extra or None)
@@ -1851,6 +1884,10 @@ def dn2cpp_build_pc(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if _explicit_keep_ui_toolkit(p, a):
+        extra["dn2cpp_keep_ui_toolkit"] = True
+    if getattr(p, "dn2cpp_ui_toolkit_from_data", None):
+        extra["dn2cpp_ui_toolkit_from_data"] = p.dn2cpp_ui_toolkit_from_data
     if getattr(p, "dn2cpp_source", None):
         extra["dn2cpp_source"] = p.dn2cpp_source  # readable: {"pinned": false} marks a RADICAL_DN2CPP_UNPINNED build
     write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra or None)
@@ -2311,6 +2348,8 @@ def parser():
                     help="dn2cpp: pass --trim-reflection to strip reflection tables on unreflected types")
     ap.add_argument("--dn2cpp-no-root-all", action="store_true",
                     help="dn2cpp: pass --no-root-all so only Unity lifecycle/serializable/preserve-list roots are kept")
+    ap.add_argument("--dn2cpp-keep-ui-toolkit", action="store_true",
+                    help="dn2cpp: pass --keep-ui-toolkit to keep UnityEngine.UIElements interop even when no assembly or data MonoScript references it")
     ap.add_argument("--dn2cpp-opt", default=None,
                     help="x64 dn2cpp: optimization flags for the generated code (default: RADICAL_DN2CPP_OPT, else "
                          f"{DN2CPP_PC_OPT_DEFAULT}); the PS Vita's are --vita-opt")

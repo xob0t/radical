@@ -588,9 +588,9 @@ void test_material_property_block() {
     {
         auto* nb1 = reinterpret_cast<render::MaterialPropertyBlock*>(b1);
         auto* nb2 = reinterpret_cast<render::MaterialPropertyBlock*>(b2);
-        expect(nb1 && nb1->props.find(kMainTex) && nb1->props.find(kMainTex)->texture == nullptr,
+        expect(nb1 && nb1->props.find(kMainTex) && nb1->props.find(kMainTex)->texture() == nullptr,
                "native b1 property sheet nulled doomed Texture2D pointer");
-        expect(nb2 && nb2->props.find(kMaskTex) && nb2->props.find(kMaskTex)->texture == nullptr,
+        expect(nb2 && nb2->props.find(kMaskTex) && nb2->props.find(kMaskTex)->texture() == nullptr,
                "native b2 property sheet nulled doomed RenderTexture pointer");
 
         std::vector<render::Texture*> visited;

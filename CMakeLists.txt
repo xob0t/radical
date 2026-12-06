@@ -266,6 +266,8 @@ if(WIN32)
   radical_add_test(layers_active SOURCES tests/core/layers_active_test.cpp RUNTIME BUILD_DIR)
   # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
   radical_add_test(box_collider SOURCES tests/core/box_collider_test.cpp RUNTIME BUILD_DIR)
+  # PlayerPrefs.DeleteKey and PlayerPrefs.DeleteAll icalls and persistence.
+  radical_add_test(prefs_delete SOURCES tests/core/prefs_delete_test.cpp RUNTIME BUILD_DIR)
   # PlayerPrefs escaping/persistence, AnimationCurve Hermite/WrapMode/BlittableArrayWrapper and MaterialPropertyBlock texture safety.
   radical_add_test(prefs_and_curve SOURCES tests/core/prefs_and_curve_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
@@ -298,6 +300,8 @@ if(WIN32)
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
+  # Legacy Input manager: axis smoothing/snap/deadzone, key transitions, input-script parsing and touch-to-mouse.
+  radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
   radical_add_test(deep_transform SOURCES tests/render/deep_transform_test.cpp RUNTIME BUILD_DIR)
   # Transform.LookAt (bindings/core.cpp).

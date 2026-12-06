@@ -58,70 +58,67 @@ typedef void* Il2CppGCHandle;
 
 struct RadicalTypeDesc {
     const Dn2CppTypeInfo* ti;
-    int32_t type_enum;    // ECMA-335 Il2CppTypeEnum (0x01..0x1e)
-    bool byref;
     const char* full_name;
     const RadicalTypeDesc* element_type;  // non-null for SZArray (0x1d), MDArray (0x14), Pointer (0x0f)
+    uint8_t type_enum;                    // ECMA-335 Il2CppTypeEnum (0x01..0x1e)
     uint8_t array_rank;                   // 1 for SZArray, rank for MDArray, 0 otherwise
+    bool byref;
 };
 
-constexpr size_t kRadicalInvalidFieldOffset = static_cast<size_t>(-1);
+constexpr uint32_t kRadicalInvalidFieldOffset = 0xffffffffu;
 
 struct RadicalFieldDesc {
     const char* name;
     const RadicalTypeDesc* type;
-    const Dn2CppTypeInfo* parent_ti;
-    size_t offset;               // instance: byte offset (boxed offset for value types); kRadicalInvalidFieldOffset if unavailable/static
-    int32_t flags;               // ECMA-335 FieldAttributes
     void* (*static_addr_fn)();   // non-null for static/thread-static fields with emitted storage
     const Dn2CppTypeInfo* const* custom_attrs;
-    uint32_t custom_attr_count;
+    uint32_t offset;             // instance: byte offset (boxed offset for value types); kRadicalInvalidFieldOffset if unavailable/static
+    uint16_t flags;              // ECMA-335 FieldAttributes
+    uint16_t custom_attr_count;
 };
 
 struct RadicalMethodDesc {
     const char* name;
-    const Dn2CppTypeInfo* declaring_ti;
     const RadicalTypeDesc* return_type;
     const RadicalTypeDesc* const* param_types;
-    uint32_t param_count;
-    uint32_t flags;       // ECMA-335 MethodAttributes
-    uint32_t iflags;      // ECMA-335 MethodImplAttributes
-    bool is_instance;
-    void* fn_ptr;
-    void* invoker;        // dn2cpp invoker thunk
-    const Dn2CppTypeInfo* return_ti;
-    const Dn2CppTypeInfo* const* param_tis;
+    void* invoker;               // dn2cpp invoker thunk
+    uint16_t param_count;
+    uint16_t flags;              // ECMA-335 MethodAttributes
+    uint16_t iflags;             // ECMA-335 MethodImplAttributes
+    uint8_t is_instance;
 };
 
 struct RadicalClassDesc {
     const Dn2CppTypeInfo* ti;
-    const char* assembly_name;   // e.g. "Assembly-CSharp"
-    const char* image_name;      // e.g. "Assembly-CSharp.dll"
     const char* namespaze;
     const char* name;
     const char* full_name;       // IL2CPP-style full name ('/' for nested)
-    const char* clr_full_name;   // CLR/MS-NRBF full name ('+' for nested, [[...]] for closed generics)
+    const char* clr_full_name;   // CLR/MS-NRBF full name when distinct from full_name, else nullptr
     const Dn2CppTypeInfo* parent_ti;
     const Dn2CppTypeInfo* declaring_ti;
-    const Dn2CppTypeInfo* element_ti;
     const RadicalTypeDesc* byval_type;
     const RadicalTypeDesc* enum_basetype;
+    const RadicalFieldDesc* fields;
+    const RadicalMethodDesc* methods;
+    void (*cctor_ensure)();
     int32_t instance_size;
     int32_t value_size;
-    uint32_t value_align;
-    int32_t array_element_size;
     uint32_t il_flags;           // ECMA-335 TypeAttributes
+    uint32_t field_count;
+    uint32_t method_count;
+    uint16_t value_align;
+    uint16_t assembly_index;     // index into RadicalModuleRegistration::assemblies
     bool is_valuetype;
     bool is_enum;
     bool is_abstract;
     bool is_generic;
-    uint8_t rank;
-    const RadicalFieldDesc* fields;
-    uint32_t field_count;
-    const RadicalMethodDesc* methods;
-    uint32_t method_count;
-    void (*cctor_ensure)();
 };
+
+static_assert(sizeof(void*) == 4 || sizeof(void*) == 8, "Unexpected pointer width");
+static_assert(sizeof(RadicalTypeDesc) == (sizeof(void*) == 4 ? 16u : 32u));
+static_assert(sizeof(RadicalFieldDesc) == (sizeof(void*) == 4 ? 24u : 40u));
+static_assert(sizeof(RadicalMethodDesc) == (sizeof(void*) == 4 ? 24u : 40u));
+static_assert(sizeof(RadicalClassDesc) == (sizeof(void*) == 4 ? 76u : 128u));
 
 struct RadicalAssemblyDesc {
     const char* assembly_name;   // e.g. "Assembly-CSharp"
