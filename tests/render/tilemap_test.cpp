@@ -727,6 +727,42 @@ void test_gpu_cache_and_patch_invariants() {
     set_device_for_test(nullptr);
 }
 
+void test_cell_index_stress() {
+    Tilemap::CellIndex idx;
+    idx.reserve(1000);
+    const size_t cap_after_reserve = idx.slots.size();
+    expect(cap_after_reserve >= 1024 && (cap_after_reserve & (cap_after_reserve - 1)) == 0,
+           "CellIndex reserve picks power-of-two capacity");
+    for (int32_t i = 0; i < 1000; i++) {
+        idx.insert_or_assign(Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2}), uint32_t(i));
+    }
+    expect(idx.slots.size() == cap_after_reserve, "CellIndex reserve avoids rehash up to reserved count");
+    expect(idx.size() == 1000, "CellIndex size matches inserted count");
+    for (int32_t i = 0; i < 1000; i++) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        expect(idx.find(k) == uint32_t(i), "CellIndex finds every inserted cell");
+    }
+    // Overwrite existing keys without growing size.
+    for (int32_t i = 0; i < 1000; i += 2) {
+        idx.insert_or_assign(Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2}), uint32_t(i + 5000));
+    }
+    expect(idx.size() == 1000, "CellIndex overwrite keeps size");
+    // Backward-shift erase of half the keys must preserve probe chains for every surviving key.
+    for (int32_t i = 0; i < 1000; i += 2) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        expect(idx.erase(k), "CellIndex erase returns true for present key");
+        expect(!idx.erase(k), "CellIndex erase returns false when already erased");
+    }
+    expect(idx.size() == 500, "CellIndex size after half erased");
+    for (int32_t i = 0; i < 1000; i++) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        const uint32_t want = (i % 2 == 0) ? Tilemap::kNone : uint32_t(i);
+        expect(idx.find(k) == want, "CellIndex surviving keys intact after backward-shift erase");
+    }
+    idx.clear();
+    expect(idx.empty() && idx.find(Tilemap::key({1 - 500, 7 - 56, -1})) == Tilemap::kNone, "CellIndex clear empties table");
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +774,7 @@ int main() {
     test_grid_changes_rebuild();
     test_individual_order();
     test_gpu_cache_and_patch_invariants();
+    test_cell_index_stress();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
