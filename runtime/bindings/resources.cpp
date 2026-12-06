@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "assets/asset_objects.h"
@@ -41,36 +42,87 @@ Il2CppClass* class_of_object(Object* o) {
     return k;
 }
 
-// The class ids that can have objects whose managed class is k or derives from it. An object's managed class is
-// its class id's engine class or derives from it, so a class id whose engine class neither derives from k nor is a
-// base of it has none; scripts (MonoBehaviour: behaviours and ScriptableObjects) and placeholders (their own
-// serialized class) can be anything. Saves looking at every live object.
-std::vector<ClassID> class_ids_for_type(Il2CppClass* k) {
-    std::vector<ClassID> ids;
-    if (!k) return ids;
-    for (ClassID id : live_class_ids()) {
-        if (id != ClassID::MonoBehaviour && id != ClassID::Placeholder) {
-            Il2CppClass* e = assets::engine_class(int32_t(id));
-            if (!managed::is_subclass(e, k) && !managed::is_subclass(k, e)) continue;
+// Generation-cached index of MonoBehaviour / Placeholder objects grouped by Il2CppClass*, so FindObjectsByType
+// checks managed::is_subclass once per distinct class (~100) instead of once per object (tens of thousands).
+struct ClassGroupCache {
+    ClassID class_id;
+    std::mutex mutex;
+    uint64_t generation = ~uint64_t(0);
+    std::unordered_map<Il2CppClass*, std::vector<Object*>> by_class;
+    std::vector<Object*> untyped;
+
+    explicit ClassGroupCache(ClassID id) : class_id(id) {}
+
+    void collect(Il2CppClass* k, std::vector<Object*>& out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t gen = class_generation(class_id);
+        if (generation != gen) {
+            by_class.clear();
+            untyped.clear();
+            const ObjectSnapshot snap = objects_of_class_raw(class_id);
+            for (Object* o : snap) {
+                Il2CppClass* c = o->managed_class.load(std::memory_order_acquire);
+                if (c) by_class[c].push_back(o);
+                else untyped.push_back(o);
+            }
+            generation = gen;
         }
-        ids.push_back(id);
+        for (const auto& [cls, objs] : by_class) {
+            if (!managed::is_subclass(cls, k)) continue;
+            for (Object* o : objs)
+                if (!o->is_destroyed()) out.push_back(o);
+        }
+        for (Object* o : untyped) {
+            if (o->is_destroyed()) continue;
+            if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
+        }
     }
-    return ids;
+};
+
+ClassGroupCache& mono_behaviour_cache() {
+    static ClassGroupCache cache(ClassID::MonoBehaviour);
+    return cache;
 }
 
-// The objects in snap (objects_of_classes(class_ids_for_type(k))) whose managed class is k or derives from it, in
-// all_objects()' order (by slot).
-std::vector<Object*> objects_of_type(const ObjectSnapshot& snap, Il2CppClass* k) {
+ClassGroupCache& placeholder_cache() {
+    static ClassGroupCache cache(ClassID::Placeholder);
+    return cache;
+}
+
+// All live objects whose managed class is k or derives from it, in all_objects()' order (by slot).
+std::vector<Object*> find_objects_of_type(Il2CppClass* k) {
     std::vector<Object*> out;
-    Il2CppClass* last = nullptr;
-    bool last_matches = false;
-    for (Object* o : snap) {
-        Il2CppClass* c = class_of_object(o);
-        if (c != last) {
-            last = c;
-            last_matches = managed::is_subclass(c, k);
+    if (!k) return out;
+    std::vector<ClassID> other_ids;
+    bool need_mb = false;
+    bool need_ph = false;
+    for (ClassID id : live_class_ids()) {
+        if (id == ClassID::MonoBehaviour) {
+            need_mb = true;
+            continue;
         }
-        if (last_matches) out.push_back(o);
+        if (id == ClassID::Placeholder) {
+            need_ph = true;
+            continue;
+        }
+        Il2CppClass* e = assets::engine_class(int32_t(id));
+        if (!managed::is_subclass(e, k) && !managed::is_subclass(k, e)) continue;
+        other_ids.push_back(id);
+    }
+    if (need_mb) mono_behaviour_cache().collect(k, out);
+    if (need_ph) placeholder_cache().collect(k, out);
+    if (!other_ids.empty()) {
+        const ObjectSnapshot snap = objects_of_classes(other_ids);
+        Il2CppClass* last = nullptr;
+        bool last_matches = false;
+        for (Object* o : snap) {
+            Il2CppClass* c = class_of_object(o);
+            if (c != last) {
+                last = c;
+                last_matches = managed::is_subclass(c, k);
+            }
+            if (last_matches) out.push_back(o);
+        }
     }
     std::sort(out.begin(), out.end(), [](const Object* a, const Object* b) { return a->slot < b->slot; });
     return out;
@@ -180,8 +232,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
               resources_find_objects_of_type_all, (Il2CppReflectionType* type)) {
     Il2CppClass* k = class_of(type);
-    const ObjectSnapshot snap = objects_of_classes(class_ids_for_type(k));
-    return object_array(objects_of_type(snap, k), k);
+    return object_array(find_objects_of_type(k), k);
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.IntPtr)", void, resources_unload_asset,
@@ -245,8 +296,7 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsByType(System.Type,UnityEngine.Fin
               (Il2CppReflectionType* type, int32_t find_inactive, int32_t sort_mode)) {
     // FindObjectsInactive: 0 Exclude, 1 Include. FindObjectsSortMode: 0 None, 1 InstanceID.
     Il2CppClass* k = class_of(type);
-    const ObjectSnapshot snap = objects_of_classes(class_ids_for_type(k));
-    std::vector<Object*> out = objects_of_type(snap, k);
+    std::vector<Object*> out = find_objects_of_type(k);
     out.erase(std::remove_if(out.begin(), out.end(),
                              [&](Object* o) { return !is_scene_object(o) || (find_inactive == 0 && !active_for_find(o)); }),
               out.end());
