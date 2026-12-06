@@ -63,6 +63,7 @@ struct Messages {
     const MethodInfo* fixed_update = nullptr;
     const MethodInfo* update = nullptr;
     const MethodInfo* late_update = nullptr;
+    const MethodInfo* on_pre_cull = nullptr;
     const MethodInfo* on_pre_render = nullptr;
     const MethodInfo* on_render_object = nullptr;
     const MethodInfo* on_post_render = nullptr;
@@ -105,6 +106,7 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.fixed_update = find_message(klass, "FixedUpdate", 0);
     m.update = find_message(klass, "Update", 0);
     m.late_update = find_message(klass, "LateUpdate", 0);
+    m.on_pre_cull = find_message(klass, "OnPreCull", 0);
     m.on_pre_render = find_message(klass, "OnPreRender", 0);
     m.on_render_object = find_message(klass, "OnRenderObject", 0);
     m.on_post_render = find_message(klass, "OnPostRender", 0);
@@ -120,7 +122,8 @@ const Messages& messages_of(Il2CppClass* klass) {
     const std::pair<const char*, const MethodInfo*> all[] = {
         {"Awake", m.awake}, {"OnEnable", m.on_enable}, {"OnDisable", m.on_disable}, {"OnDestroy", m.on_destroy},
         {"Start", m.start}, {"FixedUpdate", m.fixed_update}, {"Update", m.update}, {"LateUpdate", m.late_update},
-        {"OnPreRender", m.on_pre_render}, {"OnRenderObject", m.on_render_object}, {"OnPostRender", m.on_post_render},
+        {"OnPreCull", m.on_pre_cull}, {"OnPreRender", m.on_pre_render}, {"OnRenderObject", m.on_render_object},
+        {"OnPostRender", m.on_post_render},
         {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
         {"OnApplicationPause", m.on_application_pause}};
     for (auto& p : all)
@@ -1651,7 +1654,7 @@ void send_all(const MethodInfo* Messages::*which, const char* message, const std
 void render_cameras(const std::string& where) {
     // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
     // first, then the rest, each group by depth. Per camera it calls back here for Unity's
-    // messages, in Unity's order: OnPreRender, (scene), OnRenderObject on every script,
+    // messages, in Unity's order: OnPreCull, OnPreRender, (scene), OnRenderObject on every script,
     // OnPostRender, then the OnRenderImage chain; camera messages go to scripts on the camera's
     // GameObject.
     std::vector<Camera*> cams;
@@ -1677,8 +1680,49 @@ void render_cameras(const std::string& where) {
     auto label = [&](Camera* cam) {
         return where + " camera '" + (cam && cam->game_object ? cam->game_object->name : std::string()) + "'";
     };
+    auto fire_camera_callback = [&](Camera* cam, const char* field_name, const char* method_name) {
+        if (camera_gone(cam)) return;
+        Il2CppClass* cam_cls = managed::find_class("UnityEngine", "Camera");
+        if (!cam_cls) return;
+        if (il2cpp::il2cpp_array_data_ptr != nullptr) {
+            FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(cam_cls, field_name);
+            if (!f) return;
+            Il2CppObject* del = nullptr;
+            il2cpp::il2cpp_field_static_get_value(f, &del);
+            if (!del) return;
+            Il2CppObject* w = managed::wrapper_of(cam);
+            if (!w) return;
+            icalls::set_phase(label(cam) + " Camera." + field_name);
+            try {
+                invoke_dn2cpp_action1(del, w);
+            } catch (...) {
+                RERROR("render", "exception while invoking Camera.%s", field_name);
+            }
+            return;
+        }
+        if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(cam_cls, method_name, 1)) {
+            Il2CppObject* w = managed::wrapper_of(cam);
+            if (!w) return;
+            void* args[1] = {w};
+            icalls::set_phase(label(cam) + " Camera." + field_name);
+            managed::invoke(m, nullptr, args, (std::string("Camera.") + method_name).c_str());
+        }
+    };
     render::CameraHooks hooks;
+    hooks.pre_cull = [&](Camera* cam) {
+        fire_camera_callback(cam, "onPreCull", "FireOnPreCull");
+        if (camera_gone(cam)) return;
+        for (int32_t id : on_camera_ids(cam)) {
+            if (camera_gone(cam)) return;
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || !active_and_enabled(mb)) continue;
+            icalls::set_phase(label(cam) + " OnPreCull");
+            send(mb, messages_of(mb->managed_class).on_pre_cull, "OnPreCull");
+        }
+    };
     hooks.pre_render = [&](Camera* cam) {
+        fire_camera_callback(cam, "onPreRender", "FireOnPreRender");
+        if (camera_gone(cam)) return;
         for (int32_t id : on_camera_ids(cam)) {
             if (camera_gone(cam)) return;
             MonoBehaviour* mb = live_mono_behaviour(id);
@@ -1717,6 +1761,8 @@ void render_cameras(const std::string& where) {
         }
     };
     hooks.post_render = [&](Camera* cam) {
+        fire_camera_callback(cam, "onPostRender", "FireOnPostRender");
+        if (camera_gone(cam)) return;
         for (int32_t id : on_camera_ids(cam)) {
             if (camera_gone(cam)) return;
             MonoBehaviour* mb = live_mono_behaviour(id);

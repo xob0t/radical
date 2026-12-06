@@ -798,6 +798,50 @@ int main() {
         expect(dev->grabs(), "g_grabs_disabled_for_test=false restores dev->grabs()");
     }
 
+    // 12. CameraHooks::pre_cull ordering and mid-callback cancellation:
+    //     pre_cull fires before pre_render/render_object/post_render with render::current_camera() set,
+    //     and disabling a camera inside pre_cull skips the rest of that camera without affecting later cameras.
+    {
+        Camera* c_ok = make_camera(0, 2, false);
+        Camera* c_skip = make_camera(1, 2, false);
+        Camera* c_after = make_camera(2, 2, false);
+        std::vector<int> events;
+        Camera* cur_in_pre_cull = nullptr;
+        render::CameraHooks hooks;
+        hooks.pre_cull = [&](Camera* c) {
+            if (c == c_ok) {
+                cur_in_pre_cull = render::current_camera();
+                events.push_back(1);
+            } else if (c == c_skip) {
+                events.push_back(10);
+                c->enabled = false;
+            } else if (c == c_after) {
+                events.push_back(20);
+            }
+        };
+        hooks.pre_render = [&](Camera* c) {
+            if (c == c_ok) events.push_back(2);
+            else if (c == c_skip) events.push_back(11);
+            else if (c == c_after) events.push_back(21);
+        };
+        hooks.render_object = [&](Camera* c) {
+            if (c == c_ok) events.push_back(3);
+            else if (c == c_skip) events.push_back(12);
+            else if (c == c_after) events.push_back(22);
+        };
+        hooks.post_render = [&](Camera* c) {
+            if (c == c_ok) events.push_back(4);
+            else if (c == c_skip) events.push_back(13);
+            else if (c == c_after) events.push_back(23);
+        };
+        render::render_frame({c_ok, c_skip, c_after}, hooks, "camera_stacking_test");
+        const std::vector<int> expected = {1, 2, 3, 4, 10, 20, 21, 22, 23};
+        expect(cur_in_pre_cull == c_ok, "render::current_camera() is set during CameraHooks::pre_cull");
+        expect(events == expected,
+               "CameraHooks::pre_cull runs before pre_render/render_object/post_render and disabling in pre_cull skips render");
+        expect(render::current_camera() == nullptr, "render::current_camera() is cleared after render_frame");
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
