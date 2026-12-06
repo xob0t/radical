@@ -1809,27 +1809,48 @@ void send_all(const MethodInfo* Messages::*which, const char* message, const std
     }
 }
 
+struct CameraCallbackCache {
+    bool ready = false;
+    Il2CppClass* cam_cls = nullptr;
+    FieldInfo* on_pre_cull = nullptr;
+    FieldInfo* on_pre_render = nullptr;
+    FieldInfo* on_post_render = nullptr;
+    const MethodInfo* fire_pre_cull = nullptr;
+    const MethodInfo* fire_pre_render = nullptr;
+    const MethodInfo* fire_post_render = nullptr;
+};
+CameraCallbackCache g_camera_cbs;
+
+void init_camera_callbacks() {
+    if (g_camera_cbs.ready) return;
+    g_camera_cbs.ready = true;
+    Il2CppClass* c = managed::find_class("UnityEngine", "Camera");
+    g_camera_cbs.cam_cls = c;
+    if (!c) return;
+    if (il2cpp::il2cpp_class_get_field_from_name) {
+        g_camera_cbs.on_pre_cull = il2cpp::il2cpp_class_get_field_from_name(c, "onPreCull");
+        g_camera_cbs.on_pre_render = il2cpp::il2cpp_class_get_field_from_name(c, "onPreRender");
+        g_camera_cbs.on_post_render = il2cpp::il2cpp_class_get_field_from_name(c, "onPostRender");
+    }
+    if (il2cpp::il2cpp_class_get_method_from_name) {
+        g_camera_cbs.fire_pre_cull = il2cpp::il2cpp_class_get_method_from_name(c, "FireOnPreCull", 1);
+        g_camera_cbs.fire_pre_render = il2cpp::il2cpp_class_get_method_from_name(c, "FireOnPreRender", 1);
+        g_camera_cbs.fire_post_render = il2cpp::il2cpp_class_get_method_from_name(c, "FireOnPostRender", 1);
+    }
+}
+
 void render_cameras(const std::string& where) {
     // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
     // first, then the rest, each group by depth. Per camera it calls back here for Unity's
     // messages, in Unity's order: OnPreCull, OnPreRender, (scene), OnRenderObject on every script,
     // OnPostRender, then the OnRenderImage chain; camera messages go to scripts on the camera's
     // GameObject.
+    init_camera_callbacks();
     std::vector<Camera*> cams;
     for (Camera* c : cameras())
         if (c->enabled && c->game_object && !c->destroying && !c->game_object->destroying &&
             active_in_hierarchy(c->game_object))
             cams.push_back(c);
-    auto on_camera_ids = [](Camera* cam) {
-        std::vector<int32_t> out;
-        if (!cam || !cam->game_object) return out;
-        for (Component* c : cam->game_object->components)
-            if (c->class_id == ClassID::MonoBehaviour) {
-                auto* mb = static_cast<MonoBehaviour*>(c);
-                if (active_and_enabled(mb) && mb->did_start) out.push_back(mb->instance_id);
-            }
-        return out;
-    };
     // A script may destroy the camera (DestroyImmediate(GetComponent<Camera>()) clears game_object) or its
     // GameObject mid-loop: the camera's remaining messages are then dropped, as Unity stops rendering that camera.
     auto camera_gone = [](Camera* cam) {
@@ -1838,15 +1859,15 @@ void render_cameras(const std::string& where) {
     auto label = [&](Camera* cam) {
         return where + " camera '" + (cam && cam->game_object ? cam->game_object->name : std::string()) + "'";
     };
-    auto fire_camera_callback = [&](Camera* cam, const char* field_name, const char* method_name) {
-        if (camera_gone(cam)) return;
-        Il2CppClass* cam_cls = managed::find_class("UnityEngine", "Camera");
-        if (!cam_cls) return;
-        if (il2cpp::il2cpp_array_data_ptr != nullptr) {
-            FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(cam_cls, field_name);
-            if (!f) return;
-            Il2CppObject* del = nullptr;
+    auto fire_camera_callback = [&](Camera* cam, FieldInfo* f, const MethodInfo* m, const char* field_name,
+                                    const char* invoke_name) {
+        if (camera_gone(cam) || !g_camera_cbs.cam_cls) return;
+        Il2CppObject* del = nullptr;
+        if (f && il2cpp::il2cpp_field_static_get_value) {
             il2cpp::il2cpp_field_static_get_value(f, &del);
+            if (!del) return;
+        }
+        if (il2cpp::il2cpp_array_data_ptr != nullptr) {
             if (!del) return;
             Il2CppObject* w = managed::wrapper_of(cam);
             if (!w) return;
@@ -1858,36 +1879,46 @@ void render_cameras(const std::string& where) {
             }
             return;
         }
-        if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(cam_cls, method_name, 1)) {
+        if (m) {
             Il2CppObject* w = managed::wrapper_of(cam);
             if (!w) return;
             void* args[1] = {w};
             icalls::set_phase(label(cam) + " Camera." + field_name);
-            managed::invoke(m, nullptr, args, (std::string("Camera.") + method_name).c_str());
+            managed::invoke(m, nullptr, args, invoke_name);
+        }
+    };
+    std::vector<int32_t> cam_mb_ids;
+    auto dispatch_camera_message = [&](Camera* cam, const MethodInfo* Messages::*msg, const char* msg_name) {
+        if (camera_gone(cam)) return;
+        cam_mb_ids.clear();
+        for (Component* c : cam->game_object->components) {
+            if (c->class_id != ClassID::MonoBehaviour) continue;
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (active_and_enabled(mb) && mb->did_start && (messages_of(mb->managed_class).*msg) != nullptr)
+                cam_mb_ids.push_back(mb->instance_id);
+        }
+        if (cam_mb_ids.empty()) return;
+        const std::string phase = label(cam) + " " + msg_name;
+        for (int32_t id : cam_mb_ids) {
+            if (camera_gone(cam)) return;
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || !active_and_enabled(mb)) continue;
+            const MethodInfo* m = messages_of(mb->managed_class).*msg;
+            if (!m) continue;
+            icalls::set_phase(phase);
+            send(mb, m, msg_name);
         }
     };
     render::CameraHooks hooks;
     hooks.pre_cull = [&](Camera* cam) {
-        fire_camera_callback(cam, "onPreCull", "FireOnPreCull");
-        if (camera_gone(cam)) return;
-        for (int32_t id : on_camera_ids(cam)) {
-            if (camera_gone(cam)) return;
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !active_and_enabled(mb)) continue;
-            icalls::set_phase(label(cam) + " OnPreCull");
-            send(mb, messages_of(mb->managed_class).on_pre_cull, "OnPreCull");
-        }
+        fire_camera_callback(cam, g_camera_cbs.on_pre_cull, g_camera_cbs.fire_pre_cull, "onPreCull",
+                             "Camera.FireOnPreCull");
+        dispatch_camera_message(cam, &Messages::on_pre_cull, "OnPreCull");
     };
     hooks.pre_render = [&](Camera* cam) {
-        fire_camera_callback(cam, "onPreRender", "FireOnPreRender");
-        if (camera_gone(cam)) return;
-        for (int32_t id : on_camera_ids(cam)) {
-            if (camera_gone(cam)) return;
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !active_and_enabled(mb)) continue;
-            icalls::set_phase(label(cam) + " OnPreRender");
-            send(mb, messages_of(mb->managed_class).on_pre_render, "OnPreRender");
-        }
+        fire_camera_callback(cam, g_camera_cbs.on_pre_render, g_camera_cbs.fire_pre_render, "onPreRender",
+                             "Camera.FireOnPreRender");
+        dispatch_camera_message(cam, &Messages::on_pre_render, "OnPreRender");
     };
     hooks.render_object = [&](Camera* cam) {
         if (camera_gone(cam)) return;
@@ -1919,36 +1950,42 @@ void render_cameras(const std::string& where) {
         }
     };
     hooks.post_render = [&](Camera* cam) {
-        fire_camera_callback(cam, "onPostRender", "FireOnPostRender");
-        if (camera_gone(cam)) return;
-        for (int32_t id : on_camera_ids(cam)) {
-            if (camera_gone(cam)) return;
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !active_and_enabled(mb)) continue;
-            icalls::set_phase(label(cam) + " OnPostRender");
-            send(mb, messages_of(mb->managed_class).on_post_render, "OnPostRender");
-        }
+        fire_camera_callback(cam, g_camera_cbs.on_post_render, g_camera_cbs.fire_post_render, "onPostRender",
+                             "Camera.FireOnPostRender");
+        dispatch_camera_message(cam, &Messages::on_post_render, "OnPostRender");
     };
     hooks.image_effect_count = [&](Camera* cam) {
+        if (camera_gone(cam)) return 0;
         int n = 0;
-        for (int32_t id : on_camera_ids(cam)) {
-            if (MonoBehaviour* mb = live_mono_behaviour(id); mb && messages_of(mb->managed_class).on_render_image) n++;
+        for (Component* c : cam->game_object->components) {
+            if (c->class_id != ClassID::MonoBehaviour) continue;
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (active_and_enabled(mb) && mb->did_start && messages_of(mb->managed_class).on_render_image) n++;
         }
         return n;
     };
     hooks.image_effect = [&](Camera* cam, int index, render::RenderTexture* src, render::RenderTexture* dst) {
+        if (camera_gone(cam)) return;
         int n = 0;
-        for (int32_t id : on_camera_ids(cam)) {
-            if (camera_gone(cam)) return;
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !active_and_enabled(mb)) continue;
+        MonoBehaviour* target = nullptr;
+        const MethodInfo* method = nullptr;
+        for (Component* c : cam->game_object->components) {
+            if (c->class_id != ClassID::MonoBehaviour) continue;
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (!active_and_enabled(mb) || !mb->did_start) continue;
             const MethodInfo* m = messages_of(mb->managed_class).on_render_image;
-            if (!m || n++ != index) continue;
-            // Destination null: the screen.
-            void* args[2] = {managed::wrapper_of(src), managed::wrapper_of(dst)};
-            icalls::set_phase(label(cam) + " OnRenderImage");
-            send(mb, m, "OnRenderImage", args);
+            if (!m) continue;
+            if (n++ == index) {
+                target = mb;
+                method = m;
+                break;
+            }
         }
+        if (!target) return;
+        // Destination null: the screen.
+        void* args[2] = {managed::wrapper_of(src), managed::wrapper_of(dst)};
+        icalls::set_phase(label(cam) + " OnRenderImage");
+        send(target, method, "OnRenderImage", args);
     };
     render::render_frame(cams, hooks, where);
 }
