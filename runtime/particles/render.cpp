@@ -451,8 +451,9 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
         const Vector3 origin = t->position();
         const render::Matrix4 to_local = render::transform_local_to_world(t).inverse();
         for (Vector3& v : g_pos) {
-            if (with_rotation_scale) v = v - origin;                // rotated and scaled, about the origin
-            else v = to_local.point(v) + (with_position ? origin : Vector3{0, 0, 0});
+            if (with_rotation_scale) v = v - origin;        // rotated and scaled, about the origin
+            else if (with_position) v = to_local.vector(v);  // world position without rotation/scale
+            else v = to_local.point(v);                      // local space
         }
     }
     static std::vector<uint8_t> colors;

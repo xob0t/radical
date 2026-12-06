@@ -51,12 +51,27 @@ void set_width_end(LineParameters* r, bool end, float v) {
 
 Color color_end(const LineParameters* r, bool end) {
     const particles::Gradient& g = r->color_gradient;
-    const int ci = end ? g.color_count - 1 : 0, ai = end ? g.alpha_count - 1 : 0;
+    const int nc = std::clamp<int>(g.color_count, 1, 8), na = std::clamp<int>(g.alpha_count, 1, 8);
+    const int ci = end ? nc - 1 : 0, ai = end ? na - 1 : 0;
     return {g.colors[ci].r, g.colors[ci].g, g.colors[ci].b, g.alphas[ai]};
 }
 
 void set_color_end(LineParameters* r, bool end, const Color& c) {
     particles::Gradient& g = r->color_gradient;
+    g.color_count = uint8_t(std::clamp<int>(g.color_count, 1, 8));
+    g.alpha_count = uint8_t(std::clamp<int>(g.alpha_count, 1, 8));
+    if (end && g.color_count == 1) {
+        g.colors[1] = g.colors[0];
+        g.color_times[0] = 0;
+        g.color_times[1] = 1;
+        g.color_count = 2;
+    }
+    if (end && g.alpha_count == 1) {
+        g.alphas[1] = g.alphas[0];
+        g.alpha_times[0] = 0;
+        g.alpha_times[1] = 1;
+        g.alpha_count = 2;
+    }
     const int ci = end ? g.color_count - 1 : 0, ai = end ? g.alpha_count - 1 : 0;
     g.colors[ci] = {c.r, c.g, c.b, 1};
     g.alphas[ai] = c.a;
@@ -322,13 +337,13 @@ RADICAL_ICALL(
 // SetPositions replaces the trail's points (new ones made now); AddPosition(s) adds points at its end, made now.
 RADICAL_ICALL("UnityEngine.TrailRenderer::SetPositions_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, trail_set_positions, (intptr_t self, ManagedSpanWrapper* span)) {
-    if (!span || !span->begin || span->length < 0) return;
+    if (!span || span->length < 0 || (span->length > 0 && !span->begin)) return;
     set_trail_positions(trail(self), static_cast<const Vector3*>(span->begin), size_t(span->length));
 }
 
 RADICAL_ICALL("UnityEngine.TrailRenderer::SetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
               void, trail_set_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
-    if (!data || count < 0) return;
+    if (count < 0 || (count > 0 && !data)) return;
     set_trail_positions(trail(self), reinterpret_cast<const Vector3*>(data), size_t(count));
 }
 
@@ -350,5 +365,8 @@ RADICAL_ICALL("UnityEngine.TrailRenderer::AddPositionsWithNativeContainer_Inject
 }
 
 RADICAL_ICALL("UnityEngine.TrailRenderer::Clear_Injected(System.IntPtr)", void, trail_clear, (intptr_t self)) {
-    if (TrailRenderer* r = trail(self)) r->points.clear();
+    if (TrailRenderer* r = trail(self)) {
+        r->points.clear();
+        r->had_points = false;
+    }
 }
