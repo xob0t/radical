@@ -73,6 +73,28 @@ size_t AssetDatabase::discover() {
         SerializedFile* f = order_[i];
         for (const External& e : f->externals()) file(external_name(e.path));
     }
+    shared_discovered_ = true;
+    return order_.size();
+}
+
+size_t AssetDatabase::discover_shared() {
+    if (shared_discovered_) return order_.size();
+    shared_discovered_ = true;
+    SerializedFile* ggm = file("globalgamemanagers");
+    if (!ggm) return order_.size();
+    file("globalgamemanagers.assets");
+    file("resources.assets");
+    for (const ObjectInfo& o : ggm->objects()) {
+        if (ggm->object_class_id(o) != unity::BuildSettings::kClassId) continue;
+        if (const unity::BuildSettings* bs = get<unity::BuildSettings>(ObjectHandle{ggm, &o}))
+            for (size_t i = 0; i < bs->scenes.size(); ++i)
+                file("sharedassets" + std::to_string(i) + ".assets");
+    }
+    // Follow externals until nothing new opens (scene files are never referenced as externals).
+    for (size_t i = 0; i < order_.size(); ++i) {
+        SerializedFile* f = order_[i];
+        for (const External& e : f->externals()) file(external_name(e.path));
+    }
     return order_.size();
 }
 
