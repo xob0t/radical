@@ -238,6 +238,24 @@ void test_canvas_renderer_and_sprite_lifecycle() {
         // Original sheet untouched.
         s1.find(id_m)->copy_matrix(out_m);
         expect(out_m[15] == 16.0f && s1.find(id_a)->array_data()[7] == 8.0f, "PropValue copy independence");
+
+        // Array capacity reuse: shrinking and regrowing within capacity reuses the allocation.
+        const float* arr_ptr = s1.find(id_a)->array_data();
+        const float arr4[4] = {10, 20, 30, 40};
+        s1.set_array(id_a, arr4, 4);
+        expect(s1.find(id_a)->array_size() == 4 && s1.find(id_a)->array_data() == arr_ptr &&
+                   s1.find(id_a)->array_data()[3] == 40.0f && s1.find(id_a)->heap_bytes() == 8 * sizeof(float),
+               "PropValue Array shrinks in-place without realloc");
+        s1.set_array(id_a, arr, 8);
+        expect(s1.find(id_a)->array_size() == 8 && s1.find(id_a)->array_data() == arr_ptr,
+               "PropValue Array regrows within capacity without realloc");
+        const float arr12[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        s1.set_array(id_a, arr12, 12);
+        expect(s1.find(id_a)->array_size() == 12 && s1.find(id_a)->array_data()[11] == 12.0f &&
+                   s1.find(id_a)->heap_bytes() == 12 * sizeof(float),
+               "PropValue Array grows past capacity cleanly");
+        expect(s1.find(id_m)->type() == PropValue::Type::Matrix && s1.find(id_a)->type() == PropValue::Type::Array,
+               "PropValue::type() reports active variant");
     }
 
     // Global keywords toggle cleanly.

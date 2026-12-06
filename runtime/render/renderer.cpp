@@ -352,12 +352,12 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
     if (builtin_value(cp.prop, e, v)) {
         have = true;
     } else if ((pv = lookup(cp.prop, p))) {
-        if (pv->type == PropValue::Type::Array) {
+        if (pv->type() == PropValue::Type::Array) {
             const size_t per = cp.matrix ? 16 : 4;
             pack_param(cp, pv->array_data(), std::min(pv->array_size() / per, size_t(std::max(1, cp.array_size))), dst, room);
             return;
         }
-        if (pv->type == PropValue::Type::Texture) return;
+        if (pv->type() == PropValue::Type::Texture) return;
         pv->copy_matrix(v);
         have = true;
     } else {
