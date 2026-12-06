@@ -24,6 +24,10 @@ struct ObjectHandle {
     SerializedFile* file = nullptr;
     const ObjectInfo* info = nullptr;
     explicit operator bool() const { return file && info; }
+    int64_t path_id() const { return info->path_id; }
+    int32_t class_id() const { return file->object_class_id(*info); }
+    uint64_t offset() const { return file->object_offset(*info); }
+    uint32_t size() const { return file->object_size(*info); }
 };
 
 class AssetDatabase {
@@ -56,7 +60,7 @@ public:
     // fails to read.
     template <class T>
     const T* get(ObjectHandle h) {
-        if (!h || h.info->class_id != T::kClassId) return nullptr;
+        if (!h || h.class_id() != T::kClassId) return nullptr;
         auto it = cache_.find(h.info);
         if (it != cache_.end()) return static_cast<const T*>(it->second.ptr);
         T* obj = new T();

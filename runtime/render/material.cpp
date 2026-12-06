@@ -120,7 +120,7 @@ Shader* find_shader(const std::string& name) {
             if (std::find(files.begin(), files.end(), f) == files.end()) files.push_back(f);
     for (serialize::SerializedFile* f : files) {
         for (const serialize::ObjectInfo& info : f->objects()) {
-            if (info.class_id != 48) continue;
+            if (f->object_class_id(info) != 48) continue;
             serialize::ObjectHandle h{f, &info};
             const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(h);
             if (s && s->name == name) return dynamic_cast<Shader*>(assets::load(h));

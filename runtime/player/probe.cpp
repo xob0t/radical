@@ -196,7 +196,7 @@ std::string first_resource_of(int32_t class_id) {
     serialize::SerializedFile* ggm = assets::db().file("globalgamemanagers");
     for (const auto& e : rm->container) {
         serialize::ObjectHandle h = assets::db().resolve(ggm, e.object);
-        if (h && h.info->class_id == class_id) return e.path;
+        if (h && h.class_id() == class_id) return e.path;
     }
     return std::string();
 }
@@ -281,7 +281,7 @@ void probe_audio() {
     AudioClip* data_clip = nullptr;
     for (size_t i = 0; rm && i < rm->container.size() && !data_clip; i++) {
         serialize::ObjectHandle h = assets::db().resolve(ggm, rm->container[i].object);
-        if (h && h.info->class_id == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
+        if (h && h.class_id() == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
     }
     check(data_clip && !data_clip->resource.empty(), "the data's Resources have an AudioClip with a bank");
     if (!data_clip || data_clip->resource.empty()) return;
@@ -620,7 +620,7 @@ void probe_prefs() {
 void probe_fields() {
     for (serialize::SerializedFile* f : assets::db().files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
-            if (o.class_id != 114) continue;
+            if (f->object_class_id(o) != 114) continue;
             Object* obj = assets::load(serialize::ObjectHandle{f, &o});
             const assets::FieldReadResult* fr = assets::field_result(obj);
             std::string cls = obj && obj->managed_class ? managed::class_full_name(obj->managed_class) : "?";
@@ -1615,7 +1615,7 @@ void probe_programs() {
     std::vector<std::string> names;
     for (serialize::SerializedFile* f : db.files())
         for (const serialize::ObjectInfo& info : f->objects()) {
-            if (info.class_id != 48) continue;
+            if (f->object_class_id(info) != 48) continue;
             const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(serialize::ObjectHandle{f, &info});
             if (s && std::find(names.begin(), names.end(), s->name) == names.end()) names.push_back(s->name);
         }

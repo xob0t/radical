@@ -35,14 +35,22 @@ struct SerializedType {
     std::string class_name, name_space, assembly_name;
 };
 
+// Compact 16-byte object index record. Values that exceed the inline bit widths (files with
+// objects past 4 GiB from data_offset, objects >= 1 MiB, >= 4095 types, or format < 16 objects
+// without a matching type entry) spill into sparse sorted side tables on SerializedFile.
 struct ObjectInfo {
+    static constexpr uint32_t kOverflowOffset = 0xFFFFFFFFu;
+    static constexpr uint32_t kSizeMask = 0x000FFFFFu;    // 20 bits: inline sizes 0..1,048,574
+    static constexpr uint32_t kOverflowSize = kSizeMask;
+    static constexpr uint32_t kTypeShift = 20;
+    static constexpr uint32_t kTypeMask = 0xFFFu;         // 12 bits: inline type indices 0..4094
+    static constexpr uint32_t kOverflowType = kTypeMask;
+
     int64_t path_id = 0;
-    uint64_t offset = 0;  // absolute offset in the file
-    uint32_t size = 0;
-    int32_t type_index = -1;  // into types(); -1 for formats < 16 without a match
-    int32_t class_id = 0;
-    int16_t script_type_index = -1;
+    uint32_t rel_offset = 0;     // offset - data_offset_, or kOverflowOffset
+    uint32_t size_and_type = 0;  // low 20 bits: size (or kOverflowSize); high 12 bits: type_index (or kOverflowType)
 };
+static_assert(sizeof(ObjectInfo) == 16, "ObjectInfo must stay 16 bytes");
 
 struct ScriptRef {
     int32_t file_index = 0;  // 0 = this file, n = externals()[n - 1]
@@ -95,6 +103,11 @@ public:
     const std::vector<External>& externals() const { return externals_; }
 
     const ObjectInfo* find(int64_t path_id) const;
+    uint64_t object_offset(const ObjectInfo& obj) const;
+    uint32_t object_size(const ObjectInfo& obj) const;
+    int32_t object_type_index(const ObjectInfo& obj) const;
+    int32_t object_class_id(const ObjectInfo& obj) const;
+    int16_t object_script_type_index(const ObjectInfo& obj) const;
     // Reads an object's bytes.
     bool read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const;
     // Reads any byte range of the underlying file (small reads use a lazy read-ahead window).
@@ -132,12 +145,25 @@ private:
     bool enable_type_tree_ = true;
     int32_t big_id_enabled_ = 0;
     std::string user_info_;
+    struct OverflowType {
+        uint32_t index = 0;
+        int32_t type_index = -1;
+        int32_t class_id = 0;
+        int16_t script_type_index = -1;
+    };
+    uint32_t object_index(const ObjectInfo& obj) const { return static_cast<uint32_t>(&obj - objects_.data()); }
+    const OverflowType* find_overflow_type(uint32_t index) const;
+
     std::vector<SerializedType> types_;
     std::vector<SerializedType> ref_types_;
     std::vector<ObjectInfo> objects_;
+    std::vector<std::pair<uint32_t, uint64_t>> overflow_offsets_;
+    std::vector<std::pair<uint32_t, uint32_t>> overflow_sizes_;
+    std::vector<OverflowType> overflow_types_;
     std::vector<ScriptRef> scripts_;
     std::vector<External> externals_;
-    std::unordered_map<int64_t, uint32_t> by_path_id_;
+    bool objects_sorted_ = true;
+    std::vector<uint32_t> sorted_indices_;  // populated only when objects_ is not strictly sorted by path_id
 
     const Schema* schema_ = nullptr;
     mutable std::vector<TypeLayout> layouts_;  // per type index, filled lazily

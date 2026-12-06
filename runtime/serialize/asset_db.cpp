@@ -64,7 +64,7 @@ size_t AssetDatabase::discover() {
         return order_.size();
     }
     for (const ObjectInfo& o : ggm->objects()) {
-        if (o.class_id != unity::BuildSettings::kClassId) continue;
+        if (ggm->object_class_id(o) != unity::BuildSettings::kClassId) continue;
         if (const unity::BuildSettings* bs = get<unity::BuildSettings>(ObjectHandle{ggm, &o}))
             for (size_t i = 0; i < bs->scenes.size(); ++i) file("level" + std::to_string(i));
     }
@@ -113,7 +113,7 @@ bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out
     if (!p) return false;
     if (!h.file->read_object(*h.info, scratch_)) return false;
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
-    if (!p->run(r, out, h.info->offset)) {
+    if (!p->run(r, out, h.offset())) {
         RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
               static_cast<long long>(h.info->path_id), table.name);
         return false;
@@ -126,7 +126,7 @@ WalkResult AssetDatabase::walk(ObjectHandle h, Value& out) {
     WalkResult res;
     if (!h) { res.error = "no such object"; return res; }
     const TypeLayout& l = h.file->layout(*h.info);
-    if (!l.tree) { res.error = "no type tree for class " + std::to_string(h.info->class_id); return res; }
+    if (!l.tree) { res.error = "no type tree for class " + std::to_string(h.class_id()); return res; }
     std::vector<uint8_t> data;
     if (!h.file->read_object(*h.info, data)) { res.error = "read failed"; return res; }
     ByteReader r(data.data(), data.size(), h.file->big_endian());
@@ -143,7 +143,7 @@ std::string AssetDatabase::object_name(ObjectHandle h) {
     if (!p || !h.file->read_object(*h.info, scratch_)) return std::string();
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
     std::string name;
-    if (!p->run(r, &name, h.info->offset)) return std::string();
+    if (!p->run(r, &name, h.offset())) return std::string();
     return name;
 }
 
@@ -184,7 +184,7 @@ const unity::ResourceManager* AssetDatabase::resource_manager() {
     SerializedFile* ggm = file("globalgamemanagers");
     if (!ggm) return nullptr;
     for (const ObjectInfo& o : ggm->objects())
-        if (o.class_id == unity::ResourceManager::kClassId) return get<unity::ResourceManager>(ObjectHandle{ggm, &o});
+        if (ggm->object_class_id(o) == unity::ResourceManager::kClassId) return get<unity::ResourceManager>(ObjectHandle{ggm, &o});
     return nullptr;
 }
 

@@ -61,7 +61,7 @@ AudioManagerData read_audio_manager() {
     ser::SerializedFile* ggm = assets::db().file("globalgamemanagers");
     if (!ggm) return d;
     for (const ser::ObjectInfo& o : ggm->objects())
-        if (o.class_id == kAudioManagerClassId) {
+        if (ggm->object_class_id(o) == kAudioManagerClassId) {
             if (!assets::db().load_into(ser::ObjectHandle{ggm, &o}, kAudioManagerTable, &d))
                 RWARN("audio", "AudioManager unreadable; defaults");
             break;

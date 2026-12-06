@@ -226,7 +226,7 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
         RWARN("scene", "%s path id %lld: MonoBehaviour with a missing script (%s)", h.file->name().c_str(),
               (long long)h.info->path_id, script ? script->name.c_str() : "no MonoScript");
         auto* p = new Placeholder();
-        p->serialized_class_id = h.info->class_id;
+        p->serialized_class_id = h.class_id();
         p->component = !d->game_object.null();
         p->managed_class = managed::classes.mono_behaviour;
         p->name = d->name;
@@ -326,7 +326,7 @@ bool load_scene(int index, LoadedScene& out) {
         Object* obj = load(ser::ObjectHandle{f, &o});
         if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
         if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
-            if (o.class_id == u::MonoBehaviour::kClassId)
+            if (f->object_class_id(o) == u::MonoBehaviour::kClassId)
                 if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
         } else if (seen_standalone.insert(obj).second) {
             // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene

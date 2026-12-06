@@ -95,7 +95,7 @@ Object* load_resource(const std::string& raw_path, Il2CppClass* type) {
     }
     if (type && managed::is_subclass(type, managed::classes.component)) {
         for (serialize::ObjectHandle h : found) {
-            if (h.info->class_id != int32_t(ClassID::GameObject)) continue;
+            if (h.class_id() != int32_t(ClassID::GameObject)) continue;
             if (Component* c = player::get_component(dynamic_cast<GameObject*>(assets::load(h)), type)) return c;
         }
     }
@@ -167,7 +167,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
             if (!want || managed::is_subclass(k, want)) {
                 if (Object* o = assets::load(h); o && seen.insert(o).second) out.push_back(o);
             } else if (managed::is_subclass(want, managed::classes.component) &&
-                       h.info->class_id == int32_t(ClassID::GameObject)) {
+                       h.class_id() == int32_t(ClassID::GameObject)) {
                 if (Component* c = player::get_component(dynamic_cast<GameObject*>(assets::load(h)), want);
                     c && seen.insert(c).second)
                     out.push_back(c);

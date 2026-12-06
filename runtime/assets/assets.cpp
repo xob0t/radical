@@ -152,10 +152,11 @@ EngineClassSpec engine_class_spec(int32_t id) {
 
 Object* make_placeholder(ser::ObjectHandle h) {
     auto* p = new Placeholder();
-    p->serialized_class_id = h.info->class_id;
+    const int32_t cid = h.class_id();
+    p->serialized_class_id = cid;
     const ser::TypeLayout& l = h.file->layout(*h.info);
     p->component = l.tree && l.tree->find_child(0, "m_GameObject") != ser::kNoNode;
-    p->managed_class = engine_class(h.info->class_id);
+    p->managed_class = engine_class(cid);
     return p;
 }
 
@@ -275,13 +276,14 @@ Object* load(ser::ObjectHandle h) {
     }
     SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr;
     Key k = key_of(h);
+    const int32_t cid = h.class_id();
     if (sc) {
         auto it = sc->entries.find(h.info->path_id);
         if (it != sc->entries.end()) {
             if (it->second.object) return it->second.object;
             if (it->second.loading) {
                 RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
-                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                      h.file->name().c_str(), (long long)h.info->path_id, cid);
                 return nullptr;
             }
         }
@@ -292,20 +294,20 @@ Object* load(ser::ObjectHandle h) {
             if (it->second.object) return it->second.object;
             if (it->second.loading) {
                 RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
-                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                      h.file->name().c_str(), (long long)h.info->path_id, cid);
                 return nullptr;
             }
         }
         g_cache[k].loading = true;
     }
     Object* o = nullptr;
-    auto f = registry().factories.find(h.info->class_id);
+    auto f = registry().factories.find(cid);
     if (f != registry().factories.end()) {
-        profile::Scope timed(profile::enabled() ? load_counter(h.info->class_id) : nullptr);
+        profile::Scope timed(profile::enabled() ? load_counter(cid) : nullptr);
         o = f->second(h);
         if (!o)
             RWARN("assets", "%s path id %lld: factory for class %d failed; using a placeholder", h.file->name().c_str(),
-                  (long long)h.info->path_id, h.info->class_id);
+                  (long long)h.info->path_id, cid);
     }
     if (!o) o = make_placeholder(h);
     Entry& e = sc ? sc->entries[h.info->path_id] : g_cache[k];
@@ -430,13 +432,14 @@ int32_t class_id_of(const Object* o) {
 
 Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     if (!h) return nullptr;
-    if (h.info->class_id == ser::unity::MonoBehaviour::kClassId) {
+    const int32_t cid = h.class_id();
+    if (cid == ser::unity::MonoBehaviour::kClassId) {
         const ser::unity::MonoBehaviour* mb = db().get<ser::unity::MonoBehaviour>(h);
         if (!mb) return nullptr;
         auto* script = dynamic_cast<MonoScript*>(load(h.file, mb->script));
         return script ? script->script_class : nullptr;
     }
-    return engine_class(h.info->class_id);
+    return engine_class(cid);
 }
 
 TableMemoryStats table_memory_stats() {
