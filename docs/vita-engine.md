@@ -102,6 +102,6 @@ Per-game probe runs, screenshots, shader timings, and memory plans live in each 
 
 ## Known GXM & Vita engine gaps
 
-- **GXM features not yet implemented:** mip chains (`GenerateMips` / linear mip layout), MSAA, cube/3D textures, BC7 decode, non-square BC swizzle validation, and hardware instancing.
+- **GXM features not yet implemented:** mip chains (`GenerateMips` / linear mip layout), MSAA, cube/3D textures, non-square BC swizzle validation, and hardware instancing.
 - **Memory & audio tuning:** platform-sized renderer batch rings (currently 4 + 1 MiB) and an audio output limiter to avoid hard clipping on loud mixes.
 - **Minor cleanup:** remaining `%zu` format strings in debug-only dumpers/probes if invoked on Vita.
