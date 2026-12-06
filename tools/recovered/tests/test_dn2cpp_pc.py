@@ -937,6 +937,126 @@ namespace Game {
         self.assertIn("keeping UI Toolkit", r4.stderr)
         self.assertNotIn("ui toolkit: stripping", r4.stderr)
 
+    def test_trim_reflection_metadata_and_chunked_md_ptr_pool(self):
+        """Under --trim-reflection:
+        - a UnityEngine.Object-derived class in a non-app assembly keeps reflection metadata (for GetMethod),
+          while a plain non-UnityEngine.Object class in that same assembly is stripped;
+        - int[]'s synthetic generic interfaces (IList<int>, IEnumerable<int>, ...) are marked
+          DN2CPP_TF_METADATA_STRIPPED so GetMethods() throws PlatformNotSupportedException rather than returning empty;
+        - metadata blocks share per-chunk md_ptr_<N> pointer pools instead of emitting one pool per block;
+        - per-interface itfmethods_ tables are omitted."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-trim-refl")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """namespace UnityEngine {
+    public class Object {}
+    public class Component : Object {}
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+
+        plugin_cs = d / "PluginAsm.cs"
+        plugin_cs.write_text(
+            """using System;
+using UnityEngine;
+namespace PluginAsm {
+    // Plain [Serializable] class referenced only as a serialized field (not typeof/new'd):
+    // must be DN2CPP_TF_METADATA_STRIPPED under --trim-reflection.
+    [Serializable]
+    public class PlainData {
+        public int Value;
+    }
+    // UnityEngine.Object subclass in a non-app assembly, never typeof'd or new'd in IL
+    // (created by the scene loader at run time): KeepReflectionMetadata must retain its
+    // reflection tables so runtime GetMethod("Ping") succeeds.
+    public class ExtraBehaviour : MonoBehaviour {
+        public PlainData Data;
+        public static int Sink;
+        void Awake() { Sink = Ping(1); }
+        public int Ping(int x) { return x + 1; }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        plugin_dll = csc(d / "PluginAsm.dll", plugin_cs, f"-r:{ue_core_dll}")
+
+        app_cs = d / "AppMain.cs"
+        app_cs.write_text(
+            """using System;
+using UnityEngine;
+namespace AppMain {
+    public class Driver : MonoBehaviour {
+        public static int Sink;
+        public static Type[] ArrItfs;
+        public static object Target;
+        void Awake() {
+            int[] arr = new int[] { 1, 2, 3 };
+            ArrItfs = typeof(int[]).GetInterfaces();
+            Sink = arr.Length + (Target != null && Target.GetType().GetMethod("Ping") != null ? 1 : 0);
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        app_dll = csc(d / "AppMain.dll", app_cs, f"-r:{ue_core_dll}", f"-r:{plugin_dll}")
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        out = d / "cpp"
+        out.mkdir()
+        cmd = [
+            str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(app_dll),
+            "-r", str(ue_core_dll), "-r", str(plugin_dll),
+            "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", str(out),
+        ]
+        r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out.glob("generated*.cpp")))
+
+        def ti_line(cpp_name):
+            rows = [ln for ln in gen.splitlines() if ln.startswith(f"const Dn2CppTypeInfo ti_{cpp_name} = ")]
+            self.assertEqual(len(rows), 1, f"expected 1 TypeInfo for {cpp_name}, got {len(rows)}")
+            return rows[0]
+
+        # 1. Non-app UnityEngine.Object subclass keeps reflection metadata (GetMethod works); plain class is stripped.
+        extra_ti = ti_line("PluginAsm_ExtraBehaviour")
+        self.assertNotIn("DN2CPP_TF_METADATA_STRIPPED", extra_ti)
+        self.assertIn("methtab_PluginAsm_ExtraBehaviour", gen)
+        self.assertIn("DN2CPP_TF_METADATA_STRIPPED", ti_line("PluginAsm_PlainData"))
+
+        # 2. Synthetic generic interface on int[] carries DN2CPP_TF_METADATA_STRIPPED (GetMethods throws PNSE).
+        ilist_ti = ti_line("System_Collections_Generic_IList_Int32")
+        self.assertIn("DN2CPP_TF_METADATA_STRIPPED", ilist_ti)
+
+        # 3. Per-chunk md_ptr_<N> pool: multiple metadata blocks share the same md_ptr_<N> symbol.
+        blocks_m = re.search(r"dn2cpp_metadata_blocks\[\] = \{(.*?)\n\};", gen, re.S)
+        self.assertIsNotNone(blocks_m, "dn2cpp_metadata_blocks[] not found")
+        ptr_syms = re.findall(r"\bmd_ptr_\d+\b", blocks_m.group(1))
+        self.assertGreater(len(ptr_syms), len(set(ptr_syms)),
+                           f"expected per-chunk md_ptr sharing, got {len(ptr_syms)} refs to {len(set(ptr_syms))} pools")
+
+        # 4. Per-interface itfmethods_ tables omitted under --trim-reflection.
+        self.assertNotIn("itfmethods_", gen)
+
 
 if __name__ == "__main__":
     unittest.main()
