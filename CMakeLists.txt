@@ -359,6 +359,12 @@ if(WIN32)
   target_compile_options(radical_rect_dimensions_test PRIVATE -Wall -Wextra)
   target_link_options(radical_rect_dimensions_test PRIVATE -static)
   add_test(NAME rect_dimensions COMMAND radical_rect_dimensions_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Canvas.renderMode and worldCamera of a nested canvas are its root's.
+  add_executable(radical_canvas_nested_test tests/render/canvas_nested_test.cpp)
+  target_link_libraries(radical_canvas_nested_test PRIVATE radical_runtime)
+  target_compile_options(radical_canvas_nested_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_canvas_nested_test PRIVATE -static)
+  add_test(NAME canvas_nested COMMAND radical_canvas_nested_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   add_executable(radical_camera_lens_test tests/render/camera_lens_test.cpp)
   target_link_libraries(radical_camera_lens_test PRIVATE radical_runtime)

@@ -44,6 +44,11 @@ public:
     bool is_root_canvas() const { return root_canvas() == this; }
     Rect pixel_rect() const;
     Vector2 rendering_display_size() const;
+    // What Canvas.renderMode and Canvas.worldCamera return: a nested canvas answers with its root canvas's (its own
+    // serialized values are ignored while it is nested), so a GraphicRaycaster on a nested canvas raycasts through
+    // the root's camera.
+    int32_t effective_render_mode() const { return root_canvas()->render_mode; }
+    Camera* effective_world_camera() const { return root_canvas()->live_world_camera(); }
     int32_t effective_sorting_layer_id() const;
     int32_t effective_sorting_order() const;
     void update_rect_transform(bool notify_dimensions_change = true);
