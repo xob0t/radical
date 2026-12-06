@@ -309,6 +309,31 @@ RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings
     return m ? m->dsp_time() : 0.0;
 }
 
+// AudioListener.volume / AudioListener.pause: master mixer gain and global pause.
+RADICAL_ICALL("UnityEngine.AudioListener::get_volume()", float, audio_listener_get_volume, ()) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m ? m->listener_volume() : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::set_volume(System.Single)", void, audio_listener_set_volume,
+              (float volume)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_listener_volume(volume);
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::get_pause()", bool, audio_listener_get_pause, ()) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m ? m->listener_paused() : false;
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::set_pause(System.Boolean)", void, audio_listener_set_pause,
+              (bool paused)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_listener_pause(paused);
+}
+
 // --- AudioClip metadata properties -----------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.AudioClip::get_samples_Injected(System.IntPtr)", int32_t, audio_clip_get_samples,
