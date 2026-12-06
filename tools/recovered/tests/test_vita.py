@@ -226,6 +226,36 @@ class VitaPackage(Chain):
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
 
+    def test_precompiled_shader_cache_is_packaged(self):
+        """Pre-compiled RGXC *.gxp blobs passed via --vita-shader-cache are validated, copied to shader-cache/,
+        listed in provenance, sent by vita.package_files, and named in radical-game.txt."""
+        import struct
+        import precompile_shaders as precomp
+        cache_dir = self.p.pack.dir.parent / "precomp-gxp"
+        cache_dir.mkdir()
+        key = 0xAABBCCDDEEFF0011
+        gxp = bytearray(156)
+        gxp[:4] = b"GXP\x00"
+        struct.pack_into("<I", gxp, 8, len(gxp))
+        gxp = bytes(gxp)
+        entry = (precomp.RGXC_MAGIC
+                 + struct.pack("<IQI", precomp.RGXC_SCHEMA, key, 4) + b"test"
+                 + struct.pack("<IQ", len(gxp), precomp._fnv1a(gxp)) + gxp)
+        (cache_dir / f"{key:016x}.gxp").write_bytes(entry)
+        self.a.vita_shader_cache = str(cache_dir)
+        self.chain()
+        build.stage_package(self.p, self.a)
+        pkg = self.p.package
+        pack_bytes = (pkg / "shader-cache.bin").read_bytes()
+        self.assertEqual(pack_bytes[:4], precomp.RGXP_MAGIC)
+        self.assertIn(entry, pack_bytes)
+        cfg = (pkg / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertIn("shader_cache app0:shader-cache.bin\n", cfg)
+        info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["vita"]["shader_cache_count"], 1)
+        files, _ = vita.package_files(pkg)
+        self.assertIn("shader-cache.bin", [n for _, n in files])
+
     def test_cg_edit_refuses_the_package(self):
         """A .cg file edited (or added to the manifest) after the package stage: the vpk stage's chain check refuses the
         package, though the pack's digest (and the recovered IL) didn't change; the package stage again fixes it."""

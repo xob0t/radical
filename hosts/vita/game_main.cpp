@@ -166,6 +166,7 @@ struct Config {
     bool schemas_given = false;  // a configuration file named them
     std::string platform;
     std::string cg_programs;
+    std::string shader_cache;
     std::string texture_pack;
     std::string texture_pack_sha256;
     std::string texture_subst;
@@ -206,6 +207,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "schemas") c.schemas = value, c.schemas_given = true;
         else if (key == "platform") c.platform = value;
         else if (key == "cg_programs") c.cg_programs = value;
+        else if (key == "shader_cache") c.shader_cache = value;
         else if (key == "texture_pack") c.texture_pack = value;
         else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
         else if (key == "texture_subst") c.texture_subst = value;
@@ -242,6 +244,11 @@ int runtime_platform(const std::string& name) {
 bool dir_exists(const std::string& path) {
     SceIoStat st;
     return sceIoGetstat(path.c_str(), &st) >= 0 && SCE_S_ISDIR(st.st_mode);
+}
+
+bool file_exists(const std::string& path) {
+    SceIoStat st;
+    return sceIoGetstat(path.c_str(), &st) >= 0 && !SCE_S_ISDIR(st.st_mode);
 }
 
 double mib(double b) { return b / 1048576.0; }
@@ -1213,6 +1220,21 @@ int run_game() {
     RLOG("host", "Application.platform %s (%d), the game pack's choice", g_config.platform.c_str(),
          player::state.platform);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
+    {
+        std::string pre_dir = g_config.shader_cache;
+        if (const char* e = std::getenv("RADICAL_SHADER_CACHE")) pre_dir = e;
+        if (pre_dir.empty()) {
+            if (file_exists("app0:shader-cache.bin")) pre_dir = "app0:shader-cache.bin";
+            else if (dir_exists("app0:shader-cache")) pre_dir = "app0:shader-cache";
+        }
+        if (!pre_dir.empty() && pre_dir != "none") {
+            gfx::gxm::set_precompiled_cache_dir(pre_dir);
+            RLOG("host", "pre-compiled GXP shader cache: %s", pre_dir.c_str());
+        } else {
+            gfx::gxm::set_precompiled_cache_dir("");
+            RLOG("host", "pre-compiled GXP shader cache: disabled");
+        }
+    }
 
     // The game's Cg programs, before any shader loads (render/program_source.h).
     {
