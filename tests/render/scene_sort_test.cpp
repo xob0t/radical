@@ -1292,7 +1292,9 @@ int main() {
         retire_object(wide_a);
         retire_object(wide_b);
         flush_graveyard();
-    // 5j. Fast unrotated TRS/affine compose and per-camera TransformMatrixCache (including >64-deep chains
+    }
+
+    // 5k. Fast unrotated TRS/affine compose and per-camera TransformMatrixCache (including >64-deep chains
     //     and parent mutation between frames).
     {
         auto mat_near = [](const render::Matrix4& a, const render::Matrix4& b) {
