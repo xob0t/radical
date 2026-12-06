@@ -473,19 +473,13 @@ void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
         extents = le;
         return;
     }
-    Matrix4 m = transform_local_to_world(t);
-    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (int sx = -1; sx <= 1; sx += 2) {
-        for (int sy = -1; sy <= 1; sy += 2) {
-            for (int sz = -1; sz <= 1; sz += 2) {
-                Vector3 wp = m.point({lc.x + sx * le.x, lc.y + sy * le.y, lc.z + sz * le.z});
-                lo.x = std::min(lo.x, wp.x); lo.y = std::min(lo.y, wp.y); lo.z = std::min(lo.z, wp.z);
-                hi.x = std::max(hi.x, wp.x); hi.y = std::max(hi.y, wp.y); hi.z = std::max(hi.z, wp.z);
-            }
-        }
-    }
-    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-    extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+    const Matrix4 m = transform_local_to_world(t);
+    center = m.point(lc);
+    extents = {
+        std::fabs(m.at(0, 0)) * le.x + std::fabs(m.at(0, 1)) * le.y + std::fabs(m.at(0, 2)) * le.z,
+        std::fabs(m.at(1, 0)) * le.x + std::fabs(m.at(1, 1)) * le.y + std::fabs(m.at(1, 2)) * le.z,
+        std::fabs(m.at(2, 0)) * le.x + std::fabs(m.at(2, 1)) * le.y + std::fabs(m.at(2, 2)) * le.z,
+    };
 }
 
 // --- SpriteRenderer / MeshFilter / MeshRenderer / SpriteMask --------------------------------
@@ -1317,6 +1311,59 @@ void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents
     extents = {(hi.x - lo.x) / 2, (hi.y - lo.y) / 2, (hi.z - lo.z) / 2};
 }
 
+namespace {
+
+bool frustum_culling_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_FRUSTUM_CULL");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "camera frustum culling off (RADICAL_FRUSTUM_CULL=0)");
+    }
+    return on != 0;
+}
+
+// Gribb-Hartmann 6-plane frustum from GL-style clip matrix (projection * worldToCamera, clip coords in [-w, w]).
+struct Frustum {
+    float p[6][4];
+    bool valid = false;
+
+    static Frustum from_camera(const Camera* cam) {
+        Frustum f;
+        if (!cam) return f;
+        const Matrix4 vp = camera_projection(cam) * camera_world_to_camera(cam);
+        auto set_plane = [&](int idx, int row, float sign) {
+            for (int c = 0; c < 4; c++) {
+                float v = vp.at(3, c) + sign * vp.at(row, c);
+                if (!std::isfinite(v)) return false;
+                f.p[idx][c] = v;
+            }
+            return true;
+        };
+        f.valid = set_plane(0, 0, +1.0f) && set_plane(1, 0, -1.0f) &&
+                  set_plane(2, 1, +1.0f) && set_plane(3, 1, -1.0f) &&
+                  set_plane(4, 2, +1.0f) && set_plane(5, 2, -1.0f);
+        return f;
+    }
+
+    bool intersects_aabb(const Vector3& c, const Vector3& e) const {
+        if (!valid) return true;
+        if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) ||
+            !std::isfinite(e.x) || !std::isfinite(e.y) || !std::isfinite(e.z) ||
+            e.x < 0.0f || e.y < 0.0f || e.z < 0.0f)
+            return true;
+        for (int i = 0; i < 6; i++) {
+            const float a = p[i][0], b = p[i][1], z = p[i][2], d = p[i][3];
+            const float m = a * c.x + b * c.y + z * c.z + d;
+            const float r = std::fabs(a) * e.x + std::fabs(b) * e.y + std::fabs(z) * e.z;
+            if (m + r < 0.0f) return false;
+        }
+        return true;
+    }
+};
+
+}  // namespace
+
 void render_camera_scene_components(Camera* cam) {
     if (!cam || cam->is_destroyed()) return;
     const auto& sprites = objects_of_class_raw(ClassID::SpriteRenderer);
@@ -1370,6 +1417,8 @@ void render_camera_scene_components(Camera* cam) {
     shared_busy = true;
     list.clear();
     const uint32_t mask = cam->culling_mask;
+    const bool cull = frustum_culling_enabled();
+    const Frustum frustum = cull ? Frustum::from_camera(cam) : Frustum{};
 
     for (Object* o : sprites) {
         auto* sr = static_cast<SpriteRenderer*>(o);
@@ -1380,15 +1429,19 @@ void render_camera_scene_components(Camera* cam) {
         // skips most renderers on it alone.
         if (sr->game_object->persistent_asset || !((mask >> (sr->game_object->layer & 31)) & 1u)) continue;
         if (!player::active_in_hierarchy(sr->game_object)) continue;
+        Vector3 bc{0, 0, 0}, be{0, 0, 0};
+        const bool need_bounds = cull || sr->sprite_sort_point == 0;
+        if (need_bounds) {
+            sr->compute_world_bounds(bc, be);
+            if (cull && !frustum.intersects_aabb(bc, be)) continue;
+        }
         Material* mat = sr->active_material(0);
         if (!mat) mat = default_sprite_material();
         int q = mat ? mat->queue() : 3000;
-        Vector3 wp{0, 0, 0};
-        if (sr->sprite_sort_point == 0) {
-            Vector3 e;
-            sr->compute_world_bounds(wp, e);
-        } else if (Transform* t = sr->game_object->transform()) {
-            wp = t->position();
+        Vector3 wp = bc;
+        if (sr->sprite_sort_point != 0) {
+            if (Transform* t = sr->game_object->transform()) wp = t->position();
+            else wp = {0, 0, 0};
         }
         Drawable d;
         d.kind = Drawable::SpriteR;
@@ -1408,10 +1461,11 @@ void render_camera_scene_components(Camera* cam) {
         if (!mr->game_object || mr->game_object->is_destroyed()) continue;
         if (mr->game_object->persistent_asset || !((mask >> (mr->game_object->layer & 31)) & 1u)) continue;
         if (!player::active_in_hierarchy(mr->game_object)) continue;
-        Material* mat = mr->active_material(0);
-        int q = mat ? mat->queue() : 2000;
         Vector3 wp{0, 0, 0}, e;
         mr->compute_world_bounds(wp, e);
+        if (cull && !frustum.intersects_aabb(wp, e)) continue;
+        Material* mat = mr->active_material(0);
+        int q = mat ? mat->queue() : 2000;
         Drawable d;
         d.kind = Drawable::MeshR;
         d.obj = mr;
@@ -1430,11 +1484,12 @@ void render_camera_scene_components(Camera* cam) {
         if (!ss->game_object || ss->game_object->is_destroyed()) continue;
         if (ss->game_object->persistent_asset || !((mask >> (ss->game_object->layer & 31)) & 1u)) continue;
         if (!player::active_in_hierarchy(ss->game_object)) continue;
+        Vector3 wp{0, 0, 0}, e;
+        ss->compute_world_bounds(wp, e);
+        if (cull && !frustum.intersects_aabb(wp, e)) continue;
         Material* mat = ss->active_material(0);
         if (!mat) mat = default_sprite_material();
         int q = mat ? mat->queue() : 3000;
-        Vector3 wp{0, 0, 0}, e;
-        ss->compute_world_bounds(wp, e);
         Drawable d;
         d.kind = Drawable::ShapeR;
         d.obj = ss;
@@ -1453,6 +1508,11 @@ void render_camera_scene_components(Camera* cam) {
         if (!lr->game_object || lr->game_object->is_destroyed()) continue;
         if (lr->game_object->persistent_asset || !((mask >> (lr->game_object->layer & 31)) & 1u)) continue;
         if (!player::active_in_hierarchy(lr->game_object)) continue;
+        if (cull) {
+            Vector3 bc, be;
+            lr->compute_world_bounds(bc, be);
+            if (!frustum.intersects_aabb(bc, be)) continue;
+        }
         Material* mat = lr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
@@ -1476,6 +1536,11 @@ void render_camera_scene_components(Camera* cam) {
         if (!player::active_in_hierarchy(tr->game_object)) continue;
         Transform* t = tr->game_object->transform();
         if (!t) continue;
+        if (cull) {
+            Vector3 bc, be;
+            tr->compute_world_bounds(bc, be);
+            if (!frustum.intersects_aabb(bc, be)) continue;
+        }
         Material* mat = tr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         Drawable d;
@@ -1495,6 +1560,10 @@ void render_camera_scene_components(Camera* cam) {
         if (!pr || pr->is_destroyed() || !pr->game_object || pr->game_object->is_destroyed()) continue;
         if (!((mask >> (pr->game_object->layer & 31)) & 1u)) continue;
         if (!particles::renderer_visible(pr)) continue;
+        if (cull) {
+            Vector3 bc, be;
+            if (particles::renderer_world_bounds(pr, bc, be) && !frustum.intersects_aabb(bc, be)) continue;
+        }
         Material* mat = pr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         Drawable d;

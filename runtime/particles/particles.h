@@ -510,6 +510,8 @@ ParticleSystem* system_of(const ParticleSystemRenderer* r);
 bool renderer_visible(const ParticleSystemRenderer* r);
 // Where the renderer sorts among scene renderers (its system's world position).
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
+// Conservative world-space AABB for frustum culling; returns false if bounds cannot be safely bounded.
+bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`

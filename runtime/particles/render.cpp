@@ -123,6 +123,54 @@ Vector3 renderer_sort_position(const ParticleSystemRenderer* r) {
     return t ? t->position() : Vector3{0, 0, 0};
 }
 
+bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents) {
+    if (!r || r->render_mode == 4 || r->min_particle_size > 0.0f) return false;
+    const ParticleSystem* ps = system_of(r);
+    if (!ps || ps->particles.empty()) return false;
+    Frame f;
+    if (!make_frame(ps, f)) return false;
+    const SystemConfig& c = ps->cfg();
+    const SizeModule& size_mod = c.size.get();
+    const SizeBySpeedModule& size_speed = c.size_by_speed.get();
+    const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
+    const bool stretched = r->render_mode == 1;
+    Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+    bool any = false;
+    for (const Particle& p : ps->particles) {
+        const float t = p.start_lifetime > 0.0f ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+        float sx = p.start_size.x;
+        float sy = c.main.size3d ? p.start_size.y : p.start_size.x;
+        float speed = 0.0f;
+        if (size_speed.enabled || stretched)
+            speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
+        if (size_mod.enabled) {
+            const float mx = size_mod.x.eval(t, rand01(p.seed, kSaltSizeX));
+            sx *= mx;
+            sy *= size_mod.separate_axes ? size_mod.y.eval(t, rand01(p.seed, kSaltSizeY)) : mx;
+        }
+        if (size_speed.enabled) {
+            const float fr = speed_fraction(speed, size_speed.range);
+            const float mx = size_speed.x.eval(fr, rand01(p.seed, kSaltSizeSpeedX));
+            sx *= mx;
+            sy *= size_speed.separate_axes ? size_speed.y.eval(fr, rand01(p.seed, kSaltSizeSpeedY)) : mx;
+        }
+        sx *= scx;
+        sy *= scy;
+        float m = std::max(std::fabs(sx), std::fabs(sy));
+        // Diagonal half-extent of a rotated quad (sqrt(2)/2 ≈ 0.7071), padded conservatively.
+        float rad = m * 0.75f;
+        if (stretched) rad += std::fabs(r->length_scale) * m + speed * std::fabs(r->velocity_scale);
+        const Vector3 wp = f.to_world(p.position);
+        lo = {std::min(lo.x, wp.x - rad), std::min(lo.y, wp.y - rad), std::min(lo.z, wp.z - rad)};
+        hi = {std::max(hi.x, wp.x + rad), std::max(hi.y, wp.y + rad), std::max(hi.z, wp.z + rad)};
+        any = true;
+    }
+    if (!any) return false;
+    center = (lo + hi) * 0.5f;
+    extents = (hi - lo) * 0.5f;
+    return true;
+}
+
 void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     center = {0, 0, 0};
     extents = {0, 0, 0};
