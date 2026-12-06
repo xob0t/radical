@@ -338,7 +338,7 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
 
 Texture* texture_of(int32_t id, const Props& p) {
     const PropValue* v = lookup(id, p);
-    Texture* t = v && v->type == PropValue::Type::Texture ? v->texture : nullptr;
+    Texture* t = v ? v->texture() : nullptr;
     return (t && !t->is_destroyed()) ? t : nullptr;
 }
 
@@ -352,23 +352,22 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
     if (builtin_value(cp.prop, e, v)) {
         have = true;
     } else if ((pv = lookup(cp.prop, p))) {
-        if (pv->type == PropValue::Type::Array) {
+        if (pv->type() == PropValue::Type::Array) {
             const size_t per = cp.matrix ? 16 : 4;
-            pack_param(cp, pv->array.data(), std::min(pv->array.size() / per, size_t(std::max(1, cp.array_size))), dst, room);
+            pack_param(cp, pv->array_data(), std::min(pv->array_size() / per, size_t(std::max(1, cp.array_size))), dst, room);
             return;
         }
-        if (pv->type == PropValue::Type::Texture) return;
-        std::memcpy(v, pv->v, 64);
+        if (pv->type() == PropValue::Type::Texture) return;
+        pv->copy_matrix(v);
         have = true;
     } else {
         const Derived& d = derived(cp.prop);
         if (d.kind != Derived::None) {
             const PropValue* base = lookup(d.base, p);
-            Texture* t = (base && base->type == PropValue::Type::Texture && base->texture && !base->texture->is_destroyed())
-                             ? base->texture
-                             : nullptr;
+            Texture* bt = base ? base->texture() : nullptr;
+            Texture* t = (bt && !bt->is_destroyed()) ? bt : nullptr;
             if (d.kind == Derived::ST) {
-                if (base) std::memcpy(v, base->st, 16);
+                if (base) base->copy_st(v);
                 else v[0] = v[1] = 1;
             } else if (d.kind == Derived::TexelSize) {
                 // The device texture's size: smaller than the logical one for a texture over the device's limit.
@@ -391,7 +390,7 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
 
 float state_float(const StateValue& sv, const Props& p) {
     if (sv.prop >= 0)
-        if (const PropValue* v = lookup(sv.prop, p)) return v->v[0];
+        if (const PropValue* v = lookup(sv.prop, p)) return v->as_float();
     return sv.value;
 }
 

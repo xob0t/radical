@@ -216,6 +216,68 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
                 {"path": p2.resolve().as_posix(), "sha256": sha(b"NS.B::Bar\n")},
             ])
 
+    def test_keep_ui_toolkit_pack_cli_and_data_wiring(self):
+        # Pack manifest accepts boolean keep_ui_toolkit and rejects non-booleans.
+        bad_dir = self.dir / "bad-pack"
+        bad_dir.mkdir()
+        bad_manifest = json.loads((self.pack_dir / "game-pack.json").read_text(encoding="utf-8"))
+        bad_manifest["keep_ui_toolkit"] = "yes"
+        (bad_dir / "game-pack.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+        with self.assertRaises(packs.PackError):
+            packs.load(bad_dir)
+
+        keep_dir = self.dir / "keep-pack"
+        keep_dir.mkdir()
+        keep_manifest = json.loads((self.pack_dir / "game-pack.json").read_text(encoding="utf-8"))
+        keep_manifest["keep_ui_toolkit"] = True
+        (keep_dir / "game-pack.json").write_text(json.dumps(keep_manifest), encoding="utf-8")
+        keep_pack = packs.load(keep_dir)
+        self.assertTrue(keep_pack.keep_ui_toolkit)
+
+        # Verify build.dn2cpp_transpile passes --keep-ui-toolkit for pack flag, CLI flag, and data MonoScript hit.
+        import vita
+        pinned = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": True}
+        fake_dn2cpp = self.dir / "fake-dn2cpp-ui"
+        fake_dn2cpp.mkdir()
+        for label, pack_obj, cli_flag, data_hit, expect_flag in (
+            ("default-off", self.pack, False, None, False),
+            ("pack-true", keep_pack, False, None, True),
+            ("cli-true", self.pack, True, None, True),
+            ("data-monoscript", self.pack, False, ("UnityEngine.UIElements.UIDocument", "UnityEngine.UIElementsModule"), True),
+        ):
+            with self.subTest(case=label):
+                work = self.dir / f"work-ui-{label}"
+                a = type("A", (), {
+                    "arch": "x64", "config": "Release", "backend": "dn2cpp",
+                    "recovered": [], "game": None, "unity": None,
+                    "dn2cpp": str(fake_dn2cpp), "dotnet": "dotnet",
+                    "preserve_list": [], "dn2cpp_keep_ui_toolkit": cli_flag,
+                })()
+                seen_cmds = []
+                with mock.patch.object(build, "WORK", work):
+                    p = build.Paths(a, pack_obj)
+                    p.linked.mkdir(parents=True)
+                    (p.linked / "Game.dll").write_bytes(b"game")
+                    p.dn2cpp_cli = self.dir / f"cli-ui-{label}" / "RadicalDn2Cpp.dll"
+                    p.dn2cpp_cli.parent.mkdir(parents=True, exist_ok=True)
+                    p.dn2cpp_cli.write_bytes(b"cli")
+
+                    def fake_run(cmd, **kw):
+                        seen_cmds.append([str(x) for x in cmd])
+                        if "build" in cmd:
+                            return 0
+                        (p.il2cpp_out / "cpp").mkdir(parents=True, exist_ok=True)
+                        (p.il2cpp_out / "cpp" / "generated.cpp").write_text("// gen\n", encoding="utf-8")
+                        return 0
+
+                    with mock.patch.object(build, "run", fake_run), \
+                         mock.patch.object(build, "_data_ui_toolkit_hit", return_value=data_hit), \
+                         mock.patch.object(vita, "dn2cpp_source", return_value=pinned), \
+                         mock.patch.object(build, "dotnet_framework_dir", return_value=Path("11.0.0")):
+                        build.dn2cpp_transpile(p, a)
+                transpile_cmd = seen_cmds[-1]
+                self.assertEqual("--keep-ui-toolkit" in transpile_cmd, expect_flag, transpile_cmd)
+
 
 class RadicalBackendRooting(unittest.TestCase):
     """End-to-end transpiler test for RadicalBackend multi-assembly rooting, Unity messages,
@@ -628,9 +690,372 @@ namespace Game {
                 # Each Box<T> instantiation's constructor row, and whether it points at a body (an invoker).
                 for arg, want in (("Game_Node", True), ("Int32", True), ("Int16", True),
                                   ("Int64", False), ("Byte", False), ("Double", False)):
-                    rows = [ln for ln in gen.splitlines() if f'{{ ".ctor", &ti_Game_Box_{arg},' in ln]
+                    m_cls = re.search(rf"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{{\s*&ti_Game_Box_{arg},", gen)
+                    m_tbl = re.search(rf"static const RadicalMethodDesc _rad_methods_{m_cls.group(1)}\[\] = \{{(.*?)\n\}};", gen, re.S) if m_cls else None
+                    rows = [ln for ln in m_tbl.group(1).splitlines() if '{ ".ctor",' in ln] if m_tbl else []
                     invokable = any("_rad_inv_" in ln for ln in rows)
                     self.assertEqual(invokable, want, f"Box<{arg}>..ctor row has an invoker: {invokable}")
+
+    def test_trim_unused_engine_roots_and_state_machines(self):
+        """Tests UI Toolkit auto-strip / opt-out / unreadable-DLL fallback, HasRuntimeDispatchInterface filtering,
+        persistent-call arg_types CachedInvokableCall<T> rooting, and struct/state-machine method trimming."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-trim-roots")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """using System;
+namespace UnityEngine {
+    public class Object {}
+    public class Component : Object {}
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+    public class ScriptableObject : Object {}
+    public interface ISerializationCallbackReceiver {
+        void OnBeforeSerialize();
+        void OnAfterDeserialize();
+    }
+    public interface ICanvasRaycastFilter { bool IsRaycastLocationValid(int x); }
+    public sealed class CanvasGroup : Behaviour, ICanvasRaycastFilter {
+        public bool IsRaycastLocationValid(int x) { return x > 0; }
+    }
+    public sealed class NonDispatchAsset : ScriptableObject, ISerializationCallbackReceiver, IDisposable {
+        public void OnBeforeSerialize() {}
+        public void OnAfterDeserialize() {}
+        public void Dispose() {}
+    }
+    public sealed class DisposableOnlyAsset : ScriptableObject, IDisposable {
+        public void Dispose() {}
+    }
+}
+namespace UnityEngine.Events {
+    public abstract class BaseInvokableCall {}
+    public class InvokableCall<T1> : BaseInvokableCall {
+        public InvokableCall(UnityEngine.Object target, System.Reflection.MethodInfo theFunction) {}
+        public virtual void Invoke(T1 arg0) {}
+    }
+    public class CachedInvokableCall<T> : InvokableCall<T> {
+        readonly T m_Arg1;
+        public CachedInvokableCall(UnityEngine.Object target, System.Reflection.MethodInfo theFunction, T argument)
+            : base(target, theFunction) { m_Arg1 = argument; }
+        public override void Invoke(T arg0) { base.Invoke(m_Arg1); }
+    }
+}
+namespace UnityEngine.Playables {
+    public class PlayableAsset : UnityEngine.ScriptableObject {}
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+
+        # Engine module outside s_unityEngineCoreClasses/s_engineLookupClasses with an Object-arg setter.
+        ue_dir_cs = d / "UnityEngine.DirectorModule.cs"
+        ue_dir_cs.write_text(
+            """namespace UnityEngine.Playables {
+    public class PlayableDirector : UnityEngine.Behaviour {
+        public PlayableAsset Current;
+        public void set_playableAsset(PlayableAsset asset) { Current = asset; }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        ue_dir_dll = csc(d / "UnityEngine.DirectorModule.dll", ue_dir_cs, f"-r:{ue_core_dll}")
+
+        ue_uie_cs = d / "UnityEngine.UIElementsModule.cs"
+        ue_uie_cs.write_text(
+            """namespace UnityEngine.UIElements {
+    public class VisualElement {}
+    public class UIDocument : UnityEngine.MonoBehaviour {
+        public VisualElement Root;
+        void OnEnable() { Root = new VisualElement(); }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        ue_uie_dll = csc(d / "UnityEngine.UIElementsModule.dll", ue_uie_cs, f"-r:{ue_core_dll}")
+
+        ue_ui_cs = d / "UnityEngine.UI.cs"
+        ue_ui_cs.write_text(
+            """namespace UnityEngine.UIElements {
+    public class UIToolkitInteroperabilityBridge : UnityEngine.MonoBehaviour {
+        public VisualElement Elem;
+        void Awake() { Elem = new VisualElement(); }
+    }
+}
+namespace UnityEngine.UI {
+    public class Graphic : UnityEngine.MonoBehaviour {
+        void Awake() {}
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        ue_ui_dll = csc(d / "UnityEngine.UI.dll", ue_ui_cs, f"-r:{ue_core_dll}", f"-r:{ue_uie_dll}")
+
+        game_no_ui_cs = d / "GameNoUi.cs"
+        game_no_ui_cs.write_text(
+            """using System;
+using System.Collections;
+using UnityEngine;
+namespace Game {
+    public struct CoroutineStruct : IEnumerator {
+        int _step;
+        public bool MoveNext() { _step++; return _step < 2; }
+        public object Current { get { return _step; } }
+        public void Reset() { _step = 0; }
+        public int HelperMethod() { return _step + 9; }
+    }
+    public class Runner : MonoBehaviour {
+        public static ICanvasRaycastFilter Filter;
+        public static int Value;
+        public IEnumerator Routine() {
+            int captured = 5;
+            Func<int> fn = () => captured + 1;
+            Value = fn();
+            yield return null;
+            Value += 2;
+        }
+        void Update() {
+            var s = new CoroutineStruct();
+            if (s.MoveNext()) Value += s.HelperMethod();
+            var e = Routine();
+            if (e.MoveNext()) Value += 1;
+            if (Filter != null && Filter.IsRaycastLocationValid(1)) Value += 1;
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        game_no_ui_dll = csc(d / "GameNoUi.dll", game_no_ui_cs, f"-r:{ue_core_dll}", f"-r:{ue_ui_dll}")
+
+        game_with_ui_cs = d / "GameWithUi.cs"
+        game_with_ui_cs.write_text(
+            """using UnityEngine;
+using UnityEngine.UIElements;
+namespace Game {
+    public class UiUser : MonoBehaviour {
+        public UIDocument Doc;
+        void Awake() { Doc = null; }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        game_with_ui_dll = csc(d / "GameWithUi.dll", game_with_ui_cs, f"-r:{ue_core_dll}", f"-r:{ue_uie_dll}", f"-r:{ue_ui_dll}")
+
+        bad_dll = d / "CorruptPlugin.dll"
+        bad_dll.write_bytes(b"not a valid PE file")
+
+        pc_tsv = d / "persistent-calls.tsv"
+        pc_tsv.write_text(
+            "# assembly\ttype\tmethod\tmodes\targ_types\n"
+            "UnityEngine.DirectorModule\tUnityEngine.Playables.PlayableDirector\tset_playableAsset\tObject\tUnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule\n",
+            encoding="utf-8",
+        )
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        def run_transpile(name, main_dll, extra_args):
+            out = d / name
+            out.mkdir()
+            cmd = [
+                str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(main_dll),
+                "-r", str(ue_core_dll), "-r", str(ue_dir_dll), "-r", str(ue_uie_dll), "-r", str(ue_ui_dll),
+                "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", str(out),
+            ] + extra_args
+            r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out.glob("generated*.cpp")))
+            return r, gen, out
+
+        # 1. No UIElements ref -> UI Toolkit stripped & logged; HasRuntimeDispatchInterface skips NonDispatchAsset;
+        #    persistent-calls arg_types roots CachedInvokableCall<PlayableAsset>; struct & iterator methods trimmed.
+        r1, gen1, out1 = run_transpile("cpp-strip", game_no_ui_dll, ["--persistent-calls", str(pc_tsv)])
+        self.assertIn("ui toolkit: stripping unused UnityEngine.UIElements interop", r1.stderr)
+        self.assertNotIn("UIToolkitInteroperabilityBridge", gen1)
+        self.assertRegex(gen1, r"CanvasGroup_IsRaycastLocationValid_m[0-9]+")
+        self.assertNotIn("NonDispatchAsset_Dispose_m", gen1)
+        self.assertNotIn("ti_UnityEngine_DisposableOnlyAsset", gen1)
+        # CachedInvokableCall<PlayableAsset> instantiated from persistent-calls column 5!
+        self.assertIn("ti_UnityEngine_Events_CachedInvokableCall_UnityEngine_Playables_PlayableAsset", gen1)
+        self.assertIn('<type fullname="UnityEngine.Playables.PlayableAsset" preserve="nothing" />',
+                      (out1 / "persistent-calls.link.xml").read_text(encoding="utf-8"))
+
+        # Struct implementing IEnumerator keeps MoveNext and get_Current in _rad_methods_*, trims HelperMethod/Reset.
+        m_struct = re.search(r"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{\s*&ti_Game_CoroutineStruct,", gen1)
+        self.assertIsNotNone(m_struct, "CoroutineStruct missing from RadicalClassDesc")
+        m_struct_tbl = re.search(rf"static const RadicalMethodDesc _rad_methods_{m_struct.group(1)}\[\] = \{{(.*?)\n\}};", gen1, re.S)
+        self.assertIsNotNone(m_struct_tbl, "CoroutineStruct has no _rad_methods_ table")
+        self.assertIn('"MoveNext"', m_struct_tbl.group(1))
+        self.assertIn('"get_Current"', m_struct_tbl.group(1))
+        self.assertNotIn('"HelperMethod"', m_struct_tbl.group(1))
+        self.assertNotIn('"Reset"', m_struct_tbl.group(1))
+
+        # Compiler-generated iterator class (<Routine>d__*) keeps MoveNext/get_Current, trims Reset/Dispose.
+        m_iter = re.search(r"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{\s*&ti_Game_Runner__Routine_d__\d+,", gen1)
+        self.assertIsNotNone(m_iter, "Iterator state machine missing from RadicalClassDesc")
+        m_iter_tbl = re.search(rf"static const RadicalMethodDesc _rad_methods_{m_iter.group(1)}\[\] = \{{(.*?)\n\}};", gen1, re.S)
+        self.assertIsNotNone(m_iter_tbl, "Iterator state machine has no _rad_methods_ table")
+        self.assertIn('"MoveNext"', m_iter_tbl.group(1))
+        self.assertIn('get_Current"', m_iter_tbl.group(1))
+        self.assertNotIn('Reset"', m_iter_tbl.group(1))
+
+        # 2. Explicit --keep-ui-toolkit keeps UI Toolkit and does not print the strip line.
+        r2, gen2, _ = run_transpile("cpp-keep-flag", game_no_ui_dll, ["--keep-ui-toolkit"])
+        self.assertNotIn("ui toolkit: stripping", r2.stderr)
+        self.assertIn("UIToolkitInteroperabilityBridge", gen2)
+
+        # 3. Game assembly referencing UnityEngine.UIElementsModule keeps UI Toolkit automatically.
+        r3, gen3, _ = run_transpile("cpp-game-uses-ui", game_with_ui_dll, [])
+        self.assertNotIn("ui toolkit: stripping", r3.stderr)
+        self.assertIn("UIToolkitInteroperabilityBridge", gen3)
+
+        # 4. Unreadable reference assembly logs a warning and keeps UI Toolkit (does not silently strip).
+        out4 = d / "cpp-bad-ref"
+        out4.mkdir()
+        r4 = subprocess.run([
+            str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(game_no_ui_dll),
+            "-r", str(ue_core_dll), "-r", str(ue_dir_dll), "-r", str(ue_uie_dll), "-r", str(ue_ui_dll),
+            "-r", str(bad_dll), "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", str(out4),
+        ], env=clean_env, capture_output=True, text=True, timeout=180)
+        self.assertIn("could not inspect", r4.stderr)
+        self.assertIn("keeping UI Toolkit", r4.stderr)
+        self.assertNotIn("ui toolkit: stripping", r4.stderr)
+
+    def test_trim_reflection_metadata_and_chunked_md_ptr_pool(self):
+        """Under --trim-reflection:
+        - a UnityEngine.Object-derived class in a non-app assembly keeps reflection metadata (for GetMethod),
+          while a plain non-UnityEngine.Object class in that same assembly is stripped;
+        - int[]'s synthetic generic interfaces (IList<int>, IEnumerable<int>, ...) are marked
+          DN2CPP_TF_METADATA_STRIPPED so GetMethods() throws PlatformNotSupportedException rather than returning empty;
+        - metadata blocks share per-chunk md_ptr_<N> pointer pools instead of emitting one pool per block;
+        - per-interface itfmethods_ tables are omitted."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-trim-refl")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """namespace UnityEngine {
+    public class Object {}
+    public class Component : Object {}
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+
+        plugin_cs = d / "PluginAsm.cs"
+        plugin_cs.write_text(
+            """using System;
+using UnityEngine;
+namespace PluginAsm {
+    // Plain [Serializable] class referenced only as a serialized field (not typeof/new'd):
+    // must be DN2CPP_TF_METADATA_STRIPPED under --trim-reflection.
+    [Serializable]
+    public class PlainData {
+        public int Value;
+    }
+    // UnityEngine.Object subclass in a non-app assembly, never typeof'd or new'd in IL
+    // (created by the scene loader at run time): KeepReflectionMetadata must retain its
+    // reflection tables so runtime GetMethod("Ping") succeeds.
+    public class ExtraBehaviour : MonoBehaviour {
+        public PlainData Data;
+        public static int Sink;
+        void Awake() { Sink = Ping(1); }
+        public int Ping(int x) { return x + 1; }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        plugin_dll = csc(d / "PluginAsm.dll", plugin_cs, f"-r:{ue_core_dll}")
+
+        app_cs = d / "AppMain.cs"
+        app_cs.write_text(
+            """using System;
+using UnityEngine;
+namespace AppMain {
+    public class Driver : MonoBehaviour {
+        public static int Sink;
+        public static Type[] ArrItfs;
+        public static object Target;
+        void Awake() {
+            int[] arr = new int[] { 1, 2, 3 };
+            ArrItfs = typeof(int[]).GetInterfaces();
+            Sink = arr.Length + (Target != null && Target.GetType().GetMethod("Ping") != null ? 1 : 0);
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        app_dll = csc(d / "AppMain.dll", app_cs, f"-r:{ue_core_dll}", f"-r:{plugin_dll}")
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        out = d / "cpp"
+        out.mkdir()
+        cmd = [
+            str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(app_dll),
+            "-r", str(ue_core_dll), "-r", str(plugin_dll),
+            "--auto-ref", "--no-ildiet", "--trim-reflection", "-o", str(out),
+        ]
+        r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out.glob("generated*.cpp")))
+
+        def ti_line(cpp_name):
+            rows = [ln for ln in gen.splitlines() if ln.startswith(f"const Dn2CppTypeInfo ti_{cpp_name} = ")]
+            self.assertEqual(len(rows), 1, f"expected 1 TypeInfo for {cpp_name}, got {len(rows)}")
+            return rows[0]
+
+        # 1. Non-app UnityEngine.Object subclass keeps reflection metadata (GetMethod works); plain class is stripped.
+        extra_ti = ti_line("PluginAsm_ExtraBehaviour")
+        self.assertNotIn("DN2CPP_TF_METADATA_STRIPPED", extra_ti)
+        self.assertIn("methtab_PluginAsm_ExtraBehaviour", gen)
+        self.assertIn("DN2CPP_TF_METADATA_STRIPPED", ti_line("PluginAsm_PlainData"))
+
+        # 2. Synthetic generic interface on int[] carries DN2CPP_TF_METADATA_STRIPPED (GetMethods throws PNSE).
+        ilist_ti = ti_line("System_Collections_Generic_IList_Int32")
+        self.assertIn("DN2CPP_TF_METADATA_STRIPPED", ilist_ti)
+
+        # 3. Per-chunk md_ptr_<N> pool: multiple metadata blocks share the same md_ptr_<N> symbol.
+        blocks_m = re.search(r"dn2cpp_metadata_blocks\[\] = \{(.*?)\n\};", gen, re.S)
+        self.assertIsNotNone(blocks_m, "dn2cpp_metadata_blocks[] not found")
+        ptr_syms = re.findall(r"\bmd_ptr_\d+\b", blocks_m.group(1))
+        self.assertGreater(len(ptr_syms), len(set(ptr_syms)),
+                           f"expected per-chunk md_ptr sharing, got {len(ptr_syms)} refs to {len(set(ptr_syms))} pools")
+
+        # 4. Per-interface itfmethods_ tables omitted under --trim-reflection.
+        self.assertNotIn("itfmethods_", gen)
 
 
 if __name__ == "__main__":

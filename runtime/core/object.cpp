@@ -5,8 +5,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +17,66 @@
 #include "core/profile.h"
 
 namespace radical {
+
+namespace {
+
+// Ref-counted intern pool for CompactName: repeated scene/prefab names share one heap block, and
+// entries are freed when their last CompactName drops them. Allocated once and intentionally
+// leaked at process exit so static destruction order cannot race with global/test Objects.
+struct NameInternPool {
+    std::mutex mtx;
+    std::unordered_map<std::string_view, CompactName::Entry*> by_text;
+};
+
+NameInternPool& name_pool() {
+    static NameInternPool* p = new NameInternPool();
+    return *p;
+}
+
+}  // namespace
+
+CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
+    if (!s || n == 0) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    std::string_view sv(s, n);
+    if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
+        ++it->second->refs;
+        return it->second;
+    }
+    const size_t bytes = offsetof(Entry, data) + n + 1;
+    auto* e = static_cast<Entry*>(std::malloc(bytes));
+    if (!e) throw std::bad_alloc();
+    e->refs = 1;
+    e->len = uint32_t(n);
+    std::memcpy(e->data, s, n);
+    e->data[n] = '\0';
+    try {
+        pool.by_text.emplace(std::string_view(e->data, e->len), e);
+    } catch (...) {
+        std::free(e);
+        throw;
+    }
+    return e;
+}
+
+CompactName::Entry* CompactName::intern_retain(Entry* e) {
+    if (!e) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    ++e->refs;
+    return e;
+}
+
+void CompactName::intern_release(Entry* e) {
+    if (!e) return;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    if (--e->refs == 0) {
+        pool.by_text.erase(std::string_view(e->data, e->len));
+        std::free(e);
+    }
+}
 
 namespace {
 
@@ -109,18 +171,24 @@ std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
 // Open addressing (linear probing, backward-shift deletion) over object pointers.
+// 70% max load factor with 1.5x growth and Lemire fast-range indexing keeps probe chains short
+// while avoiding 2x overshoot on large scenes.
 struct PointerSet {
     std::vector<const Object*> slots;
     size_t used = 0;
-    static size_t hash(const Object* p) {
+    static uint32_t hash(const Object* p) {
         uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
         x *= 0x9E3779B97F4A7C15ull;
-        return size_t(x ^ (x >> 29));
+        return uint32_t((x ^ (x >> 29)) >> 32);
     }
-    size_t mask() const { return slots.size() - 1; }
+    size_t home_of(const Object* p) const {
+        return size_t((uint64_t(hash(p)) * uint64_t(slots.size())) >> 32);
+    }
+    size_t next_idx(size_t i) const { return (i + 1 == slots.size()) ? 0 : (i + 1); }
     void insert(const Object* p) {
-        if ((used + 1) * 2 > slots.size()) {
-            std::vector<const Object*> grown(slots.empty() ? 1024 : slots.size() * 2, nullptr);
+        if ((used + 1) * 10 > slots.size() * 7) {
+            const size_t next_cap = slots.empty() ? 1024 : (slots.size() + (slots.size() >> 1));
+            std::vector<const Object*> grown(next_cap, nullptr);
             std::vector<const Object*> old;
             old.swap(slots);
             slots.swap(grown);
@@ -131,24 +199,27 @@ struct PointerSet {
         used++;
     }
     void place(const Object* p) {
-        size_t i = hash(p) & mask();
-        while (slots[i]) i = (i + 1) & mask();
+        size_t i = home_of(p);
+        while (slots[i]) i = next_idx(i);
         slots[i] = p;
     }
     bool contains(const Object* p) const {
         if (slots.empty()) return false;
-        for (size_t i = hash(p) & mask(); slots[i]; i = (i + 1) & mask())
+        for (size_t i = home_of(p); slots[i]; i = next_idx(i))
             if (slots[i] == p) return true;
         return false;
     }
     void erase(const Object* p) {
         if (slots.empty()) return;
-        size_t i = hash(p) & mask();
-        while (slots[i] && slots[i] != p) i = (i + 1) & mask();
+        const size_t cap = slots.size();
+        size_t i = home_of(p);
+        while (slots[i] && slots[i] != p) i = next_idx(i);
         if (!slots[i]) return;
-        for (size_t j = (i + 1) & mask(); slots[j]; j = (j + 1) & mask()) {
-            size_t home = hash(slots[j]) & mask();
-            if (((j - home) & mask()) >= ((j - i) & mask())) {
+        for (size_t j = next_idx(i); slots[j]; j = next_idx(j)) {
+            size_t home = home_of(slots[j]);
+            size_t dist_home = (j >= home) ? (j - home) : (cap - home + j);
+            size_t dist_hole = (j >= i) ? (j - i) : (cap - i + j);
+            if (dist_home >= dist_hole) {
                 slots[i] = slots[j];
                 i = j;
             }
@@ -407,21 +478,21 @@ Object::Object(ClassID id)
     register_object();
 }
 
-const std::string& Object::effective_name() const {
+const CompactName& Object::effective_name() const {
     if (is_component()) {
         if (const GameObject* go = static_cast<const Component*>(this)->game_object) return go->name;
     }
     return name;
 }
 
-void Object::set_effective_name(std::string n) {
+void Object::set_effective_name(std::string_view n) {
     if (is_component()) {
         if (GameObject* go = static_cast<Component*>(this)->game_object) {
-            go->name = std::move(n);
+            go->name = n;
             return;
         }
     }
-    name = std::move(n);
+    name = n;
 }
 
 namespace {
@@ -1256,6 +1327,15 @@ ObjectTableMemory object_table_memory() {
     if (!g_moved.empty() || g_moved.bucket_count() > 0) {
         m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
         m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    }
+    {
+        NameInternPool& pool = name_pool();
+        std::lock_guard<std::mutex> plock(pool.mtx);
+        if (!pool.by_text.empty() || pool.by_text.bucket_count() > 0) {
+            m.slots.add_repeated(pool.by_text.size(),
+                                 sizeof(void*) + sizeof(std::pair<const std::string_view, CompactName::Entry*>));
+            m.slots.add(pool.by_text.bucket_count() * sizeof(void*));
+        }
     }
     return m;
 }
