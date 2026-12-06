@@ -14,13 +14,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
+#include "assets/assets.h"
 #include "core/object.h"
 #include "particles/internal.h"
 #include "particles/particles.h"
 #include "player/player.h"
 #include "render/objects.h"
+#include "serialize/serialized_file.h"
 
 using namespace radical;
 using namespace radical::particles;
@@ -922,6 +927,213 @@ int main() {
         retire_object(ps);
         retire_object(go);
         flush_graveyard();
+    }
+
+    // --- Loader regression: gradient-mode MinMaxGradient omitting maxGradient/minGradient keeps default white ------
+    {
+        auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x >> 24));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x));
+        };
+        auto push_le16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+        };
+        auto push_le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 24));
+        };
+        auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+            push_le32(v, uint32_t(x));
+            push_le32(v, uint32_t(x >> 32));
+        };
+        auto push_f32 = [&](std::vector<uint8_t>& v, float f) {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            push_le32(v, u);
+        };
+        struct TTNode {
+            uint8_t level;
+            const char* type;
+            const char* name;
+            int32_t size;
+            uint32_t flags;
+        };
+        auto write_tree = [&](std::vector<uint8_t>& meta, const std::vector<TTNode>& nodes) {
+            std::string strs;
+            auto intern = [&](const char* s) -> uint32_t {
+                uint32_t off = uint32_t(strs.size());
+                strs.append(s);
+                strs.push_back('\0');
+                return off;
+            };
+            std::vector<std::pair<uint32_t, uint32_t>> offs;
+            offs.reserve(nodes.size());
+            for (const TTNode& n : nodes) offs.push_back({intern(n.type), intern(n.name)});
+            push_le32(meta, uint32_t(nodes.size()));
+            push_le32(meta, uint32_t(strs.size()));
+            for (size_t i = 0; i < nodes.size(); i++) {
+                push_le16(meta, 1);  // version
+                meta.push_back(nodes[i].level);
+                meta.push_back(0);  // type_flags
+                push_le32(meta, offs[i].first);
+                push_le32(meta, offs[i].second);
+                push_le32(meta, uint32_t(nodes[i].size));
+                push_le32(meta, uint32_t(i));
+                push_le32(meta, nodes[i].flags);
+            }
+            meta.insert(meta.end(), strs.begin(), strs.end());
+        };
+
+        // Type 0: ParticleSystem whose InitialModule.startColor has ONLY minMaxState (no maxGradient/minGradient).
+        const std::vector<TTNode> tree_missing_grad = {
+            {0, "ParticleSystem", "Base", -1, 0},
+            {1, "InitialModule", "InitialModule", -1, 0},
+            {2, "MinMaxGradient", "startColor", -1, 0},
+            {3, "UInt16", "minMaxState", 2, 0x4000},
+        };
+        // Type 1: ParticleSystem with an explicit maxGradient (2 color keys + 2 alpha keys + mode).
+        const std::vector<TTNode> tree_explicit_grad = {
+            {0, "ParticleSystem", "Base", -1, 0},
+            {1, "InitialModule", "InitialModule", -1, 0},
+            {2, "MinMaxGradient", "startColor", -1, 0},
+            {3, "UInt16", "minMaxState", 2, 0x4000},
+            {3, "Gradient", "maxGradient", -1, 0},
+            {4, "ColorRGBA", "key0", 16, 0},
+            {5, "float", "r", 4, 0},
+            {5, "float", "g", 4, 0},
+            {5, "float", "b", 4, 0},
+            {5, "float", "a", 4, 0},
+            {4, "ColorRGBA", "key1", 16, 0},
+            {5, "float", "r", 4, 0},
+            {5, "float", "g", 4, 0},
+            {5, "float", "b", 4, 0},
+            {5, "float", "a", 4, 0},
+            {4, "UInt16", "ctime0", 2, 0},
+            {4, "UInt16", "ctime1", 2, 0},
+            {4, "UInt16", "atime0", 2, 0},
+            {4, "UInt16", "atime1", 2, 0},
+            {4, "int", "m_Mode", 4, 0},
+            {4, "UInt8", "m_NumColorKeys", 1, 0},
+            {4, "UInt8", "m_NumAlphaKeys", 1, 0x4000},
+        };
+
+        // Payloads for 3 objects:
+        //   obj 1 (type 0): minMaxState = kGradient (1), omitted maxGradient
+        //   obj 2 (type 0): minMaxState = kTwoGradients (3), omitted maxGradient & minGradient
+        //   obj 3 (type 1): minMaxState = kGradient (1), explicit red -> blue maxGradient
+        std::vector<uint8_t> pay1, pay2, pay3;
+        push_le16(pay1, uint16_t(kGradient));
+        push_le16(pay1, 0);  // align4
+        push_le16(pay2, uint16_t(kTwoGradients));
+        push_le16(pay2, 0);  // align4
+        push_le16(pay3, uint16_t(kGradient));
+        push_le16(pay3, 0);  // align4
+        push_f32(pay3, 1.0f); push_f32(pay3, 0.0f); push_f32(pay3, 0.0f); push_f32(pay3, 1.0f);  // key0 = red
+        push_f32(pay3, 0.0f); push_f32(pay3, 0.0f); push_f32(pay3, 1.0f); push_f32(pay3, 1.0f);  // key1 = blue
+        push_le16(pay3, 0); push_le16(pay3, 65535);  // ctime0, ctime1
+        push_le16(pay3, 0); push_le16(pay3, 65535);  // atime0, atime1
+        push_le32(pay3, 0);                          // m_Mode = Blend
+        pay3.push_back(2);                           // m_NumColorKeys
+        pay3.push_back(2);                           // m_NumAlphaKeys
+        pay3.push_back(0); pay3.push_back(0);        // align4
+
+        std::vector<uint8_t> meta;
+        const char* ver = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+        push_le32(meta, 5);   // platform
+        meta.push_back(1);    // enable_type_tree = true
+        push_le32(meta, 2);   // 2 types
+        for (int ti = 0; ti < 2; ti++) {
+            push_le32(meta, int32_t(ClassID::ParticleSystem));
+            meta.push_back(0);              // stripped
+            push_le16(meta, 0xFFFF);        // script_type_index = -1
+            for (int i = 0; i < 16; i++) meta.push_back(0);  // old_type_hash
+            write_tree(meta, ti == 0 ? tree_missing_grad : tree_explicit_grad);
+        }
+        push_le32(meta, 3);  // 3 objects
+        auto push_obj = [&](int64_t pid, uint32_t off, uint32_t sz, uint32_t type_idx) {
+            while (meta.size() % 4) meta.push_back(0);
+            push_le64(meta, uint64_t(pid));
+            push_le32(meta, off);
+            push_le32(meta, sz);
+            push_le32(meta, type_idx);
+        };
+        const uint32_t off1 = 0;
+        const uint32_t off2 = uint32_t(pay1.size());
+        const uint32_t off3 = off2 + uint32_t(pay2.size());
+        push_obj(101, off1, uint32_t(pay1.size()), 0);
+        push_obj(102, off2, uint32_t(pay2.size()), 0);
+        push_obj(103, off3, uint32_t(pay3.size()), 1);
+        push_le32(meta, 0);  // scripts
+        push_le32(meta, 0);  // externals
+        meta.push_back(0);   // user_info
+
+        const uint32_t header_size = 20;
+        const uint32_t data_offset = (header_size + uint32_t(meta.size()) + 15u) & ~15u;
+        const uint32_t file_size = data_offset + off3 + uint32_t(pay3.size());
+        std::vector<uint8_t> file_bytes;
+        file_bytes.reserve(file_size);
+        push_be32(file_bytes, uint32_t(meta.size()));
+        push_be32(file_bytes, file_size);
+        push_be32(file_bytes, 17);
+        push_be32(file_bytes, data_offset);
+        file_bytes.push_back(0); file_bytes.push_back(0); file_bytes.push_back(0); file_bytes.push_back(0);
+        file_bytes.insert(file_bytes.end(), meta.begin(), meta.end());
+        file_bytes.resize(data_offset, 0);
+        file_bytes.insert(file_bytes.end(), pay1.begin(), pay1.end());
+        file_bytes.insert(file_bytes.end(), pay2.begin(), pay2.end());
+        file_bytes.insert(file_bytes.end(), pay3.begin(), pay3.end());
+
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "radical_particles_gradient_default_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream out(tmp_dir / "globalgamemanagers", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(file_bytes.data()), std::streamsize(file_bytes.size()));
+        }
+        const bool opened = assets::open(tmp_dir.string(), std::string());
+        expect(opened, "opened synthetic SerializedFile for ParticleSystem gradient-default load test");
+        if (opened) {
+            serialize::SerializedFile* ggm = assets::db().file("globalgamemanagers");
+            auto load_ps = [&](int64_t pid) -> ParticleSystem* {
+                const serialize::ObjectInfo* oi = ggm ? ggm->find(pid) : nullptr;
+                return oi ? dynamic_cast<ParticleSystem*>(assets::load(serialize::ObjectHandle{ggm, oi})) : nullptr;
+            };
+            ParticleSystem* ps1 = load_ps(101);
+            expect(ps1 != nullptr && ps1->cfg().main.start_color.mode == kGradient,
+                   "loaded kGradient ParticleSystem with omitted maxGradient");
+            if (ps1) {
+                Color c = ps1->cfg().main.start_color.eval(0.5f, 0.5f);
+                expect(near(c.r, 1.0f) && near(c.g, 1.0f) && near(c.b, 1.0f) && near(c.a, 1.0f),
+                       "omitted maxGradient preserves solid-white Gradient default (not all-zero)");
+            }
+            ParticleSystem* ps2 = load_ps(102);
+            expect(ps2 != nullptr && ps2->cfg().main.start_color.mode == kTwoGradients,
+                   "loaded kTwoGradients ParticleSystem with omitted maxGradient/minGradient");
+            if (ps2) {
+                Color c_lo = ps2->cfg().main.start_color.eval(0.5f, 0.0f);
+                Color c_hi = ps2->cfg().main.start_color.eval(0.5f, 1.0f);
+                expect(near(c_lo.r, 1.0f) && near(c_lo.a, 1.0f) && near(c_hi.r, 1.0f) && near(c_hi.a, 1.0f),
+                       "omitted maxGradient/minGradient preserve solid-white defaults in kTwoGradients");
+            }
+            ParticleSystem* ps3 = load_ps(103);
+            expect(ps3 != nullptr && ps3->cfg().main.start_color.mode == kGradient,
+                   "loaded kGradient ParticleSystem with explicit maxGradient");
+            if (ps3) {
+                Color c0 = ps3->cfg().main.start_color.eval(0.0f, 0.5f);
+                Color c1 = ps3->cfg().main.start_color.eval(1.0f, 0.5f);
+                expect(near(c0.r, 1.0f) && near(c0.b, 0.0f) && near(c1.r, 0.0f) && near(c1.b, 1.0f),
+                       "explicit maxGradient keys still load red-to-blue accurately");
+            }
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
