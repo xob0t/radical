@@ -16,7 +16,8 @@ using managed::ManagedSpanWrapper;
 
 RADICAL_ICALL("UnityEngine.Shader::PropertyToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               shader_property_to_id, (ManagedSpanWrapper* name)) {
-    return property_id(managed::to_utf8(name));
+    if (!name || !name->begin || name->length <= 0) return property_id(std::string_view{});
+    return property_id_utf16(static_cast<const uint16_t*>(name->begin), name->length);
 }
 
 RADICAL_ICALL("UnityEngine.Shader::TagToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t, shader_tag_to_id,

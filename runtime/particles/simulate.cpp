@@ -71,8 +71,8 @@ Vector3 world_to_sim_point(const Frame& f, Vector3 wp) {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979f;
-constexpr float kDeg2Rad = kPi / 180.0f;
+using unity_math::kDeg2Rad;
+using unity_math::kPi;
 // Emission accumulators round up across float steps (50 steps of 0.02 s at 10/s make 10, not 9.99...).
 constexpr double kAccumSlack = 1e-4;
 

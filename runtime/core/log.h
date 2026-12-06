@@ -49,8 +49,10 @@
 //   with no handler.
 #pragma once
 
+#include <atomic>
 #include <cstdarg>
 #include <cstddef>
+#include <cstdint>
 
 namespace radical {
 
@@ -90,6 +92,48 @@ bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...)
 #endif
     ;
 
+// Per-site cap for log_once_key() / R*_ONCE_KEY so dynamic keys cannot grow memory unboundedly.
+constexpr size_t kLogOnceKeyCap = 512;
+
+// Monotonic reset epoch for once-logging sites (starts at 1; incremented by log_reset_once_for_test()).
+uint32_t log_once_epoch();
+// TEST-ONLY: resets every RLOG_ONCE / RWARN_ONCE / RERROR_ONCE, log_once_key(), and LogOnceLimit site.
+void log_reset_once_for_test();
+
+// One boolean once-site. Lock-free on the hot path; thread-safe and resettable via log_reset_once_for_test().
+struct LogOnceFlag {
+    std::atomic<uint32_t> epoch{0};
+};
+bool log_once_claim(LogOnceFlag& flag);
+
+// One bounded, keyed once-site (at most kLogOnceKeyCap keys per reset epoch). Thread-safe and resettable.
+struct LogOnceKeySite {
+    std::atomic<void*> state{nullptr};
+};
+bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, size_t cap = kLogOnceKeyCap);
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t cap = kLogOnceKeyCap);
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, size_t cap = kLogOnceKeyCap);
+
+// Bounded keyed logging: emits the line at most once per distinct key at `site` (capped at kLogOnceKeyCap keys
+// per reset epoch). Returns true if this call claimed `key` and logged the line.
+bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, uint64_t key, const char* fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(gnu_printf, 5, 6)))
+#endif
+    ;
+bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, const char* key, const char* fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(gnu_printf, 5, 6)))
+#endif
+    ;
+
+// One count-limited site (e.g. log the first N occurrences). Lock-free, thread-safe, and resettable.
+struct LogOnceLimit {
+    std::atomic<uint64_t> packed{0};  // high 32 bits = epoch, low 32 bits = count
+};
+// Returns the 0-based count before incrementing if below `limit`, or `limit` once the cap is reached.
+uint32_t log_once_take(LogOnceLimit& site, uint32_t limit);
+
 // TEST-ONLY (tests/core/log_test.cpp).
 // While held, the writer takes nothing, so the queue fills.
 void log_hold_writer_for_test(bool hold);
@@ -122,5 +166,35 @@ void log_set_inflight_hook_for_test(LogInflightHookForTest hook);
 #define RERROR(tag, ...) ::radical::logf(::radical::LogLevel::Error, tag, __VA_ARGS__)
 #define RLOG_NOWAIT(tag, ...) ::radical::logf_nowait(::radical::LogLevel::Info, tag, __VA_ARGS__)
 #define RERROR_NOWAIT(tag, ...) ::radical::logf_nowait(::radical::LogLevel::Error, tag, __VA_ARGS__)
+#define RLOG_ONCE(tag, ...)                                                               \
+    do {                                                                                  \
+        static ::radical::LogOnceFlag radical_log_once_flag_;                             \
+        if (::radical::log_once_claim(radical_log_once_flag_)) RLOG(tag, __VA_ARGS__);    \
+    } while (0)
+#define RWARN_ONCE(tag, ...)                                                              \
+    do {                                                                                  \
+        static ::radical::LogOnceFlag radical_log_once_flag_;                             \
+        if (::radical::log_once_claim(radical_log_once_flag_)) RWARN(tag, __VA_ARGS__);   \
+    } while (0)
+#define RERROR_ONCE(tag, ...)                                                             \
+    do {                                                                                  \
+        static ::radical::LogOnceFlag radical_log_once_flag_;                             \
+        if (::radical::log_once_claim(radical_log_once_flag_)) RERROR(tag, __VA_ARGS__);  \
+    } while (0)
+#define RLOG_ONCE_KEY(tag, key, ...)                                                              \
+    do {                                                                                          \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RLOG(tag, __VA_ARGS__); \
+    } while (0)
+#define RWARN_ONCE_KEY(tag, key, ...)                                                             \
+    do {                                                                                          \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RWARN(tag, __VA_ARGS__); \
+    } while (0)
+#define RERROR_ONCE_KEY(tag, key, ...)                                                            \
+    do {                                                                                          \
+        static ::radical::LogOnceKeySite radical_log_once_key_site_;                              \
+        if (::radical::log_once_claim_key(radical_log_once_key_site_, (key))) RERROR(tag, __VA_ARGS__); \
+    } while (0)
 
 }  // namespace radical

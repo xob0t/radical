@@ -367,12 +367,8 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     render::Material* mat = r->active_material(0);
     if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
     if (r->render_mode == 4) {  // Mesh: not drawn
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            RWARN("particles", "ParticleSystemRenderer mesh render mode is not drawn ('%s')",
-                  r->game_object->name.c_str());
-        }
+        RWARN_ONCE("particles", "ParticleSystemRenderer mesh render mode is not drawn ('%s')",
+                   r->game_object->name.c_str());
         return;
     }
     Frame f;

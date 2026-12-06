@@ -300,6 +300,13 @@ namespace UnityEngine.Playables {
         protected void OnRectTransformDimensionsChange() { UiCallbackHits += 1; }
         protected void OnCanvasGroupChanged() { UiCallbackHits += 2; }
     }
+    // A persistent call's target type (Button) with the method on its base, in an assembly no root names.
+    public class Selectable : UnityEngine.MonoBehaviour {
+        public static int Selected;
+        public void Select() { Selected += 1; }
+        public void Select(int times) { Selected += times; }
+    }
+    public class Button : Selectable {}
 }
 """,
             encoding="utf-8",
@@ -356,6 +363,12 @@ namespace SecondGame {
     public class ReflectionOnlyTarget {
         public int Ping(int x) { return x + 100; }
         public int UnpreservedDead(int x) { return x - 1; }
+    }
+
+    // A targetless persistent call's static method, on a class nothing else names.
+    public static class StaticCallTarget {
+        public static int Fired;
+        static void Fire(string why) { Fired += why.Length; }
     }
 
     // Persistent UnityEvent listener shapes: each UnityEngine.Object parameter type gets a
@@ -491,14 +504,25 @@ namespace Shared {
         # Now run with --root-assembly SecondaryGame (rootAll=true default): UnpreservedDead MUST be rooted!
         out_dir2 = d / "cpp-root-asm"
         out_dir2.mkdir()
+        # The targets tools/recovered/persistent_calls.py would list from the game's data.
+        persistent_calls = d / "persistent-calls.tsv"
+        persistent_calls.write_text(
+            "# assembly\ttype\tmethod\tmodes\n"
+            "SecondaryGame\tSecondGame.Listener\tOnArg\tObject\n"
+            "UnityEngine.UI\tUnityEngine.UI.Button\tSelect\tVoid\n"
+            "SecondaryGame\tSecondGame.StaticCallTarget\tFire\tString\n"
+            "GoneAssembly\tGone.Type\tNothing\tVoid\n",
+            encoding="utf-8",
+        )
         cmd2 = [
             str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll),
             str(main_dll),
             "-r", str(ue_core_dll),
             "-r", str(ue_ui_dll),
             "-r", str(second_dll),
-            "--auto-ref", "--no-ildiet",
+            "--auto-ref", "--no-ildiet", "--trim-reflection",
             "--root-assembly", "SecondaryGame",
+            "--persistent-calls", str(persistent_calls),
             "-o", str(out_dir2),
         ]
         r_run2 = subprocess.run(cmd2, env=clean_env, capture_output=True, text=True, timeout=180)
@@ -506,6 +530,28 @@ namespace Shared {
         gen_text2 = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir2.glob("generated*.cpp")))
         dead_inv2 = [ln for ln in gen_text2.splitlines() if '"UnpreservedDead"' in ln and "_rad_inv_" in ln]
         self.assertTrue(dead_inv2, "UnpreservedDead should be rooted when --root-assembly SecondaryGame is passed")
+
+        # --persistent-calls under --trim-reflection: each target type keeps its reflection metadata (SecondaryGame
+        # isn't the first root assembly, so dn2cpp's own rule keeps none of its classes), and the method is kept on
+        # the class that declares it, every overload: Button's Select is Selectable's, in an assembly no root names.
+        # A target missing from the build is no error. A class no call targets stays stripped.
+        link_xml = (out_dir2 / "persistent-calls.link.xml").read_text(encoding="utf-8")
+        self.assertIn('<type fullname="UnityEngine.UI.Button" preserve="nothing" />', link_xml)
+        self.assertIn('<type fullname="UnityEngine.UI.Selectable">', link_xml)
+        self.assertIn("no type Gone.Type", r_run2.stderr)
+
+        def stripped(cpp_name):
+            rows = [ln for ln in gen_text2.splitlines() if ln.startswith(f"const Dn2CppTypeInfo ti_{cpp_name} = ")]
+            self.assertEqual(len(rows), 1, f"no type info for {cpp_name}")
+            return "DN2CPP_TF_METADATA_STRIPPED" in rows[0]
+        for kept in ("SecondGame_Listener", "UnityEngine_UI_Button", "UnityEngine_UI_Selectable",
+                     "SecondGame_StaticCallTarget", "UnityEngine_MonoBehaviour"):
+            with self.subTest(kept=kept):
+                self.assertFalse(stripped(kept), f"{kept} lost its reflection metadata under --trim-reflection")
+        self.assertTrue(stripped("SecondGame_PlainListenerArg"), "a class no call targets kept its reflection metadata")
+        self.assertEqual(len(set(re.findall(r"(?<![A-Za-z0-9_])Selectable_Select_m[0-9]+\(", gen_text2))), 2,
+                         "Selectable.Select (both overloads) was not kept")
+        self.assertRegex(gen_text2, r"(?<![A-Za-z0-9_])StaticCallTarget_Fire_m[0-9]+\(", "the static target was not kept")
 
 
     def test_serialized_field_constructors(self):

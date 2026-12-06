@@ -10,6 +10,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,6 +84,27 @@ std::atomic<LogDeviceHookForTest> g_device_hook{nullptr};
 std::atomic<bool> g_fail_writer_start{false};
 std::atomic<LogCvNotifyHookForTest> g_cv_notify_hook{nullptr};
 std::atomic<LogInflightHookForTest> g_inflight_hook{nullptr};
+std::atomic<uint32_t> g_once_epoch{1};
+
+struct OnceKeyTable {
+    std::mutex mu;
+    uint32_t epoch = 0;
+    std::unordered_set<uint64_t> u64_keys;
+    std::unordered_set<std::string> str_keys;
+};
+
+OnceKeyTable& once_key_table(LogOnceKeySite& site) {
+    void* p = site.state.load(std::memory_order_acquire);
+    if (!p) {
+        auto* fresh = new OnceKeyTable();  // never destroyed: safe during static destruction
+        if (site.state.compare_exchange_strong(p, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            p = fresh;
+        } else {
+            delete fresh;
+        }
+    }
+    return *static_cast<OnceKeyTable*>(p);
+}
 
 void notify_cv(std::condition_variable& cv, bool all) {
     if (LogCvNotifyHookForTest hook = g_cv_notify_hook.load(std::memory_order_acquire)) hook(&cv);
@@ -1056,6 +1079,98 @@ bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...) {
     const size_t n = format_line(line, level, tag, fmt, args, result);
     va_end(args);
     return submit(level, line, n, result, false);
+}
+
+uint32_t log_once_epoch() { return g_once_epoch.load(std::memory_order_acquire); }
+
+void log_reset_once_for_test() {
+    uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t next = (cur + 1 == 0) ? 1u : cur + 1;
+        if (g_once_epoch.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+    }
+}
+
+bool log_once_claim(LogOnceFlag& flag) {
+    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+    if (flag.epoch.load(std::memory_order_acquire) == cur) return false;
+    return flag.epoch.exchange(cur, std::memory_order_acq_rel) != cur;
+}
+
+bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, size_t cap) {
+    if (cap == 0) return false;
+    OnceKeyTable& t = once_key_table(site);
+    std::lock_guard<std::mutex> lock(t.mu);
+    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+    if (t.epoch != cur) {
+        t.u64_keys.clear();
+        t.str_keys.clear();
+        t.epoch = cur;
+    }
+    if (t.u64_keys.find(key) != t.u64_keys.end()) return false;
+    if (t.u64_keys.size() + t.str_keys.size() >= cap) return false;
+    t.u64_keys.insert(key);
+    return true;
+}
+
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, size_t cap) {
+    if (cap == 0) return false;
+    OnceKeyTable& t = once_key_table(site);
+    std::lock_guard<std::mutex> lock(t.mu);
+    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+    if (t.epoch != cur) {
+        t.u64_keys.clear();
+        t.str_keys.clear();
+        t.epoch = cur;
+    }
+    std::string s = key ? std::string(key, key_len) : std::string();
+    if (t.str_keys.find(s) != t.str_keys.end()) return false;
+    if (t.u64_keys.size() + t.str_keys.size() >= cap) return false;
+    t.str_keys.insert(std::move(s));
+    return true;
+}
+
+bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t cap) {
+    return log_once_claim_key(site, key, key ? std::strlen(key) : 0, cap);
+}
+
+bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, uint64_t key, const char* fmt, ...) {
+    if (!log_once_claim_key(site, key)) return false;
+    char line[4096 + 32];
+    bool result = false;
+    va_list args;
+    va_start(args, fmt);
+    const size_t n = format_line(line, level, tag, fmt, args, result);
+    va_end(args);
+    submit(level, line, n, result, true);
+    return true;
+}
+
+bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, const char* key, const char* fmt, ...) {
+    if (!log_once_claim_key(site, key)) return false;
+    char line[4096 + 32];
+    bool result = false;
+    va_list args;
+    va_start(args, fmt);
+    const size_t n = format_line(line, level, tag, fmt, args, result);
+    va_end(args);
+    submit(level, line, n, result, true);
+    return true;
+}
+
+uint32_t log_once_take(LogOnceLimit& site, uint32_t limit) {
+    if (limit == 0) return 0;
+    const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
+    uint64_t prev = site.packed.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t prev_epoch = uint32_t(prev >> 32);
+        const uint32_t prev_count = prev_epoch == cur ? uint32_t(prev & 0xffffffffu) : 0u;
+        if (prev_count >= limit) return limit;
+        const uint64_t next = (uint64_t(cur) << 32) | uint64_t(prev_count + 1);
+        if (site.packed.compare_exchange_weak(prev, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            return prev_count;
+    }
 }
 
 }  // namespace radical
