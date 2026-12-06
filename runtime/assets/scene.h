@@ -30,7 +30,12 @@ void forget_scene_metadata(const Object* o);
 // The script execution order of a MonoBehaviour loaded from data (0 otherwise).
 int32_t execution_order(const MonoBehaviour* mb);
 
-// How reading the managed fields of a MonoBehaviour loaded from data went; null for others.
+// Whether to retain per-MonoBehaviour FieldReadResult summaries in memory (needed only by --probe fields).
+void set_keep_field_results(bool keep);
+
+// How reading the managed fields of a MonoBehaviour loaded from data went; null unless retained.
 const FieldReadResult* field_result(const Object* mb);
+
+void scene_metadata_memory(HeapBytes& field_results, HeapBytes& exec_order, size_t& field_result_count);
 
 }  // namespace radical::assets

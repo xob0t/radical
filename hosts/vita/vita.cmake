@@ -12,6 +12,7 @@ set(RADICAL_VITA_VERSION "01.00")
 add_executable(radical_vita hosts/vita/main.cpp)
 target_link_libraries(radical_vita PRIVATE
   radical_runtime
+  radical_probes
   SceGxm_stub
   SceDisplay_stub
   SceCtrl_stub

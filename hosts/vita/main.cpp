@@ -336,7 +336,7 @@ void probe_audio() {
     std::vector<AudioClip*> clips;
     for (serialize::SerializedFile* f : db.files())
         for (const serialize::ObjectInfo& info : f->objects())
-            if (info.class_id == 83 && clips.size() < 4)
+            if (f->object_class_id(info) == 83 && clips.size() < 4)
                 if (auto* c = dynamic_cast<AudioClip*>(assets::load({f, &info}))) clips.push_back(c);
     audio::Mixer* mx = audio::mixer();
     check(mx != nullptr, "the audio engine started (sceAudioOut)");
