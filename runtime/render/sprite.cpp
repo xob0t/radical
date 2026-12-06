@@ -1563,7 +1563,7 @@ void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents
     extents = {(hi.x - lo.x) / 2, (hi.y - lo.y) / 2, (hi.z - lo.z) / 2};
 }
 
-void render_camera_scene_components(Camera* cam) {
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) {
     if (!cam || cam->is_destroyed()) return;
     g_cache_meshes.refresh(ClassID::MeshRenderer);
     const auto canvases_snap = g_cache_canvases.get();
@@ -1771,7 +1771,7 @@ void render_camera_scene_components(Camera* cam) {
             continue;
         if (frustum.valid) {
             Vector3 bc, be;
-            if (particles::renderer_world_bounds(pr, bc, be, player::state.frame_count) &&
+            if (particles::renderer_world_bounds(pr, bc, be, particle_bounds_stamp) &&
                 !frustum.intersects_aabb(bc, be))
                 continue;
         }
