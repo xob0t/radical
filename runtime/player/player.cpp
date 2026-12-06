@@ -135,25 +135,23 @@ PlayableDirector* live_director(int32_t id) {
 // pass makes the next pass rebuild it; scripts made during a pass wait for the next one. A listed script may be retired
 // during the pass (is_destroyed()); the graveyard keeps its memory until the frame's end, after every pass, and a
 // retirement changes the generation, so no list outlives it into the next frame.
-using ScriptList = std::shared_ptr<const std::vector<MonoBehaviour*>>;
+using ScriptList = ClassCache<MonoBehaviour>::Snapshot;
 struct ScriptOrder {
-    uint64_t generation = ~uint64_t(0);
+    ClassCache<MonoBehaviour> cache{ClassID::MonoBehaviour};
     ScriptList all;
     // The scripts whose class has a message (Messages member), or whose class wasn't bound when the list was made.
     std::vector<std::pair<const MethodInfo* Messages::*, ScriptList>> by_message;
 } g_script_order;
 
 const ScriptOrder& script_order() {
-    const uint64_t gen = class_generation(ClassID::MonoBehaviour);
-    if (g_script_order.all && g_script_order.generation == gen) return g_script_order;
-    std::vector<MonoBehaviour*> out = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
-    std::sort(out.begin(), out.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
-        if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
-        return a->creation < b->creation;
-    });
-    g_script_order.generation = gen;
-    g_script_order.all = std::make_shared<const std::vector<MonoBehaviour*>>(std::move(out));
-    g_script_order.by_message.clear();
+    bool rebuilt = false;
+    g_script_order.all = g_script_order.cache.get(
+        [](const MonoBehaviour* a, const MonoBehaviour* b) {
+            if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+            return a->creation < b->creation;
+        },
+        &rebuilt);
+    if (rebuilt) g_script_order.by_message.clear();
     return g_script_order;
 }
 
@@ -1762,10 +1760,10 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
     } else if (pick == MessagePick::Parameterless) {
         r.method = found[size_t(level)].none;
     } else if (pick == MessagePick::RequiresOne) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(name).second)
-            RERROR("Debug", "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
-                   "function requires 1.", name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+        RERROR_ONCE_KEY("Debug", name.c_str(),
+                        "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
+                        "function requires 1.",
+                        name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
     }
     return cache.emplace(key, r).first->second;
 }
@@ -1826,9 +1824,11 @@ bool active_in_hierarchy(const GameObject* go) {
 
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return out;
     for (Object* o : all_objects()) {
         auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && go->tag == tag && active_in_hierarchy(go)) out.push_back(go);
+        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
     }
     std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
     return out;
@@ -2167,7 +2167,6 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             retire_object(old);  // freed at the next safe point: callers may still hold `old`
         } else {
             rt->game_object = go;
-            rt->name = go->name;
             go->components.insert(go->components.begin(), rt);
         }
         return rt;
@@ -2178,10 +2177,9 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         auto* p = new Placeholder();
         p->component = true;
         c = p;
-        static std::map<Il2CppClass*, int> logged;
-        if (logged[klass]++ == 0)
-            RLOG("player", "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
-                 managed::class_full_name(klass).c_str(), go->name.c_str());
+        RLOG_ONCE_KEY("player", uint64_t(reinterpret_cast<uintptr_t>(klass)),
+                      "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
+                      managed::class_full_name(klass).c_str(), go->name.c_str());
     }
     c->managed_class = klass;
     go->add_component(c);
@@ -2470,7 +2468,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
-        dst_go->tag = src_go->tag;
+        dst_go->tag_id = src_go->tag_id;
         dst_go->active = src_go->active;
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
@@ -2616,7 +2614,6 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 }
             }
             if (klass && !dst_c->managed_class.load(std::memory_order_acquire)) dst_c->managed_class = klass;
-            dst_c->name = dst_go->name;
             dst_go->add_component(dst_c);
             clone_map[src_c] = dst_c;
         }
@@ -3723,6 +3720,12 @@ void engine_managed_init() {
     runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
+namespace {
+ProbeRunner g_probe_runner = nullptr;
+}  // namespace
+
+void set_probe_runner(ProbeRunner fn) { g_probe_runner = fn; }
+
 int run(const Options& options) {
     timing::init();
     // The per-frame record goes beside the icall report (stats.h).
@@ -3752,6 +3755,7 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 1;
     }
+    if (!options.probe.empty()) assets::set_keep_field_results(true);
     {
         assets::LoadedScene scene;
         bool loaded;
@@ -3779,7 +3783,13 @@ int run(const Options& options) {
     if (!options.probe.empty()) {
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
         icalls::set_phase("probe " + options.probe);
-        int rc = run_probes(options.probe);
+        int rc = 1;
+        if (g_probe_runner) {
+            rc = g_probe_runner(options.probe);
+        } else {
+            RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
+                   options.probe.c_str());
+        }
         icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;

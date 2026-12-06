@@ -52,9 +52,12 @@ void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip,
         const char* v = std::getenv("RADICAL_AUDIO_LOG");
         return v && *v == '1';
     }();
-    static int count = 0;
-    if (!all && count >= 32) return;
-    if (!all && ++count == 32) RLOG("audio", "(further play events not logged; RADICAL_AUDIO_LOG=1 logs all)");
+    static LogOnceLimit limit;
+    if (!all) {
+        const uint32_t n = log_once_take(limit, 32);
+        if (n >= 32) return;
+        if (n == 31) RLOG("audio", "(further play events not logged; RADICAL_AUDIO_LOG=1 logs all)");
+    }
     audio::Mixer* m = audio::mixer();
     RLOG("audio", "%s '%s' on source %d (%g, loop %d, volume %.3g, pan %.3g) at dspTime %.6f", what,
          clip ? clip->name.c_str() : "(no clip)", s->instance_id, arg, int(s->source.loop), double(s->source.volume),
@@ -162,11 +165,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::SetPitch_Injected(System.IntPtr,System.S
     if (!s || !std::isfinite(pitch)) return;
     s->source.pitch = std::clamp(pitch, -3.0f, 3.0f);
     if (s->source.pitch < 0.0f) {
-        static bool warned_reverse = false;
-        if (!warned_reverse) {
-            RWARN("audio", "AudioSource.pitch < 0 (reverse playback) is not supported; treating as silent pause (logged once)");
-            warned_reverse = true;
-        }
+        RWARN_ONCE("audio", "AudioSource.pitch < 0 (reverse playback) is not supported; treating as silent pause (logged once)");
     }
     if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
 }
@@ -227,12 +226,9 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples_Injected(System.IntPtr)"
 // The 3D settings and playOnAwake: kept for their getters, no effect on the 2D mixer (audio.h), logged once.
 namespace {
 void note_unheard(const char* what) {
-    static bool logged[3] = {};
-    const int i = what[0] == 's' ? 0 : what[0] == 'd' ? 1 : 2;
-    if (logged[i]) return;
-    logged[i] = true;
-    RLOG("audio", "AudioSource.%s is kept but changes nothing heard: the mixer is 2D and never starts a source itself",
-         what);
+    RLOG_ONCE_KEY("audio", what,
+                  "AudioSource.%s is kept but changes nothing heard: the mixer is 2D and never starts a source itself",
+                  what);
 }
 }  // namespace
 
@@ -280,9 +276,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,Syst
     if (!s) return;
     auto* clip = object_cast<AudioClip>(resource);
     if (resource && !clip) {
-        static bool logged = false;
-        if (!logged) RWARN("audio", "AudioSource.resource: not an AudioClip; treated as null (logged once)");
-        logged = true;
+        RWARN_ONCE("audio", "AudioSource.resource: not an AudioClip; treated as null (logged once)");
     }
     audio::set_source_clip(s, clip);
 }
@@ -296,9 +290,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_generatorObject_Injected(System.IntP
     if (!s) return;
     auto* clip = object_cast<AudioClip>(generator);
     if (generator && !clip) {
-        static bool logged = false;
-        if (!logged) RWARN("audio", "AudioSource.generator: not an AudioClip; treated as null (logged once)");
-        logged = true;
+        RWARN_ONCE("audio", "AudioSource.generator: not an AudioClip; treated as null (logged once)");
     }
     audio::set_source_clip(s, clip);
 }

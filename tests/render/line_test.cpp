@@ -112,12 +112,10 @@ int main() {
         lr->compute_world_bounds(c, e);
         expect(eq(c.x, 1.5f) && eq(e.x, 2.5f) && eq(e.y, 1.0f),
                "world space: the bounds hold the points where they are, padded by half the width");
-        lr->has_custom_bounds = true;
-        lr->custom_bounds_center = {0, 0, 0};
-        lr->custom_bounds_extents = {7, 7, 7};
+        lr->set_custom_bounds({0, 0, 0}, {7, 7, 7});
         lr->compute_world_bounds(c, e);
         expect(eq(c.x, 100) && eq(e.x, 7), "custom bounds win");
-        lr->has_custom_bounds = false;
+        lr->reset_custom_bounds();
         lr->positions = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}};
         lr->width_multiplier = 1;
         LineGeometry g;
