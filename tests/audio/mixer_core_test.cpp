@@ -653,6 +653,154 @@ void test_output_peak_limiter() {
     }
 }
 
+void test_bus_dynamics() {
+    std::printf("Bus routing & FMOD-compatible compressor/limiter DSP:\n");
+    constexpr int kRate = 48000;
+    auto dc_clip = [](const char* name, int frames, float amp_l, float amp_r) {
+        std::vector<int16_t> pcm(size_t(frames) * 2);
+        const int16_t il = int16_t(std::clamp(int(std::lround(amp_l * 32767.0f)), -32768, 32767));
+        const int16_t ir = int16_t(std::clamp(int(std::lround(amp_r * 32767.0f)), -32768, 32767));
+        for (int i = 0; i < frames; i++) {
+            pcm[2 * i] = il;
+            pcm[2 * i + 1] = ir;
+        }
+        return ClipAudio::from_pcm16(name, std::move(pcm), 2, kRate);
+    };
+
+    // 1. Limiter: ceiling -10 dB (0.31623), maximizer +3 dB (1.41254), release 40 ms.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        Mixer::BusEffect lim;
+        lim.kind = Mixer::BusEffect::Kind::Limiter;
+        lim.release_ms = 40.0f;
+        lim.ceiling_db = -10.0f;
+        lim.makeup_db = 3.0f;
+        lim.linked = true;
+        rig.mixer.add_bus_effect(1, lim);
+
+        // Quiet -20 dB DC (0.1) should be boosted by +3 dB to -17 dB (~0.14125).
+        Source s_quiet;
+        s_quiet.clip = dc_clip("quiet", 4096, 0.1f, 0.1f);
+        rig.mixer.set_source_bus(s_quiet, 1, 1.0f);
+        rig.mixer.play(s_quiet);
+        rig.run(4096);
+        const float q_out = rig.l(2000);
+        const float q_want = 0.1f * std::pow(10.0f, 3.0f / 20.0f);
+        check(std::fabs(q_out - q_want) < 1e-3f,
+              "limiter below ceiling boosts by maximizer gain (+3 dB): got %.5f, want %.5f", double(q_out),
+              double(q_want));
+
+        // Loud 0 dB burst followed by -40 dB tail: instant clamp to -10 dB, exponential release ~8.69 dB / 40 ms.
+        constexpr int kBurst = 2048, kTail = 4800;
+        std::vector<int16_t> pcm(size_t(kBurst + kTail) * 2);
+        for (int i = 0; i < kBurst + kTail; i++) {
+            const int16_t v = i < kBurst ? 32000 : 328;  // ~0.977 vs ~0.01
+            pcm[2 * i] = v;
+            pcm[2 * i + 1] = v;
+        }
+        Source s_step;
+        s_step.clip = ClipAudio::from_pcm16("lim_step", std::move(pcm), 2, kRate);
+        rig.mixer.set_source_bus(s_step, 1, 1.0f);
+        rig.mixer.play(s_step);
+        rig.run(8192);
+        const float ceil_lin = std::pow(10.0f, -10.0f / 20.0f);
+        const float burst_first = rig.l(4096 + 10);
+        check(std::fabs(burst_first - ceil_lin) < 1e-3f,
+              "limiter instant attack clamps to -10 dBFS ceiling: got %.5f, want %.5f", double(burst_first),
+              double(ceil_lin));
+        // After 20 ms (960 frames) of 40 ms release, envelope has decayed by exp(-0.5) => +4.34 dB recovery.
+        const float tail_in = 328.0f / 32768.0f;
+        const float g0_db = 20.0f * std::log10(std::max(1e-9f, rig.l(4096 + kBurst + 1) / tail_in));
+        const float g20_db = 20.0f * std::log10(std::max(1e-9f, rig.l(4096 + kBurst + 960) / tail_in));
+        const float slope_db = g20_db - g0_db;
+        check(slope_db > 3.8f && slope_db < 4.9f,
+              "limiter 40 ms exponential release recovers ~+4.34 dB in 20 ms (got %+.2f dB)", double(slope_db));
+    }
+
+    // 2. Compressor: stereo-linked sqrt(L^2+R^2) (+3.01 dB) vs unlinked, matching FMOD 2.03 calibration.
+    for (bool linked : {true, false}) {
+        Rig rig(kRate);
+        rig.mixer.set_bus(2, 0, 1.0f, 1.0f);
+        Mixer::BusEffect comp;
+        comp.kind = Mixer::BusEffect::Kind::Compressor;
+        comp.threshold_db = -20.0f;
+        comp.ratio = 4.0f;
+        comp.attack_ms = 1.0f;
+        comp.release_ms = 50.0f;
+        comp.makeup_db = 0.0f;
+        comp.linked = linked;
+        rig.mixer.add_bus_effect(2, comp);
+
+        const float a = std::pow(10.0f, -10.0f / 20.0f);  // -10 dBFS
+        Source s;
+        s.clip = dc_clip("comp_dc", 8192, a, a);
+        rig.mixer.set_source_bus(s, 2, 1.0f);
+        rig.mixer.play(s);
+        rig.run(8192);
+        const float out_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(6000))));
+        const float gr_db = out_db - (-10.0f);
+        // Linked: (-10 + 3.01 - (-20)) * (1/4 - 1) = -9.758 dB; unlinked: (-10 - (-20)) * (1/4 - 1) = -7.50 dB.
+        const float want_gr = linked ? -9.76f : -7.50f;
+        check(std::fabs(gr_db - want_gr) < 0.15f,
+              "compressor (%s) steady-state GR matches FMOD: got %+.2f dB, want %+.2f dB",
+              linked ? "linked" : "unlinked", double(gr_db), double(want_gr));
+    }
+
+    // 3. Sidechain compressor + topological ordering (sidechain bus 20 > consumer bus 5) + headroom scale neutrality.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_listener_volume(10.0f);  // simulates 10x VoiceHeadroom
+        // Bus 20: sidechain sender (parent 0, silent to master via post_gain=0 so we isolate bus 5's output!)
+        rig.mixer.set_bus(20, 0, 1.0f, 0.0f);
+        // Bus 5: consumer compressed by bus 20 (-20 dB thresh, 4:1, 0.1 ms atk, 100 ms rel); post_gain=0.1 cancels 10x listener.
+        rig.mixer.set_bus(5, 0, 1.0f, 0.1f);
+        Mixer::BusEffect sc;
+        sc.kind = Mixer::BusEffect::Kind::Compressor;
+        sc.threshold_db = -20.0f;
+        sc.ratio = 4.0f;
+        sc.attack_ms = 0.1f;
+        sc.release_ms = 100.0f;
+        sc.makeup_db = 0.0f;
+        sc.linked = true;
+        sc.use_sidechain = true;
+        sc.sidechain_bus = 20;
+        rig.mixer.add_bus_effect(5, sc);
+
+        // Bus 5 plays -10 dB DC (volume=0.1 * input_scale=10.0 => true -10 dB inside bus, -10 dB at output).
+        const float a = std::pow(10.0f, -10.0f / 20.0f);
+        Source target;
+        target.clip = dc_clip("target", 16384, a, a);
+        target.volume = 0.1f;
+        rig.mixer.set_source_bus(target, 5, 10.0f);
+        rig.mixer.play(target);
+        rig.run(4096);  // Sidechain bus 20 is silent: bus 5 must pass UNCOMPRESSED!
+        const float unducked_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(3000))));
+        check(std::fabs(unducked_db - (-10.0f)) < 0.05f,
+              "sidechain compressor passes uncompressed when sidechain is silent: got %+.2f dB, want -10.00 dB",
+              double(unducked_db));
+
+        // Now fire -10 dB sidechain signal on bus 20: bus 5 must duck by ~-9.76 dB!
+        Source sc_src;
+        sc_src.clip = dc_clip("sc_key", 4096, a, a);
+        rig.mixer.set_source_bus(sc_src, 20, 1.0f);
+        rig.mixer.play(sc_src);
+        const size_t at = rig.out.size();
+        rig.out.resize(at + 4096 * 2);
+        {
+            TrackHeap heap;
+            rig.mixer.render(&rig.out[at], 4096);
+            check(heap.allocs() == 0 && heap.frees() == 0,
+                  "active bus DSP + sidechain render does 0 heap allocs/frees (got %llu/%llu)",
+                  (unsigned long long)heap.allocs(), (unsigned long long)heap.frees());
+        }
+        rig.mixer.collect();
+        const float ducked_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(4096 + 3000))));
+        check(std::fabs((ducked_db - unducked_db) - (-9.76f)) < 0.25f,
+              "sidechain bus 20 ducks consumer bus 5 by ~-9.76 dB (got %+.2f dB)", double(ducked_db - unducked_db));
+    }
+}
+
 void test_device_loss_fallback() {
     std::printf("Device loss (fake WASAPI port):\n");
     for (auto fail : {FakePort::Padding, FakePort::GetBuffer, FakePort::ReleaseBuffer, FakePort::NoEvents}) {
@@ -697,6 +845,7 @@ int main() {
     test_voice_stealing_by_audibility();
     test_listener_pause();
     test_output_peak_limiter();
+    test_bus_dynamics();
     test_device_loss_fallback();
     return finish_suite("audio_mixer_core");
 }
