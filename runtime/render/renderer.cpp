@@ -1755,26 +1755,65 @@ inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
 
 }  // namespace
 
+Matrix4 transform_local_matrix(const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = Matrix4::identity();
+        m.m[0] = s.x;
+        m.m[5] = s.y;
+        m.m[10] = s.z;
+        m.m[12] = p.x;
+        m.m[13] = p.y;
+        m.m[14] = p.z;
+        return m;
+    }
+    return Matrix4::trs(p, q, s);
+}
+
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = parent;
+        if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+            m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+            m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+            m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+        }
+        if (s.x != 1.0f) {
+            m.m[0] *= s.x;
+            m.m[1] *= s.x;
+            m.m[2] *= s.x;
+        }
+        if (s.y != 1.0f) {
+            m.m[4] *= s.y;
+            m.m[5] *= s.y;
+            m.m[6] *= s.y;
+        }
+        if (s.z != 1.0f) {
+            m.m[8] *= s.z;
+            m.m[9] *= s.z;
+            m.m[10] *= s.z;
+        }
+        return m;
+    }
+    return mul_affine(parent, Matrix4::trs(p, q, s));
+}
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
     Matrix4 m = Matrix4::identity();
     bool first = true;
     // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
     walk_ancestors_root_first(t, [&](const Transform* c) {
-        const Vector3 p = fast_local_position(c);
-        const Quaternion& q = c->local_rotation;
-        const Vector3& s = c->local_scale;
         if (first) {
-            m = Matrix4::trs(p, q, s);
+            m = transform_local_matrix(c);
             first = false;
-        } else if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
-            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
-                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
-                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
-                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
-            }
         } else {
-            m = mul_affine(m, Matrix4::trs(p, q, s));
+            m = compose_transform_local(m, c);
         }
     });
     return m;

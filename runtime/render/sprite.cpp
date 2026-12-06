@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -1111,8 +1112,121 @@ void clear_sprite_mask_bits(Camera* cam) {
     submit_with(draw, mat, clear);
 }
 
+// Per-camera parent-transform world-matrix cache: open-addressed table with O(1) generation clear.
+// Only ancestor transforms queried as a child's `parent` are stored; leaf transforms compose in one step.
+struct TransformMatrixCache {
+    struct Entry {
+        const Transform* key = nullptr;
+        uint32_t gen = 0;
+        Matrix4 world;
+    };
+    std::vector<Entry> slots;
+    uint32_t mask = 0;
+    uint32_t count = 0;
+    uint32_t gen = 1;
+
+    void reset() {
+        if (slots.empty()) {
+            slots.resize(256);
+            mask = 255;
+        }
+        count = 0;
+        if (++gen == 0) {
+            for (Entry& e : slots) e.gen = 0;
+            gen = 1;
+        }
+    }
+
+    static uint32_t hash_ptr(const Transform* p) {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v ^= v >> 16;
+        v *= 0x45d9f3bu;
+        return uint32_t(v ^ (v >> 16));
+    }
+
+    void grow() {
+        const size_t new_cap = slots.size() * 2;
+        std::vector<Entry> next(new_cap);
+        const uint32_t new_mask = uint32_t(new_cap - 1);
+        for (const Entry& e : slots) {
+            if (e.gen != gen) continue;
+            uint32_t idx = hash_ptr(e.key) & new_mask;
+            while (next[idx].gen == gen) idx = (idx + 1) & new_mask;
+            next[idx] = e;
+        }
+        slots.swap(next);
+        mask = new_mask;
+    }
+
+    const Matrix4* find_cached(const Transform* t) const {
+        uint32_t idx = hash_ptr(t) & mask;
+        while (slots[idx].gen == gen) {
+            if (slots[idx].key == t) return &slots[idx].world;
+            idx = (idx + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    const Matrix4& insert_cached(const Transform* t, const Matrix4& world) {
+        if ((count + 1) * 2 >= slots.size()) grow();
+        uint32_t idx = hash_ptr(t) & mask;
+        while (slots[idx].gen == gen) idx = (idx + 1) & mask;
+        slots[idx].key = t;
+        slots[idx].gen = gen;
+        slots[idx].world = world;
+        ++count;
+        return slots[idx].world;
+    }
+
+    const Matrix4& get_cached(const Transform* t) {
+        if (const Matrix4* hit = find_cached(t)) return *hit;
+        // Iteratively collect uncached ancestors up to root or first cached ancestor.
+        const Transform* small[64];
+        std::vector<const Transform*> big;
+        const Transform** chain = small;
+        size_t n = 0;
+        const Matrix4* base = nullptr;
+        for (const Transform* cur = t; cur; cur = cur->parent) {
+            if (cur != t) {
+                if (const Matrix4* hit = find_cached(cur)) {
+                    base = hit;
+                    break;
+                }
+            }
+            if (n == 64) {
+                big.assign(small, small + 64);
+                big.push_back(cur);
+                chain = big.data();
+                n = big.size();
+            } else if (!big.empty()) {
+                big.push_back(cur);
+                chain = big.data();
+                n = big.size();
+            } else {
+                small[n++] = cur;
+            }
+        }
+        Matrix4 cur_world = base ? *base : Matrix4::identity();
+        bool have_base = base != nullptr;
+        const Matrix4* result = nullptr;
+        for (size_t i = n; i-- > 0;) {
+            const Transform* node = chain[i];
+            cur_world = have_base ? compose_transform_local(cur_world, node) : transform_local_matrix(node);
+            have_base = true;
+            result = &insert_cached(node, cur_world);
+        }
+        return *result;
+    }
+
+    Matrix4 world_of(const Transform* t) {
+        if (!t) return Matrix4::identity();
+        if (!t->parent) return transform_local_matrix(t);
+        return compose_transform_local(get_cached(t->parent), t);
+    }
+};
+
 // The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
-void draw_sprite_masks(Camera* cam) {
+void draw_sprite_masks(Camera* cam, TransformMatrixCache& tcache) {
     g_mask_ranges.clear();
     g_cache_masks.refresh(ClassID::SpriteMask);
     if (g_cache_masks.empty()) return;
@@ -1139,7 +1253,7 @@ void draw_sprite_masks(Camera* cam) {
         if (!sp || sp->positions.empty() || sp->indices.empty()) return;
         Transform* t = sm->game_object->transform();
         if (!t) return;
-        const Matrix4 world = transform_local_to_world(t);
+        const Matrix4 world = tcache.world_of(t);
         if (ortho_cull) {
             Vector3 lc, le, wc, we;
             sm->compute_local_bounds(lc, le);
@@ -1735,15 +1849,16 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
 
     struct Drawable {
         enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR, TrailR } kind;
-        Object* obj = nullptr;
-        uint32_t sub = 0;  // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
         bool transparent = true;
+        uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
+        uint32_t world_idx = 0;  // index into `worlds` for SpriteR / MeshR / ShapeR
+        uint32_t order_idx = 0;  // insertion order, preserving exact stable_sort tie-breaking
+        Object* obj = nullptr;
         int32_t sorting_layer_order = 0;
         int32_t sorting_order = 0;
         int32_t queue = 3000;
         float dist = 0.0f;
         uint32_t tie = 0;  // creation order (instance ids of runtime objects decrease)
-        Matrix4 world;     // cached local-to-world for SpriteR / MeshR / ShapeR
     };
 
     Matrix4 view_mat, proj_mat, dummy_world;
@@ -1761,12 +1876,18 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                  : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     };
 
-    // The list is kept between calls (no allocation per camera once it has grown); a nested call gets its own.
+    // Kept between calls (no allocation per camera once grown); a nested call gets its own.
     static std::vector<Drawable> shared_list;
+    static std::vector<Matrix4> shared_worlds;
+    static TransformMatrixCache shared_tcache;
     static bool shared_busy = false;
     std::vector<Drawable> own_list;
+    std::vector<Matrix4> own_worlds;
+    TransformMatrixCache own_tcache;
     const bool use_shared = !shared_busy;
     std::vector<Drawable>& list = use_shared ? shared_list : own_list;
+    std::vector<Matrix4>& worlds = use_shared ? shared_worlds : own_worlds;
+    TransformMatrixCache& tcache = use_shared ? shared_tcache : own_tcache;
     struct Release {
         bool active;
         ~Release() {
@@ -1775,7 +1896,18 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     } release{use_shared};
     shared_busy = true;
     list.clear();
+    worlds.clear();
+    tcache.reset();
     const uint32_t mask = cam->culling_mask;
+
+    uint32_t last_sl_id = 0;
+    int32_t last_sl_order = assets::sorting_layer_order(0);
+    auto sorting_layer_order_cached = [&](uint32_t id) -> int32_t {
+        if (id == last_sl_id) return last_sl_order;
+        last_sl_id = id;
+        last_sl_order = assets::sorting_layer_order(id);
+        return last_sl_order;
+    };
 
     static std::vector<SpriteRenderer*> scratch_sprites;
     std::vector<SpriteRenderer*> own_sprites;
@@ -1788,7 +1920,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!sr->sprite || sr->sprite->is_destroyed()) continue;
         Transform* t = go->transform();
         if (!t) continue;
-        const Matrix4 world = transform_local_to_world(t);
+        const Matrix4 world = tcache.world_of(t);
         Vector3 lc, le, wc, we;
         sr->compute_local_bounds(lc, le);
         transform_aabb(world, lc, le, wc, we);
@@ -1801,12 +1933,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::SpriteR;
         d.obj = sr;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(sr->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(sr->sorting_layer_id));
         d.sorting_order = sr->sorting_order;
         d.queue = q;
         d.dist = distance_of(wp);
         d.tie = sr->creation;
-        d.world = world;
+        d.order_idx = uint32_t(list.size());
+        d.world_idx = uint32_t(worlds.size());
+        worlds.push_back(world);
         list.push_back(d);
     }
 
@@ -1817,7 +1951,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
         Transform* t = go->transform();
         if (!t) return;
-        const Matrix4 world = transform_local_to_world(t);
+        const Matrix4 world = tcache.world_of(t);
         Vector3 lc, le, wc, we;
         mr->compute_local_bounds(lc, le);
         transform_aabb(world, lc, le, wc, we);
@@ -1828,12 +1962,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::MeshR;
         d.obj = mr;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(mr->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(mr->sorting_layer_id));
         d.sorting_order = mr->sorting_order;
         d.queue = q;
         d.dist = distance_of(wc);
         d.tie = mr->creation;
-        d.world = world;
+        d.order_idx = uint32_t(list.size());
+        d.world_idx = uint32_t(worlds.size());
+        worlds.push_back(world);
         list.push_back(d);
     });
 
@@ -1844,7 +1980,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
         Transform* t = go->transform();
         if (!t) return;
-        const Matrix4 world = transform_local_to_world(t);
+        const Matrix4 world = tcache.world_of(t);
         Vector3 lc, le, wc, we;
         ss->compute_local_bounds(lc, le);
         transform_aabb(world, lc, le, wc, we);
@@ -1856,12 +1992,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::ShapeR;
         d.obj = ss;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(ss->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(ss->sorting_layer_id));
         d.sorting_order = ss->sorting_order;
         d.queue = q;
         d.dist = distance_of(wc);
         d.tie = ss->creation;
-        d.world = world;
+        d.order_idx = uint32_t(list.size());
+        d.world_idx = uint32_t(worlds.size());
+        worlds.push_back(world);
         list.push_back(d);
     });
 
@@ -1881,11 +2019,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::LineR;
         d.obj = lr;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(lr->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(lr->sorting_layer_id));
         d.sorting_order = lr->sorting_order;
         d.queue = q;
         d.dist = distance_of(wp);
         d.tie = lr->creation;
+        d.order_idx = uint32_t(list.size());
         list.push_back(d);
     });
 
@@ -1906,11 +2045,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::TrailR;
         d.obj = tr;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(tr->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(tr->sorting_layer_id));
         d.sorting_order = tr->sorting_order;
         d.queue = q;
         d.dist = distance_of(t->position());
         d.tie = tr->creation;
+        d.order_idx = uint32_t(list.size());
         list.push_back(d);
     });
 
@@ -1936,12 +2076,13 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.kind = Drawable::ParticleR;
         d.obj = pr;
         d.transparent = q > 2500;
-        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(pr->sorting_layer_id));
+        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(pr->sorting_layer_id));
         d.sorting_order = pr->sorting_order;
         d.queue = q;
         // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
         d.dist = distance_of(particles::renderer_sort_position(pr)) + pr->sorting_fudge;
         d.tie = pr->creation;
+        d.order_idx = uint32_t(list.size());
         list.push_back(d);
     }
 
@@ -1954,11 +2095,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
             d.kind = Drawable::CanvasC;
             d.obj = c;
             d.transparent = true;
-            d.sorting_layer_order = assets::sorting_layer_order(uint32_t(c->effective_sorting_layer_id()));
+            d.sorting_layer_order = sorting_layer_order_cached(uint32_t(c->effective_sorting_layer_id()));
             d.sorting_order = c->effective_sorting_order();
             d.queue = 3000;
             d.dist = distance_of(wp);
             d.tie = c->creation;
+            d.order_idx = uint32_t(list.size());
             list.push_back(d);
         }
     }
@@ -1973,29 +2115,37 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
             d.obj = it.renderer;
             d.sub = it.tile;
             d.transparent = it.queue > 2500;
-            d.sorting_layer_order = assets::sorting_layer_order(uint32_t(it.renderer->sorting_layer_id));
+            d.sorting_layer_order = sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id));
             d.sorting_order = it.renderer->sorting_order;
             d.queue = it.queue;
             d.dist = distance_of(it.world_pos);
             d.tie = it.renderer->creation;
+            d.order_idx = uint32_t(list.size());
             list.push_back(d);
         }
     }
 
     if (list.empty()) return;
 
-    std::stable_sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
+    // std::sort needs a strict weak order; a NaN distance (NaN transform or sort position) would compare tied
+    // with everything and let introsort run past the range. Give NaN a fixed place (farthest) first.
+    for (Drawable& d : list)
+        if (std::isnan(d.dist)) d.dist = std::numeric_limits<float>::infinity();
+
+    std::sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
         if (a.transparent != b.transparent) return !a.transparent;
         if (!a.transparent) {
             if (a.queue != b.queue) return a.queue < b.queue;
             if (a.dist != b.dist) return a.dist < b.dist;
-            return a.tie < b.tie;
+            if (a.tie != b.tie) return a.tie < b.tie;
+            return a.order_idx < b.order_idx;
         }
         if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
         if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
         if (a.queue != b.queue) return a.queue < b.queue;
         if (a.dist != b.dist) return a.dist > b.dist;
-        return a.tie < b.tie;
+        if (a.tie != b.tie) return a.tie < b.tie;
+        return a.order_idx < b.order_idx;
     });
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
@@ -2013,7 +2163,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 }
             }
     if (masked) {
-        draw_sprite_masks(cam);
+        draw_sprite_masks(cam, tcache);
         if (!g_mask_ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
     }
     static std::vector<uint32_t> run_tiles;
@@ -2027,10 +2177,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
             case Drawable::SpriteR: {
                 auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
                 if (i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
-                    const SpriteBatchKey k0 = sprite_batch_key(sr0, d.world);
+                    const SpriteBatchKey k0 = sprite_batch_key(sr0, worlds[d.world_idx]);
                     if (k0.ok) {
-                        const SpriteBatchKey k1 =
-                            sprite_batch_key(static_cast<SpriteRenderer*>(list[i + 1].obj), list[i + 1].world);
+                        const SpriteBatchKey k1 = sprite_batch_key(
+                            static_cast<SpriteRenderer*>(list[i + 1].obj), worlds[list[i + 1].world_idx]);
                         if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex && k1.alpha_tex == k0.alpha_tex &&
                             material_allows_cpu_transform_batching(k0.mat, true)) {
                             batch_pos.clear();
@@ -2041,13 +2191,13 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                             while (end < list.size() && list[end].kind == Drawable::SpriteR) {
                                 auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
                                 if (end > i) {
-                                    const SpriteBatchKey kn = sprite_batch_key(sr, list[end].world);
+                                    const SpriteBatchKey kn = sprite_batch_key(sr, worlds[list[end].world_idx]);
                                     if (!kn.ok || kn.mat != k0.mat || kn.main_tex != k0.main_tex ||
                                         kn.alpha_tex != k0.alpha_tex)
                                         break;
                                 }
-                                if (!append_sprite_to_batch(sr, list[end].world, batch_pos, batch_uv, batch_col,
-                                                            batch_idx))
+                                if (!append_sprite_to_batch(sr, worlds[list[end].world_idx], batch_pos, batch_uv,
+                                                            batch_col, batch_idx))
                                     break;
                                 ++end;
                             }
@@ -2059,11 +2209,13 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                         }
                     }
                 }
-                draw_sprite_renderer(sr0, d.world);
+                draw_sprite_renderer(sr0, worlds[d.world_idx]);
                 break;
             }
-            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), d.world); break;
-            case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), d.world); break;
+            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), worlds[d.world_idx]); break;
+            case Drawable::ShapeR:
+                draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), worlds[d.world_idx]);
+                break;
             case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
             case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
