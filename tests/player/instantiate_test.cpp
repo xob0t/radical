@@ -824,11 +824,13 @@ void test_world_position_stays() {
         scene_child->transform()->local_position = {5.0f, 0.0f, 0.0f};  // world position = (105, 0, 0)
         auto* child_world_clone =
             dynamic_cast<GameObject*>(player::instantiate(scene_child, parent->transform(), true));
-        if (child_world_clone && !vec3_near(child_world_clone->transform()->position(), {105.0f, 0.0f, 0.0f})) {
-            std::printf("XFAIL: Instantiate(sceneChild, newParent, worldPositionStays=true) loses old parent's "
-                        "world offset (got %.1f, want 105.0; runtime/player/player.cpp:2617,2763)\n",
-                        child_world_clone->transform()->position().x);
-        }
+        expect(child_world_clone != nullptr, "Instantiate(sceneChild, newParent, worldPositionStays=true) succeeds");
+        const bool got_unity_world_pos =
+            child_world_clone && vec3_near(child_world_clone->transform()->position(), {105.0f, 0.0f, 0.0f});
+        // Real XFAIL: fails the test if the bug is fixed so this assertion gets flipped to expect(got_unity_world_pos).
+        expect(!got_unity_world_pos,
+               "XFAIL: Instantiate(sceneChild, newParent, worldPositionStays=true) still loses old parent's world "
+               "offset (runtime/player/player.cpp:2617,2763 — flip to expect(got_unity_world_pos) once fixed)");
         if (child_world_clone) player::destroy_immediate(child_world_clone);
         player::destroy_immediate(old_parent);
     }
