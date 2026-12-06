@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "bindings/box_collider.h"
 #include "core/object.h"
@@ -38,12 +39,14 @@ int main() {
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    go->active = true;
+    go->set_active_self(true);
     auto* box = new BoxCollider();
     go->add_component(box);
     box->center = {1, 0, 0};
     box->size = {2, 4, 6};  // x in [0, 2], y in [-2, 2], z in [-3, 3] in the box's space
     expect(box->is_component(), "a BoxCollider is a component (scenes attach it to its GameObject)");
+    expect(std::strcmp(class_id_name(ClassID::BoxCollider), "BoxCollider") == 0,
+           "class_id_name(ClassID::BoxCollider) is BoxCollider");
 
     expect(near(box_collider_closest_point(box, {0.5f, 1, 2}), {0.5f, 1, 2}), "a point inside is its own closest point");
     expect(near(box_collider_closest_point(box, {5, 0, 0}), {2, 0, 0}), "outside along x: the face");
@@ -93,12 +96,12 @@ int main() {
     expect(near(bounds[0], {0, 0, 0}) && near(bounds[1], {0, 0, 0}), "a disabled collider's bounds are empty");
 
     set_enabled(intptr_t(box), true);
-    go->active = false;
+    go->set_active_self(false);
     closest(intptr_t(box), &far, &got);
     expect(near(got, far), "on an inactive GameObject, ClosestPoint is the position given");
     get_bounds(intptr_t(box), bounds);
     expect(near(bounds[0], {0, 0, 0}) && near(bounds[1], {0, 0, 0}), "on an inactive GameObject, the bounds are empty");
-    go->active = true;
+    go->set_active_self(true);
     get_bounds(intptr_t(box), bounds);
     expect(near(bounds[1], {2, 2, 3}), "active again: the bounds are back");
 

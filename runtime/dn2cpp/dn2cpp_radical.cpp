@@ -1151,7 +1151,17 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
 // A value type's instance method takes its receiver boxed, as libil2cpp's runtime_invoke does (the invoker steps over
 // the object header). A caller may pass a pointer to the unboxed value instead (Mono's convention): that one is boxed
 // for the call and the value copied back after it, so the method's writes land in the caller's storage.
+// Identify genuine heap boxes via Boehm's GC_base/GC_size before reading the object header so we never read past a
+// small unboxed value type or misclassify an unboxed struct whose first bytes happen to equal `ti`.
 bool is_boxed_as(const void* obj, const Dn2CppTypeInfo* ti) {
+    if (!obj || !ti) return false;
+#ifdef DN2CPP_USE_BOEHM_GC
+    if (GC_base(const_cast<void*>(obj)) != obj) return false;
+    const size_t min_size = sizeof(Dn2CppObject) + static_cast<size_t>(ti->instanceSize > 0 ? ti->instanceSize : 0);
+    if (GC_size(obj) < min_size) return false;
+#else
+#error "dn2cpp_radical requires DN2CPP_USE_BOEHM_GC for safe boxed value-type detection"
+#endif
     return reinterpret_cast<const Dn2CppObject*>(obj)->type == ti;
 }
 }  // namespace
@@ -1199,16 +1209,26 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
         }
         Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
         const Dn2CppTypeInfo* dti = method->klass ? method->klass->ti : nullptr;
-        void* unboxed_receiver = nullptr;
+        // Copy mutated bytes back to an unboxed value-type receiver even when the invoked method throws.
+        struct UnboxedWriteBack {
+            void* dst = nullptr;
+            Dn2CppObject* box = nullptr;
+            size_t size = 0;
+            ~UnboxedWriteBack() {
+                if (dst && box && size > 0)
+                    std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), size);
+            }
+        } write_back;
         if (obj && method->desc->is_instance && dti && (dti->flags & DN2CPP_TF_VALUETYPE) && !is_boxed_as(obj, dti)) {
-            unboxed_receiver = obj;
             self = dn2cpp_box_by_handle(dti, obj);
+            if (self && dti->instanceSize > 0) {
+                write_back.dst = obj;
+                write_back.box = self;
+                write_back.size = static_cast<size_t>(dti->instanceSize);
+            }
         }
         const Dn2CppTypeInfo* ret_ti = method->desc->return_type ? method->desc->return_type->ti : nullptr;
         Dn2CppObject* res = inv(self, boxed, ret_ti);
-        if (unboxed_receiver && dti->instanceSize > 0)
-            std::memcpy(unboxed_receiver, reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject),
-                        static_cast<size_t>(dti->instanceSize));
         // Keep `boxed` and the receiver live on stack across the entire call so the GC scans them until inv() returns.
         Dn2CppObject* const* volatile keep_boxed = boxed;
         Dn2CppObject* volatile keep_self = self;
