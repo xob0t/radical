@@ -582,7 +582,9 @@ namespace Game {
                 # Each Box<T> instantiation's constructor row, and whether it points at a body (an invoker).
                 for arg, want in (("Game_Node", True), ("Int32", True), ("Int16", True),
                                   ("Int64", False), ("Byte", False), ("Double", False)):
-                    rows = [ln for ln in gen.splitlines() if f'{{ ".ctor", &ti_Game_Box_{arg},' in ln]
+                    m_cls = re.search(rf"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{{\s*&ti_Game_Box_{arg},", gen)
+                    m_tbl = re.search(rf"static const RadicalMethodDesc _rad_methods_{m_cls.group(1)}\[\] = \{{(.*?)\n\}};", gen, re.S) if m_cls else None
+                    rows = [ln for ln in m_tbl.group(1).splitlines() if '{ ".ctor",' in ln] if m_tbl else []
                     invokable = any("_rad_inv_" in ln for ln in rows)
                     self.assertEqual(invokable, want, f"Box<{arg}>..ctor row has an invoker: {invokable}")
 

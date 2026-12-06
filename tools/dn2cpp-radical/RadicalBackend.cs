@@ -1354,6 +1354,17 @@ internal sealed class RadicalBackend : IEmitBackend
         foreach (var (name, text) in stubDefs) metaUnits[Bucket(name, metaCount)].AppendLine(text);
 
         var typeDescCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var attrListCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var paramListCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        string EmitTypeDescRaw(string tiExpr, int te, bool byref, string fn, string elemExpr, int arrRank)
+        {
+            string key = $"{tiExpr}|{te}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{arrRank}";
+            if (typeDescCache.TryGetValue(key, out string? existing)) return existing;
+            string varName = NameFor("_rad_td_", key);
+            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {te}u, {arrRank}u, {(byref ? "true" : "false")} }};");
+            typeDescCache[key] = varName;
+            return varName;
+        }
         string EmitTypeDesc(TypeDesc td)
         {
             string tiExpr = TypeInfoExprForTypeDesc(emitter, td);
@@ -1367,12 +1378,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 elemExpr = "&" + EmitTypeDesc(td.Element);
                 arrRank = td.Kind == TypeKind.SZArray ? 1 : (td.Kind == TypeKind.MDArray ? Math.Max(1, td.Rank) : 0);
             }
-            string key = $"{tiExpr}|{te}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{arrRank}";
-            if (typeDescCache.TryGetValue(key, out string? existing)) return existing;
-            string varName = NameFor("_rad_td_", key);
-            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {te}, {(byref ? "true" : "false")}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {arrRank}u }};");
-            typeDescCache[key] = varName;
-            return varName;
+            return EmitTypeDescRaw(tiExpr, te, byref, fn, elemExpr, arrRank);
         }
 
         // One typed invoker per method body, named after the body's symbol; with units they are written after
@@ -1397,16 +1403,15 @@ internal sealed class RadicalBackend : IEmitBackend
                 string cid = NameFor("_rad_cls_", classKey)["_rad_cls_".Length..];
                 var cu = metaUnits[Bucket(classKey, metaCount)];
                 string tiExpr = tiByClass[cls];
-                string byvalVar = $"_rad_td_cls_{cid}";
+                string il2cppName = Il2CppNameOf(cls);
                 int clsEnum = cls.FullName == "System.String" ? 0x0e
                     : cls.FullName == "System.Object" ? 0x1c
                     : IsClosedGenericClass(cls) ? 0x15
                     : (cls.IsValueType || cls.IsEnum) ? 0x11 : 0x12;
-                cu.AppendLine($"static const RadicalTypeDesc {byvalVar} = {{ {tiExpr}, {clsEnum}, false, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, nullptr, 0u }};");
+                string byvalVar = EmitTypeDescRaw(tiExpr, clsEnum, false, il2cppName, "nullptr", 0);
 
                 // Emit fields table (instance + static).
                 var fieldRows = new List<string>();
-                int fAttrIdx = 0;
                 foreach (var f in cls.Fields)
                 {
                     if ((f.Attributes & FieldAttributes.Literal) != 0) continue;
@@ -1441,8 +1446,13 @@ internal sealed class RadicalBackend : IEmitBackend
                         }
                         if (attrTis.Count > 0)
                         {
-                            string av = $"_rad_fattrs_{cid}_{fAttrIdx++}";
-                            cu.AppendLine($"static const Dn2CppTypeInfo* const {av}[] = {{ {string.Join(", ", attrTis)} }};");
+                            string attrKey = string.Join(", ", attrTis);
+                            if (!attrListCache.TryGetValue(attrKey, out string? av))
+                            {
+                                av = NameFor("_rad_fattrs_", attrKey);
+                                metaUnits[Bucket(attrKey, metaCount)].AppendLine($"{shared} Dn2CppTypeInfo* const {av}[] = {{ {attrKey} }};");
+                                attrListCache[attrKey] = av;
+                            }
                             attrPtr = av;
                             attrCount = attrTis.Count;
                         }
@@ -1482,8 +1492,8 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
 
                     fieldRows.Add(
-                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(f.Name)}, &{ftd}, {tiExpr}, {offsetExpr}, " +
-                        $"{(int)f.Attributes}, {staticAddrExpr}, {attrPtr}, {attrCount}u }}");
+                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(f.Name)}, &{ftd}, {staticAddrExpr}, {attrPtr}, " +
+                        $"static_cast<uint32_t>({offsetExpr}), {(ushort)f.Attributes}u, {(ushort)attrCount}u }}");
                 }
 
                 string fieldsVar = "nullptr";
@@ -1549,24 +1559,22 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
                     string rtd = EmitTypeDesc(m.Signature.ReturnType);
                     string ptdVar = "nullptr";
-                    string ptiVar = "nullptr";
                     int pc = m.Signature.ParameterTypes.Length;
                     if (pc > 0)
                     {
                         var ptdRefs = new List<string>(pc);
-                        var ptiRefs = new List<string>(pc);
                         for (int pi = 0; pi < pc; pi++)
-                        {
                             ptdRefs.Add("&" + EmitTypeDesc(m.Signature.ParameterTypes[pi]));
-                            ptiRefs.Add(TypeInfoExprForTypeDesc(emitter, m.Signature.ParameterTypes[pi]));
+                        string ptdKey = string.Join(", ", ptdRefs);
+                        if (!paramListCache.TryGetValue(ptdKey, out string? existingPtd))
+                        {
+                            existingPtd = NameFor("_rad_mptd_", ptdKey);
+                            metaUnits[Bucket(ptdKey, metaCount)].AppendLine($"{shared} RadicalTypeDesc* const {existingPtd}[] = {{ {ptdKey} }};");
+                            paramListCache[ptdKey] = existingPtd;
                         }
-                        ptdVar = $"_rad_mptd_{cid}_{mLocalIdx}";
-                        ptiVar = $"_rad_mpti_{cid}_{mLocalIdx}";
-                        cu.AppendLine($"static const RadicalTypeDesc* const {ptdVar}[] = {{ {string.Join(", ", ptdRefs)} }};");
-                        cu.AppendLine($"static const Dn2CppTypeInfo* const {ptiVar}[] = {{ {string.Join(", ", ptiRefs)} }};");
+                        ptdVar = existingPtd;
                     }
 
-                    string fnPtrExpr = "nullptr";
                     string invPtrExpr = "nullptr";
                     // A closed generic over reference types runs its shared owner's body
                     // (UnityEvent<Node, Node> runs UnityEvent<__Canon, __Canon>'s): when the
@@ -1586,15 +1594,12 @@ internal sealed class RadicalBackend : IEmitBackend
                             invokers.Add((invName, sym, bodyOf));
                             if (!split) EmitTypedInvoker(sb, invName, sym, bodyOf, local: true);
                         }
-                        fnPtrExpr = $"reinterpret_cast<void*>(&{sym})";
                         invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
                     }
 
-                    string retTiExpr = TypeInfoExprForTypeDesc(emitter, m.Signature.ReturnType);
                     methodRows.Add(
-                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, {tiExpr}, &{rtd}, {ptdVar}, {pc}u, " +
-                        $"{(uint)m.Attributes}u, {(uint)m.ImplAttributes}u, {(!m.IsStatic ? "true" : "false")}, " +
-                        $"{fnPtrExpr}, {invPtrExpr}, {retTiExpr}, {ptiVar} }}");
+                        $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, &{rtd}, {ptdVar}, {invPtrExpr}, " +
+                        $"{(ushort)pc}u, {(ushort)m.Attributes}u, {(ushort)m.ImplAttributes}u, {(!m.IsStatic ? "1u" : "0u")} }}");
                     mLocalIdx++;
                 }
 
@@ -1685,14 +1690,13 @@ internal sealed class RadicalBackend : IEmitBackend
                 string managedName = MetadataNameOf(cls);
 
                 string clrFullName = ClrFullNameOf(cls);
+                string clrFullExpr = clrFullName == il2cppName ? "nullptr" : RadicalCallIntrinsics.EscapeCppString(clrFullName);
                 string cvar = $"_rad_cls_{cid}";
                 cu.AppendLine($"{shared} RadicalClassDesc {cvar} = {{");
-                cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(asmName)}, {RadicalCallIntrinsics.EscapeCppString(imgName)},");
-                cu.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, {RadicalCallIntrinsics.EscapeCppString(clrFullName)},");
-                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, {enumBaseExpr},");
-                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, {ilFlags}u,");
-                cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}, 0u,");
-                cu.AppendLine($"    {fieldsVar}, {fieldRows.Count}u, {methodsVar}, {methodRows.Count}u, {cctorExpr}");
+                cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(il2cppName)}, {clrFullExpr},");
+                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, &{byvalVar}, {enumBaseExpr}, {fieldsVar}, {methodsVar}, {cctorExpr},");
+                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {ilFlags}u, {fieldRows.Count}u, {methodRows.Count}u, static_cast<uint16_t>({valAlignExpr}), {asmIdx}u,");
+                cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}");
                 cu.AppendLine("};");
                 classVars.Add("&" + cvar);
             }
@@ -1783,7 +1787,7 @@ internal sealed class RadicalBackend : IEmitBackend
         {
             // Each unit declares what it uses from the others: the shared type descriptors, stub type-infos,
             // class descriptors and invokers its text names.
-            var symbolRef = new System.Text.RegularExpressions.Regex(@"\b_rad_(td|sti|cls|inv)_[0-9a-f]{16}(?:_\d+)?\b");
+            var symbolRef = new System.Text.RegularExpressions.Regex(@"\b_rad_(td|sti|cls|inv|mptd|fattrs)_[0-9a-f]{16}(?:_\d+)?\b");
             string Declarations(string text)
             {
                 var names = new SortedSet<string>(StringComparer.Ordinal);
@@ -1792,7 +1796,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 foreach (string n in names)
                 {
                     if (n.StartsWith("_rad_inv_", StringComparison.Ordinal))
-                        d.AppendLine($"Dn2CppObject* {n}(void*, Dn2CppObject*, Dn2CppObject**, const Dn2CppTypeInfo*);");
+                        d.AppendLine($"Dn2CppObject* {n}(Dn2CppObject*, Dn2CppObject**, const Dn2CppTypeInfo*);");
+                    else if (n.StartsWith("_rad_mptd_", StringComparison.Ordinal))
+                        d.AppendLine($"extern const RadicalTypeDesc* const {n}[];");
+                    else if (n.StartsWith("_rad_fattrs_", StringComparison.Ordinal))
+                        d.AppendLine($"extern const Dn2CppTypeInfo* const {n}[];");
                     else
                         d.AppendLine($"extern const {(n.StartsWith("_rad_td_", StringComparison.Ordinal) ? "RadicalTypeDesc" : n.StartsWith("_rad_sti_", StringComparison.Ordinal) ? "Dn2CppTypeInfo" : "RadicalClassDesc")} {n};");
                 }
@@ -1863,7 +1871,7 @@ internal sealed class RadicalBackend : IEmitBackend
         string retCpp = CppTypes.Of(sig.ReturnType);
         bool hasRet = !sig.ReturnType.IsVoid;
 
-        sb.AppendLine($"{(local ? "static " : "")}Dn2CppObject* {invName}(void*, Dn2CppObject* _self, Dn2CppObject** _args, const Dn2CppTypeInfo* _retTi)");
+        sb.AppendLine($"{(local ? "static " : "")}Dn2CppObject* {invName}(Dn2CppObject* _self, Dn2CppObject** _args, const Dn2CppTypeInfo* _retTi)");
         sb.AppendLine("{");
         var callArgs = new List<string>();
         if (!m.IsStatic)

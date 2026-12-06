@@ -371,9 +371,22 @@ def cached_cli(cache_root, fingerprint, dotnet, dn2cpp, proj):
     return cli
 
 
+def _class_cid(gen, ti):
+    m = re.search(r"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{\s*&" + re.escape(ti) + r",", gen)
+    return m.group(1) if m else None
+
+
+def _table_body(gen, prefix, cid):
+    m = re.search(r"static const \w+ " + prefix + re.escape(cid) + r"\[\] = \{(.*?)\n\};", gen, re.S)
+    return m.group(1) if m else ""
+
+
 def method_rows(gen, ti, method):
-    pat = re.compile(r'^\s*\{ "' + re.escape(method) + r'", &' + re.escape(ti) + r",")
-    return [ln for ln in gen.splitlines() if pat.match(ln)]
+    cid = _class_cid(gen, ti)
+    if not cid:
+        return []
+    pat = re.compile(r'^\s*\{ "' + re.escape(method) + r'",')
+    return [ln for ln in _table_body(gen, "_rad_methods_", cid).splitlines() if pat.match(ln)]
 
 
 def method_state(gen, ti, method):
@@ -384,8 +397,11 @@ def method_state(gen, ti, method):
 
 
 def field_state(gen, ti, field):
-    pat = re.compile(r'^\s*\{ "' + re.escape(field) + r'", &\w+, &' + re.escape(ti) + r",")
-    rows = [ln for ln in gen.splitlines() if pat.match(ln)]
+    cid = _class_cid(gen, ti)
+    if not cid:
+        return ABSENT
+    pat = re.compile(r'^\s*\{ "' + re.escape(field) + r'", &\w+,')
+    rows = [ln for ln in _table_body(gen, "_rad_fields_", cid).splitlines() if pat.match(ln)]
     if not rows:
         return ABSENT
     return NULL if any("kRadicalInvalidFieldOffset" in ln for ln in rows) else OK
