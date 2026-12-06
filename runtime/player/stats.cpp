@@ -254,7 +254,7 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
     HeapBytes h;
-    h.add(string_heap_bytes(o->name));
+    h.add(o->name.heap_bytes());
     switch (o->class_id) {
         case ClassID::GameObject: {
             const auto* go = static_cast<const GameObject*>(o);

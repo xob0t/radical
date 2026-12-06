@@ -109,18 +109,24 @@ std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
 // Open addressing (linear probing, backward-shift deletion) over object pointers.
+// 70% max load factor with 1.5x growth and Lemire fast-range indexing keeps probe chains short
+// while avoiding 2x overshoot on large scenes.
 struct PointerSet {
     std::vector<const Object*> slots;
     size_t used = 0;
-    static size_t hash(const Object* p) {
+    static uint32_t hash(const Object* p) {
         uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
         x *= 0x9E3779B97F4A7C15ull;
-        return size_t(x ^ (x >> 29));
+        return uint32_t((x ^ (x >> 29)) >> 32);
     }
-    size_t mask() const { return slots.size() - 1; }
+    size_t home_of(const Object* p) const {
+        return size_t((uint64_t(hash(p)) * uint64_t(slots.size())) >> 32);
+    }
+    size_t next_idx(size_t i) const { return (i + 1 == slots.size()) ? 0 : (i + 1); }
     void insert(const Object* p) {
-        if ((used + 1) * 2 > slots.size()) {
-            std::vector<const Object*> grown(slots.empty() ? 1024 : slots.size() * 2, nullptr);
+        if ((used + 1) * 10 > slots.size() * 7) {
+            const size_t next_cap = slots.empty() ? 1024 : (slots.size() + (slots.size() >> 1));
+            std::vector<const Object*> grown(next_cap, nullptr);
             std::vector<const Object*> old;
             old.swap(slots);
             slots.swap(grown);
@@ -131,24 +137,27 @@ struct PointerSet {
         used++;
     }
     void place(const Object* p) {
-        size_t i = hash(p) & mask();
-        while (slots[i]) i = (i + 1) & mask();
+        size_t i = home_of(p);
+        while (slots[i]) i = next_idx(i);
         slots[i] = p;
     }
     bool contains(const Object* p) const {
         if (slots.empty()) return false;
-        for (size_t i = hash(p) & mask(); slots[i]; i = (i + 1) & mask())
+        for (size_t i = home_of(p); slots[i]; i = next_idx(i))
             if (slots[i] == p) return true;
         return false;
     }
     void erase(const Object* p) {
         if (slots.empty()) return;
-        size_t i = hash(p) & mask();
-        while (slots[i] && slots[i] != p) i = (i + 1) & mask();
+        const size_t cap = slots.size();
+        size_t i = home_of(p);
+        while (slots[i] && slots[i] != p) i = next_idx(i);
         if (!slots[i]) return;
-        for (size_t j = (i + 1) & mask(); slots[j]; j = (j + 1) & mask()) {
-            size_t home = hash(slots[j]) & mask();
-            if (((j - home) & mask()) >= ((j - i) & mask())) {
+        for (size_t j = next_idx(i); slots[j]; j = next_idx(j)) {
+            size_t home = home_of(slots[j]);
+            size_t dist_home = (j >= home) ? (j - home) : (cap - home + j);
+            size_t dist_hole = (j >= i) ? (j - i) : (cap - i + j);
+            if (dist_home >= dist_hole) {
                 slots[i] = slots[j];
                 i = j;
             }
@@ -333,21 +342,21 @@ Object::Object(ClassID id)
     register_object();
 }
 
-const std::string& Object::effective_name() const {
+const CompactName& Object::effective_name() const {
     if (is_component()) {
         if (const GameObject* go = static_cast<const Component*>(this)->game_object) return go->name;
     }
     return name;
 }
 
-void Object::set_effective_name(std::string n) {
+void Object::set_effective_name(std::string_view n) {
     if (is_component()) {
         if (GameObject* go = static_cast<Component*>(this)->game_object) {
-            go->name = std::move(n);
+            go->name = n;
             return;
         }
     }
-    name = std::move(n);
+    name = n;
 }
 
 namespace {

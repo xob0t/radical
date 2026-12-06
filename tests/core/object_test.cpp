@@ -617,6 +617,41 @@ int main() {
                "GameObject::tag() reference stays valid after interning 200+ additional tags");
     }
 
+    // CompactName semantics and PointerSet 1.5x growth + backward-shift deletion.
+    {
+        CompactName empty_n;
+        expect(empty_n.empty() && empty_n.size() == 0 && empty_n.heap_bytes() == 0 && std::strcmp(empty_n.c_str(), "") == 0,
+               "default CompactName is empty with zero heap allocation");
+        CompactName a("Alpha");
+        CompactName b = a;
+        CompactName c = std::move(b);
+        expect(a == "Alpha" && c == "Alpha" && b.empty() && a.heap_bytes() == 10,
+               "CompactName copy/move/equality/heap_bytes");
+        a = "Beta1";  // same length in-place overwrite
+        expect(a == "Beta1" && c == "Alpha", "CompactName same-length overwrite keeps copy independent");
+        a = "";
+        expect(a.empty() && a.heap_bytes() == 0, "CompactName empty assignment frees storage");
+
+        // Churn 2500 objects across multiple 1.5x PointerSet growth steps and erase half to stress backward-shift.
+        std::vector<Placeholder*> pool;
+        pool.reserve(2500);
+        for (int i = 0; i < 2500; i++) pool.push_back(new Placeholder());
+        bool all_live = true;
+        for (Placeholder* p : pool)
+            if (object_from_ptr(reinterpret_cast<intptr_t>(p)) != p) all_live = false;
+        expect(all_live, "PointerSet finds all 2500 objects across 1.5x growth steps");
+        for (size_t i = 0; i < pool.size(); i += 2) {
+            delete pool[i];
+            pool[i] = nullptr;
+        }
+        bool halves_ok = true;
+        for (size_t i = 0; i < pool.size(); i++) {
+            if (pool[i] && object_from_ptr(reinterpret_cast<intptr_t>(pool[i])) != pool[i]) halves_ok = false;
+        }
+        expect(halves_ok, "PointerSet backward-shift deletion preserves all remaining lookups");
+        for (Placeholder* p : pool) delete p;
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;
