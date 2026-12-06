@@ -26,6 +26,7 @@ serialize::AssetDatabase& db();                       // opened once at startup 
 // Unknown classes get a Placeholder with identity. Returns nullptr for null PPtrs.
 Object* load(serialize::ObjectHandle h);
 Object* load(serialize::SerializedFile* from, const serialize::unity::PPtr& p);
+bool is_loaded(serialize::ObjectHandle h);
 // Native object for a class, built from its serialized data. Registered by static initializers
 // in other areas (the renderer registers Texture2D, Shader, Material, Mesh, RenderTexture).
 using Factory = Object* (*)(serialize::ObjectHandle h);

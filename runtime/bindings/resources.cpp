@@ -19,6 +19,7 @@
 #include "bindings/marshal.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 
 using namespace radical;
 using bindings::class_of;
@@ -186,11 +187,15 @@ Object* load_resource(const std::string& raw_path, Il2CppClass* type) {
     std::vector<serialize::ObjectHandle> found = assets::db().find_resources(path);
     for (serialize::ObjectHandle h : found) {
         Il2CppClass* k = assets::managed_class_of(h);
-        if (!type || managed::is_subclass(k, type)) return assets::load(h);
+        if (!type || managed::is_subclass(k, type)) {
+            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+            return assets::load(h);
+        }
     }
     if (type && managed::is_subclass(type, managed::classes.component)) {
         for (serialize::ObjectHandle h : found) {
             if (h.class_id() != int32_t(ClassID::GameObject)) continue;
+            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
             if (Component* c = player::get_component(dynamic_cast<GameObject*>(assets::load(h)), type)) return c;
         }
     }
@@ -260,9 +265,11 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
         for (serialize::ObjectHandle h : found) {
             Il2CppClass* k = assets::managed_class_of(h);
             if (!want || managed::is_subclass(k, want)) {
+                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
                 if (Object* o = assets::load(h); o && seen.insert(o).second) out.push_back(o);
             } else if (managed::is_subclass(want, managed::classes.component) &&
                        h.class_id() == int32_t(ClassID::GameObject)) {
+                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
                 if (Component* c = player::get_component(dynamic_cast<GameObject*>(assets::load(h)), want);
                     c && seen.insert(c).second)
                     out.push_back(c);

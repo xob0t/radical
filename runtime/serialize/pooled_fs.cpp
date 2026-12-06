@@ -155,7 +155,17 @@ PooledFileSystem* pooled_file_system() { return g_pooled.load(); }
 void set_pooled_file_system(PooledFileSystem* fs) { g_pooled.store(fs); }
 
 void log_descriptor_stats(const char* when) {
-    if (PooledFileSystem* fs = g_pooled.load()) fs->log_stats(when);
+    if (PooledFileSystem* fs = g_pooled.load()) {
+        fs->log_stats(when);
+        return;
+    }
+    const BlockCache::Stats bc = BlockCache::shared().stats();
+    if (bc.hits || bc.misses) {
+        RLOG("io",
+             "serialized-file block cache at %s: %llu blocks found, %llu runs read (%.1f MiB), %zu of %zu blocks held",
+             when, (unsigned long long)bc.hits, (unsigned long long)bc.misses, double(bc.bytes) / 1048576.0, bc.blocks,
+             bc.capacity);
+    }
 }
 
 void external_descriptor_opened() {

@@ -516,6 +516,89 @@ void shrink_and_scratch() {
            "direct shrink failure drops arena and lowers capacity to target");
 }
 
+void frame_boost_and_miss_burst() {
+    // 1. Explicit boost_for_frame + idempotence + end_frame restore + ScopedBoost overlap.
+    BlockCache cache(16);
+    std::vector<uint8_t> raw(256 * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 13 + 7) & 0xFF);
+    size_t reads = 0;
+    CountingFile file(raw, &reads);
+    BlockCache::ReadAhead ra;
+    std::mutex io;
+    uint8_t buf[32];
+    expect(cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io), "seed arena before frame boost");
+    expect(cache.stats().capacity == 16, "cache starts at 16 blocks");
+
+    cache.boost_for_frame(64);
+    expect(cache.stats().capacity == 64 && cache.arena_bytes() == 64 * BlockCache::kBlock,
+           "boost_for_frame grows cache to target");
+    cache.boost_for_frame(64);  // idempotent within the same frame
+    {
+        BlockCache::ScopedBoost sb(cache, 32);
+        cache.end_frame();
+        expect(cache.stats().capacity == 64, "end_frame does not shrink while an overlapping ScopedBoost lives");
+    }
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+           "cache shrinks back to 16 once both frame boost and ScopedBoost end");
+
+    // Normal boost_for_frame -> end_frame lifecycle.
+    cache.boost_for_frame(64);
+    expect(cache.stats().capacity == 64, "boost_for_frame can boost again on the next frame");
+    cache.end_frame();
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+           "end_frame restores baseline capacity and frees surplus arena");
+
+    // 2. Low-headroom probe is tried at most once per frame.
+    static size_t probe_calls = 0;
+    static size_t probe_free = 0;
+    auto counting_probe = []() -> size_t {
+        probe_calls++;
+        return probe_free;
+    };
+    probe_calls = 0;
+    probe_free = BlockCache::kBoostHeadroomBytes;  // no headroom
+    BlockCache::set_free_heap_probe(counting_probe);
+    cache.boost_for_frame(64);
+    cache.boost_for_frame(64);
+    cache.boost_for_frame(64);
+    expect(probe_calls == 1 && cache.stats().capacity == 16,
+           "low-headroom boost_for_frame probes free heap at most once per frame");
+    cache.end_frame();
+    probe_free = BlockCache::kBoostHeadroomBytes + 128 * BlockCache::kBlock;
+    cache.boost_for_frame(64);
+    expect(probe_calls == 2 && cache.stats().capacity == 64,
+           "after end_frame, boost_for_frame probes again and boosts when headroom returns");
+    cache.end_frame();
+    BlockCache::set_free_heap_probe(nullptr);
+
+    // 3. Post-startup miss-burst auto-boost: < threshold stays small, >= threshold auto-boosts until end_frame.
+    BlockCache burst(BlockCache::kPostStartupBlocks);
+    burst.set_post_startup_for_tests(true);
+    std::vector<uint8_t> big(4096 * BlockCache::kBlock, 0x5A);
+    size_t burst_reads = 0;
+    CountingFile big_file(big, &burst_reads);
+    BlockCache::ReadAhead bra;
+    // Spread reads far apart (> kBandRadius) so each read is a distinct single-block miss.
+    for (size_t i = 0; i < BlockCache::kFrameMissBurstThreshold - 1; i++) {
+        const uint64_t off = (i * 600) % 3600 * BlockCache::kBlock;
+        expect(burst.read(1, big_file, big.size(), off, buf, sizeof buf, bra, io), "sub-threshold miss read ok");
+    }
+    expect(burst.stats().capacity == BlockCache::kPostStartupBlocks,
+           "fewer than kFrameMissBurstThreshold misses in a frame does not auto-boost");
+    burst.end_frame();
+
+    // Now trigger kFrameMissBurstThreshold misses in a single frame.
+    for (size_t i = 0; i < BlockCache::kFrameMissBurstThreshold; i++) {
+        const uint64_t off = (i * 389 + 17) % 3900 * BlockCache::kBlock;
+        expect(burst.read(2, big_file, big.size(), off, buf, sizeof buf, bra, io), "burst miss read ok");
+    }
+    expect(burst.stats().capacity == BlockCache::kSceneLoadBlocks,
+           "miss burst in a post-startup frame auto-boosts to kSceneLoadBlocks");
+    burst.end_frame();
+    expect(burst.stats().capacity == BlockCache::kPostStartupBlocks,
+           "end_frame restores post-startup capacity after miss-burst auto-boost");
+}
+
 // A scan in file order reads ahead: few reads for many blocks.
 void sequential_scan() {
     const size_t kCount = 2000, kSize = 200;  // 400 KiB: 98 blocks
@@ -547,6 +630,7 @@ int main() {
     dense_band_clustering();
     concurrent_dedup();
     shrink_and_scratch();
+    frame_boost_and_miss_burst();
     sequential_scan();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
