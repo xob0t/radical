@@ -2,7 +2,8 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <map>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 
 #include "core/log.h"
@@ -12,14 +13,18 @@
 
 namespace radical::report {
 
-namespace {
-
-struct MessageStat {
-    int order;
+struct MessageSlot {
+    std::string name;
+    int order = -1;  // assigned on first note_message_begin()
     int calls = 0;
     int threw = 0;
 };
-std::map<std::string, MessageStat> g_messages;
+
+namespace {
+
+std::deque<MessageSlot> g_message_slots;
+std::unordered_map<std::string, MessageSlot*> g_messages;
+int g_next_message_order = 0;
 int g_last_frame = -1;
 std::string g_crash;
 std::vector<std::string> g_probes;
@@ -47,16 +52,31 @@ const char* kind_name(const icalls::Icall& ic) {
 
 }  // namespace
 
-void note_message_begin(const std::string& what) {
-    if (!g_messages.count(what)) g_messages.emplace(what, MessageStat{int(g_messages.size())});
+MessageSlot* message_slot(const std::string& what) {
+    auto it = g_messages.find(what);
+    if (it != g_messages.end()) return it->second;
+    g_message_slots.push_back(MessageSlot{what, -1, 0, 0});
+    MessageSlot* slot = &g_message_slots.back();
+    g_messages.emplace(slot->name, slot);
+    return slot;
 }
 
-void note_message(const std::string& what, bool ok) {
-    note_message_begin(what);
-    auto it = g_messages.find(what);
-    it->second.calls++;
-    if (!ok) it->second.threw++;
+const char* message_slot_name(const MessageSlot* slot) { return slot ? slot->name.c_str() : ""; }
+
+void note_message_begin(MessageSlot* slot) {
+    if (slot && slot->order < 0) slot->order = g_next_message_order++;
 }
+
+void note_message(MessageSlot* slot, bool ok) {
+    if (!slot) return;
+    if (slot->order < 0) slot->order = g_next_message_order++;
+    slot->calls++;
+    if (!ok) slot->threw++;
+}
+
+void note_message_begin(const std::string& what) { note_message_begin(message_slot(what)); }
+
+void note_message(const std::string& what, bool ok) { note_message(message_slot(what), ok); }
 
 void note_frame(int frame) { g_last_frame = frame; }
 
@@ -100,9 +120,12 @@ bool write(const std::string& path) {
     for (const auto& p : g_probes) std::fprintf(f, "%s\n", p.c_str());
 
     std::fprintf(f, "\nScript messages run (first-run order): calls, threw\n---------------------------------------------------\n");
-    std::vector<std::pair<std::string, MessageStat>> msgs(g_messages.begin(), g_messages.end());
-    std::sort(msgs.begin(), msgs.end(), [](auto& a, auto& b) { return a.second.order < b.second.order; });
-    for (auto& m : msgs) std::fprintf(f, "%-60s %6d %6d\n", m.first.c_str(), m.second.calls, m.second.threw);
+    std::vector<const MessageSlot*> msgs;
+    msgs.reserve(g_message_slots.size());
+    for (const MessageSlot& s : g_message_slots)
+        if (s.order >= 0) msgs.push_back(&s);
+    std::sort(msgs.begin(), msgs.end(), [](const MessageSlot* a, const MessageSlot* b) { return a->order < b->order; });
+    for (const MessageSlot* m : msgs) std::fprintf(f, "%-60s %6d %6d\n", m->name.c_str(), m->calls, m->threw);
 
     auto called = icalls::called_in_order();
     int called_impl = 0, called_stub = 0;

@@ -102,16 +102,42 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
     return ((frame % frames) + frames) % frames;
 }
 
+void ParticleSystem::unlink_cached_renderer() {
+    if (ParticleSystemRenderer* r = cached_renderer) {
+        cached_renderer = nullptr;
+        if (r->cached_system == this) r->cached_system = nullptr;
+    }
+}
+
+void ParticleSystemRenderer::unlink_cached_system() {
+    if (ParticleSystem* ps = cached_system) {
+        cached_system = nullptr;
+        if (ps->cached_renderer == this) ps->cached_renderer = nullptr;
+    }
+}
+
+ParticleSystemRenderer::~ParticleSystemRenderer() {
+    begin_destroy();
+    unlink_cached_system();
+}
+
+void ParticleSystemRenderer::on_retire() {
+    unlink_cached_system();
+    render::Renderer::on_retire();
+}
+
 ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->game_object) return nullptr;
     if (ParticleSystem* cached = r->cached_system) {
         if (!cached->is_destroyed() && cached->game_object == r->game_object) return cached;
-        r->cached_system = nullptr;
+        const_cast<ParticleSystemRenderer*>(r)->unlink_cached_system();
     }
     for (Component* c : r->game_object->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) {
             auto* ps = static_cast<ParticleSystem*>(c);
+            ps->unlink_cached_renderer();
             r->cached_system = ps;
+            ps->cached_renderer = const_cast<ParticleSystemRenderer*>(r);
             return ps;
         }
     }
@@ -122,12 +148,14 @@ ParticleSystemRenderer* renderer_of(const ParticleSystem* ps) {
     if (!ps || ps->is_destroyed() || !ps->game_object) return nullptr;
     if (ParticleSystemRenderer* cached = ps->cached_renderer) {
         if (!cached->is_destroyed() && cached->game_object == ps->game_object) return cached;
-        ps->cached_renderer = nullptr;
+        const_cast<ParticleSystem*>(ps)->unlink_cached_renderer();
     }
     for (Component* c : ps->game_object->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystemRenderer) {
             auto* r = static_cast<ParticleSystemRenderer*>(c);
+            r->unlink_cached_system();
             ps->cached_renderer = r;
+            r->cached_system = const_cast<ParticleSystem*>(ps);
             return r;
         }
     }
@@ -476,8 +504,9 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
         const Vector3 origin = t->position();
         const render::Matrix4 to_local = render::transform_local_to_world(t).inverse();
         for (Vector3& v : g_pos) {
-            if (with_rotation_scale) v = v - origin;                // rotated and scaled, about the origin
-            else v = to_local.point(v) + (with_position ? origin : Vector3{0, 0, 0});
+            if (with_rotation_scale) v = v - origin;        // rotated and scaled, about the origin
+            else if (with_position) v = to_local.vector(v);  // world position without rotation/scale
+            else v = to_local.point(v);                      // local space
         }
     }
     static std::vector<uint8_t> colors;

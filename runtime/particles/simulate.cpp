@@ -451,7 +451,7 @@ void step_sub_instances(ParticleSystem* ps, const Frame& f, float dt) {
         }
         i++;
     }
-    if (v.empty()) set_listed_nonempty(ps, false);
+    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
 // --- Emission -----------------------------------------------------------------------------------------------------
@@ -712,7 +712,7 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
         }
         i++;
     }
-    if (v.empty()) set_listed_nonempty(ps, false);
+    if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
 struct StopAction {
@@ -883,10 +883,12 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
 
 ParticleSystem::~ParticleSystem() {
     begin_destroy();
+    unlink_cached_renderer();
     forget(this);
 }
 
 void ParticleSystem::on_retire() {
+    unlink_cached_renderer();
     forget(this);
     particles.clear();
     particles.shrink_to_fit();

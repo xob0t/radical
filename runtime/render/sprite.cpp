@@ -521,21 +521,6 @@ struct Frustum {
     }
 };
 
-struct CachedClassList {
-    uint64_t generation = ~uint64_t(0);
-    std::vector<Object*> objects;
-
-    const std::vector<Object*>& get(ClassID id) {
-        const uint64_t gen = class_generation(id);
-        if (generation != gen) {
-            const auto snap = objects_of_class_raw(id);
-            objects.assign(snap.begin(), snap.end());
-            generation = gen;
-        }
-        return objects;
-    }
-};
-
 // Scene renderers of one ClassID bucketed by Unity layer (0..31), excluding persistent prefab assets.
 // Rebuilt only when objects of that class are created/destroyed or any GameObject's layer changes.
 struct CachedLayerList {
@@ -578,9 +563,15 @@ struct CachedLayerList {
         while (m) {
             const int layer = __builtin_ctz(m);
             m &= m - 1;
-            for (Component* c : by_layer[layer]) fn(c);
+            for (Component* c : by_layer[layer]) {
+                if (c->persistent_asset) continue;
+                GameObject* go = c->game_object;
+                if (!go || go->persistent_asset) continue;
+                fn(c);
+            }
         }
         for (Component* c : unattached) {
+            if (c->persistent_asset) continue;
             GameObject* go = c->game_object;
             if (!go || go->persistent_asset) continue;
             if (!((mask >> (go->layer & 31)) & 1u)) continue;
@@ -710,8 +701,8 @@ void ensure_sprite_hooks() {
 }
 
 CachedLayerList g_cache_meshes;
-CachedClassList g_cache_canvases;
-CachedClassList g_cache_tilemaps;
+ClassCache<Object> g_cache_canvases(ClassID::Canvas);
+ClassCache<Object> g_cache_tilemaps(ClassID::TilemapRenderer);
 CachedLayerList g_cache_shapes;
 CachedLayerList g_cache_lines;
 CachedLayerList g_cache_trails;
@@ -1381,15 +1372,22 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
     for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
         const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
         const size_t base = first_vertex, at = first_index;
-        first_index += count;
-        first_vertex += vcount;
-        if (!count || !vcount) continue;
-        if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
+        if (!count || !vcount) {
+            if (count <= ss->indices.size() - std::min(at, ss->indices.size())) first_index += count;
+            else first_index = ss->indices.size();
+            if (vcount <= ss->positions.size() - std::min(base, ss->positions.size())) first_vertex += vcount;
+            else first_vertex = ss->positions.size();
+            continue;
+        }
+        if (at > ss->indices.size() || count > ss->indices.size() - at ||
+            base > ss->positions.size() || vcount > ss->positions.size() - base) {
             RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
                        "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
                        ss->indices.size());
             break;
         }
+        first_index = at + count;
+        first_vertex = base + vcount;
         const uint16_t* idx = ss->indices.data() + at;
         uint16_t top = 0;
         for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
@@ -1528,21 +1526,18 @@ void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count,
     tangents.resize((channel_mask >> 2) & 1u ? vc : 0);
 }
 
-// SetLocalAABB's bounds; else what the controller wrote into GetBounds(); else the vertices the segments use.
+// Unified local bounds (SetLocalAABB / GetBounds()); else the vertices the segments use.
 void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_local_aabb) {
-        center = aabb_center;
-        extents = aabb_extents;
-        return;
-    }
-    if (bounds_handed_out) {
+    if (has_bounds) {
         center = bounds[0];
         extents = bounds[1];
         return;
     }
     size_t used = 0;
-    for (const Segment& seg : segments) used += size_t(std::max(0, seg.vertex_count));
-    used = std::min(used, positions.size());
+    for (const Segment& seg : segments) {
+        const size_t vc = size_t(std::max(0, seg.vertex_count));
+        used += std::min(vc, positions.size() - used);
+    }
     if (!used) {
         center = extents = {0, 0, 0};
         return;
@@ -1560,9 +1555,11 @@ void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents
 void render_camera_scene_components(Camera* cam) {
     if (!cam || cam->is_destroyed()) return;
     g_cache_meshes.refresh(ClassID::MeshRenderer);
-    const auto& canvases_all = g_cache_canvases.get(ClassID::Canvas);
+    const auto canvases_snap = g_cache_canvases.get();
+    const auto& canvases_all = *canvases_snap;
     const auto& nonempty_particles = particles::nonempty_systems();
-    const auto& tilemaps = g_cache_tilemaps.get(ClassID::TilemapRenderer);
+    const auto tilemaps_snap = g_cache_tilemaps.get();
+    const auto& tilemaps = *tilemaps_snap;
     g_cache_shapes.refresh(ClassID::SpriteShapeRenderer);
     g_cache_lines.refresh(ClassID::LineRenderer);
     g_cache_trails.refresh(ClassID::TrailRenderer);

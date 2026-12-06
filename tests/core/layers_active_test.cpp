@@ -181,7 +181,8 @@ int main() {
         retire_object(sr);
         expect(sr->active_slot == -1, "sprite active list: retiring SpriteRenderer removes it");
 
-        // Persistent prefab SpriteRenderers are never listed.
+        // Persistent prefab SpriteRenderers are never listed, including when persistent_asset is set after attach
+        // (as assets::finish() does for prefabs).
         GameObject* prefab = new_game_object();
         prefab->persistent_asset = true;
         auto* prefab_sr = new render::SpriteRenderer();
@@ -189,6 +190,17 @@ int main() {
         prefab->add_component(prefab_sr);
         expect(prefab_sr->active_slot == -1, "sprite active list: prefab SpriteRenderer is excluded");
 
+        GameObject* late_prefab = new_game_object();
+        auto* late_sr = new render::SpriteRenderer();
+        late_prefab->add_component(late_sr);
+        expect(late_sr->active_slot >= 0, "sprite active list: attached before finish() enters list");
+        late_prefab->persistent_asset = true;
+        notify_persistent_asset_changed(late_prefab);
+        expect(late_sr->active_slot == -1,
+               "sprite active list: notify_persistent_asset_changed on GameObject evicts late-finished prefab");
+
+        retire_object(late_sr);
+        retire_object(late_prefab);
         retire_object(prefab_sr);
         retire_object(prefab);
         retire_object(child);

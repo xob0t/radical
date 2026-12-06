@@ -433,7 +433,6 @@ public:
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
-    mutable ParticleSystemRenderer* cached_renderer = nullptr;  // sibling ParticleSystemRenderer on same GameObject
     bool pending = false;        // made but not yet reconciled (in the pending list)
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
@@ -445,6 +444,8 @@ public:
     Vector3 emitter_velocity{0, 0, 0};
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
+    mutable ParticleSystemRenderer* cached_renderer = nullptr;
+    void unlink_cached_renderer();
 
     int32_t particle_count() const { return int32_t(particles.size()); }
 };
@@ -452,7 +453,9 @@ public:
 class ParticleSystemRenderer final : public render::Renderer {
 public:
     ParticleSystemRenderer() : render::Renderer(ClassID::ParticleSystemRenderer, DeferRegister{}) { register_object(); }
-    ~ParticleSystemRenderer() override { begin_destroy(); }
+    ~ParticleSystemRenderer() override;
+    void on_retire() override;
+    void unlink_cached_system();
 
     int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
                                    // 3 VerticalBillboard, 4 Mesh (not drawn), 5 None
@@ -537,3 +540,8 @@ Component* clone_component(const Component* src);
 void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
 
 }  // namespace radical::particles
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystem, ClassID::ParticleSystem);
+RADICAL_OBJECT_CAST_CLASS_ID(particles::ParticleSystemRenderer, ClassID::ParticleSystemRenderer);
+}  // namespace radical

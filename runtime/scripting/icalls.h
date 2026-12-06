@@ -103,9 +103,11 @@ std::vector<Icall> called_in_order();
 // first calls and exceptions.
 // Any thread may set and read it; current_phase_copy is lock-free and allocation-free (safe in crash
 // and stopped-world paths).
-void set_phase(const std::string& phase);
+uint64_t set_phase(const std::string& phase);
 // The same without a std::string (hot paths: phase text formatted into a stack buffer).
-void set_phase(const char* phase, size_t size);
+uint64_t set_phase(const char* phase, size_t size);
+// Monotonically incremented on every set_phase(), so loops can skip restoring the phase when unchanged.
+uint64_t phase_generation();
 std::string current_phase();
 void current_phase_copy(char* out, size_t size);
 // TEST-ONLY: called mid-copy inside current_phase_copy() to test ring wraparound under a paused reader.

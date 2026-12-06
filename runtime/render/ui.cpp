@@ -873,64 +873,49 @@ Material* default_canvas_text_material() { return default_canvas_material(); }
 
 // --- Per-frame canvas lifecycle & drawing --------------------------------------------------
 
-const std::vector<Canvas*>& cached_canvases() {
-    static uint64_t cached_gen = ~uint64_t(0);
-    static std::vector<Canvas*> cached;
-    const uint64_t gen = class_generation(ClassID::Canvas);
-    if (cached_gen != gen) {
-        std::vector<Canvas*> raw = objects_of_class<Canvas>(ClassID::Canvas);
-        cached.clear();
-        cached.reserve(raw.size());
-        for (Canvas* c : raw) {
-            if (!c || c->persistent_asset) continue;
-            if (c->game_object && c->game_object->persistent_asset) continue;
-            cached.push_back(c);
-        }
-        cached_gen = gen;
-    }
-    return cached;
+ClassCache<Canvas>::Snapshot cached_canvases() {
+    static ClassCache<Canvas> cache(ClassID::Canvas);
+    return cache.get_filtered(
+        [](const Canvas* c) {
+            return c && !c->persistent_asset && (!c->game_object || !c->game_object->persistent_asset);
+        },
+        [](const Canvas* a, const Canvas* b) { return a->creation < b->creation; });
 }
 
 void prepare_canvases() {
     flush_animated_rect_transforms();  // anything animated after the animation passes flushed theirs
-    if (cached_canvases().empty()) return;
+    auto all = cached_canvases();
+    if (all->empty()) return;
 
     // 1. Drive root Canvas RectTransforms before CanvasScaler runs so pixelRect/rect are valid.
-    {
-        std::vector<Canvas*> all = cached_canvases();
-        for (Canvas* c : all)
-            if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
-    }
+    for (Canvas* c : *all)
+        if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 2. CanvasScaler.Handle runs on preWillRenderCanvases and sets scaleFactor.
     invoke_canvas_static_event("SendPreWillRenderCanvases", "preWillRenderCanvases");
 
     // 3. Re-drive root Canvas RectTransforms with the new scaleFactor before Layout/Graphic rebuild!
-    {
-        std::vector<Canvas*> all = cached_canvases();
-        for (Canvas* c : all)
-            if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
-    }
+    all = cached_canvases();
+    for (Canvas* c : *all)
+        if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 4. CanvasUpdateRegistry.PerformUpdate rebuilds layouts, UI.Image/RawImage, and TextMeshProUGUI!
     invoke_canvas_static_event("SendWillRenderCanvases", "willRenderCanvases");
 
     // 5. Final refresh in case a callback changed camera/scaleFactor.
-    {
-        std::vector<Canvas*> all = cached_canvases();
-        for (Canvas* c : all)
-            if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
-    }
+    all = cached_canvases();
+    for (Canvas* c : *all)
+        if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
 std::vector<Canvas*> canvases_for_camera(Camera* cam) {
     std::vector<Canvas*> out;
     if (!cam || cam->is_destroyed()) return out;
-    const std::vector<Canvas*>& all = cached_canvases();
-    if (all.empty()) return out;
+    const auto all = cached_canvases();
+    if (all->empty()) return out;
     const uint32_t mask = cam->culling_mask;
-    for (Canvas* c : all) {
-        if (!c->enabled || c->is_destroyed()) continue;
+    for (Canvas* c : *all) {
+        if (!c->enabled || c->is_destroyed() || c->persistent_asset) continue;
         GameObject* go = c->game_object;
         if (!go || go->is_destroyed() || go->persistent_asset) continue;
         if (!((mask >> (go->layer & 31)) & 1u)) continue;
@@ -970,11 +955,11 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 }
 
 void render_overlay_canvases() {
-    const std::vector<Canvas*>& all = cached_canvases();
-    if (all.empty()) return;
+    const auto all = cached_canvases();
+    if (all->empty()) return;
 
     std::vector<Canvas*> overlays;
-    for (Canvas* c : all) {
+    for (Canvas* c : *all) {
         if (!live_active_canvas(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;

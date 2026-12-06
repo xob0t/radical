@@ -740,6 +740,18 @@ int main() {
         v = positions();
         expect(v.size() == 4 && near(v[2].x - v[0].x, 6) && near(v[2].y - v[0].y, 3),
                "a billboard on a non-uniformly scaled emitter: the transform's x and y scale its width and height");
+        // BakePosition without BakeRotationAndScale: emitter at x=10, scale 2, particle at local x=1 -> world x=12,
+        // so without rotation/scale (which divides by scale 2) the quad center must bake at x=6 (not 11).
+        ps->edit().main.scaling_mode = 0;
+        reconcile(ps);
+        ps->game_object->transform()->local_position = {10, 0, 0};
+        ps->game_object->transform()->local_scale = {2, 2, 2};
+        ps->particles[0].position = {1, 0, 0};
+        bake_mesh(r, nullptr, 2, mesh);
+        v = positions();
+        expect(v.size() == 4 && near(0.5f * (v[0].x + v[2].x), 6.0f),
+               "BakeMesh with BakePosition only (scale 2, pos 10, local 1) bakes center at x=6");
+        ps->particles[0].position = {0, 0, 0};
         ps->game_object->transform()->local_scale = {1, 1, 1};
         r->max_particle_size = max_size;
         r->render_mode = 5;
@@ -775,8 +787,72 @@ int main() {
         expect(in_nonempty(ps), "third emit() re-adds system before retire");
         retire_object(ps);
         expect(!in_nonempty(ps), "retire_object() removes system from nonempty_systems()");
+        expect(r->cached_system == nullptr, "retiring ParticleSystem clears sibling cached_system");
         retire_object(r);
         retire_object(go);
+        flush_graveyard();
+    }
+
+    // --- Death sub-emitter stays in nonempty_systems() after sub_instances empties while particles live -----------
+    {
+        GameObject* pgo = make_go("sub_nonempty_parent");
+        GameObject* cgo = make_go("sub_nonempty_child");
+        auto* parent = new ParticleSystem();
+        auto* child = new ParticleSystem();
+        auto* cr = new ParticleSystemRenderer();
+        pgo->add_component(parent);
+        cgo->add_component(child);
+        cgo->add_component(cr);
+        auto in_nonempty = [&](ParticleSystem* target) {
+            for (ParticleSystem* p : nonempty_systems())
+                if (p == target) return true;
+            return false;
+        };
+        SystemConfig& cc = child->edit();
+        cc.main.looping = false;
+        cc.main.duration = 0.2f;
+        cc.main.start_lifetime = MinMaxCurve(5.0f);
+        cc.emission.rate_over_time = MinMaxCurve(0.0f);
+        Burst cb;
+        cb.time = 0.0f;
+        cb.count = MinMaxCurve(4.0f);
+        cc.emission.bursts.push_back(cb);
+
+        SystemConfig& pc = parent->edit();
+        pc.main.looping = false;
+        pc.main.duration = 0.5f;
+        pc.main.start_lifetime = MinMaxCurve(0.03f);
+        pc.emission.rate_over_time = MinMaxCurve(0.0f);
+        Burst pb;
+        pb.time = 0.0f;
+        pb.count = MinMaxCurve(1.0f);
+        pc.emission.bursts.push_back(pb);
+        pc.sub_emitters.ensure().enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 2;  // Death
+        pc.sub_emitters.ensure().emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        play(parent);
+        step(parent, 0.02f);
+        step(parent, 0.02f);  // parent particle dies, triggers death sub-emitter burst of 4 particles
+        run(child, 0.3f);     // exceeds sub-emitter duration (0.2s), so sub_instances empties while 4 particles live
+        expect(child->particle_count() == 4 && child->sub_instances.empty(),
+               "death sub-emitter: 4 particles remain after sub_instances empties");
+        expect(in_nonempty(child),
+               "death sub-emitter: stays in nonempty_systems() when sub_instances empties with live particles");
+        // Also verify retiring the renderer clears sibling cached_renderer cleanly before graveyard flush.
+        expect(renderer_of(child) == cr && child->cached_renderer == cr, "renderer_of caches reciprocal link");
+        retire_object(cr);
+        expect(child->cached_renderer == nullptr, "retiring ParticleSystemRenderer clears sibling cached_renderer");
+        run(child, 5.0f);
+        expect(child->particles.empty() && !in_nonempty(child),
+               "death sub-emitter: leaves nonempty_systems() once all 4 particles die");
+        retire_object(child);
+        retire_object(parent);
+        retire_object(cgo);
+        retire_object(pgo);
         flush_graveyard();
     }
 
