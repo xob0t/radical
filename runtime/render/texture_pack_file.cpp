@@ -15,6 +15,9 @@
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+
+#include "serialize/io.h"
+#include "serialize/pooled_fs.h"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -286,7 +289,12 @@ bool PackFolder::is_open() const {
 }
 
 void PackFolder::close() {
-    for (auto& c : containers_) close_handle(c->h);
+    for (auto& c : containers_) {
+        close_handle(c->h);
+#ifdef __vita__
+        serialize::external_descriptor_closed();  // a container's descriptor is out of the loader's budget
+#endif
+    }
     containers_.clear();
 #ifdef _WIN32
     if (handle_) CloseHandle(HANDLE(handle_));
@@ -379,7 +387,7 @@ bool open_in(void* folder, const std::string& name, bool sequential, Handle& out
 }
 #elif defined(__vita__)
 bool open_in(const std::string& dir, const std::string& name, Handle& out, std::string& why) {
-    const SceUID fd = sceIoOpen((dir + "/" + name).c_str(), SCE_O_RDONLY, 0);
+    const SceUID fd = serialize::vita_open((dir + "/" + name).c_str(), SCE_O_RDONLY, 0, false);
     if (fd < 0) {
         why = "can't be opened";
         return false;
@@ -446,6 +454,9 @@ int PackFolder::open_container(const std::string& name, uint64_t size, std::stri
         return -1;
     }
     c->size = size;
+#ifdef __vita__
+    serialize::external_descriptor_opened();  // kept open: out of the loader's descriptor budget
+#endif
     containers_.push_back(std::move(c));
     return int(containers_.size() - 1);
 }
@@ -496,7 +507,7 @@ bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>
     }
     return read_handle(h, limit, out, why) == ReadResult::Ok;
 #elif defined(__vita__)
-    const SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+    const SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
     if (fd < 0) {
         why = "can't be opened";
         return false;
