@@ -234,6 +234,10 @@ std::vector<Camera*> cameras();
 
 // GameObject.activeInHierarchy.
 bool active_in_hierarchy(const GameObject* go);
+// GameObject.SendMessage: calls the method `name` on every script of an active GameObject, enabled or not, with
+// `value` when the method takes one parameter it fits, or none. With SendMessageOptions.RequireReceiver (0) and no
+// receiver, logs it once per message name. Returns whether a script received it.
+bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options);
 
 // GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag.
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag);

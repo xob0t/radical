@@ -71,7 +71,11 @@ namespace UnityEngine {
     public class Object {}
     public class Component : Object {}
     public class Behaviour : Component {}
-    public class MonoBehaviour : Behaviour {}
+    public class MonoBehaviour : Behaviour {
+        // Unity's own: the engine calls it as a script is destroyed, to cancel destroyCancellationToken's source.
+        [Scripting.RequiredByNativeCode]
+        private void RaiseCancellation() {}
+    }
     public class ScriptableObject : Object {}
     public sealed class GameObject : Object {}
     public sealed class Sprite : Object {}
@@ -236,6 +240,7 @@ HOOKS = [
     ("ti_UnityEngine_Tilemaps_ITilemap", "GetSprite"),
     ("ti_UnityEngine_SceneManagement_SceneManager", "Internal_SceneLoaded"),
     ("ti_UnityEngine_AsyncOperation", "InvokeCompletionEvent"),
+    ("ti_UnityEngine_MonoBehaviour", "RaiseCancellation"),
     ("ti_UnityEngine_Camera", "FireOnPreCull"),
     ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize"),
     ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize"),

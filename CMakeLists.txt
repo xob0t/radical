@@ -312,6 +312,12 @@ if(WIN32)
   target_link_options(radical_hidden_pacing_test PRIVATE -static)
   add_test(NAME hidden_pacing COMMAND radical_hidden_pacing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
+  # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
+  add_executable(radical_send_message_test tests/player/send_message_test.cpp)
+  target_link_libraries(radical_send_message_test PRIVATE radical_runtime)
+  target_compile_options(radical_send_message_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_send_message_test PRIVATE -static)
+  add_test(NAME send_message COMMAND radical_send_message_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
   target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)
   target_compile_options(radical_player_loop_test PRIVATE -Wall -Wextra)

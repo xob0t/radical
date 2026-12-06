@@ -256,6 +256,9 @@ public:
     bool start_pending = false;
     bool enabled_active = false;   // true while OnEnable has been sent and OnDisable has not
     bool on_destroy_sent = false;  // true once OnDestroy has been dispatched (guarantees at most once)
+    // destroyCancellationToken was asked for (MonoBehaviour.OnCancellationTokenCreated): its source is cancelled
+    // (MonoBehaviour.RaiseCancellation) when the script is destroyed.
+    bool cancellation_token_created = false;
 };
 
 struct NativeAnimationCurve;

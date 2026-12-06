@@ -240,9 +240,23 @@ void send_disable(MonoBehaviour* mb) {
     send(mb, m.on_disable, "OnDisable");
 }
 
+// MonoBehaviour.RaiseCancellation: cancels destroyCancellationToken's source, once, as the script is destroyed.
+void raise_cancellation(MonoBehaviour* mb) {
+    if (!mb->cancellation_token_created) return;
+    mb->cancellation_token_created = false;
+    static const MethodInfo* raise = managed::classes.mono_behaviour
+                                         ? il2cpp::il2cpp_class_get_method_from_name(managed::classes.mono_behaviour,
+                                                                                    "RaiseCancellation", 0)
+                                         : nullptr;
+    if (!raise) return;
+    if (Il2CppObject* self = managed::bound_wrapper(mb)) managed::invoke(raise, self, nullptr, "MonoBehaviour.RaiseCancellation");
+}
+
 // OnDestroy goes to each awoken script exactly once, even when a nested destroy reaches it again.
 void send_destroy(MonoBehaviour* mb) {
-    if (!mb || mb->destroyed || mb->on_destroy_sent || !mb->did_awake) return;
+    if (!mb || mb->destroyed || mb->on_destroy_sent) return;
+    raise_cancellation(mb);
+    if (!mb->did_awake) return;
     mb->on_destroy_sent = true;
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_destroy) return;
@@ -1667,6 +1681,68 @@ double timeline_asset_duration(int32_t duration_mode, double fixed_duration, dou
     if (clips_end <= 0.0) return 0.0;
     const double before = clips_end - 1e-12;
     return before < clips_end ? before : std::nextafter(clips_end, 0.0);  // a tick below a double's precision
+}
+
+namespace {
+
+// The script's method for SendMessage(name, value): one taking a parameter `value` fits (null fits a reference
+// parameter), else one taking none; searched from the script's class up to MonoBehaviour.
+const MethodInfo* message_receiver(Il2CppClass* klass, const std::string& name, Il2CppObject* value, bool* with_arg) {
+    const MethodInfo* none = nullptr;
+    for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
+        void* iter = nullptr;
+        while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
+            if (!il2cpp::il2cpp_method_is_instance(m) || name != il2cpp::il2cpp_method_get_name(m) || managed::takes_byref(m))
+                continue;
+            const uint32_t argc = il2cpp::il2cpp_method_get_param_count(m);
+            if (argc == 0) {
+                if (!none) none = m;
+            } else if (argc == 1) {
+                Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0));
+                const bool fits = value ? (p && managed::is_subclass(il2cpp::il2cpp_object_get_class(value), p))
+                                        : (p && !il2cpp::il2cpp_class_is_valuetype(p));
+                if (fits) {
+                    *with_arg = true;
+                    return m;
+                }
+            }
+        }
+    }
+    *with_arg = false;
+    return none;
+}
+
+}  // namespace
+
+bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options) {
+    if (!go || go->destroying || name.empty() || !active_in_hierarchy(go)) return false;
+    std::vector<int32_t> scripts;
+    for (Component* c : go->components)
+        if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
+    bool received = false;
+    for (int32_t id : scripts) {
+        auto* mb = dynamic_cast<MonoBehaviour*>(find_object(id));
+        if (!mb || mb->destroying || !mb->managed_class.load()) continue;
+        bool with_arg = false;
+        const MethodInfo* m = message_receiver(mb->managed_class.load(), name, value, &with_arg);
+        if (!m) continue;
+        Il2CppObject* self = managed::wrapper_of(mb);
+        if (!self) continue;
+        received = true;
+        void* args[1] = {nullptr};
+        if (with_arg) {
+            Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0));
+            args[0] = value && il2cpp::il2cpp_class_is_valuetype(p) ? il2cpp::il2cpp_object_unbox(value) : value;
+        }
+        const std::string what = managed::class_full_name(mb->managed_class.load()) + "." + name;
+        managed::invoke(m, self, with_arg ? args : nullptr, what.c_str());
+    }
+    if (!received && options == 0) {
+        static std::unordered_set<std::string> logged;
+        if (logged.insert(name).second)
+            RWARN("player", "SendMessage %s has no receiver! ('%s')", name.c_str(), go->name.c_str());
+    }
+    return received;
 }
 
 bool active_in_hierarchy(const GameObject* go) {
