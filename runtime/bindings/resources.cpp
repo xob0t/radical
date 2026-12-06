@@ -191,7 +191,8 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.Int
     if (!logged) {
         logged = true;
         Object* o = object_from_ptr(asset);
-        RLOG("resources", "Resources.UnloadAsset(%s): assets stay loaded (logged once)", o ? o->name.c_str() : "null");
+        RLOG("resources", "Resources.UnloadAsset(%s): assets stay loaded (logged once)",
+             o ? o->effective_name().c_str() : "null");
     }
 }
 
@@ -282,7 +283,7 @@ RADICAL_ICALL("UnityEngine.Object::ToString_Injected(System.IntPtr,UnityEngine.B
               object_to_string, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
     std::string s;
-    if (o) s = o->name + " (" + managed::class_full_name(class_of_object(o)) + ")";
+    if (o) s = o->effective_name() + " (" + managed::class_full_name(class_of_object(o)) + ")";
     managed::set_out_string(ret, s);
 }
 

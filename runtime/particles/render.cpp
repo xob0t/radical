@@ -172,7 +172,7 @@ const render::Sprite* build_quads(const ParticleSystemRenderer* r, const Particl
     }
 
     // Texture sheet.
-    const TextureSheetModule& ts = c.texture_sheet;
+    const TextureSheetModule& ts = c.texture_sheet.get();
     const bool sheet = ts.enabled && (ts.mode == 1 ? !ts.sprite_ids.empty() : (ts.tiles_x > 1 || ts.tiles_y > 1));
     const int32_t tiles_x = std::max(1, ts.tiles_x), tiles_y = std::max(1, ts.tiles_y);
     const int32_t frames = !sheet ? 1
@@ -189,10 +189,10 @@ const render::Sprite* build_quads(const ParticleSystemRenderer* r, const Particl
         return 2 * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov;
     };
 
-    const ColorModule& col_mod = c.color;
-    const ColorBySpeedModule& col_speed = c.color_by_speed;
-    const SizeModule& size_mod = c.size;
-    const SizeBySpeedModule& size_speed = c.size_by_speed;
+    const ColorModule& col_mod = c.color.get();
+    const ColorBySpeedModule& col_speed = c.color_by_speed.get();
+    const SizeModule& size_mod = c.size.get();
+    const SizeBySpeedModule& size_speed = c.size_by_speed.get();
     const Vector3 size_scale = f.scale;
 
     g_pos.clear();
@@ -395,7 +395,7 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     const size_t nv = g_pos.size();
 
     static render::PropertySheet overrides;
-    if (r->has_property_block) overrides = r->property_block;
+    if (const render::PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     // Sprites mode draws its sprites' texture.
     if (!overrides.find(prop_main_tex()) && first_sprite && first_sprite->texture &&

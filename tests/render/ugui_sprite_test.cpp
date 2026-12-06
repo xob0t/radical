@@ -225,7 +225,7 @@ void test_canvas_renderer_and_sprite_lifecycle() {
     mesh->set_indices(0, 0, i6, 6, false, 0);
     cr->set_mesh(mesh);
     mesh->clear(false);
-    expect(cr->mesh_data.vertex_count == 4 && cr->mesh_data.submeshes.size() == 1,
+    expect(cr->data() && cr->data()->mesh_data.vertex_count == 4 && cr->data()->mesh_data.submeshes.size() == 1,
            "CanvasRenderer::set_mesh snapshots vertex and submesh data");
 
     // Retiring the Sprite clears SpriteRenderer::sprite via on_retire.
