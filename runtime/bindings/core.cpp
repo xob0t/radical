@@ -322,7 +322,7 @@ RADICAL_ICALL("UnityEngine.GameObject::get_transform_Injected(System.IntPtr)", i
 RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", bool, game_object_get_active_self,
               (intptr_t self)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->active;
+    return go && go->active_self();
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
@@ -412,11 +412,15 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
 void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
     bool received = false;
     if (upwards) {
+        std::vector<int32_t> ancestors;
         for (GameObject* g = go; g;) {
-            received |= player::send_message(g, name, value, 1);
+            ancestors.push_back(g->instance_id);
             Transform* t = g->transform();
             g = t && t->parent ? t->parent->game_object : nullptr;
         }
+        for (int32_t id : ancestors)
+            if (auto* g = dynamic_cast<GameObject*>(find_object(id)))
+                received |= player::send_message(g, name, value, 1);
     } else {
         received = broadcast_message(go, name, value);
     }
@@ -777,7 +781,7 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
         Transform* next = nullptr;
         for (Transform* ch : cur->children) {
             if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active) continue;
+            if (is_active_only && !ch->game_object->active_self()) continue;
             if (ch->game_object->name == part) {
                 next = ch;
                 break;
