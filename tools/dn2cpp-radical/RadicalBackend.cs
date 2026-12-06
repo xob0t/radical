@@ -104,6 +104,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly bool _rootAllAppMethods;
     private readonly bool _trimEngineMetadata;
     private readonly bool _stripUiToolkit;
+    private readonly List<(string Assembly, string Type)>? _persistentCallArgTypes;
     private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PreserveRule> _preserveRules = new();
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
@@ -158,12 +159,14 @@ internal sealed class RadicalBackend : IEmitBackend
         IEnumerable<string>? preserveListPaths = null,
         bool trimEngineMetadata = false,
         string? invokerUnitDir = null,
-        bool stripUiToolkit = false)
+        bool stripUiToolkit = false,
+        IEnumerable<(string Assembly, string Type)>? persistentCallArgTypes = null)
     {
         _rootAllAppMethods = rootAllAppMethods;
         _invokerUnitDir = invokerUnitDir;
         _trimEngineMetadata = trimEngineMetadata;
         _stripUiToolkit = stripUiToolkit;
+        _persistentCallArgTypes = persistentCallArgTypes?.ToList();
         if (rootAssemblies is not null)
         {
             foreach (string raw in rootAssemblies)
@@ -570,33 +573,72 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         if (template.IsNil) yield break;
 
-        // The methods' signatures are read raw and their types resolved by metadata identity: decoding
-        // them (EnsureMembers) would instantiate every generic they name, and root-all would then root
-        // those instantiations.
-        var scan = new ParameterScan(c);
+        // When --persistent-calls is supplied, instantiate CachedInvokableCall<T> for UnityEngine.Object
+        // (the fallback) plus every UnityEngine.Object argument type named in the game's serialized calls
+        // (regardless of which UnityEngine.*Module or game assembly declares it). Without --persistent-calls,
+        // fall back to scanning single-parameter method signatures on app and core classes.
         var argTypes = new List<ClassInfo>();
         var seen = new HashSet<ClassInfo>();
         if (c.FindClassByFullName("UnityEngine.Object") is { } unityObject && seen.Add(unityObject))
             argTypes.Add(unityObject);
-        foreach (var cls in c.Classes.ToList())
+        if (_persistentCallArgTypes is not null)
         {
-            if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
-            string asmName = cls.Module.AssemblyName ?? "";
-            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
-            if (IsStrippedUiToolkitClass(cls)) continue;
-            // Among UnityEngine.*Module assemblies, only scan core runtime classes rather than pulling
-            // in unused modules (UIElements, Terrain, VFX, XR) via CachedInvokableCall<T>.
-            if (IsCoreUnityEngineModule(asmName)
-                && !s_unityEngineCoreClasses.Contains(cls.FullName)
-                && !s_engineLookupClasses.Contains(cls.FullName))
-                continue;
-            if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
-            var reader = cls.Module.Reader;
-            foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
+            var byName = new Dictionary<string, List<ClassInfo>>(StringComparer.Ordinal);
+            foreach (var cls in c.Classes)
             {
-                if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg
-                    && !IsStrippedUiToolkitClass(arg) && seen.Add(arg))
-                    argTypes.Add(arg);
+                if (cls.IsInterface || cls.IsValueType || IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls))
+                    continue;
+                if (!InheritsFrom(cls, "UnityEngine.Object"))
+                    continue;
+                string clrName = ClrFullNameOf(cls);
+                if (!byName.TryGetValue(clrName, out var list))
+                    byName[clrName] = list = new List<ClassInfo>();
+                list.Add(cls);
+                if (cls.FullName != clrName)
+                {
+                    if (!byName.TryGetValue(cls.FullName, out var list2))
+                        byName[cls.FullName] = list2 = new List<ClassInfo>();
+                    list2.Add(cls);
+                }
+            }
+            foreach (var (asm, typeName) in _persistentCallArgTypes)
+            {
+                string lookup = typeName.Replace('/', '+');
+                if (!byName.TryGetValue(lookup, out var list) || list.Count == 0)
+                    continue;
+                var match = !string.IsNullOrEmpty(asm)
+                    ? list.FirstOrDefault(x => string.Equals(x.Module.AssemblyName, asm, StringComparison.OrdinalIgnoreCase)) ?? list[0]
+                    : list[0];
+                if (seen.Add(match))
+                    argTypes.Add(match);
+            }
+        }
+        else
+        {
+            // The methods' signatures are read raw and their types resolved by metadata identity: decoding
+            // them (EnsureMembers) would instantiate every generic they name, and root-all would then root
+            // those instantiations.
+            var scan = new ParameterScan(c);
+            foreach (var cls in c.Classes.ToList())
+            {
+                if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
+                string asmName = cls.Module.AssemblyName ?? "";
+                if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
+                if (IsStrippedUiToolkitClass(cls)) continue;
+                // Among UnityEngine.*Module assemblies, only scan core runtime classes rather than pulling
+                // in unused modules (UIElements, Terrain, VFX, XR) via CachedInvokableCall<T>.
+                if (IsCoreUnityEngineModule(asmName)
+                    && !s_unityEngineCoreClasses.Contains(cls.FullName)
+                    && !s_engineLookupClasses.Contains(cls.FullName))
+                    continue;
+                if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
+                var reader = cls.Module.Reader;
+                foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
+                {
+                    if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg
+                        && !IsStrippedUiToolkitClass(arg) && seen.Add(arg))
+                        argTypes.Add(arg);
+                }
             }
         }
         foreach (var arg in argTypes)
@@ -1183,7 +1225,7 @@ internal sealed class RadicalBackend : IEmitBackend
     // Non-CoreLib classes reachable from serialized instance fields of the game's (non-engine-module)
     // classes, transitively and with their base classes. The runtime reads serialized data through
     // these: a field whose class is missing from the table has an unknown size.
-    private static HashSet<ClassInfo> SerializedFieldClosure(IReadOnlyList<ClassInfo> classes)
+    private HashSet<ClassInfo> SerializedFieldClosure(IReadOnlyList<ClassInfo> classes)
     {
         var result = new HashSet<ClassInfo>();
         var scanned = new HashSet<ClassInfo>();
@@ -1191,13 +1233,13 @@ internal sealed class RadicalBackend : IEmitBackend
         void Reference(TypeDesc td)
         {
             var u = UnwrapArrays(td);
-            if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc))
+            if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc) || IsStrippedUiToolkitClass(uc))
                 return;
             foreach (var arg in uc.Context.TypeArgs)
                 Reference(arg);
             for (ClassInfo? walk = uc; walk is not null; walk = walk.BaseClass)
             {
-                if (IsOpenGenericClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
+                if (IsOpenGenericClass(walk) || IsStrippedUiToolkitClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
                     break;
                 if (!result.Add(walk))
                     break;
@@ -1206,7 +1248,7 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         void ScanFields(ClassInfo cls)
         {
-            if (!scanned.Add(cls) || cls.IsInterface)
+            if (!scanned.Add(cls) || cls.IsInterface || IsStrippedUiToolkitClass(cls))
                 return;
             foreach (var f in cls.Fields)
             {
@@ -1217,7 +1259,7 @@ internal sealed class RadicalBackend : IEmitBackend
         }
         foreach (var cls in classes)
         {
-            if (IsOpenGenericClass(cls)) continue;
+            if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName)) continue;
             for (ClassInfo? walk = cls; walk is not null; walk = walk.BaseClass)
@@ -1350,7 +1392,7 @@ internal sealed class RadicalBackend : IEmitBackend
         var fieldReferenced = SerializedFieldClosure(allClasses);
         foreach (var cls in allClasses)
         {
-            if (IsOpenGenericClass(cls)) continue;
+            if (IsOpenGenericClass(cls) || IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "unknown";
             bool isCore = RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
             // ExecutionEngineException: what il2cpp_runtime_invoke raises for a method without an invoker, findable by

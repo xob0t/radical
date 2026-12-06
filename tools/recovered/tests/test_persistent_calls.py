@@ -77,7 +77,7 @@ class PersistentCalls(unittest.TestCase):
                 (11, pc.MONO_SCRIPT, monoscript("Door", "", "Assembly-CSharp.dll")),
                 (12, pc.MONO_BEHAVIOUR, monobehaviour((0, 10))),
             ]))
-            event = struct.pack("<i", 4)  # m_Calls
+            event = struct.pack("<i", 5)  # m_Calls
             # On a door in this file, by its own class.
             event += call((0, 20), "Door, Assembly-CSharp", "Open", mode=6)
             # On the button in the other file, named by its base (the editor picked the method there).
@@ -85,6 +85,9 @@ class PersistentCalls(unittest.TestCase):
             # A static method, no target; and a generic name cut short, with a target, which wins.
             event += call((0, 0), "Game.Hooks, Assembly-CSharp", "Fire", mode=5, string_arg="boom")
             event += call((0, 20), "GameFlagBase`1[[System.Boolean, mscorlib", "SetValue", mode=6)
+            # An Object-mode call whose argument type lives in another module.
+            event += call((0, 20), "Door, Assembly-CSharp", "SetAsset", mode=2,
+                          arg_type="UnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule")
             decoy = call((0, 7), "", "LooksLikeACall")  # no type name: another structure
             (d / "level0").write_bytes(serialized_file([
                 (20, pc.MONO_BEHAVIOUR, monobehaviour((1, 11))),
@@ -96,19 +99,35 @@ class PersistentCalls(unittest.TestCase):
             self.assertEqual(unresolved, [])
             self.assertEqual(sorted(targets), [
                 ("Assembly-CSharp", "Door", "Open"),
+                ("Assembly-CSharp", "Door", "SetAsset"),
                 ("Assembly-CSharp", "Door", "SetValue"),
                 ("Assembly-CSharp", "Game.Hooks", "Fire"),
                 ("Assembly-CSharp", "Game.UI.MenuButton", "Select"),
                 ("UnityEngine.UI", "UnityEngine.UI.Selectable", "Select"),
             ])
             self.assertEqual(targets[("Assembly-CSharp", "Door", "Open")]["modes"], {"Bool"})
+            self.assertEqual(targets[("Assembly-CSharp", "Door", "Open")]["arg_types"], set())
+            self.assertEqual(targets[("Assembly-CSharp", "Door", "SetAsset")]["arg_types"],
+                             {"UnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule"})
             self.assertEqual(targets[("Assembly-CSharp", "Game.Hooks", "Fire")]["modes"], {"String"})
 
             tsv = d / "out.tsv"
             pc.write_tsv(targets, tsv)
             rows = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if not ln.startswith("#")]
-            self.assertIn(["Assembly-CSharp", "Game.UI.MenuButton", "Select", "Void"], rows)
-            self.assertEqual(len(rows), 5)
+            self.assertIn(["Assembly-CSharp", "Game.UI.MenuButton", "Select", "Void", ""], rows)
+            self.assertIn(["Assembly-CSharp", "Door", "SetAsset", "Object",
+                           "UnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule"], rows)
+            self.assertEqual(len(rows), 6)
+            self.assertIsNone(pc.uses_ui_toolkit(d))
+
+    def test_uses_ui_toolkit_detects_monoscript(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "level0").write_bytes(serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("UIDocument", "UnityEngine.UIElements", "UnityEngine.UIElementsModule.dll")),
+            ]))
+            self.assertEqual(pc.uses_ui_toolkit(d),
+                             ("UnityEngine.UIElements.UIDocument", "UnityEngine.UIElementsModule"))
 
     def test_shape_checks(self):
         good = call((0, 5), "A.B, C", "M", mode=3)
