@@ -439,15 +439,17 @@ void test_nan_and_gain_clamping() {
     const bool ok_small_listener = std::fabs(rig5.l(1024 + 100) - want_02) < 1e-5f;
 
     Rig rig6(44100);
+    std::vector<int16_t> small_pcm(4000 * 2, 10);
+    auto small_c = ClipAudio::from_pcm16("small", std::move(small_pcm), 2, 44100);
     rig6.mixer.set_listener_volume(100.0f);
     rig6.run(1024);  // settle listener ramp to 100.0
     Source big_src;
     big_src.volume = 100.0f;
-    rig6.mixer.play_one_shot(big_src, c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024
+    rig6.mixer.play_one_shot(big_src, small_c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024 (< 0 dBFS)
     rig6.run(1024);
-    const float want_cap = 1024.0f * s16(111);
+    const float want_cap = 1024.0f * s16(10);
     const bool ok_combined_cap = std::isfinite(rig6.l(1024 + 100)) &&
-                                 std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-2f;
+                                 std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-4f;
 
     Rig rig7(44100);
     Source bad_src;
@@ -554,6 +556,375 @@ void test_listener_pause() {
           "the scheduled sound starts 2048 frames of unpaused time later, as Unity documents");
 }
 
+void test_output_peak_limiter() {
+    std::printf("Output peak limiter (0 dBFS threshold, instant attack, ~100 ms release):\n");
+    constexpr float kThreshold = 1.0f;  // 0 dBFS
+
+    // 1. Sub-0 dBFS signal (-0.3 dBFS sine, peak 0.966) passes bit-exact (limiter does nothing <= 0 dBFS).
+    {
+        Rig rig(48000);
+        std::vector<int16_t> pcm(2048 * 2);
+        for (int i = 0; i < 2048; i++) {
+            const float s = std::sin(2.0 * kPi * 440.0 * double(i) / 48000.0) * 31650.0;  // 0.9659 = -0.3 dBFS
+            pcm[2 * i] = int16_t(std::lrint(s));
+            pcm[2 * i + 1] = int16_t(-pcm[2 * i]);
+        }
+        std::vector<int16_t> expected = pcm;
+        auto clip = ClipAudio::from_pcm16("sub0db", std::move(pcm), 2, 48000);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        rig.run(2048);
+        int bad = 0;
+        for (int i = 0; i < 2048; i++) {
+            if (rig.l(i) != s16(expected[2 * i]) || rig.r(i) != s16(expected[2 * i + 1])) bad++;
+        }
+        check(bad == 0, "sub-0 dBFS signal (-0.3 dBFS sine) passes bit-exact (%d mismatches)", bad);
+    }
+
+    // 2. +6 dBFS input (2.0 linear) stays <= 0 dBFS (1.0) with instant attack and stereo-linked gain,
+    //    then releases smoothly (~100 ms) back to unity bit-exact in float.
+    {
+        Rig rig(48000);
+        constexpr int kBurst = 2048;
+        constexpr int kTail = 48000 * 2;  // 2 s quiet tail (~20 release time constants)
+        std::vector<int16_t> pcm(size_t(kBurst + kTail) * 2);
+        for (int i = 0; i < kBurst; i++) {
+            pcm[2 * i] = int16_t(32767);       // ~1.0 -> with listener_volume=2.0 -> +6 dBFS (2.0)
+            pcm[2 * i + 1] = int16_t(16384);   // 0.5 -> 0 dBFS (1.0)
+        }
+        for (int i = kBurst; i < kBurst + kTail; i++) {
+            pcm[2 * i] = int16_t(4096);        // 0.125 -> with listener_volume=2.0 -> 0.25 (-12 dBFS)
+            pcm[2 * i + 1] = int16_t(-4096);
+        }
+        auto clip = ClipAudio::from_pcm16("hot", std::move(pcm), 2, 48000);
+        rig.mixer.set_listener_volume(2.0f);
+        rig.run(1024);  // settle listener ramp to 2.0
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        rig.run(kBurst + kTail);
+
+        float max_abs = 0.0f;
+        for (int i = 1024; i < 1024 + kBurst + kTail; i++) {
+            max_abs = std::max(max_abs, std::max(std::fabs(rig.l(i)), std::fabs(rig.r(i))));
+        }
+        check(max_abs <= kThreshold + 1e-6f && max_abs >= 0.999f,
+              "+6 dBFS burst peak clamped to 0 dBFS (1.0): max=%.6f", double(max_abs));
+
+        // Stereo-linked gain preserves the 2:1 L/R ratio on the burst.
+        const float burst_l = rig.l(1024 + 100);
+        const float burst_r = rig.r(1024 + 100);
+        const float ratio = burst_l > 0.0f ? (burst_r / burst_l) : 0.0f;
+        check(std::fabs(ratio - 0.5f) < 1e-3f,
+              "stereo-linked limiter preserves L/R balance (R/L=%.5f, want 0.5)", double(ratio));
+
+        // Release (~100 ms = 4800 frames): right after burst, gain is ~0.50;
+        // after 1 time constant (~4800 frames), gain has recovered ~63% toward 1.0 (~0.816);
+        // by end of 2 s tail, gain is back to 1.0 bit-exact.
+        const float quiet_unattenuated = 2.0f * s16(4096);  // 0.25 exact
+        const float g_immediate = rig.l(1024 + kBurst + 1) / quiet_unattenuated;
+        const float g_100ms = rig.l(1024 + kBurst + 4800) / quiet_unattenuated;
+        const float tail_sample = rig.l(1024 + kBurst + kTail - 10);
+        check(g_immediate < 0.60f && g_100ms > 0.72f && g_100ms < 0.92f,
+              "~100 ms release recovers smoothly (g0=%.3f, g@100ms=%.3f)", double(g_immediate), double(g_100ms));
+        check(tail_sample == quiet_unattenuated,
+              "limiter returns to unity bit-exact after release (tail=%.8f, want=%.8f)",
+              double(tail_sample), double(quiet_unattenuated));
+    }
+
+    // 3. Non-finite (+/-Inf, NaN) sample is zeroed without producing NaN or muting subsequent audio.
+    {
+        float atten = 0.0f;
+        const float coeff = std::exp(-1.0f / (0.100f * 48000.0f));
+        float buf[8] = {
+            INFINITY, 0.5f,
+            -INFINITY, -0.5f,
+            NAN, 0.25f,
+            0.75f, -0.5f,
+        };
+        apply_output_limiter(buf, 4, atten, coeff);
+        const bool zeros_ok = buf[0] == 0.0f && buf[1] == 0.0f && buf[2] == 0.0f && buf[3] == 0.0f &&
+                              buf[4] == 0.0f && buf[5] == 0.0f;
+        const bool next_ok = buf[6] == 0.75f && buf[7] == -0.5f && atten == 0.0f;
+        check(zeros_ok && next_ok,
+              "non-finite (+/-Inf, NaN) frames zeroed with no NaN or gain dip (next=%.2f/%.2f, atten=%g)",
+              double(buf[6]), double(buf[7]), double(atten));
+    }
+}
+
+void test_bus_dynamics() {
+    std::printf("Bus routing & FMOD-compatible compressor/limiter DSP:\n");
+    constexpr int kRate = 48000;
+    auto dc_clip = [](const char* name, int frames, float amp_l, float amp_r) {
+        std::vector<int16_t> pcm(size_t(frames) * 2);
+        const int16_t il = int16_t(std::clamp(int(std::lround(amp_l * 32767.0f)), -32768, 32767));
+        const int16_t ir = int16_t(std::clamp(int(std::lround(amp_r * 32767.0f)), -32768, 32767));
+        for (int i = 0; i < frames; i++) {
+            pcm[2 * i] = il;
+            pcm[2 * i + 1] = ir;
+        }
+        return ClipAudio::from_pcm16(name, std::move(pcm), 2, kRate);
+    };
+
+    // 1. Limiter: ceiling -10 dB (0.31623), maximizer +3 dB (1.41254), release 40 ms.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        Mixer::BusEffect lim;
+        lim.kind = Mixer::BusEffect::Kind::Limiter;
+        lim.release_ms = 40.0f;
+        lim.ceiling_db = -10.0f;
+        lim.makeup_db = 3.0f;
+        lim.linked = true;
+        rig.mixer.add_bus_effect(1, lim);
+
+        // Quiet -20 dB DC (0.1) should be boosted by +3 dB to -17 dB (~0.14125).
+        Source s_quiet;
+        s_quiet.clip = dc_clip("quiet", 4096, 0.1f, 0.1f);
+        rig.mixer.set_source_bus(s_quiet, 1, 1.0f);
+        rig.mixer.play(s_quiet);
+        rig.run(4096);
+        const float q_out = rig.l(2000);
+        const float q_want = 0.1f * std::pow(10.0f, 3.0f / 20.0f);
+        check(std::fabs(q_out - q_want) < 1e-3f,
+              "limiter below ceiling boosts by maximizer gain (+3 dB): got %.5f, want %.5f", double(q_out),
+              double(q_want));
+
+        // Loud 0 dB burst followed by -40 dB tail: instant clamp to -10 dB, exponential release ~8.69 dB / 40 ms.
+        constexpr int kBurst = 2048, kTail = 4800;
+        std::vector<int16_t> pcm(size_t(kBurst + kTail) * 2);
+        for (int i = 0; i < kBurst + kTail; i++) {
+            const int16_t v = i < kBurst ? 32000 : 328;  // ~0.977 vs ~0.01
+            pcm[2 * i] = v;
+            pcm[2 * i + 1] = v;
+        }
+        Source s_step;
+        s_step.clip = ClipAudio::from_pcm16("lim_step", std::move(pcm), 2, kRate);
+        rig.mixer.set_source_bus(s_step, 1, 1.0f);
+        rig.mixer.play(s_step);
+        rig.run(8192);
+        const float ceil_lin = std::pow(10.0f, -10.0f / 20.0f);
+        const float burst_first = rig.l(4096 + 10);
+        check(std::fabs(burst_first - ceil_lin) < 1e-3f,
+              "limiter instant attack clamps to -10 dBFS ceiling: got %.5f, want %.5f", double(burst_first),
+              double(ceil_lin));
+        // After 20 ms (960 frames) of 40 ms release, envelope has decayed by exp(-0.5) => +4.34 dB recovery.
+        const float tail_in = 328.0f / 32768.0f;
+        const float g0_db = 20.0f * std::log10(std::max(1e-9f, rig.l(4096 + kBurst + 1) / tail_in));
+        const float g20_db = 20.0f * std::log10(std::max(1e-9f, rig.l(4096 + kBurst + 960) / tail_in));
+        const float slope_db = g20_db - g0_db;
+        check(slope_db > 3.8f && slope_db < 4.9f,
+              "limiter 40 ms exponential release recovers ~+4.34 dB in 20 ms (got %+.2f dB)", double(slope_db));
+    }
+
+    // 2. Compressor: stereo-linked sqrt(L^2+R^2) (+3.01 dB) vs unlinked, matching FMOD 2.03 calibration.
+    for (bool linked : {true, false}) {
+        Rig rig(kRate);
+        rig.mixer.set_bus(2, 0, 1.0f, 1.0f);
+        Mixer::BusEffect comp;
+        comp.kind = Mixer::BusEffect::Kind::Compressor;
+        comp.threshold_db = -20.0f;
+        comp.ratio = 4.0f;
+        comp.attack_ms = 1.0f;
+        comp.release_ms = 50.0f;
+        comp.makeup_db = 0.0f;
+        comp.linked = linked;
+        rig.mixer.add_bus_effect(2, comp);
+
+        const float a = std::pow(10.0f, -10.0f / 20.0f);  // -10 dBFS
+        Source s;
+        s.clip = dc_clip("comp_dc", 8192, a, a);
+        rig.mixer.set_source_bus(s, 2, 1.0f);
+        rig.mixer.play(s);
+        rig.run(8192);
+        const float out_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(6000))));
+        const float gr_db = out_db - (-10.0f);
+        // Linked: (-10 + 3.01 - (-20)) * (1/4 - 1) = -9.758 dB; unlinked: (-10 - (-20)) * (1/4 - 1) = -7.50 dB.
+        const float want_gr = linked ? -9.76f : -7.50f;
+        check(std::fabs(gr_db - want_gr) < 0.15f,
+              "compressor (%s) steady-state GR matches FMOD: got %+.2f dB, want %+.2f dB",
+              linked ? "linked" : "unlinked", double(gr_db), double(want_gr));
+    }
+
+    // 3. Sidechain compressor + topological ordering (sidechain bus 20 > consumer bus 5) + headroom scale neutrality.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_listener_volume(10.0f);  // simulates 10x VoiceHeadroom
+        // Bus 20: sidechain sender (parent 0, silent to master via post_gain=0 so we isolate bus 5's output!)
+        rig.mixer.set_bus(20, 0, 1.0f, 0.0f);
+        // Bus 5: consumer compressed by bus 20 (-20 dB thresh, 4:1, 0.1 ms atk, 100 ms rel); post_gain=0.1 cancels 10x listener.
+        rig.mixer.set_bus(5, 0, 1.0f, 0.1f);
+        Mixer::BusEffect sc;
+        sc.kind = Mixer::BusEffect::Kind::Compressor;
+        sc.threshold_db = -20.0f;
+        sc.ratio = 4.0f;
+        sc.attack_ms = 0.1f;
+        sc.release_ms = 100.0f;
+        sc.makeup_db = 0.0f;
+        sc.linked = true;
+        sc.use_sidechain = true;
+        sc.sidechain_bus = 20;
+        rig.mixer.add_bus_effect(5, sc);
+
+        // Bus 5 plays -10 dB DC (volume=0.1 * input_scale=10.0 => true -10 dB inside bus, -10 dB at output).
+        const float a = std::pow(10.0f, -10.0f / 20.0f);
+        Source target;
+        target.clip = dc_clip("target", 16384, a, a);
+        target.volume = 0.1f;
+        rig.mixer.set_source_bus(target, 5, 10.0f);
+        rig.mixer.play(target);
+        rig.run(4096);  // Sidechain bus 20 is silent: bus 5 must pass UNCOMPRESSED!
+        const float unducked_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(3000))));
+        check(std::fabs(unducked_db - (-10.0f)) < 0.05f,
+              "sidechain compressor passes uncompressed when sidechain is silent: got %+.2f dB, want -10.00 dB",
+              double(unducked_db));
+
+        // Now fire -10 dB sidechain signal on bus 20: bus 5 must duck by ~-9.76 dB!
+        Source sc_src;
+        sc_src.clip = dc_clip("sc_key", 4096, a, a);
+        rig.mixer.set_source_bus(sc_src, 20, 1.0f);
+        rig.mixer.play(sc_src);
+        const size_t at = rig.out.size();
+        rig.out.resize(at + 4096 * 2);
+        {
+            TrackHeap heap;
+            rig.mixer.render(&rig.out[at], 4096);
+            check(heap.allocs() == 0 && heap.frees() == 0,
+                  "active bus DSP + sidechain render does 0 heap allocs/frees (got %llu/%llu)",
+                  (unsigned long long)heap.allocs(), (unsigned long long)heap.frees());
+        }
+        rig.mixer.collect();
+        const float ducked_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(4096 + 3000))));
+        check(std::fabs((ducked_db - unducked_db) - (-9.76f)) < 0.25f,
+              "sidechain bus 20 ducks consumer bus 5 by ~-9.76 dB (got %+.2f dB)", double(ducked_db - unducked_db));
+    }
+
+    // 4. Fast-attack compressor transient accuracy against fmodstudio.dll (DC step -60 -> -6 dB, thresh -20, ratio 4).
+    {
+        const float a_low = 0.001f;                        // -60 dBFS
+        const float a_high = std::pow(10.0f, -6.0f / 20.0f);  // -6 dBFS
+        const int onset = 2048;
+        std::vector<int16_t> step_pcm((onset + 1024) * 2);
+        for (int i = 0; i < onset + 1024; i++) {
+            const float v = i < onset ? a_low : a_high;
+            const int16_t s = int16_t(std::lround(v * 32767.0f));
+            step_pcm[2 * i] = s;
+            step_pcm[2 * i + 1] = s;
+        }
+        auto step_clip = ClipAudio::from_pcm16("comp_step", std::move(step_pcm), 2, kRate);
+        const float high_in_db = 20.0f * std::log10(float(std::lround(a_high * 32767.0f)) / 32768.0f);
+
+        // 0.1 ms attack (FMOD: +0=-7.93, +1=-10.24, +4=-12.29, +8=-12.68, +31=-12.73 dB).
+        {
+            Rig rig(kRate);
+            rig.mixer.set_bus(3, 0, 1.0f, 1.0f);
+            Mixer::BusEffect fx;
+            fx.kind = Mixer::BusEffect::Kind::Compressor;
+            fx.threshold_db = -20.0f;
+            fx.ratio = 4.0f;
+            fx.attack_ms = 0.1f;
+            fx.release_ms = 100.0f;
+            fx.makeup_db = 0.0f;
+            fx.linked = true;
+            rig.mixer.add_bus_effect(3, fx);
+            Source s;
+            s.clip = step_clip;
+            rig.mixer.set_source_bus(s, 3, 1.0f);
+            rig.mixer.play(s);
+            rig.run(onset + 1024);
+            auto gr_at = [&](int off) {
+                return 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(onset + off)))) - high_in_db;
+            };
+            check(gr_at(0) <= -6.0f && gr_at(0) >= -8.5f,
+                  "comp 0.1 ms attack at +0 samples clamps transient near FMOD -7.93 dB (got %+.2f dB)", double(gr_at(0)));
+            check(std::fabs(gr_at(4) - (-12.29f)) < 0.5f,
+                  "comp 0.1 ms attack at +4 samples matches FMOD -12.29 dB (got %+.2f dB)", double(gr_at(4)));
+            check(std::fabs(gr_at(8) - (-12.68f)) < 0.25f,
+                  "comp 0.1 ms attack at +8 samples matches FMOD -12.68 dB (got %+.2f dB)", double(gr_at(8)));
+            check(std::fabs(gr_at(31) - (-12.73f)) < 0.25f,
+                  "comp 0.1 ms attack at +31 samples matches FMOD -12.73 dB (got %+.2f dB)", double(gr_at(31)));
+        }
+
+        // 1.0 ms attack (FMOD: +0=0.00, +4=-3.03, +8=-6.00, +16=-8.92, +31=-11.12, +48=-12.14, +64=-12.49 dB).
+        {
+            Rig rig(kRate);
+            rig.mixer.set_bus(4, 0, 1.0f, 1.0f);
+            Mixer::BusEffect fx;
+            fx.kind = Mixer::BusEffect::Kind::Compressor;
+            fx.threshold_db = -20.0f;
+            fx.ratio = 4.0f;
+            fx.attack_ms = 1.0f;
+            fx.release_ms = 100.0f;
+            fx.makeup_db = 0.0f;
+            fx.linked = true;
+            rig.mixer.add_bus_effect(4, fx);
+            Source s;
+            s.clip = step_clip;
+            rig.mixer.set_source_bus(s, 4, 1.0f);
+            rig.mixer.play(s);
+            rig.run(onset + 1024);
+            auto gr_at = [&](int off) {
+                return 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(onset + off)))) - high_in_db;
+            };
+            check(std::fabs(gr_at(0)) < 0.1f, "comp 1.0 ms attack at +0 samples is ~0 dB (got %+.2f dB)", double(gr_at(0)));
+            check(std::fabs(gr_at(4) - (-3.03f)) < 0.5f,
+                  "comp 1.0 ms attack at +4 samples matches FMOD -3.03 dB (got %+.2f dB)", double(gr_at(4)));
+            check(std::fabs(gr_at(8) - (-6.00f)) < 0.3f,
+                  "comp 1.0 ms attack at +8 samples matches FMOD -6.00 dB (got %+.2f dB)", double(gr_at(8)));
+            check(std::fabs(gr_at(16) - (-8.92f)) < 0.3f,
+                  "comp 1.0 ms attack at +16 samples matches FMOD -8.92 dB (got %+.2f dB)", double(gr_at(16)));
+            check(std::fabs(gr_at(31) - (-11.12f)) < 0.3f,
+                  "comp 1.0 ms attack at +31 samples matches FMOD -11.12 dB (got %+.2f dB)", double(gr_at(31)));
+            check(std::fabs(gr_at(48) - (-12.14f)) < 0.3f,
+                  "comp 1.0 ms attack at +48 samples matches FMOD -12.14 dB (got %+.2f dB)", double(gr_at(48)));
+            check(std::fabs(gr_at(64) - (-12.49f)) < 0.3f,
+                  "comp 1.0 ms attack at +64 samples matches FMOD -12.49 dB (got %+.2f dB)", double(gr_at(64)));
+        }
+    }
+
+    // 5. clear_bus_effects(reset_state=false) preserves compressor envelope; reset_state=true snaps gains on reuse.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(6, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Compressor;
+        fx.threshold_db = -20.0f;
+        fx.ratio = 4.0f;
+        fx.attack_ms = 50.0f;   // slow attack so a state reset would visibly pop back toward 0 dB GR
+        fx.release_ms = 200.0f;
+        fx.makeup_db = 0.0f;
+        fx.linked = true;
+        rig.mixer.add_bus_effect(6, fx);
+        const float a = std::pow(10.0f, -10.0f / 20.0f);
+        Source s;
+        s.clip = dc_clip("state_dc", 16384, a, a);
+        rig.mixer.set_source_bus(s, 6, 1.0f);
+        rig.mixer.play(s);
+        rig.run(8192);
+        const float before_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(8191))));
+
+        // Re-add with reset_state=false: envelope must stay compressed on the very next sample.
+        rig.mixer.clear_bus_effects(6, false);
+        rig.mixer.add_bus_effect(6, fx);
+        rig.run(1024);
+        const float after_keep_db = 20.0f * std::log10(std::max(1e-9f, std::fabs(rig.l(8192))));
+        check(std::fabs(after_keep_db - before_db) < 0.25f,
+              "clear_bus_effects(reset_state=false) preserves envelope across re-add (before %+.2f, after %+.2f dB)",
+              double(before_db), double(after_keep_db));
+
+        // Reuse bus 6 with reset_state=true and new gain=0.25, post_gain=0.5: must snap on sample 0 without ramping.
+        rig.mixer.clear_bus_effects(6, true);
+        rig.mixer.set_bus(6, 0, 0.25f, 0.5f);
+        rig.run(1024);
+        const float reused_sample0 = std::fabs(rig.l(8192 + 1024));
+        const float expected_snap = a * 0.25f * 0.5f;
+        check(std::fabs(reused_sample0 - expected_snap) < 0.002f,
+              "clear_bus_effects(reset_state=true) snaps bus gains on reuse (sample0=%.5f, want %.5f)",
+              double(reused_sample0), double(expected_snap));
+    }
+}
+
 void test_device_loss_fallback() {
     std::printf("Device loss (fake WASAPI port):\n");
     for (auto fail : {FakePort::Padding, FakePort::GetBuffer, FakePort::ReleaseBuffer, FakePort::NoEvents}) {
@@ -597,6 +968,8 @@ int main() {
     test_loop_off_at_boundary();
     test_voice_stealing_by_audibility();
     test_listener_pause();
+    test_output_peak_limiter();
+    test_bus_dynamics();
     test_device_loss_fallback();
     return finish_suite("audio_mixer_core");
 }

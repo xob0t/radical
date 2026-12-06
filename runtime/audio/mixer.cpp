@@ -257,6 +257,8 @@ struct Mixer::Voice {
     float volume = 1, scale = 1, pitch = 1, pan = 0;
     bool mute = false;
     int priority = 128;
+    int bus_id = 0;
+    float bus_input_scale = 1.0f;
     // Output gains, ramped toward the target.
     float gl = 0, gr = 0;
     bool gains_set = false;
@@ -358,8 +360,119 @@ struct Mixer::Voice {
     }
 };
 
+constexpr int kCompSubBlock = 32;         // 0.67 ms at 48 kHz: sub-block size for steady-state / slow attacks
+constexpr int kCompFastAttackMax = 128;   // 2.67 ms at 48 kHz: run per-sample on rising attack transients
+
+struct Mixer::BusEffectState {
+    BusEffect::Kind kind = BusEffect::Kind::Compressor;
+    bool linked = true;
+    bool use_sidechain = false;
+    bool fast_attack = false;
+    bool initialized = false;
+    int sidechain_bus = 0;
+    // Precomputed linear/exponential DSP constants.
+    float thresh_lin = 1.0f;
+    float inv_thresh_lin = 1.0f;
+    float slope = 0.0f;            // 1/ratio - 1 (<= 0)
+    float makeup_lin = 1.0f;       // Compressor makeup OR Limiter maximizer gain
+    float ceiling_lin = 1.0f;      // Limiter ceiling
+    float atk_coeff = 0.0f;        // Compressor sub-block attack coeff
+    float rel_coeff = 0.0f;        // Compressor sub-block OR Limiter per-sample release coeff
+    float atk_sample_coeff = 0.0f; // Compressor per-sample attack coeff (fast attack transients)
+    float rel_sample_coeff = 0.0f; // Compressor per-sample release coeff
+    float block_rel_coeff = 0.0f;
+    // Persistent envelope & smoothed gain state.
+    float env_l = 0.0f, env_r = 0.0f;
+    float cur_gain_l = 1.0f, cur_gain_r = 1.0f;
+
+    void configure(const BusEffect& fx, int rate, int block, bool preserve_state) {
+        const bool keep = preserve_state && initialized && kind == fx.kind;
+        kind = fx.kind;
+        linked = fx.linked;
+        use_sidechain = fx.use_sidechain;
+        sidechain_bus = (fx.sidechain_bus > 0 && fx.sidechain_bus < kMaxBuses) ? fx.sidechain_bus : 0;
+        const float safe_rate = rate > 0 ? float(rate) : 48000.0f;
+        const float safe_block = block > 0 ? float(block) : 1024.0f;
+        if (kind == BusEffect::Kind::Compressor) {
+            const float thresh_db = std::isfinite(fx.threshold_db) ? std::clamp(fx.threshold_db, -60.0f, 0.0f) : 0.0f;
+            const float ratio = std::isfinite(fx.ratio) ? std::clamp(fx.ratio, 1.0f, 50.0f) : 1.0f;
+            const float atk_ms = std::isfinite(fx.attack_ms) ? std::clamp(fx.attack_ms, 0.01f, 500.0f) : 20.0f;
+            const float rel_ms = std::isfinite(fx.release_ms) ? std::clamp(fx.release_ms, 10.0f, 5000.0f) : 100.0f;
+            const float makeup_db = std::isfinite(fx.makeup_db) ? std::clamp(fx.makeup_db, -30.0f, 30.0f) : 0.0f;
+            thresh_lin = std::pow(10.0f, thresh_db * 0.05f);
+            inv_thresh_lin = thresh_lin > 0.0f ? (1.0f / thresh_lin) : 1.0f;
+            slope = (1.0f / ratio) - 1.0f;
+            makeup_lin = std::pow(10.0f, makeup_db * 0.05f);
+            ceiling_lin = 1.0f;
+            // FMOD attack reaches 90% in attack_ms (exp(-ln(10) * t / attack_s)); release uses exp(-t / release_s).
+            constexpr float kLn10 = 2.302585093f;
+            const float atk_samples = atk_ms * 0.001f * safe_rate;
+            const float rel_samples = rel_ms * 0.001f * safe_rate;
+            fast_attack = atk_samples <= float(kCompFastAttackMax);
+            atk_coeff = std::exp(-kLn10 * float(kCompSubBlock) / atk_samples);
+            rel_coeff = std::exp(-float(kCompSubBlock) / rel_samples);
+            atk_sample_coeff = std::exp(-kLn10 / atk_samples);
+            rel_sample_coeff = std::exp(-1.0f / rel_samples);
+            block_rel_coeff = std::exp(-safe_block / rel_samples);
+            if (!keep) {
+                env_l = env_r = 0.0f;
+                cur_gain_l = cur_gain_r = makeup_lin;
+            }
+        } else {
+            const float rel_ms = std::isfinite(fx.release_ms) ? std::clamp(fx.release_ms, 1.0f, 1000.0f) : 10.0f;
+            const float ceil_db = std::isfinite(fx.ceiling_db) ? std::clamp(fx.ceiling_db, -12.0f, 0.0f) : 0.0f;
+            const float max_db = std::isfinite(fx.makeup_db) ? std::clamp(fx.makeup_db, 0.0f, 12.0f) : 0.0f;
+            ceiling_lin = std::pow(10.0f, ceil_db * 0.05f);
+            makeup_lin = std::pow(10.0f, max_db * 0.05f);
+            thresh_lin = ceiling_lin;
+            inv_thresh_lin = 1.0f;
+            slope = 0.0f;
+            fast_attack = false;
+            atk_coeff = 0.0f;
+            atk_sample_coeff = 0.0f;
+            rel_coeff = std::exp(-1.0f / (rel_ms * 0.001f * safe_rate));
+            rel_sample_coeff = rel_coeff;
+            block_rel_coeff = std::exp(-safe_block / (rel_ms * 0.001f * safe_rate));
+            if (keep) {
+                if (env_l < ceiling_lin) env_l = ceiling_lin;
+                if (env_r < ceiling_lin) env_r = ceiling_lin;
+            } else {
+                env_l = env_r = ceiling_lin;
+                cur_gain_l = cur_gain_r = makeup_lin;
+            }
+        }
+        initialized = true;
+    }
+};
+
+struct Mixer::Bus {
+    bool configured = false;
+    int parent = 0;
+    float gain = 1.0f, target_gain = 1.0f;
+    float post_gain = 1.0f, target_post_gain = 1.0f;
+    bool gains_set = false;
+    bool preserve_effect_state = false;
+    float* buf = nullptr;  // stereo float[block * 2], allocated on main thread, freed in ~Mixer
+    int effect_count = 0;
+    BusEffectState effects[kMaxBusEffects];
+};
+
 struct Mixer::Command {
-    enum Type { Play, OneShot, Stop, Params, Pause, SetStream, ScheduleStart, ScheduleEnd, Listener } type;
+    enum Type {
+        Play,
+        OneShot,
+        Stop,
+        Params,
+        Pause,
+        SetStream,
+        ScheduleStart,
+        ScheduleEnd,
+        Listener,
+        BusSet,
+        BusClearEffects,
+        BusAddEffect,
+        SetSourceBus,
+    } type;
     explicit Command(Type t) : type(t) {}
     std::shared_ptr<SourceShared> src;
     uint32_t serial = 0;
@@ -371,6 +484,11 @@ struct Mixer::Command {
     float volume = 1, pitch = 1, pan = 0;
     bool mute = false, stop_one_shots = true, ignore_listener_pause = false, paused = false;
     int priority = 128;
+    int bus_id = 0, parent_bus_id = 0;
+    float bus_gain = 1.0f, bus_post_gain = 1.0f, bus_input_scale = 1.0f;
+    bool reset_state = true;
+    BusEffect effect{};
+    std::unique_ptr<float[]> bus_buf;  // transferred to Bus::buf on mixer thread; spare freed on main thread
 };
 
 struct Mixer::CommandBatch {
@@ -397,6 +515,8 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     }
     block_buf_.assign(size_t(config_.block) * 2, 0.0f);
     block_used_ = config_.block;
+    buses_ = std::make_unique<Bus[]>(kMaxBuses);
+    limiter_release_coeff_ = config_.rate > 0 ? std::exp(-1.0f / (0.100f * float(config_.rate))) : 0.0f;
     if (!config_.frame_driven &&
         !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High)) {
@@ -486,6 +606,9 @@ Mixer::~Mixer() {
     delete_batches(done_head_);
     delete_batches(retired_head_);
     delete_batches(free_batches_);
+    if (buses_) {
+        for (int i = 0; i < kMaxBuses; i++) delete[] buses_[i].buf;
+    }
 }
 
 void Mixer::push(Command&& c) {
@@ -597,6 +720,11 @@ size_t Mixer::capacity_for(const ClipAudio& clip) const {
 }
 
 void Mixer::collect() {
+    const uint64_t cyc = bus_cycle_mask_.exchange(0, std::memory_order_relaxed);
+    if (cyc != 0) {
+        RWARN_ONCE("audio", "audio bus routing cycle detected (bus_mask=0x%llx); breaking deterministically",
+                   (unsigned long long)cyc);
+    }
     for (uint32_t t = start_tail_.load(std::memory_order_relaxed), h = start_head_.load(std::memory_order_acquire); t != h;
          t++) {
         const StartDelay& d = start_ring_[t % kStartRing];
@@ -806,6 +934,8 @@ void Mixer::play(Source& s, When when, double value) {
     v->mute = s.mute;
     v->priority = s.priority;
     v->ignore_listener_pause = s.ignore_listener_pause;
+    v->bus_id = s.bus_id;
+    v->bus_input_scale = s.bus_input_scale;
     v->reset_stream(stream, start);
     Command c(Command::Play);
     c.src = s.shared;
@@ -834,6 +964,8 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->mute = s.mute;
     v->priority = s.priority;
     v->ignore_listener_pause = s.ignore_listener_pause;
+    v->bus_id = s.bus_id;
+    v->bus_input_scale = s.bus_input_scale;
     v->paused = s.paused;
     v->due = double(dsp_frames());
     v->record = record_play(clip, 0, v->due, true, false);
@@ -1004,6 +1136,52 @@ void Mixer::set_listener_pause(bool paused) {
     push(std::move(c));
 }
 
+void Mixer::ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses || bus_allocated_[bus_id]) return;
+    out_buf.reset(new float[size_t(config_.block) * 2]());
+    bus_allocated_[bus_id] = true;
+}
+
+void Mixer::set_bus(int bus_id, int parent_bus_id, float gain, float post_gain) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    if (parent_bus_id < 0 || parent_bus_id >= kMaxBuses || parent_bus_id == bus_id) parent_bus_id = 0;
+    Command c(Command::BusSet);
+    c.bus_id = bus_id;
+    c.parent_bus_id = parent_bus_id;
+    c.bus_gain = sanitize_gain(gain);
+    c.bus_post_gain = sanitize_gain(post_gain);
+    ensure_bus_buf(bus_id, c.bus_buf);
+    push(std::move(c));
+}
+
+void Mixer::clear_bus_effects(int bus_id, bool reset_state) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    Command c(Command::BusClearEffects);
+    c.bus_id = bus_id;
+    c.reset_state = reset_state;
+    push(std::move(c));
+}
+
+void Mixer::add_bus_effect(int bus_id, const BusEffect& fx) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    Command c(Command::BusAddEffect);
+    c.bus_id = bus_id;
+    c.effect = fx;
+    ensure_bus_buf(bus_id, c.bus_buf);
+    push(std::move(c));
+}
+
+void Mixer::set_source_bus(Source& s, int bus_id, float input_scale) {
+    if (bus_id < 0 || bus_id >= kMaxBuses) bus_id = 0;
+    s.bus_id = bus_id;
+    s.bus_input_scale = sanitize_gain(input_scale);
+    Command c(Command::SetSourceBus);
+    c.src = s.shared;
+    c.bus_id = s.bus_id;
+    c.bus_input_scale = s.bus_input_scale;
+    push(std::move(c));
+}
+
 // --- Mixer thread ---------------------------------------------------------------------------------
 
 void Mixer::retire_to_dead(Voice* v) {
@@ -1164,6 +1342,77 @@ void Mixer::apply(Command& c) {
                 worst_valid_ = false;
             }
             break;
+        case Command::BusSet:
+            if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
+                Bus& b = buses_[c.bus_id];
+                if (!b.buf && c.bus_buf) b.buf = c.bus_buf.release();
+                if (!b.configured) {
+                    b.configured = true;
+                    configured_bus_count_++;
+                    bus_order_dirty_ = true;
+                }
+                if (b.parent != c.parent_bus_id) {
+                    b.parent = c.parent_bus_id;
+                    bus_order_dirty_ = true;
+                }
+                b.target_gain = c.bus_gain;
+                b.target_post_gain = c.bus_post_gain;
+                if (!b.gains_set) {
+                    b.gain = b.target_gain;
+                    b.post_gain = b.target_post_gain;
+                    b.gains_set = true;
+                }
+            }
+            break;
+        case Command::BusClearEffects:
+            if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
+                Bus& b = buses_[c.bus_id];
+                const int prev_count = b.effect_count;
+                if (prev_count > 0) {
+                    b.effect_count = 0;
+                    bus_order_dirty_ = true;
+                }
+                if (c.reset_state) {
+                    b.preserve_effect_state = false;
+                    b.gains_set = false;
+                    for (int i = 0; i < kMaxBusEffects; i++) {
+                        b.effects[i].initialized = false;
+                        b.effects[i].env_l = b.effects[i].env_r = 0.0f;
+                        b.effects[i].cur_gain_l = b.effects[i].cur_gain_r = 1.0f;
+                    }
+                } else {
+                    b.preserve_effect_state = true;
+                    for (int i = prev_count; i < kMaxBusEffects; i++) {
+                        b.effects[i].initialized = false;
+                    }
+                }
+            }
+            break;
+        case Command::BusAddEffect:
+            if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
+                Bus& b = buses_[c.bus_id];
+                if (!b.buf && c.bus_buf) b.buf = c.bus_buf.release();
+                if (!b.configured) {
+                    b.configured = true;
+                    configured_bus_count_++;
+                    bus_order_dirty_ = true;
+                }
+                if (b.effect_count < kMaxBusEffects) {
+                    BusEffectState& st = b.effects[b.effect_count++];
+                    st.configure(c.effect, config_.rate, config_.block, b.preserve_effect_state);
+                    if (st.use_sidechain && st.sidechain_bus > 0) bus_order_dirty_ = true;
+                }
+            }
+            break;
+        case Command::SetSourceBus:
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
+                if (v->src == c.src) {
+                    v->bus_id = c.bus_id;
+                    v->bus_input_scale = c.bus_input_scale;
+                }
+            }
+            break;
     }
 }
 
@@ -1205,6 +1454,7 @@ void Mixer::mix_block(float* out) {
         done_tail_ = batch;
     }
     std::memset(out, 0, size_t(n) * 2 * sizeof(float));
+    if (configured_bus_count_ > 0) std::memset(bus_has_audio_, 0, sizeof(bus_has_audio_));
 
     // Voice limits: virtual_voices is enforced on admission in apply(), so voices_ never exceeds voice_cap_.
     // Here we pick which live voices that would sound this block get the real_voices audible slots, by priority
@@ -1289,6 +1539,8 @@ void Mixer::mix_block(float* out) {
         flush_to_main_locked();
     }
 
+    if (configured_bus_count_ > 0) process_buses(out, n);
+
     // Listener volume, ramped.
     if (master_ != master_target_ || master_ != 1.0f) {
         const float from = master_, to = master_target_;
@@ -1299,8 +1551,364 @@ void Mixer::mix_block(float* out) {
         }
         master_ = to;
     }
+
+    // Output peak limiter: 0 dBFS threshold, instant attack, ~100 ms stereo-linked release.
+    apply_output_limiter(out, n, limiter_attenuation_, limiter_release_coeff_);
     stats_.blocks++;
     if (!paused_all_) clock_.store(now + n, std::memory_order_release);
+}
+
+void Mixer::rebuild_bus_order() {
+    bus_order_dirty_ = false;
+    bus_order_count_ = 0;
+    uint64_t adj[kMaxBuses] = {};
+    int indeg[kMaxBuses] = {};
+    auto add_edge = [&](int from, int to) {
+        if (from <= 0 || from >= kMaxBuses || to <= 0 || to >= kMaxBuses || from == to) return;
+        if (!buses_[from].configured || !buses_[to].configured) return;
+        const uint64_t bit = uint64_t(1) << to;
+        if ((adj[from] & bit) == 0) {
+            adj[from] |= bit;
+            indeg[to]++;
+        }
+    };
+    for (int id = 1; id < kMaxBuses; id++) {
+        const Bus& b = buses_[id];
+        if (!b.configured) continue;
+        if (b.parent > 0) add_edge(id, b.parent);
+        for (int e = 0; e < b.effect_count; e++) {
+            const BusEffectState& fx = b.effects[e];
+            if (fx.kind == BusEffect::Kind::Compressor && fx.use_sidechain && fx.sidechain_bus > 0) {
+                add_edge(fx.sidechain_bus, id);
+            }
+        }
+    }
+    int queue[kMaxBuses];
+    int qhead = 0, qtail = 0;
+    bool emitted[kMaxBuses] = {};
+    for (int id = 1; id < kMaxBuses; id++) {
+        if (buses_[id].configured && indeg[id] == 0) queue[qtail++] = id;
+    }
+    while (qhead < qtail) {
+        const int u = queue[qhead++];
+        emitted[u] = true;
+        bus_order_[bus_order_count_++] = u;
+        uint64_t mask = adj[u];
+        for (int v = 1; v < kMaxBuses && mask != 0; v++) {
+            const uint64_t bit = uint64_t(1) << v;
+            if ((mask & bit) != 0) {
+                mask &= ~bit;
+                if (--indeg[v] == 0) queue[qtail++] = v;
+            }
+        }
+    }
+    // Break any invalid cycle deterministically so no configured bus is dropped.
+    uint64_t cycle_mask = 0;
+    for (int id = 1; id < kMaxBuses; id++) {
+        if (buses_[id].configured && !emitted[id]) {
+            bus_order_[bus_order_count_++] = id;
+            cycle_mask |= uint64_t(1) << id;
+        }
+    }
+    if (cycle_mask != 0) bus_cycle_mask_.fetch_or(cycle_mask, std::memory_order_relaxed);
+}
+
+namespace {
+void apply_compressor_block(float* buf, const float* det_buf, int n, bool linked, bool fast_attack, float thresh_lin,
+                            float inv_thresh_lin, float slope, float makeup_lin, float atk_coeff, float rel_coeff,
+                            float atk_sample_coeff, float rel_sample_coeff, float& env_l, float& env_r,
+                            float& cur_gain_l, float& cur_gain_r, bool apply_audio) {
+    for (int base = 0; base < n; base += kCompSubBlock) {
+        const int end = std::min(n, base + kCompSubBlock);
+        const int len = end - base;
+        if (linked) {
+            float det = 0.0f;
+            if (det_buf) {
+                float pk_sq = 0.0f;
+                for (int j = base; j < end; j++) {
+                    const float l = det_buf[2 * j];
+                    const float r = det_buf[2 * j + 1];
+                    if (!std::isfinite(l) || !std::isfinite(r)) continue;
+                    const float sq = l * l + r * r;
+                    if (sq > pk_sq) pk_sq = sq;
+                }
+                det = pk_sq > 0.0f ? std::sqrt(pk_sq) : 0.0f;
+            }
+            // Run per-sample on rising fast-attack transients so 0.1-2 ms attacks clamp transients like FMOD.
+            if (fast_attack && slope < 0.0f && det > thresh_lin && det > env_l * 1.05f) {
+                float g_last = cur_gain_l;
+                for (int j = base; j < end; j++) {
+                    float dj = 0.0f;
+                    if (det_buf) {
+                        const float l = det_buf[2 * j];
+                        const float r = det_buf[2 * j + 1];
+                        if (std::isfinite(l) && std::isfinite(r)) {
+                            const float sq = l * l + r * r;
+                            dj = sq > 0.0f ? std::sqrt(sq) : 0.0f;
+                        }
+                    }
+                    env_l = dj + (env_l - dj) * (dj > env_l ? atk_sample_coeff : rel_sample_coeff);
+                    if (env_l < 1e-12f) env_l = 0.0f;
+                    g_last = makeup_lin;
+                    if (env_l > thresh_lin) g_last *= std::pow(env_l * inv_thresh_lin, slope);
+                    if (apply_audio && g_last != 1.0f) {
+                        buf[2 * j] *= g_last;
+                        buf[2 * j + 1] *= g_last;
+                    }
+                }
+                cur_gain_l = g_last;
+                continue;
+            }
+            const float coeff = det > env_l ? atk_coeff : rel_coeff;
+            env_l = det + (env_l - det) * coeff;
+            if (env_l < 1e-12f) env_l = 0.0f;
+            float g_tgt = makeup_lin;
+            if (env_l > thresh_lin && slope < 0.0f) g_tgt *= std::pow(env_l * inv_thresh_lin, slope);
+            if (apply_audio && (cur_gain_l != 1.0f || g_tgt != 1.0f)) {
+                const float g0 = cur_gain_l;
+                const float dg = (g_tgt - g0) / float(len);
+                for (int j = base; j < end; j++) {
+                    const float g = g0 + dg * float(j - base + 1);
+                    buf[2 * j] *= g;
+                    buf[2 * j + 1] *= g;
+                }
+            }
+            cur_gain_l = g_tgt;
+        } else {
+            float det_l = 0.0f, det_r = 0.0f;
+            if (det_buf) {
+                for (int j = base; j < end; j++) {
+                    const float a = std::fabs(det_buf[2 * j]);
+                    const float b = std::fabs(det_buf[2 * j + 1]);
+                    if (std::isfinite(a) && a > det_l) det_l = a;
+                    if (std::isfinite(b) && b > det_r) det_r = b;
+                }
+            }
+            if (fast_attack && slope < 0.0f &&
+                ((det_l > thresh_lin && det_l > env_l * 1.05f) || (det_r > thresh_lin && det_r > env_r * 1.05f))) {
+                float gl_last = cur_gain_l, gr_last = cur_gain_r;
+                for (int j = base; j < end; j++) {
+                    float a = 0.0f, b = 0.0f;
+                    if (det_buf) {
+                        const float fa = std::fabs(det_buf[2 * j]);
+                        const float fb = std::fabs(det_buf[2 * j + 1]);
+                        if (std::isfinite(fa)) a = fa;
+                        if (std::isfinite(fb)) b = fb;
+                    }
+                    env_l = a + (env_l - a) * (a > env_l ? atk_sample_coeff : rel_sample_coeff);
+                    env_r = b + (env_r - b) * (b > env_r ? atk_sample_coeff : rel_sample_coeff);
+                    if (env_l < 1e-12f) env_l = 0.0f;
+                    if (env_r < 1e-12f) env_r = 0.0f;
+                    gl_last = makeup_lin;
+                    gr_last = makeup_lin;
+                    if (env_l > thresh_lin) gl_last *= std::pow(env_l * inv_thresh_lin, slope);
+                    if (env_r > thresh_lin) gr_last *= std::pow(env_r * inv_thresh_lin, slope);
+                    if (apply_audio) {
+                        if (gl_last != 1.0f) buf[2 * j] *= gl_last;
+                        if (gr_last != 1.0f) buf[2 * j + 1] *= gr_last;
+                    }
+                }
+                cur_gain_l = gl_last;
+                cur_gain_r = gr_last;
+                continue;
+            }
+            env_l = det_l + (env_l - det_l) * (det_l > env_l ? atk_coeff : rel_coeff);
+            env_r = det_r + (env_r - det_r) * (det_r > env_r ? atk_coeff : rel_coeff);
+            if (env_l < 1e-12f) env_l = 0.0f;
+            if (env_r < 1e-12f) env_r = 0.0f;
+            float gl_tgt = makeup_lin;
+            float gr_tgt = makeup_lin;
+            if (env_l > thresh_lin && slope < 0.0f) gl_tgt *= std::pow(env_l * inv_thresh_lin, slope);
+            if (env_r > thresh_lin && slope < 0.0f) gr_tgt *= std::pow(env_r * inv_thresh_lin, slope);
+            if (apply_audio && (cur_gain_l != 1.0f || gl_tgt != 1.0f || cur_gain_r != 1.0f || gr_tgt != 1.0f)) {
+                const float gl0 = cur_gain_l, gr0 = cur_gain_r;
+                const float dgl = (gl_tgt - gl0) / float(len);
+                const float dgr = (gr_tgt - gr0) / float(len);
+                for (int j = base; j < end; j++) {
+                    const float k = float(j - base + 1);
+                    buf[2 * j] *= gl0 + dgl * k;
+                    buf[2 * j + 1] *= gr0 + dgr * k;
+                }
+            }
+            cur_gain_l = gl_tgt;
+            cur_gain_r = gr_tgt;
+        }
+    }
+}
+
+void apply_limiter_block(float* buf, int n, bool linked, float ceiling_lin, float max_gain_lin, float rel_coeff,
+                         float& env_l, float& env_r) {
+    if (linked) {
+        for (int i = 0; i < n; i++) {
+            const float l = buf[2 * i];
+            const float r = buf[2 * i + 1];
+            const float a = std::fabs(l);
+            const float b = std::fabs(r);
+            if (!std::isfinite(a) || !std::isfinite(b)) {
+                buf[2 * i] = 0.0f;
+                buf[2 * i + 1] = 0.0f;
+                continue;
+            }
+            const float raw_pk = a > b ? a : b;
+            const float pk = raw_pk * max_gain_lin;
+            env_l *= rel_coeff;
+            if (pk > env_l) env_l = pk;
+            if (env_l < ceiling_lin) env_l = ceiling_lin;
+            float g = env_l > ceiling_lin ? (max_gain_lin * ceiling_lin / env_l) : max_gain_lin;
+            if (raw_pk * g > ceiling_lin) g = ceiling_lin / raw_pk;
+            buf[2 * i] = l * g;
+            buf[2 * i + 1] = r * g;
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            for (int c = 0; c < 2; c++) {
+                float& env = (c == 0) ? env_l : env_r;
+                const float s = buf[2 * i + c];
+                const float a = std::fabs(s);
+                if (!std::isfinite(a)) {
+                    buf[2 * i + c] = 0.0f;
+                    continue;
+                }
+                const float pk = a * max_gain_lin;
+                env *= rel_coeff;
+                if (pk > env) env = pk;
+                if (env < ceiling_lin) env = ceiling_lin;
+                float g = env > ceiling_lin ? (max_gain_lin * ceiling_lin / env) : max_gain_lin;
+                if (a * g > ceiling_lin) g = ceiling_lin / a;
+                buf[2 * i + c] = s * g;
+            }
+        }
+    }
+}
+}  // namespace
+
+void Mixer::process_buses(float* out, int n) {
+    if (bus_order_dirty_) rebuild_bus_order();
+    for (int oi = 0; oi < bus_order_count_; oi++) {
+        const int id = bus_order_[oi];
+        Bus& b = buses_[id];
+        if (!b.configured || !b.buf) continue;
+        if (!bus_has_audio_[id]) {
+            b.gain = b.target_gain;
+            b.post_gain = b.target_post_gain;
+            for (int e = 0; e < b.effect_count; e++) {
+                BusEffectState& fx = b.effects[e];
+                if (fx.kind == BusEffect::Kind::Compressor) {
+                    const float* sc_buf = (fx.use_sidechain && fx.sidechain_bus > 0 && bus_has_audio_[fx.sidechain_bus])
+                                              ? buses_[fx.sidechain_bus].buf
+                                              : nullptr;
+                    if (sc_buf) {
+                        apply_compressor_block(nullptr, sc_buf, n, fx.linked, fx.fast_attack, fx.thresh_lin,
+                                               fx.inv_thresh_lin, fx.slope, fx.makeup_lin, fx.atk_coeff, fx.rel_coeff,
+                                               fx.atk_sample_coeff, fx.rel_sample_coeff, fx.env_l, fx.env_r,
+                                               fx.cur_gain_l, fx.cur_gain_r, false);
+                    } else if (fx.env_l > 0.0f || fx.env_r > 0.0f) {
+                        fx.env_l *= fx.block_rel_coeff;
+                        fx.env_r *= fx.block_rel_coeff;
+                        if (fx.env_l < 1e-12f) fx.env_l = 0.0f;
+                        if (fx.env_r < 1e-12f) fx.env_r = 0.0f;
+                        fx.cur_gain_l = fx.makeup_lin *
+                                        (fx.env_l > fx.thresh_lin && fx.slope < 0.0f
+                                             ? std::pow(fx.env_l * fx.inv_thresh_lin, fx.slope)
+                                             : 1.0f);
+                        fx.cur_gain_r = fx.makeup_lin *
+                                        (fx.env_r > fx.thresh_lin && fx.slope < 0.0f
+                                             ? std::pow(fx.env_r * fx.inv_thresh_lin, fx.slope)
+                                             : 1.0f);
+                    }
+                } else {
+                    if (fx.env_l > fx.ceiling_lin) {
+                        fx.env_l *= fx.block_rel_coeff;
+                        if (fx.env_l < fx.ceiling_lin) fx.env_l = fx.ceiling_lin;
+                    }
+                    if (fx.env_r > fx.ceiling_lin) {
+                        fx.env_r *= fx.block_rel_coeff;
+                        if (fx.env_r < fx.ceiling_lin) fx.env_r = fx.ceiling_lin;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Pre-DSP bus fader (ramped on change).
+        if (b.gain != b.target_gain || b.gain != 1.0f) {
+            const float from = b.gain, to = b.target_gain;
+            for (int i = 0; i < n; i++) {
+                const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
+                b.buf[2 * i] *= g;
+                b.buf[2 * i + 1] *= g;
+            }
+            b.gain = to;
+        }
+
+        // Bus dynamics chain (post-fader).
+        for (int e = 0; e < b.effect_count; e++) {
+            BusEffectState& fx = b.effects[e];
+            if (fx.kind == BusEffect::Kind::Compressor) {
+                const float* det_buf = b.buf;
+                if (fx.use_sidechain) {
+                    det_buf = (fx.sidechain_bus > 0 && bus_has_audio_[fx.sidechain_bus]) ? buses_[fx.sidechain_bus].buf
+                                                                                       : nullptr;
+                }
+                apply_compressor_block(b.buf, det_buf, n, fx.linked, fx.fast_attack, fx.thresh_lin, fx.inv_thresh_lin,
+                                       fx.slope, fx.makeup_lin, fx.atk_coeff, fx.rel_coeff, fx.atk_sample_coeff,
+                                       fx.rel_sample_coeff, fx.env_l, fx.env_r, fx.cur_gain_l, fx.cur_gain_r, true);
+            } else {
+                apply_limiter_block(b.buf, n, fx.linked, fx.ceiling_lin, fx.makeup_lin, fx.rel_coeff, fx.env_l,
+                                    fx.env_r);
+            }
+        }
+
+        // Sum into parent bus or master output (leaving b.buf intact for any downstream sidechain consumer).
+        if (b.post_gain != 0.0f || b.target_post_gain != 0.0f) {
+            float* dst = out;
+            if (b.parent > 0 && b.parent < kMaxBuses && buses_[b.parent].buf) {
+                dst = buses_[b.parent].buf;
+                if (!bus_has_audio_[b.parent]) {
+                    std::memset(dst, 0, size_t(n) * 2 * sizeof(float));
+                    bus_has_audio_[b.parent] = true;
+                }
+            }
+            const float from = b.post_gain, to = b.target_post_gain;
+            if (from == to && to == 1.0f) {
+                for (int i = 0; i < n * 2; i++) dst[i] += b.buf[i];
+            } else {
+                for (int i = 0; i < n; i++) {
+                    const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
+                    dst[2 * i] += b.buf[2 * i] * g;
+                    dst[2 * i + 1] += b.buf[2 * i + 1] * g;
+                }
+            }
+        }
+        b.post_gain = b.target_post_gain;
+    }
+}
+
+void apply_output_limiter(float* stereo, int frames, float& attenuation, float release_coeff) {
+    constexpr float kLimiterThreshold = 1.0f;  // 0 dBFS
+    for (int i = 0; i < frames; i++) {
+        const float a = std::fabs(stereo[2 * i]);
+        const float b = std::fabs(stereo[2 * i + 1]);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            stereo[2 * i] = 0.0f;
+            stereo[2 * i + 1] = 0.0f;
+            continue;
+        }
+        const float peak = a > b ? a : b;
+        if (peak <= kLimiterThreshold && attenuation == 0.0f) continue;
+        const float target_atten = peak > kLimiterThreshold ? (1.0f - kLimiterThreshold / peak) : 0.0f;
+        if (target_atten > attenuation) {
+            attenuation = target_atten;
+        } else {
+            attenuation = target_atten + (attenuation - target_atten) * release_coeff;
+            if (target_atten == 0.0f && attenuation <= 1e-6f) attenuation = 0.0f;
+        }
+        float g = 1.0f - attenuation;
+        // 1 - (1 - 1/peak) loses precision when peak is large; never let the frame exceed the ceiling.
+        if (peak * g > kLimiterThreshold) g = kLimiterThreshold / peak;
+        stereo[2 * i] *= g;
+        stereo[2 * i + 1] *= g;
+    }
 }
 
 void Mixer::finish_voice(Voice& v) {
@@ -1433,9 +2041,19 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         }
     }
 
+    const bool routed = v.bus_id > 0 && v.bus_id < kMaxBuses && buses_[v.bus_id].buf != nullptr;
+    float* dst = out;
+    if (routed) {
+        dst = buses_[v.bus_id].buf;
+        if (!bus_has_audio_[v.bus_id]) {
+            std::memset(dst, 0, size_t(n) * 2 * sizeof(float));
+            bus_has_audio_[v.bus_id] = true;
+        }
+    }
     const float vol = (v.mute || !audible)
                           ? 0.0f
-                          : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_));
+                          : (routed ? combine_voice_gain(v.volume, v.scale * v.bus_input_scale, 1.0f)
+                                    : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_)));
     const float pan = std::isnan(v.pan) ? 0.0f : std::clamp(v.pan, -1.0f, 1.0f);
     const float tl = vol * (pan > 0 ? 1.0f - pan : 1.0f);
     const float tr = vol * (pan < 0 ? 1.0f + pan : 1.0f);
@@ -1494,8 +2112,8 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
             gl = gl0 + (tl - gl0) * t;
             gr = gr0 + (tr - gr0) * t;
         }
-        out[2 * i] += l * gl;
-        out[2 * i + 1] += r * gr;
+        dst[2 * i] += l * gl;
+        dst[2 * i + 1] += r * gr;
         const uint64_t acc = uint64_t(v.frac) + step;
         v.frac = uint32_t(acc);
         for (uint64_t k = acc >> 32; k > 0; k--)

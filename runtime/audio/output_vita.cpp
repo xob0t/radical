@@ -63,10 +63,11 @@ public:
                 std::fill(o, o + grain * 2, int16_t(0));
             } else {
                 for (int i = 0; i < grain * 2; i++) {
-                    float v = mix[size_t(i)] * 32767.0f;
-                    v = std::min(32767.0f, std::max(-32768.0f, v));
+                    const float raw = mix[size_t(i)] * 32767.0f;
+                    // A clip is a sample that would round outside s16; the output limiter's ceiling (1.0 -> 32767) is not one.
+                    if (raw > 32767.5f || raw < -32768.5f) clipped_++;
+                    const float v = std::min(32767.0f, std::max(-32768.0f, raw));
                     o[i] = int16_t(std::lrintf(v));
-                    if (v >= 32767.0f || v <= -32768.0f) clipped_++;
                 }
             }
             if (last_return != 0) {

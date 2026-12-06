@@ -14,6 +14,8 @@ namespace radical::render {
 
 // The device, with the window sized to the player's screen. Null if there is no GPU.
 gfx::Device* device();
+// Test-only override for render::device(); pass nullptr to restore gfx::device().
+void set_device_for_test(gfx::Device* dev);
 
 // --- frame and cameras -------------------------------------------------------------------
 
@@ -73,6 +75,10 @@ Vector3 camera_viewport_to_screen(const Camera* c, const Vector3& v);
 // Without a camera, from (x, y, 0) along +z.
 void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& origin, Vector3& direction);
 Matrix4 transform_local_to_world(const Transform* t);
+// Single-node local TRS and affine composition onto an existing parent world matrix
+// (shared by transform_local_to_world and per-camera parent-matrix caches).
+Matrix4 transform_local_matrix(const Transform* c);
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c);
 
 // The shaders' clock: the seconds since the last Single scene load (Time.timeSinceLevelLoad), which _Time (t/20, t,
 // 2t, 3t), _SinTime and _CosTime (t/8, t/4, t/2, t) are made from.
@@ -149,6 +155,8 @@ void forget_texture_in_renderer(Texture* t);
 // Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
 void drop_destroyed_references();
 
+// Batching: whether dynamic draw batching is enabled (true unless RADICAL_BATCHING=0).
+bool draw_batching_enabled();
 // Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
 bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
@@ -189,6 +197,11 @@ struct TransientDraw {
 
 // Returns true if the draw reached the device (a valid material, shader and geometry); false if it was skipped.
 bool submit_transient_draw(const TransientDraw& draw);
+// Submits a pre-built GPU buffer draw call through the renderer's pass/state/constant pipeline
+// without copying geometry into the transient ring buffers.
+bool submit_draw_call(Material* material, const PropertySheet* override_props,
+                      const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
+                      const gfx::DrawCall& call);
 
 // A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
 // (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;
