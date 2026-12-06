@@ -372,47 +372,9 @@ void probe_before_cameras(const std::vector<Camera*>& cameras) {
     g_running = false;
 }
 
-// RADICAL_RENDER_SHOT=n,m,...: saves the back buffer after the cameras of those frames, as
-// shot-<frame>-backbuffer.png, and each camera's target texture, as shot-<frame>-rt-<camera>.png
-// (the camera's GameObject name, with anything but letters, digits, '-' and '_' as '_'; a target
-// two cameras share is saved once, under the first one's name).
-void screenshots(const std::vector<Camera*>& cameras) {
-    static std::vector<int> frames;
-    static bool parsed = false;
-    if (!parsed) {
-        parsed = true;
-        if (const char* e = std::getenv("RADICAL_RENDER_SHOT"))
-            for (const char* p = e; *p;) {
-                frames.push_back(std::atoi(p));
-                while (*p && *p != ',') p++;
-                if (*p == ',') p++;
-            }
-    }
-    int f = frame_number();
-    if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
-    // Reading back and encoding the PNGs is test tooling, not the frame's work: left out of every per-frame figure.
-    profile::Excluded tooling;
-    int bw = 0, bh = 0;
-    device()->backbuffer_size(bw, bh);
-    std::string base = "shot-" + std::to_string(f);
-    save((base + "-backbuffer.png").c_str(), nullptr, bw, bh);
-    std::vector<RenderTexture*> saved;
-    for (Camera* cam : cameras) {
-        auto* rt = cam && cam->target_texture && !cam->target_texture->is_destroyed()
-                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
-                       : nullptr;
-        if (!rt || std::find(saved.begin(), saved.end(), rt) != saved.end()) continue;
-        saved.push_back(rt);
-        std::string name = cam->game_object ? cam->game_object->name : std::string();
-        if (name.empty()) name = "camera";
-        for (char& c : name)
-            if (!std::isalnum(uint8_t(c)) && c != '-' && c != '_') c = '_';
-        save((base + "-rt-" + name + ".png").c_str(), rt, rt->width, rt->height);
-    }
-}
-
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks) {
-    screenshots(cameras);
+    (void)cameras;
+    (void)hooks;
     if (!active_frame()) return;
     g_running = true;
     std::string phase = icalls::current_phase();

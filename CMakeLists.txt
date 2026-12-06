@@ -85,10 +85,23 @@ include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, stat
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 
+# Diagnostic probes (--probe, RADICAL_RENDER_PROBE, synthetic texture-pack checks): kept out of
+# radical_runtime so Vita game VPKs and unit tests do not compile or link them.
+add_library(radical_probes STATIC EXCLUDE_FROM_ALL
+  runtime/player/probe.cpp
+  runtime/player/probe_texture_pack.cpp
+  runtime/player/probe_wrappers.cpp
+  runtime/render/probe.cpp
+  runtime/render/texture_pack_check.cpp
+)
+target_include_directories(radical_probes PRIVATE runtime)
+target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radical_xxhash)
+target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
   add_executable(radical hosts/pc/main.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime)
+  target_link_libraries(radical PRIVATE radical_runtime radical_probes)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).
