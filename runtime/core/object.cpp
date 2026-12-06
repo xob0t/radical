@@ -858,16 +858,17 @@ void GameObject::add_component(Component* c) {
     components.push_back(c);
 }
 
-Vector3 Transform::position() const {
-    Vector3 p = effective_local_position();
-    for (const Transform* t = parent; t; t = t->parent) {
+static Vector3 transform_point_from(const Transform* start, Vector3 p) {
+    for (const Transform* t = start; t; t = t->parent) {
         p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
         p = rotate(t->local_rotation, p);
-        Vector3 lp = t->effective_local_position();
+        const Vector3 lp = t->effective_local_position();
         p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
     }
     return p;
 }
+
+Vector3 Transform::position() const { return transform_point_from(parent, effective_local_position()); }
 
 static Quaternion quat_normalize(const Quaternion& q) {
     const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -886,32 +887,25 @@ static Vector3 divide_scale(const Vector3& v, const Vector3& s) {
     return {s.x != 0.0f ? v.x / s.x : 0.0f, s.y != 0.0f ? v.y / s.y : 0.0f, s.z != 0.0f ? v.z / s.z : 0.0f};
 }
 
-// World -> local of `t` for a direction (rotation and scale only). Root first, no allocation.
-static Vector3 inverse_transform_vector(const Transform* t, Vector3 v) {
-    if (!t) return v;
-    if (t->parent) v = inverse_transform_vector(t->parent, v);
-    return divide_scale(rotate(quat_inverse(t->local_rotation), v), t->local_scale);
+// World -> local of `t` for a direction (rotation and scale only). Iterative root-first.
+static Vector3 inverse_transform_vector_impl(const Transform* t, Vector3 v) {
+    walk_ancestors_root_first(t, [&](const Transform* cur) {
+        v = divide_scale(rotate(quat_inverse(cur->local_rotation), v), cur->local_scale);
+    });
+    return v;
 }
 
-// World -> local of `t` for a point. Root first, no allocation.
+// World -> local of `t` for a point. Iterative root-first.
 static Vector3 inverse_transform_point_impl(const Transform* t, Vector3 p) {
-    if (!t) return p;
-    if (t->parent) p = inverse_transform_point_impl(t->parent, p);
-    Vector3 lp = t->effective_local_position();
-    p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
-    return divide_scale(rotate(quat_inverse(t->local_rotation), p), t->local_scale);
-}
-
-Vector3 Transform::transform_point(const Vector3& local_p) const {
-    Vector3 p = local_p;
-    for (const Transform* t = this; t; t = t->parent) {
-        p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
-        p = rotate(t->local_rotation, p);
-        Vector3 lp = t->effective_local_position();
-        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
-    }
+    walk_ancestors_root_first(t, [&](const Transform* cur) {
+        const Vector3 lp = cur->effective_local_position();
+        p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
+        p = divide_scale(rotate(quat_inverse(cur->local_rotation), p), cur->local_scale);
+    });
     return p;
 }
+
+Vector3 Transform::transform_point(const Vector3& local_p) const { return transform_point_from(this, local_p); }
 
 Vector3 Transform::inverse_transform_point(const Vector3& world_p) const {
     return inverse_transform_point_impl(this, world_p);
@@ -927,7 +921,7 @@ Vector3 Transform::transform_vector(const Vector3& local_v) const {
 }
 
 Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
-    return ::radical::inverse_transform_vector(this, world_v);
+    return inverse_transform_vector_impl(this, world_v);
 }
 
 Vector3 Transform::transform_direction(const Vector3& local_d) const {

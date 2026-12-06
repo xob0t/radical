@@ -618,6 +618,26 @@ int main() {
                "GameObject::tag() reference stays valid after interning 200+ additional tags");
     }
 
+    // 13. ClassCache<T>: generation-keyed immutable shared_ptr snapshots and comparator sorting.
+    {
+        ClassCache<Transform> cache(ClassID::Transform);
+        auto t1 = std::make_unique<Transform>();
+        auto t2 = std::make_unique<Transform>();
+        bool rebuilt = false;
+        auto snap1 = cache.get([](const Transform* a, const Transform* b) { return a->creation > b->creation; }, &rebuilt);
+        expect(rebuilt && snap1->size() >= 2, "ClassCache builds sorted snapshot on first call");
+        expect((*snap1)[0]->creation > (*snap1)[1]->creation, "ClassCache honors comparator order");
+
+        auto snap2 = cache.get([](const Transform* a, const Transform* b) { return a->creation > b->creation; }, &rebuilt);
+        expect(!rebuilt && snap2.get() == snap1.get(), "ClassCache reuses snapshot when generation is unchanged");
+
+        auto t3 = std::make_unique<Transform>();
+        auto snap3 = cache.get(&rebuilt);
+        expect(rebuilt && snap3.get() != snap1.get() && snap3->size() == snap1->size() + 1,
+               "ClassCache rebuilds on new object while keeping prior snapshot intact");
+        expect(snap1->size() + 1 == snap3->size(), "prior shared_ptr snapshot stays immutable across rebuild");
+    }
+
     // 18. object_cast<T> / fast_object_cast<T> match RTTI across leaf and base classes.
     {
         auto* go = new GameObject();

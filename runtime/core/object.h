@@ -5,6 +5,7 @@
 // Everything else goes through icalls, so the layout is otherwise ours.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -205,6 +207,29 @@ protected:
     Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
 };
+
+// Visits `t` and every ancestor from root down to `t` (root-first), iteratively.
+// Uses a 64-entry stack buffer (no heap allocation for chains <= 64 deep) and falls back to
+// std::vector for deeper bone chains without risking stack overflow.
+template <class Fn>
+inline void walk_ancestors_root_first(const Transform* t, Fn&& fn) {
+    if (!t) return;
+    const Transform* small[64];
+    std::vector<const Transform*> big;
+    const Transform** chain = small;
+    size_t n = 0;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (n == 64) {
+            big.assign(small, small + 64);
+            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
+            chain = big.data();
+            n = big.size();
+            break;
+        }
+        small[n++] = cur;
+    }
+    for (size_t i = n; i-- > 0;) fn(chain[i]);
+}
 
 class RectTransform final : public Transform {
 public:
@@ -549,6 +574,49 @@ std::vector<T*> objects_of_class(ClassID id) {
     for (Object* o : v) out.push_back(static_cast<T*>(o));
     return out;
 }
+
+// Generation-keyed cache over objects_of_class<T>(id), returning an immutable shared_ptr snapshot.
+// Rebuilds only when class_generation(id) changes (an object of that class is made, destroyed, or retired).
+// Callers keep the returned shared_ptr alive across their loop so re-entrant creation/destruction cannot
+// invalidate the vector being iterated.
+template <class T>
+class ClassCache {
+public:
+    using Snapshot = std::shared_ptr<const std::vector<T*>>;
+
+    explicit ClassCache(ClassID id) : id_(id) {}
+
+    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, rebuilt); }
+
+    template <class Compare>
+    Snapshot get(Compare&& less, bool* rebuilt = nullptr) {
+        return get_impl(&less, rebuilt);
+    }
+
+    uint64_t generation() const { return generation_; }
+
+private:
+    template <class ComparePtr>
+    Snapshot get_impl(ComparePtr less, bool* rebuilt) {
+        const uint64_t gen = class_generation(id_);
+        if (list_ && gen == generation_) {
+            if (rebuilt) *rebuilt = false;
+            return list_;
+        }
+        std::vector<T*> out = objects_of_class<T>(id_);
+        if constexpr (!std::is_same_v<ComparePtr, std::nullptr_t>) {
+            std::sort(out.begin(), out.end(), *less);
+        }
+        generation_ = gen;
+        list_ = std::make_shared<const std::vector<T*>>(std::move(out));
+        if (rebuilt) *rebuilt = true;
+        return list_;
+    }
+
+    ClassID id_;
+    uint64_t generation_ = ~uint64_t(0);
+    Snapshot list_;
+};
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
 struct ObjectTableMemory {
     HeapBytes slots;

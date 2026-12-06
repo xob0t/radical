@@ -544,9 +544,7 @@ void log_memory(const char* when) {
     };
     const platform::ProcessMemory pm = platform::process_memory();
     if (pm.private_bytes < 0 || pm.working_set < 0) {
-        static bool warned = false;
-        if (!warned) RWARN("mem", "%s: process figures unavailable", platform::process_memory_error().c_str());
-        warned = true;
+        RWARN_ONCE("mem", "%s: process figures unavailable", platform::process_memory_error().c_str());
     }
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;

@@ -560,10 +560,8 @@ Material* default_sprite_material() {
     Material*& mat = g_default_sprite_material;
     if (!mat) {
         Shader* s = find_shader("Sprites/Default");
-        static bool warned = false;
-        if (!s && !warned) {
-            warned = true;
-            RWARN("sprite", "Sprites/Default shader not found");
+        if (!s) {
+            RWARN_ONCE("sprite", "Sprites/Default shader not found");
         }
         mat = new Material();
         mat->name = "Sprites-Default";
@@ -942,11 +940,7 @@ void draw_sprite_masks(Camera* cam) {
         draw_sprite_mask(m.mask, m.sprite, bit);
     }
     if (dropped) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            RWARN("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
-        }
+        RWARN_ONCE("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
     }
 }
 
@@ -1137,25 +1131,17 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
         first_vertex += vcount;
         if (!count || !vcount) continue;
         if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                RWARN("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
-                      "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
-                      ss->indices.size());
-            }
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
+                       "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
+                       ss->indices.size());
             break;
         }
         const uint16_t* idx = ss->indices.data() + at;
         uint16_t top = 0;
         for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
         if (top >= vcount) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                RWARN("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
-                      ss->game_object->name.c_str(), unsigned(top), vcount);
-            }
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
+                       ss->game_object->name.c_str(), unsigned(top), vcount);
             continue;
         }
         const bool fill = seg.geom_index == 0;

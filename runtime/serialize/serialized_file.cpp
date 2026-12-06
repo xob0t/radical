@@ -331,10 +331,9 @@ const TypeLayout& SerializedFile::layout(const ObjectInfo& obj) const {
 namespace {
 // Whether this is the first file to report class_id's hash mismatch with this schema version.
 bool first_mismatch(const std::string& schema_version, int32_t class_id) {
-    static std::mutex mu;
-    static std::set<std::pair<std::string, int32_t>> seen;
-    std::lock_guard<std::mutex> lock(mu);
-    return seen.insert({schema_version, class_id}).second;
+    static LogOnceKeySite site;
+    const std::string key = schema_version + "#" + std::to_string(class_id);
+    return log_once_claim_key(site, key.c_str());
 }
 }  // namespace
 
