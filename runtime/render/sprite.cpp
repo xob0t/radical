@@ -1436,7 +1436,8 @@ void render_camera_scene_components(Camera* cam) {
     bool masked = false;
     if (!objects_of_class_raw(ClassID::SpriteMask).empty())
         for (const Drawable& d : list)
-            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR) {
+            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
+                d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
                 const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
                 if (mi == 1 || mi == 2) {
                     masked = true;
