@@ -879,10 +879,21 @@ void prepare_canvases() {
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
+const std::vector<Canvas*>& cached_canvases() {
+    static uint64_t cached_gen = ~uint64_t(0);
+    static std::vector<Canvas*> cached;
+    const uint64_t gen = class_generation(ClassID::Canvas);
+    if (cached_gen != gen) {
+        cached = objects_of_class<Canvas>(ClassID::Canvas);
+        cached_gen = gen;
+    }
+    return cached;
+}
+
 std::vector<Canvas*> canvases_for_camera(Camera* cam) {
     std::vector<Canvas*> out;
     if (!cam || cam->is_destroyed()) return out;
-    std::vector<Canvas*> all = objects_of_class<Canvas>(ClassID::Canvas);
+    const std::vector<Canvas*>& all = cached_canvases();
     if (all.empty()) return out;
     for (Canvas* c : all) {
         if (!live_active_canvas(c)) continue;
@@ -922,7 +933,7 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 }
 
 void render_overlay_canvases() {
-    std::vector<Canvas*> all = objects_of_class<Canvas>(ClassID::Canvas);
+    const std::vector<Canvas*>& all = cached_canvases();
     if (all.empty()) return;
 
     std::vector<Canvas*> overlays;

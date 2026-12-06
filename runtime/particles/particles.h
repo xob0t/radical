@@ -400,6 +400,7 @@ public:
     bool allow_roll = true, freeform_stretching = false, rotate_with_stretch_direction = true;
     bool enable_gpu_instancing = true, apply_active_color_space = true;
     int32_t mesh_id = 0;
+    mutable ParticleSystem* cached_system = nullptr;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };

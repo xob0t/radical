@@ -104,17 +104,26 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
 
 ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->game_object) return nullptr;
-    for (Component* c : r->game_object->components)
-        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) return static_cast<ParticleSystem*>(c);
+    if (ParticleSystem* cached = r->cached_system) {
+        if (!cached->is_destroyed() && cached->game_object == r->game_object) return cached;
+        r->cached_system = nullptr;
+    }
+    for (Component* c : r->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem) {
+            auto* ps = static_cast<ParticleSystem*>(c);
+            r->cached_system = ps;
+            return ps;
+        }
+    }
     return nullptr;
 }
 
 bool renderer_visible(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 5) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return false;
+    if (!player::active_in_hierarchy(r->game_object)) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
-    if (!player::active_in_hierarchy(r->game_object)) return false;
     return r->active_material(0) != nullptr;
 }
 
