@@ -105,6 +105,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "shader_sources_digest.h"
 
 using namespace radical;
 
@@ -610,6 +611,8 @@ int export_cg_jobs(const std::wstring& out_dir_w) {
     make_dirs(out_dir_w);
     const std::string out_dir = narrow(out_dir_w);
     serialize::AssetDatabase& db = assets::db();
+    // assets::open() opens files lazily; exporting every shader's Cg jobs needs every serialized file in the data dir.
+    db.discover();
 
     std::map<uint64_t, gfx::gxm::CgCompileJob> jobs;
     auto add_job = [&](gfx::Stage stage, const std::string& label, const std::string& source,
@@ -769,6 +772,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--cg-programs" && i + 1 < argc) cg_manifest = argv[++i];
         else if (a == L"--texture-subst" && i + 1 < argc) subst_manifest = argv[++i];
         else if (a == L"--export-cg-jobs" && i + 1 < argc) export_cg_jobs_dir = argv[++i];
+        else if (a == L"--shader-sources-digest") {
+            std::printf("%s\n", RADICAL_SHADER_SOURCES_DIGEST);
+            return 0;
+        }
         else if (a == L"--texture-budget" && i + 1 < argc) {
             if (!parse_mib(argv[++i], pack_budget_mib)) {
                 std::fprintf(stderr, "--texture-budget takes a size in MiB\n");

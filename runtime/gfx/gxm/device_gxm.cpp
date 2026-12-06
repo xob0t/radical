@@ -49,6 +49,7 @@
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
+#include "gfx/gxm/gxm_swizzle.h"
 
 namespace radical::gfx {
 
@@ -268,6 +269,7 @@ Semantic semantic_of(SceGxmParameterSemantic s) {
 bool texture_format(Format f, SceGxmTextureFormat& out) {
     switch (f) {
         case Format::RGBA8: case Format::RGBA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR; return true;
+        case Format::RGBX8: out = SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR; return true;
         case Format::BGRA8: case Format::BGRA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB; return true;
         case Format::R8: out = SCE_GXM_TEXTURE_FORMAT_U8_111R; return true;
         case Format::A8: out = SCE_GXM_TEXTURE_FORMAT_U8_R000; return true;
@@ -379,22 +381,6 @@ SceGxmTextureAddrMode addr_mode(Wrap w) {
 }
 
 bool is_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
-
-// GXM's swizzled layout for a power-of-two image of w x h elements (pixels, or 4x4 blocks):
-// Morton order with y in the even bits (checked on Vita3K by the BC1 probe, square textures)
-// over squares of the smaller side, the squares in order along the longer side (not checked).
-size_t swizzle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    uint32_t side = std::min(w, h);
-    uint32_t square = w > h ? x / side : y / side;
-    x %= side;
-    y %= side;
-    size_t m = 0;
-    for (uint32_t bit = 0; (1u << bit) < side; bit++) {
-        m |= size_t((y >> bit) & 1) << (2 * bit);
-        m |= size_t((x >> bit) & 1) << (2 * bit + 1);
-    }
-    return size_t(square) * side * side + m;
-}
 
 // Clear shaders live in shader_cache.cpp (gxm::kClearVertexCg / kClearFragmentCg) so build-time AOT
 // pre-compilation exports the exact same source and cache key.
@@ -1175,7 +1161,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         return nullptr;
     }
     if (desc.render_target) {
-        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB) {
+        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB && desc.format != Format::RGBX8) {
             RWARN("gxm", "render target format %d drawn as RGBA8", int(desc.format));
             t->desc.format = Format::RGBA8;
             tf = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
@@ -1228,13 +1214,12 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     }
     const auto* src = static_cast<const uint8_t*>(data);
     if (t->swizzled) {
-        // Blocks of 4x4 in GXM's swizzled order.
+        // Blocks of 4x4 in GXM's swizzled order, staged per 8x8 tile in cache so writes to
+        // uncached CDRAM are sequential bursts instead of scattered 8/16-byte copies.
         const size_t bb = format_bytes(t->desc.format);
         const uint32_t bw = uint32_t(std::max(1, w / 4)), bh = uint32_t(std::max(1, h / 4));
         const size_t row = pitch ? pitch : size_t(bw) * bb;
-        for (uint32_t y = 0; y < bh; y++)
-            for (uint32_t x = 0; x < bw; x++)
-                std::memcpy(t->mem.ptr + swizzle_index(x, y, bw, bh) * bb, src + y * row + x * bb, bb);
+        gxm::swizzle_blocks(t->mem.ptr, src, bw, bh, row, bb);
         return;
     }
     const size_t row = size_t(w) * format_bytes(t->desc.format);
@@ -2171,13 +2156,15 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     size_t stride;
     int tw, th;
     bool bgra = false;
+    bool opaque_alpha = false;
     if (lost_) return false;
     if (t) {
         if (!t->mem || t->swizzled) return false;
-        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::BGRA8 &&
-            t->desc.format != Format::BGRA8_SRGB)
+        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::RGBX8 &&
+            t->desc.format != Format::BGRA8 && t->desc.format != Format::BGRA8_SRGB)
             return false;
         bgra = t->desc.format == Format::BGRA8 || t->desc.format == Format::BGRA8_SRGB;
+        opaque_alpha = t->desc.format == Format::RGBX8;
         base = t->mem.ptr;
         stride = t->stride;
         tw = t->desc.width;
@@ -2232,6 +2219,8 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         std::memcpy(dst, src, size_t(width) * 4);
         if (bgra)
             for (int i = 0; i < width; i++) std::swap(dst[i * 4], dst[i * 4 + 2]);
+        if (opaque_alpha)
+            for (int i = 0; i < width; i++) dst[i * 4 + 3] = 255;
     }
     return true;
 }
@@ -2332,8 +2321,8 @@ FreeMemory free_memory() {
     std::memset(&fm, 0, sizeof fm);
     fm.size = sizeof fm;
     if (sceKernelGetFreeMemorySize(&fm) >= 0) {
-        f.kernel_cdram = size_t(fm.size_cdram);
-        f.kernel_user = size_t(fm.size_user);
+        f.kernel_cdram = clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
+        f.kernel_user = clamp_kernel_free_bytes(uint32_t(fm.size_user));
     }
     f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
     return f;

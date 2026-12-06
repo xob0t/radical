@@ -2856,7 +2856,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 managed::invoke(ctor, dst_obj, nullptr, (managed::class_full_name(klass) + "..ctor").c_str());
             if (Il2CppObject* src_obj = !src_mb->destroyed ? managed::bound_wrapper(src_mb) : nullptr;
                 src_obj && !dst_mb->destroyed) {
-                std::unordered_map<Object*, Object*> remap{{original, dst_mb}};
+                assets::ObjectRemap remap;
+                remap.scene_objects_only = false;
+                remap.insert(original, dst_mb);
                 assets::clone_managed_fields(src_obj, dst_obj, klass, remap);
             }
             return dst_mb->destroyed ? nullptr : dst_mb;
@@ -2882,7 +2884,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     // Pass 1: collect original hierarchy and create cloned GameObjects + Components.
     std::vector<GameObject*> orig_gos;
     collect_hierarchy(root_go, orig_gos);
-    std::unordered_map<Object*, Object*> clone_map;
+    assets::ObjectRemap clone_map;
+    clone_map.scene_objects_only = true;
     clone_map.reserve(orig_gos.size() * 4);
     std::vector<std::pair<MonoBehaviour*, MonoBehaviour*>> mb_pairs;
     mb_pairs.reserve(orig_gos.size());
@@ -2898,7 +2901,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
         dst_go->managed_class = src_go->managed_class.load(std::memory_order_acquire);
-        clone_map[src_go] = dst_go;
+        clone_map.insert(src_go, dst_go);
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
@@ -3036,8 +3039,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 }
             }
             if (klass && !dst_c->managed_class.load(std::memory_order_acquire)) dst_c->managed_class = klass;
-            dst_go->add_component(dst_c);
-            clone_map[src_c] = dst_c;
+            dst_go->add_component(dst_c, false);
+            clone_map.insert(src_c, dst_c);
         }
     }
 
@@ -3045,20 +3048,18 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     for (GameObject* src_go : orig_gos) {
         Transform* src_t = src_go->destroyed ? nullptr : src_go->transform();
         if (!src_t) continue;
-        auto it_dt = clone_map.find(src_t);
-        if (it_dt == clone_map.end()) continue;
-        auto* dst_t = static_cast<Transform*>(it_dt->second);
+        auto* dst_t = static_cast<Transform*>(clone_map.find_or_null(src_t));
+        if (!dst_t) continue;
         if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
-            auto it_ch = clone_map.find(src_ch);
-            if (it_ch == clone_map.end()) continue;
-            auto* dst_ch = static_cast<Transform*>(it_ch->second);
+            auto* dst_ch = static_cast<Transform*>(clone_map.find_or_null(src_ch));
+            if (!dst_ch) continue;
             dst_ch->parent = dst_t;
             dst_t->children.push_back(dst_ch);
         }
     }
 
-    auto* new_root_go = static_cast<GameObject*>(clone_map[root_go]);
+    auto* new_root_go = static_cast<GameObject*>(clone_map.find_or_null(root_go));
     if (parent && parent->destroyed) parent = nullptr;
     if (Transform* new_root_t = new_root_go->destroyed ? nullptr : new_root_go->transform()) {
         if (parent) {
@@ -3098,12 +3099,15 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     // Remap internal PlayableDirector bindings and ParticleSystem references (instance ids) inside the cloned subtree.
     std::unordered_map<int32_t, int32_t> id_map;
     for (GameObject* src_go : orig_gos) {
-        auto* dst_go = static_cast<GameObject*>(clone_map[src_go]);
-        if (dst_go->destroyed) continue;
+        auto* dst_go = static_cast<GameObject*>(clone_map.find_or_null(src_go));
+        if (!dst_go || dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
             if (c->class_id != ClassID::PlayableDirector && c->class_id != ClassID::ParticleSystem) continue;
             if (id_map.empty()) {
-                for (const auto& [from, to] : clone_map) id_map[from->instance_id] = to->instance_id;
+                id_map.reserve(clone_map.used);
+                for (const assets::ObjectRemap::Slot& s : clone_map.slots) {
+                    if (s.key && s.value) id_map[s.key->instance_id] = s.value->instance_id;
+                }
             }
             if (c->class_id == ClassID::ParticleSystem) {
                 particles::remap_references(static_cast<particles::ParticleSystem*>(c), id_map);
@@ -3131,8 +3135,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     wake_ids.reserve(to_wake.size());
     for (MonoBehaviour* mb : to_wake) wake_ids.push_back(mb->instance_id);
 
-    auto it_ret = clone_map.find(original);
-    Object* ret = it_ret != clone_map.end() ? it_ret->second : new_root_go;
+    Object* mapped_ret = clone_map.find_or_null(original);
+    Object* ret = mapped_ret ? mapped_ret : new_root_go;
     const int32_t ret_id = ret && !ret->destroyed ? ret->instance_id : 0;
 
     for (int32_t id : wake_ids) {

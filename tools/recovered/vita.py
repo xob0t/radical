@@ -475,7 +475,7 @@ def files_of(root, parts):
     return out
 
 
-def package_files(package, backend=None):
+def package_files(package, backend=None, verified_shader_cache_sha256=None):
     """The package's files that go to the build host: exactly those its provenance record (the package stage's) lists
     under PACKAGE_PARTS, each a regular file inside the package with the recorded SHA-256. The record must name the
     dn2cpp backend (a record without one is the retired libil2cpp track's). Any other file in the package (but the
@@ -538,9 +538,14 @@ def package_files(package, backend=None):
                 info_ss = (json.loads(info_path.read_text(encoding="utf-8")).get("vita") or {}).get("shader_cache_sources")
             except (OSError, ValueError) as e:
                 raise Failed(f"{info_path} is unreadable: {e}")
-        if rec_ss != want_ss or (info_path.is_file() and info_ss != want_ss):
+        exact_ok = (
+            verified_shader_cache_sha256 is not None
+            and "shader-cache.bin" in names
+            and listed.get("shader-cache.bin") == verified_shader_cache_sha256
+        )
+        if not exact_ok and (rec_ss != want_ss or (info_path.is_file() and info_ss != want_ss)):
             raise Failed(f"{package}: pre-compiled shader cache does not match Radical's current shader sources; "
-                         "rebuild PC radical.exe and re-run package with --precompile-shaders")
+                         "rebuild PC radical.exe and re-run package (or re-run precompile_shaders.py)")
     for d, dirs, files in os.walk(package):
         rel_d = Path(d).relative_to(package).as_posix()
         if rel_d == ".":
@@ -702,7 +707,7 @@ def retime_script():
     return (HERE / "retime.py").read_text(encoding="utf-8")
 
 
-def package_snapshot(package, backend=None):
+def package_snapshot(package, backend=None, verified_shader_cache_sha256=None):
     """Reads and validates a package consistently: returns (files, content_digest, record_digest, title_id).
     Raises Failed if the provenance record or files change while being read."""
     package = Path(package).resolve()
@@ -711,7 +716,8 @@ def package_snapshot(package, backend=None):
         rec_before = sha256(rec_path)
     except OSError as e:
         raise Failed(f"{package} has no readable provenance record ({PROVENANCE}): {e}")
-    files, digest = package_files(package, backend=backend)
+    files, digest = package_files(package, backend=backend,
+                                  verified_shader_cache_sha256=verified_shader_cache_sha256)
     tid = title_id(package)
     try:
         rec_after = sha256(rec_path)
@@ -1067,7 +1073,7 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 
 def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None, backend="dn2cpp", test_controls=False):
+          fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
     (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms.
@@ -1096,7 +1102,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
     title_id(package)
-    package_files(package, backend=backend)
+    package_files(package, backend=backend, verified_shader_cache_sha256=verified_shader_cache_sha256)
     dn2cpp_source(dn2cpp)
     dn2cpp_files(dn2cpp)
     fail_dir = validate_fail_dir(raw_fail_dir, out, package)
@@ -1108,7 +1114,9 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
         label = f"radical.game-build={slot}"
         name = f"radical-game-build-{slot.lower()}-{secrets.token_hex(4)}"
         with remote_lock(host, f"game-{slot}") as lock:
-            pkg_files, pkg_digest, pkg_rec_digest, cur_tid = package_snapshot(package, backend=backend)
+            pkg_files, pkg_digest, pkg_rec_digest, cur_tid = package_snapshot(
+                package, backend=backend, verified_shader_cache_sha256=verified_shader_cache_sha256
+            )
             if cur_tid != tid:
                 log(f"package title_id changed during lock wait ({tid} -> {cur_tid}); taking {cur_tid}'s lock")
                 continue

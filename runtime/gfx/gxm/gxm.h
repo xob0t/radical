@@ -60,6 +60,13 @@ struct FreeMemory {
 };
 // Zeros for the heaps when the device isn't up; the kernel's figures either way.
 FreeMemory free_memory();
+// sceKernelGetFreeMemorySize can report a small negative free size (e.g. -1 MiB, or 0xFFF00000
+// when stored in an unsigned 32-bit SceSize) once a partition is exhausted; clamping via signed
+// 32-bit prevents ~4095 MiB wrap-around in logs and frames.tsv.
+inline size_t clamp_kernel_free_bytes(uint32_t raw) {
+    const int32_t signed_bytes = static_cast<int32_t>(raw);
+    return signed_bytes > 0 ? static_cast<size_t>(signed_bytes) : 0;
+}
 // Pre-allocates shared CDRAM heap blocks up to `target_bytes` so later texture uploads don't stall
 // mid-frame on sceKernelAllocMemBlock + sceGxmMapMemory. Empty blocks remain reclaimable.
 size_t prewarm_cdram(size_t target_bytes);

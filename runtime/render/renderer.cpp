@@ -1465,11 +1465,19 @@ int32_t camera_hdr_format(const Camera* cam) {
     return s.tier_hdr_mode == 2 ? fmt::B10G11R11_UFloatPack32 : fmt::R16G16B16A16_SFloat;
 }
 
-// The colour format a camera with image effects draws its scene into: its HDR format, else 8-bit RGBA.
-int32_t camera_effect_format(const Camera* cam) {
-    int32_t f = camera_hdr_format(cam);
-    return f != fmt::None ? f : fmt::R8G8B8A8_UNorm;
+// The colour format a camera with image effects draws its scene into: its HDR format on devices with HDR targets,
+// B10G11R11_UFloatPack32 when an HDR camera wants the no-alpha R11G11B10 tier on a device without HDR targets (so
+// RenderTexture::create_on backs it with RGBX8 and shaders sampling camera alpha read 1, matching D3D11), else 8-bit
+// RGBA.
+int32_t camera_effect_format(const Camera* cam, const gfx::Device* dev) {
+    if (!cam || !cam->allow_hdr) return fmt::R8G8B8A8_UNorm;
+    const assets::Settings& s = assets::settings();
+    if (!s.tier_use_hdr) return fmt::R8G8B8A8_UNorm;
+    if (s.tier_hdr_mode == 2) return fmt::B10G11R11_UFloatPack32;
+    return (dev && dev->hdr_targets()) ? fmt::R16G16B16A16_SFloat : fmt::R8G8B8A8_UNorm;
 }
+
+int32_t camera_effect_format(const Camera* cam) { return camera_effect_format(cam, device()); }
 
 namespace {
 // Whether a camera with a target texture and no image effects draws its scene into an HDR temporary and copies that
@@ -1754,26 +1762,65 @@ inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
 
 }  // namespace
 
+Matrix4 transform_local_matrix(const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = Matrix4::identity();
+        m.m[0] = s.x;
+        m.m[5] = s.y;
+        m.m[10] = s.z;
+        m.m[12] = p.x;
+        m.m[13] = p.y;
+        m.m[14] = p.z;
+        return m;
+    }
+    return Matrix4::trs(p, q, s);
+}
+
+Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c) {
+    const Vector3 p = fast_local_position(c);
+    const Quaternion& q = c->local_rotation;
+    const Vector3& s = c->local_scale;
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) {
+        Matrix4 m = parent;
+        if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+            m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+            m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+            m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+        }
+        if (s.x != 1.0f) {
+            m.m[0] *= s.x;
+            m.m[1] *= s.x;
+            m.m[2] *= s.x;
+        }
+        if (s.y != 1.0f) {
+            m.m[4] *= s.y;
+            m.m[5] *= s.y;
+            m.m[6] *= s.y;
+        }
+        if (s.z != 1.0f) {
+            m.m[8] *= s.z;
+            m.m[9] *= s.z;
+            m.m[10] *= s.z;
+        }
+        return m;
+    }
+    return mul_affine(parent, Matrix4::trs(p, q, s));
+}
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
     Matrix4 m = Matrix4::identity();
     bool first = true;
     // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
     walk_ancestors_root_first(t, [&](const Transform* c) {
-        const Vector3 p = fast_local_position(c);
-        const Quaternion& q = c->local_rotation;
-        const Vector3& s = c->local_scale;
         if (first) {
-            m = Matrix4::trs(p, q, s);
+            m = transform_local_matrix(c);
             first = false;
-        } else if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
-            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
-                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
-                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
-                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
-            }
         } else {
-            m = mul_affine(m, Matrix4::trs(p, q, s));
+            m = compose_transform_local(m, c);
         }
     });
     return m;
