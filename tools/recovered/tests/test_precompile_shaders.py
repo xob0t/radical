@@ -1,10 +1,14 @@
 """Unit tests for tools/recovered/precompile_shaders.py (RCGJ job bundles, RGXC verification, incremental filtering)."""
 
+import hashlib
+import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import precompile_shaders as precomp  # noqa: E402
@@ -88,30 +92,86 @@ class PrecompileShadersTest(unittest.TestCase):
         self.assertEqual((k0, k1), (k_lo, k_hi))
         self.assertEqual(pack[off0:off0 + sz0], e_lo)
         self.assertEqual(pack[off1:off1 + sz1], e_hi)
+        self.assertEqual(precomp.parse_cache_pack_keys(pack), {k_lo, k_hi})
+        with self.assertRaises(precomp.PrecompileError):
+            precomp.parse_cache_pack_keys(b"NOPE" + pack[4:])
+        with self.assertRaises(precomp.PrecompileError):
+            precomp.parse_cache_pack_keys(pack[:12])
 
     def test_shader_sources_digest_and_exe_freshness(self):
-        import os
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
+            expected = hashlib.sha256()
             for rel in precomp.SHADER_SOURCE_FILES:
                 p = repo / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(f"// {rel}\n", encoding="utf-8")
+                content = f"// {rel}\n".encode("utf-8")
+                p.write_bytes(content)
+                expected.update(f"{rel}\n{hashlib.sha256(content).hexdigest()}\n".encode("utf-8"))
             d1 = precomp.shader_sources_digest(repo)
+            self.assertEqual(d1, expected.hexdigest())
             self.assertEqual(d1, precomp.shader_sources_digest(repo))
             (repo / precomp.SHADER_SOURCE_FILES[0]).write_text("// modified\n", encoding="utf-8")
-            self.assertNotEqual(d1, precomp.shader_sources_digest(repo))
+            d2 = precomp.shader_sources_digest(repo)
+            self.assertNotEqual(d1, d2)
 
             exe = repo / "radical.exe"
             exe.write_bytes(b"exe")
-            # Set exe newer than sources -> passes.
             newest = max((repo / rel).stat().st_mtime for rel in precomp.SHADER_SOURCE_FILES)
-            os.utime(exe, (newest + 10, newest + 10))
-            precomp.check_radical_exe_fresh(exe, repo)
-            # Set exe older than sources -> refused.
-            os.utime(exe, (newest - 10, newest - 10))
-            with self.assertRaisesRegex(precomp.PrecompileError, "older than"):
+
+            # Stamped digest matches -> accepted even if exe mtime is older than sources.
+            os.utime(exe, (newest - 100, newest - 100))
+            with mock.patch.object(subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([str(exe)], 0, d2 + "\n", "")):
                 precomp.check_radical_exe_fresh(exe, repo)
+
+            # Stamped digest differs -> refused even if exe mtime is newer than sources.
+            os.utime(exe, (newest + 100, newest + 100))
+            with mock.patch.object(subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([str(exe)], 0, d1 + "\n", "")):
+                with self.assertRaisesRegex(precomp.PrecompileError, "different Radical shader sources"):
+                    precomp.check_radical_exe_fresh(exe, repo)
+
+            # Older binary without --shader-sources-digest (exit 2) falls back to source mtimes.
+            with mock.patch.object(subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([str(exe)], 2, "", "usage")):
+                os.utime(exe, (newest + 10, newest + 10))
+                precomp.check_radical_exe_fresh(exe, repo)
+                os.utime(exe, (newest - 10, newest - 10))
+                with self.assertRaisesRegex(precomp.PrecompileError, "older than"):
+                    precomp.check_radical_exe_fresh(exe, repo)
+
+    def test_verify_keys_cover_game(self):
+        j1 = {"key": 0x1111111111111111, "stage": 0, "label": b"Sprites/Default pass 0 vs", "source": b"s1", "defines": []}
+        j2 = {"key": 0x2222222222222222, "stage": 1, "label": b"Sprites/Default pass 0 fs", "source": b"s2", "defines": []}
+        blob = precomp.encode_cg_jobs([j1, j2])
+
+        def fake_export(exe, game, schemas, out_dir, cg_programs=None, check_freshness=True):
+            out = Path(out_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            bin_p = out / "cg-jobs.bin"
+            bin_p.write_bytes(blob)
+            return bin_p, out / "cg-jobs.tsv"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            exe = t / "radical.exe"
+            exe.write_bytes(b"exe")
+            schemas = t / "schemas"
+            schemas.mkdir()
+            with mock.patch.object(precomp, "export_jobs", side_effect=fake_export):
+                _, jobs, missing = precomp.verify_keys_cover_game(
+                    {j1["key"], j2["key"], 0x3333333333333333}, t, schemas_dir=schemas, radical_exe=exe
+                )
+                self.assertEqual(len(jobs), 2)
+                self.assertEqual(missing, [])
+                _, jobs, missing = precomp.verify_keys_cover_game(
+                    {j1["key"]}, t, schemas_dir=schemas, radical_exe=exe
+                )
+                self.assertEqual([j["key"] for j in missing], [j2["key"]])
+                msg = precomp.format_missing_keys(missing, len(jobs))
+                self.assertIn("missing 1/2", msg)
+                self.assertIn("re-run precompile_shaders.py", msg)
 
 
 if __name__ == "__main__":

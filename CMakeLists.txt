@@ -99,8 +99,43 @@ target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radic
 target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 if(WIN32)
+  # Stamp a SHA-256 digest of the shader-pipeline sources into radical.exe (--shader-sources-digest) so
+  # tools/recovered/precompile_shaders.py can verify exe freshness directly instead of comparing file mtimes.
+  # Must match tools/recovered/precompile_shaders.py:SHADER_SOURCE_FILES and shader_sources_digest().
+  set(_radical_shader_sources
+    "runtime/gfx/gxm/shader_cache.h"
+    "runtime/gfx/gxm/shader_cache.cpp"
+    "runtime/gfx/gxm/shader_compiler.cpp"
+    "runtime/render/builtin_cg.cpp"
+    "runtime/render/program_source.h"
+    "runtime/render/program_source.cpp"
+    "runtime/render/shader.h"
+    "runtime/render/shader.cpp"
+    "hosts/pc/main.cpp"
+  )
+  set(_radical_shader_digest_input "")
+  foreach(_rel IN LISTS _radical_shader_sources)
+    set(_abs "${CMAKE_SOURCE_DIR}/${_rel}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_abs}")
+    file(SHA256 "${_abs}" _fsha)
+    string(APPEND _radical_shader_digest_input "${_rel}\n${_fsha}\n")
+  endforeach()
+  string(SHA256 RADICAL_SHADER_SOURCES_DIGEST "${_radical_shader_digest_input}")
+  set(_radical_shader_digest_h "${CMAKE_BINARY_DIR}/generated/shader_sources_digest.h")
+  set(_radical_shader_digest_content
+    "#pragma once\n#define RADICAL_SHADER_SOURCES_DIGEST \"${RADICAL_SHADER_SOURCES_DIGEST}\"\n")
+  set(_radical_shader_digest_old "")
+  if(EXISTS "${_radical_shader_digest_h}")
+    file(READ "${_radical_shader_digest_h}" _radical_shader_digest_old)
+  endif()
+  if(NOT _radical_shader_digest_old STREQUAL _radical_shader_digest_content)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+    file(WRITE "${_radical_shader_digest_h}" "${_radical_shader_digest_content}")
+  endif()
+
   # The PC host: runs the game's own GameAssembly.dll.
   add_executable(radical hosts/pc/main.cpp)
+  target_include_directories(radical PRIVATE "${CMAKE_BINARY_DIR}/generated")
   target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
