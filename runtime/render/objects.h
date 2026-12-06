@@ -301,6 +301,15 @@ public:
     // Fills properties the material doesn't have yet with the shader's defaults.
     void apply_shader_defaults();
     int queue() const;
+    // Content hash of shader and properties (UnityEngine.Material.ComputeCRC), cached across
+    // calls until the shader or PropertySheet version changes.
+    int32_t compute_crc() const;
+
+private:
+    mutable uint64_t crc_props_version_ = 0;
+    mutable const Shader* crc_shader_ = nullptr;
+    mutable int32_t crc_shader_id_ = 0;
+    mutable int32_t cached_crc_ = 0;
 };
 
 struct MaterialPropertyBlock {
