@@ -110,41 +110,41 @@ public:
     int32_t instance_id = 0;
     ClassID class_id;
     std::string name;
-    uint32_t hide_flags = 0;
-    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
-    // False for scene objects, runtime-created objects, and Instantiate clones.
-    bool persistent_asset = false;
+    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
+    // Atomic: written under managed.cpp's bind lock and read lock-free.
+    std::atomic<Il2CppClass*> managed_class{nullptr};
+    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
+    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
+    std::atomic<void*> wrapper_handle{nullptr};
+    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
+    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
+    std::atomic<uint32_t> wrapper_slot{0};
+    // Creation number (monotonic) and internal table indices (core/object.cpp).
+    uint32_t creation = 0;
+    uint32_t slot = 0;
+    uint32_t class_index = 0;
+    uint16_t hide_flags = 0;
     // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    // Separate bytes (not bitfields) so off-main-thread begin_destroy() cannot race with main-thread flag writes.
     bool destroying = false;
     // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
     // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
     // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
     bool destroyed = false;
-    bool is_destroyed() const { return destroyed; }
-    // Bitmask of non-final base classes in this Object's inheritance chain, set by each base class constructor.
-    // Sits in the padding byte after `destroyed` so Object size is unchanged.
-    static constexpr uint8_t kBaseComponent = 1u << 0;
-    static constexpr uint8_t kBaseTransform = 1u << 1;
-    static constexpr uint8_t kBaseBehaviour = 1u << 2;
-    static constexpr uint8_t kBaseRenderer = 1u << 3;
-    static constexpr uint8_t kBaseTexture = 1u << 4;
-    static constexpr uint8_t kBaseCollider2D = 1u << 5;
-    uint8_t base_flags = 0;
-    // Creation number (monotonic) and internal table indices (core/object.cpp).
-    uint32_t creation = 0;
-    uint32_t slot = 0;
-    uint32_t class_index = 0;
-    // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
-    // Atomic: written under managed.cpp's bind lock and read lock-free.
-    std::atomic<Il2CppClass*> managed_class{nullptr};
-    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
-    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
-    std::atomic<uint32_t> wrapper_slot{0};
-    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
-    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
-    std::atomic<void*> wrapper_handle{nullptr};
+    // Main-thread lifecycle/origin flags packed into one byte.
+    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
+    // False for scene objects, runtime-created objects, and Instantiate clones.
+    bool persistent_asset : 1;
+    // True for objects loaded from a scene file (levelN).
+    bool from_scene_file : 1;
+    // Set once assets::finish() has registered this object's persistent id and metadata.
+    bool asset_finished : 1;
 
+    bool is_destroyed() const { return destroyed; }
     bool is_component() const;
+    // Unity's Object.name semantics: attached Components share their GameObject's name instead of duplicating it.
+    const std::string& effective_name() const;
+    void set_effective_name(std::string n);
     // Called once by retire_object() after begin_destroy() to unlink scene/component/engine references while
     // keeping the C++ object alive in the graveyard until flush_graveyard().
     virtual void on_retire() {}
@@ -158,31 +158,25 @@ protected:
 
 private:
     friend void retire_object(Object* o);
-    std::atomic<bool> registered_{false};
     bool deferred_register_ = false;
+    std::atomic<bool> registered_{false};
 };
 
 class Component : public Object {
 public:
-    explicit Component(ClassID id) : Object(id, DeferRegister{}) {
-        base_flags |= kBaseComponent;
-        register_object();
-    }
+    explicit Component(ClassID id) : Object(id, DeferRegister{}) { register_object(); }
     ~Component() override;
     void on_retire() override;
     GameObject* game_object = nullptr;
 
 protected:
-    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) { base_flags |= kBaseComponent; }
+    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
     void unlink_component();
 };
 
 class Transform : public Component {
 public:
-    Transform() : Component(ClassID::Transform, DeferRegister{}) {
-        base_flags |= kBaseTransform;
-        register_object();
-    }
+    Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
     void on_retire() override;
     Vector3 local_position{0, 0, 0};
@@ -208,7 +202,7 @@ public:
     bool is_child_of(const Transform* ancestor) const;
 
 protected:
-    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) { base_flags |= kBaseTransform; }
+    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
 };
 
@@ -231,15 +225,12 @@ public:
 
 class Behaviour : public Component {
 public:
-    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) {
-        base_flags |= kBaseBehaviour;
-        register_object();
-    }
+    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) { register_object(); }
     ~Behaviour() override { begin_destroy(); }
     bool enabled = true;
 
 protected:
-    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) { base_flags |= kBaseBehaviour; }
+    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
 };
 
 class Camera final : public Behaviour {
@@ -453,17 +444,27 @@ public:
     int32_t serialized_class_id = 0;
 };
 
+// Interned GameObject tag table (index 0 is always "Untagged").
+// Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;
+// lookup paths (CompareTag, TagHandle, FindGameObjectsWithTag) use non-inserting find_tag_id().
+uint16_t intern_tag(const std::string& tag);
+int32_t find_tag_id(const std::string& tag);
+const std::string& tag_from_id(uint16_t id);
+
 class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
     void on_retire() override;
     std::vector<Component*> components;  // components[0] is the Transform
-    bool active = true;
     int32_t layer = 0;
-    std::string tag = "Untagged";
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
+    uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
+    bool active = true;
+
+    const std::string& tag() const { return tag_from_id(tag_id); }
+    void set_tag(const std::string& t) { tag_id = intern_tag(t); }
 
     Transform* transform() const;
     void add_component(Component* c);
@@ -549,9 +550,23 @@ std::vector<T*> objects_of_class(ClassID id) {
     return out;
 }
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
+struct ObjectTableMemory {
+    HeapBytes slots;
+    HeapBytes live;
+    HeapBytes classes;
+    HeapBytes moved;
+    size_t moved_count = 0;
+    HeapBytes total() const {
+        HeapBytes h;
+        h.add(slots);
+        h.add(live);
+        h.add(classes);
+        h.add(moved);
+        return h;
+    }
+};
+ObjectTableMemory object_table_memory();
 HeapBytes object_table_bytes();
-// Heap bytes of a std::string's characters (none while they fit in the string itself).
-inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
 // Returns false without changing the object if another live object already owns instance_id.
@@ -561,8 +576,8 @@ bool set_instance_id(Object* o, int32_t instance_id);
 // zero and for pointers that are not live objects of ours.
 Object* object_from_ptr(intptr_t ptr);
 
-// Fast type-checked casts from Object* using ClassID / base_flags where specialized, falling back
-// to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
+// Fast type-checked casts from Object* using ClassID where specialized (zero bytes added to Object),
+// falling back to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
 template <class T>
 struct ObjectCastTraits {
     static T* cast(Object* o) { return dynamic_cast<T*>(o); }
@@ -586,21 +601,76 @@ struct ObjectCastTraits<Object> {
         }                                                                     \
     }
 
-#define RADICAL_OBJECT_CAST_BASE_FLAG(Type, Flag)                                        \
-    template <>                                                                          \
-    struct ObjectCastTraits<Type> {                                                      \
-        static Type* cast(Object* o) {                                                   \
-            return (o->base_flags & (Flag)) ? static_cast<Type*>(o) : nullptr;           \
-        }                                                                                \
-        static const Type* cast(const Object* o) {                                       \
-            return (o->base_flags & (Flag)) ? static_cast<const Type*>(o) : nullptr;     \
-        }                                                                                \
+#define RADICAL_OBJECT_CAST_PRED(Type, Pred)                                  \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return (Pred)(o->class_id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return (Pred)(o->class_id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
     }
 
-RADICAL_OBJECT_CAST_BASE_FLAG(Component, Object::kBaseComponent);
-RADICAL_OBJECT_CAST_BASE_FLAG(Transform, Object::kBaseTransform);
+inline bool class_is_component_base(ClassID id) {
+    switch (id) {
+        case ClassID::Object:
+        case ClassID::GameObject:
+        case ClassID::AnimationClip:
+        case ClassID::AudioClip:
+        case ClassID::AnimatorController:
+        case ClassID::MonoScript:
+        case ClassID::AnimatorOverrideController:
+        case ClassID::TextAsset:
+        case ClassID::Material:
+        case ClassID::Texture:
+        case ClassID::Texture2D:
+        case ClassID::Mesh:
+        case ClassID::Shader:
+        case ClassID::RenderTexture:
+        case ClassID::Sprite:
+        case ClassID::PhysicsMaterial2D:
+            return false;
+        default:
+            return true;
+    }
+}
+
+inline bool class_is_transform_base(ClassID id) {
+    return id == ClassID::Transform || id == ClassID::RectTransform;
+}
+
+inline bool class_is_behaviour_base(ClassID id) {
+    switch (id) {
+        case ClassID::Behaviour:
+        case ClassID::Camera:
+        case ClassID::AudioListener:
+        case ClassID::AudioSource:
+        case ClassID::Animator:
+        case ClassID::MonoBehaviour:
+        case ClassID::PlayableDirector:
+        case ClassID::Grid:
+        case ClassID::Tilemap:
+        case ClassID::Canvas:
+        case ClassID::CanvasGroup:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+        case ClassID::PlatformEffector2D:
+        case ClassID::BoxCollider:
+            return true;
+        default:
+            return false;
+    }
+}
+
+RADICAL_OBJECT_CAST_PRED(Component, class_is_component_base);
+RADICAL_OBJECT_CAST_PRED(Transform, class_is_transform_base);
 RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
-RADICAL_OBJECT_CAST_BASE_FLAG(Behaviour, Object::kBaseBehaviour);
+RADICAL_OBJECT_CAST_PRED(Behaviour, class_is_behaviour_base);
 RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
 RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
 RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);

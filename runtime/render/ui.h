@@ -104,28 +104,38 @@ public:
     ~CanvasRenderer() override;
     void on_retire() override;
 
+    struct SecondaryTexture {
+        std::string name;
+        Texture* texture = nullptr;
+    };
+    // Render payload allocated on demand when mesh, materials, textures, or clipping are set.
+    struct Data {
+        Rect clip_rect{0, 0, 0, 0};
+        Vector2 clipping_softness{0, 0};
+        Mesh* source_mesh = nullptr;  // last Mesh passed to SetMesh (for GetMesh)
+        CanvasMesh mesh_data;
+        std::vector<Material*> materials;
+        std::vector<Material*> pop_materials;
+        Texture* texture = nullptr;
+        Texture* alpha_texture = nullptr;
+        std::vector<SecondaryTexture> secondary_textures;
+    };
+
+    Color color{1, 1, 1, 1};
+    int32_t absolute_depth = -1;
+    int32_t relative_depth = -1;
     bool cull_transparent_mesh = true;
     bool cull = false;
     bool has_pop_instruction = false;
     bool has_rect_clipping = false;
     bool has_moved = false;
-    Color color{1, 1, 1, 1};
-    Rect clip_rect{0, 0, 0, 0};
-    Vector2 clipping_softness{0, 0};
-    int32_t absolute_depth = -1;
-    int32_t relative_depth = -1;
+    std::unique_ptr<Data> data_;
 
-    Mesh* source_mesh = nullptr;  // last Mesh passed to SetMesh (for GetMesh)
-    CanvasMesh mesh_data;
-    std::vector<Material*> materials;
-    std::vector<Material*> pop_materials;
-    Texture* texture = nullptr;
-    Texture* alpha_texture = nullptr;
-    struct SecondaryTexture {
-        std::string name;
-        Texture* texture = nullptr;
-    };
-    std::vector<SecondaryTexture> secondary_textures;
+    const Data* data() const { return data_.get(); }
+    Data& ensure_data() {
+        if (!data_) data_ = std::make_unique<Data>();
+        return *data_;
+    }
 
     void set_mesh(Mesh* m);
     void clear();

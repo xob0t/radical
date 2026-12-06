@@ -941,7 +941,8 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;
         case Kind::Material: {
             auto* r = static_cast<render::Renderer*>(o);
-            const render::PropValue* pv = r->has_property_block ? r->property_block.find(s.prop_id) : nullptr;
+            const render::PropertySheet* pb = r->property_block_if_any();
+            const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
             if (!pv)
                 if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
             if (pv) v[0] = pv->v[s.comp < 0 ? 0 : s.comp];
@@ -1051,17 +1052,17 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             if (cur[0] == v[0]) return false;
             auto* r = static_cast<render::Renderer*>(o);
             if (s.comp < 0) {
-                r->property_block.set_float(s.prop_id, v[0]);
+                r->edit_property_block().set_float(s.prop_id, v[0]);
             } else {
                 float vec[4] = {0, 0, 0, 0};
-                const render::PropValue* pv = r->has_property_block ? r->property_block.find(s.prop_id) : nullptr;
+                const render::PropertySheet* pb = r->property_block_if_any();
+                const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
                 if (!pv)
                     if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
                 if (pv) std::memcpy(vec, pv->v, sizeof vec);
                 vec[s.comp] = v[0];
-                r->property_block.set_vector(s.prop_id, vec);
+                r->edit_property_block().set_vector(s.prop_id, vec);
             }
-            r->has_property_block = true;
             return true;
         }
         case Kind::Sprite: {
@@ -1195,7 +1196,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, const B
             const uint32_t crc28 = b.attribute & 0x0fffffffu;
             const uint32_t top = b.attribute >> 28;
             int32_t id = -1;
-            for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_materials.size()) && id < 0; mi++) {
+            for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_material_count()) && id < 0; mi++) {
                 render::Material* m = r->active_material(mi);
                 if (!m) continue;
                 if (m->shader && m->shader->data)

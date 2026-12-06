@@ -1823,9 +1823,11 @@ bool active_in_hierarchy(const GameObject* go) {
 
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return out;
     for (Object* o : all_objects()) {
         auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && go->tag == tag && active_in_hierarchy(go)) out.push_back(go);
+        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
     }
     std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
     return out;
@@ -2164,7 +2166,6 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             retire_object(old);  // freed at the next safe point: callers may still hold `old`
         } else {
             rt->game_object = go;
-            rt->name = go->name;
             go->components.insert(go->components.begin(), rt);
         }
         return rt;
@@ -2467,7 +2468,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
-        dst_go->tag = src_go->tag;
+        dst_go->tag_id = src_go->tag_id;
         dst_go->active = src_go->active;
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
@@ -2613,7 +2614,6 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 }
             }
             if (klass && !dst_c->managed_class.load(std::memory_order_acquire)) dst_c->managed_class = klass;
-            dst_c->name = dst_go->name;
             dst_go->add_component(dst_c);
             clone_map[src_c] = dst_c;
         }
@@ -3720,6 +3720,12 @@ void engine_managed_init() {
     runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
+namespace {
+ProbeRunner g_probe_runner = nullptr;
+}  // namespace
+
+void set_probe_runner(ProbeRunner fn) { g_probe_runner = fn; }
+
 int run(const Options& options) {
     timing::init();
     // The per-frame record goes beside the icall report (stats.h).
@@ -3749,6 +3755,7 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 1;
     }
+    if (!options.probe.empty()) assets::set_keep_field_results(true);
     {
         assets::LoadedScene scene;
         bool loaded;
@@ -3776,7 +3783,13 @@ int run(const Options& options) {
     if (!options.probe.empty()) {
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
         icalls::set_phase("probe " + options.probe);
-        int rc = run_probes(options.probe);
+        int rc = 1;
+        if (g_probe_runner) {
+            rc = g_probe_runner(options.probe);
+        } else {
+            RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
+                   options.probe.c_str());
+        }
         icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;

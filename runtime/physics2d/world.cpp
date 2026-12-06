@@ -191,7 +191,7 @@ void read_settings_once() {
     ser::SerializedFile* ggm = assets::db().file("globalgamemanagers");
     if (!ggm) return;
     for (const ser::ObjectInfo& o : ggm->objects()) {
-        if (o.class_id != kPhysics2DSettingsClassId) continue;
+        if (ggm->object_class_id(o) != kPhysics2DSettingsClassId) continue;
         SettingsData d;
         if (!assets::db().load_into(ser::ObjectHandle{ggm, &o}, kSettingsTable, &d)) {
             RWARN("physics2d", "Physics2DSettings did not load; Unity's defaults are used");
@@ -278,7 +278,6 @@ void Rigidbody2D::on_retire() {
 }
 
 Collider2D::Collider2D(ClassID shape) : Behaviour(shape, DeferRegister{}) {
-    base_flags |= kBaseCollider2D;
     registry_add(g_colliders, this);
     g_pending.insert(this);
     register_object();

@@ -1,7 +1,14 @@
 #include "serialize/io.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "core/log.h"
+#include "serialize/pooled_fs.h"
 
 namespace radical::serialize {
 
@@ -52,9 +59,87 @@ std::unique_ptr<IFile> StdFileSystem::open(const std::string& path) {
 }
 
 #ifndef __vita__
-IFileSystem& default_file_system() {
-    static StdFileSystem fs;
+namespace {
+
+// stdio files behind small-integer descriptors, for the pool (RADICAL_IO_FD_CAP): the loader's reads take the path
+// they take on the Vita, so a game's reopens can be counted on PC.
+class StdioDescriptors {
+public:
+    static constexpr int kNotFound = -ENOENT;
+    static constexpr int kTooMany = -EMFILE;
+
+    int open(const std::string& path) {
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return errno == EMFILE || errno == ENFILE ? kTooMany : kNotFound;
+        std::lock_guard<std::mutex> lk(m_);
+        for (size_t i = 0; i < files_.size(); i++)
+            if (!files_[i]->f) {
+                files_[i]->f = f;
+                return int(i);
+            }
+        files_.push_back(std::make_unique<Entry>());
+        files_.back()->f = f;
+        return int(files_.size() - 1);
+    }
+    void close(int fd) {
+        Entry* e = entry(fd);
+        std::lock_guard<std::mutex> lk(e->io);
+        std::fclose(e->f);
+        std::lock_guard<std::mutex> lk2(m_);
+        e->f = nullptr;
+    }
+    int64_t size(int fd) {
+        Entry* e = entry(fd);
+        std::lock_guard<std::mutex> lk(e->io);
+        if (!StdFile::seek_file(e->f, 0, SEEK_END)) return -1;
+        return StdFile::tell_file(e->f);
+    }
+    int64_t pread(int fd, void* dst, size_t len, uint64_t offset) {
+        Entry* e = entry(fd);
+        std::lock_guard<std::mutex> lk(e->io);
+        if (!StdFile::seek_file(e->f, offset, SEEK_SET)) return -1;
+        size_t n = std::fread(dst, 1, len, e->f);
+        return n ? int64_t(n) : -1;
+    }
+
+private:
+    struct Entry {
+        std::FILE* f = nullptr;
+        std::mutex io;  // a seek and its read
+    };
+    Entry* entry(int fd) {
+        std::lock_guard<std::mutex> lk(m_);
+        return files_[size_t(fd)].get();
+    }
+    std::mutex m_;
+    std::vector<std::unique_ptr<Entry>> files_;  // stable addresses
+};
+
+IFileSystem* make_default_file_system() {
+    const size_t cap = env_count("RADICAL_IO_FD_CAP");
+    if (!cap) return new StdFileSystem;
+    static StdioDescriptors d;
+    DescriptorOps ops;
+    ops.open = [](const std::string& p) { return d.open(p); };
+    ops.close = [](int fd) { d.close(fd); };
+    ops.size = [](int fd) { return d.size(fd); };
+    ops.pread = [](int fd, void* dst, size_t len, uint64_t off) { return d.pread(fd, dst, len, off); };
+    ops.not_found = StdioDescriptors::kNotFound;
+    ops.too_many = StdioDescriptors::kTooMany;
+    const size_t limit = env_count("RADICAL_IO_FD_LIMIT");
+    auto* fs = new PooledFileSystem(cap, limit, std::move(ops));
+    set_pooled_file_system(fs);
+    if (limit) RLOG("io", "the loader's files share %zu descriptors (RADICAL_IO_FD_CAP), opens fail past %zu "
+                    "(RADICAL_IO_FD_LIMIT)", cap, limit);
+    else RLOG("io", "the loader's files share %zu descriptors (RADICAL_IO_FD_CAP)", cap);
     return fs;
+}
+
+}  // namespace
+
+IFileSystem& default_file_system() {
+    static IFileSystem* const fs = make_default_file_system();
+    return *fs;
 }
 #endif
 

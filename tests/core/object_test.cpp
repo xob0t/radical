@@ -523,6 +523,101 @@ int main() {
                "acquire_animation_curve() keeps a destroyed curve alive for its holder");
     }
 
+    // 11. Paged persistent & recycled instance ID tables: O(1) lookup, empty page reclamation, sparse fallback.
+    {
+        const ObjectTableMemory before = object_table_memory();
+        const int kCount = 2048;
+        std::vector<std::unique_ptr<Placeholder>> objs;
+        objs.reserve(kCount);
+        bool all_ok = true;
+        for (int i = 0; i < kCount; i++) {
+            auto p = std::make_unique<Placeholder>();
+            const int32_t pid = (i + 1) * 2;
+            if (!set_instance_id(p.get(), pid) || find_object(pid) != p.get()) all_ok = false;
+            objs.push_back(std::move(p));
+        }
+        expect(all_ok, "paged persistent IDs set and resolve for 2048 objects");
+        // Sparse ID far beyond active pages falls back to g_moved cleanly without giant allocations.
+        auto sparse = std::make_unique<Placeholder>();
+        const int32_t sparse_id = 200000000;
+        expect(set_instance_id(sparse.get(), sparse_id) && find_object(sparse_id) == sparse.get(),
+               "sparse positive even ID falls back to overflow map");
+        const ObjectTableMemory mid = object_table_memory();
+        expect(mid.moved.requested < 64 * 1024, "2048 paged persistent IDs + 1 sparse ID stay under 64 KiB");
+        sparse.reset();
+        objs.clear();
+        const ObjectTableMemory after = object_table_memory();
+        expect(find_object(2) == nullptr && find_object(sparse_id) == nullptr,
+               "destroyed persistent and sparse objects no longer resolve");
+        expect(after.moved_count == before.moved_count && after.moved.requested <= before.moved.requested + 256,
+               "empty persistent ID pages are reclaimed when their objects are destroyed");
+
+        // Regression: after unloading a large (>65k) scene while a low anchor stays live, subsequent
+        // monotonically growing persistent IDs must still land in paged storage rather than g_moved.
+        auto anchor = std::make_unique<Placeholder>();
+        expect(set_instance_id(anchor.get(), 2), "anchor object gets persistent id 2");
+        {
+            const int kSceneCount = 70000;
+            std::vector<std::unique_ptr<Placeholder>> scene;
+            scene.reserve(kSceneCount);
+            for (int i = 0; i < kSceneCount; i++) {
+                auto p = std::make_unique<Placeholder>();
+                set_instance_id(p.get(), (i + 2) * 2);
+                scene.push_back(std::move(p));
+            }
+        }
+        const ObjectTableMemory after_unload = object_table_memory();
+        const int kNextCount = 2000;
+        std::vector<std::unique_ptr<Placeholder>> next_scene;
+        next_scene.reserve(kNextCount);
+        bool next_ok = true;
+        for (int i = 0; i < kNextCount; i++) {
+            auto p = std::make_unique<Placeholder>();
+            const int32_t pid = (70002 + i) * 2;
+            if (!set_instance_id(p.get(), pid) || find_object(pid) != p.get()) next_ok = false;
+            next_scene.push_back(std::move(p));
+        }
+        const ObjectTableMemory after_next = object_table_memory();
+        expect(next_ok, "2000 post-unload persistent IDs set and resolve");
+        expect(after_next.moved.blocks <= after_unload.moved.blocks + 16,
+               "post-unload persistent IDs stay in paged tables instead of spilling 2000 entries into g_moved");
+        next_scene.clear();
+        anchor.reset();
+    }
+
+    // 12. Compact Object layout, Component::effective_name() delegation, and GameObject tag interning.
+    {
+        expect(sizeof(Object) <= 88, "Object stays compact (<= 88 bytes)");
+        auto go = std::make_unique<GameObject>();
+        go->name = "Hero";
+        auto tr = std::make_unique<Transform>();
+        go->add_component(tr.get());
+        expect(tr->name.empty() && tr->effective_name() == "Hero",
+               "Component::effective_name() delegates to GameObject::name without copying");
+        tr->set_effective_name("HeroRenamed");
+        expect(go->name == "HeroRenamed" && tr->effective_name() == "HeroRenamed" && tr->name.empty(),
+               "Component::set_effective_name() updates GameObject::name");
+        expect(go->tag_id == 0 && go->tag() == "Untagged", "default GameObject tag is interned Untagged (id 0)");
+        go->set_tag("Player");
+        const uint16_t player_id = go->tag_id;
+        auto go2 = std::make_unique<GameObject>();
+        go2->name = "Hero2";
+        go2->set_tag("Player");
+        expect(player_id != 0 && go2->tag_id == player_id && go->tag() == "Player",
+               "identical GameObject tags share a single interned tag_id");
+        // Tag reference stability across growth (deque storage) and non-inserting lookup semantics.
+        const std::string& stable_ref = go->tag();
+        const std::string* stable_ptr = &stable_ref;
+        expect(find_tag_id("") == -1 && find_tag_id("UndefinedTagNeverSet") == -1 && find_tag_id("Untagged") == 0,
+               "find_tag_id() returns -1 for empty/unknown tags and 0 for Untagged without inserting");
+        expect(find_tag_id("UndefinedTagNeverSet") == -1,
+               "repeated find_tag_id() on unknown tag still returns -1 (not inserted)");
+        expect(find_tag_id("Player") == int32_t(player_id), "find_tag_id() finds an interned tag");
+        for (int i = 0; i < 200; i++) intern_tag("DynamicTag_" + std::to_string(i));
+        expect(&go->tag() == stable_ptr && stable_ref == "Player",
+               "GameObject::tag() reference stays valid after interning 200+ additional tags");
+    }
+
     // 18. object_cast<T> / fast_object_cast<T> match RTTI across leaf and base classes.
     {
         auto* go = new GameObject();
@@ -561,7 +656,7 @@ int main() {
                "object_cast handles direct Behaviour(AudioListener)");
         expect(object_cast<Component>(p(ph)) == ph && object_cast<Placeholder>(p(ph)) == ph &&
                    object_cast<Behaviour>(p(ph)) == nullptr,
-               "object_cast handles Placeholder via Component flag and RTTI fallback");
+               "object_cast handles Placeholder via Component predicate and RTTI fallback");
 
         delete ph;
         delete al;
