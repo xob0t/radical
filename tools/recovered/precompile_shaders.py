@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -51,25 +52,25 @@ SHADER_SOURCE_FILES = (
 )
 
 
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
 def shader_sources_digest(repo=REPO):
-    """SHA-256 over Radical's shader-pipeline sources; ties a pre-compiled GXP pack to the engine sources."""
+    """SHA-256 over Radical's shader-pipeline sources; ties a pre-compiled GXP pack to the engine sources.
+    Format matches CMakeLists.txt (RADICAL_SHADER_SOURCES_DIGEST): SHA-256 of `<rel>\\n<file_sha256>\\n` lines."""
     root = Path(repo)
     h = hashlib.sha256()
     for rel in SHADER_SOURCE_FILES:
         p = root / rel
         if not p.is_file():
             raise PrecompileError(f"missing Radical shader source {rel} in {root}")
-        h.update(rel.encode("utf-8") + b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
+        fsha = hashlib.sha256(p.read_bytes()).hexdigest()
+        h.update(f"{rel}\n{fsha}\n".encode("utf-8"))
     return h.hexdigest()
 
 
-def check_radical_exe_fresh(radical_exe, repo=REPO):
-    """Refuses a PC radical.exe older than any Radical shader source file so --export-cg-jobs cannot emit a stale list."""
-    exe = Path(radical_exe)
+def _check_radical_exe_mtime(exe, root):
     exe_mtime = exe.stat().st_mtime
-    root = Path(repo)
     newest_rel, newest_mtime = None, 0.0
     for rel in SHADER_SOURCE_FILES:
         p = root / rel
@@ -82,6 +83,35 @@ def check_radical_exe_fresh(radical_exe, repo=REPO):
         raise PrecompileError(
             f"{exe} is older than {newest_rel}; rebuild PC radical.exe before pre-compiling shaders"
         )
+
+
+def check_radical_exe_fresh(radical_exe, repo=REPO):
+    """Verifies PC radical.exe was built from Radical's current shader sources via its stamped
+    `--shader-sources-digest` (falling back to source mtimes only for older binaries without the flag)."""
+    exe = Path(radical_exe)
+    root = Path(repo)
+    want = shader_sources_digest(root)
+    try:
+        r = subprocess.run([str(exe), "--shader-sources-digest"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise PrecompileError(f"failed to query {exe} --shader-sources-digest: {e}")
+    if r.returncode == 0:
+        got = r.stdout.strip()
+        if not SHA256_HEX.match(got):
+            raise PrecompileError(f"{exe} --shader-sources-digest returned unexpected output: {got!r}")
+        if got != want:
+            raise PrecompileError(
+                f"{exe} was built with different Radical shader sources ({got[:12]} != {want[:12]}); "
+                "rebuild PC radical.exe before pre-compiling shaders"
+            )
+        return
+    if r.returncode == 2:
+        # Older radical.exe without --shader-sources-digest: fall back to source mtimes.
+        _check_radical_exe_mtime(exe, root)
+        return
+    raise PrecompileError(
+        f"{exe} --shader-sources-digest failed (exit {r.returncode}): {r.stderr.strip() or r.stdout.strip()}"
+    )
 
 
 class PrecompileError(Exception):
@@ -196,6 +226,25 @@ def encode_cache_pack(entries):
     return bytes(out)
 
 
+def parse_cache_pack_keys(blob):
+    """Reads an RGXP v1 pack header + key table and returns the set of 64-bit cache keys."""
+    if len(blob) < 12 or blob[:4] != RGXP_MAGIC:
+        raise PrecompileError("invalid RGXP magic")
+    ver, count = struct.unpack_from("<II", blob, 4)
+    if ver != RGXP_VERSION:
+        raise PrecompileError(f"unsupported RGXP version {ver}")
+    table_end = 12 + count * 16
+    if len(blob) < table_end:
+        raise PrecompileError("truncated RGXP index table")
+    keys = set()
+    for i in range(count):
+        key, off, size = struct.unpack_from("<QII", blob, 12 + i * 16)
+        if off < table_end or off + size > len(blob):
+            raise PrecompileError(f"RGXP entry {i} ({key:016x}) out of bounds")
+        keys.add(key)
+    return keys
+
+
 def find_bash():
     """Finds bash on PATH or standard Git for Windows locations."""
     found = shutil.which("bash")
@@ -258,6 +307,41 @@ def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, c
     if not bin_path.is_file():
         raise PrecompileError(f"--export-cg-jobs wrote no {bin_path}")
     return bin_path, out_dir / "cg-jobs.tsv"
+
+
+def export_job_keys(radical_exe, game_dir, schemas_dir, cg_programs=None, check_freshness=True):
+    """Runs --export-cg-jobs into a temp folder and returns (jobs_sha256, jobs)."""
+    with tempfile.TemporaryDirectory(prefix="radical-export-keys-") as tmp:
+        bin_path, _ = export_jobs(
+            radical_exe, game_dir, schemas_dir, tmp, cg_programs=cg_programs, check_freshness=check_freshness
+        )
+        blob = bin_path.read_bytes()
+    return hashlib.sha256(blob).hexdigest(), parse_cg_jobs(blob)
+
+
+def verify_keys_cover_game(have_keys, game_dir, schemas_dir=None, cg_programs=None, radical_exe=None,
+                           check_freshness=True):
+    """Exports the game's Vita Cg jobs on PC (no Vita device needed) and returns (jobs_sha256, jobs, missing_jobs)."""
+    exe = Path(radical_exe) if radical_exe else default_radical_exe()
+    if not exe or not exe.is_file():
+        raise PrecompileError("radical.exe not found (build PC host first or pass --radical-exe)")
+    schemas = Path(schemas_dir) if schemas_dir else default_schemas_dir()
+    if not schemas or not schemas.is_dir():
+        raise PrecompileError("type-tree schemas folder not found (pass --schemas)")
+    jobs_sha, jobs = export_job_keys(exe, game_dir, schemas, cg_programs=cg_programs, check_freshness=check_freshness)
+    have = set(have_keys)
+    missing = [j for j in jobs if j["key"] not in have]
+    return jobs_sha, jobs, missing
+
+
+def format_missing_keys(missing, total, limit=5):
+    """Formats a concise human-readable summary of missing exported shader keys."""
+    sample = ", ".join(
+        f"{j['key']:016x} ({j['label'].decode('utf-8', 'replace')})" for j in missing[:limit]
+    )
+    if len(missing) > limit:
+        sample += f", +{len(missing) - limit} more"
+    return f"missing {len(missing)}/{total} exported shader key(s) [{sample}]; re-run precompile_shaders.py"
 
 
 def select_missing_jobs(jobs, cache_dir):

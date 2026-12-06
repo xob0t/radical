@@ -198,15 +198,29 @@ bool ByteReader::cstr(std::string& out) {
     return true;
 }
 
-bool ByteReader::aligned_string(std::string& out) {
-    out.clear();
-    int32_t len = i32();
+bool ByteReader::aligned_string_view(const char*& data, uint32_t& len) {
+    data = nullptr;
+    len = 0;
+    int32_t n = i32();
     if (!ok()) return false;
-    if (len < 0 || static_cast<size_t>(len) > remaining()) { failed_ = true; return false; }
-    out.assign(reinterpret_cast<const char*>(data_ + pos_), static_cast<size_t>(len));
-    pos_ += static_cast<size_t>(len);
+    if (n < 0 || static_cast<size_t>(n) > remaining()) {
+        failed_ = true;
+        return false;
+    }
+    data = reinterpret_cast<const char*>(data_ + pos_);
+    len = static_cast<uint32_t>(n);
+    pos_ += static_cast<size_t>(n);
     align(4);
     return ok();
+}
+
+bool ByteReader::aligned_string(std::string& out) {
+    out.clear();
+    const char* data = nullptr;
+    uint32_t len = 0;
+    if (!aligned_string_view(data, len)) return false;
+    out.assign(data, len);
+    return true;
 }
 
 std::string join_path(const std::string& dir, const std::string& rel) {

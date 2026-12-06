@@ -59,7 +59,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::BC4: return DXGI_FORMAT_BC4_UNORM;
         case Format::BC5: return DXGI_FORMAT_BC5_UNORM;
         case Format::BC7: return DXGI_FORMAT_BC7_UNORM;
-        case Format::RGBA4: case Format::Unknown: break;  // RGBA4: sceGxm only
+        case Format::RGBA4: case Format::RGBX8: case Format::Unknown: break;  // RGBA4, RGBX8: sceGxm only
     }
     return DXGI_FORMAT_UNKNOWN;
 }
@@ -317,6 +317,7 @@ public:
     bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
     // D3D11 makes a block-compressed texture only of whole 4x4 blocks at its top level.
     bool texture_supported(const TextureDesc& d) const override {
+        if (dxgi_format(d.format) == DXGI_FORMAT_UNKNOWN) return false;
         return !is_block(d.format) || d.render_target || (d.width % 4 == 0 && d.height % 4 == 0);
     }
     void copy_texture(Texture* src, Texture* dst) override;
@@ -748,7 +749,7 @@ bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
 
 bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size || offset >= b->size || size > b->size - offset) return false;
+    if (!db || !db->buf || !data || !size || offset >= b->size || size > b->size - offset) return false;
     // A dynamic buffer streamed from offset 0 gets a fresh copy (earlier draws keep theirs).
     D3D11_MAP mode = b->usage == BufferUsage::Dynamic && offset == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
     D3D11_MAPPED_SUBRESOURCE m;

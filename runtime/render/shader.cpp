@@ -15,6 +15,7 @@
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "serialize/bundle.h"
+#include "serialize/program.h"
 #include "serialize/value.h"
 
 namespace radical::render {
@@ -729,14 +730,650 @@ const SubShader* ShaderData::active() const {
     return nullptr;
 }
 
+namespace {
+
+namespace ser = serialize;
+
+// Direct FieldTable deserialization for Unity 2019.3+/2021+/Unity 6 Shader assets (class 48).
+// Avoids building a serialize::Value DOM tree and reads only the D3D11 platform's compressedBlob slices.
+
+struct FloatValRaw {
+    float val = 0.0f;
+    std::string name;
+};
+const ser::Field kFloatValFields[] = {
+    RADICAL_SER_FIELD_OPT(FloatValRaw, "val", F32, val),
+    RADICAL_SER_FIELD_OPT(FloatValRaw, "name", String, name),
+};
+const ser::FieldTable kFloatValTable = {"SerializedShaderFloatValue", kFloatValFields, 2};
+
+struct StencilOpRaw {
+    FloatValRaw pass, fail, zfail, comp;
+};
+const ser::Field kStencilOpFields[] = {
+    RADICAL_SER_STRUCT_OPT(StencilOpRaw, "pass", pass, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(StencilOpRaw, "fail", fail, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(StencilOpRaw, "zFail", zfail, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(StencilOpRaw, "comp", comp, &kFloatValTable),
+};
+const ser::FieldTable kStencilOpTable = {"SerializedStencilOp", kStencilOpFields, 4};
+
+struct TagPairRaw {
+    std::string first, second;
+};
+const ser::Field kTagPairFields[] = {
+    RADICAL_SER_FIELD(TagPairRaw, "first", String, first),
+    RADICAL_SER_FIELD(TagPairRaw, "second", String, second),
+};
+const ser::FieldTable kTagPairTable = {"TagPair", kTagPairFields, 2};
+const ser::ArrayOps kTagPairVecOps = {&kTagPairTable, ser::vec_resize<std::vector<TagPairRaw>>,
+                                      ser::vec_at<std::vector<TagPairRaw>>};
+
+struct NameIdxRaw {
+    std::string first;
+    int32_t second = 0;
+};
+const ser::Field kNameIdxFields[] = {
+    RADICAL_SER_FIELD(NameIdxRaw, "first", String, first),
+    RADICAL_SER_FIELD(NameIdxRaw, "second", I32, second),
+};
+const ser::FieldTable kNameIdxTable = {"NameIdxPair", kNameIdxFields, 2};
+const ser::ArrayOps kNameIdxVecOps = {&kNameIdxTable, ser::vec_resize<std::vector<NameIdxRaw>>,
+                                      ser::vec_at<std::vector<NameIdxRaw>>};
+
+struct PropRaw {
+    std::string name;
+    int32_t type = 0;
+    uint32_t flags = 0;
+    float def0 = 0.0f, def1 = 0.0f, def2 = 0.0f, def3 = 0.0f;
+    std::string def_tex_name;
+    int32_t def_tex_dim = 2;
+};
+const ser::Field kPropFields[] = {
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_Name", String, name),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_Type", I32, type),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_Flags", U32, flags),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefValue[0]", F32, def0),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefValue[1]", F32, def1),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefValue[2]", F32, def2),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefValue[3]", F32, def3),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefTexture.m_DefaultName", String, def_tex_name),
+    RADICAL_SER_FIELD_OPT(PropRaw, "m_DefTexture.m_TexDim", I32, def_tex_dim),
+};
+const ser::FieldTable kPropTable = {"SerializedProperty", kPropFields, sizeof kPropFields / sizeof kPropFields[0]};
+const ser::ArrayOps kPropVecOps = {&kPropTable, ser::vec_resize<std::vector<PropRaw>>,
+                                   ser::vec_at<std::vector<PropRaw>>};
+
+const ser::Field kStringElemField[] = {{"", ser::FieldKind::String, 0}};
+const ser::FieldTable kStringElemTable = {"StringElem", kStringElemField, 1};
+const ser::ArrayOps kStringVecOps = {&kStringElemTable, ser::vec_resize<std::vector<std::string>>,
+                                     ser::vec_at<std::vector<std::string>>};
+
+const ser::Field kU16ElemField[] = {{"", ser::FieldKind::U16, 0}};
+const ser::FieldTable kU16ElemTable = {"U16Elem", kU16ElemField, 1};
+const ser::ArrayOps kU16VecOps = {&kU16ElemTable, ser::vec_resize<std::vector<uint16_t>>,
+                                  ser::vec_at<std::vector<uint16_t>>};
+
+const ser::Field kU32ElemField[] = {{"", ser::FieldKind::U32, 0}};
+const ser::FieldTable kU32ElemTable = {"U32Elem", kU32ElemField, 1};
+const ser::ArrayOps kU32VecOps = {&kU32ElemTable, ser::vec_resize<std::vector<uint32_t>>,
+                                  ser::vec_at<std::vector<uint32_t>>};
+
+const ser::Field kU32VecElemField[] = {{"", ser::FieldKind::Array, 0, nullptr, &kU32VecOps}};
+const ser::FieldTable kU32VecElemTable = {"U32VecElem", kU32VecElemField, 1};
+const ser::ArrayOps kU32VecVecOps = {&kU32VecElemTable, ser::vec_resize<std::vector<std::vector<uint32_t>>>,
+                                     ser::vec_at<std::vector<std::vector<uint32_t>>>};
+
+const ser::Field kI32ElemField[] = {{"", ser::FieldKind::I32, 0}};
+const ser::FieldTable kI32ElemTable = {"I32Elem", kI32ElemField, 1};
+const ser::ArrayOps kI32VecOps = {&kI32ElemTable, ser::vec_resize<std::vector<int32_t>>,
+                                  ser::vec_at<std::vector<int32_t>>};
+
+const ser::Field kI32VecElemField[] = {{"", ser::FieldKind::Array, 0, nullptr, &kI32VecOps}};
+const ser::FieldTable kI32VecElemTable = {"I32VecElem", kI32VecElemField, 1};
+const ser::ArrayOps kI32VecVecOps = {&kI32VecElemTable, ser::vec_resize<std::vector<std::vector<int32_t>>>,
+                                     ser::vec_at<std::vector<std::vector<int32_t>>>};
+
+struct MatParamRaw {
+    int32_t name_index = -1, index = 0, array_size = 0, type = 0, row_count = 4;
+};
+const ser::Field kMatParamFields[] = {
+    RADICAL_SER_FIELD_OPT(MatParamRaw, "m_NameIndex", I32, name_index),
+    RADICAL_SER_FIELD_OPT(MatParamRaw, "m_Index", I32, index),
+    RADICAL_SER_FIELD_OPT(MatParamRaw, "m_ArraySize", I32, array_size),
+    RADICAL_SER_FIELD_OPT(MatParamRaw, "m_Type", I32, type),
+    RADICAL_SER_FIELD_OPT(MatParamRaw, "m_RowCount", I32, row_count),
+};
+const ser::FieldTable kMatParamTable = {"MatrixParameter", kMatParamFields, 5};
+const ser::ArrayOps kMatParamVecOps = {&kMatParamTable, ser::vec_resize<std::vector<MatParamRaw>>,
+                                       ser::vec_at<std::vector<MatParamRaw>>};
+
+struct VecParamRaw {
+    int32_t name_index = -1, index = 0, array_size = 0, type = 0, dim = 4;
+};
+const ser::Field kVecParamFields[] = {
+    RADICAL_SER_FIELD_OPT(VecParamRaw, "m_NameIndex", I32, name_index),
+    RADICAL_SER_FIELD_OPT(VecParamRaw, "m_Index", I32, index),
+    RADICAL_SER_FIELD_OPT(VecParamRaw, "m_ArraySize", I32, array_size),
+    RADICAL_SER_FIELD_OPT(VecParamRaw, "m_Type", I32, type),
+    RADICAL_SER_FIELD_OPT(VecParamRaw, "m_Dim", I32, dim),
+};
+const ser::FieldTable kVecParamTable = {"VectorParameter", kVecParamFields, 5};
+const ser::ArrayOps kVecParamVecOps = {&kVecParamTable, ser::vec_resize<std::vector<VecParamRaw>>,
+                                       ser::vec_at<std::vector<VecParamRaw>>};
+
+struct CBRaw {
+    int32_t name_index = -1, size = 0;
+    std::vector<MatParamRaw> matrix_params;
+    std::vector<VecParamRaw> vector_params;
+};
+const ser::Field kCBFields[] = {
+    RADICAL_SER_FIELD_OPT(CBRaw, "m_NameIndex", I32, name_index),
+    RADICAL_SER_ARRAY_OPT(CBRaw, "m_MatrixParams", matrix_params, &kMatParamVecOps),
+    RADICAL_SER_ARRAY_OPT(CBRaw, "m_VectorParams", vector_params, &kVecParamVecOps),
+    RADICAL_SER_FIELD_OPT(CBRaw, "m_Size", I32, size),
+};
+const ser::FieldTable kCBTable = {"ConstantBuffer", kCBFields, 4};
+const ser::ArrayOps kCBVecOps = {&kCBTable, ser::vec_resize<std::vector<CBRaw>>, ser::vec_at<std::vector<CBRaw>>};
+
+struct CBBindRaw {
+    int32_t name_index = -1, index = 0;
+};
+const ser::Field kCBBindFields[] = {
+    RADICAL_SER_FIELD_OPT(CBBindRaw, "m_NameIndex", I32, name_index),
+    RADICAL_SER_FIELD_OPT(CBBindRaw, "m_Index", I32, index),
+};
+const ser::FieldTable kCBBindTable = {"BufferBinding", kCBBindFields, 2};
+const ser::ArrayOps kCBBindVecOps = {&kCBBindTable, ser::vec_resize<std::vector<CBBindRaw>>,
+                                     ser::vec_at<std::vector<CBBindRaw>>};
+
+struct TexParamRaw {
+    int32_t name_index = -1, index = 0, sampler_index = -1, dim = 2;
+};
+const ser::Field kTexParamFields[] = {
+    RADICAL_SER_FIELD_OPT(TexParamRaw, "m_NameIndex", I32, name_index),
+    RADICAL_SER_FIELD_OPT(TexParamRaw, "m_Index", I32, index),
+    RADICAL_SER_FIELD_OPT(TexParamRaw, "m_SamplerIndex", I32, sampler_index),
+    RADICAL_SER_FIELD_OPT(TexParamRaw, "m_Dim", I32, dim),
+};
+const ser::FieldTable kTexParamTable = {"TextureParameter", kTexParamFields, 4};
+const ser::ArrayOps kTexParamVecOps = {&kTexParamTable, ser::vec_resize<std::vector<TexParamRaw>>,
+                                       ser::vec_at<std::vector<TexParamRaw>>};
+
+struct SamplerRaw {
+    uint32_t sampler = 0;
+    int32_t bind_point = 0;
+};
+const ser::Field kSamplerFields[] = {
+    RADICAL_SER_FIELD_OPT(SamplerRaw, "sampler", U32, sampler),
+    RADICAL_SER_FIELD_OPT(SamplerRaw, "bindPoint", I32, bind_point),
+};
+const ser::FieldTable kSamplerTable = {"SamplerParameter", kSamplerFields, 2};
+const ser::ArrayOps kSamplerVecOps = {&kSamplerTable, ser::vec_resize<std::vector<SamplerRaw>>,
+                                      ser::vec_at<std::vector<SamplerRaw>>};
+
+struct CommonParamsRaw {
+    std::vector<CBRaw> cbs;
+    std::vector<CBBindRaw> cb_bindings;
+    std::vector<TexParamRaw> tex_params;
+    std::vector<SamplerRaw> samplers;
+};
+const ser::Field kCommonParamsFields[] = {
+    RADICAL_SER_ARRAY_OPT(CommonParamsRaw, "m_ConstantBuffers", cbs, &kCBVecOps),
+    RADICAL_SER_ARRAY_OPT(CommonParamsRaw, "m_ConstantBufferBindings", cb_bindings, &kCBBindVecOps),
+    RADICAL_SER_ARRAY_OPT(CommonParamsRaw, "m_TextureParams", tex_params, &kTexParamVecOps),
+    RADICAL_SER_ARRAY_OPT(CommonParamsRaw, "m_Samplers", samplers, &kSamplerVecOps),
+};
+const ser::FieldTable kCommonParamsTable = {"SerializedProgramParameters", kCommonParamsFields, 4};
+
+struct SubProgRaw {
+    int32_t blob_index = -1;
+    std::vector<uint16_t> keyword_indices;
+    int32_t gpu_program_type = 0;
+};
+const ser::Field kSubProgFields[] = {
+    RADICAL_SER_FIELD_OPT(SubProgRaw, "m_BlobIndex", I32, blob_index),
+    RADICAL_SER_ARRAY_OPT(SubProgRaw, "m_KeywordIndices", keyword_indices, &kU16VecOps),
+    RADICAL_SER_FIELD_OPT(SubProgRaw, "m_GpuProgramType", I32, gpu_program_type),
+};
+const ser::FieldTable kSubProgTable = {"SerializedPlayerSubProgram", kSubProgFields, 3};
+const ser::ArrayOps kSubProgVecOps = {&kSubProgTable, ser::vec_resize<std::vector<SubProgRaw>>,
+                                      ser::vec_at<std::vector<SubProgRaw>>};
+const ser::Field kSubProgVecElemField[] = {{"", ser::FieldKind::Array, 0, nullptr, &kSubProgVecOps}};
+const ser::FieldTable kSubProgVecElemTable = {"SubProgVecElem", kSubProgVecElemField, 1};
+const ser::ArrayOps kSubProgVecVecOps = {&kSubProgVecElemTable,
+                                         ser::vec_resize<std::vector<std::vector<SubProgRaw>>>,
+                                         ser::vec_at<std::vector<std::vector<SubProgRaw>>>};
+
+struct StageRaw {
+    std::vector<std::vector<SubProgRaw>> player_subprograms;
+    std::vector<std::vector<int32_t>> param_blob_indices;
+    CommonParamsRaw common;
+};
+const ser::Field kStageFields[] = {
+    RADICAL_SER_ARRAY_OPT(StageRaw, "m_PlayerSubPrograms", player_subprograms, &kSubProgVecVecOps),
+    RADICAL_SER_ARRAY_OPT(StageRaw, "m_ParameterBlobIndices", param_blob_indices, &kI32VecVecOps),
+    RADICAL_SER_STRUCT_OPT(StageRaw, "m_CommonParameters", common, &kCommonParamsTable),
+};
+const ser::FieldTable kStageTable = {"SerializedProgram", kStageFields, 3};
+
+struct PassStateRaw {
+    std::string name;
+    std::vector<TagPairRaw> tags;
+    FloatValRaw src, dst, src_alpha, dst_alpha, op, op_alpha, col_mask;
+    FloatValRaw ztest, zwrite, cull, zclip, offset_factor, offset_units;
+    StencilOpRaw stencil_op, stencil_op_front, stencil_op_back;
+    FloatValRaw stencil_ref;
+    FloatValRaw stencil_read_mask{255.0f, {}};
+    FloatValRaw stencil_write_mask{255.0f, {}};
+};
+const ser::Field kPassStateFields[] = {
+    RADICAL_SER_FIELD_OPT(PassStateRaw, "m_Name", String, name),
+    RADICAL_SER_ARRAY_OPT(PassStateRaw, "m_Tags.tags", tags, &kTagPairVecOps),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.srcBlend", src, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.destBlend", dst, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.srcBlendAlpha", src_alpha, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.destBlendAlpha", dst_alpha, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.blendOp", op, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.blendOpAlpha", op_alpha, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "rtBlend0.colMask", col_mask, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "zTest", ztest, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "zWrite", zwrite, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "culling", cull, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "zClip", zclip, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "offsetFactor", offset_factor, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "offsetUnits", offset_units, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilOp", stencil_op, &kStencilOpTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilOpFront", stencil_op_front, &kStencilOpTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilOpBack", stencil_op_back, &kStencilOpTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilRef", stencil_ref, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilReadMask", stencil_read_mask, &kFloatValTable),
+    RADICAL_SER_STRUCT_OPT(PassStateRaw, "stencilWriteMask", stencil_write_mask, &kFloatValTable),
+};
+const ser::FieldTable kPassStateTable = {"SerializedShaderState", kPassStateFields,
+                                         sizeof kPassStateFields / sizeof kPassStateFields[0]};
+
+struct PassRaw {
+    std::vector<NameIdxRaw> name_indices;
+    int32_t type = 0;
+    PassStateRaw state;
+    StageRaw prog_vertex, prog_fragment;
+    std::string use_name, texture_name;
+};
+const ser::Field kPassFields[] = {
+    RADICAL_SER_ARRAY_OPT(PassRaw, "m_NameIndices", name_indices, &kNameIdxVecOps),
+    RADICAL_SER_FIELD_OPT(PassRaw, "m_Type", I32, type),
+    RADICAL_SER_STRUCT_OPT(PassRaw, "m_State", state, &kPassStateTable),
+    RADICAL_SER_STRUCT_OPT(PassRaw, "progVertex", prog_vertex, &kStageTable),
+    RADICAL_SER_STRUCT_OPT(PassRaw, "progFragment", prog_fragment, &kStageTable),
+    RADICAL_SER_FIELD_OPT(PassRaw, "m_UseName", String, use_name),
+    RADICAL_SER_FIELD_OPT(PassRaw, "m_TextureName", String, texture_name),
+};
+const ser::FieldTable kPassTable = {"SerializedPass", kPassFields, sizeof kPassFields / sizeof kPassFields[0]};
+const ser::ArrayOps kPassVecOps = {&kPassTable, ser::vec_resize<std::vector<PassRaw>>,
+                                   ser::vec_at<std::vector<PassRaw>>};
+
+struct SubShaderRaw {
+    std::vector<PassRaw> passes;
+    std::vector<TagPairRaw> tags;
+    int32_t lod = 0;
+};
+const ser::Field kSubShaderFields[] = {
+    RADICAL_SER_ARRAY_OPT(SubShaderRaw, "m_Passes", passes, &kPassVecOps),
+    RADICAL_SER_ARRAY_OPT(SubShaderRaw, "m_Tags.tags", tags, &kTagPairVecOps),
+    RADICAL_SER_FIELD_OPT(SubShaderRaw, "m_LOD", I32, lod),
+};
+const ser::FieldTable kSubShaderTable = {"SerializedSubShader", kSubShaderFields, 3};
+const ser::ArrayOps kSubShaderVecOps = {&kSubShaderTable, ser::vec_resize<std::vector<SubShaderRaw>>,
+                                        ser::vec_at<std::vector<SubShaderRaw>>};
+
+struct ShaderRaw {
+    std::string name, fallback;
+    std::vector<PropRaw> props;
+    std::vector<SubShaderRaw> subshaders;
+    std::vector<std::string> keyword_names;
+    std::vector<uint8_t> keyword_flags;
+    std::vector<uint32_t> platforms;
+    std::vector<std::vector<uint32_t>> offsets;
+    std::vector<std::vector<uint32_t>> compressed_lengths;
+    std::vector<std::vector<uint32_t>> decompressed_lengths;
+    ser::BlobRef compressed_blob;
+};
+const ser::Field kShaderFields[] = {
+    RADICAL_SER_FIELD_OPT(ShaderRaw, "m_ParsedForm.m_Name", String, name),
+    RADICAL_SER_FIELD_OPT(ShaderRaw, "m_ParsedForm.m_FallbackName", String, fallback),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "m_ParsedForm.m_PropInfo.m_Props", props, &kPropVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "m_ParsedForm.m_SubShaders", subshaders, &kSubShaderVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "m_ParsedForm.m_KeywordNames", keyword_names, &kStringVecOps),
+    RADICAL_SER_FIELD_OPT(ShaderRaw, "m_ParsedForm.m_KeywordFlags", Bytes, keyword_flags),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "platforms", platforms, &kU32VecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "offsets", offsets, &kU32VecVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "compressedLengths", compressed_lengths, &kU32VecVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderRaw, "decompressedLengths", decompressed_lengths, &kU32VecVecOps),
+    RADICAL_SER_FIELD_OPT(ShaderRaw, "compressedBlob", BlobRef, compressed_blob),
+};
+const ser::FieldTable kShaderTable = {"Shader", kShaderFields, sizeof kShaderFields / sizeof kShaderFields[0]};
+
+// True when the tree uses Unity 2019.3+/2021+ nested platform segment arrays (offsets is vector<vector<uint32>>).
+bool has_nested_shader_blobs(const TypeTree& tree) {
+    if (tree.nodes.empty()) return false;
+    uint32_t offs = tree.find_child(0, "offsets");
+    if (offs == ser::kNoNode || !tree.nodes[offs].is_vector) return false;
+    uint32_t elem = tree.vector_element(offs);
+    return elem != ser::kNoNode && tree.nodes[elem].is_vector;
+}
+
+StateValue state_value_raw(const FloatValRaw& sv) {
+    StateValue out;
+    out.value = sv.val;
+    if (!sv.name.empty() && sv.name != "<noninit>") out.prop = property_id(sv.name);
+    return out;
+}
+
+StencilOpState stencil_op_raw(const StencilOpRaw& so) {
+    StencilOpState out;
+    out.pass = state_value_raw(so.pass);
+    out.fail = state_value_raw(so.fail);
+    out.zfail = state_value_raw(so.zfail);
+    out.comp = state_value_raw(so.comp);
+    return out;
+}
+
+std::map<std::string, std::string> tags_from_raw(const std::vector<TagPairRaw>& tags) {
+    std::map<std::string, std::string> out;
+    for (const TagPairRaw& p : tags) out[p.first] = p.second;
+    return out;
+}
+
+bool read_blob_from_buffer(const uint8_t* obj_data, size_t obj_size, uint64_t obj_file_offset,
+                           const ser::BlobRef& blob_ref, const std::vector<uint32_t>& offs,
+                           const std::vector<uint32_t>& clens, const std::vector<uint32_t>& dlens, ShaderBlob& out) {
+    if (blob_ref.file_offset < obj_file_offset) return false;
+    const uint64_t blob_rel = blob_ref.file_offset - obj_file_offset;
+    if (blob_rel + blob_ref.size > obj_size) return false;
+    const uint8_t* blob_ptr = obj_data + blob_rel;
+    const size_t segs = offs.size();
+    if (segs == 0 || clens.size() != segs || dlens.size() != segs) return false;
+    out.compressed.reserve(segs);
+    for (size_t s = 0; s < segs; s++) {
+        const uint64_t off = offs[s];
+        const uint64_t cl = clens[s];
+        const uint64_t dl = dlens[s];
+        if (off + cl > blob_ref.size) return false;
+        ShaderBlob::CompressedSeg cs;
+        cs.data.assign(blob_ptr + off, blob_ptr + off + cl);
+        cs.decompressed_len = uint32_t(dl);
+        out.compressed.push_back(std::move(cs));
+    }
+    if (out.compressed.empty()) return false;
+    std::vector<uint8_t> seg0;
+    if (!out.decompress_segment(0, seg0)) return false;
+    Reader r{seg0.data(), seg0.size()};
+    int32_t count = r.i32();
+    if (count < 0 || size_t(count) > seg0.size() / 12) return false;
+    out.entries.reserve(size_t(count));
+    for (int32_t i = 0; i < count && r.ok; i++) {
+        ShaderBlob::Entry e;
+        e.offset = r.i32();
+        e.length = r.i32();
+        e.segment = r.i32();
+        out.entries.push_back(e);
+    }
+    return r.ok;
+}
+
+std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& common,
+                                                    const std::unordered_map<int32_t, std::string>& names) {
+    auto out = std::make_shared<StageCommonParams>();
+    auto name_of = [&](int32_t idx) -> std::string {
+        auto it = names.find(idx);
+        return it == names.end() ? std::string() : it->second;
+    };
+    out->cbs.reserve(common.cbs.size());
+    for (const CBRaw& c : common.cbs) {
+        std::string name = name_of(c.name_index);
+        CBLayout* target = nullptr;
+        for (CBLayout& cb : out->cbs)
+            if (cb.name == name) target = &cb;
+        if (!target) {
+            out->cbs.emplace_back();
+            target = &out->cbs.back();
+            target->name = name;
+            target->prop = property_id(name);
+        }
+        target->size = std::max(target->size, int(c.size));
+        target->params.reserve(target->params.size() + c.matrix_params.size() + c.vector_params.size());
+        for (const MatParamRaw& m : c.matrix_params) {
+            CBParam p;
+            p.name = name_of(m.name_index);
+            p.prop = property_id(p.name);
+            p.offset = m.index;
+            p.array_size = m.array_size;
+            p.type = m.type;
+            p.rows = p.columns = m.row_count;
+            p.matrix = true;
+            target->params.push_back(std::move(p));
+        }
+        for (const VecParamRaw& v : c.vector_params) {
+            CBParam p;
+            p.name = name_of(v.name_index);
+            p.prop = property_id(p.name);
+            p.offset = v.index;
+            p.array_size = v.array_size;
+            p.type = v.type;
+            p.rows = v.dim;
+            target->params.push_back(std::move(p));
+        }
+    }
+    out->cb_bindings.reserve(common.cb_bindings.size());
+    for (const CBBindRaw& b : common.cb_bindings) out->cb_bindings.push_back({name_of(b.name_index), b.index});
+    out->textures.reserve(common.tex_params.size());
+    for (const TexParamRaw& tp : common.tex_params) {
+        TexBinding t;
+        t.name = name_of(tp.name_index);
+        t.prop = property_id(t.name);
+        t.slot = tp.index;
+        t.sampler_slot = tp.sampler_index;
+        t.dim = tp.dim;
+        out->textures.push_back(std::move(t));
+    }
+    out->samplers.reserve(common.samplers.size());
+    for (const SamplerRaw& sr : common.samplers) out->samplers.push_back({sr.bind_point, sr.sampler});
+    return out;
+}
+
+void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
+                    const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
+                    const char* what, const std::vector<std::string>& keyword_names, StageProgram& out) {
+    std::shared_ptr<StageCommonParams> common = parse_common_raw(prog.common, names);
+    std::set<std::vector<uint16_t>> seen_keywords;
+    for (size_t t = 0; t < prog.player_subprograms.size(); t++) {
+        const auto& list = prog.player_subprograms[t];
+        const bool has_params = t < prog.param_blob_indices.size();
+        for (size_t i = 0; i < list.size(); i++) {
+            const SubProgRaw& sp = list[i];
+            if (!is_d3d11_type(sp.gpu_program_type, stage)) continue;
+            ProgramVariant pv;
+            pv.gpu_program_type = sp.gpu_program_type;
+            pv.keywords = sp.keyword_indices;
+            std::sort(pv.keywords.begin(), pv.keywords.end());
+            if (!seen_keywords.insert(pv.keywords).second) continue;
+            if (sp.blob_index < 0 || size_t(sp.blob_index) >= blob->entries.size()) {
+                RWARN("shader", "%s: subprogram blob entry %d missing", what, sp.blob_index);
+                continue;
+            }
+            auto def = std::make_shared<ProgramVariant::Deferred>();
+            def->blob = blob;
+            def->common = common;
+            def->blob_index = sp.blob_index;
+            def->param_blob_index = (has_params && i < prog.param_blob_indices[t].size())
+                                        ? prog.param_blob_indices[t][i]
+                                        : -1;
+            def->stage = stage;
+            def->shader = shader;
+            def->pass = pass;
+            def->keyword_names.reserve(pv.keywords.size());
+            for (uint16_t k : pv.keywords)
+                if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
+            pv.deferred = std::move(def);
+            pv.materialized = false;
+            out.variants.push_back(std::move(pv));
+        }
+    }
+}
+
+std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_t obj_size, uint64_t obj_file_offset,
+                                                  ShaderRaw& raw) {
+    auto data = std::make_shared<ShaderData>();
+    data->name = std::move(raw.name);
+    data->fallback = std::move(raw.fallback);
+    data->properties.reserve(raw.props.size());
+    for (PropRaw& p : raw.props) {
+        ShaderProperty sp;
+        sp.name = std::move(p.name);
+        sp.prop = property_id(sp.name);
+        sp.type = p.type;
+        sp.flags = p.flags;
+        sp.def[0] = p.def0;
+        sp.def[1] = p.def1;
+        sp.def[2] = p.def2;
+        sp.def[3] = p.def3;
+        sp.default_texture = std::move(p.def_tex_name);
+        sp.tex_dim = p.def_tex_dim;
+        data->properties.push_back(std::move(sp));
+    }
+    data->keyword_names = std::move(raw.keyword_names);
+    data->keyword_flags = std::move(raw.keyword_flags);
+
+    int platform_index = -1;
+    for (size_t i = 0; i < raw.platforms.size(); i++)
+        if (raw.platforms[i] == 4) platform_index = int(i);  // ShaderCompilerPlatform D3D11
+    auto blob = std::make_shared<ShaderBlob>();
+    if (platform_index < 0) {
+        RWARN("shader", "%s: no D3D11 programs", data->name.c_str());
+    } else if (size_t(platform_index) >= raw.offsets.size() ||
+               size_t(platform_index) >= raw.compressed_lengths.size() ||
+               size_t(platform_index) >= raw.decompressed_lengths.size() ||
+               !read_blob_from_buffer(obj_data, obj_size, obj_file_offset, raw.compressed_blob,
+                                      raw.offsets[size_t(platform_index)],
+                                      raw.compressed_lengths[size_t(platform_index)],
+                                      raw.decompressed_lengths[size_t(platform_index)], *blob)) {
+        RWARN("shader", "%s: D3D11 blob does not decompress", data->name.c_str());
+        platform_index = -1;
+    }
+
+    auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
+    auto so_active = [&](const StencilOpState& so) {
+        return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
+    };
+
+    data->subshaders.reserve(raw.subshaders.size());
+    for (SubShaderRaw& ss : raw.subshaders) {
+        SubShader sub;
+        sub.tags = tags_from_raw(ss.tags);
+        sub.lod = ss.lod;
+        sub.passes.reserve(ss.passes.size());
+        for (size_t pi = 0; pi < ss.passes.size(); pi++) {
+            PassRaw& p = ss.passes[pi];
+            ShaderPass pass;
+            pass.type = p.type;
+            pass.use_name = std::move(p.use_name);
+            if (pass.type == 2) pass.grab_name = std::move(p.texture_name);
+            pass.name = std::move(p.state.name);
+            pass.tags = tags_from_raw(p.state.tags);
+            pass.state.src = state_value_raw(p.state.src);
+            pass.state.dst = state_value_raw(p.state.dst);
+            pass.state.src_alpha = state_value_raw(p.state.src_alpha);
+            pass.state.dst_alpha = state_value_raw(p.state.dst_alpha);
+            pass.state.op = state_value_raw(p.state.op);
+            pass.state.op_alpha = state_value_raw(p.state.op_alpha);
+            pass.state.col_mask = state_value_raw(p.state.col_mask);
+            pass.state.ztest = state_value_raw(p.state.ztest);
+            pass.state.zwrite = state_value_raw(p.state.zwrite);
+            pass.state.cull = state_value_raw(p.state.cull);
+            pass.state.zclip = state_value_raw(p.state.zclip);
+            pass.state.offset_factor = state_value_raw(p.state.offset_factor);
+            pass.state.offset_units = state_value_raw(p.state.offset_units);
+            pass.state.stencil_op = stencil_op_raw(p.state.stencil_op);
+            pass.state.stencil_op_front = stencil_op_raw(p.state.stencil_op_front);
+            pass.state.stencil_op_back = stencil_op_raw(p.state.stencil_op_back);
+            pass.state.stencil_ref = state_value_raw(p.state.stencil_ref);
+            pass.state.stencil_read_mask = state_value_raw(p.state.stencil_read_mask);
+            pass.state.stencil_write_mask = state_value_raw(p.state.stencil_write_mask);
+            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
+                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
+            if (platform_index >= 0 && pass.type == 0) {
+                std::unordered_map<int32_t, std::string> names;
+                names.reserve(p.name_indices.size());
+                for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
+                std::string what = data->name + " pass " + std::to_string(pi);
+                read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
+                               data->keyword_names, pass.vs);
+                read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
+                               data->keyword_names, pass.ps);
+            }
+            sub.passes.push_back(std::move(pass));
+        }
+        data->subshaders.push_back(std::move(sub));
+    }
+    if (const SubShader* a = data->active()) {
+        const std::string* q = find_tag(a->tags, "Queue");
+        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
+        if (q) data->render_queue = parse_queue(*q);
+        data->ok = true;
+    }
+    size_t variants = 0, passes = 0;
+    for (const SubShader& s : data->subshaders)
+        for (const ShaderPass& p : s.passes) {
+            passes++;
+            variants += p.vs.variants.size() + p.ps.variants.size();
+        }
+    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
+         data->name.c_str(), data->subshaders.size(), passes, variants, data->render_queue,
+         data->ok ? "" : " (nothing drawable)");
+    return data;
+}
+
+}  // namespace
+
+std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
+                                              bool big_endian) {
+    if (!data && size > 0) return std::make_shared<ShaderData>();
+    if (has_nested_shader_blobs(tree)) {
+        if (auto prog = ser::Program::compile(tree, kShaderTable, nullptr)) {
+            ser::ByteReader r(data, size, big_endian);
+            ShaderRaw raw;
+            if (prog->run(r, &raw, 0)) return build_shader_from_raw(data, size, 0, raw);
+        }
+    }
+    ser::ByteReader r(data, size, big_endian);
+    Value value;
+    if (!ser::walk(tree, r, value).ok) return std::make_shared<ShaderData>();
+    return load_shader_value(tree, value);
+}
+
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
+    if (!h) return std::make_shared<ShaderData>();
+    const TypeTree* tree = h.file->layout(*h.info).tree;
+    if (tree && has_nested_shader_blobs(*tree)) {
+        if (const ser::Program* prog = db.program(h.file, *h.info, kShaderTable)) {
+            std::vector<uint8_t> obj_bytes;
+            if (h.file->read_object(*h.info, obj_bytes)) {
+                ser::ByteReader r(obj_bytes.data(), obj_bytes.size(), h.file->big_endian());
+                ShaderRaw raw;
+                if (prog->run(r, &raw, h.offset()))
+                    return build_shader_from_raw(obj_bytes.data(), obj_bytes.size(), h.offset(), raw);
+            }
+            RWARN("shader", "%s path id %lld: FieldTable load failed; falling back to Value walker",
+                  h.file->name().c_str(), (long long)h.info->path_id);
+        }
+    }
     Value value;
     serialize::WalkResult wr = db.walk(h, value);
     if (!wr.ok) {
         RWARN("shader", "%s path id %lld: %s", h.file->name().c_str(), (long long)h.info->path_id, wr.error.c_str());
         return std::make_shared<ShaderData>();
     }
-    const TypeTree* tree = h.file->layout(*h.info).tree;
     if (!tree) return std::make_shared<ShaderData>();
     return load_shader_value(*tree, value);
 }
