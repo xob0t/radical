@@ -198,6 +198,20 @@ RADICAL_ICALL("UnityEngine.PlayerPrefs::HasKey_Injected(UnityEngine.Bindings.Man
     return g_prefs.count(managed::to_utf8(key)) != 0;
 }
 
+RADICAL_ICALL("UnityEngine.PlayerPrefs::DeleteKey_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              prefs_delete_key, (ManagedSpanWrapper* key)) {
+    load();
+    if (g_prefs.erase(managed::to_utf8(key)) > 0) g_dirty = true;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::DeleteAll()", void, prefs_delete_all, ()) {
+    load();
+    if (!g_prefs.empty()) {
+        g_prefs.clear();
+        g_dirty = true;
+    }
+}
+
 RADICAL_ICALL("UnityEngine.PlayerPrefs::Save()", void, prefs_save, ()) {
     if (save()) RLOG("prefs", "PlayerPrefs.Save: %zu keys -> %s", g_prefs.size(), player::state.prefs_path.c_str());
 }

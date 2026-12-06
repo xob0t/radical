@@ -120,6 +120,7 @@ class Pack:
         self.gate = None         # Path or None
         self.assemblies = []     # [Assembly], in order; the link roots
         self.vita = None         # Vita or None: what the armv7 target's package and VPK need
+        self.keep_ui_toolkit = False  # bool: keep UnityEngine.UIElements interop in dn2cpp builds
 
     @property
     def is_mono(self):
@@ -413,10 +414,14 @@ def load(path, env=None):
     pack.manifest = manifest.resolve()
     pack.dir = pack.manifest.parent
     _take(data, "pack", ["format", "name", "game", "assemblies"],
-          ["toolchain", "rules", "pass_sources", "gate", "vita"])
+          ["toolchain", "rules", "pass_sources", "gate", "vita", "keep_ui_toolkit"])
     if type(data["format"]) is not int or data["format"] != FORMAT:
         raise PackError(f"pack.format: {data['format']!r}; this Radical reads format {FORMAT}, an integer")
     pack.name = _str(data, "name", "pack")
+    if "keep_ui_toolkit" in data:
+        if type(data["keep_ui_toolkit"]) is not bool:
+            raise PackError("pack.keep_ui_toolkit: expected a boolean")
+        pack.keep_ui_toolkit = data["keep_ui_toolkit"]
 
     if not isinstance(data["game"], dict):
         raise PackError("game: expected an object")
@@ -631,7 +636,8 @@ def main():
     else:
         print(f"  checked: {p.binary}, {p.metadata}")
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
-    print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
+    print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}"
+          + ("; keep_ui_toolkit: true" if p.keep_ui_toolkit else ""))
     if p.vita:
         print(f"  vita: {p.vita.title_id} \"{p.vita.title}\""
               + (f" (short \"{p.vita.short_title}\")" if p.vita.short_title else "")

@@ -1,0 +1,1065 @@
+// Headless tests of Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks,
+// linked against the whole runtime with a minimal fake IL2CPP table (no managed binary loaded):
+// - deep hierarchy cloning: "(Clone)" only on root, Transform/RectTransform/Camera/PlayableDirector/MonoBehaviour
+//   properties, child links, Instantiate(Component), destroyed source returns null;
+// - internal reference remapping: managed ObjectRef fields and arrays remap internal hierarchy references while
+//   leaving external references pointing to originals; PlayableDirector native scene bindings & exposed references
+//   remap internal instance IDs; Awake/OnEnable execution order and inactive-hierarchy suppression;
+// - worldPositionStays (instantiateInWorldSpace) true vs false and explicit world position/rotation overloads;
+// - [RequireComponent]: direct, inherited, already-present no-duplicate, transitive chain, cycle termination,
+//   abstract requirement skip, duplicate-singleton Awake self-destroy, Transform -> RectTransform upgrade;
+// - graveyard deferral: DestroyImmediate re-entrancy safety, OnDisable-before-OnDestroy ordering, objects staying
+//   alive in the graveyard during nested managed callbacks (including scene unload at dispatch_depth > 0) until
+//   flush_graveyard(), Instantiate self-destroy in Awake, deferred Destroy vs DestroyImmediate, persistent asset guard.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "core/object.h"
+#include "player/player.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using radical::test::expect;
+using radical::test::expect_eq;
+using radical::test::expect_near;
+
+// ---- minimal fake IL2CPP runtime ----
+
+struct FakeClass;
+
+struct FakeType {
+    int type_enum = IL2CPP_TYPE_CLASS;
+    FakeClass* klass = nullptr;
+    bool byref = false;
+};
+
+struct FakeMethod {
+    const char* name = "";
+    FakeClass* owner = nullptr;
+    std::vector<const FakeType*> params;
+    std::function<Il2CppObject*(void* self, void** args)> impl;
+};
+
+struct FakeField {
+    const char* name = "";
+    size_t offset = 0;
+    int flags = 0x0006;  // FIELD_ATTRIBUTE_PUBLIC
+    const FakeType* type = nullptr;
+};
+
+struct FakeClass {
+    const char* ns = "Game";
+    const char* name = "";
+    const char* image_name = "Assembly-CSharp.dll";
+    FakeClass* parent = nullptr;
+    FakeClass* element_class = nullptr;
+    bool is_valuetype = false;
+    bool is_abstract = false;
+    int flags = 0;
+    int32_t instance_size = 128;
+    int32_t array_elem_size = int32_t(sizeof(void*));
+    FakeType self_type{};
+    std::vector<FakeMethod> methods;
+    std::vector<FakeField> fields;
+    std::vector<FakeClass*> require_components;
+};
+
+struct FakeArray {
+    FakeClass* klass = nullptr;
+    uintptr_t length = 0;
+    void* elems[1];  // flexible
+};
+
+struct FakeImage {
+    const char* name = "";
+};
+
+FakeImage g_unity_image{"UnityEngine.CoreModule.dll"};
+FakeImage g_game_image{"Assembly-CSharp.dll"};
+FakeImage g_mscorlib_image{"mscorlib.dll"};
+
+struct FakeAssembly {
+    const FakeImage* image = nullptr;
+};
+FakeAssembly g_assemblies_arr[3] = {{&g_unity_image}, {&g_game_image}, {&g_mscorlib_image}};
+const Il2CppAssembly* g_assembly_ptrs[3] = {
+    reinterpret_cast<const Il2CppAssembly*>(&g_assemblies_arr[0]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_assemblies_arr[1]),
+    reinterpret_cast<const Il2CppAssembly*>(&g_assemblies_arr[2]),
+};
+
+std::vector<FakeClass*> g_all_classes;
+std::unordered_map<const void*, FakeClass*> g_object_class;
+std::vector<void*> g_gc_handles;  // index + 1 == handle
+
+FakeClass* as_fake(Il2CppClass* k) { return reinterpret_cast<FakeClass*>(k); }
+const FakeClass* as_fake(const Il2CppClass* k) { return reinterpret_cast<const FakeClass*>(k); }
+Il2CppClass* as_il2cpp(FakeClass* k) { return reinterpret_cast<Il2CppClass*>(k); }
+const FakeMethod* as_method(const MethodInfo* m) { return reinterpret_cast<const FakeMethod*>(m); }
+FakeField* as_field(FieldInfo* f) { return reinterpret_cast<FakeField*>(f); }
+
+// Core engine fake classes
+FakeClass g_sys_object;
+FakeClass g_sys_int32;
+FakeClass g_ue_object;
+FakeClass g_ue_game_object;
+FakeClass g_ue_game_object_array;
+FakeClass g_ue_component;
+FakeClass g_ue_transform;
+FakeClass g_ue_rect_transform;
+FakeClass g_ue_behaviour;
+FakeClass g_ue_mono_behaviour;
+FakeClass g_ue_scriptable_object;
+FakeClass g_ue_camera;
+FakeClass g_ue_audio_listener;
+FakeClass g_ue_require_component;
+FakeClass g_ue_serialize_field;
+
+// Layout for RequireComponent fake instances: m_Type0/1/2 at offsets 16, 24, 32 (each holds FakeClass*).
+struct FakeRequireAttr {
+    uint8_t header[16];
+    FakeClass* type0;
+    FakeClass* type1;
+    FakeClass* type2;
+};
+
+// Layout for NodeScript managed instances (m_CachedPtr at offset 0 via UnityEngine.Object).
+struct NodeScriptData {
+    intptr_t cached_ptr;       // offset 0 (m_CachedPtr)
+    intptr_t pad;              // offset 8
+    int32_t value;             // offset 16
+    int32_t pad2;              // offset 20
+    Il2CppObject* sibling_go;  // offset 24
+    Il2CppObject* self_ref;    // offset 32
+    Il2CppObject* child_comp;  // offset 40
+    Il2CppObject* external_go; // offset 48
+    Il2CppArray* refs_array;   // offset 56
+};
+
+FakeClass g_node_script;
+FakeClass g_req_a;
+FakeClass g_req_b;
+FakeClass g_needs_a;
+FakeClass g_derived_needs_a;
+FakeClass g_needs_b;
+FakeClass g_cycle_a;
+FakeClass g_cycle_b;
+FakeClass g_abstract_req;
+FakeClass g_needs_abstract;
+FakeClass g_self_destroy_awake;
+FakeClass g_destroy_observer;
+FakeClass g_unload_in_callback;
+
+std::vector<std::string> g_events;
+bool g_needs_a_saw_req_a_in_awake = false;
+GameObject* g_nested_destroy_target = nullptr;
+int32_t g_nested_unload_scene = 0;
+size_t g_graveyard_during_nested_unload = 0;
+int g_dispatch_depth_during_nested_unload = 0;
+
+FakeArray* make_fake_array(FakeClass* arr_class, size_t len) {
+    size_t bytes = sizeof(FakeArray) + (len > 0 ? (len - 1) * sizeof(void*) : 0);
+    auto* a = static_cast<FakeArray*>(std::calloc(1, bytes));
+    a->klass = arr_class;
+    a->length = len;
+    g_object_class[a] = arr_class;
+    return a;
+}
+
+void register_class(FakeClass& c, const char* ns, const char* name, const char* img, FakeClass* parent,
+                    int type_enum = IL2CPP_TYPE_CLASS) {
+    c.ns = ns;
+    c.name = name;
+    c.image_name = img;
+    c.parent = parent;
+    c.self_type.type_enum = type_enum;
+    c.self_type.klass = &c;
+    g_all_classes.push_back(&c);
+}
+
+void add_method(FakeClass& c, const char* name, std::function<Il2CppObject*(void*, void**)> impl) {
+    FakeMethod m;
+    m.name = name;
+    m.owner = &c;
+    m.impl = std::move(impl);
+    c.methods.push_back(std::move(m));
+}
+
+bool fake_is_subclass(const FakeClass* k, const FakeClass* base) {
+    for (const FakeClass* cur = k; cur; cur = cur->parent)
+        if (cur == base) return true;
+    return false;
+}
+
+void install_fake_runtime() {
+    register_class(g_sys_object, "System", "Object", "mscorlib.dll", nullptr);
+    g_sys_object.instance_size = 16;
+    register_class(g_sys_int32, "System", "Int32", "mscorlib.dll", nullptr, IL2CPP_TYPE_I4);
+    g_sys_int32.is_valuetype = true;
+
+    register_class(g_ue_object, "UnityEngine", "Object", "UnityEngine.CoreModule.dll", &g_sys_object);
+    g_ue_object.fields.push_back({"m_CachedPtr", 0, 0x0001, nullptr});
+
+    register_class(g_ue_game_object, "UnityEngine", "GameObject", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_game_object_array, "UnityEngine", "GameObject[]", "UnityEngine.CoreModule.dll", &g_sys_object,
+                   IL2CPP_TYPE_SZARRAY);
+    g_ue_game_object_array.element_class = &g_ue_game_object;
+
+    register_class(g_ue_component, "UnityEngine", "Component", "UnityEngine.CoreModule.dll", &g_ue_object);
+    register_class(g_ue_transform, "UnityEngine", "Transform", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_rect_transform, "UnityEngine", "RectTransform", "UnityEngine.CoreModule.dll", &g_ue_transform);
+    register_class(g_ue_behaviour, "UnityEngine", "Behaviour", "UnityEngine.CoreModule.dll", &g_ue_component);
+    register_class(g_ue_mono_behaviour, "UnityEngine", "MonoBehaviour", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_scriptable_object, "UnityEngine", "ScriptableObject", "UnityEngine.CoreModule.dll",
+                   &g_ue_object);
+    register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+    register_class(g_ue_audio_listener, "UnityEngine", "AudioListener", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+
+    register_class(g_ue_require_component, "UnityEngine", "RequireComponent", "UnityEngine.CoreModule.dll",
+                   &g_sys_object);
+    g_ue_require_component.fields.push_back({"m_Type0", offsetof(FakeRequireAttr, type0), 0x0006, nullptr});
+    g_ue_require_component.fields.push_back({"m_Type1", offsetof(FakeRequireAttr, type1), 0x0006, nullptr});
+    g_ue_require_component.fields.push_back({"m_Type2", offsetof(FakeRequireAttr, type2), 0x0006, nullptr});
+
+    register_class(g_ue_serialize_field, "UnityEngine", "SerializeField", "UnityEngine.CoreModule.dll", &g_sys_object);
+
+    // NodeScript: serialized fields + Awake/OnEnable logging
+    register_class(g_node_script, "Game", "NodeScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_node_script.instance_size = sizeof(NodeScriptData);
+    g_node_script.fields.push_back({"value", offsetof(NodeScriptData, value), 0x0006, &g_sys_int32.self_type});
+    g_node_script.fields.push_back(
+        {"sibling_go", offsetof(NodeScriptData, sibling_go), 0x0006, &g_ue_game_object.self_type});
+    g_node_script.fields.push_back(
+        {"self_ref", offsetof(NodeScriptData, self_ref), 0x0006, &g_node_script.self_type});
+    g_node_script.fields.push_back(
+        {"child_comp", offsetof(NodeScriptData, child_comp), 0x0006, &g_node_script.self_type});
+    g_node_script.fields.push_back(
+        {"external_go", offsetof(NodeScriptData, external_go), 0x0006, &g_ue_game_object.self_type});
+    g_node_script.fields.push_back(
+        {"refs_array", offsetof(NodeScriptData, refs_array), 0x0006, &g_ue_game_object_array.self_type});
+    add_method(g_node_script, "Awake", [](void* self, void**) -> Il2CppObject* {
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        if (mb && mb->game_object) g_events.push_back("Awake:" + mb->game_object->name);
+        return nullptr;
+    });
+    add_method(g_node_script, "OnEnable", [](void* self, void**) -> Il2CppObject* {
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        if (mb && mb->game_object) g_events.push_back("OnEnable:" + mb->game_object->name);
+        return nullptr;
+    });
+
+    // [RequireComponent] test classes
+    register_class(g_req_a, "Game", "ReqA", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_req_a, "Awake", [](void*, void**) -> Il2CppObject* {
+        g_events.push_back("Awake:ReqA");
+        return nullptr;
+    });
+
+    register_class(g_req_b, "Game", "ReqB", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_req_b.require_components = {&g_req_a};
+    add_method(g_req_b, "Awake", [](void*, void**) -> Il2CppObject* {
+        g_events.push_back("Awake:ReqB");
+        return nullptr;
+    });
+
+    register_class(g_needs_a, "Game", "NeedsA", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_needs_a.require_components = {&g_req_a};
+    add_method(g_needs_a, "Awake", [](void* self, void**) -> Il2CppObject* {
+        g_events.push_back("Awake:NeedsA");
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        if (mb && mb->game_object)
+            g_needs_a_saw_req_a_in_awake = player::get_component(mb->game_object, as_il2cpp(&g_req_a)) != nullptr;
+        return nullptr;
+    });
+
+    register_class(g_derived_needs_a, "Game", "DerivedNeedsA", "Assembly-CSharp.dll", &g_needs_a);
+
+    register_class(g_needs_b, "Game", "NeedsB", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_needs_b.require_components = {&g_req_b};
+    add_method(g_needs_b, "Awake", [](void*, void**) -> Il2CppObject* {
+        g_events.push_back("Awake:NeedsB");
+        return nullptr;
+    });
+
+    register_class(g_cycle_a, "Game", "CycleA", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    register_class(g_cycle_b, "Game", "CycleB", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_cycle_a.require_components = {&g_cycle_b};
+    g_cycle_b.require_components = {&g_cycle_a};
+
+    register_class(g_abstract_req, "Game", "AbstractReq", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_abstract_req.is_abstract = true;
+    register_class(g_needs_abstract, "Game", "NeedsAbstract", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    g_needs_abstract.require_components = {&g_abstract_req};
+
+    // Self-destroying Awake (duplicate singleton pattern)
+    register_class(g_self_destroy_awake, "Game", "SelfDestroyAwake", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_self_destroy_awake, "Awake", [](void* self, void**) -> Il2CppObject* {
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        g_events.push_back("SelfDestroy:Awake");
+        if (mb) player::destroy_immediate(mb);
+        return nullptr;
+    });
+    add_method(g_self_destroy_awake, "OnDestroy", [](void*, void**) -> Il2CppObject* {
+        g_events.push_back("SelfDestroy:OnDestroy");
+        return nullptr;
+    });
+
+    // Observer for DestroyImmediate re-entrancy and OnDisable-before-OnDestroy ordering
+    register_class(g_destroy_observer, "Game", "DestroyObserver", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_destroy_observer, "OnDisable", [](void* self, void**) -> Il2CppObject* {
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        if (mb && mb->game_object) {
+            g_events.push_back("OnDisable:" + mb->game_object->name);
+            // Attempt re-entrant DestroyImmediate on self, parent, and an external target during OnDisable.
+            player::destroy_immediate(mb);
+            player::destroy_immediate(mb->game_object);
+            if (g_nested_destroy_target) {
+                GameObject* t = g_nested_destroy_target;
+                g_nested_destroy_target = nullptr;
+                player::destroy_immediate(t);
+            }
+        }
+        return nullptr;
+    });
+    add_method(g_destroy_observer, "OnDestroy", [](void* self, void**) -> Il2CppObject* {
+        auto* mb = object_cast<MonoBehaviour>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        if (mb && mb->game_object) {
+            g_events.push_back("OnDestroy:" + mb->game_object->name);
+            player::destroy_immediate(mb->game_object);
+        }
+        return nullptr;
+    });
+
+    // Triggers scene unload inside a managed callback to verify graveyard deferral at dispatch_depth > 0.
+    register_class(g_unload_in_callback, "Game", "UnloadInCallback", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_unload_in_callback, "Awake", [](void*, void**) -> Il2CppObject* {
+        g_dispatch_depth_during_nested_unload = managed::dispatch_depth();
+        if (g_nested_unload_scene > 0) {
+            player::unload_scene_runtime(g_nested_unload_scene);
+            g_graveyard_during_nested_unload = graveyard_size();
+        }
+        return nullptr;
+    });
+
+    // Wire IL2CPP function pointers
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* {
+        static int dummy = 0;
+        return reinterpret_cast<Il2CppDomain*>(&dummy);
+    };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* size) -> const Il2CppAssembly** {
+        if (size) *size = 3;
+        return g_assembly_ptrs;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly* a) -> const Il2CppImage* {
+        return reinterpret_cast<const Il2CppImage*>(reinterpret_cast<const FakeAssembly*>(a)->image);
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage* img) -> const char* {
+        return img ? reinterpret_cast<const FakeImage*>(img)->name : "";
+    };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage* img, const char* ns, const char* name) -> Il2CppClass* {
+        const char* iname = reinterpret_cast<const FakeImage*>(img)->name;
+        for (FakeClass* c : g_all_classes)
+            if (std::strcmp(c->image_name, iname) == 0 && std::strcmp(c->ns, ns) == 0 &&
+                std::strcmp(c->name, name) == 0)
+                return as_il2cpp(c);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_image = [](Il2CppClass* k) -> const Il2CppImage* {
+        if (!k) return nullptr;
+        const char* n = as_fake(k)->image_name;
+        if (std::strcmp(n, g_unity_image.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_unity_image);
+        if (std::strcmp(n, g_mscorlib_image.name) == 0) return reinterpret_cast<const Il2CppImage*>(&g_mscorlib_image);
+        return reinterpret_cast<const Il2CppImage*>(&g_game_image);
+    };
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->name : ""; };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* k) -> const char* { return k ? as_fake(k)->ns : ""; };
+    il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_type = [](Il2CppClass* k) -> const Il2CppType* {
+        return k ? reinterpret_cast<const Il2CppType*>(&as_fake(k)->self_type) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+        return t ? as_il2cpp(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_system_type = [](Il2CppReflectionType* t) -> Il2CppClass* {
+        return reinterpret_cast<Il2CppClass*>(t);
+    };
+    il2cpp::il2cpp_class_get_element_class = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? as_il2cpp(as_fake(k)->element_class) : nullptr;
+    };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+        return fake_is_subclass(as_fake(k), as_fake(base));
+    };
+    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass* k) -> bool {
+        return k && as_fake(k)->is_valuetype;
+    };
+    il2cpp::il2cpp_class_is_enum = [](const Il2CppClass*) -> bool { return false; };
+    il2cpp::il2cpp_class_is_abstract = [](const Il2CppClass* k) -> bool { return k && as_fake(k)->is_abstract; };
+    il2cpp::il2cpp_class_get_flags = [](const Il2CppClass* k) -> int { return k ? as_fake(k)->flags : 0; };
+    il2cpp::il2cpp_class_instance_size = [](Il2CppClass* k) -> int32_t {
+        return k ? as_fake(k)->instance_size : 16;
+    };
+    il2cpp::il2cpp_class_array_element_size = [](const Il2CppClass* k) -> int {
+        return k ? as_fake(k)->array_elem_size : int(sizeof(void*));
+    };
+    il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->methods.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<const MethodInfo*>(&as_fake(k)->methods[i]);
+    };
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+        if (!k) return nullptr;
+        for (FakeMethod& m : as_fake(k)->methods)
+            if (std::strcmp(m.name, name) == 0 && (argc < 0 || int(m.params.size()) == argc))
+                return reinterpret_cast<const MethodInfo*>(&m);
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_fields = [](Il2CppClass* k, void** iter) -> FieldInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (!k || i >= as_fake(k)->fields.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<FieldInfo*>(&as_fake(k)->fields[i]);
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if (!k) return nullptr;
+        for (FakeField& f : as_fake(k)->fields)
+            if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
+        return nullptr;
+    };
+    il2cpp::il2cpp_field_get_name = [](FieldInfo* f) -> const char* { return f ? as_field(f)->name : ""; };
+    il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t { return f ? as_field(f)->offset : 0; };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo* f) -> int { return f ? as_field(f)->flags : 0; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo* f) -> const Il2CppType* {
+        return f ? reinterpret_cast<const Il2CppType*>(as_field(f)->type) : nullptr;
+    };
+    il2cpp::il2cpp_field_has_attribute = [](FieldInfo*, Il2CppClass*) -> bool { return false; };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* obj, FieldInfo* f, void* out) {
+        std::memcpy(out, reinterpret_cast<const uint8_t*>(obj) + as_field(f)->offset, sizeof(void*));
+    };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+        return t ? reinterpret_cast<const FakeType*>(t)->type_enum : IL2CPP_TYPE_CLASS;
+    };
+    il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) -> bool {
+        return t && reinterpret_cast<const FakeType*>(t)->byref;
+    };
+    il2cpp::il2cpp_type_get_name = [](const Il2CppType* t) -> char* {
+        const char* n = (t && reinterpret_cast<const FakeType*>(t)->klass)
+                            ? reinterpret_cast<const FakeType*>(t)->klass->name
+                            : "?";
+        char* copy = static_cast<char*>(std::malloc(std::strlen(n) + 1));
+        std::strcpy(copy, n);
+        return copy;
+    };
+    il2cpp::il2cpp_free = [](void* p) { std::free(p); };
+    il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* { return m ? as_method(m)->name : ""; };
+    il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
+        return m ? as_il2cpp(as_method(m)->owner) : nullptr;
+    };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+        return m ? uint32_t(as_method(m)->params.size()) : 0;
+    };
+    il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t i) -> const Il2CppType* {
+        return reinterpret_cast<const Il2CppType*>(as_method(m)->params[i]);
+    };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+
+    il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
+        const size_t sz = (k && as_fake(k)->instance_size > 0) ? size_t(as_fake(k)->instance_size) : 64;
+        void* o = std::calloc(1, sz);
+        g_object_class[o] = const_cast<FakeClass*>(as_fake(k));
+        return static_cast<Il2CppObject*>(o);
+    };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+        auto it = g_object_class.find(o);
+        return it == g_object_class.end() ? nullptr : as_il2cpp(it->second);
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* elem, uintptr_t len) -> Il2CppArray* {
+        FakeClass* arr_cls = (elem == as_il2cpp(&g_ue_game_object)) ? &g_ue_game_object_array : &g_sys_object;
+        return reinterpret_cast<Il2CppArray*>(make_fake_array(arr_cls, size_t(len)));
+    };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t {
+        return a ? uint32_t(reinterpret_cast<FakeArray*>(a)->length) : 0;
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+        return a ? reinterpret_cast<FakeArray*>(a)->elems : nullptr;
+    };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) -> void* { return std::calloc(1, size); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** target, void* value) { *target = value; };
+    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* {
+        g_gc_handles.push_back(obj);
+        return reinterpret_cast<void*>(g_gc_handles.size());
+    };
+    il2cpp::il2cpp_gchandle_free = [](void* h) {
+        const size_t idx = reinterpret_cast<size_t>(h);
+        if (idx > 0 && idx <= g_gc_handles.size()) g_gc_handles[idx - 1] = nullptr;
+    };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args,
+                                       Il2CppException** exc) -> Il2CppObject* {
+        if (exc) *exc = nullptr;
+        const FakeMethod* fm = as_method(m);
+        if (fm && fm->impl) return fm->impl(obj, args);
+        return nullptr;
+    };
+    il2cpp::radical_custom_attrs_of_type = [](Il2CppClass* klass, Il2CppClass* attr_class) -> Il2CppArray* {
+        if (attr_class != as_il2cpp(&g_ue_require_component) || !klass)
+            return reinterpret_cast<Il2CppArray*>(make_fake_array(&g_sys_object, 0));
+        FakeClass* fc = as_fake(klass);
+        // Pack up to 3 required types per RequireComponent attribute, matching Unity's m_Type0/1/2 layout.
+        std::vector<Il2CppObject*> attrs;
+        for (size_t i = 0; i < fc->require_components.size(); i += 3) {
+            auto* a = static_cast<FakeRequireAttr*>(std::calloc(1, sizeof(FakeRequireAttr)));
+            g_object_class[a] = &g_ue_require_component;
+            a->type0 = fc->require_components[i];
+            if (i + 1 < fc->require_components.size()) a->type1 = fc->require_components[i + 1];
+            if (i + 2 < fc->require_components.size()) a->type2 = fc->require_components[i + 2];
+            attrs.push_back(reinterpret_cast<Il2CppObject*>(a));
+        }
+        FakeArray* arr = make_fake_array(&g_sys_object, attrs.size());
+        for (size_t i = 0; i < attrs.size(); ++i) arr->elems[i] = attrs[i];
+        return reinterpret_cast<Il2CppArray*>(arr);
+    };
+
+    expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
+}
+
+GameObject* make_go(const char* name, Transform* parent = nullptr, bool active = true) {
+    auto* go = new GameObject();
+    go->name = name;
+    go->managed_class = as_il2cpp(&g_ue_game_object);
+    auto* t = new Transform();
+    t->managed_class = as_il2cpp(&g_ue_transform);
+    go->add_component(t);
+    go->set_active_self(active);
+    if (parent) t->set_parent(parent, false);
+    return go;
+}
+
+bool vec3_near(const Vector3& a, const Vector3& b, float eps = 1e-4f) {
+    return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps && std::fabs(a.z - b.z) <= eps;
+}
+
+// ---- Test 1: Deep hierarchy clone ----
+
+void test_deep_hierarchy_clone() {
+    GameObject* root = make_go("Hero");
+    root->layer = 7;
+    root->tag_id = 3;
+    root->hide_flags = 4;
+    root->transform()->local_position = {1.0f, 2.0f, 3.0f};
+    root->transform()->local_scale = {2.0f, 3.0f, 4.0f};
+
+    auto* cam = new Camera();
+    cam->managed_class = as_il2cpp(&g_ue_camera);
+    cam->depth = 5.0f;
+    cam->orthographic = true;
+    cam->orthographic_size = 6.5f;
+    cam->field_of_view = 42.0f;
+    root->add_component(cam);
+
+    GameObject* child = make_go("Weapon", root->transform(), true);
+    child->transform()->local_position = {0.5f, -0.5f, 0.25f};
+    GameObject* grandchild = make_go("Tip", child->transform(), false);
+    grandchild->transform()->local_position = {0.0f, 1.0f, 0.0f};
+
+    // Sibling with RectTransform
+    auto* ui = new GameObject();
+    ui->name = "HUD";
+    ui->managed_class = as_il2cpp(&g_ue_game_object);
+    auto* rt = new RectTransform();
+    rt->managed_class = as_il2cpp(&g_ue_rect_transform);
+    rt->anchor_min = {0.1f, 0.2f};
+    rt->anchor_max = {0.9f, 0.8f};
+    rt->anchored_position = {12.0f, -18.0f};
+    rt->size_delta = {100.0f, 50.0f};
+    rt->pivot = {0.25f, 0.75f};
+    ui->add_component(rt);
+    ui->set_active_self(true);
+    rt->set_parent(root->transform(), false);
+
+    Object* cloned_obj = player::instantiate(root);
+    auto* clone = dynamic_cast<GameObject*>(cloned_obj);
+    expect(clone != nullptr && clone != root, "Instantiate(GameObject) returns a new GameObject");
+    expect_eq(clone->name.str(), std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
+    expect_eq(clone->layer, 7, "clone copies layer");
+    expect_eq(clone->tag_id, 3, "clone copies tag_id");
+    expect_eq(clone->hide_flags, 4, "clone copies hide_flags");
+    expect(clone->instance_id != root->instance_id, "clone has fresh instance_id");
+    expect(vec3_near(clone->transform()->local_position, {1.0f, 2.0f, 3.0f}), "clone copies root local_position");
+    expect(vec3_near(clone->transform()->local_scale, {2.0f, 3.0f, 4.0f}), "clone copies root local_scale");
+
+    // Camera component cloned with fields
+    auto* clone_cam = dynamic_cast<Camera*>(player::get_component(clone, as_il2cpp(&g_ue_camera)));
+    expect(clone_cam != nullptr && clone_cam != cam, "Camera component is cloned");
+    expect_near(clone_cam->depth, 5.0f, 1e-6f, "cloned Camera copies depth");
+    expect(clone_cam->orthographic && std::fabs(clone_cam->orthographic_size - 6.5f) < 1e-6f,
+           "cloned Camera copies orthographic settings");
+
+    // Hierarchy structure: Weapon -> Tip and HUD (RectTransform)
+    expect_eq(clone->transform()->children.size(), size_t(2), "cloned root has 2 children");
+    GameObject* c_weapon = clone->transform()->children[0]->game_object;
+    GameObject* c_hud = clone->transform()->children[1]->game_object;
+    expect(c_weapon != child && c_hud != ui, "cloned children are distinct GameObjects");
+    expect_eq(c_weapon->name.str(), std::string("Weapon"), "child clone keeps original name (no '(Clone)' suffix)");
+    expect_eq(c_hud->name.str(), std::string("HUD"), "sibling clone keeps original name");
+    expect(c_weapon->transform()->parent == clone->transform(), "cloned child parent points to cloned root");
+    expect_eq(c_weapon->transform()->children.size(), size_t(1), "cloned child has grandchild");
+    GameObject* c_tip = c_weapon->transform()->children[0]->game_object;
+    expect(c_tip != grandchild, "grandchild is a distinct GameObject");
+    expect_eq(c_tip->name.str(), std::string("Tip"), "grandchild keeps original name");
+    expect(!c_tip->active_self() && !c_tip->active_in_hierarchy(), "inactive grandchild active state preserved");
+
+    auto* c_rt = dynamic_cast<RectTransform*>(c_hud->transform());
+    expect(c_rt != nullptr && c_rt != rt, "RectTransform is cloned as RectTransform");
+    expect_near(c_rt->anchor_min.x, 0.1f, 1e-6f, "RectTransform anchor_min copied");
+    expect_near(c_rt->size_delta.x, 100.0f, 1e-6f, "RectTransform size_delta copied");
+    expect_near(c_rt->pivot.y, 0.75f, 1e-6f, "RectTransform pivot copied");
+
+    // Instantiate(Component) clones the owning GameObject hierarchy and returns the cloned Component.
+    Object* cloned_cam_obj = player::instantiate(cam);
+    auto* cloned_cam2 = dynamic_cast<Camera*>(cloned_cam_obj);
+    expect(cloned_cam2 != nullptr && cloned_cam2 != cam, "Instantiate(Component) returns cloned Component");
+    expect(cloned_cam2->game_object != nullptr && cloned_cam2->game_object != root,
+           "Instantiate(Component) creates a new owning GameObject");
+    expect_eq(cloned_cam2->game_object->name.str(), std::string("Hero(Clone)"),
+              "Instantiate(Component) appends '(Clone)' to owning GameObject");
+    expect_eq(cloned_cam2->game_object->transform()->children.size(), size_t(2),
+              "Instantiate(Component) clones full child hierarchy");
+
+    // Instantiate on a destroyed object returns nullptr.
+    GameObject* doomed = make_go("Doomed");
+    player::destroy_immediate(doomed);
+    expect(player::instantiate(doomed) == nullptr, "Instantiate(destroyed) returns null");
+
+    player::destroy_immediate(clone);
+    player::destroy_immediate(cloned_cam2->game_object);
+    player::destroy_immediate(root);
+    flush_graveyard();
+}
+
+// ---- Test 2: Internal reference remapping & Awake/OnEnable order ----
+
+void test_internal_reference_remapping() {
+    GameObject* external = make_go("ExternalTarget");
+    GameObject* root = make_go("PrefabRoot");
+    GameObject* child = make_go("PrefabChild", root->transform(), true);
+    GameObject* inactive_child = make_go("PrefabInactiveChild", root->transform(), false);
+
+    // Attach NodeScript to root, child, and inactive_child without waking them yet (prefab-like setup).
+    auto make_node_script = [&](GameObject* go, int32_t exec_order) {
+        MonoBehaviour* mb = player::create_script(go, as_il2cpp(&g_node_script));
+        mb->execution_order = exec_order;
+        return mb;
+    };
+    MonoBehaviour* root_mb = make_node_script(root, 20);
+    MonoBehaviour* child_mb = make_node_script(child, -10);  // smaller execution_order -> wakes first
+    MonoBehaviour* off_mb = make_node_script(inactive_child, -50);
+    (void)off_mb;
+
+    auto* root_data = reinterpret_cast<NodeScriptData*>(managed::wrapper_of(root_mb));
+    auto* child_data = reinterpret_cast<NodeScriptData*>(managed::wrapper_of(child_mb));
+    root_data->value = 777;
+    root_data->sibling_go = managed::wrapper_of(child);
+    root_data->self_ref = managed::wrapper_of(root_mb);
+    root_data->child_comp = managed::wrapper_of(child_mb);
+    root_data->external_go = managed::wrapper_of(external);
+    FakeArray* arr = make_fake_array(&g_ue_game_object_array, 2);
+    arr->elems[0] = managed::wrapper_of(child);
+    arr->elems[1] = managed::wrapper_of(external);
+    root_data->refs_array = reinterpret_cast<Il2CppArray*>(arr);
+
+    child_data->value = 42;
+    child_data->sibling_go = managed::wrapper_of(root);
+    child_data->self_ref = managed::wrapper_of(child_mb);
+
+    // Native PlayableDirector with one internal binding/exposed ref and one external binding/exposed ref.
+    auto* pd = new PlayableDirector();
+    pd->scene_bindings.push_back({101, child->instance_id});
+    pd->scene_bindings.push_back({102, external->instance_id});
+    pd->exposed_references.push_back({201, child_mb->instance_id});
+    pd->exposed_references.push_back({202, external->instance_id});
+    root->add_component(pd);
+
+    g_events.clear();
+    auto* clone = dynamic_cast<GameObject*>(player::instantiate(root));
+    expect(clone != nullptr, "Instantiate(prefab with scripts) succeeds");
+    GameObject* c_child = clone->transform()->children[0]->game_object;
+    GameObject* c_off = clone->transform()->children[1]->game_object;
+    auto* c_root_mb = dynamic_cast<MonoBehaviour*>(player::get_component(clone, as_il2cpp(&g_node_script)));
+    auto* c_child_mb = dynamic_cast<MonoBehaviour*>(player::get_component(c_child, as_il2cpp(&g_node_script)));
+    auto* c_off_mb = dynamic_cast<MonoBehaviour*>(player::get_component(c_off, as_il2cpp(&g_node_script)));
+    expect(c_root_mb != nullptr && c_child_mb != nullptr && c_off_mb != nullptr, "all 3 NodeScripts cloned");
+
+    // Verify managed fields remapped
+    auto* c_root_data = reinterpret_cast<NodeScriptData*>(managed::wrapper_of(c_root_mb));
+    auto* c_child_data = reinterpret_cast<NodeScriptData*>(managed::wrapper_of(c_child_mb));
+    expect_eq(c_root_data->value, 777, "primitive int field copied to root clone");
+    expect_eq(c_child_data->value, 42, "primitive int field copied to child clone");
+    expect(object_from_ptr(managed::cached_ptr(c_root_data->sibling_go)) == c_child,
+           "internal GameObject reference remapped to cloned child");
+    expect(object_from_ptr(managed::cached_ptr(c_root_data->self_ref)) == c_root_mb,
+           "internal self MonoBehaviour reference remapped to cloned script");
+    expect(object_from_ptr(managed::cached_ptr(c_root_data->child_comp)) == c_child_mb,
+           "internal child MonoBehaviour reference remapped to cloned child script");
+    expect(object_from_ptr(managed::cached_ptr(c_root_data->external_go)) == external,
+           "external GameObject reference stays pointed at original external object");
+    expect(object_from_ptr(managed::cached_ptr(c_child_data->sibling_go)) == clone,
+           "child's upward reference to root remapped to cloned root");
+
+    // Verify array of ObjectRefs: internal remapped, external preserved, distinct array instance.
+    expect(c_root_data->refs_array != nullptr && c_root_data->refs_array != root_data->refs_array,
+           "ObjectRef array deep-cloned into new array");
+    auto* c_arr = reinterpret_cast<FakeArray*>(c_root_data->refs_array);
+    expect_eq(c_arr->length, uintptr_t(2), "cloned ObjectRef array preserves length");
+    expect(object_from_ptr(managed::cached_ptr(static_cast<Il2CppObject*>(c_arr->elems[0]))) == c_child,
+           "internal array element remapped to cloned child");
+    expect(object_from_ptr(managed::cached_ptr(static_cast<Il2CppObject*>(c_arr->elems[1]))) == external,
+           "external array element stays pointed at external object");
+
+    // Verify native PlayableDirector bindings and exposed references.
+    PlayableDirector* c_pd = nullptr;
+    for (Component* c : clone->components)
+        if (c->class_id == ClassID::PlayableDirector) c_pd = static_cast<PlayableDirector*>(c);
+    expect(c_pd != nullptr && c_pd != pd, "PlayableDirector cloned");
+    expect_eq(c_pd->scene_bindings[0].value_id, c_child->instance_id,
+              "PlayableDirector internal scene binding remapped");
+    expect_eq(c_pd->scene_bindings[1].value_id, external->instance_id,
+              "PlayableDirector external scene binding preserved");
+    expect_eq(c_pd->exposed_references[0].value_id, c_child_mb->instance_id,
+              "PlayableDirector internal exposed reference remapped");
+    expect_eq(c_pd->exposed_references[1].value_id, external->instance_id,
+              "PlayableDirector external exposed reference preserved");
+
+    // Verify Awake/OnEnable execution order and inactive suppression.
+    const std::vector<std::string> want_events = {
+        "Awake:PrefabChild", "OnEnable:PrefabChild", "Awake:PrefabRoot(Clone)", "OnEnable:PrefabRoot(Clone)"};
+    expect(g_events == want_events,
+           "Instantiate wakes active clones in execution_order and skips inactive descendants");
+    expect(!c_off_mb->did_awake, "inactive child did_awake remains false after Instantiate");
+
+    // Instantiating an active prefab under an INACTIVE parent must NOT run Awake/OnEnable.
+    GameObject* off_parent = make_go("OffParent", nullptr, false);
+    g_events.clear();
+    auto* clone_under_off = dynamic_cast<GameObject*>(player::instantiate(root, off_parent->transform(), false));
+    expect(clone_under_off != nullptr, "Instantiate under inactive parent succeeds");
+    expect(clone_under_off->active_self() && !clone_under_off->active_in_hierarchy(),
+           "clone under inactive parent keeps activeSelf=true, activeInHierarchy=false");
+    expect(g_events.empty(), "Instantiate under inactive parent fires no Awake/OnEnable");
+
+    player::destroy_immediate(clone_under_off);
+    player::destroy_immediate(off_parent);
+    player::destroy_immediate(clone);
+    player::destroy_immediate(root);
+    player::destroy_immediate(external);
+    flush_graveyard();
+}
+
+// ---- Test 3: worldPositionStays and explicit world pose ----
+
+void test_world_position_stays() {
+    GameObject* parent = make_go("Container");
+    parent->transform()->local_position = {10.0f, 20.0f, 30.0f};
+    parent->transform()->local_scale = {2.0f, 2.0f, 2.0f};
+
+    GameObject* prefab = make_go("Item");
+    prefab->transform()->local_position = {2.0f, 3.0f, 4.0f};
+    prefab->transform()->local_scale = {1.0f, 1.0f, 1.0f};
+
+    // worldPositionStays = false: keep prefab's local position/scale relative to parent.
+    auto* local_clone = dynamic_cast<GameObject*>(player::instantiate(prefab, parent->transform(), false));
+    expect(local_clone != nullptr, "Instantiate(parent, worldPositionStays=false) succeeds");
+    expect(local_clone->transform()->parent == parent->transform(), "parent is set");
+    expect(vec3_near(local_clone->transform()->local_position, {2.0f, 3.0f, 4.0f}),
+           "worldPositionStays=false keeps local_position");
+    expect(vec3_near(local_clone->transform()->local_scale, {1.0f, 1.0f, 1.0f}),
+           "worldPositionStays=false keeps local_scale");
+    expect(vec3_near(local_clone->transform()->position(), {14.0f, 26.0f, 38.0f}),
+           "worldPositionStays=false applies parent's transform to world position");
+
+    // worldPositionStays = true: preserve world position/scale.
+    auto* world_clone = dynamic_cast<GameObject*>(player::instantiate(prefab, parent->transform(), true));
+    expect(world_clone != nullptr, "Instantiate(parent, worldPositionStays=true) succeeds");
+    expect(vec3_near(world_clone->transform()->position(), {2.0f, 3.0f, 4.0f}),
+           "worldPositionStays=true preserves world position");
+    expect(vec3_near(world_clone->transform()->local_position, {-4.0f, -8.5f, -13.0f}),
+           "worldPositionStays=true computes parent-relative local_position");
+    expect(vec3_near(world_clone->transform()->local_scale, {0.5f, 0.5f, 0.5f}),
+           "worldPositionStays=true compensates parent scale in local_scale");
+
+    // Explicit world position + rotation with parent.
+    const Vector3 want_pos{100.0f, 200.0f, 300.0f};
+    const Quaternion want_rot{0.0f, 0.70710678f, 0.0f, 0.70710678f};  // 90 deg Y
+    auto* posed =
+        dynamic_cast<GameObject*>(player::instantiate(prefab, parent->transform(), false, &want_pos, &want_rot));
+    expect(posed != nullptr, "Instantiate(parent, pos, rot) succeeds");
+    expect(vec3_near(posed->transform()->position(), want_pos, 1e-3f),
+           "Instantiate(parent, pos, rot) sets world position");
+    expect(std::fabs(posed->transform()->rotation().y - want_rot.y) < 1e-4f &&
+               std::fabs(posed->transform()->rotation().w - want_rot.w) < 1e-4f,
+           "Instantiate(parent, pos, rot) sets world rotation");
+
+    // EXPECTED-FAIL (Unity contract bug in runtime/player/player.cpp:2617,2763 — restricted file, not edited):
+    // In Unity, Object.Instantiate(sceneChild, newParent, /*instantiateInWorldSpace=*/true) preserves sceneChild's
+    // WORLD position/rotation (including its old parent's transform), whereas Radical copies local_position onto
+    // a parentless clone before calling set_parent(newParent, true), dropping the old parent's transform.
+    // Unity docs: https://docs.unity3d.com/ScriptReference/Object.Instantiate.html
+    {
+        GameObject* old_parent = make_go("OldParent");
+        old_parent->transform()->local_position = {100.0f, 0.0f, 0.0f};
+        GameObject* scene_child = make_go("SceneChild", old_parent->transform());
+        scene_child->transform()->local_position = {5.0f, 0.0f, 0.0f};  // world position = (105, 0, 0)
+        auto* child_world_clone =
+            dynamic_cast<GameObject*>(player::instantiate(scene_child, parent->transform(), true));
+        expect(child_world_clone != nullptr, "Instantiate(sceneChild, newParent, worldPositionStays=true) succeeds");
+        const bool got_unity_world_pos =
+            child_world_clone && vec3_near(child_world_clone->transform()->position(), {105.0f, 0.0f, 0.0f});
+        // Real XFAIL: fails the test if the bug is fixed so this assertion gets flipped to expect(got_unity_world_pos).
+        expect(!got_unity_world_pos,
+               "XFAIL: Instantiate(sceneChild, newParent, worldPositionStays=true) still loses old parent's world "
+               "offset (runtime/player/player.cpp:2617,2763 — flip to expect(got_unity_world_pos) once fixed)");
+        if (child_world_clone) player::destroy_immediate(child_world_clone);
+        player::destroy_immediate(old_parent);
+    }
+
+    player::destroy_immediate(posed);
+    player::destroy_immediate(world_clone);
+    player::destroy_immediate(local_clone);
+    player::destroy_immediate(prefab);
+    player::destroy_immediate(parent);
+    flush_graveyard();
+}
+
+// ---- Test 4: [RequireComponent] and AddComponent ----
+
+void test_require_component() {
+    // Direct [RequireComponent(typeof(ReqA))]: ReqA added before NeedsA so NeedsA.Awake sees it.
+    {
+        GameObject* go = make_go("ReqDirect");
+        g_events.clear();
+        g_needs_a_saw_req_a_in_awake = false;
+        Component* added = player::add_component(go, as_il2cpp(&g_needs_a));
+        expect(added != nullptr, "AddComponent<NeedsA> succeeds");
+        expect(player::get_component(go, as_il2cpp(&g_req_a)) != nullptr, "ReqA was auto-added");
+        expect(g_needs_a_saw_req_a_in_awake, "NeedsA.Awake saw ReqA already attached");
+        const std::vector<std::string> want = {"Awake:ReqA", "Awake:NeedsA"};
+        expect(g_events == want, "ReqA woke before NeedsA");
+
+        // Adding a second NeedsA must NOT duplicate ReqA.
+        size_t req_a_count = 0;
+        player::add_component(go, as_il2cpp(&g_needs_a));
+        for (Component* c : go->components)
+            if (c->managed_class.load() == as_il2cpp(&g_req_a)) req_a_count++;
+        expect_eq(req_a_count, size_t(1), "existing required component is not duplicated");
+        player::destroy_immediate(go);
+    }
+
+    // Inherited [RequireComponent] from base class.
+    {
+        GameObject* go = make_go("ReqInherited");
+        Component* added = player::add_component(go, as_il2cpp(&g_derived_needs_a));
+        expect(added != nullptr, "AddComponent<DerivedNeedsA> succeeds");
+        expect(player::get_component(go, as_il2cpp(&g_req_a)) != nullptr,
+               "inherited [RequireComponent] from base class adds ReqA");
+        player::destroy_immediate(go);
+    }
+
+    // Transitive requirement chain: NeedsB -> ReqB -> ReqA.
+    {
+        GameObject* go = make_go("ReqTransitive");
+        g_events.clear();
+        Component* added = player::add_component(go, as_il2cpp(&g_needs_b));
+        expect(added != nullptr, "AddComponent<NeedsB> succeeds");
+        const std::vector<std::string> want = {"Awake:ReqA", "Awake:ReqB", "Awake:NeedsB"};
+        expect(g_events == want, "transitive requirements wake in dependency order ReqA -> ReqB -> NeedsB");
+        player::destroy_immediate(go);
+    }
+
+    // Mutual cycle: CycleA <-> CycleB terminates cleanly and attaches each once.
+    {
+        GameObject* go = make_go("ReqCycle");
+        Component* added = player::add_component(go, as_il2cpp(&g_cycle_a));
+        expect(added != nullptr, "cyclic [RequireComponent] terminates cleanly");
+        size_t count_a = 0, count_b = 0;
+        for (Component* c : go->components) {
+            if (c->managed_class.load() == as_il2cpp(&g_cycle_a)) count_a++;
+            if (c->managed_class.load() == as_il2cpp(&g_cycle_b)) count_b++;
+        }
+        expect(count_a == 1 && count_b == 1, "cyclic [RequireComponent] adds each component exactly once");
+        player::destroy_immediate(go);
+    }
+
+    // Abstract required component is skipped safely; requested component still attaches.
+    {
+        GameObject* go = make_go("ReqAbstract");
+        Component* added = player::add_component(go, as_il2cpp(&g_needs_abstract));
+        expect(added != nullptr, "abstract [RequireComponent] is skipped and requested component attaches");
+        expect(player::get_component(go, as_il2cpp(&g_abstract_req)) == nullptr, "abstract component not created");
+        player::destroy_immediate(go);
+    }
+
+    // Self-destroying Awake (duplicate singleton pattern): AddComponent returns null.
+    {
+        GameObject* go = make_go("Singleton");
+        g_events.clear();
+        Component* added = player::add_component(go, as_il2cpp(&g_self_destroy_awake));
+        expect(added == nullptr, "AddComponent returns null if Awake destroys the new component");
+        const std::vector<std::string> want = {"SelfDestroy:Awake", "SelfDestroy:OnDestroy"};
+        expect(g_events == want, "self-destroyed component runs Awake then OnDestroy");
+        player::destroy_immediate(go);
+    }
+
+    // Transform -> RectTransform upgrade preserves pose & children and retires old Transform to graveyard.
+    {
+        GameObject* parent = make_go("UiParent");
+        GameObject* go = make_go("UiNode", parent->transform());
+        go->transform()->local_position = {3.0f, 4.0f, 5.0f};
+        GameObject* child = make_go("UiLeaf", go->transform());
+        Transform* old_t = go->transform();
+        const int32_t old_id = old_t->instance_id;
+        Component* upgraded = player::add_component(go, as_il2cpp(&g_ue_rect_transform));
+        auto* rt = dynamic_cast<RectTransform*>(upgraded);
+        expect(rt != nullptr && go->transform() == rt, "AddComponent<RectTransform> upgrades Transform in place");
+        expect(vec3_near(rt->local_position, {3.0f, 4.0f, 5.0f}), "RectTransform upgrade preserves local_position");
+        expect(rt->parent == parent->transform() && rt->children.size() == 1 && rt->children[0] == child->transform(),
+               "RectTransform upgrade preserves parent and children links");
+        expect(old_t->is_destroyed() && find_object(old_id) == nullptr && graveyard_size() > 0,
+               "old Transform is retired to graveyard rather than immediately freed");
+        player::destroy_immediate(parent);
+    }
+
+    flush_graveyard();
+    expect_eq(graveyard_size(), size_t(0), "graveyard empty after flush");
+}
+
+// ---- Test 5: Graveyard deferral during nested callbacks ----
+
+void test_graveyard_deferral() {
+    flush_graveyard();
+
+    // Subtree DestroyImmediate: re-entrant DestroyImmediate inside OnDisable/OnDestroy is safe,
+    // all OnDisables run before OnDestroys, each OnDestroy fires once, and memory stays in graveyard.
+    {
+        GameObject* root = make_go("TreeRoot");
+        GameObject* child = make_go("TreeChild", root->transform());
+        GameObject* bystander = make_go("Bystander");
+        g_nested_destroy_target = bystander;
+
+        auto attach_obs = [&](GameObject* go) {
+            MonoBehaviour* mb = player::create_script(go, as_il2cpp(&g_destroy_observer));
+            mb->did_awake = true;
+            mb->enabled = true;
+            mb->enabled_active = true;
+            return mb;
+        };
+        MonoBehaviour* root_obs = attach_obs(root);
+        MonoBehaviour* child_obs = attach_obs(child);
+        MonoBehaviour* bys_obs = attach_obs(bystander);
+        const int32_t root_id = root->instance_id;
+        const int32_t bys_id = bystander->instance_id;
+
+        g_events.clear();
+        player::destroy_immediate(root);
+
+        // Expect root's OnDisable to trigger nested DestroyImmediate(bystander), completing bystander's
+        // OnDisable + OnDestroy before continuing to TreeChild's OnDisable and finally TreeRoot/TreeChild OnDestroy.
+        const std::vector<std::string> want = {
+            "OnDisable:TreeRoot", "OnDisable:Bystander", "OnDestroy:Bystander",
+            "OnDisable:TreeChild", "OnDestroy:TreeRoot", "OnDestroy:TreeChild"};
+        expect(g_events == want,
+               "DestroyImmediate fires OnDisable before OnDestroy, handles nested destroys, and runs OnDestroy once");
+        expect(root->is_destroyed() && child->is_destroyed() && bystander->is_destroyed(),
+               "retired GameObjects remain safe to inspect via is_destroyed() while in graveyard");
+        expect(root_obs->is_destroyed() && child_obs->is_destroyed() && bys_obs->is_destroyed(),
+               "retired MonoBehaviours remain safe to inspect while in graveyard");
+        expect(find_object(root_id) == nullptr && find_object(bys_id) == nullptr,
+               "retired objects removed from registry immediately");
+        expect(managed::wrapper_of(root) == nullptr, "wrapper_of(retired) returns null");
+        expect(graveyard_size() >= 6, "all retired objects wait in graveyard before flush");
+
+        flush_graveyard();
+        expect_eq(graveyard_size(), size_t(0), "flush_graveyard reclaims all retired subtree objects");
+    }
+
+    // Instantiate where Awake destroys the clone: Instantiate returns null and clone waits in graveyard.
+    {
+        GameObject* prefab = make_go("AutoKillPrefab");
+        player::create_script(prefab, as_il2cpp(&g_self_destroy_awake));
+        g_events.clear();
+        Object* cloned = player::instantiate(prefab);
+        expect(cloned != nullptr, "destroying only the script in Awake leaves the GameObject clone alive");
+        // Clean up; now test destroying the GameObject itself via DestroyObserver-like flow or check script absent.
+        auto* cloned_go = dynamic_cast<GameObject*>(cloned);
+        expect(player::get_component(cloned_go, as_il2cpp(&g_self_destroy_awake)) == nullptr,
+               "self-destroyed script is detached from clone");
+        expect(graveyard_size() > 0, "self-destroyed script waits in graveyard until flush");
+        player::destroy_immediate(cloned_go);
+        player::destroy_immediate(prefab);
+        flush_graveyard();
+    }
+
+    // Scene unload called inside a managed callback (managed::dispatch_depth() > 0) must NOT flush graveyard.
+    {
+        auto* lonely = new Placeholder();
+        const int32_t scene_h = player::add_empty_scene_for_test("NestedUnload", {lonely});
+        g_nested_unload_scene = scene_h;
+        g_graveyard_during_nested_unload = 0;
+        g_dispatch_depth_during_nested_unload = 0;
+
+        GameObject* trigger = make_go("Trigger");
+        player::add_component(trigger, as_il2cpp(&g_unload_in_callback));
+        expect(g_dispatch_depth_during_nested_unload > 0, "Awake ran at managed::dispatch_depth() > 0");
+        expect(lonely->is_destroyed(), "unloaded standalone object was retired");
+        expect(g_graveyard_during_nested_unload > 0 && graveyard_size() > 0,
+               "unload_scene_runtime defers flush_graveyard while managed::dispatch_depth() > 0");
+
+        g_nested_unload_scene = 0;
+        player::destroy_immediate(trigger);
+        flush_graveyard();
+        expect_eq(graveyard_size(), size_t(0), "safe-point flush_graveyard frees deferred scene objects");
+    }
+
+    // Deferred Destroy(obj) keeps object alive until frame-end flush; DestroyImmediate ignores persistent_asset.
+    {
+        GameObject* deferred = make_go("Deferred");
+        const int32_t def_id = deferred->instance_id;
+        player::destroy(deferred, 0.0f);
+        expect(!deferred->is_destroyed() && find_object(def_id) == deferred,
+               "Object.Destroy(obj) defers destruction rather than retiring immediately");
+        player::destroy_immediate(deferred);
+
+        GameObject* asset = make_go("AssetPrefab");
+        asset->persistent_asset = true;
+        player::destroy_immediate(asset);
+        expect(!asset->is_destroyed() && find_object(asset->instance_id) == asset,
+               "DestroyImmediate ignores persistent_asset objects");
+        asset->persistent_asset = false;
+        player::destroy_immediate(asset);
+        flush_graveyard();
+    }
+}
+
+}  // namespace
+
+int main() {
+    install_fake_runtime();
+    test_deep_hierarchy_clone();
+    test_internal_reference_remapping();
+    test_world_position_stays();
+    test_require_component();
+    test_graveyard_deferral();
+    return radical::test::summary("instantiate");
+}

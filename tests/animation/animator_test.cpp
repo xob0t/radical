@@ -1207,8 +1207,8 @@ int main() {
         const render::PropValue* pv_color = pb ? pb->find(color_id) : nullptr;
         expect(sr->has_property_block && pb != nullptr,
                "animated material curve marks has_property_block and exposes property_block_if_any() for draw");
-        expect(pv_fade && near(pv_fade->v[0], 0.35f) && pv_color && near(pv_color->v[3], 0.25f) &&
-                   near(pv_color->v[0], 1.0f),
+        expect(pv_fade && near(pv_fade->as_float(), 0.35f) && pv_color && near(pv_color->vec_component(3), 0.25f) &&
+                   near(pv_color->vec_component(0), 1.0f),
                "animated float and color-channel material overrides reach the draw property block");
     }
 
