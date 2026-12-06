@@ -60,21 +60,100 @@ struct Globals {
     Il2CppClass* serialize_reference = nullptr;
     Il2CppClass* scriptable_object = nullptr;
     Il2CppClass* serialization_callback_receiver = nullptr;
+    Il2CppClass* string_class = nullptr;
+    Il2CppString* empty_string = nullptr;
+    Il2CppGCHandle empty_string_handle = nullptr;
     uint32_t object_header = 16;
 };
 Globals g;
 
 void init_globals() {
-    if (g.ready) return;
+    if (g.ready || !il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get()) return;
     g.ready = true;
     g.serialize_field = managed::find_class("UnityEngine", "SerializeField");
     g.serialize_reference = managed::find_class("UnityEngine", "SerializeReference");
     g.scriptable_object = managed::find_class("UnityEngine", "ScriptableObject");
     g.serialization_callback_receiver = managed::find_class("UnityEngine", "ISerializationCallbackReceiver");
+    g.string_class = managed::find_class("System", "String");
+    if (il2cpp::il2cpp_string_new_len) {
+        g.empty_string = il2cpp::il2cpp_string_new_len("", 0);
+        if (g.empty_string && il2cpp::il2cpp_gchandle_new) {
+            g.empty_string_handle =
+                il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(g.empty_string), false);
+        }
+    }
     if (Il2CppClass* obj = managed::find_class("System", "Object"))
         g.object_header = uint32_t(il2cpp::il2cpp_class_instance_size(obj));
     if (!g.serialize_field) RWARN("fields", "UnityEngine.SerializeField not in this build: only public fields are read");
 }
+
+// Shared immutable 0-length T[] singletons (equivalent to Array.Empty<T>()), rooted via GCHandle.
+Il2CppArray* empty_array_of(Il2CppClass* elem) {
+    if (!elem || !il2cpp::il2cpp_array_new) return nullptr;
+    if (!il2cpp::il2cpp_gchandle_new) return il2cpp::il2cpp_array_new(elem, 0);
+    static std::mutex mu;
+    static std::unordered_map<Il2CppClass*, Il2CppArray*> cache;
+    static std::vector<Il2CppGCHandle> handles;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(elem);
+        if (it != cache.end()) return it->second;
+    }
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, 0);
+    if (!arr) return nullptr;
+    Il2CppGCHandle h = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(arr), false);
+    if (!h) return arr;
+    std::lock_guard<std::mutex> lock(mu);
+    auto [it, inserted] = cache.emplace(elem, arr);
+    if (inserted) {
+        handles.push_back(h);
+        return arr;
+    }
+    if (il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(h);
+    return it->second;
+}
+
+struct ScopedStringPool {
+    static constexpr size_t kChunkSize = 1024;
+    static constexpr size_t kMaxEntries = 32768;
+
+    std::unordered_map<std::string, Il2CppString*> map;
+    std::vector<Il2CppGCHandle> chunk_handles;
+    Il2CppArray* cur_chunk = nullptr;
+    size_t cur_pos = 0;
+
+    ~ScopedStringPool() {
+        if (il2cpp::il2cpp_gchandle_free) {
+            for (Il2CppGCHandle h : chunk_handles) il2cpp::il2cpp_gchandle_free(h);
+        }
+    }
+
+    Il2CppString* intern(const std::string& s) {
+        auto it = map.find(s);
+        if (it != map.end()) return it->second;
+        Il2CppString* str = il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
+        if (!str || map.size() >= kMaxEntries || !g.string_class || !il2cpp::il2cpp_array_new ||
+            !il2cpp::il2cpp_gchandle_new || !il2cpp::il2cpp_gchandle_free) {
+            return str;
+        }
+        if (!cur_chunk || cur_pos >= kChunkSize) {
+            Il2CppArray* next = il2cpp::il2cpp_array_new(g.string_class, kChunkSize);
+            if (!next) return str;
+            Il2CppGCHandle h = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(next), false);
+            if (!h) return str;
+            chunk_handles.push_back(h);
+            cur_chunk = next;
+            cur_pos = 0;
+        }
+        auto** elems = static_cast<Il2CppObject**>(managed::array_data(cur_chunk));
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(cur_chunk), &elems[cur_pos++],
+                           reinterpret_cast<Il2CppObject*>(str));
+        map.emplace(s, str);
+        return str;
+    }
+};
+
+thread_local ScopedStringPool* t_string_pool = nullptr;
 
 struct SerializationCallbacks {
     const MethodInfo* before_serialize = nullptr;
@@ -500,7 +579,14 @@ private:
             case Kind::String: {
                 std::string s;
                 if (!r_.aligned_string(s)) return fail("bad string");
-                Il2CppString* str = il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
+                Il2CppString* str = nullptr;
+                if (s.empty() && g.empty_string) {
+                    str = g.empty_string;
+                } else if (t_string_pool) {
+                    str = t_string_pool->intern(s);
+                } else {
+                    str = il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
+                }
                 managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(str));
                 if (text) *text = "\"" + s + "\"";
                 return true;
@@ -651,7 +737,10 @@ private:
                     Il2CppArray* arr = nullptr;
                     if (count == 0) {
                         Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(slot);
-                        if (existing && il2cpp::il2cpp_array_length(existing) == 0) arr = existing;
+                        if (existing && il2cpp::il2cpp_array_length(existing) == 0)
+                            arr = existing;
+                        else
+                            arr = empty_array_of(ti.elem);
                     }
                     if (!arr) arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
                     if (count > 0 && !read_elements(ti, arr, count, depth)) return false;
@@ -668,9 +757,10 @@ private:
                         int32_t existing_size = 0;
                         std::memcpy(&existing_size, lb + ti.field_off1, sizeof existing_size);
                         // List<T>.ctor() initializes _items = s_emptyArray (length 0) and _size = 0.
-                        // Skip allocating a fresh empty T[0] when the list is already in that state.
+                        // Skip allocating a fresh empty T[0] when the list is already in that state,
+                        // and share the immutable T[0] singleton otherwise.
                         if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
-                            Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                            Il2CppArray* arr = empty_array_of(ti.elem);
                             managed::store_ref(list, lb + ti.field_off0, reinterpret_cast<Il2CppObject*>(arr));
                             std::memcpy(lb + ti.field_off1, &count, sizeof count);
                         }
@@ -766,9 +856,35 @@ private:
 
 }  // namespace
 
+struct StringPoolScope::Impl {
+    ScopedStringPool pool;
+    ScopedStringPool* prev = nullptr;
+};
+
+StringPoolScope::StringPoolScope() {
+    if (!il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get()) return;
+    init_globals();
+    if (!t_string_pool) {
+        impl_ = new Impl();
+        impl_->prev = t_string_pool;
+        t_string_pool = &impl_->pool;
+    }
+}
+
+StringPoolScope::~StringPoolScope() {
+    if (impl_) {
+        t_string_pool = impl_->prev;
+        delete impl_;
+    }
+}
+
 FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const uint8_t* data, size_t size,
                                     ser::SerializedFile* file, const std::string& what, bool build_summary) {
     init_globals();
+    // If no outer scope (e.g., SceneLoadScope) is active, pool strings across this asset's fields
+    // (helps large standalone ScriptableObjects such as localization tables).
+    std::unique_ptr<StringPoolScope> local_pool;
+    if (!t_string_pool && size >= 512) local_pool = std::make_unique<StringPoolScope>();
     FieldReadResult res;
     Reader rd(data, size, file, what, build_summary);
     bool ok = rd.read_fields(klass, reinterpret_cast<uint8_t*>(obj), obj, 0);
@@ -864,6 +980,8 @@ private:
                     Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(dst_slot);
                     if (existing && existing != src_arr && il2cpp::il2cpp_array_length(existing) == 0)
                         dst_arr = existing;
+                    else
+                        dst_arr = empty_array_of(ti.elem);
                 }
                 if (!dst_arr) dst_arr = il2cpp::il2cpp_array_new(ti.elem, len);
                 if (!dst_arr) return;
@@ -893,7 +1011,7 @@ private:
                     int32_t existing_size = 0;
                     std::memcpy(&existing_size, db + ti.field_off1, sizeof existing_size);
                     if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
-                        Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                        Il2CppArray* dst_arr = empty_array_of(ti.elem);
                         managed::store_ref(dst_list, db + ti.field_off0, reinterpret_cast<Il2CppObject*>(dst_arr));
                         std::memcpy(db + ti.field_off1, &count, sizeof count);
                     }
