@@ -22,17 +22,40 @@ Most of Radical is already portable C++17 because of the PS Vita port (`runtime/
 ### Why DXVK-Native
 - **Single D3D11 backend:** Keeps `runtime/gfx/d3d11/device_d3d11.cpp` as the shared PC backend across Windows and Linux.
 - **Native DXBC shader support:** Unity PC game data ships compiled DXBC shaders; DXVK translates DXBC to SPIR-V directly, avoiding a separate shader cross-compiler (`dxbc -> SPIR-V`) and duplicate pipeline state/binding code.
-- **Hardware & headless CPU support:** Targets standard Vulkan 1.3, so it runs on real Linux/Steam Deck GPUs (RADV, ANV, NVIDIA) and headlessly on CPU-only servers/CI/Colab VMs via **Mesa lavapipe** (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`, `mesa-vulkan-drivers`).
+- **Hardware & headless CPU support:** Targets standard Vulkan 1.3, so it runs on real Linux/Steam Deck GPUs (RADV, ANV, NVIDIA) and headlessly on CPU-only servers/CI/Colab VMs via **Mesa lavapipe** (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` or `lvp_icd.x86_64.json`, `mesa-vulkan-drivers`).
 
 ### Dependency, License, and Integration
-- **Upstream repository:** `doitsujin/dxvk` (DXVK-native is integrated in upstream DXVK).
+- **Upstream repository:** `doitsujin/dxvk` (DXVK-native is integrated in upstream DXVK; verified with `v2.6.1`).
 - **License:** **zlib License** (permissive; compatible with Radical's MIT code).
-- **Build & discovery:** DXVK uses Meson + Ninja (`meson setup -Denable_d3d11=true -Denable_dxgi=true -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false --buildtype=release`). Because DXVK is a Meson project rather than CMake, Radical does not vendor it or pull it implicitly with `FetchContent`; instead CMake discovers an installed DXVK-native prefix via `-DRADICAL_DXVK_NATIVE_DIR=<prefix>` or `pkg-config` (`dxvk-d3d11`, `dxvk-dxgi`), falling back to `device_null.cpp` when absent so non-GPU builds and CI stay fast and dependency-free.
+- **Reproducible DXVK-native build & install (Ubuntu 24.04 x86-64):**
+  ```bash
+  sudo apt-get install -y meson ninja-build cmake g++ pkg-config \
+    mesa-vulkan-drivers libvulkan-dev glslang-tools libsdl2-dev xvfb
+
+  git clone --depth 1 --branch v2.6.1 --recurse-submodules --shallow-submodules \
+    https://github.com/doitsujin/dxvk.git /tmp/dxvk-src
+  meson setup /tmp/dxvk-build /tmp/dxvk-src \
+    --buildtype=release \
+    --prefix=/opt/dxvk-native \
+    -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false \
+    -Denable_d3d11=true -Denable_dxgi=true
+  ninja -C /tmp/dxvk-build install
+  ```
+  `meson install` writes `libdxvk_d3d11.so*` and `libdxvk_dxgi.so*` under `<prefix>/lib` (or `<prefix>/lib/x86_64-linux-gnu`) and headers (`directx/d3d11.h`, `windows/...`) under `<prefix>/include/dxvk/` (manual copies of `include/native/` are also supported).
+- **CMake discovery & shipping:** Because DXVK is a Meson project rather than CMake, Radical does not vendor it or pull it implicitly with `FetchContent`; instead CMake discovers an installed DXVK-native prefix via `-DRADICAL_DXVK_NATIVE_DIR=<prefix>` (failing at configure time if `libdxvk_d3d11`/`libdxvk_dxgi` or `d3d11.h` is missing) or `pkg-config` (`dxvk-d3d11`, `dxvk-dxgi`), falling back to `device_null.cpp` when absent so non-GPU builds stay fast and dependency-free.
+  `runtime/render/render.cmake` sets `DT_RPATH` (`-Wl,--disable-new-dtags -Wl,-rpath,$ORIGIN -Wl,-rpath,<dxvk_lib_dir>`) so transitive `libdxvk_d3d11 -> libdxvk_dxgi` works both in the build tree and when shipping `libdxvk_d3d11.so*` and `libdxvk_dxgi.so*` directly beside `radical` (no `LD_LIBRARY_PATH` needed).
 
 ### Headless Offscreen Path (No Window / No Swapchain)
-When `RADICAL_WINDOW=hidden` on Linux (the default for headless builds):
-- Call `D3D11CreateDevice` directly with no `IDXGISwapChain` and no X11/Wayland/SDL display connection.
-- Allocate the backbuffer (`bb_tex_`) as a regular offscreen `ID3D11Texture2D` (`DXGI_FORMAT_R8G8B8A8_UNORM`, `D3D11_USAGE_DEFAULT`, `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`) paired with an offscreen depth-stencil texture.
+When `RADICAL_WINDOW=hidden` on Linux (the default for headless builds; `normal`/`noactivate` logs a one-time warning and renders offscreen):
+- Default `DXVK_WSI_DRIVER` to `SDL2` if unset and dynamically `dlopen("libSDL2-2.0.so.0")` to call `SDL_Init(SDL_INIT_VIDEO)` before `D3D11CreateDevice`. DXVK-native's SDL2 WSI queries Vulkan instance extensions via SDL2, which requires an X11 or Wayland display server (SDL2's `dummy` and `offscreen` drivers do not expose Vulkan extensions). On display-less servers, containers, or CI/Colab VMs, wrap runs in `xvfb-run -a`:
+  ```bash
+  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    RADICAL_WINDOW=hidden RADICAL_AUDIO=null \
+    xvfb-run -a ./build/radical --game ... --frames 300
+  ```
+  Radical keeps zero build-time SDL2 dependency. If no GPU device can be created, Radical logs an error and exits non-zero when `RADICAL_RENDER_SHOT` is set.
+- Call `D3D11CreateDevice` directly with no `IDXGISwapChain` and no Radical-owned window.
+- Allocate the backbuffer (`bb_tex_`) as a regular offscreen `ID3D11Texture2D` (`DXGI_FORMAT_R8G8B8A8_UNORM`, `D3D11_USAGE_DEFAULT`, `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`) paired with an offscreen depth-stencil texture; creation failures log the `HRESULT` and fail device init.
 - `present()` calls `ctx_->Flush()`.
 - `read_pixels()` and `copy_backbuffer()` use the existing `D3D11_USAGE_STAGING` copy + `Map` path unchanged, so `RADICAL_RENDER_SHOT` and GrabPass work identically to Windows.
 - `resize()` recreates the offscreen color and depth textures.
@@ -68,5 +91,5 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 ## 6. Phased Delivery
 
 1. **PR 1 (Engine + Headless Host + Non-GPU `ctest`):** `docs/linux.md`, Linux CMake configuration, `platform_posix.cpp`, `stubs_sysv_x64.cpp` + SysV ABI rules, `input_headless.cpp`, `device_null.cpp`, `hosts/linux/main.cpp`, non-GPU `ctest` passing on Linux.
-2. **PR 2 (DXVK-Native Headless Renderer + T2D Verification):** DXVK-native + lavapipe offscreen path in `device_d3d11.cpp`, GPU `ctest` on Linux, `dn2cpp` Linux `GameAssembly.so` build, headless T2D frame capture, run-to-run determinism check, and MAD comparison against Windows D3D11.
+2. **PR 2 (DXVK-Native Headless Renderer + T2D Verification):** DXVK-native + lavapipe offscreen path in `device_d3d11.cpp`, GPU `ctest` on Linux, headless T2D frame capture, run-to-run determinism check, and pixel comparison against Windows D3D11. (First-class Linux `GameAssembly.so` build pipeline integration will land separately in `tools/recovered/build.py`.)
 3. **Phase 3 (Later):** Windowed SDL2/SDL3 host, real keyboard/mouse/gamepad input, desktop audio output, and Steam Deck validation.

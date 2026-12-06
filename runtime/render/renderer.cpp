@@ -58,6 +58,8 @@ std::string shot_out_dir() {
     return d + "/";
 }
 
+bool g_render_shot_failed = false;
+
 void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
     std::vector<uint8_t> rgba;
     if (!read_back(rt, 0, 0, w, h, rgba)) {
@@ -77,6 +79,7 @@ void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
     }
     std::string path = shot_out_dir() + file;
     bool ok = image::write_png(path, flipped.data(), w, h);
+    if (!ok) g_render_shot_failed = true;
     std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
                        std::to_string(h) + ")";
     if (ok) RLOG("render-probe", "%s", line.c_str());
@@ -101,7 +104,14 @@ void capture_render_shots(const std::vector<Camera*>& cameras) {
             }
     }
     int f = frame_number();
-    if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
+    if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end()) return;
+    if (!device()) {
+        g_render_shot_failed = true;
+        std::string line = "FAIL render: RADICAL_RENDER_SHOT frame " + std::to_string(f) + " skipped: no GPU device";
+        RERROR("render-probe", "%s", line.c_str());
+        report::note_probe(line);
+        return;
+    }
     // Reading back and encoding the PNGs is test tooling, not the frame's work: left out of every per-frame figure.
     profile::Excluded tooling;
     int bw = 0, bh = 0;
@@ -1577,6 +1587,8 @@ gfx::Device* device() {
     return gfx::device();
 }
 
+bool render_shot_failed() { return g_render_shot_failed; }
+
 Camera* current_camera() { return g_current && !g_current->is_destroyed() ? g_current : nullptr; }
 int frame_number() { return g_frame; }
 
@@ -2071,6 +2083,9 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
+    if (!dev) {
+        RERROR_ONCE("render", "no GPU device available; rendering skipped (on headless Linux with DXVK-native, run under xvfb-run)");
+    }
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
     {

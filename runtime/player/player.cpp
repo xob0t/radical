@@ -4189,6 +4189,14 @@ int run(const Options& options) {
         return 2;
     }
 
+    const char* render_shots = std::getenv("RADICAL_RENDER_SHOT");
+    if (render_shots && *render_shots && !render::device()) {
+        RERROR("player", "RADICAL_RENDER_SHOT=%s requested, but no GPU device is available (on headless Linux with DXVK-native, run under xvfb-run)",
+               render_shots);
+        report::write(options.report_path);
+        return 1;
+    }
+
     // Scene load: every object is created first, then Awake and OnEnable per script.
     icalls::set_phase("scene load");
     std::vector<MonoBehaviour*> scene_scripts;
@@ -4232,7 +4240,11 @@ int run(const Options& options) {
             RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
                    options.probe.c_str());
         }
-        icalls::set_phase("shutdown");
+        if (render::render_shot_failed()) {
+        RERROR("player", "RADICAL_RENDER_SHOT capture failed (see errors above)");
+        if (rc == 0) rc = 1;
+    }
+    icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;
     }
@@ -4395,6 +4407,10 @@ int run(const Options& options) {
     // Without a frame limit (or stopped early), the last frame's progress line is written here.
     if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
         probe_progress("frame " + std::to_string(last_frame) + " end");
+    if (render::render_shot_failed()) {
+        RERROR("player", "RADICAL_RENDER_SHOT capture failed (see errors above)");
+        if (rc == 0) rc = 1;
+    }
     icalls::set_phase("shutdown");
     player_loop::log_summary();
     flush_graveyard_and_prune_ticks();
