@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -474,6 +475,16 @@ void transform_aabb(const Matrix4& m, const Vector3& lc, const Vector3& le, Vect
         std::fabs(m.m[1]) * le.x + std::fabs(m.m[5]) * le.y + std::fabs(m.m[9]) * le.z,
         std::fabs(m.m[2]) * le.x + std::fabs(m.m[6]) * le.y + std::fabs(m.m[10]) * le.z,
     };
+}
+
+bool frustum_culling_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_FRUSTUM_CULL");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "camera frustum culling off (RADICAL_FRUSTUM_CULL=0)");
+    }
+    return on != 0;
 }
 
 struct Frustum {
@@ -1583,7 +1594,7 @@ void render_camera_scene_components(Camera* cam) {
 
     Matrix4 view_mat, proj_mat, dummy_world;
     get_render_matrices(view_mat, proj_mat, dummy_world);
-    const Frustum frustum = Frustum::from_vp(proj_mat * view_mat);
+    const Frustum frustum = frustum_culling_enabled() ? Frustum::from_vp(proj_mat * view_mat) : Frustum{};
 
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
     if (Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr) {
@@ -1705,6 +1716,10 @@ void render_camera_scene_components(Camera* cam) {
         if (!lr->enabled || lr->force_rendering_off || lr->positions.size() < 2 || lr->is_destroyed()) return;
         GameObject* go = lr->game_object;
         if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (line_world_bounds(lr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
         Material* mat = lr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
@@ -1727,6 +1742,10 @@ void render_camera_scene_components(Camera* cam) {
         if (!go || !player::active_in_hierarchy(go) || go->is_destroyed()) return;
         Transform* t = go->transform();
         if (!t) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (trail_world_bounds(tr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
         Material* mat = tr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         Drawable d;
@@ -1750,6 +1769,12 @@ void render_camera_scene_components(Camera* cam) {
         if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
             pr->persistent_asset)
             continue;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (particles::renderer_world_bounds(pr, bc, be, player::state.frame_count) &&
+                !frustum.intersects_aabb(bc, be))
+                continue;
+        }
         Material* mat = pr->active_material(0);
         if (!mat) continue;
         int q = mat->queue();
