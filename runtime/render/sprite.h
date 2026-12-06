@@ -275,3 +275,29 @@ void forget_mesh_in_sprites(const Mesh* m);
 void forget_sprite_in_renderers(const Sprite* s);
 
 }  // namespace radical::render
+
+namespace radical {
+inline bool class_is_renderer_base(ClassID id) {
+    switch (id) {
+        case ClassID::SpriteRenderer:
+        case ClassID::MeshRenderer:
+        case ClassID::Renderer:
+        case ClassID::SpriteShapeRenderer:
+        case ClassID::SpriteMask:
+        case ClassID::TilemapRenderer:
+        case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
+        case ClassID::ParticleSystemRenderer:
+            return true;
+        default:
+            return false;
+    }
+}
+RADICAL_OBJECT_CAST_CLASS_ID(render::Sprite, ClassID::Sprite);
+RADICAL_OBJECT_CAST_PRED(render::Renderer, class_is_renderer_base);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteRenderer, ClassID::SpriteRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshFilter, ClassID::MeshFilter);
+RADICAL_OBJECT_CAST_CLASS_ID(render::MeshRenderer, ClassID::MeshRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteShapeRenderer, ClassID::SpriteShapeRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteMask, ClassID::SpriteMask);
+}  // namespace radical

@@ -18,6 +18,7 @@
 #include "assets/asset_objects.h"
 #include "animation/data.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "core/property_name.h"
 #include "core/profile.h"
 
@@ -617,7 +618,144 @@ int main() {
                "GameObject::tag() reference stays valid after interning 200+ additional tags");
     }
 
-    // CompactName semantics and PointerSet 1.5x growth + backward-shift deletion.
+    // 13. ClassCache<T>: generation-keyed immutable shared_ptr snapshots and comparator sorting.
+    {
+        ClassCache<Transform> cache(ClassID::Transform);
+        auto t1 = std::make_unique<Transform>();
+        auto t2 = std::make_unique<Transform>();
+        bool rebuilt = false;
+        auto snap1 = cache.get([](const Transform* a, const Transform* b) { return a->creation > b->creation; }, &rebuilt);
+        expect(rebuilt && snap1->size() >= 2, "ClassCache builds sorted snapshot on first call");
+        expect((*snap1)[0]->creation > (*snap1)[1]->creation, "ClassCache honors comparator order");
+
+        auto snap2 = cache.get([](const Transform* a, const Transform* b) { return a->creation > b->creation; }, &rebuilt);
+        expect(!rebuilt && snap2.get() == snap1.get(), "ClassCache reuses snapshot when generation is unchanged");
+
+        auto t3 = std::make_unique<Transform>();
+        auto snap3 = cache.get(&rebuilt);
+        expect(rebuilt && snap3.get() != snap1.get() && snap3->size() == snap1->size() + 1,
+               "ClassCache rebuilds on new object while keeping prior snapshot intact");
+        expect(snap1->size() + 1 == snap3->size(), "prior shared_ptr snapshot stays immutable across rebuild");
+    }
+
+    // 18. object_cast<T> / fast_object_cast<T> match RTTI across leaf and base classes.
+    {
+        auto* go = new GameObject();
+        auto* tr = new Transform();
+        auto* rt = new RectTransform();
+        auto* cam = new Camera();
+        auto* mb = new MonoBehaviour();
+        auto* anim = new Animator();
+        auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        auto* aoc = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        auto* al = new Behaviour(ClassID::AudioListener);
+        auto* ph = new Placeholder();
+
+        auto p = [](Object* o) { return reinterpret_cast<intptr_t>(o); };
+        expect(object_cast<Object>(p(go)) == go && object_cast<GameObject>(p(go)) == go &&
+                   object_cast<Component>(p(go)) == nullptr,
+               "object_cast distinguishes GameObject from Component");
+        expect(object_cast<Transform>(p(tr)) == tr && object_cast<RectTransform>(p(tr)) == nullptr &&
+                   object_cast<Component>(p(tr)) == tr && object_cast<Behaviour>(p(tr)) == nullptr,
+               "object_cast handles Transform without matching RectTransform or Behaviour");
+        expect(object_cast<Transform>(p(rt)) == rt && object_cast<RectTransform>(p(rt)) == rt &&
+                   object_cast<Component>(p(rt)) == rt,
+               "object_cast matches RectTransform to both RectTransform and Transform");
+        expect(object_cast<Camera>(p(cam)) == cam && object_cast<Behaviour>(p(cam)) == cam &&
+                   object_cast<MonoBehaviour>(p(cam)) == nullptr,
+               "object_cast handles Behaviour subclasses");
+        expect(object_cast<MonoBehaviour>(p(mb)) == mb && object_cast<Animator>(p(anim)) == anim &&
+                   object_cast<Animator>(p(mb)) == nullptr,
+               "object_cast distinguishes MonoBehaviour and Animator");
+        expect(object_cast<RuntimeAnimatorController>(p(ctrl)) == ctrl &&
+                   object_cast<RuntimeAnimatorController>(p(aoc)) == aoc &&
+                   object_cast<RuntimeAnimatorController>(p(go)) == nullptr,
+               "object_cast matches both AnimatorController and AnimatorOverrideController");
+        expect(object_cast<Behaviour>(p(al)) == al && object_cast<Component>(p(al)) == al &&
+                   object_cast<Camera>(p(al)) == nullptr,
+               "object_cast handles direct Behaviour(AudioListener)");
+        expect(object_cast<Component>(p(ph)) == ph && object_cast<Placeholder>(p(ph)) == ph &&
+                   object_cast<Behaviour>(p(ph)) == nullptr,
+               "object_cast handles Placeholder via Component predicate and RTTI fallback");
+
+        delete ph;
+        delete al;
+        delete aoc;
+        delete ctrl;
+        delete anim;
+        delete mb;
+        delete cam;
+        delete rt;
+        delete tr;
+        delete go;
+    }
+
+    // 19. object_from_ptr and find_object caches stay coherent across >512 objects, destroys, and set_instance_id.
+    {
+        std::vector<GameObject*> objs;
+        objs.reserve(600);
+        for (int i = 0; i < 600; i++) objs.push_back(new GameObject());
+        bool all_ok = true;
+        for (GameObject* o : objs) {
+            if (object_from_ptr(reinterpret_cast<intptr_t>(o)) != o || find_object(o->instance_id) != o) {
+                all_ok = false;
+                break;
+            }
+        }
+        expect(all_ok, "object_from_ptr and find_object resolve all 600 cached objects");
+
+        GameObject* victim = objs[123];
+        const int32_t old_id = victim->instance_id;
+        const int32_t moved_id = 918273;
+        expect(set_instance_id(victim, moved_id), "set_instance_id moves a cached object");
+        expect(find_object(old_id) == nullptr && find_object(moved_id) == victim,
+               "find_object cache invalidates the old id after set_instance_id");
+
+        const intptr_t victim_ptr = reinterpret_cast<intptr_t>(victim);
+        delete victim;
+        objs[123] = nullptr;
+        expect(object_from_ptr(victim_ptr) == nullptr && find_object(moved_id) == nullptr,
+               "object_from_ptr and find_object caches invalidate immediately on destroy");
+
+        for (GameObject* o : objs) delete o;
+    }
+
+    // 20. Main-thread object cache: targeted O(1) eviction on main-thread destroy/re-id and atomic invalidation
+    //     when a worker thread destroys an object.
+    {
+        profile::set_main_thread();
+        auto* a = new GameObject();
+        auto* b = new GameObject();
+        auto* c = new GameObject();
+        const int32_t a_id = a->instance_id;
+        const int32_t b_id = b->instance_id;
+        const intptr_t a_ptr = reinterpret_cast<intptr_t>(a);
+        const intptr_t b_ptr = reinterpret_cast<intptr_t>(b);
+        const intptr_t c_ptr = reinterpret_cast<intptr_t>(c);
+        expect(object_from_ptr(a_ptr) == a && object_from_ptr(b_ptr) == b && object_from_ptr(c_ptr) == c &&
+                   find_object(a_id) == a && find_object(b_id) == b && find_object(c->instance_id) == c,
+               "main cache: populates live and id entries");
+
+        expect(set_instance_id(a, 918274), "main cache: set_instance_id succeeds");
+        expect(find_object(a_id) == nullptr && find_object(918274) == a && find_object(b_id) == b,
+               "main cache: targeted eviction clears old id without disturbing other entries");
+
+        delete a;
+        expect(object_from_ptr(a_ptr) == nullptr && find_object(918274) == nullptr &&
+                   object_from_ptr(b_ptr) == b && find_object(b_id) == b,
+               "main cache: main-thread destroy evicts destroyed object while keeping live siblings valid");
+
+        // Worker-thread destroy invalidates the main-thread cache atomically via g_main_*_epoch.
+        const int32_t c_id = c->instance_id;
+        std::thread worker([c]() { delete c; });
+        worker.join();
+        expect(object_from_ptr(c_ptr) == nullptr && find_object(c_id) == nullptr &&
+                   object_from_ptr(b_ptr) == b && find_object(b_id) == b,
+               "main cache: off-main destroy invalidates stale entry cleanly");
+        delete b;
+    }
+
+    // 21. CompactName semantics and PointerSet 1.5x growth + backward-shift deletion.
     {
         CompactName empty_n;
         expect(empty_n.empty() && empty_n.size() == 0 && empty_n.heap_bytes() == 0 && std::strcmp(empty_n.c_str(), "") == 0,
