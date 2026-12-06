@@ -102,12 +102,13 @@ const ser::Field kMinMaxCurveFields[] = {
 SER_TABLE(kMinMaxCurveTable, "MinMaxCurve", kMinMaxCurveFields);
 
 struct GradientData {
-    int32_t mode = 0;
-    int32_t color_count = 2;
-    int32_t alpha_count = 2;
+    int32_t mode = -1;
+    int32_t color_count = -1;
+    int32_t alpha_count = -1;
     ColorData key0, key1, key2, key3, key4, key5, key6, key7;
     uint32_t ctime0 = 0, ctime1 = 0, ctime2 = 0, ctime3 = 0, ctime4 = 0, ctime5 = 0, ctime6 = 0, ctime7 = 0;
     uint32_t atime0 = 0, atime1 = 0, atime2 = 0, atime3 = 0, atime4 = 0, atime5 = 0, atime6 = 0, atime7 = 0;
+    bool present() const { return mode >= 0 || color_count >= 0 || alpha_count >= 0; }
 };
 const ser::Field kGradientFields[] = {
     SER_FLD(GradientData, "m_Mode", I32, mode),
@@ -732,9 +733,10 @@ void apply_min_max(const MinMaxCurveData& src, MinMaxCurve& out) {
 }
 
 void apply_gradient(const GradientData& src, Gradient& g) {
-    g.mode = uint8_t(src.mode);
-    g.color_count = uint8_t(std::min(8, std::max(1, src.color_count)));
-    g.alpha_count = uint8_t(std::min(8, std::max(1, src.alpha_count)));
+    if (!src.present()) return;
+    g.mode = uint8_t(src.mode >= 0 ? src.mode : 0);
+    g.color_count = uint8_t(std::min(8, std::max(1, src.color_count >= 0 ? src.color_count : 2)));
+    g.alpha_count = uint8_t(std::min(8, std::max(1, src.alpha_count >= 0 ? src.alpha_count : 2)));
     const ColorData* keys[8] = {&src.key0, &src.key1, &src.key2, &src.key3,
                                 &src.key4, &src.key5, &src.key6, &src.key7};
     const uint32_t ctimes[8] = {src.ctime0, src.ctime1, src.ctime2, src.ctime3,

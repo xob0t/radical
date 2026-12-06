@@ -101,7 +101,7 @@ target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-paramete
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
   add_executable(radical hosts/pc/main.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime radical_probes)
+  target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).
@@ -251,10 +251,17 @@ if(WIN32)
     SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
             runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread BUILD_DIR)
+  radical_add_test(gxp_cache
+    SOURCES tests/render/gxp_cache_test.cpp runtime/gfx/gxm/shader_cache.cpp
+            runtime/render/program_source.cpp runtime/render/builtin_cg.cpp
+            runtime/core/sha256.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_native_thread)
   # Shader parameter layout: vector widths however Unity wrote them.
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
+  # Scene renderer sorting (opaque/transparent, sortingLayer, sortingOrder, sortingFudge, creation tie-breaker) and SpriteMask interaction.
+  radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
