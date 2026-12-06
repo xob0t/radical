@@ -1348,6 +1348,39 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
     }
     return true;
 }
+
+// Whether an HDR camera that draws to the screen draws through an HDR buffer, as Unity's do. Stacked on earlier
+// cameras (a UI camera that clears depth only, over the frame) it carries on in the buffer they drew into, which
+// reaches the screen once, at the end of the frame (render_frame's screen_accum); on its own, what's on the screen is
+// copied in (unless it clears colour) and its result copied back. With the R11G11B10 tier, that's what leaves every
+// pixel of a Rubinite frame on the packed format's levels: from 128 up only odd values, blue in steps of four. Only a
+// camera that covers the whole screen and clears (colour, or depth only), on a device that can copy the back buffer
+// mid-frame.
+bool hdr_screen_through_temporary(const Camera* cam) {
+    if (!cam || camera_hdr_format(cam) == fmt::None || !blit_material()) return false;
+    if (cam->clear_flags < 1 || cam->clear_flags > 3) return false;
+    gfx::Device* dev = device();
+    if (!dev || !dev->grabs()) return false;
+    int w, h;
+    dev->backbuffer_size(w, h);
+    Rect pr = camera_pixel_rect(cam);
+    return pr.x == 0 && pr.y == 0 && int(pr.width) == w && int(pr.height) == h;
+}
+
+void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v);
+
+// Copies the back buffer as drawn so far into `dst` (any colour format, the back buffer's size).
+bool copy_screen_into(RenderTexture* dst) {
+    gfx::Device* dev = device();
+    if (!dev || !dst) return false;
+    int w, h;
+    dev->backbuffer_size(w, h);
+    RenderTexture* raw = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1);
+    bool ok = raw && raw->create() && raw->color && dev->copy_backbuffer(raw->color.get());
+    if (ok) blit_quad(raw, dst, nullptr, -1, true);
+    if (raw) release_temporary(raw);
+    return ok;
+}
 }  // namespace
 
 // --- device ----------------------------------------------------------------------------------
@@ -1805,17 +1838,18 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     };
     // If a later screen camera has image effects (OnRenderImage) without clearing color, earlier
     // screen cameras accumulate into a shared temporary target so the effect receives their output.
-    // The later screen camera that will take what is drawn so far as its image effects' source (one with effects that
-    // doesn't clear colour), or null. The accumulated screen is allocated in that camera's effect format, so an HDR
-    // effect camera stacked on earlier ones gets a half-float source, as its own scene would be.
+    // The later screen camera that will take what is drawn so far (one with effects, or an HDR one drawing through
+    // an HDR buffer, that doesn't clear colour), or null. The accumulated screen is allocated in that camera's effect
+    // format, so an HDR camera stacked on earlier ones carries on in their HDR buffer, as Unity's stacked HDR cameras
+    // do: an effect's result stays in the packed format (R11G11B10 stores rounding toward zero) and reaches the
+    // screen once, at the end, instead of being rounded to 8 bits and stored again by the next camera.
     auto screen_accum_consumer = [&](size_t start_idx) -> Camera* {
-        if (!hooks.image_effect_count) return nullptr;
         for (size_t j = start_idx; j < cams.size(); j++) {
             Camera* c = cams[j];
             if (!live_camera(c) || live_target(c) != nullptr) continue;
-            int eff = hooks.image_effect_count(c);
+            int eff = hooks.image_effect_count ? hooks.image_effect_count(c) : 0;
             bool clears_color = (c->clear_flags == 1 || c->clear_flags == 2);
-            if (eff > 0 && !clears_color) return c;
+            if ((eff > 0 || hdr_screen_through_temporary(c)) && !clears_color) return c;
             if (clears_color) return nullptr;
         }
         return nullptr;
@@ -1859,6 +1893,17 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 camera_target_size(cam, w, h);
                 screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 scene = screen_accum;
+            } else if (hdr_screen_through_temporary(cam)) {
+                int w, h;
+                camera_target_size(cam, w, h);
+                src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                if (src && (clears_color || copy_screen_into(src))) {
+                    own_src = true;
+                    scene = src;
+                } else {
+                    if (src) release_temporary(src);
+                    src = nullptr;  // straight to the screen
+                }
             }
         } else if (effects > 0 || hdr_through_temporary(cam, target)) {
             int w, h;
@@ -1927,9 +1972,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             }
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
         } else if (own_src && src && !src->is_destroyed()) {
-            // An HDR camera without image effects: its scene goes into the target as it is (clamped to the target's
-            // range by the store).
+            // An HDR camera without image effects: its scene goes into the target, or back onto the screen, as it is
+            // (clamped to the target's range by the store).
             if (RenderTexture* t = live_target(cam)) blit(src, t, nullptr, -1);
+            else if (!cam->target_texture) blit(src, nullptr, nullptr, -1);
             release_temporary(src);
         }
         g_current = nullptr;
@@ -2014,7 +2060,16 @@ void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
     release_item(it);
 }
 
-void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
+namespace {
+void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v);
+}
+
+void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) { blit_quad(src, dst, mat, pass, false); }
+
+namespace {
+// Graphics.Blit's quad; flip_v samples the source upside down (a copy of the back buffer, which is stored the other
+// way up from what a render texture holds).
+void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v) {
     if (src && src->is_destroyed()) src = nullptr;
     if (dst && dst->is_destroyed()) dst = nullptr;
     if (!mat) mat = blit_material();
@@ -2028,14 +2083,16 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
     g_gl.view = Matrix4::identity();
     g_gl.world = Matrix4::identity();
     g_gl.proj = Matrix4::ortho(0, 1, 0, 1, -1, 100);
+    const float v0 = flip_v ? 1.0f : 0.0f, v1 = flip_v ? 0.0f : 1.0f;
     std::vector<ImmVertex> v = {
-        {{0, 0, 0.1f}, {0, 0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, 1, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, 1, 0}, {1, 1, 1, 1}},
-        {{0, 0, 0.1f}, {0, 0, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, 1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, 0, 0}, {1, 1, 1, 1}},
+        {{0, 0, 0.1f}, {0, v0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, v1, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, v1, 0}, {1, 1, 1, 1}},
+        {{0, 0, 0.1f}, {0, v0, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {1, v1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, v0, 0}, {1, 1, 1, 1}},
     };
     Props p{nullptr, &mat->props, mat->shader->data.get()};
     draw_immediate(v, gfx::Topology::Triangles, *mat->shader->data, pass, p, mat->keywords, Matrix4::identity());
     g_gl = saved;
 }
+}  // namespace
 
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props) {
