@@ -1010,16 +1010,19 @@ Shader* blit_variant(Owned& own, bool two_passes, bool shared_sampler) {
     const int32_t main = property_id("_MainTex"), other = property_id("_OtherTex");
     if (two_passes) {
         ShaderPass second = sub->passes[0];
-        for (ProgramVariant& v : second.ps.variants)
+        for (ProgramVariant& v : second.ps.variants) {
+            ensure_variant_ready(v);
             for (TexBinding& tb : v.textures)
                 if (tb.prop == main) {
                     tb.prop = other;
                     tb.name = "_OtherTex";
                 }
+        }
         sub->passes.push_back(second);
     }
     if (shared_sampler)
         for (ProgramVariant& v : sub->passes[0].ps.variants) {
+            ensure_variant_ready(v);
             TexBinding extra;
             for (const TexBinding& tb : v.textures)
                 if (tb.prop == main) extra = tb;

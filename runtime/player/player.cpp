@@ -39,6 +39,7 @@
 #include "player/timing.h"
 #include "render/line.h"
 #include "render/renderer.h"
+#include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -3415,6 +3416,8 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 
 namespace {
 
+bool g_post_start_shader_warmup = false;
+
 // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
 // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
 int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
@@ -3461,6 +3464,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     defer_active.release();
     notify_active_scene_changed();
     fire_scene_loaded_event(rec.handle, load_mode);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     return rec.handle;
 }
 
@@ -3924,6 +3929,8 @@ int run(const Options& options) {
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -3953,6 +3960,10 @@ int run(const Options& options) {
             static profile::Counter* const starts = profile::counter("player: Start");
             profile::Scope timed(starts);
             run_pending_starts(where);
+        }
+        if (g_post_start_shader_warmup) {
+            g_post_start_shader_warmup = false;
+            render::warmup_scene_shaders();
         }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);

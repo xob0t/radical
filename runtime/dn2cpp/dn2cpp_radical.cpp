@@ -1106,6 +1106,8 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
                   "(not compiled, or a signature the backend can't invoke)",
                   ns && *ns ? ns : "", ns && *ns ? "." : "", cls ? cls : "?",
                   method->desc->name ? method->desc->name : "?");
+    bool emit_msg = false;
+    bool emit_cap = false;
     {
         static std::mutex logged_mutex;
         static std::unordered_set<const MethodInfo*> logged;
@@ -1114,13 +1116,18 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
         if (logged.find(method) == logged.end()) {
             if (logged.size() < 512) {
                 logged.insert(method);
-                dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
+                emit_msg = true;
             } else if (!cap_notified) {
                 cap_notified = true;
-                dn2cpp_diag_printf(
-                    "il2cpp_runtime_invoke: more than 512 distinct no-invoker methods; further ones not logged");
+                emit_cap = true;
             }
         }
+    }
+    if (emit_msg) {
+        dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
+    } else if (emit_cap) {
+        dn2cpp_diag_printf(
+            "il2cpp_runtime_invoke: more than 512 distinct no-invoker methods; further ones not logged");
     }
     // The backend roots System.ExecutionEngineException and hands its type over in the module registration; a module
     // generated before that has none, and gets System.Exception.
