@@ -5,6 +5,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,6 +52,7 @@ struct PagedObjectTable {
     std::vector<std::unique_ptr<Page>> pages;
     size_t live_count = 0;
     size_t page_count = 0;
+    size_t high_water_pages = 0;
 
     Object* find(size_t idx) const {
         const size_t p = idx >> kPageShift;
@@ -59,13 +61,17 @@ struct PagedObjectTable {
     }
     bool can_hold(size_t idx) const {
         const size_t p = idx >> kPageShift;
-        // Reject sparse/arbitrary test IDs far past the active frontier so they fall back to g_moved.
-        return p <= pages.size() + 64;
+        // Reject sparse/arbitrary test IDs far past the high-water frontier so they fall back to g_moved,
+        // while keeping paged storage active after large scenes unload and pop empty trailing pages.
+        return p <= high_water_pages + 64;
     }
     void insert(size_t idx, Object* o) {
         const size_t p = idx >> kPageShift;
         const size_t off = idx & kPageMask;
-        if (p >= pages.size()) pages.resize(p + 1);
+        if (p >= pages.size()) {
+            pages.resize(p + 1);
+            if (pages.size() > high_water_pages) high_water_pages = pages.size();
+        }
         if (!pages[p]) {
             pages[p] = std::make_unique<Page>();
             page_count++;
@@ -315,20 +321,14 @@ Object::Object(ClassID id, DeferRegister)
     : class_id(id),
       persistent_asset(false),
       from_scene_file(false),
-      destroying(false),
-      destroyed(false),
       asset_finished(false),
-      retired_(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
     : class_id(id),
       persistent_asset(false),
       from_scene_file(false),
-      destroying(false),
-      destroyed(false),
       asset_finished(false),
-      retired_(false),
       deferred_register_(false) {
     register_object();
 }
@@ -353,7 +353,8 @@ void Object::set_effective_name(std::string n) {
 namespace {
 struct TagTable {
     std::mutex mu;
-    std::vector<std::string> names{"Untagged"};
+    // deque keeps element references valid across push_back (GameObject::tag() returns const std::string&).
+    std::deque<std::string> names{"Untagged"};
 };
 TagTable& tag_table() {
     static TagTable t;
@@ -370,6 +371,16 @@ uint16_t intern_tag(const std::string& tag) {
     if (t.names.size() >= 65535) return 0;
     t.names.push_back(tag);
     return uint16_t(t.names.size() - 1);
+}
+
+int32_t find_tag_id(const std::string& tag) {
+    if (tag.empty()) return -1;
+    if (tag == "Untagged") return 0;
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    for (size_t i = 1; i < t.names.size(); i++)
+        if (t.names[i] == tag) return int32_t(i);
+    return -1;
 }
 
 const std::string& tag_from_id(uint16_t id) {

@@ -1160,6 +1160,58 @@ int main() {
                "a LineRenderer's width multiplier and colour gradient keys are animated");
     }
 
+    // Animated material properties (Kind::Material): Animator writes via edit_property_block(),
+    // which must mark has_property_block = true so property_block_if_any() exposes them at draw time.
+    {
+        auto* mat = new render::Material();
+        const int32_t fade_id = render::property_id("_Fade");
+        const int32_t color_id = render::property_id("_Color");
+        mat->props.set_float(fade_id, 1.0f);
+        const float init_col[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(color_id, init_col);
+
+        auto d = std::make_shared<anim::ClipData>();
+        // Float property: top nibble >= 8 (s.comp = -1); vector alpha channel: top nibble 3 (s.comp = 3).
+        anim::Binding b_fade;
+        b_fade.path = h("fx");
+        b_fade.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+        b_fade.type_id = int32_t(ClassID::SpriteRenderer);
+        b_fade.custom_type = anim::kCustomRendererMaterial;
+        b_fade.first_curve = 0;
+        anim::Binding b_alpha;
+        b_alpha.path = h("fx");
+        b_alpha.attribute = (3u << 28) | (h("_Color") & 0x0fffffffu);
+        b_alpha.type_id = int32_t(ClassID::SpriteRenderer);
+        b_alpha.custom_type = anim::kCustomRendererMaterial;
+        b_alpha.first_curve = 1;
+        d->bindings = {b_fade, b_alpha};
+        d->constants = {0.35f, 0.25f};
+
+        AnimationClip* clip = make_clip("MatFade", 1.0f, true, d);
+        anim::StateMachine sm;
+        sm.states = {state("Fade", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* r = make_go("matroot", nullptr);
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat);
+        make_go("fx", r->transform())->add_component(sr);
+        auto* x = new Animator();
+        r->add_component(x);
+        x->controller = c;
+        x->ensure_initialized();
+        expect(!sr->has_property_block && sr->property_block_if_any() == nullptr,
+               "renderer starts without a MaterialPropertyBlock before animation writes");
+        step(1, 0.1f);
+        const render::PropertySheet* pb = sr->property_block_if_any();
+        const render::PropValue* pv_fade = pb ? pb->find(fade_id) : nullptr;
+        const render::PropValue* pv_color = pb ? pb->find(color_id) : nullptr;
+        expect(sr->has_property_block && pb != nullptr,
+               "animated material curve marks has_property_block and exposes property_block_if_any() for draw");
+        expect(pv_fade && near(pv_fade->v[0], 0.35f) && pv_color && near(pv_color->v[3], 0.25f) &&
+                   near(pv_color->v[0], 1.0f),
+               "animated float and color-channel material overrides reach the draw property block");
+    }
+
     // Motion.isLooping: the clip's Loop Time.
     {
         auto is_looping = reinterpret_cast<bool (*)(intptr_t)>(

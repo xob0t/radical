@@ -358,13 +358,16 @@ RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngin
 RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->tag_id == intern_tag(managed::to_utf8(tag));
+    if (!go) return false;
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 && int32_t(go->tag_id) == id;
 }
 
-// TagHandle (Unity 6's CompareTag(TagHandle)): directly uses the interned tag table id.
+// TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
 RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", uint32_t,
               tag_handle_extract, (ManagedSpanWrapper* tag)) {
-    return uint32_t(intern_tag(managed::to_utf8(tag)));
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 ? uint32_t(id) : ~uint32_t(0);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
