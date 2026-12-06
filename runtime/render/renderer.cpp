@@ -2823,6 +2823,29 @@ const std::vector<std::string>* merge_keywords(const std::vector<std::string>& m
     return &merged;
 }
 
+bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
+
+bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
+    if (!batching_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
+        !mat->shader->data)
+        return false;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || subshader_disables_batching(*sub)) return false;
+    int drawn_passes = 0;
+    for (const ShaderPass& pass : sub->passes) {
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (pass.type != 0) return false;
+        const ProgramVariant* vs = select_variant(sd, pass.vs, mat->keywords);
+        const ProgramVariant* ps = select_variant(sd, pass.ps, mat->keywords);
+        if (!vs || !ps) return false;
+        PairPrograms pp = pair_programs(*vs, *ps);
+        if (!programs_allow_batching(pp.vs, pp.ps) || !programs_allow_cpu_transform(vs, ps)) return false;
+        ++drawn_passes;
+    }
+    return drawn_passes == 1;
+}
+
 bool submit_transient_draw(const TransientDraw& draw) {
     gfx::Device* dev = device();
     if (!dev || !draw.material || draw.material->is_destroyed() || !draw.material->shader ||
@@ -2847,19 +2870,28 @@ bool submit_transient_draw(const TransientDraw& draw) {
     }
 
     static std::vector<uint8_t> vstage;
-    vstage.assign(vbytes, 0);
-    for (int i = 0; i < n; i++) {
-        const TransientStream& ts = draw.streams[i];
-        uint8_t* dst = vstage.data() + offsets[i];
-        if (gpu_strides[i] == ts.stride) {
-            std::memcpy(dst, ts.data, size_t(ts.vertex_count) * ts.stride);
-        } else {
-            const auto* src = static_cast<const uint8_t*>(ts.data);
-            for (uint32_t v = 0; v < ts.vertex_count; v++)
-                std::memcpy(dst + size_t(v) * gpu_strides[i], src + size_t(v) * ts.stride, ts.stride);
+    size_t voff = SIZE_MAX;
+    if (n == 1 && gpu_strides[0] == draw.streams[0].stride) {
+        voff = ring_write(gfx::BufferKind::Vertex, draw.streams[0].data,
+                          size_t(draw.streams[0].vertex_count) * draw.streams[0].stride);
+    } else {
+        vstage.resize(vbytes);
+        for (int i = 0; i < n; i++) {
+            const TransientStream& ts = draw.streams[i];
+            uint8_t* dst = vstage.data() + offsets[i];
+            if (gpu_strides[i] == ts.stride) {
+                std::memcpy(dst, ts.data, size_t(ts.vertex_count) * ts.stride);
+            } else {
+                const auto* src = static_cast<const uint8_t*>(ts.data);
+                const uint32_t pad = gpu_strides[i] - ts.stride;
+                for (uint32_t v = 0; v < ts.vertex_count; v++) {
+                    std::memcpy(dst + size_t(v) * gpu_strides[i], src + size_t(v) * ts.stride, ts.stride);
+                    std::memset(dst + size_t(v) * gpu_strides[i] + ts.stride, 0, pad);
+                }
+            }
         }
+        voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
     }
-    size_t voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
     if (voff == SIZE_MAX) return false;
 
     gfx::VertexAttrib attribs[kMaxStreams];
