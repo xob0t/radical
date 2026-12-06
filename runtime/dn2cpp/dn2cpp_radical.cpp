@@ -251,6 +251,8 @@ std::string g_data_dir;
 std::string g_config_dir;
 std::string g_config_exe;
 int64_t g_max_time_slice_ns = 3000000;
+bool g_stop_limit_pinned = false;  // true when RADICAL_GC_STOP_LIMIT_MS explicitly pins Boehm's stop limit
+int64_t g_stop_limit_cap_ns = 2000000;  // cap default world-stop limit to 2 ms so pauses stay under 4 ms on Vita
 thread_local Il2CppThread g_tls_thread{};
 
 std::string utf16_to_utf8(const char16_t* s, int32_t len) {
@@ -770,16 +772,83 @@ void GC_CALLBACK gc_stops_event(GC_EventType ev) {
 }
 #endif
 
+#ifdef DN2CPP_USE_BOEHM_GC
+void apply_gc_stop_limit_ns(int64_t ns) {
+    if (ns < 200000) ns = 200000;  // 0.2 ms floor so every stop makes forward progress
+    struct GC_timeval_s tv;
+    tv.tv_ms = static_cast<unsigned long>(ns / 1000000);
+    tv.tv_nsec = static_cast<unsigned long>(ns % 1000000);
+    GC_set_time_limit_tv(tv);
+}
+
+bool parse_positive_double(const char* s, double min_v, double max_v, double* out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end || !(v >= min_v) || v > max_v) return false;
+    *out = v;
+    return true;
+}
+
+bool parse_int_range(const char* s, int min_v, int max_v, int* out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end || v < min_v || v > max_v) return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+#endif
+
 // After the runtime's init, which chose the GC's mode (RADICAL_DN2CPP_GC_INCREMENTAL, or DN2CPP_GC_INCREMENTAL).
 void configure_gc() {
 #ifdef DN2CPP_USE_BOEHM_GC
     const bool incremental = GC_is_incremental_mode() != 0;
     if (incremental) {
+        // Default Boehm MAX_PRIOR_ATTEMPTS is 1, which sends every non-full collection's second stop to
+        // GC_never_stop_func (unbounded world stop). Allow up to 5 timed stops so dirty-page waves drain
+        // incrementally with the world running before any fallback unbounded stop.
+        int attempts = 5;
+        parse_int_range(std::getenv("RADICAL_GC_MAX_PRIOR_ATTEMPTS"), 1, 64, &attempts);
+        GC_set_max_prior_attempts(attempts);
+
+        // Default Boehm GC_rate is 10 (~1.5-2.5 ms per collect_a_little step on Vita). Lowering it to 4 gives
+        // finer frame-slice pacing and smaller mid-frame allocation steps without changing total marking work.
+        int rate = 4;
+        parse_int_range(std::getenv("RADICAL_GC_RATE"), 1, 100, &rate);
+        GC_set_rate(rate);
+
+        // Frame slice (gc::frame_slice) defaults to the build's time slice (typically 3 ms). World-stop timeout
+        // defaults to min(frame_slice, 2 ms) so timed stops stay comfortably under 4 ms on slower CPUs even with
+        // stop/resume overhead and one GC_mark_some step of overshoot.
+        const int default_slice_ms = RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3;
         const char* lim = std::getenv("DN2CPP_GC_TIME_LIMIT_MS");
-        if (!lim || !*lim) GC_set_time_limit(RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3);
-        g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
+        if (lim && *lim) {
+            g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
+            g_stop_limit_cap_ns = g_max_time_slice_ns;
+        } else {
+            g_max_time_slice_ns = static_cast<int64_t>(default_slice_ms) * 1000000;
+            g_stop_limit_cap_ns = 2000000;
+            const int64_t stop_ns =
+                g_max_time_slice_ns < g_stop_limit_cap_ns ? g_max_time_slice_ns : g_stop_limit_cap_ns;
+            apply_gc_stop_limit_ns(stop_ns);
+        }
+
+        double stop_ms = 0;
+        if (parse_positive_double(std::getenv("RADICAL_GC_STOP_LIMIT_MS"), 0.2, 100.0, &stop_ms)) {
+            g_stop_limit_pinned = true;
+            apply_gc_stop_limit_ns(static_cast<int64_t>(stop_ms * 1000000.0 + 0.5));
+        }
+
+        const struct GC_timeval_s tv = GC_get_time_limit_tv();
+        const double actual_stop_ms = double(tv.tv_ms) + double(tv.tv_nsec) / 1e6;
+        dn2cpp_diag_printf("dn2cpp: GC incremental (stop limit %.2f ms, frame slice %.1f ms, max prior attempts %d, "
+                           "rate %d)",
+                           actual_stop_ms, double(g_max_time_slice_ns) / 1e6, GC_get_max_prior_attempts(),
+                           GC_get_rate());
+    } else {
+        dn2cpp_diag_printf("dn2cpp: GC stops the world for each mark");
     }
-    dn2cpp_diag_printf("dn2cpp: GC %s", incremental ? "incremental" : "stops the world for each mark");
 #if defined(_WIN32)
     if (const char* e = std::getenv("RADICAL_GC_PROFILE"); e && *e && std::strcmp(e, "0") != 0) {
         g_gc_stops_chained = GC_get_on_collection_event();
@@ -1673,9 +1742,11 @@ RADICAL_DN2CPP_EXPORT void il2cpp_gc_start_incremental_collection() {
 RADICAL_DN2CPP_EXPORT void il2cpp_gc_set_max_time_slice_ns(int64_t ns) {
     g_max_time_slice_ns = ns;
 #ifdef DN2CPP_USE_BOEHM_GC
-    long ms = static_cast<long>(ns / 1000000);
-    if (ms < 1) ms = 1;
-    GC_set_time_limit(static_cast<unsigned long>(ms));
+    if (!g_stop_limit_pinned) {
+        int64_t stop_ns = ns;
+        if (g_stop_limit_cap_ns > 0 && stop_ns > g_stop_limit_cap_ns) stop_ns = g_stop_limit_cap_ns;
+        apply_gc_stop_limit_ns(stop_ns);
+    }
 #endif
 }
 

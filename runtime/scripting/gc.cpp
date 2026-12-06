@@ -14,8 +14,13 @@ namespace {
 
 bool g_inited = false;
 bool g_incremental = false;
+bool g_transition_enabled = true;
 bool g_has_override = false;
 double g_override_slice = 0;  // seconds, when RADICAL_GC_FRAME_SLICE overrides the runtime setting
+uint64_t g_frame_counter = 0;
+bool g_has_transition = false;
+uint64_t g_last_transition_frame = 0;
+int64_t g_last_transition_used = 0;
 SliceFigures g_figures;
 
 // RADICAL_GC_BARRIER_BENCH=<stores>: once, at the first frame, times that many reference stores into an uncollectable
@@ -72,14 +77,18 @@ void init() {
             ms = v;
         }
     }
-    RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms", build_ms, ms > 0 ? "" : "off, ",
-         ms);
+    if (const char* e = std::getenv("RADICAL_GC_TRANSITION"); e && std::strcmp(e, "0") == 0) {
+        g_transition_enabled = false;
+    }
+    RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms; transition sweep %s", build_ms,
+         ms > 0 ? "" : "off, ", ms, g_transition_enabled ? "on" : "off");
 }
 
 }  // namespace
 
 void frame_slice() {
     if (!g_inited) init();
+    g_frame_counter++;
     if (!g_incremental) return;
     // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE overrides it, so
     // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
@@ -94,6 +103,37 @@ void frame_slice() {
     g_figures.seconds += r.seconds;
     if (r.busy) g_figures.busy_slices++;
     if (r.disabled) g_figures.disabled_slices++;
+}
+
+void collect_at_transition(const char* where) {
+    if (!g_inited) init();
+    if (!g_incremental || !g_transition_enabled) return;
+    if (!il2cpp::il2cpp_gc_start_incremental_collection || !il2cpp::il2cpp_gc_collect_a_little ||
+        !il2cpp::il2cpp_gc_is_disabled) {
+        return;
+    }
+    if (il2cpp::il2cpp_gc_is_disabled()) return;
+    const int64_t used_before = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : 0;
+    if (!should_sweep_at_transition(g_has_transition, g_frame_counter, g_last_transition_frame, used_before,
+                                    g_last_transition_used)) {
+        return;
+    }
+    // Drain incrementally in bounded steps so every world stop respects Boehm's stop limit (audio never starves).
+    constexpr double kMaxTransitionSeconds = 0.25;
+    constexpr int kMaxTransitionSteps = 4096;
+    const TransitionSweep r = run_transition_sweep(
+        kMaxTransitionSeconds, kMaxTransitionSteps, [] { return platform::now(); },
+        [] { return il2cpp::il2cpp_gc_is_disabled(); },
+        [] { il2cpp::il2cpp_gc_start_incremental_collection(); },
+        [] { return il2cpp::il2cpp_gc_collect_a_little() != 0; });
+    const int64_t used_after = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : 0;
+    const int64_t heap_after = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : 0;
+    g_has_transition = true;
+    g_last_transition_frame = g_frame_counter;
+    g_last_transition_used = used_after;
+    RLOG("gc", "transition (%s): %.2f ms (%d steps%s), used %.1f -> %.1f MiB (heap %.1f MiB)",
+         where ? where : "scene", r.seconds * 1000.0, r.steps, r.finished ? "" : ", partial",
+         double(used_before) / 1048576.0, double(used_after) / 1048576.0, double(heap_after) / 1048576.0);
 }
 
 SliceFigures take_slices() {
