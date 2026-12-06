@@ -123,7 +123,22 @@ class PersistentCalls(unittest.TestCase):
     def test_uses_ui_toolkit_detects_monoscript(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
+            # Idle UnityEngine.UI interop MonoScripts (which Unity 6 writes into globalgamemanagers.assets for every
+            # UGUI game) must NOT trigger keeping UI Toolkit unless a MonoBehaviour actually instantiates one.
+            (d / "globalgamemanagers.assets").write_bytes(serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("WorldDocumentRaycaster", "UnityEngine.UIElements", "UnityEngine.UI.dll")),
+                (11, pc.MONO_SCRIPT, monoscript("UIToolkitInteroperabilityBridge", "UnityEngine.UIElements", "UnityEngine.UI.dll")),
+            ]))
+            self.assertIsNone(pc.uses_ui_toolkit(d))
+            # A MonoBehaviour referencing one of those interop scripts DOES keep UI Toolkit.
             (d / "level0").write_bytes(serialized_file([
+                (20, pc.MONO_BEHAVIOUR, monobehaviour((1, 10))),
+            ], externals=["globalgamemanagers.assets"]))
+            self.assertEqual(pc.uses_ui_toolkit(d),
+                             ("UnityEngine.UIElements.WorldDocumentRaycaster", "UnityEngine.UI"))
+            # Any UnityEngine.UIElementsModule MonoScript (such as UIDocument) keeps UI Toolkit directly.
+            (d / "level0").unlink()
+            (d / "level1").write_bytes(serialized_file([
                 (10, pc.MONO_SCRIPT, monoscript("UIDocument", "UnityEngine.UIElements", "UnityEngine.UIElementsModule.dll")),
             ]))
             self.assertEqual(pc.uses_ui_toolkit(d),
