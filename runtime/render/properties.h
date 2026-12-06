@@ -8,13 +8,15 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace radical::render {
 
 class Texture;
 
-int32_t property_id(const std::string& name);
+int32_t property_id(std::string_view name);
+int32_t property_id_utf16(const uint16_t* data, int32_t length);
 const std::string& property_name(int32_t id);
 
 struct PropValue {
