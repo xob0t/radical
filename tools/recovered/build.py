@@ -1,7 +1,7 @@
-"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC, or into a
-PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
+"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll (Windows) or GameAssembly.so (Linux)
+that Radical can run on PC, or into a PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
 
-    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|armv7]
+    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|linux-x64|armv7]
                                        [--backend il2cpp|dn2cpp] [--config Release|Master]
                                        [--recovered <assembly>]... [stage ...]
     python -I tools/recovered/build.py tools [--pack <game pack> | [--engine <dir>] --cecil <dll>]
@@ -99,9 +99,10 @@ API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # w
 WORK = REPO / "work"  # --work replaces it
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
-AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: PC only; dn2cpp: PC and the PS Vita
-DN2CPP_PC_OPT_DEFAULT = "-O1"  # x64 dn2cpp dev builds; --dn2cpp-opt / RADICAL_DN2CPP_OPT override it (the Vita: --vita-opt, -O2)
+AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: Windows PC only; dn2cpp: Windows PC, Linux x64, and PS Vita
+DN2CPP_PC_OPT_DEFAULT = "-O1"  # x64 / linux-x64 dn2cpp dev builds; --dn2cpp-opt / RADICAL_DN2CPP_OPT override it (the Vita: --vita-opt, -O2)
 VITA_ARCH = "armv7"  # the PS Vita target: dn2cpp only
+LINUX_ARCH = "linux-x64"  # native Linux x86-64 ELF GameAssembly.so: dn2cpp only
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
 ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
@@ -146,6 +147,44 @@ def fresh(p):
         shutil.rmtree(p)
     p.mkdir(parents=True)
     return p
+
+
+def _is_windows():
+    return os.name == "nt"
+
+
+def _find_csc():
+    """Returns the C# compiler for repair tools and pack replacements (.NET Framework csc.exe on Windows,
+    RADICAL_CSC / Mono csc / mcs on POSIX)."""
+    env = os.environ.get("RADICAL_CSC")
+    if env:
+        return Path(env).resolve()
+    if _is_windows():
+        return CSC
+    for name in ("csc", "mcs"):
+        found = shutil.which(name)
+        if found:
+            return Path(found).resolve()
+    return CSC
+
+
+def _csc_debug_flag(csc_path):
+    """Returns the debug info flag accepted by the C# compiler (csc.exe, Roslyn csc, or Mono mcs)."""
+    if _is_windows():
+        return "-debug:pdbonly"
+    if Path(csc_path).stem.lower() == "mcs":
+        return "-debug+"
+    return "-debug:portable"
+
+
+def _managed_cmd(exe, *args):
+    """Command line to execute a .NET Framework tool (RecoveredRepairs.exe / ILDump.exe) on this OS."""
+    if _is_windows():
+        return [exe, *args]
+    mono = os.environ.get("RADICAL_MONO") or shutil.which("mono")
+    if not mono:
+        sys.exit(f"running {Path(exe).name} on {sys.platform} requires Mono (install mono-runtime or set RADICAL_MONO)")
+    return [mono, exe, *args]
 
 
 def build_jobs():
@@ -334,6 +373,8 @@ class Paths:
         self.backend = getattr(a, "backend", None) or default_backend(a.arch)
         self.dn2cpp_backend = self.backend == "dn2cpp"
         self.vita = a.arch == VITA_ARCH
+        self.linux = a.arch == LINUX_ARCH
+        self.ga_name = "GameAssembly.so" if self.linux else "GameAssembly.dll"
         self.root = WORK / "recovered"
         self.rewind_out = self.root / "rewind"
         self.il = self.root / "il"
@@ -348,7 +389,7 @@ class Paths:
         self.gate = self.root / "gate-work.txt"  # shared with recovered/il: resolved from PC errors, in the pack's list
         self.exe = self.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
         self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
-        self.csc = CSC
+        self.csc = _find_csc()
         self.dn2cpp_project = REPO / "tools" / "dn2cpp-radical" / "RadicalDn2Cpp.csproj"
         self.dn2cpp_cli = self.dn2cpp_project.parent / "bin" / "Release" / "net11.0" / "dn2cpp.dll"
 
@@ -561,8 +602,8 @@ UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_desc
 
 
 def default_backend(arch):
-    """The AOT backend a build uses when --backend isn't given: dn2cpp on the PS Vita (its only one), il2cpp on PC."""
-    return "dn2cpp" if arch == VITA_ARCH else "il2cpp"
+    """The AOT backend a build uses when --backend isn't given: dn2cpp on PS Vita and Linux x64, il2cpp on Windows."""
+    return "dn2cpp" if arch in (VITA_ARCH, LINUX_ARCH) else "il2cpp"
 
 
 def stage_toolchain(p, stage):
@@ -769,7 +810,7 @@ def toolchain(p, keys):
             h = hashlib.sha256()
             h.update(f"dn2cpp\0{dn_dig}\n".encode("utf-8"))
             h.update(f"pc_cxx\0{_pc_cxx_identity()}\n".encode("utf-8"))
-            for pat in ("*.h", "*.cpp"):
+            for pat in ("*.h", "*.cpp", "*.c"):
                 h.update(f"radical_dn2cpp_{pat}\0{tree_digest(rad_dn_dir, pat)}\n".encode("utf-8"))
             out[k] = h.hexdigest()
         elif k == "radical_sources":
@@ -1178,7 +1219,7 @@ def stage_recover(p, a):
         # repair tools). The engine and class library stubs among them are what the repair engine resolves against.
         exe = build_repairs(p)
         listing = p.root / "rewind-closure.txt"
-        run([exe, "closure", src / "assemblies", *names], out=listing)
+        run(_managed_cmd(exe, "closure", src / "assemblies", *names), out=listing)
         lines = [l.strip() for l in listing.read_text(encoding="utf-8").splitlines() if l.strip()]
         found = [l for l in lines if not l.startswith("missing ")]
         unknown = [n for n in found if n not in files]
@@ -1236,7 +1277,7 @@ def build_repairs(p):
     rules = list(p.pack.rules) if p.pack else []
     passes = list(p.pack.pass_sources) if p.pack else []
     src = engine + rules + [HERE / "repairs" / n for n in DRIVER_FILES] + passes
-    run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{p.exe}", f"-r:{p.cecil}", *src],
+    run([p.csc, "-nologo", "-langversion:5", _csc_debug_flag(p.csc), f"-out:{p.exe}", f"-r:{p.cecil}", *src],
         out=p.root / "repairs-build.log")
     # ILDump: a method's IL, for reading a gap or a divergence against the native code.
     run([p.csc, "-nologo", "-langversion:5", f"-out:{p.ildump}", f"-r:{p.cecil}", *engine,
@@ -1273,7 +1314,7 @@ def check_written(p, exe, asm, dll, log_path):
     args = p.pack.driver_args(asm, forbid_only=True)
     if not args:
         return
-    rc = run([exe, "check", dll, *args], out=log_path, ok=None)
+    rc = run(_managed_cmd(exe, "check", dll, *args), out=log_path, ok=None)
     if rc != 0:
         sys.exit(f"{asm.name}: the written {Path(dll).name} names what the pack forbids; see {log_path}")
 
@@ -1311,7 +1352,7 @@ def stage_repair(p, a, reset_gate=True):
             src_dll = src / f"{name}.dll"
             has_shipped = src_dll.is_file()
             if has_shipped:
-                run([exe, "gaps", src_dll, before], out=p.root / f"gaps-{name}-rewind.log")
+                run(_managed_cmd(exe, "gaps", src_dll, before), out=p.root / f"gaps-{name}-rewind.log")
             elif not asm.replacement.new_assembly:
                 sys.exit(f"{name}: missing recovered assembly {src_dll}")
             build_replacement(p, asm, il / f"{name}.dll", swap, produced)
@@ -1325,10 +1366,10 @@ def stage_repair(p, a, reset_gate=True):
             report.append(line)
             log("  " + line)
             continue
-        run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
-        run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)],
+        run(_managed_cmd(exe, "gaps", src / f"{name}.dll", before), out=p.root / f"gaps-{name}-rewind.log")
+        run(_managed_cmd(exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)),
             out=p.root / f"repair-{name}.log")
-        run([exe, "gaps", il / f"{name}.dll", after_gaps], out=p.root / f"gaps-{name}.log")
+        run(_managed_cmd(exe, "gaps", il / f"{name}.dll", after_gaps), out=p.root / f"gaps-{name}.log")
         b, c = count(before), count(after_gaps)
         gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
         (p.root / f"gated-{name}.txt").write_text("".join(g + "\n" for g in gated), encoding="utf-8")
@@ -1346,7 +1387,7 @@ def stage_repair(p, a, reset_gate=True):
         # bind to the replacement (name and full signature), or the link would fail or bind wrong.
         for user in asm.replacement.bound_by:
             bind_log = p.root / f"bind-{asm.name}.log" if len(asm.replacement.bound_by) == 1 else p.root / f"bind-{asm.name}-{user}.log"
-            run([exe, "bind", il / f"{user}.dll", asm.name, il], out=bind_log)
+            run(_managed_cmd(exe, "bind", il / f"{user}.dll", asm.name, il), out=bind_log)
             log("  " + bind_log.read_text(encoding="utf-8").splitlines()[-1])
     write_record(p, a, "repair", after, [f"{n}.dll" for n in p.pack.names()],
                  extra={"gate": file_or_none(p.gate), "replacement_references": refs})
@@ -1437,8 +1478,9 @@ def build_replacement(p, asm, out, selected, produced):
         p.need("unity")
     refs = replacement_references(p, asm, selected, produced)
     unsafe_flag = ["-unsafe+"] if asm.replacement.unsafe else []
-    run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
-         "-warnaserror+", *unsafe_flag, f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],
+    run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+",
+         _csc_debug_flag(p.csc), "-warnaserror+", *unsafe_flag, f"-out:{out}", *[f"-r:{r}" for r in refs],
+         *asm.replacement.sources],
         out=p.root / f"{asm.name}-build.log")
     stable_private_impl_name(out)
 
@@ -1489,7 +1531,7 @@ def stage_link(p, a):
                     shutil.copy2(mod, pool / mod.name)
                     seen.add(mod.name.lower())
         listing = p.arch_dir / "dn2cpp-closure.txt"
-        run([exe, "closure", pool, *names], out=listing)
+        run(_managed_cmd(exe, "closure", pool, *names), out=listing)
         listing_text = listing.read_text(encoding="utf-8")
         try:
             check_dn2cpp_closure_missing(listing_text)
@@ -1536,6 +1578,11 @@ def stage_link(p, a):
 
 IL2CPP_OUTPUTS = ("build/GameAssembly.dll", "Data/Metadata/global-metadata.dat")
 DN2CPP_PC_OUTPUTS = ("build/GameAssembly.dll",)
+DN2CPP_LINUX_OUTPUTS = ("build/GameAssembly.so",)
+
+
+def dn2cpp_pc_outputs(p):
+    return DN2CPP_LINUX_OUTPUTS if p.linux else DN2CPP_PC_OUTPUTS
 
 
 def persistent_calls_list(p):
@@ -1660,6 +1707,39 @@ def _compiler_version_line(exe):
         return ""
 
 
+def _compiler_target_machine(exe):
+    try:
+        r = subprocess.run([exe, "-dumpmachine"], capture_output=True, text=True, timeout=15)
+    except OSError:
+        return ""
+    if r.returncode != 0:
+        return ""
+    out = (r.stdout or r.stderr).strip()
+    return out.splitlines()[0].strip() if out else ""
+
+
+def _is_linux_x64_target(machine):
+    parts = machine.strip().lower().split("-")
+    return (
+        len(parts) >= 2
+        and parts[0] in ("x86_64", "amd64")
+        and "linux" in parts[1:]
+        and "gnux32" not in parts[1:]
+        and "x32" not in parts[1:]
+    )
+
+
+def _verify_linux_x64_compilers(cc_exe, cxx_exe):
+    for label, exe in (("CC", cc_exe), ("CXX", cxx_exe)):
+        machine = _compiler_target_machine(exe)
+        if not _is_linux_x64_target(machine):
+            got = machine or "<failed to run -dumpmachine>"
+            sys.exit(
+                f"il2cpp (dn2cpp {LINUX_ARCH}): {label} ({exe}) targets '{got}', "
+                f"expected a Linux x86_64 toolchain (x86_64-*-linux*)"
+            )
+
+
 def _pc_cxx_compiler():
     """Returns (cc, cxx, identity) for the PC C/C++ toolchain, honoring explicit CC and CXX if set."""
     cxx_raw = os.environ.get("CXX") or "g++"
@@ -1698,8 +1778,14 @@ def dn2cpp_convert_vita(p, a, after):
 
 
 def dn2cpp_build_pc(p, a, after):
-    """x64 + dn2cpp: transpiles linked assemblies to C++17 and compiles + links them with MinGW GCC + upstream MIT
-    bdwgc into <il2cpp_out>/build/GameAssembly.dll."""
+    """x64 / linux-x64 + dn2cpp: transpiles linked assemblies to C++17 and compiles + links them with GCC +
+    upstream MIT bdwgc into <il2cpp_out>/build/GameAssembly.<dll|so>."""
+    if p.linux:
+        if sys.platform != "linux":
+            sys.exit(f"il2cpp (dn2cpp {LINUX_ARCH}): building a native Linux GameAssembly.so requires a Linux host "
+                     f"(current host: {sys.platform})")
+        cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
+        _verify_linux_x64_compilers(cc_exe, cxx_exe)
     cpp, preserve_entries = dn2cpp_transpile(p, a)
     out = inside_work(p.il2cpp_out)
     cpp_dir = out / "cpp"
@@ -1709,24 +1795,27 @@ def dn2cpp_build_pc(p, a, after):
     build_dir = fresh(out / "build")
 
     # Build (or rebuild when dn2cpp checkout or compiler changes) static dn2cpp_runtime + upstream bdwgc
-    # libraries under <work>/recovered/dn2cpp-rt-x64.
+    # libraries under <work>/recovered/dn2cpp-rt-<x64|linux-x64>.
     import vita
     try:
         dn_dig = vita.dn2cpp_digest(p.dn2cpp)
     except vita.Failed as e:
         sys.exit(f"il2cpp (dn2cpp): {e}")
-    rt_build = inside_work(p.root / "dn2cpp-rt-x64")
+    rt_build = inside_work(p.root / ("dn2cpp-rt-linux-x64" if p.linux else "dn2cpp-rt-x64"))
     stamp_path = rt_build / ".radical-rt-stamp.json"
-    cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
+    if not p.linux:
+        cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
     # bdwgc is built from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE): upstream's single-file
     # build with dn2cpp's configuration, plus the missed-barrier check (RADICAL_GC_VERIFY_BARRIERS).
     gc_source = REPO / "runtime" / "dn2cpp" / "dn2cpp_gc_pc.c"
     want_stamp = {
+        "arch": p.arch,
         "dn2cpp_root": str(p.dn2cpp.resolve()),
         "dn2cpp_digest": dn_dig,
         "cc": cc_exe,
         "cxx": cxx_id,
         "gc_source": str(gc_source),
+        "pic": p.linux,
     }
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "cc", "cxx")}
@@ -1744,7 +1833,7 @@ def dn2cpp_build_pc(p, a, after):
     )
     if need_configure:
         fresh(rt_build)
-        run([
+        cmake_cmd = [
             "cmake", "-G", "Ninja",
             "-S", p.dn2cpp / "runtime",
             "-B", rt_build,
@@ -1759,7 +1848,10 @@ def dn2cpp_build_pc(p, a, after):
             "-DDN2CPP_USE_HIGHWAY=OFF",
             "-DDN2CPP_PCH=OFF",
             "-DDN2CPP_MAX_STACK_FRAME=",
-        ], env=clean_env, out=p.arch_dir / "dn2cpp-rt-config.log")
+        ]
+        if p.linux:
+            cmake_cmd.append("-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
+        run(cmake_cmd, env=clean_env, out=p.arch_dir / "dn2cpp-rt-config.log")
     run(["cmake", "--build", rt_build, "--parallel", str(build_jobs()), "--target", "dn2cpp_runtime", "dn2cpp_gc"],
         env=clean_env, out=p.arch_dir / "dn2cpp-rt-build.log")
     if need_configure:
@@ -1777,14 +1869,18 @@ def dn2cpp_build_pc(p, a, after):
         "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
         "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
         "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE",
-        # generated.cpp can exceed COFF's 32k-section limit ("file too big").
-        "-Wa,-mbig-obj",
         "-pipe",
     ]
+    if p.linux:
+        common_flags += ["-fPIC", "-DRADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG"]
+    else:
+        # generated.cpp can exceed COFF's 32k-section limit ("file too big").
+        common_flags.append("-Wa,-mbig-obj")
     gen_srcs = sorted(cpp_dir.glob("generated*.cpp"))
     srcs = [
         REPO / "runtime" / "dn2cpp" / "dn2cpp_radical.cpp",
         REPO / "runtime" / "dn2cpp" / "dn2cpp_nrbf.cpp",
+        *([REPO / "runtime" / "dn2cpp" / "dn2cpp_openssl_aes.cpp"] if p.linux else []),
         *gen_srcs,
     ]
     objs = [obj_dir / (src.stem + ".o") for src in srcs]
@@ -1799,7 +1895,8 @@ def dn2cpp_build_pc(p, a, after):
     # record with paths by root, so another worktree takes the object when its files hash the same.
     import objcache
     import threading
-    flags_key = objcache.key(cxx_id, "x86_64-w64-mingw32", *common_flags)
+    target_triple = "x86_64-linux-gnu" if p.linux else "x86_64-w64-mingw32"
+    flags_key = objcache.key(cxx_id, target_triple, *common_flags)
     try:
         cfg = vita.local_config.load()  # docs/local-config.md; vita.py loads it
     except Exception:  # an unreadable local config only turns the shared cache off
@@ -1919,25 +2016,41 @@ def dn2cpp_build_pc(p, a, after):
         if freed:
             log(f"  shared object cache: pruned {freed / 2**20:.0f} MiB")
 
-    dll_out = build_dir / "GameAssembly.dll"
+    ga_out = build_dir / p.ga_name
     # Hundreds of object paths overflow Windows' 32 KiB command line; gcc reads
     # them from a response file instead (forward slashes: `\` escapes there).
     objs_rsp = p.arch_dir / "dn2cpp-link-objs.rsp"
     objs_rsp.write_text("".join(f'"{Path(o).as_posix()}"\n' for o in objs), encoding="utf-8")
-    run([
-        cxx_exe, "-shared", "-static-libgcc", "-static-libstdc++",
-        "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
-        "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
-        "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
-        "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
-        "-o", dll_out,
-        f"@{objs_rsp}",
-        rt_build / "libdn2cpp_runtime.a",
-        rt_build / "libdn2cpp_gc.a",
-        "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
-        "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
-        "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
-    ], out=p.arch_dir / "dn2cpp-link.log")
+    if p.linux:
+        link_cmd = [
+            cxx_exe, "-shared", "-Wl,-z,defs",
+            "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFlS2_P12Dn2CppStringS0_iiE",
+            "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
+            "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
+            "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
+            "-Wl,--wrap=SystemNative_GetCryptographicallySecureRandomBytes",
+            "-o", ga_out,
+            f"@{objs_rsp}",
+            rt_build / "libdn2cpp_runtime.a",
+            rt_build / "libdn2cpp_gc.a",
+            "-lpthread", "-ldl", "-lm",
+        ]
+    else:
+        link_cmd = [
+            cxx_exe, "-shared", "-static-libgcc", "-static-libstdc++",
+            "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
+            "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
+            "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
+            "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
+            "-o", ga_out,
+            f"@{objs_rsp}",
+            rt_build / "libdn2cpp_runtime.a",
+            rt_build / "libdn2cpp_gc.a",
+            "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+            "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
+            "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
+        ]
+    run(link_cmd, out=p.arch_dir / "dn2cpp-link.log")
     check_chain(p, a, "il2cpp")
     extra = {}
     if preserve_entries:
@@ -1954,8 +2067,8 @@ def dn2cpp_build_pc(p, a, after):
         extra["dn2cpp_ui_toolkit_from_data"] = p.dn2cpp_ui_toolkit_from_data
     if getattr(p, "dn2cpp_source", None):
         extra["dn2cpp_source"] = p.dn2cpp_source  # readable: {"pinned": false} marks a RADICAL_DN2CPP_UNPINNED build
-    write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra or None)
-    log(f"  built {dll_out} ({dll_out.stat().st_size / 2**20:.1f} MiB, dn2cpp x64)")
+    write_record(p, a, "il2cpp", after, dn2cpp_pc_outputs(p), extra=extra or None)
+    log(f"  built {ga_out} ({ga_out.stat().st_size / 2**20:.1f} MiB, dn2cpp {p.arch})")
 
 
 def stage_il2cpp(p, a):
@@ -2230,19 +2343,20 @@ def stage_package_vita(p, a, after):
 
 
 def stage_package_pc_dn2cpp(p, a, after):
-    """x64 + dn2cpp package: GameAssembly.dll, build-info.json and backend-aware radical-manifest.txt
-    (no baselib.dll and no global-metadata.dat required)."""
+    """x64 / linux-x64 + dn2cpp package: GameAssembly.<dll|so>, build-info.json and backend-aware
+    radical-manifest.txt (no baselib.dll and no global-metadata.dat required)."""
     swap = replaced(p, a)
+    ga_name = p.ga_name
     il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
-    want_dll = il2cpp_rec["outputs"].get("build/GameAssembly.dll")
-    if not want_dll:
-        sys.exit("package: the dn2cpp il2cpp record lists no build/GameAssembly.dll")
+    want_ga = il2cpp_rec["outputs"].get(f"build/{ga_name}")
+    if not want_ga:
+        sys.exit(f"package: the dn2cpp il2cpp record lists no build/{ga_name}")
     built = p.il2cpp_out / "build"
     dst = fresh(p.package)
-    shutil.copy2(built / "GameAssembly.dll", dst)
-    if sha256(dst / "GameAssembly.dll") != want_dll:
+    shutil.copy2(built / ga_name, dst)
+    if sha256(dst / ga_name) != want_ga:
         shutil.rmtree(dst)
-        sys.exit("package: GameAssembly.dll changed while it was copied")
+        sys.exit(f"package: {ga_name} changed while it was copied")
     chain = {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]}
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
     info = {
@@ -2252,7 +2366,7 @@ def stage_package_pc_dn2cpp(p, a, after):
         "arch": a.arch,
         "config": a.config,
         "backend": "dn2cpp",
-        "GameAssembly.dll": want_dll,
+        ga_name: want_ga,
         "replaced": swap,
         "provenance": chain,
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
@@ -2260,9 +2374,9 @@ def stage_package_pc_dn2cpp(p, a, after):
     }
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     (dst / "radical-manifest.txt").write_text(
-        f"backend dn2cpp\nGameAssembly.dll {want_dll}\n", encoding="utf-8"
+        f"backend dn2cpp\n{ga_name} {want_ga}\n", encoding="utf-8"
     )
-    write_record(p, a, "package", after, ["GameAssembly.dll", "build-info.json", "radical-manifest.txt"])
+    write_record(p, a, "package", after, [ga_name, "build-info.json", "radical-manifest.txt"])
     log(f"package: {dst}")
 
 
@@ -2529,12 +2643,12 @@ def parser():
     ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
     ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
     ap.add_argument("--work", help="where everything is written (default: this repo's work/)")
-    ap.add_argument("--arch", choices=["x64", "x86", VITA_ARCH], default="x64",
-                    help=f"{VITA_ARCH} is the PS Vita (docs/vita-game.md)")
+    ap.add_argument("--arch", choices=["x64", "x86", LINUX_ARCH, VITA_ARCH], default="x64",
+                    help=f"{LINUX_ARCH} is native Linux x86-64 ELF (docs/linux.md); {VITA_ARCH} is the PS Vita (docs/vita-game.md)")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
     ap.add_argument("--backend", choices=AOT_BACKENDS, default=None,
-                    help="AOT backend: il2cpp (Unity's il2cpp.exe; PC only, the default there) or dn2cpp (clean-room "
-                         f"MIT IL-to-C++17 + bdwgc; x64, and {VITA_ARCH}'s only backend and default)")
+                    help="AOT backend: il2cpp (Unity's il2cpp.exe; Windows PC only, the default there) or dn2cpp "
+                         f"(clean-room MIT IL-to-C++17 + bdwgc; x64, and {LINUX_ARCH}/{VITA_ARCH}'s only backend and default)")
     ap.add_argument("--dn2cpp", help="dn2cpp checkout root for --backend dn2cpp (default: work/dn2cpp)")
     ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
     ap.add_argument("--preserve-list", action="append", default=[], metavar="FILE",
@@ -2546,8 +2660,8 @@ def parser():
     ap.add_argument("--dn2cpp-keep-ui-toolkit", action="store_true",
                     help="dn2cpp: pass --keep-ui-toolkit to keep UnityEngine.UIElements interop even when no assembly or data MonoScript references it")
     ap.add_argument("--dn2cpp-opt", default=None,
-                    help="x64 dn2cpp: optimization flags for the generated code (default: RADICAL_DN2CPP_OPT, else "
-                         f"{DN2CPP_PC_OPT_DEFAULT}); the PS Vita's are --vita-opt")
+                    help="x64 / linux-x64 dn2cpp: optimization flags for the generated code (default: "
+                         f"RADICAL_DN2CPP_OPT, else {DN2CPP_PC_OPT_DEFAULT}); the PS Vita's are --vita-opt")
     ap.add_argument("--game", help="the game install (default: the pack's game.install)")
     ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
                     help="build Rewind's repaired IL of this pack assembly instead of the pack's replacement (repeatable)")
@@ -2603,8 +2717,10 @@ def main(argv=None):
     a.backend = a.backend or default_backend(a.arch)
     if a.arch == VITA_ARCH and a.backend != "dn2cpp":
         sys.exit(f"--arch {VITA_ARCH} builds with --backend dn2cpp only: the libil2cpp PS Vita track is retired")
-    if a.backend == "dn2cpp" and a.arch not in ("x64", VITA_ARCH):
-        sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64 and --arch {VITA_ARCH}")
+    if a.arch == LINUX_ARCH and a.backend != "dn2cpp":
+        sys.exit(f"--arch {LINUX_ARCH} builds with --backend dn2cpp only")
+    if a.backend == "dn2cpp" and a.arch not in ("x64", LINUX_ARCH, VITA_ARCH):
+        sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64, --arch {LINUX_ARCH}, and --arch {VITA_ARCH}")
     pack = None
     if a.pack:
         try:

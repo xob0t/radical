@@ -89,7 +89,16 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 ## 4. GameAssembly on Linux (`dn2cpp` `.so`)
 
 - Linux cannot load Windows PE `GameAssembly.dll` binaries directly; games run from their `dn2cpp` recovered/direct-Mono builds compiled natively as Linux ELF shared libraries (`GameAssembly.so`).
-- `runtime/dn2cpp/dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` to `__attribute__((visibility("default")))` and `Il2CppNativeChar` to `char` on non-Windows targets, and `dn2cpp_radical.cpp` already has the `#else ::dlsym(...)` P/Invoke path.
+- `tools/recovered/build.py --arch linux-x64` is the first-class Linux `GameAssembly.so` target (`dn2cpp` only and default):
+  ```bash
+  python3 -I tools/recovered/build.py --pack <game-pack> --work <work> --arch linux-x64 \
+    --game "<game folder>" [--dn2cpp <dn2cpp>] [--dotnet <dotnet11>]
+  ```
+  - On Linux, `repair`/`link` compile and run `RecoveredRepairs.exe` via Mono (`csc`/`mcs` + `mono`, overridable with `RADICAL_CSC`/`RADICAL_MONO`).
+  - `il2cpp` transpiles against the host's Linux `.NET 11` `System.Private.CoreLib.dll` (so BCL I/O/OS calls lower directly to `dn2cpp`'s POSIX `SystemNative_*` runtime), compiles `dn2cpp_runtime` + `dn2cpp_gc` (`dn2cpp_gc_pc.c`) with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` under `<work>/recovered/dn2cpp-rt-linux-x64`, compiles the bridge (`dn2cpp_radical.cpp`, `dn2cpp_openssl_aes.cpp`) and generated units with `-fPIC`, and links `GameAssembly.so` with `-Wl,-z,defs`, LP64 `--wrap` P/Invoke hooks, and `-lpthread -ldl -lm`.
+  - `runtime/dn2cpp/dn2cpp_openssl_aes.cpp` supplies a self-contained FIPS 197 AES-128/192/256 (ECB/CBC/CFB8/CFB128 + PKCS7) implementation of the `.NET` Linux `System.Security.Cryptography.Native.OpenSsl` symmetric cipher PAL exports (`CryptoNative_EvpAes*` / `CryptoNative_EvpCipher*`), avoiding a runtime `libcrypto` dependency while `-Wl,-z,defs` catches any unresolved native symbols at link time.
+  - `package` writes `<work>/recovered-build/linux-x64-dn2cpp/` containing `GameAssembly.so`, `build-info.json`, and `radical-manifest.txt` (`backend dn2cpp` + `GameAssembly.so <sha256>`).
+- `runtime/dn2cpp/dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` to `__attribute__((visibility("default")))` and `Il2CppNativeChar` to `char` on non-Windows targets, and `dn2cpp_radical.cpp` handles LP64 `dn2cpp_pinvoke_set_resolver` wrapping, POSIX `dlsym`, and deterministic RNG wrapping (`RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG`).
 - **C ABI difference:** System V AMD64 returns trivial structs up to 16 bytes in registers (`rax+rdx` / `xmm0+xmm1`) and larger structs (`> 16` bytes) via a hidden return pointer in `rdi`, whereas Win64 uses a hidden pointer in `rcx` for any size not in `{1, 2, 4, 8}`. `stubs_sysv_x64.cpp` and `abi::sysv_x64_returns_in_memory` handle this cleanly.
 
 ## 5. Risks and Mitigations
@@ -98,7 +107,7 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 |---|---|
 | **Lavapipe CPU rendering speed** | Keep default headless test routes short and reuse cached DXVK pipeline/shader state on the VM; use hardware Vulkan where available. |
 | **Pixel differences vs Windows D3D11** | Software Vulkan (lavapipe) and GPU D3D11 drivers can differ slightly in rasterization tie-breaking, filtering, or half-float rounding. Verify run-to-run determinism on Linux (target: 0.0 MAD) and measure MAD vs Windows D3D11 baselines; use Linux for Linux-vs-Linux A/B checks. |
-| **Deterministic RNG seeding** | Windows host patches `bcrypt!BCryptGenRandom` in `GameAssembly.dll`'s IAT for `RADICAL_FIXED_DT` runs; Linux ELF `.so` does not use `bcrypt.dll`. Add a portable deterministic RNG seed hook (or `dn2cpp` runtime env/callback) in the renderer/GameAssembly phase if non-determinism appears. |
+| **Deterministic RNG seeding** | Windows host patches `bcrypt!BCryptGenRandom` in `GameAssembly.dll`'s IAT for `RADICAL_FIXED_DT` runs; Linux ELF `GameAssembly.so` links `-Wl,--wrap=SystemNative_GetCryptographicallySecureRandomBytes` (`RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG`), feeding the same locked xorshift64 stream (`0x9E3779B97F4A7C15`) whenever `RADICAL_FIXED_DT` is active (`Interop.GetRandomBytes` is already deterministic in `dn2cpp`). |
 | **Native P/Invoke plugins** | Windows games ship `.dll` plugins (`Plugins/x86_64`); ports that rely on them must either stub them at the managed level (already done for Steam/FMOD in Rubinite and T2D) or provide Linux `.so` equivalents. |
 | **Case-sensitive filesystems** | Windows NTFS is case-insensitive while Linux filesystems (ext4, tmpfs) are case-sensitive. Game data, `StreamingAssets`, save paths, or pack/manifest entries whose letter case differs from what managed code or manifests request will fail to open on Linux; verify path casing in ports and tests, and keep game-specific filename normalization in the port or add a generic case-insensitive asset lookup fallback only if multiple games require it. |
 | **DXVK-native Meson build time** | Build DXVK-native once per VM/CI cache with only `d3d11` + `dxgi` enabled and link against the cached prefix. |
@@ -107,5 +116,5 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 
 1. **Phase 1 — Landed (#301):** `docs/linux.md`, Linux CMake configuration, `platform_posix.cpp`, `stubs_sysv_x64.cpp` + SysV ABI rules, `input_headless.cpp`, `device_null.cpp`, shared `hosts/common/host_common.cpp` + `hosts/linux/main.cpp`, and non-GPU `ctest` passing on Linux.
 2. **Phase 2 — Landed (#315):** DXVK-native discovery (`-DRADICAL_DXVK_NATIVE_DIR` / `pkg-config`) and headless offscreen D3D11 rendering in `device_d3d11.cpp` with `RADICAL_HAS_GPU`-gated GPU `ctest`.
-3. **Linux `GameAssembly.so` pipeline (planned):** First-class Linux `GameAssembly.so` compilation in `tools/recovered/build.py` and end-to-end Linux game route verification.
+3. **Linux `GameAssembly.so` pipeline:** `--arch linux-x64` in `tools/recovered/build.py`, LP64 P/Invoke + deterministic `SystemNative_GetCryptographicallySecureRandomBytes` wrappers in `dn2cpp_radical.cpp`, self-contained `dn2cpp_openssl_aes.cpp` + `-Wl,-z,defs`, end-to-end Linux builds for T2D and Rubinite, and headless Rubinite verification against Windows D3D11.
 4. **Phase 3 (planned):** Windowed SDL2/SDL3 host, real keyboard/mouse/gamepad input, desktop audio output, and Steam Deck validation.
