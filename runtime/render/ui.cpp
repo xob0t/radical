@@ -605,94 +605,88 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     if (!dev) return false;
     const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
     const int32_t vc = d->mesh_data.vertex_count;
-    CanvasRenderer::Data::GpuCache& gc = d->gpu_cache;
+    if (!d->gpu_cache) d->gpu_cache = std::make_unique<CanvasRenderer::Data::GpuCache>();
+    CanvasRenderer::Data::GpuCache& gc = *d->gpu_cache;
     if (gc.dev != dev) gc.release_all();
     gc.dev = dev;
 
-    // 1. Static IB in geometry_pool (cached per mesh_version, reused even while transform/alpha animate).
+    const bool same_state = gc.has_state && gc.mesh_version == d->mesh_version &&
+                            std::memcmp(gc.to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
+                            std::memcmp(&gc.color, &cr->color, sizeof(Color)) == 0 &&
+                            std::memcmp(&gc.eff_a, &eff_a, sizeof(float)) == 0;
+
     gfx::Buffer* ib_buf = nullptr;
     uint32_t ib_off = 0;
-    if (gc.ib.valid() && gc.ib_mesh_version == d->mesh_version) {
-        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
-        ib_off = gc.ib.offset;
-    } else if (!gc.ib_attempted || gc.ib_mesh_version != d->mesh_version) {
-        if (gc.ib.valid()) {
-            geometry::release(gfx::BufferKind::Index, gc.ib, gc.ib_bytes);
-            gc.ib = {};
-            gc.ib_bytes = 0;
-        }
-        gc.ib_mesh_version = d->mesh_version;
-        gc.ib_attempted = true;
-        const size_t ib_bytes = size_t(sm.index_count) * (sm.index32 ? 4u : 2u);
-        if (ib_bytes > 0 && sm.data.size() >= ib_bytes &&
-            geometry::alloc(gfx::BufferKind::Index, sm.data.data(), ib_bytes, gc.ib)) {
-            gc.ib_bytes = uint32_t(ib_bytes);
-            gc.ib_count = sm.index_count;
-            gc.ib_index32 = sm.index32;
-            ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
-            ib_off = gc.ib.offset;
-        }
-    }
-    if (!ib_buf) {
-        const size_t ib_bytes = size_t(sm.index_count) * (sm.index32 ? 4u : 2u);
-        if (!upload_transient_bytes(gfx::BufferKind::Index, sm.data.data(), ib_bytes, ib_buf, ib_off)) return false;
-    }
-
-    // 2. Static VB in geometry_pool (promoted after 2 consecutive draws with identical mesh_version/to_canvas/color/eff_a).
-    const bool vb_hit = gc.vb.valid() && gc.vb_mesh_version == d->mesh_version && gc.vb_vertex_count == uint32_t(vc) &&
-                        gc.vb_stride == lay.vertex_stride &&
-                        std::memcmp(gc.vb_to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
-                        std::memcmp(&gc.vb_color, &cr->color, sizeof(Color)) == 0 &&
-                        std::memcmp(&gc.vb_eff_a, &eff_a, sizeof(float)) == 0;
-
     gfx::Buffer* vb_buf = nullptr;
     uint32_t vb_off = 0;
-    const gfx::VertexAttrib* attr_ptr = lay.attribs;
-    int attr_count = lay.attrib_count;
-    if (vb_hit) {
+
+    // 1. Fast path: both VB and IB are already promoted for this exact state.
+    if (same_state && gc.vb.valid() && gc.ib.valid() && gc.vb_vertex_count == uint32_t(vc) &&
+        gc.vb_stride == lay.vertex_stride) {
         vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
         vb_off = gc.vb.offset;
-        attr_ptr = gc.vb_attribs;
-        attr_count = gc.vb_attrib_count;
-    }
-
-    if (!vb_buf) {
+        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+        ib_off = gc.ib.offset;
+    } else {
         const size_t vbytes = size_t(vc) * lay.vertex_stride;
+        const size_t ib_bytes = size_t(sm.index_count) * (sm.index32 ? 4u : 2u);
         static std::vector<uint8_t> scratch_vb;
         scratch_vb.resize(vbytes);
         pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, lay, ex_chs, scratch_vb.data());
 
-        const bool stable = gc.last_valid && gc.last_mesh_version == d->mesh_version &&
-                            std::memcmp(gc.last_to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
-                            std::memcmp(&gc.last_color, &cr->color, sizeof(Color)) == 0 &&
-                            std::memcmp(&gc.last_eff_a, &eff_a, sizeof(float)) == 0;
-        if (stable) {
-            gc.release_vb();
-            if (geometry::alloc(gfx::BufferKind::Vertex, scratch_vb.data(), vbytes, gc.vb)) {
-                gc.vb_mesh_version = d->mesh_version;
-                gc.vb_to_canvas = to_canvas;
-                gc.vb_color = cr->color;
-                gc.vb_eff_a = eff_a;
-                gc.vb_bytes = uint32_t(vbytes);
-                gc.vb_stride = lay.vertex_stride;
-                gc.vb_vertex_count = uint32_t(vc);
-                gc.vb_attrib_count = lay.attrib_count;
-                std::memcpy(gc.vb_attribs, lay.attribs, size_t(lay.attrib_count) * sizeof(gfx::VertexAttrib));
-                vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
-                vb_off = gc.vb.offset;
-                attr_ptr = gc.vb_attribs;
-                attr_count = gc.vb_attrib_count;
+        // 2. Promotion path: 2nd consecutive identical draw promotes VB and IB together into geometry_pool.
+        if (same_state) {
+            if (!gc.promote_tried) {
+                gc.promote_tried = true;
+                gc.release_vb();
+                bool allocated_ib_now = false;
+                if (!gc.ib.valid() && ib_bytes > 0 && sm.data.size() >= ib_bytes) {
+                    if (geometry::alloc(gfx::BufferKind::Index, sm.data.data(), ib_bytes, gc.ib)) {
+                        gc.ib_bytes = uint32_t(ib_bytes);
+                        allocated_ib_now = true;
+                    }
+                }
+                if (gc.ib.valid()) {
+                    if (geometry::alloc(gfx::BufferKind::Vertex, scratch_vb.data(), vbytes, gc.vb)) {
+                        gc.vb_bytes = uint32_t(vbytes);
+                        gc.vb_stride = lay.vertex_stride;
+                        gc.vb_vertex_count = uint32_t(vc);
+                        vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
+                        vb_off = gc.vb.offset;
+                        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+                        ib_off = gc.ib.offset;
+                    } else if (allocated_ib_now) {
+                        gc.release_ib();
+                    }
+                }
+            }
+            if (!ib_buf && gc.ib.valid()) {
+                ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+                ib_off = gc.ib.offset;
             }
         } else {
+            // First draw or state changed: keep IB only if mesh_version is unchanged (e.g. animating transform/alpha);
+            // animated SetMesh never enters promotion and stays on the transient ring for both VB and IB.
             if (gc.vb.valid()) gc.release_vb();
-            gc.last_mesh_version = d->mesh_version;
-            gc.last_to_canvas = to_canvas;
-            gc.last_color = cr->color;
-            gc.last_eff_a = eff_a;
-            gc.last_valid = true;
+            if (gc.ib.valid() && gc.mesh_version != d->mesh_version) gc.release_ib();
+            gc.mesh_version = d->mesh_version;
+            gc.to_canvas = to_canvas;
+            gc.color = cr->color;
+            gc.eff_a = eff_a;
+            gc.has_state = true;
+            gc.promote_tried = false;
+            if (gc.ib.valid()) {
+                ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+                ib_off = gc.ib.offset;
+            }
         }
+
         if (!vb_buf) {
             if (!upload_transient_bytes(gfx::BufferKind::Vertex, scratch_vb.data(), vbytes, vb_buf, vb_off))
+                return false;
+        }
+        if (!ib_buf) {
+            if (!upload_transient_bytes(gfx::BufferKind::Index, sm.data.data(), ib_bytes, ib_buf, ib_off))
                 return false;
         }
     }
@@ -700,8 +694,8 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     gfx::DrawCall call;
     call.streams[0] = {vb_buf, lay.vertex_stride, vb_off};
     call.stream_count = 1;
-    call.attribs = attr_ptr;
-    call.attrib_count = attr_count;
+    call.attribs = lay.attribs;
+    call.attrib_count = lay.attrib_count;
     call.index_buffer = ib_buf;
     call.index32 = sm.index32;
     call.first_index = ib_off / (sm.index32 ? 4u : 2u);
@@ -1368,27 +1362,28 @@ void CanvasRenderer::Data::GpuCache::release_vb() {
         vb = {};
     }
     vb_bytes = 0;
-    vb_mesh_version = 0;
     vb_stride = 0;
     vb_vertex_count = 0;
-    vb_attrib_count = 0;
 }
 
-void CanvasRenderer::Data::GpuCache::release_all() {
-    release_vb();
+void CanvasRenderer::Data::GpuCache::release_ib() {
     if (ib.valid()) {
         geometry::release(gfx::BufferKind::Index, ib, ib_bytes);
         ib = {};
     }
     ib_bytes = 0;
-    ib_count = 0;
-    ib_mesh_version = 0;
-    ib_attempted = false;
-    last_valid = false;
+}
+
+void CanvasRenderer::Data::GpuCache::release_all() {
+    release_vb();
+    release_ib();
+    mesh_version = 0;
+    has_state = false;
+    promote_tried = false;
     dev = nullptr;
 }
 
-CanvasRenderer::Data::~Data() { gpu_cache.release_all(); }
+CanvasRenderer::Data::~Data() = default;
 
 CanvasRenderer::~CanvasRenderer() {
     begin_destroy();
@@ -1402,7 +1397,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
             data_->source_mesh = nullptr;
             data_->mesh_data.clear();
             ++data_->mesh_version;
-            data_->gpu_cache.release_all();
+            if (data_->gpu_cache) data_->gpu_cache->release_all();
         }
         return;
     }
@@ -1410,7 +1405,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
     d.source_mesh = live;
     d.mesh_data.clear();
     ++d.mesh_version;
-    d.gpu_cache.release_all();
+    if (d.gpu_cache) d.gpu_cache->release_all();
     if (d.source_mesh->vertex_count() <= 0 || d.source_mesh->submesh_count() <= 0) return;
 
     d.mesh_data.vertex_count = d.source_mesh->vertex_count();
@@ -1463,7 +1458,7 @@ void CanvasRenderer::clear() {
             data_->source_mesh = nullptr;
             data_->mesh_data.clear();
             ++data_->mesh_version;
-            data_->gpu_cache.release_all();
+            data_->gpu_cache.reset();
             data_->materials.clear();
             data_->pop_materials.clear();
             data_->texture = nullptr;

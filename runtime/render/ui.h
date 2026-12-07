@@ -113,31 +113,22 @@ public:
     struct Data {
         struct GpuCache {
             const gfx::Device* dev = nullptr;
-            uint64_t ib_mesh_version = 0;
+            uint64_t mesh_version = 0;
+            Matrix4 to_canvas = Matrix4::identity();
+            Color color{1, 1, 1, 1};
+            float eff_a = 1.0f;
             geometry::Span ib;
-            uint32_t ib_bytes = 0;
-            uint32_t ib_count = 0;
-            bool ib_index32 = false;
-            bool ib_attempted = false;
-
-            uint64_t vb_mesh_version = 0;
-            Matrix4 vb_to_canvas = Matrix4::identity();
-            Color vb_color{1, 1, 1, 1};
-            float vb_eff_a = 1.0f;
             geometry::Span vb;
+            uint32_t ib_bytes = 0;
             uint32_t vb_bytes = 0;
             uint32_t vb_stride = 0;
             uint32_t vb_vertex_count = 0;
-            gfx::VertexAttrib vb_attribs[Mesh::kChannels]{};
-            int vb_attrib_count = 0;
+            bool has_state = false;
+            bool promote_tried = false;
 
-            uint64_t last_mesh_version = 0;
-            Matrix4 last_to_canvas = Matrix4::identity();
-            Color last_color{1, 1, 1, 1};
-            float last_eff_a = 1.0f;
-            bool last_valid = false;
-
+            ~GpuCache() { release_all(); }
             void release_vb();
+            void release_ib();
             void release_all();
         };
 
@@ -153,7 +144,7 @@ public:
         Texture* texture = nullptr;
         Texture* alpha_texture = nullptr;
         std::vector<SecondaryTexture> secondary_textures;
-        mutable GpuCache gpu_cache;
+        mutable std::unique_ptr<GpuCache> gpu_cache;
     };
 
     Color color{1, 1, 1, 1};

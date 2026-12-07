@@ -943,8 +943,9 @@ bool same_layout(const Mesh* a, const Mesh* b) {
 struct Ring {
     std::unique_ptr<gfx::Buffer> buf;
     RingSpace space;
+    uint64_t buffer_gen = 0;
 };
-Ring g_ring[2] = {Ring{nullptr, RingSpace(kRingVertexBytes)}, Ring{nullptr, RingSpace(kRingIndexBytes)}};
+Ring g_ring[2] = {Ring{nullptr, RingSpace(kRingVertexBytes), 0}, Ring{nullptr, RingSpace(kRingIndexBytes), 0}};
 
 struct DeviceFences final : RingFences {
     explicit DeviceFences(gfx::Device* d) : dev(d) {}
@@ -968,6 +969,7 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
         // are done).
         r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Static);
         r.space.reset();
+        ++r.buffer_gen;
         if (!r.buf) return SIZE_MAX;
         off = r.space.place(want, fences);
         if (off == RingSpace::kNoRoom) return SIZE_MAX;
@@ -988,6 +990,7 @@ void make_rings(gfx::Device* dev) {
         if (r.buf) continue;
         r.buf = dev->create_buffer(gfx::BufferKind(k), r.space.capacity(), nullptr, gfx::BufferUsage::Static);
         r.space.reset();
+        ++r.buffer_gen;
     }
 }
 
@@ -3075,13 +3078,15 @@ const Material::PassCache* resolve_material_pass_cache(const Material* mat, cons
     const size_t extra_n = extra_keywords ? extra_keywords->size() : 0;
     if (extra_n > 1) return nullptr;
     const int slot = extra_n == 0 ? 0 : 1;
-    Material::PassCache& pc = mat->pass_cache_[slot];
+    if (!mat->pass_cache_) mat->pass_cache_ = std::make_unique<Material::PassCaches>();
+    Material::PassCaches& pcs = *mat->pass_cache_;
+    Material::PassCache& pc = pcs.slots[slot];
     const gfx::Device* dev = device();
     const uint64_t ggen = global_keywords_generation();
     const bool hit = pc.shader_id == mat->shader->instance_id && pc.sd == &sd && pc.sub == sub && pc.dev == dev &&
                      pc.global_kw_gen == ggen && pc.mat_kw_ver == mat->keywords_version &&
                      pc.mat_kw_count == mat->keywords.size() && pc.camera_pass_only == camera_pass_only &&
-                     (slot == 0 || pc.extra_kw == (*extra_keywords)[0]);
+                     (slot == 0 || pcs.slot1_extra_kw == (*extra_keywords)[0]);
     if (!hit) {
         pc.shader_id = mat->shader->instance_id;
         pc.sd = &sd;
@@ -3091,8 +3096,7 @@ const Material::PassCache* resolve_material_pass_cache(const Material* mat, cons
         pc.mat_kw_ver = mat->keywords_version;
         pc.mat_kw_count = mat->keywords.size();
         pc.camera_pass_only = camera_pass_only;
-        if (slot == 1) pc.extra_kw = (*extra_keywords)[0];
-        else pc.extra_kw.clear();
+        if (slot == 1) pcs.slot1_extra_kw = (*extra_keywords)[0];
         pc.valid_single_pass = false;
         pc.single_pass_index = -1;
         pc.vs = nullptr;
@@ -3202,10 +3206,12 @@ bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, 
     static int count = 0;
     static int next = 0;
     static int cached_frame = -1;
-    static const gfx::Buffer* cached_buf = nullptr;
+    static uint64_t cached_gen = 0;
 
-    gfx::Buffer* cur_buf = g_ring[int(gfx::BufferKind::Vertex)].buf.get();
-    if (cached_frame == g_frame && cached_buf && cached_buf == cur_buf) {
+    const Ring& vr = g_ring[int(gfx::BufferKind::Vertex)];
+    gfx::Buffer* cur_buf = vr.buf.get();
+    const uint64_t cur_gen = vr.buffer_gen;
+    if (cached_frame == g_frame && cur_buf && cached_gen != 0 && cached_gen == cur_gen) {
         for (int i = 0; i < count; ++i) {
             if (std::memcmp(&entries[i].color, &color, sizeof(Color)) == 0) {
                 out_buf = cur_buf;
@@ -3217,17 +3223,18 @@ bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, 
         count = 0;
         next = 0;
         cached_frame = g_frame;
-        cached_buf = cur_buf;
+        cached_gen = cur_buf ? cur_gen : 0;
     }
 
     const size_t off = ring_write(gfx::BufferKind::Vertex, &color, sizeof(Color));
     if (off == SIZE_MAX) return false;
-    cur_buf = g_ring[int(gfx::BufferKind::Vertex)].buf.get();
+    cur_buf = vr.buf.get();
+    const uint64_t new_gen = vr.buffer_gen;
     if (!cur_buf) return false;
-    if (cached_buf != cur_buf) {
+    if (cached_gen != new_gen) {
         count = 0;
         next = 0;
-        cached_buf = cur_buf;
+        cached_gen = new_gen;
     }
     entries[next] = {color, uint32_t(off)};
     next = (next + 1) % kCap;
