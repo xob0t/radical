@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "render/geometry_pool.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "gfx/device.h"
@@ -59,6 +60,20 @@ public:
     Vector4 padding() const;
     void build_fallback_quad();
     void recompute_bounds();
+
+    // Lazily uploads immutable (pos, uv) + index geometry to the shared static geometry pool
+    // so unflipped draw_mode==0 sprites and SpriteMasks draw with zero per-frame staging/ring writes.
+    struct GpuGeometry {
+        geometry::Span vb;
+        geometry::Span ib;
+        uint32_t vb_bytes = 0;
+        uint32_t ib_bytes = 0;
+        const gfx::Device* dev = nullptr;
+        bool attempted = false;
+    };
+    mutable GpuGeometry gpu_geo_;
+    bool ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Buffer*& ib_out, uint32_t& ib_off) const;
+    void release_gpu_geometry() const;
 };
 
 class Renderer : public Component {

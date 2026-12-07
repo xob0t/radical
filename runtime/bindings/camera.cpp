@@ -15,21 +15,25 @@ using radical::render::Matrix4;
 namespace {
 
 // Live cameras in creation order, cached until a Camera is created or destroyed.
-ClassCache<Camera>::Snapshot cached_cameras() {
+ClassCache<Camera>& camera_cache() {
     static ClassCache<Camera> cache(ClassID::Camera);
-    return cache.get([](const Camera* a, const Camera* b) { return a->creation < b->creation; });
+    return cache;
+}
+
+const std::vector<Camera*>& cached_cameras_view() {
+    return camera_cache().view([](const Camera* a, const Camera* b) { return a->creation < b->creation; });
 }
 
 bool is_enabled_camera(const Camera* c) {
     return c && !c->is_destroyed() && !c->destroying && !c->persistent_asset && c->enabled && c->game_object &&
            !c->game_object->is_destroyed() && !c->game_object->destroying && !c->game_object->persistent_asset &&
-           player::active_in_hierarchy(c->game_object);
+           c->game_object->active_in_hierarchy();
 }
 
 std::vector<Camera*> enabled_cameras() {
     // Camera.allCameras and Camera.main list enabled cameras on active-in-hierarchy GameObjects.
     std::vector<Camera*> out;
-    for (Camera* c : *cached_cameras())
+    for (Camera* c : cached_cameras_view())
         if (is_enabled_camera(c)) out.push_back(c);
     return out;
 }
@@ -44,14 +48,14 @@ Vector3 screen_to_world(Camera* c, const Vector3& p) { return render::camera_scr
 
 RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasCount()", int32_t, camera_get_all_count, ()) {
     int32_t n = 0;
-    for (Camera* c : *cached_cameras())
+    for (Camera* c : cached_cameras_view())
         if (is_enabled_camera(c)) n++;
     return n;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_main_Injected()", intptr_t, camera_get_main, ()) {
     static const uint16_t main_tag = intern_tag("MainCamera");
-    for (Camera* c : *cached_cameras())
+    for (Camera* c : cached_cameras_view())
         if (is_enabled_camera(c) && c->game_object->tag_id == main_tag) return managed::return_object(c);
     return 0;
 }

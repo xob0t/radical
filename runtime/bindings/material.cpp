@@ -144,6 +144,7 @@ RADICAL_ICALL("UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.
     if (m && o) {
         m->props = o->props;
         m->keywords = o->keywords;
+        m->touch_keywords();
     }
 }
 
@@ -169,10 +170,12 @@ RADICAL_ICALL("UnityEngine.Material::SetShaderKeywords_Injected(System.IntPtr,Sy
     auto* m = object_cast<Material>(self);
     if (!m) return;
     m->keywords.clear();
-    if (!names) return;
-    auto** slots = static_cast<Il2CppString**>(managed::array_data(names));
-    for (uint32_t i = 0; i < il2cpp::il2cpp_array_length(names); i++)
-        if (slots[i]) m->keywords.push_back(managed::to_utf8(slots[i]));
+    if (names) {
+        auto** slots = static_cast<Il2CppString**>(managed::array_data(names));
+        for (uint32_t i = 0; i < il2cpp::il2cpp_array_length(names); i++)
+            if (slots[i]) m->keywords.push_back(managed::to_utf8(slots[i]));
+    }
+    m->touch_keywords();
 }
 
 RADICAL_ICALL("UnityEngine.Material::EnableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -181,7 +184,10 @@ RADICAL_ICALL("UnityEngine.Material::EnableKeyword_Injected(System.IntPtr,UnityE
     if (!m) return;
     std::string k = managed::to_utf8(kw);
     if (k.empty()) return;
-    if (std::find(m->keywords.begin(), m->keywords.end(), k) == m->keywords.end()) m->keywords.push_back(std::move(k));
+    if (std::find(m->keywords.begin(), m->keywords.end(), k) == m->keywords.end()) {
+        m->keywords.push_back(std::move(k));
+        m->touch_keywords();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::DisableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -189,7 +195,11 @@ RADICAL_ICALL("UnityEngine.Material::DisableKeyword_Injected(System.IntPtr,Unity
     auto* m = object_cast<Material>(self);
     if (!m) return;
     std::string k = managed::to_utf8(kw);
-    m->keywords.erase(std::remove(m->keywords.begin(), m->keywords.end(), k), m->keywords.end());
+    auto it = std::remove(m->keywords.begin(), m->keywords.end(), k);
+    if (it != m->keywords.end()) {
+        m->keywords.erase(it, m->keywords.end());
+        m->touch_keywords();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", bool,

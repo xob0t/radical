@@ -1,4 +1,4 @@
-// Condition variable safe for timed waits on PS Vita as well as PC/Linux.
+// Condition variable safe for timed and untimed waits on PS Vita as well as PC/Linux.
 //
 // On PS Vita (vitasdk), std::condition_variable::wait_for / wait_until go through libstdc++'s
 // system_clock::now() (gettimeofday -> sceKernelLibcGettimeofday), while pthread-embedded's
@@ -8,21 +8,38 @@
 // 100% CPU instead of sleeping — starving lower-priority threads. In addition, pthread-embedded's
 // cancellable wait polls every 500 us on pthread_create threads even for untimed waits.
 //
-// On PS Vita, platform::CondVar lazily creates a kernel semaphore (sceKernelCreateSema) on the
-// first actual wait and sleeps directly via sceKernelWaitSema with relative microsecond timeouts
-// (sliced at <= 1000 s to avoid 32-bit SceUInt overflow) and a leaf mutex protecting its waiter
-// count. notify_one() and notify_all() are safe whether or not the caller holds its own mutex,
-// with zero lost wakeups, zero clock conversions, and zero kernel semaphore allocation for
-// unwaited instances (important for GC-allocated primitives such as dn2cpp's Dn2CppWaitCondition).
-// On non-Vita targets it is a thin wrapper around std::condition_variable; the semaphore state
-// machine (detail::SemaCondVar) is exposed as a template so host-side unit tests verify its waiter
-// accounting against a fake semaphore.
+// On PS Vita, platform::CondVar maintains an intrusive FIFO waiter list guarded by a tiny
+// atomic_flag spinlock (with sceKernelDelayThread(100) backoff so a lower-priority holder can
+// never be starved) and an atomic waiter count. Each waiting thread parks on its own cached
+// thread_local kernel semaphore (VitaThreadSema) with relative microsecond timeouts (sliced at
+// <= 1000 s to avoid 32-bit SceUInt overflow):
+//   - notify_one() / notify_all() unlink exact currently-queued waiter nodes and signal their
+//     private semaphores outside the queue lock, so a waiter arriving after notify_all() can
+//     never steal a wakeup meant for an earlier waiter (critical for shared CVs such as
+//     object.cpp's SpinRwWaitBucket / g_snapshot_cv, texture_pack_preload's io_cv_, and dn2cpp's
+//     shared task/pool CVs).
+//   - CondVar itself holds zero kernel semaphores and zero std::mutex (on vitasdk, std::mutex
+//     lazily allocates a kernel semaphore on first lock). Unwaited notify_one()/notify_all()
+//     returns immediately on an atomic waiters_ == 0 check — safe for GC-allocated primitives
+//     whose destructors never run.
+//   - On timeout racing a concurrent notify, the waiter sees w.signaled == true and waits on its
+//     private semaphore for the notifier's guaranteed signal(), keeping the thread semaphore at
+//     0 tokens, guaranteeing the thread semaphore outlives signal(), and never dropping a
+//     notify_one().
+//
+// On non-Vita targets platform::CondVar is a thin wrapper around std::condition_variable; the
+// FIFO waiter-queue state machine (detail::WaitQueueCondVar) is exposed as a template so
+// host-side unit tests verify its wakeup isolation, timeout races, and stress behavior against a
+// fake per-thread semaphore.
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
@@ -47,59 +64,103 @@ inline uint64_t duration_to_ceil_us(const std::chrono::duration<Rep, Period>& re
     return (us < rel_time) ? (whole_us + 1u) : whole_us;
 }
 
-// Waiter-accounting condition variable built on a counting semaphore `Sema` with relative
-// microsecond timeouts. Lock order: caller's mutex -> state_mu_ (leaf lock, never acquires
-// caller's mutex). Invariant while state_mu_ is held:
-//   waiters_ + sema_tokens == threads_in_or_entering_wait + timed_out_threads_pending_cleanup
-// Because every notify moves count from waiters_ into sema_tokens, a timed-out thread that sees
-// waiters_ == 0 under state_mu_ is guaranteed a leftover token in sema_ to reclaim via poll().
-template <class Sema>
-class SemaCondVar {
+// Lightweight spinlock with priority-inversion-safe sleep backoff on Vita. Holds zero kernel
+// objects and guards only short O(1) pointer manipulations (never syscalls).
+struct QueueLock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+
+    void lock() noexcept {
+        for (int spins = 0; flag.test_and_set(std::memory_order_acquire); ++spins) {
+            if (spins < 16) {
+                std::this_thread::yield();
+            } else {
+#ifdef __vita__
+                sceKernelDelayThread(100);  // lets a lower-priority holder run and release
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+    }
+
+    void unlock() noexcept { flag.clear(std::memory_order_release); }
+};
+
+// Intrusive FIFO condition variable where every waiting thread blocks on its own per-thread
+// semaphore `ThreadSema::current()`. Lock order: caller's mutex -> queue_lock_ (leaf lock;
+// `signal()` is always called after releasing `queue_lock_`).
+template <class ThreadSema>
+class WaitQueueCondVar {
 public:
     static constexpr uint32_t kMaxSemaSliceUs = 1000000000u;  // 1000 s (< UINT32_MAX us)
 
-    template <class... Args>
-    explicit SemaCondVar(Args&&... args) : sema_(static_cast<Args&&>(args)...) {}
-    ~SemaCondVar() = default;
-    SemaCondVar(const SemaCondVar&) = delete;
-    SemaCondVar& operator=(const SemaCondVar&) = delete;
+    WaitQueueCondVar() = default;
+    ~WaitQueueCondVar() = default;
+    WaitQueueCondVar(const WaitQueueCondVar&) = delete;
+    WaitQueueCondVar& operator=(const WaitQueueCondVar&) = delete;
 
     void notify_one() {
-        std::lock_guard<std::mutex> guard(state_mu_);
-        if (waiters_ > 0) {
-            waiters_--;
-            if (sema_.valid()) sema_.signal(1);
+        if (waiters_.load(std::memory_order_seq_cst) == 0) return;
+        ThreadSema* target = nullptr;
+        {
+            LockGuard guard(queue_lock_);
+            if (Waiter* w = head_) {
+                unlink_locked(w);
+                w->signaled = true;
+                target = w->sema;
+            }
         }
+        if (target) target->signal();
     }
 
     void notify_all() {
-        std::lock_guard<std::mutex> guard(state_mu_);
-        if (waiters_ > 0) {
-            const int n = waiters_;
-            waiters_ = 0;
-            if (sema_.valid()) sema_.signal(n);
+        if (waiters_.load(std::memory_order_seq_cst) == 0) return;
+        constexpr size_t kInlineCap = 32;
+        ThreadSema* inline_targets[kInlineCap];
+        size_t inline_count = 0;
+        std::vector<ThreadSema*> overflow;
+        {
+            LockGuard guard(queue_lock_);
+            while (Waiter* w = head_) {
+                unlink_locked(w);
+                w->signaled = true;
+                if (inline_count < kInlineCap) {
+                    inline_targets[inline_count++] = w->sema;
+                } else {
+                    overflow.push_back(w->sema);
+                }
+            }
         }
+        for (size_t i = 0; i < inline_count; ++i) inline_targets[i]->signal();
+        for (ThreadSema* s : overflow) s->signal();
     }
 
     void wait(std::unique_lock<std::mutex>& lock) {
-        bool ready = false;
-        {
-            std::lock_guard<std::mutex> guard(state_mu_);
-            ready = sema_.ensure_created();
-            if (ready) waiters_++;
-        }
-        if (!ready) {
+        ThreadSema& sema = ThreadSema::current();
+        if (!sema.valid()) {
             lock.unlock();
-            sema_.delay_us(1000u);
+            ThreadSema::delay_us(1000u);
             lock.lock();
             return;
         }
+        Waiter w{&sema, nullptr, nullptr, false, false};
+        {
+            LockGuard guard(queue_lock_);
+            push_locked(&w);
+        }
         lock.unlock();
-        const bool signalled = sema_.wait();
-        if (!signalled) {
-            std::lock_guard<std::mutex> guard(state_mu_);
-            if (waiters_ > 0) waiters_--;
-            else sema_.poll();
+        const bool woken = sema.wait();
+        if (!woken) {
+            bool must_drain = false;
+            {
+                LockGuard guard(queue_lock_);
+                if (w.queued) {
+                    unlink_locked(&w);
+                } else if (w.signaled) {
+                    must_drain = true;
+                }
+            }
+            if (must_drain) sema.wait();
         }
         lock.lock();
     }
@@ -117,27 +178,40 @@ public:
         if (timeout_us == 0) return false;
         const bool sliced = timeout_us > kMaxSemaSliceUs;
         const uint32_t slice_us = sliced ? kMaxSemaSliceUs : uint32_t(timeout_us);
-        bool ready = false;
-        {
-            std::lock_guard<std::mutex> guard(state_mu_);
-            ready = sema_.ensure_created();
-            if (ready) waiters_++;
-        }
-        if (!ready) {
+        ThreadSema& sema = ThreadSema::current();
+        if (!sema.valid()) {
             lock.unlock();
-            sema_.delay_us(slice_us);
+            ThreadSema::delay_us(slice_us);
             lock.lock();
             return sliced;
         }
+        Waiter w{&sema, nullptr, nullptr, false, false};
+        {
+            LockGuard guard(queue_lock_);
+            push_locked(&w);
+        }
         lock.unlock();
-        const bool signalled = sema_.wait_for_us(slice_us);
-        if (!signalled) {
-            std::lock_guard<std::mutex> guard(state_mu_);
-            if (waiters_ > 0) waiters_--;
-            else sema_.poll();
+        bool woken = sema.wait_for_us(slice_us);
+        if (!woken) {
+            bool must_drain = false;
+            {
+                LockGuard guard(queue_lock_);
+                if (w.queued) {
+                    unlink_locked(&w);
+                } else if (w.signaled) {
+                    must_drain = true;
+                }
+            }
+            if (must_drain) {
+                // Notifier already unlinked `w` and will call `sema.signal()` outside queue_lock_.
+                // Wait for that guaranteed token so `sema` stays at 0 and outlives `signal()`, and
+                // report woken=true so a notify_one() is never lost on a timeout race.
+                sema.wait();
+                woken = true;
+            }
         }
         lock.lock();
-        return signalled || sliced;
+        return woken || sliced;
     }
 
     // Sleeps until notified or `timeout_ms` elapses. Returns true if woken by notify, false on timeout.
@@ -150,11 +224,11 @@ public:
     bool wait_for_ms(std::unique_lock<std::mutex>& lock, int timeout_ms, Pred pred) {
         if (pred()) return true;
         if (timeout_ms <= 0) return false;
-        const uint64_t start_us = sema_.now_us();
+        const uint64_t start_us = ThreadSema::now_us();
         const uint64_t dur_us = uint64_t(timeout_ms) * 1000u;
         const uint64_t end_us = (UINT64_MAX - start_us > dur_us) ? (start_us + dur_us) : UINT64_MAX;
         while (!pred()) {
-            const uint64_t cur_us = sema_.now_us();
+            const uint64_t cur_us = ThreadSema::now_us();
             if (cur_us >= end_us) return pred();
             wait_for_us(lock, end_us - cur_us);
         }
@@ -172,10 +246,10 @@ public:
         if (pred()) return true;
         const uint64_t dur_us = duration_to_ceil_us(rel_time);
         if (dur_us == 0) return false;
-        const uint64_t start_us = sema_.now_us();
+        const uint64_t start_us = ThreadSema::now_us();
         const uint64_t end_us = (UINT64_MAX - start_us > dur_us) ? (start_us + dur_us) : UINT64_MAX;
         while (!pred()) {
-            const uint64_t cur_us = sema_.now_us();
+            const uint64_t cur_us = ThreadSema::now_us();
             if (cur_us >= end_us) return pred();
             wait_for_us(lock, end_us - cur_us);
         }
@@ -205,44 +279,81 @@ public:
         return true;
     }
 
-    // For host-side tests inspecting the underlying fake semaphore and waiter count.
-    Sema& sema_for_test() { return sema_; }
-    int waiters_for_test() {
-        std::lock_guard<std::mutex> guard(state_mu_);
-        return waiters_;
-    }
+    int waiters_for_test() const noexcept { return waiters_.load(std::memory_order_acquire); }
 
 private:
-    std::mutex state_mu_;
-    Sema sema_;
-    int waiters_ = 0;  // protected by state_mu_
+    struct Waiter {
+        ThreadSema* sema;
+        Waiter* prev;
+        Waiter* next;
+        bool queued;
+        bool signaled;
+    };
+
+    struct LockGuard {
+        QueueLock& lock;
+        explicit LockGuard(QueueLock& l) noexcept : lock(l) { lock.lock(); }
+        ~LockGuard() { lock.unlock(); }
+        LockGuard(const LockGuard&) = delete;
+        LockGuard& operator=(const LockGuard&) = delete;
+    };
+
+    void push_locked(Waiter* w) noexcept {
+        w->prev = tail_;
+        w->next = nullptr;
+        if (tail_) tail_->next = w;
+        else head_ = w;
+        tail_ = w;
+        w->queued = true;
+        w->signaled = false;
+        waiters_.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    void unlink_locked(Waiter* w) noexcept {
+        if (w->prev) w->prev->next = w->next;
+        else head_ = w->next;
+        if (w->next) w->next->prev = w->prev;
+        else tail_ = w->prev;
+        w->prev = nullptr;
+        w->next = nullptr;
+        w->queued = false;
+        waiters_.fetch_sub(1, std::memory_order_release);
+    }
+
+    QueueLock queue_lock_;
+    Waiter* head_ = nullptr;
+    Waiter* tail_ = nullptr;
+    std::atomic<int> waiters_{0};
 };
 
 #ifdef __vita__
-class VitaSema {
+class VitaThreadSema {
 public:
-    VitaSema() = default;
-    ~VitaSema() {
+    VitaThreadSema() { sema_ = sceKernelCreateSema("radical_cv_t", 0, 0, 0x7fff, nullptr); }
+    ~VitaThreadSema() {
         if (sema_ >= 0) sceKernelDeleteSema(sema_);
     }
-    VitaSema(const VitaSema&) = delete;
-    VitaSema& operator=(const VitaSema&) = delete;
+    VitaThreadSema(const VitaThreadSema&) = delete;
+    VitaThreadSema& operator=(const VitaThreadSema&) = delete;
 
-    bool valid() const { return sema_ >= 0; }
-    bool ensure_created() {
-        if (sema_ >= 0) return true;
-        sema_ = sceKernelCreateSema("radical_cv", 0, 0, 0x7fff, nullptr);
-        return sema_ >= 0;
+    static VitaThreadSema& current() {
+        static thread_local VitaThreadSema tls;
+        return tls;
     }
-    void signal(int count) { sceKernelSignalSema(sema_, count); }
-    bool wait() { return sceKernelWaitSema(sema_, 1, nullptr) >= 0; }
-    bool wait_for_us(uint32_t timeout_us) {
+
+    bool valid() const noexcept { return sema_ >= 0; }
+    void signal() noexcept {
+        const SceUID id = sema_;
+        if (id >= 0) sceKernelSignalSema(id, 1);
+    }
+    bool wait() noexcept { return sema_ >= 0 && sceKernelWaitSema(sema_, 1, nullptr) >= 0; }
+    bool wait_for_us(uint32_t timeout_us) noexcept {
+        if (sema_ < 0) return false;
         SceUInt t = SceUInt(timeout_us);
         return sceKernelWaitSema(sema_, 1, &t) >= 0;
     }
-    bool poll() { return sceKernelPollSema(sema_, 1) >= 0; }
-    uint64_t now_us() const { return uint64_t(sceKernelGetProcessTimeWide()); }
-    void delay_us(uint32_t us) { sceKernelDelayThread(SceUInt(us)); }
+    static uint64_t now_us() noexcept { return uint64_t(sceKernelGetProcessTimeWide()); }
+    static void delay_us(uint32_t us) noexcept { sceKernelDelayThread(SceUInt(us)); }
 
 private:
     SceUID sema_ = -1;
@@ -252,7 +363,7 @@ private:
 }  // namespace detail
 
 #ifdef __vita__
-using CondVar = detail::SemaCondVar<detail::VitaSema>;
+using CondVar = detail::WaitQueueCondVar<detail::VitaThreadSema>;
 #else
 class CondVar {
 public:

@@ -37,7 +37,7 @@ GameObject* game_object_of(intptr_t self) {
     Object* o = object_from_ptr(self);
     if (!o) return nullptr;
     if (o->class_id == ClassID::GameObject) return static_cast<GameObject*>(o);
-    if (auto* c = dynamic_cast<Component*>(o)) return c->game_object;
+    if (auto* c = fast_object_cast<Component>(o)) return c->game_object;
     return nullptr;
 }
 
@@ -49,55 +49,97 @@ void get_component_fast_path(intptr_t self, Il2CppReflectionType* type, intptr_t
     *reinterpret_cast<Il2CppObject**>(one_further - sizeof(void*)) = wrapper;
 }
 
+struct ListLayoutCacheEntry {
+    Il2CppClass* list_class = nullptr;
+    size_t items_off = 0;
+    size_t size_off = 0;
+    size_t version_off = 0;
+    bool valid = false;
+    bool has_version = false;
+    Il2CppClass* elem_class = nullptr;
+};
+
+const ListLayoutCacheEntry& list_layout_for(Il2CppClass* list_class) {
+    constexpr size_t kSize = 32;
+    constexpr size_t kMask = kSize - 1;
+    static ListLayoutCacheEntry cache[kSize];
+    const uintptr_t h = reinterpret_cast<uintptr_t>(list_class);
+    ListLayoutCacheEntry& e = cache[((h >> 4) ^ (h >> 10)) & kMask];
+    if (e.list_class == list_class) return e;
+
+    ListLayoutCacheEntry fresh;
+    fresh.list_class = list_class;
+    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
+    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
+    if (items_f && size_f) {
+        fresh.valid = true;
+        fresh.items_off = il2cpp::il2cpp_field_get_offset(items_f);
+        fresh.size_off = il2cpp::il2cpp_field_get_offset(size_f);
+        if (FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version")) {
+            fresh.has_version = true;
+            fresh.version_off = il2cpp::il2cpp_field_get_offset(version_f);
+        }
+        Il2CppClass* arr_class = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
+        fresh.elem_class = arr_class ? il2cpp::il2cpp_class_get_element_class(arr_class) : managed::classes.component;
+    }
+    e = fresh;
+    return e;
+}
+
 // Fill a managed List<T> (`result_list`) with `comps`, or allocate and return a new array.
 Il2CppArray* return_components(const std::vector<Component*>& comps, Il2CppClass* type, bool use_search_type_for_array,
                                Il2CppObject* result_list) {
-    std::vector<Il2CppObject*> wrappers;
-    wrappers.reserve(comps.size());
-    for (Component* c : comps)
-        if (Il2CppObject* w = managed::wrapper_of(c)) wrappers.push_back(w);
+    constexpr size_t kInlineCap = 32;
+    Il2CppObject* stack_wrappers[kInlineCap];
+    std::vector<Il2CppObject*> heap_wrappers;
+    Il2CppObject** wdata = stack_wrappers;
+    size_t wcount = 0;
+    if (comps.size() <= kInlineCap) {
+        for (Component* c : comps)
+            if (Il2CppObject* w = managed::wrapper_of(c)) stack_wrappers[wcount++] = w;
+    } else {
+        heap_wrappers.reserve(comps.size());
+        for (Component* c : comps)
+            if (Il2CppObject* w = managed::wrapper_of(c)) heap_wrappers.push_back(w);
+        wdata = heap_wrappers.data();
+        wcount = heap_wrappers.size();
+    }
 
     if (result_list) {
         Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(result_list);
-        FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-        FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-        FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version");
-        if (!items_f || !size_f) return nullptr;
+        const ListLayoutCacheEntry& layout = list_layout_for(list_class);
+        if (!layout.valid) return nullptr;
         auto* lb = reinterpret_cast<uint8_t*>(result_list);
-        size_t items_off = il2cpp::il2cpp_field_get_offset(items_f);
-        size_t size_off = il2cpp::il2cpp_field_get_offset(size_f);
-        Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + items_off);
+        Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + layout.items_off);
         int32_t old_size = 0;
-        std::memcpy(&old_size, lb + size_off, sizeof old_size);
-        Il2CppClass* arr_class = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
-        Il2CppClass* elem = arr_class ? il2cpp::il2cpp_class_get_element_class(arr_class) : managed::classes.component;
-        if (!arr || il2cpp::il2cpp_array_length(arr) < wrappers.size()) {
-            arr = il2cpp::il2cpp_array_new(elem, wrappers.size());
-            managed::store_ref(result_list, lb + items_off, reinterpret_cast<Il2CppObject*>(arr));
+        std::memcpy(&old_size, lb + layout.size_off, sizeof old_size);
+        uintptr_t arr_len = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+        if (!arr || arr_len < wcount) {
+            arr = il2cpp::il2cpp_array_new(layout.elem_class, wcount);
+            managed::store_ref(result_list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
+            arr_len = wcount;
         }
         auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-        for (size_t i = 0; i < wrappers.size(); i++)
-            managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wrappers[i]);
-        uintptr_t arr_len = il2cpp::il2cpp_array_length(arr);
-        for (size_t i = wrappers.size(); i < size_t(old_size) && i < arr_len; i++)
+        for (size_t i = 0; i < wcount; i++)
+            managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
+        for (size_t i = wcount; i < size_t(old_size) && i < arr_len; i++)
             managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
-        int32_t new_size = int32_t(wrappers.size());
-        std::memcpy(lb + size_off, &new_size, sizeof new_size);
-        if (version_f) {
-            size_t voff = il2cpp::il2cpp_field_get_offset(version_f);
+        int32_t new_size = int32_t(wcount);
+        std::memcpy(lb + layout.size_off, &new_size, sizeof new_size);
+        if (layout.has_version) {
             int32_t v = 0;
-            std::memcpy(&v, lb + voff, sizeof v);
+            std::memcpy(&v, lb + layout.version_off, sizeof v);
             v++;
-            std::memcpy(lb + voff, &v, sizeof v);
+            std::memcpy(lb + layout.version_off, &v, sizeof v);
         }
         return nullptr;
     }
 
     Il2CppClass* elem = use_search_type_for_array && type ? type : managed::classes.component;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, wrappers.size());
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, wcount);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (size_t i = 0; i < wrappers.size(); i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wrappers[i]);
+    for (size_t i = 0; i < wcount; i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
     return arr;
 }
 
@@ -1296,7 +1338,7 @@ void anim_curve_get_keys_impl(intptr_t self, BlittableArrayWrapper* ret) {
     bindings::fill_blittable_array(ret, nullptr, 0, 0);
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     bindings::fill_blittable_array(ret, c->keys);
 }
 
@@ -1310,7 +1352,7 @@ void anim_curve_set_keys_impl(intptr_t self, ManagedSpanWrapper* span) {
         std::stable_sort(keys.begin(), keys.end(),
                          [](const NativeKeyframe& a, const NativeKeyframe& b) { return a.time < b.time; });
     }
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     c->keys = std::move(keys);
 }
 
@@ -1356,15 +1398,14 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_CopyFrom_Injected(System.Int
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,System.Single)", float, anim_curve_evaluate,
               (intptr_t self, float time)) {
-    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
-    return c ? c->evaluate(time) : 0.0f;  // evaluate() takes the curve's mutex
+    return evaluate_animation_curve(self, time);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,
               (intptr_t self)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return 0;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     return int32_t(c->keys.size());
 }
 
@@ -1374,7 +1415,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.IntPtr,System.
     *ret = NativeKeyframe{};
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
 }
 
@@ -1398,7 +1439,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System
               anim_curve_move_key, (intptr_t self, int32_t index, const NativeKeyframe* key)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c || !key) return -1;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index < 0 || size_t(index) >= c->keys.size()) return -1;
     NativeKeyframe moved = *key;
     const float old_time = c->keys[size_t(index)].time;
@@ -1415,7 +1456,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System
 RADICAL_ICALL("UnityEngine.AnimationCurve::ClearKeys_Injected(System.IntPtr)", void, anim_curve_clear_keys,
               (intptr_t self)) {
     if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
-        std::lock_guard<std::mutex> lock(c->mutex);
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
         c->keys.clear();
     }
 }
@@ -1424,7 +1465,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey_Injected(System.IntPtr,Syst
               anim_curve_remove_key, (intptr_t self, int32_t index)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) c->keys.erase(c->keys.begin() + index);
 }
 
@@ -1447,7 +1488,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKeysWithSpan_Injected(System.IntPt
               void, anim_curve_get_keys_span, (intptr_t self, ManagedSpanWrapper* dst)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c || !dst || !dst->begin || dst->length <= 0) return;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     size_t n = std::min(c->keys.size(), size_t(dst->length));
     if (n > 0) std::memcpy(dst->begin, c->keys.data(), n * sizeof(NativeKeyframe));
 }
@@ -1466,7 +1507,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetHashCode_Injected(System.IntPtr)",
               (intptr_t self)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return 0;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     uint32_t h = 2166136261u;
     auto mix = [&](uint32_t v) {
         h ^= v;
@@ -1491,14 +1532,14 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::get_preWrapMode_Injected(System.IntPt
               anim_curve_get_pre_wrap, (intptr_t self)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return 8;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     return c->pre_wrap_mode;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_preWrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
               anim_curve_set_pre_wrap, (intptr_t self, int32_t mode)) {
     if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
-        std::lock_guard<std::mutex> lock(c->mutex);
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
         c->pre_wrap_mode = mode;
     }
 }
@@ -1507,14 +1548,14 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::get_postWrapMode_Injected(System.IntP
               anim_curve_get_post_wrap, (intptr_t self)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return 8;
-    std::lock_guard<std::mutex> lock(c->mutex);
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     return c->post_wrap_mode;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
               anim_curve_set_post_wrap, (intptr_t self, int32_t mode)) {
     if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
-        std::lock_guard<std::mutex> lock(c->mutex);
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
         c->post_wrap_mode = mode;
     }
 }
