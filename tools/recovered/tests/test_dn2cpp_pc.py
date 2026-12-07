@@ -119,7 +119,162 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             build.main(["--arch", "x86", "--backend", "dn2cpp", "--pack", str(self.pack_dir), "package"])
         self.assertIn("x64", str(e.exception))
+        self.assertIn("linux-x64", str(e.exception))
         self.assertIn("armv7", str(e.exception))
+
+    def test_linux_dn2cpp_refuses_il2cpp_backend(self):
+        self.assertEqual(build.default_backend(build.LINUX_ARCH), "dn2cpp")
+        with self.assertRaises(SystemExit) as e:
+            build.main(["--arch", build.LINUX_ARCH, "--backend", "il2cpp", "--pack", str(self.pack_dir), "package"])
+        self.assertIn(build.LINUX_ARCH, str(e.exception))
+        self.assertIn("dn2cpp", str(e.exception))
+
+    def test_linux_dn2cpp_package_manifest_and_provenance(self):
+        work = self.dir / "work-linux"
+        tc = {
+            "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
+            "dn2cpp_transpiler": "t", "dn2cpp_runtime": "rt",
+        }
+        a = type("A", (), {
+            "arch": build.LINUX_ARCH, "config": "Release", "backend": None,
+            "recovered": [], "game": None, "unity": None, "preserve_list": [],
+        })()
+        with mock.patch.object(build, "WORK", work), \
+             mock.patch.object(build, "toolchain", lambda p, keys: {k: tc[k] for k in keys}):
+            p = build.Paths(a, self.pack)
+            self.assertTrue(p.linux)
+            self.assertEqual(p.backend, "dn2cpp")
+            self.assertEqual(p.ga_name, "GameAssembly.so")
+            self.assertEqual(p.package.name, "linux-x64-dn2cpp")
+            self.assertEqual(build.stage_toolchain(p, "il2cpp"), ("dn2cpp_transpiler", "dn2cpp_runtime"))
+
+            (p.rewind_out / "assemblies").mkdir(parents=True)
+            (p.rewind_out / "assemblies" / "Game.dll").write_bytes(b"game")
+            (p.rewind_out / "assemblies" / "Second.dll").write_bytes(b"second")
+            after = build.write_record(
+                p, a, "recover", None, ["assemblies/Game.dll", "assemblies/Second.dll"],
+                extra={"game": {"build": "v1", "files": {
+                    "Demo_Data/Managed/Game.dll": sha(b"game"),
+                    "Demo_Data/Managed/Second.dll": sha(b"second"),
+                }}, "scripting": "mono"},
+            )
+            p.il.mkdir(parents=True)
+            (p.il / "Game.dll").write_bytes(b"game")
+            (p.il / "Second.dll").write_bytes(b"second")
+            after = build.write_record(p, a, "repair", after, ["Game.dll", "Second.dll"])
+            p.linked.mkdir(parents=True)
+            (p.linked / "Game.dll").write_bytes(b"game")
+            (p.linked / "Second.dll").write_bytes(b"second")
+            after = build.write_record(p, a, "link", after, ["linked/Game.dll", "linked/Second.dll"])
+            (p.il2cpp_out / "build").mkdir(parents=True)
+            so_bytes = b"\x7fELF-dn2cpp-linux-x64-gameassembly"
+            (p.il2cpp_out / "build" / "GameAssembly.so").write_bytes(so_bytes)
+            build.write_record(p, a, "il2cpp", after, build.dn2cpp_pc_outputs(p))
+
+            build.stage_package(p, a)
+            pkg = p.package
+            self.assertTrue((pkg / "GameAssembly.so").is_file())
+            self.assertFalse((pkg / "GameAssembly.dll").exists())
+            self.assertFalse((pkg / "baselib.dll").exists())
+            manifest_txt = (pkg / "radical-manifest.txt").read_text(encoding="utf-8")
+            self.assertEqual(manifest_txt, f"backend dn2cpp\nGameAssembly.so {sha(so_bytes)}\n")
+            info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+            self.assertEqual(info["arch"], build.LINUX_ARCH)
+            self.assertEqual(info["backend"], "dn2cpp")
+            self.assertEqual(info["GameAssembly.so"], sha(so_bytes))
+            self.assertNotIn("GameAssembly.dll", info)
+            build.check_chain(p, a, "package")
+
+    def test_linux_dn2cpp_refuses_non_linux_host(self):
+        work = self.dir / "work-linux-host"
+        a = type("A", (), {
+            "arch": build.LINUX_ARCH, "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None, "preserve_list": [], "dn2cpp_opt": None,
+        })()
+        with mock.patch.object(build, "WORK", work), mock.patch.object(sys, "platform", "win32"):
+            p = build.Paths(a, self.pack)
+            with self.assertRaises(SystemExit) as e:
+                build.dn2cpp_build_pc(p, a, after="abc")
+            self.assertIn("requires a Linux host", str(e.exception))
+
+    def test_linux_dn2cpp_compile_and_link_flags(self):
+        work = self.dir / "work-linux-flags"
+        fake_dn2cpp = self.dir / "fake-dn2cpp-linux"
+        (fake_dn2cpp / "runtime" / "core").mkdir(parents=True)
+        a = type("A", (), {
+            "arch": build.LINUX_ARCH, "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None, "preserve_list": [],
+            "dn2cpp": str(fake_dn2cpp), "dotnet": "dotnet", "dn2cpp_opt": "-O1",
+        })()
+        seen_cmds = []
+
+        def fake_transpile(p, _a):
+            cpp_dir = p.il2cpp_out / "cpp"
+            cpp_dir.mkdir(parents=True, exist_ok=True)
+            (cpp_dir / "generated.cpp").write_text("// gen\n", encoding="utf-8")
+            return ["cpp/generated.cpp"], []
+
+        def fake_run(cmd, **kw):
+            strs = [str(c) for c in cmd]
+            seen_cmds.append(strs)
+            if "-c" in strs and "-o" in strs:
+                obj = Path(strs[strs.index("-o") + 1])
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_bytes(b"obj")
+                if "-MF" in strs:
+                    dep = Path(strs[strs.index("-MF") + 1])
+                    dep.write_text(f"{obj.as_posix()}: \n", encoding="utf-8")
+            elif "-shared" in strs and "-o" in strs:
+                out = Path(strs[strs.index("-o") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"\x7fELF-linked")
+            return 0
+
+        import objcache
+        import vita
+        with mock.patch.object(build, "WORK", work), \
+             mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(build, "dn2cpp_transpile", fake_transpile), \
+             mock.patch.object(build, "run", fake_run), \
+             mock.patch.object(build, "check_chain", return_value="after"), \
+             mock.patch.object(build, "write_record", return_value="rec"), \
+             mock.patch.object(build, "_pc_cxx_compiler", return_value=("gcc", "g++", "g++|13")), \
+             mock.patch.object(vita, "dn2cpp_digest", return_value="dig"), \
+             mock.patch.object(objcache, "from_settings", return_value=None), \
+             mock.patch.dict(os.environ, {"RADICAL_DN2CPP_PCH": "0"}, clear=False):
+            p = build.Paths(a, self.pack)
+            p.arch_dir.mkdir(parents=True, exist_ok=True)
+            build.dn2cpp_build_pc(p, a, after="after")
+
+        cmake_cfg = next(c for c in seen_cmds if c[0] == "cmake" and "-S" in c)
+        self.assertIn("-DCMAKE_POSITION_INDEPENDENT_CODE=ON", cmake_cfg)
+        self.assertTrue(any("dn2cpp-rt-linux-x64" in x for x in cmake_cfg))
+
+        cc_cmds = [c for c in seen_cmds if "-c" in c]
+        self.assertGreaterEqual(len(cc_cmds), 4)
+        self.assertTrue(any("dn2cpp_openssl_aes.cpp" in " ".join(c) for c in cc_cmds))
+        for c in cc_cmds:
+            self.assertIn("-fPIC", c)
+            self.assertIn("-DRADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG", c)
+            self.assertNotIn("-Wa,-mbig-obj", c)
+
+        link_cmd = next(c for c in seen_cmds if "-shared" in c)
+        self.assertIn("-Wl,-z,defs", link_cmd)
+        self.assertIn("-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFlS2_P12Dn2CppStringS0_iiE", link_cmd)
+        self.assertIn("-Wl,--wrap=SystemNative_GetCryptographicallySecureRandomBytes", link_cmd)
+        self.assertIn("-ldl", link_cmd)
+        self.assertNotIn("-lbcrypt", link_cmd)
+        self.assertTrue(link_cmd[link_cmd.index("-o") + 1].endswith("GameAssembly.so"))
+
+    def test_managed_cmd_posix_uses_mono(self):
+        with mock.patch.object(os, "name", "posix"), \
+             mock.patch.object(build.shutil, "which", return_value="/usr/bin/mono"), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RADICAL_MONO", None)
+            self.assertEqual(build._managed_cmd(Path("RecoveredRepairs.exe"), "closure"),
+                             ["/usr/bin/mono", Path("RecoveredRepairs.exe"), "closure"])
+            self.assertEqual(build._csc_debug_flag(Path("/usr/bin/mcs")), "-debug+")
+            self.assertEqual(build._csc_debug_flag(Path("/usr/bin/csc")), "-debug:portable")
 
     def test_mono_dn2cpp_link_uses_recovered_managed_without_unity(self):
         work = self.dir / "work"

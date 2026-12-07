@@ -33,6 +33,8 @@
 #include <windows.h>
 #elif defined(__vita__)
 #include <psp2/kernel/threadmgr.h>
+#else
+#include <dlfcn.h>
 #endif
 
 // The GC's mode: Boehm's incremental mode (dn2cpp's generated code and runtime barrier every reference store into the
@@ -1023,7 +1025,44 @@ void configure_gc() {
 #endif
 }
 
+#ifdef RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
+// With RADICAL_FIXED_DT on Linux, replace getentropy(2) in dn2cpp's POSIX
+// SystemNative_GetCryptographicallySecureRandomBytes with the same fixed xorshift64 stream
+// that hosts/pc/main.cpp injects for BCryptGenRandom so deterministic runs replay identically.
+bool fixed_dt_deterministic_rng() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("RADICAL_FIXED_DT");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
+std::mutex g_fixed_rng_mu;
+uint64_t g_fixed_rng_state = 0x9E3779B97F4A7C15ull;
+#endif  // RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
+
 }  // namespace
+
+#ifdef RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
+extern "C" {
+int32_t __real_SystemNative_GetCryptographicallySecureRandomBytes(uint8_t* buffer, int32_t bufferLength);
+
+int32_t __wrap_SystemNative_GetCryptographicallySecureRandomBytes(uint8_t* buffer, int32_t bufferLength) {
+    if (!fixed_dt_deterministic_rng()) {
+        return __real_SystemNative_GetCryptographicallySecureRandomBytes(buffer, bufferLength);
+    }
+    if (!buffer || bufferLength < 0) return -1;
+    std::lock_guard<std::mutex> lk(g_fixed_rng_mu);
+    for (int32_t i = 0; i < bufferLength; ++i) {
+        g_fixed_rng_state ^= g_fixed_rng_state << 13;
+        g_fixed_rng_state ^= g_fixed_rng_state >> 7;
+        g_fixed_rng_state ^= g_fixed_rng_state << 17;
+        buffer[i] = static_cast<uint8_t>(g_fixed_rng_state >> 24);
+    }
+    return 0;
+}
+}  // extern "C"
+#endif  // RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
 
 RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
@@ -1042,6 +1081,11 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
             dn2cpp_gc_set_incremental_startup_override(e[0] == '1');
         if (g_reg && g_reg->init_runtime) g_reg->init_runtime();
         configure_gc();
+#ifdef RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
+        if (fixed_dt_deterministic_rng()) {
+            dn2cpp_diag_printf("dn2cpp: deterministic mode: SystemNative_GetCryptographicallySecureRandomBytes fixed");
+        }
+#endif
         build_tables();
         g_tls_thread.attached = true;
         g_tls_thread.ensure_registered();
@@ -1130,9 +1174,23 @@ HMODULE load_plugin_altered_search(const std::string& utf8_path) {
 
 }  // namespace
 
+// Itanium C++ ABI mangling of Dn2CppPInvokeResolverInvoke's intptr_t return differs between
+// Win64 LLP64 (`long long` -> `x`) and Unix LP64 (`long` -> `l`).
+#if defined(_WIN32)
+#define RADICAL_PINVOKE_SET_RESOLVER_MANGLED _Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE
+#elif defined(__LP64__)
+#define RADICAL_PINVOKE_SET_RESOLVER_MANGLED _Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFlS2_P12Dn2CppStringS0_iiE
+#else
+#error "Unsupported ABI for RADICAL_DN2CPP_WRAP_PINVOKE"
+#endif
+#define RADICAL_CONCAT_IMPL(a, b) a##b
+#define RADICAL_CONCAT(a, b) RADICAL_CONCAT_IMPL(a, b)
+#define RADICAL_REAL_PINVOKE_SET_RESOLVER RADICAL_CONCAT(__real_, RADICAL_PINVOKE_SET_RESOLVER_MANGLED)
+#define RADICAL_WRAP_PINVOKE_SET_RESOLVER RADICAL_CONCAT(__wrap_, RADICAL_PINVOKE_SET_RESOLVER_MANGLED)
+
 extern "C" {
-void __real__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(
-    const char* assemblyName, Dn2CppObject* resolver, Dn2CppPInvokeResolverInvoke invoke);
+void RADICAL_REAL_PINVOKE_SET_RESOLVER(const char* assemblyName, Dn2CppObject* resolver,
+                                       Dn2CppPInvokeResolverInvoke invoke);
 void* __real__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t throwOnError,
                                                        int32_t searchPathHasValue, int32_t searchPathValue);
 void* __real__Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii(Dn2CppString* name, int32_t throwOnError,
@@ -1142,13 +1200,13 @@ void* __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const
                                                    const char* assemblyName, int32_t searchPathHasValue,
                                                    int32_t searchPathValue);
 
-void __wrap__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(
-    const char* assemblyName, Dn2CppObject* resolver, Dn2CppPInvokeResolverInvoke invoke) {
+void RADICAL_WRAP_PINVOKE_SET_RESOLVER(const char* assemblyName, Dn2CppObject* resolver,
+                                       Dn2CppPInvokeResolverInvoke invoke) {
     // Serialize with both concurrent SetDllImportResolver calls and P/Invoke lookups so a second thread
     // can never observe duplicate-registration before g_local_resolvers publishes the resolver.
     std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
     // Let dn2cpp validate arguments, check duplicates, and GC-root the resolver first.
-    __real__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(assemblyName, resolver, invoke);
+    RADICAL_REAL_PINVOKE_SET_RESOLVER(assemblyName, resolver, invoke);
     g_local_resolvers[assemblyName] = HostPInvokeResolver{resolver, invoke};
 }
 

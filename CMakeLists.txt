@@ -340,6 +340,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_native_thread BUILD_DIR)
   radical_add_test(bench SOURCES tests/core/bench_test.cpp)
   radical_add_test(win32_shim_logic SOURCES tests/core/win32_shim_logic_test.cpp)
+  radical_add_test(openssl_aes SOURCES tests/dn2cpp/openssl_aes_test.cpp runtime/dn2cpp/dn2cpp_openssl_aes.cpp)
   # The Vita shim itself, compiled on the host so its non-sceIo paths stay buildable.
   add_library(radical_win32_shim_host_check OBJECT runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp)
   target_include_directories(radical_win32_shim_host_check PRIVATE runtime/dn2cpp)
