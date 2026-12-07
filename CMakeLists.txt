@@ -327,6 +327,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
             runtime/render/program_source.cpp runtime/render/builtin_cg.cpp
             runtime/core/sha256.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
+  # Serialized string pooling (UTF-8/UTF-16 comparison, lazy scope, no standalone churn) and empty-array rules.
+  radical_add_test(string_pool SOURCES tests/assets/string_pool_test.cpp RUNTIME)
   # Shader parameter layout: vector widths however Unity wrote them.
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.

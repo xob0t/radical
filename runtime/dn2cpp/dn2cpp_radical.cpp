@@ -1430,19 +1430,19 @@ RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) {
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str) {
-    if (!str) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!str || str[0] == '\0') return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     auto u16 = utf8_to_utf16(str, std::strlen(str));
     return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint32_t length) {
-    if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     auto u16 = utf8_to_utf16(str, length);
     return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_utf16(const Il2CppChar* text, int32_t len) {
-    if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     return reinterpret_cast<Il2CppString*>(
         dn2cpp_string_from_chars(reinterpret_cast<const char16_t*>(text), len));
 }
