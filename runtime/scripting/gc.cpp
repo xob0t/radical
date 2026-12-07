@@ -118,11 +118,24 @@ void collect_at_transition(const char* where) {
                                     g_last_transition_used)) {
         return;
     }
-    // Drain incrementally in bounded steps so every world stop respects Boehm's stop limit (audio never starves).
+    // Drain incrementally under a wall-clock cap so timed world stops respect Boehm's stop limit (up to
+    // max_prior_attempts before any fallback unbounded GC_never_stop_func stop) and audio does not starve.
+    // Temporarily raise Boehm's GC_rate during the sweep: after an abandoned timed stop, bdwgc sets GC_deficit to
+    // the iterations already done, and calling GC_collect_a_little at the gameplay rate (4) would spend thousands of
+    // calls paying back GC_deficit without marking.
     constexpr double kMaxTransitionSeconds = 0.25;
-    constexpr int kMaxTransitionSteps = 4096;
+    constexpr int32_t kTransitionRate = 128;
+    struct RateGuard {
+        int32_t prev = 0;
+        explicit RateGuard(int32_t target) {
+            if (il2cpp::radical_gc_set_rate) prev = il2cpp::radical_gc_set_rate(target);
+        }
+        ~RateGuard() {
+            if (il2cpp::radical_gc_set_rate && prev > 0) il2cpp::radical_gc_set_rate(prev);
+        }
+    } rate_guard(kTransitionRate);
     const TransitionSweep r = run_transition_sweep(
-        kMaxTransitionSeconds, kMaxTransitionSteps, [] { return platform::now(); },
+        kMaxTransitionSeconds, [] { return platform::now(); },
         [] { return il2cpp::il2cpp_gc_is_disabled(); },
         [] { il2cpp::il2cpp_gc_start_incremental_collection(); },
         [] { return il2cpp::il2cpp_gc_collect_a_little() != 0; });

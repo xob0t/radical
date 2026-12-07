@@ -13,6 +13,7 @@
 #include <gc.h>
 
 int radical_gc_verify_barriers_start(void (*report)(const char* line), const char* (*describe)(const void* type));
+int radical_gc_has_fast_dirty_scan(void);
 
 enum { kSlots = 64 };
 
@@ -113,6 +114,7 @@ int main(void)
     GC_INIT();
     GC_enable_incremental();
     expect(GC_is_incremental_mode(), "the collector is incremental (manual VDB)");
+    expect(radical_gc_has_fast_dirty_scan(), "fast dirty-page bitmap scan (GC_next_dirty_block) is active");
     expect(radical_gc_verify_barriers_start(report, NULL), "the check starts");
 
     /* The holders are uncollectable (always marked, rescanned only when dirty, like any marked object), so no block
@@ -181,6 +183,21 @@ int main(void)
                g_missed_lines - reported_sparse, collected(g_weak_multi_bi), (int)kSlots);
         expect(g_missed_lines == reported_sparse, "sparse multi-bottom_index barriers aren't reported");
         expect(collected(g_weak_multi_bi) == 0, "sparse multi-bottom_index referents survive incremental GC");
+    }
+
+    /* Transition sweep with raised GC_rate drains a collection cleanly even with a tight stop limit. */
+    {
+        struct GC_timeval_s prev_tv = GC_get_time_limit_tv();
+        struct GC_timeval_s tight = {1, 0};
+        int prev_rate = GC_get_rate();
+        int steps = 0;
+        GC_set_time_limit_tv(tight);
+        GC_set_rate(128);
+        GC_start_incremental_collection();
+        while (GC_collect_a_little() && steps < 4096) steps++;
+        GC_set_rate(prev_rate);
+        GC_set_time_limit_tv(prev_tv);
+        expect(steps > 0 && steps < 4096, "raised-rate transition sweep finishes cleanly under tight stop limit");
     }
 
     expect(g_selftest_found, "the check's self-test was found");

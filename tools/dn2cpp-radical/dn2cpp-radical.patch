@@ -4314,12 +4314,13 @@ diff --git a/third_party/bdwgc-upstream/mark.c b/third_party/bdwgc-upstream/mark
 index 50e6cfd..ccbb53d 100644
 --- a/third_party/bdwgc-upstream/mark.c
 +++ b/third_party/bdwgc-upstream/mark.c
-@@ -1878,27 +1878,122 @@ STATIC struct hblk * GC_push_next_marked(struct hblk *h)
+@@ -1878,27 +1878,123 @@ STATIC struct hblk * GC_push_next_marked(struct hblk *h)
  }
  
  #ifndef GC_DISABLE_INCREMENTAL
 +# if !defined(CHECKSUMS) && (LOG_PHT_ENTRIES >= LOG_BOTTOM_SZ) \
 +     && (BOTTOM_SZ >= CPP_WORDSZ)
++#   define RADICAL_GC_NEXT_DIRTY_BLOCK 1
 +    /* Fast bitmap scan over GC_grungy_pages for MANUAL_VDB: instead of      */
 +    /* walking every hblkhdr in the heap (O(heap_pages)), scan the dirty-bit */
 +    /* words for each active bottom_index (O(heap_pages/wordsz + dirty)).    */

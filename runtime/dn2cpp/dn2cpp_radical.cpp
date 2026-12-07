@@ -252,7 +252,11 @@ std::string g_config_dir;
 std::string g_config_exe;
 int64_t g_max_time_slice_ns = 3000000;
 bool g_stop_limit_pinned = false;  // true when RADICAL_GC_STOP_LIMIT_MS explicitly pins Boehm's stop limit
+#ifdef __vita__
 int64_t g_stop_limit_cap_ns = 2000000;  // cap default world-stop limit to 2 ms so pauses stay under 4 ms on Vita
+#else
+int64_t g_stop_limit_cap_ns = 0;        // uncapped on PC (follow frame slice)
+#endif
 thread_local Il2CppThread g_tls_thread{};
 
 std::string utf16_to_utf8(const char16_t* s, int32_t len) {
@@ -805,32 +809,39 @@ void configure_gc() {
 #ifdef DN2CPP_USE_BOEHM_GC
     const bool incremental = GC_is_incremental_mode() != 0;
     if (incremental) {
-        // Default Boehm MAX_PRIOR_ATTEMPTS is 1, which sends every non-full collection's second stop to
-        // GC_never_stop_func (unbounded world stop). Allow up to 5 timed stops so dirty-page waves drain
-        // incrementally with the world running before any fallback unbounded stop.
+        // On PS Vita, default Boehm MAX_PRIOR_ATTEMPTS=1 sends every non-full collection's second stop to
+        // GC_never_stop_func (10-18 ms unbounded stops), GC_rate=10 causes ~1.5-2.5 ms collect_a_little steps,
+        // and a 2 ms stop cap keeps timed world stops under 4 ms. On faster PC CPUs, keep upstream defaults
+        // (attempts=1, rate=10, frame_slice cap) so PC does not incur extra stop/rescan cycles, while still
+        // allowing all knobs to be overridden by environment variables on every platform.
+#ifdef __vita__
         int attempts = 5;
+        int rate = 4;
+        const int64_t platform_stop_cap_ns = 2000000;
+#else
+        int attempts = 1;
+        int rate = 10;
+        const int64_t platform_stop_cap_ns = 0;  // use frame slice
+#endif
         parse_int_range(std::getenv("RADICAL_GC_MAX_PRIOR_ATTEMPTS"), 1, 64, &attempts);
         GC_set_max_prior_attempts(attempts);
 
-        // Default Boehm GC_rate is 10 (~1.5-2.5 ms per collect_a_little step on Vita). Lowering it to 4 gives
-        // finer frame-slice pacing and smaller mid-frame allocation steps without changing total marking work.
-        int rate = 4;
         parse_int_range(std::getenv("RADICAL_GC_RATE"), 1, 100, &rate);
         GC_set_rate(rate);
 
         // Frame slice (gc::frame_slice) defaults to the build's time slice (typically 3 ms). World-stop timeout
-        // defaults to min(frame_slice, 2 ms) so timed stops stay comfortably under 4 ms on slower CPUs even with
-        // stop/resume overhead and one GC_mark_some step of overshoot.
+        // defaults to min(frame_slice, platform_stop_cap_ns) when capped (2 ms on Vita, frame_slice on PC).
         const int default_slice_ms = RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3;
         const char* lim = std::getenv("DN2CPP_GC_TIME_LIMIT_MS");
         if (lim && *lim) {
             g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
-            g_stop_limit_cap_ns = g_max_time_slice_ns;
+            g_stop_limit_cap_ns = 0;
         } else {
             g_max_time_slice_ns = static_cast<int64_t>(default_slice_ms) * 1000000;
-            g_stop_limit_cap_ns = 2000000;
-            const int64_t stop_ns =
-                g_max_time_slice_ns < g_stop_limit_cap_ns ? g_max_time_slice_ns : g_stop_limit_cap_ns;
+            g_stop_limit_cap_ns = platform_stop_cap_ns;
+            const int64_t stop_ns = (g_stop_limit_cap_ns > 0 && g_max_time_slice_ns > g_stop_limit_cap_ns)
+                                        ? g_stop_limit_cap_ns
+                                        : g_max_time_slice_ns;
             apply_gc_stop_limit_ns(stop_ns);
         }
 
@@ -1785,6 +1796,17 @@ RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 
 RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_max_time_slice_ns() { return g_max_time_slice_ns; }
 RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() { return false; }
+
+RADICAL_DN2CPP_EXPORT int32_t radical_gc_set_rate(int32_t rate) {
+#ifdef DN2CPP_USE_BOEHM_GC
+    const int prev = GC_get_rate();
+    if (rate > 0) GC_set_rate(rate);
+    return prev;
+#else
+    (void)rate;
+    return 0;
+#endif
+}
 
 // The attributes `klass` itself declares (not inherited) that are `attr_class` or derive from it, over dn2cpp's
 // reflection rows (Dn2CppTypeReflection::customAttrs). dn2cpp checks and constructs only the matching rows, so an

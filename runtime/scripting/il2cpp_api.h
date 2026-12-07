@@ -190,7 +190,9 @@ enum Il2CppTypeEnum : int {
     X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)                                     \
     /* optional backend hook (dn2cpp): where the runtime's own diagnostic lines go (level 0 info, */ \
     /* 1 warning), such as a failed array type check; a shipped libil2cpp has none                */ \
-    X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)
+    X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)           \
+    /* optional backend hook (dn2cpp): set Boehm GC_rate (returns previous rate; <=0 queries only) */ \
+    X(int32_t, radical_gc_set_rate, (int32_t rate), false)
 
 namespace il2cpp {
 

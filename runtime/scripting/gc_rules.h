@@ -61,12 +61,12 @@ struct TransitionSweep {
     bool disabled = false;
 };
 
-// Drains an in-progress incremental collection, or starts one via start() and drains it to completion using bounded
-// step() calls (il2cpp_gc_collect_a_little) so each world stop stays within Boehm's configured stop limit rather than
-// performing a long whole-heap stop that would starve audio.
+// Drains an in-progress incremental collection, or starts one via start() and drains it to completion using
+// step() calls (il2cpp_gc_collect_a_little) capped by wall-clock time (max_seconds). Timed world stops
+// stay within Boehm's configured stop limit up to max_prior_attempts before any fallback unbounded stop
+// (GC_never_stop_func), avoiding a full unpaced stop that would starve audio.
 template <class Now, class Disabled, class Start, class Step>
-TransitionSweep run_transition_sweep(double max_seconds, int max_steps, Now now, Disabled disabled, Start start,
-                                     Step step) {
+TransitionSweep run_transition_sweep(double max_seconds, Now now, Disabled disabled, Start start, Step step) {
     TransitionSweep r;
     if (disabled()) {
         r.disabled = true;
@@ -91,7 +91,7 @@ TransitionSweep run_transition_sweep(double max_seconds, int max_steps, Now now,
             r.disabled = true;
             break;
         }
-        if (r.steps >= max_steps || now() - t0 >= max_seconds) break;
+        if (now() - t0 >= max_seconds) break;
         in_progress = step();
         r.steps++;
     }

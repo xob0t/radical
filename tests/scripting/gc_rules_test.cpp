@@ -109,7 +109,7 @@ int main() {
         f.disabled = true;
         int starts = 0;
         const TransitionSweep r = run_transition_sweep(
-            0.25, 100, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
             [&] {
                 f.steps++;
                 return true;
@@ -122,7 +122,7 @@ int main() {
         f.progress = 4;  // already in progress
         int starts = 0;
         const TransitionSweep r = run_transition_sweep(
-            0.25, 100, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
             [&] {
                 f.steps++;
                 f.t += f.step_s;
@@ -137,7 +137,7 @@ int main() {
         f.progress = 0;  // idle until start() kicks off a collection
         int starts = 0;
         const TransitionSweep r = run_transition_sweep(
-            0.25, 100, [&] { return f.t; }, [&] { return f.disabled; },
+            0.25, [&] { return f.t; }, [&] { return f.disabled; },
             [&] {
                 starts++;
                 f.progress = 5;
@@ -152,12 +152,29 @@ int main() {
                "transition sweep: starts one incremental collection and drains it to completion");
     }
     {
+        // High step count (e.g. draining GC_deficit after an abandoned stop) must not abort early when under max_seconds.
+        Fake f;
+        f.progress = 6000;
+        f.step_s = 0.00001;  // 6000 * 10 us = 60 ms < 250 ms
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            [&] {
+                f.steps++;
+                f.t += f.step_s;
+                if (f.progress > 0) f.progress--;
+                return f.progress > 0;
+            });
+        expect(!r.disabled && !r.started && r.finished && r.steps == 6000,
+               "transition sweep: capped by time, not step count");
+    }
+    {
         Fake f;
         f.progress = 1000;
         f.step_s = 0.01;
         int starts = 0;
         const TransitionSweep r = run_transition_sweep(
-            0.05, 100, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            0.05, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
             [&] {
                 f.steps++;
                 f.t += f.step_s;
