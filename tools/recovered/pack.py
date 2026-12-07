@@ -41,6 +41,13 @@ VITA_TITLE_MAX_BYTES = 51
 # have been written for; the Vita host maps them to Unity's numbers).
 VITA_PLATFORMS = ("WindowsPlayer", "LinuxPlayer", "OSXPlayer", "Android")
 VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-][A-Za-z0-9_.\-]*)*$")
+# Default Vita environment variables (vita.env -> `env NAME=VALUE` lines in radical-game.txt).
+# hosts/vita/game_main.cpp reads radical-game.txt with a 1024-byte fgets buffer and trims trailing space/tab.
+VITA_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+VITA_CONFIG_LINE_MAX_BYTES = 1022  # `env NAME=VALUE` plus '\n' and NUL fits in game_main.cpp's char line[1024]
+# Texture-pack manifest selection/pinning belongs in vita.texture_pack: tools/vita-console/run.py pins the SHA-256 of
+# vita.texture_pack unless --env overrides it, so overriding RADICAL_TEXTURE_PACK* in vita.env conflicts with run.py.
+VITA_ENV_FORBIDDEN_TEXTURE_PACK = frozenset(("RADICAL_TEXTURE_PACK", "RADICAL_TEXTURE_PACK_SHA256"))
 # Where a pack's files go on the Vita: inside ux0:radical-data (docs/game-pack.md, "vita"). Radical's VPKs are safe,
 # since the kernel gives VM threads, which the GC needs, only to a safe eboot, and a safe eboot sees ux0:app, the
 # system's folders and the other devices' roots as missing (0x80010002; docs/vita-gc.md, "What a safe eboot can
@@ -84,7 +91,7 @@ class Assembly:
 
 class Vita:
     def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None,
-                 cg_programs=None, cg_files=()):
+                 cg_programs=None, cg_files=(), env=None):
         self.title_id = title_id        # the VPK's title ID, four capital letters and five digits
         self.title = title              # the VPK's name (param.sfo TITLE, and default STITLE)
         self.short_title = short_title  # optional param.sfo STITLE (home-screen bubble label), or None
@@ -98,6 +105,8 @@ class Vita:
         # names as [(name, Path)], each name relative to the manifest's folder, in the manifest's order, once each
         self.cg_programs = cg_programs
         self.cg_files = list(cg_files)
+        # Default Vita environment variables (emitted as `env NAME=VALUE` lines in radical-game.txt, sorted by name).
+        self.env = dict(sorted(env.items())) if env else {}
 
 
 class Pack:
@@ -288,6 +297,52 @@ def _mono_data_folder(managed_dir, where):
     if len(parts) < 2 or parts[-1].lower() != "managed" or not parts[-2].lower().endswith("_data"):
         raise PackError(f"{where}: {managed_dir} is not <name>_Data/Managed, where Unity's Mono players keep it")
     return Path(*parts[:-1])
+
+
+def validate_vita_env(raw, where="vita.env"):
+    """Validates a vita.env table (NAME -> string value) and returns a new dict sorted by name.
+
+    Names must match [A-Z_][A-Z0-9_]* (RADICAL_* or any game-declared prefix), excluding RADICAL_TEXTURE_PACK and
+    RADICAL_TEXTURE_PACK_SHA256 (use vita.texture_pack instead). Values must be valid UTF-8 single-line strings with
+    no control/line-break characters, no trailing spaces/tabs (trimmed by game_main.cpp's read_config), and short
+    enough that `env NAME=VALUE\\n` fits in game_main.cpp's 1024-byte line buffer.
+    """
+    if not isinstance(raw, dict):
+        raise PackError(f"{where}: expected an object mapping variable names to string values")
+    out = {}
+    for k, val in raw.items():
+        if not isinstance(k, str) or not VITA_ENV_NAME.fullmatch(k):
+            raise PackError(f"{where}: {k!r} is not a valid environment variable name ([A-Z_][A-Z0-9_]*)")
+        if k in VITA_ENV_FORBIDDEN_TEXTURE_PACK:
+            raise PackError(
+                f"{where}.{k}: set vita.texture_pack instead of {k} in vita.env "
+                "(tools/vita-console/run.py pins the texture-pack manifest SHA-256 from vita.texture_pack)"
+            )
+        if not isinstance(val, str):
+            raise PackError(f"{where}.{k}: expected a string value")
+        if any(ord(c) < 32 or ord(c) == 0x7F or c in "\u0085\u2028\u2029" for c in val):
+            raise PackError(f"{where}.{k}: value must not contain newlines or control characters")
+        if val != val.rstrip(" \t"):
+            raise PackError(f"{where}.{k}: value must not have trailing whitespace (trimmed by radical-game.txt)")
+        line = f"env {k}={val}"
+        try:
+            encoded = line.encode("utf-8")
+        except UnicodeEncodeError:
+            raise PackError(f"{where}.{k}: value is not valid UTF-8") from None
+        if len(encoded) > VITA_CONFIG_LINE_MAX_BYTES:
+            raise PackError(
+                f"{where}.{k}: `env {k}=...` exceeds {VITA_CONFIG_LINE_MAX_BYTES} UTF-8 bytes "
+                "(radical-game.txt line limit)"
+            )
+        out[k] = val
+    return dict(sorted(out.items()))
+
+
+def vita_env_lines(env, where="vita.env"):
+    """Validated `env NAME=VALUE` lines in sorted name order, for radical-game.txt."""
+    if not env:
+        return []
+    return [f"env {k}={val}" for k, val in validate_vita_env(env, where=where).items()]
 
 
 def cg_program_files(manifest, where="vita.cg_programs"):
@@ -578,7 +633,7 @@ def load(path, env=None):
                                 f"(missing {', '.join(missing_pins)})")
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
-                  ["short_title", "texture_pack", "gc_time_slice_ms", "cg_programs"])
+                  ["short_title", "texture_pack", "gc_time_slice_ms", "cg_programs", "env"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -613,7 +668,9 @@ def load(path, env=None):
         if "cg_programs" in v:
             cg = _path(pack, _str(v, "cg_programs", "vita"), env, "vita.cg_programs")
             cg_files = cg_program_files(cg)
-        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files)
+        vita_env = validate_vita_env(v["env"]) if "env" in v else {}
+        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files,
+                         env=vita_env)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -644,7 +701,8 @@ def main():
               + f", data {p.vita.data}, Application.platform {p.vita.platform}"
               + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else "")
               + (f", {len(p.vita.cg_files)} Cg files from {p.vita.cg_programs}" if p.vita.cg_programs else "")
-              + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else ""))
+              + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else "")
+              + (f", env {', '.join(f'{k}={val}' for k, val in p.vita.env.items())}" if p.vita.env else ""))
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

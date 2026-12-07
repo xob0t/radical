@@ -2151,7 +2151,8 @@ def vita_config(p, has_shader_cache=False):
             + f"data {v.data}\nplatform {v.platform}\n"
             + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
             + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else "")
-            + ("shader_cache app0:shader-cache.bin\n" if has_shader_cache else ""))
+            + ("shader_cache app0:shader-cache.bin\n" if has_shader_cache else "")
+            + "".join(f"{line}\n" for line in packs.vita_env_lines(v.env)))
 
 
 def stage_package_vita(p, a, after):
@@ -2317,6 +2318,8 @@ def stage_package_vita(p, a, after):
         vita_info["shader_cache_sources"] = shader_cache_sources
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
+    if p.pack.vita.env:
+        vita_info["env"] = dict(sorted(p.pack.vita.env.items()))
     info = {
         "pack": p.pack.name,
         "pack_digest": p.pack.digest,

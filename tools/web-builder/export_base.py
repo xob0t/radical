@@ -218,6 +218,11 @@ def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
         lines.append(f'texture_pack app0:/{texture_pack_rel}')
     if getattr(v, 'cg_programs', None):
         lines.append(f'cg_programs app0:/cg/{pack_mod.CG_MANIFEST}')
+    if getattr(v, 'env', None):
+        try:
+            lines.extend(pack_mod.vita_env_lines(v.env))
+        except pack_mod.PackError as exc:
+            raise ExportError(str(exc)) from None
     lines.append('')
     return '\n'.join(lines).encode('utf-8')
 

@@ -43,12 +43,15 @@
 //     texture_preload <MiB>   the C heap the pack's worker may hold for pages it reads ahead, 0 to 4095 (default 32;
 //                             0: no loading ahead; render/texture_pack.h). A manifest without page groups reads none.
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
+//     env NAME=VALUE          default environment variables from the pack's vita.env (applied in order via
+//                             setenv(..., 1), so later lines in radical-game.txt and any env line in run.txt win)
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
 //                             it): the same keys, plus
 //     clear_saves 1           empty the game's save folder (ux0:data/radical/<product>, as resolved below) before the
 //                             game starts; only that folder, never another game's (tools/vita-console/run.py
 //                             --clear-saves). It logs "saves cleared: <folder> ..." or fails the run.
-//     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
+//     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
+//                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
 //                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys, and RADICAL_CG_PROGRAMS over cg_programs. A build without write
@@ -1550,7 +1553,8 @@ int main() {
     g_out = "ux0:data/radical-game/" + safe_component(g_config.title_id);
     platform::make_dir(g_out);
     read_config((g_out + "/run.txt").c_str(), g_config);
-    // The engine's variables (render shots, fixed time step, input scripts) come from run.txt; there is no shell.
+    // The engine's variables come from app0:radical-game.txt (pack defaults) followed by run.txt (user/test overrides);
+    // there is no shell. Applying in order with overwrite=1 means run.txt (and later lines) always win over pack defaults.
     setenv("RADICAL_RENDER_PROBE_DIR", g_out.c_str(), 1);
     std::vector<std::string> ignored;
     for (const std::string& e : g_config.env) {
