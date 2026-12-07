@@ -204,6 +204,12 @@ bool submit_transient_draw(const TransientDraw& draw);
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call);
+// Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
+bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
+                            gfx::Buffer*& out_buf, uint32_t& out_offset);
+// Uploads (or reuses within the current frame's active vertex ring) a single 16-byte Color
+// suitable for binding as a stride-0 constant vertex color stream.
+bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset);
 
 // A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
 // (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;

@@ -831,6 +831,176 @@ int main() {
                "3-thread CompactName intern_acquire/intern_release stress keeps entries valid without double-free");
     }
 
+    // 23. Fast evaluate_animation_curve (main-thread cache, off-main destroy deferral, concurrent rw),
+    // SpinRwMutex bounded-spin + blocking contention, drain_class_delta add/remove/re-add/overflow,
+    // ClassCache::view(), and Transform::position() unrotated fast path.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        profile::set_main_thread();
+        NativeKeyframe ks[2];
+        ks[0].time = 0.0f;
+        ks[0].value = 1.0f;
+        ks[0].out_tangent = 2.0f;
+        ks[1].time = 1.0f;
+        ks[1].value = 3.0f;
+        ks[1].in_tangent = 2.0f;
+        NativeAnimationCurve* c1 = create_animation_curve(ks, 2);
+        const intptr_t p1 = reinterpret_cast<intptr_t>(c1);
+        // Prime cache and verify repeated main-thread cache hits.
+        expect(approx(evaluate_animation_curve(p1, 0.5f), 2.0f) && approx(evaluate_animation_curve(p1, 0.25f), 1.5f),
+               "evaluate_animation_curve() evaluates via main-thread cache");
+        // Concurrent readers + off-main destroy.
+        std::atomic<bool> stop{false};
+        std::atomic<bool> bad{false};
+        std::thread reader([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                float v = evaluate_animation_curve(p1, 0.5f);
+                if (v < 0.0f || v > 10.0f) bad.store(true, std::memory_order_relaxed);
+            }
+        });
+        for (int i = 0; i < 200; i++) {
+            float v = evaluate_animation_curve(p1, 0.5f);
+            if (!approx(v, 2.0f)) bad.store(true, std::memory_order_relaxed);
+        }
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        expect(!bad.load(), "evaluate_animation_curve() is thread-safe under concurrent readers");
+        // Off-main destroy must invalidate immediately and defer freeing to flush_graveyard().
+        std::thread destroyer([p1]() { destroy_animation_curve(p1); });
+        destroyer.join();
+        expect(approx(evaluate_animation_curve(p1, 0.5f), 0.0f) && acquire_animation_curve(p1) == nullptr,
+               "evaluate_animation_curve() invalidates immediately after off-main destroy");
+        flush_graveyard();
+
+        // SpinRwMutex: verify blocking wakeups when writer holds lock past the spin limit, and
+        // reader/writer mutual exclusion under multi-thread contention.
+        {
+            SpinRwMutex rw;
+            std::atomic<int> shared_val{0};
+            std::atomic<bool> rw_bad{false};
+            std::atomic<bool> writer_holding{false};
+            std::thread blocker([&]() {
+                rw.lock();
+                writer_holding.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                shared_val.store(42, std::memory_order_relaxed);
+                rw.unlock();
+            });
+            while (!writer_holding.load(std::memory_order_acquire)) std::this_thread::yield();
+            // Readers and a second writer both exceed the bounded spin and block until `blocker` unlocks.
+            std::thread w2([&]() {
+                rw.lock();
+                if (shared_val.load(std::memory_order_relaxed) != 42) rw_bad.store(true, std::memory_order_relaxed);
+                shared_val.store(43, std::memory_order_relaxed);
+                rw.unlock();
+            });
+            rw.lock_shared();
+            const int v = shared_val.load(std::memory_order_relaxed);
+            rw.unlock_shared();
+            if (v != 42 && v != 43) rw_bad.store(true, std::memory_order_relaxed);
+            blocker.join();
+            w2.join();
+
+            // Multi-thread reader/writer stress on SpinRwMutex.
+            std::atomic<int> active_readers{0};
+            std::atomic<int> active_writers{0};
+            std::atomic<bool> stress_stop{false};
+            std::vector<std::thread> readers;
+            for (int r = 0; r < 3; r++) {
+                readers.emplace_back([&]() {
+                    while (!stress_stop.load(std::memory_order_acquire)) {
+                        rw.lock_shared();
+                        active_readers.fetch_add(1, std::memory_order_relaxed);
+                        if (active_writers.load(std::memory_order_relaxed) != 0)
+                            rw_bad.store(true, std::memory_order_relaxed);
+                        active_readers.fetch_sub(1, std::memory_order_relaxed);
+                        rw.unlock_shared();
+                    }
+                });
+            }
+            for (int i = 0; i < 400; i++) {
+                rw.lock();
+                active_writers.fetch_add(1, std::memory_order_relaxed);
+                if (active_readers.load(std::memory_order_relaxed) != 0 ||
+                    active_writers.load(std::memory_order_relaxed) != 1)
+                    rw_bad.store(true, std::memory_order_relaxed);
+                active_writers.fetch_sub(1, std::memory_order_relaxed);
+                rw.unlock();
+            }
+            stress_stop.store(true, std::memory_order_release);
+            for (auto& th : readers) th.join();
+            expect(!rw_bad.load() && rw.try_lock(),
+                   "SpinRwMutex blocks cleanly past spin limit and preserves reader/writer mutual exclusion");
+            rw.unlock();
+        }
+
+        // drain_class_delta: first call full_reset, incremental add/remove/re-add, and overflow -> full_reset.
+        {
+            static int delta_reader = 0;
+            {
+                const ClassDeltaBatch b0 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
+                expect(b0.full_reset, "drain_class_delta(MonoBehaviour) first call sets full_reset");
+            }
+            auto* mb1 = new MonoBehaviour();
+            auto* mb2 = new MonoBehaviour();
+            delete mb1;
+            {
+                const ClassDeltaBatch b1 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
+                expect(!b1.full_reset && b1.events.size() == 3 &&
+                           b1.events[0].first == mb1 && b1.events[0].second &&
+                           b1.events[1].first == mb2 && b1.events[1].second &&
+                           b1.events[2].first == mb1 && !b1.events[2].second &&
+                           b1.generation == class_generation(ClassID::MonoBehaviour),
+                       "drain_class_delta() records chronological add/remove events and generation");
+            }
+            // Trigger overflow (>4096 events) and verify automatic full_reset containing only live mb2.
+            for (int i = 0; i < 2100; i++) {
+                auto* tmp = new MonoBehaviour();
+                delete tmp;
+            }
+            {
+                const ClassDeltaBatch b2 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
+                bool found_mb2 = false;
+                for (const auto& [o, added] : b2.events)
+                    if (o == mb2 && added) found_mb2 = true;
+                expect(b2.full_reset && b2.events.size() == 1 && found_mb2,
+                       "drain_class_delta() falls back to full_reset with live objects on overflow");
+            }
+            delete mb2;
+        }
+
+        // ClassCache::view() returns live objects without rebuilding on stable generation and updates on churn.
+        ClassCache<Camera> cam_cache(ClassID::Camera);
+        bool rebuilt = false;
+        const size_t base_cams = cam_cache.view(&rebuilt).size();
+        auto* cam = new Camera();
+        const size_t after_add = cam_cache.view(&rebuilt).size();
+        expect(rebuilt && after_add == base_cams + 1, "ClassCache::view() rebuilds when a Camera is added");
+        const size_t stable = cam_cache.view(&rebuilt).size();
+        expect(!rebuilt && stable == after_add, "ClassCache::view() hits cache on stable generation");
+        delete cam;
+        const size_t after_del = cam_cache.view(&rebuilt).size();
+        expect(rebuilt && after_del == base_cams, "ClassCache::view() rebuilds when a Camera is destroyed");
+
+        // Transform::position() unrotated + rotated chains.
+        auto* t_root = new Transform();
+        t_root->local_position = {10.0f, 20.0f, 30.0f};
+        t_root->local_scale = {2.0f, 3.0f, 4.0f};
+        auto* t_child = new Transform();
+        t_child->local_position = {1.0f, 2.0f, 3.0f};
+        t_child->set_parent(t_root, false);
+        const Vector3 p_unrot = t_child->position();
+        expect(approx(p_unrot.x, 12.0f) && approx(p_unrot.y, 26.0f) && approx(p_unrot.z, 42.0f),
+               "Transform::position() fast unrotated path applies parent scale and translation");
+        // 90 deg around Z: (x, y) -> (-y, x)
+        t_root->local_rotation = {0.0f, 0.0f, std::sqrt(0.5f), std::sqrt(0.5f)};
+        const Vector3 p_rot = t_child->position();
+        expect(approx(p_rot.x, 4.0f) && approx(p_rot.y, 22.0f) && approx(p_rot.z, 42.0f),
+               "Transform::position() rotated parent path applies rotation accurately");
+        delete t_child;
+        delete t_root;
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;
