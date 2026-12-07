@@ -51,4 +51,12 @@ void set_cursor_visible(bool visible);
 int cursor_lock_state();
 void set_cursor_lock_state(int state);
 
+// Fits a requested screen size to display bounds: pins to (max_w, max_h) on fixed-display platforms,
+// or scales down preserving aspect ratio to fit within (max_w, max_h) on resizable desktop platforms.
+void fit_size_for_display(int& w, int& h, bool fixed_display, int max_w, int max_h);
+
+// Test seams: reset screen module state and override platform fixed-display/limit queries.
+void reset_for_test();
+void set_display_policy_for_test(bool override_active, bool fixed_display = false, int max_w = 0, int max_h = 0);
+
 }  // namespace radical::screen

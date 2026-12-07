@@ -177,6 +177,7 @@ void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {
 }
 
 bool window_client_limit(int&, int&) { return false; }
+bool fixed_display() { return false; }
 
 int32_t system_language() {
     const char* loc = std::getenv("LC_ALL");

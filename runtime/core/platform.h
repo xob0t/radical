@@ -50,9 +50,13 @@ struct DisplayMode {
 };
 // The display's modes (any order, may repeat) and the current one. The Vita has one: 960x544.
 void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current);
-// The largest client size a shown window can have on the desktop (the work area less the
-// window frame). False when there's no such limit.
+// The largest client size a shown window (or fixed display) can have (on desktop, the work area
+// less the window frame; on fixed-display consoles, the native display size). False when there's
+// no such limit.
 bool window_client_limit(int& max_w, int& max_h);
+// True on platforms with a single fixed hardware display (e.g. PS Vita 960x544) whose swapchain
+// cannot resize, so Screen.SetResolution must not inflate or change the reported screen size.
+bool fixed_display();
 
 // The user's language as Unity's SystemLanguage (core/language.h), for Application.systemLanguage. PC: the user's
 // UI language (GetUserDefaultUILanguage). Vita: the system language (sceAppUtilSystemParamGetInt).
