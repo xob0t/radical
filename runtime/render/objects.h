@@ -312,6 +312,10 @@ public:
     // Per-material resolved single-pass variant/program & batching eligibility cache (allocated
     // lazily by renderer.cpp, validated against shader instance id, subshader, device, and keyword
     // generations). Slot 0: no extra_keywords; Slot 1: single extra keyword (e.g. UNITY_UI_CLIP_RECT).
+    struct PassDrawPlan;
+    struct PassDrawPlanDeleter {
+        void operator()(PassDrawPlan*) const;
+    };
     struct PassCache {
         uint64_t global_kw_gen = ~uint64_t(0);
         uint64_t mat_kw_ver = 0;
@@ -329,6 +333,8 @@ public:
         bool batch_checked = false;
         bool allows_cpu_xform = false;
         bool allows_geom_batch = false;
+        std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
+        std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_sprite;
     };
     struct PassCaches {
         PassCache slots[2];

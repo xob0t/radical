@@ -35,6 +35,11 @@ struct CBParam {
     bool matrix = false;
     bool row_major = false;  // matrix: one register per row (HLSL row_major) rather than per column
     int array_size = 0;  // 0: not an array
+    // Lazily classified by renderer.cpp once per ProgramVariant for O(1) constant-buffer packing.
+    mutable uint8_t builtin_kind = 0;
+    mutable uint8_t derived_kind = 0;
+    mutable uint8_t fast_pack = 0;  // 0: general, 1..4: float1..4, 5: mat4 col-major, 6: mat4 row-major
+    mutable int32_t derived_base = -1;
 };
 
 // A vector parameter's width in `rows`: Unity writes a vector as rows = n, columns = 1 in some programs and as
@@ -130,6 +135,8 @@ struct ProgramVariant {
     mutable std::shared_ptr<const Deferred> deferred;
     // Main-thread only (shader load, scene warm-up, rendering, and probes). True for synthetic test variants.
     mutable bool materialized = true;
+    // Set once by renderer.cpp when CBParam cached metadata (builtin_kind/derived_kind/fast_pack) is ready.
+    mutable bool param_meta_ready = false;
 };
 
 // Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).
