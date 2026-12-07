@@ -1,5 +1,6 @@
 // The Animator's state machines and its evaluation into the scene (animation/animation.h).
 #include <algorithm>
+#include <cassert>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
@@ -1777,6 +1778,10 @@ struct EvaluatingScope {
     AnimatorRuntime* rt;
     std::unique_ptr<EvalScratch> scratch;
     explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) {
+        // The scratch pool is a plain global: Animators evaluate on the main thread only. A worker that
+        // evaluated them (parked #313) would need its own pool; thread_local is emulated TLS on MinGW
+        // and vitasdk, too slow here.
+        assert(!profile::detail::g_main_set.load(std::memory_order_relaxed) || profile::on_main());
         rt->evaluating = true;
         auto& pool = eval_scratch_pool();
         if (!pool.empty()) {
