@@ -9,6 +9,7 @@
 // to 256 KiB, so a sequential scan still takes few reads. The budget is fixed, whatever the number of files.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -29,6 +30,8 @@ public:
     static constexpr size_t kVitaStartupBlocks = 3072;
     static constexpr size_t kSceneLoadBlocks = 2048;
     static constexpr size_t kPostStartupBlocks = 256;
+    static constexpr size_t kFrameMissBurstThreshold = 8;  // post-startup misses in one frame before auto-boosting
+    static constexpr size_t kFrameBoostQuietFrames = 4;    // consecutive quiet frames before shrinking a frame boost
     static constexpr size_t kBoostHeadroomBytes = 24 * 1024 * 1024;  // minimum free C heap kept when boosting
     static constexpr uint32_t kMaxRun = 64;         // read-ahead: at most 64 blocks (256 KiB) per read
     static constexpr size_t kReadAheadStreams = 6;  // concurrent sequential/band streams tracked per file
@@ -45,6 +48,7 @@ public:
     struct Stats {
         uint64_t hits = 0, misses = 0;  // blocks found, and runs read
         uint64_t bytes = 0;             // read from the files
+        uint64_t frame_boosts = 0;      // post-startup frame boosts that grew the cache
         size_t blocks = 0, capacity = 0;
     };
 
@@ -68,6 +72,23 @@ public:
     void release_scratch();
     // Shrinks shared() after start-up (frame 0 end) unless overridden by environment knobs.
     static void shrink_after_startup();
+    // Temporarily boosts the cache for bursty post-startup loads (Resources.Load, Resources.LoadAll, lazy prefab
+    // loads, or LoadScene followed by Awake/OnEnable asset loads) so they share one warm boosted cache with band
+    // clustering, and shrinks once after kFrameBoostQuietFrames consecutive quiet frames in end_frame() to avoid
+    // grow/shrink thrashing under steady miss rates. Respects FreeHeapProbe and kBoostHeadroomBytes; probes at
+    // most once per frame.
+    void boost_for_frame(size_t min_blocks = kSceneLoadBlocks);
+    void end_frame();
+    bool is_post_startup() const { return post_startup_.load(std::memory_order_acquire); }
+    void set_post_startup_for_tests(bool on);
+    static void boost_shared_for_frame(size_t min_blocks = kSceneLoadBlocks);
+    static void end_shared_frame();
+    // Non-blocking, zero-allocation emergency release for an out-of-memory handler (e.g. Vita's std::new_handler):
+    // uses try_lock so it can never deadlock, drops the arena/slots/scratch buffers, cancels any active frame boost
+    // so subsequent lazy reallocation uses the baseline capacity, and returns the bytes freed (0 if nothing was
+    // held or the cache lock is contended).
+    size_t try_release_for_oom() noexcept;
+    static size_t try_release_shared_for_oom() noexcept;
     // Optional probe returning free C heap bytes (used by ScopedBoost to skip/halve boosts when heap headroom
     // is below kBoostHeadroomBytes). Null means unprobed (always allowed to try).
     using FreeHeapProbe = size_t (*)();
@@ -131,6 +152,9 @@ private:
     bool resize_locked(size_t blocks);
     void begin_boost(size_t min_blocks);
     void end_boost();
+    void begin_boost_locked(size_t min_blocks, size_t free_bytes);
+    void end_boost_locked();
+    void reset_frame_counters_locked() noexcept;
     void insert_locked(const Key& k, const uint8_t* data, uint32_t len);
     // Plans the [start_block, start_block + run) read for a miss at `k` (spanning through `last`).
     void plan_read_locked(uint64_t owner, uint64_t k, uint64_t last, uint64_t file_blocks, ReadAhead& ra,
@@ -154,6 +178,15 @@ private:
     size_t scratch_in_flight_ = 0;
     size_t boost_depth_ = 0;
     size_t boost_restore_blocks_ = 0;
+    std::atomic<bool> post_startup_{false};
+    std::atomic<bool> frame_boosted_fast_{false};
+    std::atomic<bool> frame_boost_tried_fast_{false};
+    std::atomic<size_t> frame_misses_fast_{0};
+    bool frame_boosted_ = false;
+    bool frame_boost_tried_ = false;
+    bool frame_boost_activity_ = false;
+    size_t frame_misses_ = 0;
+    size_t quiet_frames_ = 0;
     Stats stats_;
 };
 

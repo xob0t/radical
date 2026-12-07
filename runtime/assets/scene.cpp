@@ -455,8 +455,10 @@ bool load_scene(int index, LoadedScene& out) {
         // Every object of the file, in file order: Unity creates the whole scene before any message.
         // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
         // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
-        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
-        // holding the larger arena in steady state.
+        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads (and any
+        // Awake/OnEnable Resources.Load calls later in the same frame) stay fast without holding the larger arena
+        // in steady state.
+        ser::BlockCache::boost_shared_for_frame();
         ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
         SceneLoadScope load_scope(f);
         {

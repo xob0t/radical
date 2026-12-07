@@ -139,9 +139,11 @@ void PooledFileSystem::log_stats(const char* when) {
          st.ceiling ? (", kept to " + std::to_string(st.ceiling) + " since the last EMFILE").c_str() : "",
          (unsigned long long)reads_.reads.load(), double(reads_.bytes.load()) / 1048576.0, double(reads_.ns.load()) / 1e6);
     const BlockCache::Stats bc = BlockCache::shared().stats();
-    RLOG("io", "serialized-file block cache at %s: %llu blocks found, %llu runs read (%.1f MiB), %zu of %zu blocks held",
+    RLOG("io",
+         "serialized-file block cache at %s: %llu blocks found, %llu runs read (%.1f MiB), %zu of %zu blocks held, "
+         "%llu frame boosts",
          when, (unsigned long long)bc.hits, (unsigned long long)bc.misses, double(bc.bytes) / 1048576.0, bc.blocks,
-         bc.capacity);
+         bc.capacity, (unsigned long long)bc.frame_boosts);
     if (!st.reopens) return;
     std::string top;
     for (const auto& f : pool_.opens_by_file(8)) {
@@ -155,7 +157,18 @@ PooledFileSystem* pooled_file_system() { return g_pooled.load(); }
 void set_pooled_file_system(PooledFileSystem* fs) { g_pooled.store(fs); }
 
 void log_descriptor_stats(const char* when) {
-    if (PooledFileSystem* fs = g_pooled.load()) fs->log_stats(when);
+    if (PooledFileSystem* fs = g_pooled.load()) {
+        fs->log_stats(when);
+        return;
+    }
+    const BlockCache::Stats bc = BlockCache::shared().stats();
+    if (bc.hits || bc.misses) {
+        RLOG("io",
+             "serialized-file block cache at %s: %llu blocks found, %llu runs read (%.1f MiB), %zu of %zu blocks held, "
+             "%llu frame boosts",
+             when, (unsigned long long)bc.hits, (unsigned long long)bc.misses, double(bc.bytes) / 1048576.0, bc.blocks,
+             bc.capacity, (unsigned long long)bc.frame_boosts);
+    }
 }
 
 void external_descriptor_opened() {
