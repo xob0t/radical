@@ -893,7 +893,9 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     // Single-submesh triangle draws without secondary textures (e.g. non-batchable shaders, UI.Mask push/pop)
     // can also use the cached static GPU geometry path.
     if (d->mesh_data.submeshes.size() == 1 && d->mesh_data.submeshes[0].topology == 0 &&
-        d->mesh_data.submeshes[0].index_count > 0 && !d->mesh_data.submeshes[0].data.empty()) {
+        d->mesh_data.submeshes[0].index_count > 0 &&
+        d->mesh_data.submeshes[0].data.size() >=
+            size_t(d->mesh_data.submeshes[0].index_count) * (d->mesh_data.submeshes[0].index32 ? 4u : 2u)) {
         Material* mat = mats[0];
         if (!mat || mat->is_destroyed()) return false;
         Texture* eff_tex = bound_main;
@@ -926,7 +928,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     bool drew = false;
     for (size_t s = 0; s < d->mesh_data.submeshes.size(); s++) {
         const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[s];
-        if (sm.index_count == 0 || sm.data.empty()) continue;
+        if (sm.index_count == 0 || sm.data.size() < size_t(sm.index_count) * (sm.index32 ? 4u : 2u)) continue;
         Material* mat = mats[std::min(s, mats.size() - 1)];
         if (!mat || mat->is_destroyed()) continue;
 
@@ -1458,7 +1460,7 @@ void CanvasRenderer::clear() {
             data_->source_mesh = nullptr;
             data_->mesh_data.clear();
             ++data_->mesh_version;
-            data_->gpu_cache.reset();
+            if (data_->gpu_cache) data_->gpu_cache->release_all();  // keep the allocation: toggled Graphics reuse it
             data_->materials.clear();
             data_->pop_materials.clear();
             data_->texture = nullptr;
