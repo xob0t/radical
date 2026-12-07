@@ -51,9 +51,20 @@ sync_dir() {
   fi
 }
 
+sync_file() {
+  local src="$1" dst="$2"
+  local sum
+  sum=$(sha1sum "$src" | cut -c1-40)
+  if [ "$(ssh "$HOST" "cat $dst.sha1 2>/dev/null || true")" != "$sum" ]; then
+    echo "syncing $src -> $HOST:$dst"
+    ssh "$HOST" "mkdir -p \"\$(dirname '$dst')\" && cat > '$dst' && echo $sum > '$dst.sha1'" < "$src"
+  fi
+}
+
 sync_dir "$DN2CPP_U/runtime/core" "$REMOTE/dn2cpp/runtime/core"
 sync_dir "$DN2CPP_U/third_party/bdwgc-upstream" "$REMOTE/dn2cpp/third_party/bdwgc-upstream"
 sync_dir "$ROOT/runtime/dn2cpp" "$REMOTE/src/runtime_dn2cpp"  # with its gc/ platform layer
+sync_file "$ROOT/runtime/core/cond_var.h" "$REMOTE/src/core/cond_var.h"
 sync_dir "$ROOT/tests/dn2cpp/vita_host" "$REMOTE/src/vita_host"
 sync_dir "$GEN_U" "$REMOTE/gen"
 

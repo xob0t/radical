@@ -638,10 +638,20 @@ index e4dd0c8..353686c 100644
 +    dn2cpp_diag_emit(1, line);
 +}
 diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp
-index cd785a9..b831ff8 100644
+index cd785a9..df5f404 100644
 --- a/runtime/core/dn2cpp_tasks.cpp
 +++ b/runtime/core/dn2cpp_tasks.cpp
-@@ -530,9 +530,9 @@ Dn2CppTask* dn2cpp_task_from_result(uint64_t result, bool doNotDispose)
+@@ -36,7 +36,9 @@
+ #endif
+ #include <thread>              // real OS threads (Thread, worker pool)
+ #include <mutex>               // scheduler run-queue + task-completion + console locks
++#ifndef __vita__
+ #include <condition_variable> // task_block sleeps until a cross-thread completion
++#endif
+ #include <atomic>             // g_inflight_async_tasks, real Interlocked
+ #include <deque>             // Task.Run worker-pool work queue
+ #include <new>               // placement new (in-place ctor of a GC-allocated Timer)
+@@ -530,9 +532,9 @@ Dn2CppTask* dn2cpp_task_from_result(uint64_t result, bool doNotDispose)
      auto* t = dn2cpp_task_alloc();
      t->startKind = DN2CPP_TASK_ORIGIN_PRECOMPLETED;
      t->status.store(DN2CPP_TASK_SUCCEEDED, std::memory_order_relaxed);
@@ -652,7 +662,16 @@ index cd785a9..b831ff8 100644
      return t;
  }
  
-@@ -1334,8 +1334,8 @@ static void dn2cpp_sched_post_to(Dn2CppScheduler* s, void (*fn)(void*), void* st
+@@ -896,7 +898,7 @@ static void dn2cpp_sched_wake_all(Dn2CppScheduler* except = nullptr)
+ }
+ 
+ static std::mutex& g_entry_mtx = dn2cpp_never_destroyed<std::mutex>();
+-static std::condition_variable& g_entry_cv = dn2cpp_never_destroyed<std::condition_variable>();
++static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
+ static Dn2CppTaskEntryScope* g_entries;
+ static thread_local Dn2CppTaskEntryScope* t_entry = nullptr;
+ static std::atomic<int> g_parked_entries{0};
+@@ -1334,8 +1336,8 @@ static void dn2cpp_sched_post_to(Dn2CppScheduler* s, void (*fn)(void*), void* st
  {
      auto* c = static_cast<Dn2CppCont*>(dn2cpp_alloc(sizeof(Dn2CppCont)));
      c->fn = fn;
@@ -662,7 +681,7 @@ index cd785a9..b831ff8 100644
      c->owner = s;
      c->capturedContext = dn2cpp_has_custom_sync_context();
      c->wallTimers = t_wall_timers;
-@@ -1569,8 +1569,8 @@ static Dn2CppCont* dn2cpp_task_publish_locked(Dn2CppTask* t, int32_t status, uin
+@@ -1569,8 +1571,8 @@ static Dn2CppCont* dn2cpp_task_publish_locked(Dn2CppTask* t, int32_t status, uin
  {
      if (status == DN2CPP_TASK_CANCELED)
          dn2cpp_gc_store_ref(&t->cancellationSource, source);
@@ -672,7 +691,7 @@ index cd785a9..b831ff8 100644
      dn2cpp_gc_store_ref(&t->exception, exception);
      if (cacheSynchronous && t->startKind == DN2CPP_TASK_ORIGIN_ASYNC_UNEXPOSED)
          t->disposed = -1;
-@@ -1760,8 +1760,8 @@ static Dn2CppCont* dn2cpp_task_register_cont(Dn2CppTask* t, void (*fn)(void*), v
+@@ -1760,8 +1762,8 @@ static Dn2CppCont* dn2cpp_task_register_cont(Dn2CppTask* t, void (*fn)(void*), v
      // Allocate before locking, including when completion already won.
      auto* c = static_cast<Dn2CppCont*>(dn2cpp_alloc(sizeof(Dn2CppCont)));
      c->fn = fn;
@@ -682,7 +701,7 @@ index cd785a9..b831ff8 100644
      c->owner = synchronous ? nullptr : dn2cpp_sched_self();
      c->capturedContext = needsOwner;
      c->wallTimers = t_wall_timers;
-@@ -2571,9 +2571,8 @@ static void dn2cpp_when_all_void_one(void* p)
+@@ -2571,9 +2573,8 @@ static void dn2cpp_when_all_void_one(void* p)
      if (entry->task->status == DN2CPP_TASK_CANCELED)
      {
          Dn2CppTask* empty = nullptr;
@@ -694,7 +713,7 @@ index cd785a9..b831ff8 100644
      }
      dn2cpp_when_all_one(entry->join);
  }
-@@ -2876,8 +2875,8 @@ static Dn2CppObject* dn2cpp_make_canceled_exception_of(const Dn2CppTypeInfo* ti,
+@@ -2876,8 +2877,8 @@ static Dn2CppObject* dn2cpp_make_canceled_exception_of(const Dn2CppTypeInfo* ti,
              dn2cpp_throw_platform_not_supported("OperationCanceledException token layout is unavailable");
          auto* slot = reinterpret_cast<char*>(o) + offset;
          Dn2CppCancelToken token{source};
@@ -704,7 +723,7 @@ index cd785a9..b831ff8 100644
      }
      return o;
  }
-@@ -2955,8 +2954,8 @@ static int32_t dn2cpp_task_try_complete_locked(Dn2CppTask* t, int32_t status, ui
+@@ -2955,8 +2956,8 @@ static int32_t dn2cpp_task_try_complete_locked(Dn2CppTask* t, int32_t status, ui
          return 0;
      if (status == DN2CPP_TASK_CANCELED)
          dn2cpp_gc_store_ref(&t->cancellationSource, source);
@@ -714,7 +733,25 @@ index cd785a9..b831ff8 100644
      dn2cpp_gc_store_ref(&t->exception, exception);
      dn2cpp_gc_store_ref(&t->exceptionAggregate, aggregate);
      dn2cpp_task_publish_status_locked(t, status);
-@@ -4781,8 +4780,8 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
+@@ -3248,7 +3249,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
+ // source keeps Dn2CppCancelSource a plain GC block with no members needing a constructor
+ // (contrast Dn2CppManagedTimer, which is placement-new'd for exactly that reason); the
+ // spurious wakeups cost a predicate re-test on a handful of threads.
+-static std::condition_variable& g_cts_timer_cv = dn2cpp_never_destroyed<std::condition_variable>();
++static Dn2CppBaseCondVar& g_cts_timer_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
+ 
+ extern const Dn2CppType dn2cpp_cancel_source_type_obj;
+ Dn2CppTypeInfo dn2cpp_cancel_source_type =
+@@ -4750,7 +4751,7 @@ struct Dn2CppWorkItem
+ };
+ 
+ static std::mutex& g_pool_mtx = dn2cpp_never_destroyed<std::mutex>();
+-static std::condition_variable& g_pool_cv = dn2cpp_never_destroyed<std::condition_variable>();
++static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
+ static std::deque<Dn2CppWorkItem>& g_pool_q = dn2cpp_never_destroyed<std::deque<Dn2CppWorkItem>>();
+ // Worker handles are retained, not detached: a host that unloads this library
+ // (dlclose unmaps the code the workers execute) must be able to stop and join
+@@ -4781,8 +4782,8 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
      {
          if (*pp == node)
          {
@@ -725,10 +762,20 @@ index cd785a9..b831ff8 100644
              break;
          }
 diff --git a/runtime/core/dn2cpp_threading.cpp b/runtime/core/dn2cpp_threading.cpp
-index a9d8f8b..aec72e5 100644
+index a9d8f8b..081b7f7 100644
 --- a/runtime/core/dn2cpp_threading.cpp
 +++ b/runtime/core/dn2cpp_threading.cpp
-@@ -328,8 +328,8 @@ static void dn2cpp_parallel_run(int64_t count, void* ctx, void (*fn)(void*, int6
+@@ -37,7 +37,9 @@
+ #endif
+ #include <thread>              // real OS threads (Thread, worker pool)
+ #include <mutex>               // scheduler run-queue + task-completion + console locks
++#ifndef __vita__
+ #include <condition_variable> // task_block sleeps until a cross-thread completion
++#endif
+ #include <atomic>             // g_inflight_async_tasks, real Interlocked
+ #include <deque>             // Task.Run worker-pool work queue
+ #include <new>               // placement new (in-place ctor of a GC-allocated Timer)
+@@ -328,8 +330,8 @@ static void dn2cpp_parallel_run(int64_t count, void* ctx, void (*fn)(void*, int6
                  while (*pp != nullptr && (*pp)->index < i)
                      pp = &(*pp)->next;
                  dn2cpp_gc_store_ref(&node->next, *pp);
@@ -738,7 +785,7 @@ index a9d8f8b..aec72e5 100644
                  excCount++;
              }
          }
-@@ -877,8 +877,8 @@ static Dn2CppTask* dn2cpp_semaphore_waiter_link(Dn2CppTask* task, size_t offset)
+@@ -877,8 +879,8 @@ static Dn2CppTask* dn2cpp_semaphore_waiter_link(Dn2CppTask* task, size_t offset)
  static void dn2cpp_semaphore_set_waiter_link(Dn2CppTask* task, size_t offset, Dn2CppTask* value)
  {
      auto* slot = reinterpret_cast<char*>(task) + offset;
@@ -748,6 +795,84 @@ index a9d8f8b..aec72e5 100644
  }
  
  // Called with the semaphore mutex held. The scanned semaphore and actual managed
+@@ -1612,8 +1614,11 @@ static int32_t dn2cpp_event_wait_multiple(Dn2CppArrayRef* handles, int32_t ms, b
+             entry.resume();
+         else
+             entry.park_if_unchanged(sample);
+-        auto next = Clock::now() + std::chrono::milliseconds(1);
+-        std::this_thread::sleep_until(ms < 0 ? next : std::min(next, deadline));
++        auto now = Clock::now();
++        auto target = ms < 0 ? (now + std::chrono::milliseconds(1))
++                             : std::min(now + std::chrono::milliseconds(1), deadline);
++        if (target > now)
++            std::this_thread::sleep_for(target - now);
+     }
+ }
+ 
+diff --git a/runtime/core/dn2cpp_wait_condition.h b/runtime/core/dn2cpp_wait_condition.h
+index 689bd02..b9be5ad 100644
+--- a/runtime/core/dn2cpp_wait_condition.h
++++ b/runtime/core/dn2cpp_wait_condition.h
+@@ -1,6 +1,12 @@
+ #pragma once
+ 
++#ifdef __vita__
++#include "core/cond_var.h"
++using Dn2CppBaseCondVar = radical::platform::CondVar;
++#else
+ #include <condition_variable>
++using Dn2CppBaseCondVar = std::condition_variable;
++#endif
+ #include <cstdint>
+ #include <mutex>
+ 
+@@ -26,13 +32,13 @@ void dn2cpp_entry_poll_changed();
+ 
+ // An indefinite managed wait parks the entry thread. The signaler restores it
+ // as a possible task settler before it can block on work the entry will do.
+-class Dn2CppWaitCondition : public std::condition_variable
++class Dn2CppWaitCondition : public Dn2CppBaseCondVar
+ {
+ public:
+     void wait(std::unique_lock<std::mutex>& lock)
+     {
+         if (!dn2cpp_on_entry_thread())
+-            return std::condition_variable::wait(lock);
++            return Dn2CppBaseCondVar::wait(lock);
+         dn2cpp_entry_wait(this, lock);
+         dn2cpp_entry_resume();
+     }
+@@ -41,7 +47,7 @@ public:
+     void wait(std::unique_lock<std::mutex>& lock, Predicate ready)
+     {
+         if (!dn2cpp_on_entry_thread())
+-            return std::condition_variable::wait(lock, ready);
++            return Dn2CppBaseCondVar::wait(lock, ready);
+         if (!ready())
+         {
+             do {
+@@ -54,18 +60,18 @@ public:
+     void notify_one()
+     {
+         dn2cpp_entry_notify(this, true);
+-        std::condition_variable::notify_one();
++        Dn2CppBaseCondVar::notify_one();
+     }
+ 
+     void notify_all()
+     {
+         dn2cpp_entry_notify(this, true);
+-        std::condition_variable::notify_all();
++        Dn2CppBaseCondVar::notify_all();
+     }
+ 
+     void recheck()
+     {
+         dn2cpp_entry_notify(this, false);
+-        std::condition_variable::notify_all();
++        Dn2CppBaseCondVar::notify_all();
+     }
+ };
 diff --git a/runtime/core/intrinsics/dn2cpp_system_array.cpp b/runtime/core/intrinsics/dn2cpp_system_array.cpp
 index 6ef22a1..42aa684 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_array.cpp

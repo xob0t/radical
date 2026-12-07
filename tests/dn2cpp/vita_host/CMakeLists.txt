@@ -33,7 +33,10 @@ target_link_options(radical_il2cpp_test PRIVATE ${RADICAL_DN2CPP_LINK_OPTIONS}
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
 target_link_libraries(radical_il2cpp_test
   -Wl,--start-group dn2cpp_test_gen dn2cpp_vita_runtime dn2cpp_vita_gc -Wl,--end-group
-  stdc++ pthread m
+  stdc++ m
+  # The whole of pthread: GCC's emulated TLS checks weak pthread_cancel at run time; without
+  # whole-archive, thread_local falls back to process-global storage (breaking CondVar's per-thread sema).
+  -Wl,--whole-archive pthread -Wl,--no-whole-archive
   ${RADICAL_DN2CPP_SYSTEM_LIBS}
 )
 
