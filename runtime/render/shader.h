@@ -226,6 +226,8 @@ struct ShaderProperty {
 struct ShaderData {
     std::string name;
     std::vector<ShaderProperty> properties;
+    // Compact sorted (prop_id, properties index) lookup built after loading `properties`.
+    std::vector<std::pair<int32_t, uint32_t>> property_index;
     std::vector<SubShader> subshaders;
     std::vector<std::string> keyword_names;
     // m_KeywordFlags, one per keyword name: bit 0 set for a local keyword (shader_feature_local, multi_compile_local),
@@ -235,6 +237,7 @@ struct ShaderData {
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;
 
+    void build_property_index();
     const ShaderProperty* property(int32_t prop) const;
     // The subshader used to draw (the first one with a usable pass).
     const SubShader* active() const;

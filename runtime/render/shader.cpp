@@ -717,7 +717,29 @@ void warmup_scene_shaders() {
              grouped.size(), materialized, (platform::now() - t0) * 1000.0, double(peak_cache) / (1024.0 * 1024.0));
 }
 
+void ShaderData::build_property_index() {
+    property_index.clear();
+    property_index.reserve(properties.size());
+    for (uint32_t i = 0; i < uint32_t(properties.size()); i++) {
+        property_index.emplace_back(properties[i].prop, i);
+    }
+    std::stable_sort(property_index.begin(), property_index.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
 const ShaderProperty* ShaderData::property(int32_t prop) const {
+    if (!property_index.empty() && property_index.size() == properties.size()) {
+        size_t lo = 0, hi = property_index.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (property_index[mid].first < prop) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < property_index.size() && property_index[lo].first == prop) {
+            return &properties[property_index[lo].second];
+        }
+        return nullptr;
+    }
     for (const ShaderProperty& p : properties)
         if (p.prop == prop) return &p;
     return nullptr;
@@ -1283,6 +1305,7 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_
         sp.tex_dim = p.def_tex_dim;
         data->properties.push_back(std::move(sp));
     }
+    data->build_property_index();
     data->keyword_names = std::move(raw.keyword_names);
     data->keyword_flags = std::move(raw.keyword_flags);
 
@@ -1441,6 +1464,7 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
         sp.tex_dim = int(p["m_DefTexture"]["m_TexDim"].i(2));
         data->properties.push_back(sp);
     }
+    data->build_property_index();
     V kws = pf["m_KeywordNames"];
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
     V kwflags = pf["m_KeywordFlags"];
