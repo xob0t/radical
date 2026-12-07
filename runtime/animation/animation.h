@@ -42,6 +42,10 @@ void update(float delta_time, float unscaled_delta_time, float time_scale);
 void update_fixed(float fixed_delta_time, float time_scale);
 // Animator.Update(deltaTime): one step of one Animator now, whatever its update mode.
 void update_one(Animator* a, float delta_time);
+// Called from player::set_behaviour_enabled() so the active-Animator index tracks enabled toggles.
+void behaviour_enabled_changed(Behaviour* b);
+// For tests/diagnostics: number of Animators currently in the active-Animator index.
+size_t active_animator_index_size();
 
 // ---- state control ----
 
