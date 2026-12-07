@@ -1673,7 +1673,7 @@ void drain_anim_curve_graveyard() {
 
 struct SpinRwWaitBucket {
     std::mutex mu;
-    std::condition_variable cv;
+    platform::CondVar cv;
 };
 constexpr size_t kSpinRwBuckets = 16;
 struct SpinRwWaitTable {

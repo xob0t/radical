@@ -43,8 +43,14 @@ FORBIDDEN_PATTERNS = [
 ]
 
 STD_CV_RE = re.compile(r"\bstd::condition_variable(?:_any)?\b")
-METHOD_TIMED_WAIT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.|->)\s*(wait_for|wait_until)\s*\(")
-WAKE_SIGNAL_DECL_RE = re.compile(r"\bWakeSignal\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+# Matches obj.wait_for(, obj->wait_until(, a[i].wait_for(, foo().wait_for(, (*p).wait_until(.
+METHOD_TIMED_WAIT_RE = re.compile(
+    r"(?:\b([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])?|(\)))\s*(?:\.|->)\s*(wait_for|wait_until)\s*\("
+)
+# Matches WakeSignal w, WakeSignal* w, WakeSignal *w, WakeSignal& w, WakeSignal const* w.
+WAKE_SIGNAL_DECL_RE = re.compile(
+    r"\bWakeSignal\b(?:\s+const)?\s*(?:[*&]\s*)*([A-Za-z_][A-Za-z0-9_]*)\b"
+)
 
 
 def strip_comments_and_strings(text: str) -> str:
@@ -151,11 +157,12 @@ def scan_source(rel_path: str, text: str, known_wake_vars: set[str] | None = Non
                 errors.append(f"{rel_path}:{idx}: forbidden {desc}: {line.strip()}")
 
         for m in METHOD_TIMED_WAIT_RE.finditer(line):
-            obj, method = m.group(1), m.group(2)
-            if obj in wake_vars:
+            obj, is_call, method = m.group(1), m.group(2), m.group(3)
+            if obj and not is_call and obj in wake_vars:
                 continue  # platform::WakeSignal::wait_for is kernel-semaphore-backed on Vita
+            recv = obj if obj else "<expr>)"
             errors.append(
-                f"{rel_path}:{idx}: forbidden timed wait '{obj}.{method}(...)' "
+                f"{rel_path}:{idx}: forbidden timed wait '{recv}.{method}(...)' "
                 f"(use platform::CondVar::wait_for_ms or platform::WakeSignal): {line.strip()}"
             )
 
@@ -174,6 +181,11 @@ def run_self_tests() -> None:
         ("runtime/core/cond_var.h", "#ifdef __vita__\n#else\nstd::condition_variable cv_;\ncv_.wait_for(lk, 50ms);\n#endif\n", False),
         ("runtime/foo.cpp", "// std::condition_variable cv_.wait_for(lk, 50ms);\n", False),
         ("runtime/foo.cpp", "WakeSignal wake_;\nwake_.wait_for(0.004);\n", False),
+        ("runtime/foo.cpp", "WakeSignal* w;\nw->wait_for(0.004);\n", False),
+        ("runtime/foo.cpp", "WakeSignal& w;\nw.wait_for(0.004);\n", False),
+        ("runtime/foo.cpp", "foo().wait_for(lk, 50ms);\n", True),
+        ("runtime/foo.cpp", "a[i].wait_for(lk, 50ms);\n", True),
+        ("runtime/foo.cpp", "(*p).wait_until(lk, deadline);\n", True),
         ("runtime/foo.cpp", "#ifndef __vita__\nstd::condition_variable cv;\ncv.wait_for(lk, 50ms);\n#endif\n", False),
     ]
     for path, src, expect_err in cases:

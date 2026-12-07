@@ -1,13 +1,13 @@
 // Unit tests of platform::CondVar (core/cond_var.h): Vita-safe condition variable with relative
-// timed waits (sceKernelWaitSema on Vita, std::condition_variable elsewhere), plus host-side tests
-// of the exact Vita semaphore waiter-accounting state machine (detail::SemaCondVar) against an
-// in-memory fake semaphore.
+// timed waits (per-thread sceKernelWaitSema + intrusive FIFO waiter queue on Vita,
+// std::condition_variable elsewhere), plus host-side tests of detail::WaitQueueCondVar against a
+// fake per-thread semaphore (including the steal-after-notify_all repro, timeout-vs-notify races,
+// shared-CV multi-predicate wakeups, multi-slice waits, and 8-thread stress).
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -56,22 +56,85 @@ double thread_cpu_seconds() {
 #endif
 }
 
-// Host-side fake counting semaphore matching VitaSema's contract, with optional test hooks to
-// deterministically interleave timeout vs notify_all and inspect exact token counts.
-class FakeSema {
+// Atomic-only test controls for FakeThreadSema (no shared mutable std::function, safe at -O2).
+struct FakeSemaHooks {
+    std::atomic<int> creates{0};
+
+    // Steal repro gate: delays one specific thread inside wait() before consuming its token.
+    std::atomic<bool> gate_active{false};
+    std::atomic<bool> gate_open{true};
+    std::mutex gated_id_mu;
+    std::thread::id gated_thread{};
+
+    // One-shot timeout-before-cleanup pause: first thread calling wait_for_us() simulates timeout,
+    // sets timed_out_hit, and waits for release_after_timeout before returning false.
+    std::atomic<bool> pause_on_timeout_once{false};
+    std::atomic<bool> timed_out_hit{false};
+    std::atomic<bool> release_after_timeout{true};
+
+    // Fake monotonic clock for deterministic multi-slice (> 1000 s) tests.
+    std::atomic<bool> use_fake_clock{false};
+    std::atomic<uint64_t> fake_now_us{1000000u};
+    std::mutex slices_mu;
+    std::vector<uint32_t> recorded_slices_us;
+
+    void reset() {
+        gate_active.store(false, std::memory_order_release);
+        gate_open.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(gated_id_mu);
+            gated_thread = std::thread::id{};
+        }
+        pause_on_timeout_once.store(false, std::memory_order_release);
+        timed_out_hit.store(false, std::memory_order_release);
+        release_after_timeout.store(true, std::memory_order_release);
+        use_fake_clock.store(false, std::memory_order_release);
+        fake_now_us.store(1000000u, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(slices_mu);
+            recorded_slices_us.clear();
+        }
+    }
+
+    bool is_gated_thread() {
+        if (!gate_active.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(gated_id_mu);
+        return std::this_thread::get_id() == gated_thread;
+    }
+};
+
+FakeSemaHooks& fake_hooks() {
+    static FakeSemaHooks h;
+    return h;
+}
+
+// Host-side fake per-thread counting semaphore matching VitaThreadSema's contract.
+class FakeThreadSema {
 public:
+    FakeThreadSema() { fake_hooks().creates.fetch_add(1, std::memory_order_relaxed); }
+
+    static FakeThreadSema& current() {
+        static thread_local FakeThreadSema tls;
+        return tls;
+    }
+
     bool valid() const { return true; }
 
-    void signal(int n) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            count_ += n;
-            signals_ += n;
-        }
-        cv_.notify_all();
+    void signal() {
+        // Hold mu_ across notify_one() so this FakeThreadSema cannot be destroyed by an exiting
+        // thread until notify_one() returns.
+        std::lock_guard<std::mutex> lk(mu_);
+        count_++;
+        cv_.notify_one();
     }
 
     bool wait() {
+        auto& h = fake_hooks();
+        if (h.is_gated_thread()) {
+            while (!h.gate_open.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return count_ > 0; });
         count_--;
@@ -79,141 +142,317 @@ public:
     }
 
     bool wait_for_us(uint32_t timeout_us) {
-        if (on_enter_wait_) on_enter_wait_();
-        bool ok = false;
-        if (force_timeout_.load(std::memory_order_acquire)) {
-            ok = false;
-        } else {
-            std::unique_lock<std::mutex> lk(mu_);
-            ok = cv_.wait_for(lk, std::chrono::microseconds(timeout_us), [&] { return count_ > 0; });
-            if (ok) count_--;
+        auto& h = fake_hooks();
+        if (h.use_fake_clock.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lk(h.slices_mu);
+                h.recorded_slices_us.push_back(timeout_us);
+            }
+            h.fake_now_us.fetch_add(timeout_us, std::memory_order_relaxed);
+            return false;
         }
-        if (!ok && on_timeout_before_cleanup_) on_timeout_before_cleanup_();
+        bool expected = true;
+        if (h.pause_on_timeout_once.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+            h.timed_out_hit.store(true, std::memory_order_release);
+            while (!h.release_after_timeout.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            return false;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        const bool ok = cv_.wait_for(lk, std::chrono::microseconds(timeout_us), [&] { return count_ > 0; });
+        if (ok) count_--;
         return ok;
     }
 
-    bool poll() {
-        std::lock_guard<std::mutex> lk(mu_);
-        polls_++;
-        if (count_ > 0) {
-            count_--;
-            poll_hits_++;
-            return true;
-        }
-        return false;
-    }
-
-    uint64_t now_us() const {
+    static uint64_t now_us() {
+        auto& h = fake_hooks();
+        if (h.use_fake_clock.load(std::memory_order_acquire))
+            return h.fake_now_us.load(std::memory_order_acquire);
         return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count());
     }
 
-    void delay_us(uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+    static void delay_us(uint32_t us) {
+        auto& h = fake_hooks();
+        if (h.use_fake_clock.load(std::memory_order_acquire)) {
+            h.fake_now_us.fetch_add(us, std::memory_order_relaxed);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+    }
 
     int count() {
         std::lock_guard<std::mutex> lk(mu_);
         return count_;
     }
-    int poll_hits() {
-        std::lock_guard<std::mutex> lk(mu_);
-        return poll_hits_;
-    }
-
-    std::atomic<bool> force_timeout_{false};
-    std::function<void()> on_enter_wait_;
-    std::function<void()> on_timeout_before_cleanup_;
 
 private:
     std::mutex mu_;
     std::condition_variable cv_;
     int count_ = 0;
-    int signals_ = 0;
-    int polls_ = 0;
-    int poll_hits_ = 0;
 };
 
-void test_fake_sema_accounting() {
-    using FakeCondVar = radical::platform::detail::SemaCondVar<FakeSema>;
+void test_wait_queue_cond_var() {
+    using FakeCondVar = radical::platform::detail::WaitQueueCondVar<FakeThreadSema>;
 
-    // A. Timeout with no notify: waiter decrements waiters_ cleanly, zero tokens leaked.
+    // A. Unwaited CondVar: notify_one() / notify_all() creates ZERO semaphores.
     {
+        fake_hooks().reset();
+        const int before = fake_hooks().creates.load(std::memory_order_relaxed);
+        FakeCondVar cv;
+        cv.notify_one();
+        cv.notify_all();
+        const int after = fake_hooks().creates.load(std::memory_order_relaxed);
+        expect(before == after && cv.waiters_for_test() == 0,
+               "WaitQueueCondVar: unwaited notify creates zero semaphores");
+    }
+
+    // B. Plain timeout: waiter unlinks cleanly, zero tokens leaked on its thread semaphore.
+    {
+        fake_hooks().reset();
         std::mutex mu;
         FakeCondVar cv;
         std::unique_lock<std::mutex> lk(mu);
         const bool woke = cv.wait_for_ms(lk, 15);
-        expect(!woke && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0,
-               "SemaCondVar: plain timeout leaves waiters=0 and tokens=0");
+        expect(!woke && cv.waiters_for_test() == 0 && FakeThreadSema::current().count() == 0,
+               "WaitQueueCondVar: plain timeout leaves waiters=0 and thread sema count=0");
     }
 
-    // B. Critical race: waiter times out, THEN notify_all runs BEFORE waiter runs post-wait cleanup.
-    // Waiter sees waiters_ == 0 and reclaims the leftover token via poll() so tokens == 0.
+    // C. Steal-after-notify_all repro: B waits on P_B, notify_all() fires while B is delayed
+    // before blocking on its semaphore, C arrives and waits on P_C (false). C must NOT steal B's
+    // wakeup; B must wake promptly once scheduled.
     {
-        std::mutex mu;
+        fake_hooks().reset();
         FakeCondVar cv;
-        cv.sema_for_test().force_timeout_.store(true);
-        cv.sema_for_test().on_timeout_before_cleanup_ = [&] {
-            // Simulate concurrent notifier running right after sceKernelWaitSema timed out.
+        std::mutex m;
+        bool b_ready = false, c_ready = false;
+        std::atomic<bool> b_done{false};
+        std::atomic<int> b_end_tokens{-1}, c_end_tokens{-1};
+
+        fake_hooks().gate_open.store(false, std::memory_order_release);
+        std::atomic<bool> b_id_published{false};
+        std::thread b([&] {
+            while (!b_id_published.load(std::memory_order_acquire)) std::this_thread::yield();
+            std::unique_lock<std::mutex> l(m);
+            cv.wait(l, [&] { return b_ready; });
+            b_done.store(true, std::memory_order_release);
+            b_end_tokens.store(FakeThreadSema::current().count(), std::memory_order_release);
+        });
+        {
+            std::lock_guard<std::mutex> lk(fake_hooks().gated_id_mu);
+            fake_hooks().gated_thread = b.get_id();
+        }
+        fake_hooks().gate_active.store(true, std::memory_order_release);
+        b_id_published.store(true, std::memory_order_release);
+
+        while (cv.waiters_for_test() != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        {
+            std::lock_guard<std::mutex> l(m);
+            b_ready = true;
             cv.notify_all();
-        };
-        std::unique_lock<std::mutex> lk(mu);
-        const bool woke = cv.wait_for_ms(lk, 10);
-        expect(!woke && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0 &&
-                   cv.sema_for_test().poll_hits() == 1,
-               "SemaCondVar: timeout-vs-notify_all race reclaims leftover token via poll()");
+        }
+        // B was unlinked by notify_all(); queue is now empty even though B is still gated.
+        const int after_notify_waiters = cv.waiters_for_test();
+
+        std::thread c([&] {
+            std::unique_lock<std::mutex> l(m);
+            cv.wait(l, [&] { return c_ready; });
+            c_end_tokens.store(FakeThreadSema::current().count(), std::memory_order_release);
+        });
+        while (cv.waiters_for_test() != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        // Now let B run: B must consume its own private semaphore token and finish immediately.
+        fake_hooks().gate_open.store(true, std::memory_order_release);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!b_done.load(std::memory_order_acquire) && seconds_since(t0) < 1.0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool b_woke = b_done.load(std::memory_order_acquire);
+
+        {
+            std::lock_guard<std::mutex> l(m);
+            c_ready = true;
+            cv.notify_all();
+        }
+        b.join();
+        c.join();
+        fake_hooks().reset();
+        expect(b_woke && after_notify_waiters == 0 && cv.waiters_for_test() == 0 &&
+                   b_end_tokens.load() == 0 && c_end_tokens.load() == 0,
+               "WaitQueueCondVar: notify_all wakeup cannot be stolen by newly arriving waiter");
     }
 
-    // C. Stealer race: waiter A times out, notify_all posts 1 token, waiter C enters (waiters_ 0->1)
-    // and steals A's token immediately; A then runs cleanup, sees waiters_ == 1, decrements waiters_
-    // to 0 without polling -> waiters == 0 and tokens == 0.
+    // D. Timeout-vs-notify_all race with concurrent newly arriving waiter C (atomic-only hooks,
+    // safe under -O2): A times out right as notify_all() claims A; C arrives and parks on its own
+    // semaphore without stealing A's token; A drains its own token and reports woken=true.
     {
+        fake_hooks().reset();
         std::mutex mu;
         FakeCondVar cv;
-        std::atomic<bool> a_timed_out{false};
-        std::atomic<bool> release_a{false};
-        cv.sema_for_test().force_timeout_.store(true);
-        cv.sema_for_test().on_timeout_before_cleanup_ = [&] {
-            cv.sema_for_test().force_timeout_.store(false);
-            cv.sema_for_test().on_timeout_before_cleanup_ = nullptr;
-            a_timed_out.store(true);
-            while (!release_a.load()) std::this_thread::yield();
-        };
+        fake_hooks().release_after_timeout.store(false, std::memory_order_release);
+        fake_hooks().pause_on_timeout_once.store(true, std::memory_order_release);
 
-        bool a_woke = true;
+        std::atomic<bool> a_woke{false};
+        std::atomic<int> a_end_tokens{-1}, c_end_tokens{-1};
         std::thread ta([&] {
             std::unique_lock<std::mutex> lk(mu);
-            a_woke = cv.wait_for_ms(lk, 10);
+            a_woke.store(cv.wait_for_ms(lk, 10), std::memory_order_release);
+            a_end_tokens.store(FakeThreadSema::current().count(), std::memory_order_release);
         });
-        while (!a_timed_out.load()) std::this_thread::yield();
+        while (!fake_hooks().timed_out_hit.load(std::memory_order_acquire)) std::this_thread::yield();
 
-        // Notifier posts 1 token for A (waiters_ goes 1 -> 0, tokens 0 -> 1).
+        // Notifier claims A while A is paused between wait_for_us() returning false and cleanup.
         cv.notify_all();
 
-        // Waiter C enters and immediately consumes that 1 token (waiters_ 0 -> 1, tokens 1 -> 0).
-        bool c_woke = false;
+        // Waiter C arrives on its own semaphore; it must NOT steal A's token.
+        bool c_ready = false;
         std::thread tc([&] {
             std::unique_lock<std::mutex> lk(mu);
-            c_woke = cv.wait_for_ms(lk, 1000);
+            cv.wait(lk, [&] { return c_ready; });
+            c_end_tokens.store(FakeThreadSema::current().count(), std::memory_order_release);
         });
-        tc.join();
+        while (cv.waiters_for_test() != 1) std::this_thread::yield();
 
-        // Now release A into cleanup: A sees waiters_ == 1 and decrements it to 0 without polling.
-        release_a.store(true);
+        // Release A into cleanup: A sees w.signaled==true, drains its own token, returns woken=true.
+        fake_hooks().release_after_timeout.store(true, std::memory_order_release);
         ta.join();
-        expect(!a_woke && c_woke && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0 &&
-                   cv.sema_for_test().poll_hits() == 0,
-               "SemaCondVar: stealer race preserves exact waiters=0 and tokens=0");
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            c_ready = true;
+            cv.notify_all();
+        }
+        tc.join();
+        fake_hooks().reset();
+        expect(a_woke.load() && cv.waiters_for_test() == 0 && a_end_tokens.load() == 0 && c_end_tokens.load() == 0,
+               "WaitQueueCondVar: timeout-vs-notify race drains own token without losing wakeup");
     }
 
-    // D. Multi-threaded stress: 6 waiters with short timed waits + 2 notifiers (locked & unlocked).
-    // Verifies zero deadlock, all items consumed, and exact waiters=0, tokens=0 at quiescence.
+    // E. Shared-CV multi-predicate test (models SpinRwWaitBucket / g_snapshot_cv): 4 threads wait
+    // on 4 different predicates sharing one CV; waking one at a time never drops a wakeup.
     {
+        fake_hooks().reset();
+        std::mutex mu;
+        FakeCondVar cv;
+        bool ready[4] = {false, false, false, false};
+        std::atomic<int> done_count{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&, i] {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return ready[i]; });
+                done_count.fetch_add(1, std::memory_order_release);
+            });
+        }
+        while (cv.waiters_for_test() != 4) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const int order[4] = {3, 1, 2, 0};
+        for (int step = 0; step < 4; ++step) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready[order[step]] = true;
+                cv.notify_all();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            while (done_count.load(std::memory_order_acquire) < step + 1 && seconds_since(t0) < 1.0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        for (auto& t : threads) t.join();
+        expect(done_count.load() == 4 && cv.waiters_for_test() == 0,
+               "WaitQueueCondVar: 4 independent predicates sharing 1 CV all wake cleanly");
+    }
+
+    // F. duration_to_ceil_us rounding and overflow clamping.
+    {
+        using radical::platform::detail::duration_to_ceil_us;
+        const bool ok = duration_to_ceil_us(std::chrono::nanoseconds(-5)) == 0 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(0)) == 0 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1)) == 1 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1000)) == 1 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1001)) == 2 &&
+                        duration_to_ceil_us(std::chrono::milliseconds(50)) == 50000 &&
+                        duration_to_ceil_us(std::chrono::seconds::max()) > 0;
+        expect(ok, "duration_to_ceil_us rounds up sub-us and clamps extreme durations");
+    }
+
+    // G. Multi-slice wait_for (> kMaxSemaSliceUs) avoids 32-bit SceUInt overflow and re-checks
+    // predicate between slices.
+    {
+        fake_hooks().reset();
+        fake_hooks().use_fake_clock.store(true, std::memory_order_release);
+        std::mutex mu;
+        FakeCondVar cv;
+        std::unique_lock<std::mutex> lk(mu);
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(2500), [] { return false; });
+        std::vector<uint32_t> slices;
+        {
+            std::lock_guard<std::mutex> slk(fake_hooks().slices_mu);
+            slices = fake_hooks().recorded_slices_us;
+        }
+        const bool exact_slices = slices.size() == 3 && slices[0] == FakeCondVar::kMaxSemaSliceUs &&
+                                  slices[1] == FakeCondVar::kMaxSemaSliceUs && slices[2] == 500000000u;
+        expect(!ok && exact_slices && cv.waiters_for_test() == 0,
+               "WaitQueueCondVar: 2500s wait slices into 1000s + 1000s + 500s without overflow");
+
+        {
+            std::lock_guard<std::mutex> slk(fake_hooks().slices_mu);
+            fake_hooks().recorded_slices_us.clear();
+        }
+        FakeCondVar cv2;
+        int checks = 0;
+        const bool woke_early = cv2.wait_for(lk, std::chrono::seconds(2500), [&] { return ++checks >= 3; });
+        size_t early_slices = 0;
+        {
+            std::lock_guard<std::mutex> slk(fake_hooks().slices_mu);
+            early_slices = fake_hooks().recorded_slices_us.size();
+        }
+        fake_hooks().reset();
+        expect(woke_early && early_slices == 1,
+               "WaitQueueCondVar: predicate re-checked after each 1000s slice");
+    }
+
+    // H. std::chrono wait_for / wait_until overloads (min(), past deadline, 500us, future notify).
+    {
+        fake_hooks().reset();
+        std::mutex mu;
+        FakeCondVar cv;
+        std::unique_lock<std::mutex> lk(mu);
+        using Clock = std::chrono::steady_clock;
+        expect(!cv.wait_until(lk, Clock::time_point::min()),
+               "WaitQueueCondVar: wait_until(time_point::min()) returns false without underflow");
+        expect(!cv.wait_until(lk, Clock::now() - std::chrono::milliseconds(10), [] { return false; }),
+               "WaitQueueCondVar: wait_until(past, pred) returns false immediately");
+        expect(cv.wait_for(lk, std::chrono::microseconds(500), [] { return true; }),
+               "WaitQueueCondVar: wait_for(500us, true) returns true immediately");
+        bool ready = false;
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            {
+                std::lock_guard<std::mutex> g(mu);
+                ready = true;
+            }
+            cv.notify_one();
+        });
+        const bool got = cv.wait_until(lk, Clock::now() + std::chrono::seconds(2), [&] { return ready; });
+        t.join();
+        expect(got && cv.waiters_for_test() == 0 && FakeThreadSema::current().count() == 0,
+               "WaitQueueCondVar: wait_until wakes cleanly on notify");
+    }
+
+    // I. Multi-threaded stress: 6 waiters with short timed waits + 2 notifiers (locked & unlocked).
+    // Verifies zero deadlock, all items consumed, waiters=0, and every thread's sema count=0.
+    {
+        fake_hooks().reset();
         std::mutex mu;
         FakeCondVar cv;
         int produced = 0;
         int consumed = 0;
         bool done = false;
         constexpr int kTarget = 400;
+        std::atomic<int> leaked_tokens{0};
 
         std::vector<std::thread> waiters;
         for (int i = 0; i < 6; i++) {
@@ -227,6 +466,7 @@ void test_fake_sema_accounting() {
                         break;
                     }
                 }
+                leaked_tokens.fetch_add(FakeThreadSema::current().count(), std::memory_order_relaxed);
             });
         }
 
@@ -255,10 +495,10 @@ void test_fake_sema_accounting() {
         cv.notify_all();
         for (auto& t : waiters) t.join();
 
-        expect(consumed == kTarget && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0,
-               "SemaCondVar: 8-thread stress preserves exact accounting (consumed=" + std::to_string(consumed) +
-                   ", waiters=" + std::to_string(cv.waiters_for_test()) +
-                   ", tokens=" + std::to_string(cv.sema_for_test().count()) + ")");
+        expect(consumed == kTarget && cv.waiters_for_test() == 0 && leaked_tokens.load() == 0,
+               "WaitQueueCondVar: 8-thread stress preserves exact accounting (consumed=" +
+                   std::to_string(consumed) + ", waiters=" + std::to_string(cv.waiters_for_test()) +
+                   ", leaked_tokens=" + std::to_string(leaked_tokens.load()) + ")");
     }
 }
 
@@ -387,8 +627,8 @@ int main() {
                    std::to_string(cpu_s * 1000.0) + " ms CPU)");
     }
 
-    // 7. Host-side verification of Vita SemaCondVar waiter/token accounting against a fake semaphore.
-    test_fake_sema_accounting();
+    // 7. Host-side verification of Vita WaitQueueCondVar (steal repro, races, slicing, stress).
+    test_wait_queue_cond_var();
 
     std::printf("cond_var: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
