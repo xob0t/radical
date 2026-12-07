@@ -2333,6 +2333,7 @@ void apply_settings() {
     if (!assets::is_open()) return;
     const assets::Settings& s = assets::settings();
     if (s.fixed_delta_time >= 0.0001) state.fixed_delta_time = float(s.fixed_delta_time);
+    state.fixed_step_delta_time = state.fixed_delta_time;
     state.maximum_delta_time = s.maximum_delta_time;
     state.time_scale = s.time_scale;
     state.vsync_count = s.vsync_count;
@@ -4349,7 +4350,6 @@ int run(const Options& options) {
     g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
-    double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
     const bool limited = options.frames > 0;
     int rc = 0;
@@ -4384,15 +4384,10 @@ int run(const Options& options) {
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);
 
-        // Unity's catch-up loop: fixed steps until fixed time reaches game time. deltaTime is
-        // already capped by maximumDeltaTime, which bounds the steps per frame. A step exactly at
-        // game time runs only while time moves: with timeScale 0 from the start (set in Awake)
-        // no step runs at time 0. fixedDeltaTime stays >= 0.0001 (its setter), so this ends.
-        auto step_due = [&] {
-            if (!(state.fixed_delta_time > 0)) return false;
-            if (next_fixed_time < state.time - 1e-9) return true;
-            return next_fixed_time <= state.time + 1e-9 && state.time_scale > 0;
-        };
+        // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current
+        // fixedDeltaTime, skips frames whose sampled timeScale is 0, bounds per-frame work with
+        // maximumDeltaTime across step changes, publishes fixedTime, and snapshots fixed_step_delta_time
+        // so Time.deltaTime, animation, and Physics2D share one delta for the entire step.
         // What comes before FixedUpdate in the tree (UniTask's LastEarlyUpdate, say) sees the frame's time.
         player_loop::enter_fixed_update();
         state.in_fixed_update = true;
@@ -4401,23 +4396,21 @@ int run(const Options& options) {
         static profile::Counter* const updates = profile::counter("player: Update and LateUpdate");
         static profile::Counter* const rendering = profile::counter("player: render");
         static profile::Counter* const audio_frame = profile::counter("player: audio frame end");
-        while (step_due()) {
-            state.fixed_time = next_fixed_time;
-            next_fixed_time += state.fixed_delta_time;
+        while (timing::step_fixed_time()) {
+            const float step_dt = state.fixed_step_delta_time;
             profile::Scope timed(fixed_updates);
             player_loop::begin_fixed_step();
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
-            anim::update_fixed(state.fixed_delta_time, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
+            anim::update_fixed(step_dt, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
-            physics2d::fixed_update(state.fixed_delta_time, state.fixed_time);
+            physics2d::fixed_update(step_dt, state.fixed_time);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             tick_coroutines(WaitKind::FixedUpdate, where);
             player_loop::end_fixed_step();
             steps++;
-            state.fixed_steps++;
         }
         state.in_fixed_update = false;
         player_loop::end_fixed_steps();
