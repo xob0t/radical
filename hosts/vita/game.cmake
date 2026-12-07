@@ -97,6 +97,11 @@ endif()
 target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
+if(RADICAL_VITA_LTO)
+  # Keep game_main.cpp (--wrap=abort) out of LTO and forward dn2cpp's FP/overflow flags to the LTO link step.
+  target_compile_options(radical_vita_game PRIVATE -fno-lto)
+  target_link_options(radical_vita_game PRIVATE -flto=auto ${RADICAL_DN2CPP_COMMON_FLAGS})
+endif()
 target_link_libraries(radical_vita_game PRIVATE
   radical_runtime
   -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group

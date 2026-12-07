@@ -24,6 +24,26 @@ if(VITA)
   # newlib hides POSIX and GNU declarations (fseeko, strnlen) under strict -std=c++17.
   add_compile_definitions(_GNU_SOURCE)
   enable_language(ASM)  # the icall thunks (runtime/scripting/stubs_arm.S)
+  # Explicit Thumb-2 for C/C++ (matches vitasdk's --with-mode=thumb default; ~40% smaller .text and
+  # faster than 32-bit ARM on Cortex-A9's 32 KiB L1 I-cache). Honor an explicit -marm override.
+  if(NOT CMAKE_C_FLAGS MATCHES "(^| )-marm( |$)" AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-marm( |$)")
+    add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-mthumb>)
+  endif()
+  # Link-time optimization across engine, dn2cpp runtime, and generated game TUs: shrinks .text, packed
+  # relocations, and static GC roots while speeding up scene loads and steady-state frame times.
+  option(RADICAL_VITA_LTO "enable link-time optimization (-flto=auto) for Vita builds" ON)
+  if(RADICAL_VITA_LTO)
+    find_program(_VITA_GCC_AR NAMES arm-vita-eabi-gcc-ar HINTS "${VITASDK}/bin")
+    find_program(_VITA_GCC_RANLIB NAMES arm-vita-eabi-gcc-ranlib HINTS "${VITASDK}/bin")
+    if(_VITA_GCC_AR AND _VITA_GCC_RANLIB)
+      set(CMAKE_AR "${_VITA_GCC_AR}" CACHE PATH "" FORCE)
+      set(CMAKE_RANLIB "${_VITA_GCC_RANLIB}" CACHE PATH "" FORCE)
+      add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-flto=auto>)
+    else()
+      message(WARNING "RADICAL_VITA_LTO=ON but arm-vita-eabi-gcc-ar/ranlib not found; disabling LTO")
+      set(RADICAL_VITA_LTO OFF CACHE BOOL "" FORCE)
+    endif()
+  endif()
   # A game's code from IL2CPP (hosts/vita/game.cmake) instead of the engine probes: the folder the recovered
   # pipeline's armv7 package stage wrote (tools/recovered/build.py --arch armv7; docs/vita-game.md).
   set(RADICAL_VITA_GAME "" CACHE PATH "a game package (cpp/, il2cpp_data/, game.txt) to build into a VPK")
@@ -70,6 +90,10 @@ elseif(VITA)
   # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
   target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/core/trophy_vita.cpp
                  runtime/scripting/stubs_arm.cpp runtime/scripting/stubs_arm.S)
+  if(RADICAL_VITA_LTO)
+    # stubs_arm.S branches directly to radical_arm_stub_called / radical_arm_icall_entered.
+    set_source_files_properties(runtime/scripting/stubs_arm.cpp PROPERTIES COMPILE_OPTIONS -fno-lto)
+  endif()
 elseif(RADICAL_LINUX_X64)
   # Linux x86-64: POSIX platform layer, PC trophy stub, and System V AMD64 icall thunks.
   target_sources(radical_runtime PRIVATE runtime/core/platform_posix.cpp runtime/core/trophy_win32.cpp

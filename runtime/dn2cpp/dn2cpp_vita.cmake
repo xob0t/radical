@@ -72,6 +72,10 @@ target_compile_definitions(dn2cpp_vita_gc PRIVATE
   RADICAL_MIN_THREAD_STACK=${_MIN_STACK}
 )
 target_compile_options(dn2cpp_vita_gc PRIVATE ${RADICAL_DN2CPP_FLAGS} -w)
+if(RADICAL_VITA_LTO)
+  # Boehm GC stack scanning and --wrap={sceKernelCreateThread,GC_register_my_thread} stay out of LTO.
+  target_compile_options(dn2cpp_vita_gc PRIVATE -fno-lto)
+endif()
 
 # ---- dn2cpp C++17 core runtime + PS Vita PAL + Radical il2cpp_api.h C ABI bridge ----
 file(GLOB _DN_CORE_SRCS "${_DN_CORE}/*.cpp")
