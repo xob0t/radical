@@ -484,6 +484,10 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::Material: {
             const auto* m = static_cast<const render::Material*>(o);
             h.add(sizeof(render::Material));
+            if (m->pass_cache_) {
+                h.add(sizeof(render::Material::PassCaches));
+                h.add(string_heap_bytes(m->pass_cache_->slot1_extra_kw));
+            }
             add_property_sheet_bytes(m->props, h);
             h.add(m->keywords.capacity() * sizeof(std::string));
             for (const auto& k : m->keywords) h.add(string_heap_bytes(k));
@@ -557,6 +561,7 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             h.add(sizeof(render::CanvasRenderer));
             if (const auto* d = r->data()) {
                 h.add(sizeof(render::CanvasRenderer::Data));
+                if (d->gpu_cache) h.add(sizeof(render::CanvasRenderer::Data::GpuCache));
                 h.add(d->materials.capacity() * sizeof(render::Material*));
                 h.add(d->pop_materials.capacity() * sizeof(render::Material*));
                 h.add(d->secondary_textures.capacity() * sizeof(render::CanvasRenderer::SecondaryTexture));
