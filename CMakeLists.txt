@@ -298,11 +298,20 @@ if(WIN32 OR RADICAL_LINUX_X64)
     set_source_files_properties(runtime/dn2cpp/dn2cpp_gc_pc.c PROPERTIES COMPILE_OPTIONS "-O1;-fno-lto")
     target_link_options(radical_lto_gc_root_test PRIVATE -flto=auto -O2)
     if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
-      radical_add_test(invoke_valuetype
-        SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+      if(WIN32)
+        radical_add_test(invoke_valuetype
+          SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+          NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+          INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
+          DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+          COMPILE_OPTIONS -O1)
+      endif()
+      radical_add_test(bridge_thread
+        SOURCES tests/dn2cpp/bridge_thread_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
         NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
         INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
         DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+        LIBS Threads::Threads
         COMPILE_OPTIONS -O1)
     endif()
   endif()

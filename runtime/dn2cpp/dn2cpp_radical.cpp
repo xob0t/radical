@@ -4,6 +4,7 @@
 #include "dn2cpp_radical.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,8 @@
 #endif
 #include <cwchar>
 #include <windows.h>
+#elif defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 // The GC's mode: Boehm's incremental mode (dn2cpp's generated code and runtime barrier every reference store into the
@@ -135,15 +138,27 @@ Il2CppDomain g_domain{"RadicalDn2Cpp"};
 const RadicalModuleRegistration* g_reg = nullptr;
 bool g_initialized = false;
 
+#if defined(__vita__)
+std::atomic<bool> g_main_thread_ready{false};
+uintptr_t g_main_stack_lo = 0;
+uintptr_t g_main_stack_size = 0;
+#endif
+
 }  // namespace
 
 struct Il2CppThread {
     bool attached = false;
     bool owns_gc_registration = false;
+    bool is_init_thread = false;
 
     void ensure_registered() {
 #if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_THREADS)
-        if (GC_is_init_called() && !GC_thread_is_registered()) {
+        // Cache only bridge-owned registrations. If an external owner registered this thread with
+        // Boehm GC, keep querying GC_thread_is_registered() so we re-register if that owner later
+        // unregisters while the OS thread continues running.
+        if (owns_gc_registration) return;
+        if (GC_is_init_called()) {
+            if (GC_thread_is_registered()) return;
             struct GC_stack_base sb;
             if (GC_get_stack_base(&sb) == GC_SUCCESS) {
                 if (GC_register_my_thread(&sb) == GC_SUCCESS) {
@@ -155,6 +170,15 @@ struct Il2CppThread {
     }
 
     void detach() {
+        if (is_init_thread) {
+            is_init_thread = false;
+#if defined(__vita__)
+            // Tie the Vita stack-range marker to the owning thread's lifetime (both explicit
+            // il2cpp_thread_detach and implicit thread-exit TLS teardown) so a later thread
+            // reusing this stack address cannot inherit the main-thread fast path.
+            g_main_thread_ready.store(false, std::memory_order_release);
+#endif
+        }
         if (attached || owns_gc_registration) {
             // Reset generated scalar thread_local [ThreadStatic] slots first so reattaching on the same
             // OS thread observes default(T) rather than stale values from the previous attachment.
@@ -180,6 +204,8 @@ struct Il2CppThread {
 
 namespace {
 
+thread_local Il2CppThread g_tls_thread{};
+
 std::vector<Il2CppAssembly*> g_assemblies;
 std::vector<Il2CppImage*> g_images;
 // Static Pass-1 classes live in one contiguous allocation and are indexed by sorted flat tables
@@ -198,6 +224,36 @@ std::vector<std::pair<const RadicalTypeDesc*, Il2CppType*>> g_static_td_to_type;
 std::unordered_map<const Dn2CppTypeInfo*, Il2CppClass*> g_dyn_ti_to_class;
 std::unordered_map<std::string_view, Il2CppClass*> g_dyn_name_to_class;
 std::unordered_map<const RadicalTypeDesc*, Il2CppType*> g_dyn_td_to_type;
+
+std::atomic<bool> g_tables_ready{false};
+
+inline bool is_main_thread() {
+#if defined(__vita__)
+    if (!g_main_thread_ready.load(std::memory_order_acquire)) return false;
+    if (g_main_stack_size != 0) {
+        char anchor;
+        return (reinterpret_cast<uintptr_t>(&anchor) - g_main_stack_lo) < g_main_stack_size;
+    }
+    return false;
+#else
+    return g_tls_thread.is_init_thread;
+#endif
+}
+
+// 256-entry main-thread direct-mapped cache for Dn2CppTypeInfo* -> Il2CppClass* (2 KiB on ARMv7, 4 KiB on x64).
+// Avoids g_meta_mu locking and the ~15-step binary search on hot il2cpp_object_get_class() calls.
+struct TiCacheEntry {
+    const Dn2CppTypeInfo* ti = nullptr;
+    Il2CppClass* klass = nullptr;
+};
+constexpr size_t kTiCacheSize = 256;
+constexpr size_t kTiCacheMask = kTiCacheSize - 1;
+TiCacheEntry g_main_ti_cache[kTiCacheSize];
+
+inline size_t ti_cache_slot(const Dn2CppTypeInfo* ti) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ti);
+    return ((p >> 4) ^ (p >> 12)) & kTiCacheMask;
+}
 
 template <typename K, typename V>
 V find_sorted(const std::vector<std::pair<K, V>>& table, const K& key) {
@@ -262,7 +318,10 @@ int64_t g_stop_limit_cap_ns = 2000000;  // cap default world-stop limit to 2 ms 
 #else
 int64_t g_stop_limit_cap_ns = 0;        // uncapped on PC (follow frame slice)
 #endif
-thread_local Il2CppThread g_tls_thread{};
+inline void ensure_current_thread_registered() {
+    if (is_main_thread()) return;
+    g_tls_thread.ensure_registered();
+}
 
 std::string utf16_to_utf8(const char16_t* s, int32_t len) {
     std::string out;
@@ -399,8 +458,25 @@ Il2CppClass* class_from_full_name(const std::string& raw_name) {
 
 Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
     if (!ti) return nullptr;
+    const bool on_main = is_main_thread();
+    if (g_tables_ready.load(std::memory_order_acquire)) {
+        if (on_main) {
+            const TiCacheEntry& e = g_main_ti_cache[ti_cache_slot(ti)];
+            if (e.ti == ti) return e.klass;
+        }
+        // g_static_ti_to_class is immutable once build_tables() finishes.
+        if (Il2CppClass* k = find_sorted(g_static_ti_to_class, ti)) {
+            if (on_main) g_main_ti_cache[ti_cache_slot(ti)] = {ti, k};
+            return k;
+        }
+    }
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
-    if (Il2CppClass* existing = lookup_class_by_ti(ti)) return existing;
+    if (Il2CppClass* existing = lookup_class_by_ti(ti)) {
+        if (on_main && g_tables_ready.load(std::memory_order_relaxed)) {
+            g_main_ti_cache[ti_cache_slot(ti)] = {ti, existing};
+        }
+        return existing;
+    }
     // Synthesize a lightweight wrapper for runtime-intrinsic Dn2CppTypeInfo (e.g. primitives/arrays).
     Il2CppClass* k = alloc_dyn_class();
     DynamicClassData* d = k->dyn;
@@ -456,6 +532,9 @@ Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
 
 Il2CppType* type_from_desc(const RadicalTypeDesc* td) {
     if (!td) return nullptr;
+    if (g_tables_ready.load(std::memory_order_acquire)) {
+        if (Il2CppType* existing = find_sorted(g_static_td_to_type, td)) return existing;
+    }
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
     if (Il2CppType* existing = lookup_type_by_td(td)) return existing;
     // Arrays and pointers have no type info of their own, only a name, and building the element
@@ -594,6 +673,8 @@ void build_tables() {
             k->enum_basetype = type_from_desc(cd->enum_basetype);
         }
     }
+    std::memset(g_main_ti_cache, 0, sizeof(g_main_ti_cache));
+    g_tables_ready.store(true, std::memory_order_release);
 }
 
 void ensure_fields(Il2CppClass* k) {
@@ -949,6 +1030,11 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
     if (domain_name && *domain_name) g_domain.name = domain_name;
     if (!g_initialized) {
         g_initialized = true;
+#if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_THREADS)
+        const bool gc_was_init = GC_is_init_called() != 0;
+#else
+        const bool gc_was_init = false;
+#endif
         dn2cpp_radical_bootstrap_generated();
         dn2cpp_gc_set_incremental_default(RADICAL_DN2CPP_GC_INCREMENTAL);
         // RADICAL_GC_INCREMENTAL=0/1 overrides the build's mode (the console's run settings take RADICAL_ names only).
@@ -958,6 +1044,33 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
         configure_gc();
         build_tables();
         g_tls_thread.attached = true;
+        g_tls_thread.ensure_registered();
+        // Only enable the main-thread GC-check bypass when this thread's GC registration belongs to
+        // this runtime (primordial GC_INIT thread or bridge-owned registration), never for a borrowed
+        // external registration.
+        const bool can_bypass_gc_check = !gc_was_init || g_tls_thread.owns_gc_registration;
+        if (can_bypass_gc_check) {
+#if defined(__vita__)
+            g_main_stack_lo = 0;
+            g_main_stack_size = 0;
+            SceKernelThreadInfo info{};
+            info.size = sizeof(info);
+            if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0 && info.stack && info.stackSize > 0) {
+                char anchor;
+                const uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(info.stack);
+                const uintptr_t sz = static_cast<uintptr_t>(info.stackSize);
+                if ((sp - lo) < sz) {
+                    g_main_stack_lo = lo;
+                    g_main_stack_size = sz;
+                    g_tls_thread.is_init_thread = true;
+                    g_main_thread_ready.store(true, std::memory_order_release);
+                }
+            }
+#else
+            g_tls_thread.is_init_thread = true;
+#endif
+        }
     }
     return 1;
 }
@@ -1448,7 +1561,7 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
     auto inv = reinterpret_cast<Dn2CppInvoker>(method->desc->invoker);
 
     try {
-        g_tls_thread.ensure_registered();
+        ensure_current_thread_registered();
         if (!inv) {
             if (exc) *exc = reinterpret_cast<Il2CppException*>(no_invoker_exception(method));
             return nullptr;
@@ -1456,7 +1569,18 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
         if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure) {
             method->klass->desc->cctor_ensure();
         }
-        uint32_t pc = method->desc->param_count;
+        const uint32_t pc = method->desc->param_count;
+        const Dn2CppTypeInfo* dti = method->klass ? method->klass->ti : nullptr;
+        const Dn2CppTypeInfo* ret_ti = method->desc->return_type ? method->desc->return_type->ti : nullptr;
+        // Fast path for zero-arg reference-type / static calls (Update, FixedUpdate, LateUpdate, MoveNext, etc.):
+        // skips zero-initializing stack_boxed[16] and value-type boxing/write-back setup.
+        if (pc == 0 && (!obj || !method->desc->is_instance || !dti || !(dti->flags & DN2CPP_TF_VALUETYPE))) {
+            Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
+            Dn2CppObject* res = inv(self, nullptr, ret_ti);
+            Dn2CppObject* volatile keep_self = self;
+            (void)keep_self;
+            return reinterpret_cast<Il2CppObject*>(res);
+        }
         // Root freshly boxed arguments in GC-scanned storage (stack for <= 16 args, GC heap otherwise)
         // so a collection triggered while boxing arg[k] cannot reclaim arg[0..k-1].
         Dn2CppObject* stack_boxed[16] = {};
@@ -1480,7 +1604,6 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
             }
         }
         Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
-        const Dn2CppTypeInfo* dti = method->klass ? method->klass->ti : nullptr;
         // Copy mutated bytes back to an unboxed value-type receiver even when the invoked method throws.
         struct UnboxedWriteBack {
             void* dst = nullptr;
@@ -1499,7 +1622,6 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
                 write_back.size = static_cast<size_t>(dti->instanceSize);
             }
         }
-        const Dn2CppTypeInfo* ret_ti = method->desc->return_type ? method->desc->return_type->ti : nullptr;
         Dn2CppObject* res = inv(self, boxed, ret_ti);
         // Keep `boxed` and the receiver live on stack across the entire call so the GC scans them until inv() returns.
         Dn2CppObject* const* volatile keep_boxed = boxed;
@@ -1517,16 +1639,59 @@ RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) {
     if (klass && klass->desc && klass->desc->cctor_ensure) klass->desc->cctor_ensure();
 }
 
+namespace {
+Il2CppString* string_from_utf8_fast(const char* str, size_t len) {
+    if (!str || len == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
+    constexpr size_t kStackCap = 256;
+    if (len <= kStackCap) {
+        char16_t buf[kStackCap];
+        const auto* p = reinterpret_cast<const uint8_t*>(str);
+        size_t i = 0;
+        size_t out = 0;
+        while (i < len) {
+            uint8_t c = p[i];
+            if (c < 0x80) {
+                buf[out++] = static_cast<char16_t>(c);
+                ++i;
+                continue;
+            }
+            uint32_t cp = 0;
+            if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+                cp = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+                i += 2;
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+                cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+                i += 3;
+            } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+                cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+                i += 4;
+            } else {
+                cp = 0xFFFD;
+                i += 1;
+            }
+            if (cp <= 0xFFFF) {
+                buf[out++] = static_cast<char16_t>(cp);
+            } else {
+                cp -= 0x10000;
+                buf[out++] = static_cast<char16_t>(0xD800 + (cp >> 10));
+                buf[out++] = static_cast<char16_t>(0xDC00 + (cp & 0x3FF));
+            }
+        }
+        return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(buf, static_cast<int32_t>(out)));
+    }
+    auto u16 = utf8_to_utf16(str, len);
+    return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
+}
+}  // namespace
+
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str) {
     if (!str || str[0] == '\0') return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
-    auto u16 = utf8_to_utf16(str, std::strlen(str));
-    return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
+    return string_from_utf8_fast(str, std::strlen(str));
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint32_t length) {
     if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
-    auto u16 = utf8_to_utf16(str, length);
-    return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
+    return string_from_utf8_fast(str, length);
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_utf16(const Il2CppChar* text, int32_t len) {
@@ -1769,7 +1934,7 @@ RADICAL_DN2CPP_EXPORT void il2cpp_field_get_value(Il2CppObject* obj, FieldInfo* 
 
 RADICAL_DN2CPP_EXPORT void il2cpp_field_static_get_value(FieldInfo* field, void* value) {
     if (!field || !field->desc || !field->desc->static_addr_fn || !value) return;
-    g_tls_thread.ensure_registered();
+    ensure_current_thread_registered();
     if (field->parent) il2cpp_runtime_class_init(field->parent);
     void* addr = field->desc->static_addr_fn();
     if (!addr) return;
@@ -1888,7 +2053,7 @@ RADICAL_DN2CPP_EXPORT int32_t radical_gc_set_rate(int32_t rate) {
 // when the lookup throws; an empty array when nothing matches.
 RADICAL_DN2CPP_EXPORT Il2CppArray* radical_custom_attrs_of_type(Il2CppClass* klass, Il2CppClass* attr_class) {
     if (!klass || !klass->ti || !attr_class || !attr_class->ti) return nullptr;
-    g_tls_thread.ensure_registered();
+    ensure_current_thread_registered();
     try {
         auto* type = reinterpret_cast<Dn2CppObject*>(dn2cpp_get_type_from_handle(klass->ti));
         return reinterpret_cast<Il2CppArray*>(
