@@ -3,15 +3,36 @@
 // std::condition_variable elsewhere), plus host-side tests of detail::WaitQueueCondVar against a
 // fake per-thread semaphore (including the steal-after-notify_all repro, timeout-vs-notify races,
 // shared-CV multi-predicate wakeups, multi-slice waits, and 8-thread stress).
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+static thread_local bool g_fail_alloc = false;
+static thread_local int g_alloc_count = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define COND_VAR_TEST_NOINLINE __attribute__((noinline))
+#else
+#define COND_VAR_TEST_NOINLINE
+#endif
+
+COND_VAR_TEST_NOINLINE void* operator new(std::size_t n) {
+    ++g_alloc_count;
+    if (g_fail_alloc) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+COND_VAR_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+COND_VAR_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 #ifdef _WIN32
 #include <windows.h>
@@ -59,6 +80,7 @@ double thread_cpu_seconds() {
 // Atomic-only test controls for FakeThreadSema (no shared mutable std::function, safe at -O2).
 struct FakeSemaHooks {
     std::atomic<int> creates{0};
+    std::atomic<int> releases{0};
 
     // Steal repro gate: delays one specific thread inside wait() before consuming its token.
     std::atomic<bool> gate_active{false};
@@ -111,14 +133,28 @@ FakeSemaHooks& fake_hooks() {
 // Host-side fake per-thread counting semaphore matching VitaThreadSema's contract.
 class FakeThreadSema {
 public:
-    FakeThreadSema() { fake_hooks().creates.fetch_add(1, std::memory_order_relaxed); }
+    FakeThreadSema() = default;
+    ~FakeThreadSema() { release(); }
 
     static FakeThreadSema& current() {
-        static thread_local FakeThreadSema tls;
-        return tls;
+        FakeThreadSema& s = slot();
+        if (!s.created_) {
+            s.created_ = true;
+            fake_hooks().creates.fetch_add(1, std::memory_order_relaxed);
+        }
+        return s;
     }
 
-    bool valid() const { return true; }
+    static void release_current() noexcept { slot().release(); }
+
+    void release() noexcept {
+        if (created_) {
+            created_ = false;
+            fake_hooks().releases.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool valid() const { return created_; }
 
     void signal() {
         // Hold mu_ across notify_one() so this FakeThreadSema cannot be destroyed by an exiting
@@ -189,9 +225,15 @@ public:
     }
 
 private:
+    static FakeThreadSema& slot() noexcept {
+        static thread_local FakeThreadSema tls;
+        return tls;
+    }
+
     std::mutex mu_;
     std::condition_variable cv_;
     int count_ = 0;
+    bool created_ = false;
 };
 
 void test_wait_queue_cond_var() {
@@ -499,6 +541,74 @@ void test_wait_queue_cond_var() {
                "WaitQueueCondVar: 8-thread stress preserves exact accounting (consumed=" +
                    std::to_string(consumed) + ", waiters=" + std::to_string(cv.waiters_for_test()) +
                    ", leaked_tokens=" + std::to_string(leaked_tokens.load()) + ")");
+    }
+
+    // J. OOM repro (>32 waiters): notify_all() splices the intrusive list with ZERO heap
+    // allocations, never throws std::bad_alloc, and wakes every single waiter.
+    {
+        fake_hooks().reset();
+        constexpr int kWaiters = 33;
+        FakeCondVar cv;
+        std::mutex mu;
+        bool go = false;
+        std::atomic<int> woken{0};
+        std::atomic<int> leaked_tokens{0};
+        std::array<std::thread, kWaiters> threads;
+        for (int i = 0; i < kWaiters; ++i) {
+            threads[i] = std::thread([&] {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return go; });
+                woken.fetch_add(1, std::memory_order_relaxed);
+                leaked_tokens.fetch_add(FakeThreadSema::current().count(), std::memory_order_relaxed);
+            });
+        }
+        while (cv.waiters_for_test() != kWaiters) std::this_thread::yield();
+
+        bool threw = false;
+        int allocs = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            go = true;
+            g_alloc_count = 0;
+            g_fail_alloc = true;
+            try {
+                cv.notify_all();
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            g_fail_alloc = false;
+            allocs = g_alloc_count;
+        }
+        for (auto& t : threads) t.join();
+        expect(!threw && allocs == 0 && woken.load() == kWaiters && cv.waiters_for_test() == 0 &&
+                   leaked_tokens.load() == 0,
+               "WaitQueueCondVar: notify_all with 33 waiters does 0 allocations under OOM (allocs=" +
+                   std::to_string(allocs) + ", woken=" + std::to_string(woken.load()) + ")");
+    }
+
+    // K. Explicit release_current() (NativeThread exit path): no-op if never waited, releases once
+    // if waited, idempotent with thread-exit destructor, and recreates cleanly on a later wait.
+    {
+        fake_hooks().reset();
+        std::atomic<bool> ok{false};
+        std::thread t([&] {
+            const int c0 = fake_hooks().creates.load(std::memory_order_relaxed);
+            const int r0 = fake_hooks().releases.load(std::memory_order_relaxed);
+            FakeThreadSema::release_current();  // never waited: must not allocate or release
+            const bool noop_ok = fake_hooks().creates.load(std::memory_order_relaxed) == c0 &&
+                                 fake_hooks().releases.load(std::memory_order_relaxed) == r0;
+            std::mutex mu;
+            FakeCondVar cv;
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait_for_ms(lk, 1);  // lazily creates 1 sema
+            const int c1 = fake_hooks().creates.load(std::memory_order_relaxed);
+            FakeThreadSema::release_current();  // explicit NativeThread-style release
+            FakeThreadSema::release_current();  // idempotent second call
+            const int r1 = fake_hooks().releases.load(std::memory_order_relaxed);
+            ok.store(noop_ok && (c1 - c0) == 1 && (r1 - r0) == 1, std::memory_order_release);
+        });
+        t.join();
+        expect(ok.load(), "WaitQueueCondVar: release_current() is a no-op if unwaited and idempotent after wait");
     }
 }
 
