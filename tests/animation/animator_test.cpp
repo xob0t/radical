@@ -50,10 +50,13 @@ bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps;
 int g_events = 0;
 std::string g_last_event;
 std::map<std::string, int> g_event_counts;
-void on_event(GameObject*, const anim::Event& e) {
+GameObject* g_log_target = nullptr;
+std::vector<std::string> g_event_log;
+void on_event(GameObject* go, const anim::Event& e) {
     g_events++;
     g_last_event = e.function;
     g_event_counts[e.function]++;
+    if (g_log_target && go == g_log_target) g_event_log.push_back(e.function);
 }
 
 uint32_t h(const char* s) { return anim::crc32(std::string(s)); }
@@ -1606,14 +1609,17 @@ int main() {
         en_to_dis.exit_time = 1.0f;
         s_en.transitions = {en_to_dis};
 
-        anim::State s_rev0 = state("RevNoOffset", 0);
-        s_rev0.speed = -1.0f;
-        s_rev0.cycle_offset = 0.0f;
+        anim::State s_off = state("FromOffset", 0);
+        s_off.speed = 0.0f;
+        anim::Transition off_to_dis = go_to(1, {when("JumpOffset")});
+        off_to_dis.offset = 0.25f;
+        s_off.transitions = {off_to_dis};
 
         anim::StateMachine sm;
-        sm.states = {s_def, s_dis, s_en, s_rev0};
+        sm.states = {s_def, s_dis, s_en, s_off};
         RuntimeAnimatorController* toggle_ctrl =
-            make_ctrl({fade}, {param("Enable", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            make_ctrl({fade}, {param("Enable", anim::kParamBool), param("JumpOffset", anim::kParamBool)}, {sm},
+                      {anim::Layer{}});
 
         GameObject* tr = make_go("toggle-root", nullptr);
         GameObject* tb = make_go("body", tr->transform());
@@ -1669,12 +1675,41 @@ int main() {
         step(4, 0.05f);
         expect(near(tsr->color.a, 1.0f), "toggle: re-entering Enable fades alpha back to 1.0");
 
-        // Play("RevNoOffset", 0, 1.0f) with speed = -1, cycleOffset = 0 plays backwards from 1.0 to 0.0.
-        anim::play(ta, int32_t(h("RevNoOffset")), 0, 1.0f, false);
-        step(2, 0.05f);  // clip_time = 0.5
-        expect(near(tsr->color.a, 0.5f), "reverse Play(1.0) with speed -1 and cycleOffset 0 rewinds to 0.5");
-        step(2, 0.05f);  // clip_time = 0.0
-        expect(near(tsr->color.a, 0.0f), "reverse Play(1.0) with speed -1 and cycleOffset 0 reaches 0.0");
+        // Reverse entry offsets (cycleOffset 1, speed -1): entering at normalized offset 0.25 via controller transition,
+        // Play and CrossFade all map to clip 1.0 - 0.25 = 0.75 (not clamped 1.25 -> 1.0).
+        anim::play(ta, int32_t(h("FromOffset")), 0, 0.0f, false);
+        step(1, 0.0f);
+        anim::set_bool(ta, int32_t(h("JumpOffset")), true);
+        step(1, 0.0f);
+        expect(current_state(ta) == h("Disable") && near(tsr->color.a, 0.75f),
+               "reverse offset: controller transition with offset 0.25 samples clip 0.75");
+        step(1, 0.05f);  // 0.25 -> 0.50 in state, 0.75 -> 0.50 in clip
+        expect(near(tsr->color.a, 0.5f), "reverse offset: stepping after transition offset advances backwards to 0.5");
+
+        anim::play(ta, int32_t(h("Disable")), 0, 0.25f, false);
+        step(1, 0.0f);
+        expect(near(tsr->color.a, 0.75f), "reverse offset: Play(Disable, 0, 0.25) samples clip 0.75");
+        step(1, 0.05f);
+        expect(near(tsr->color.a, 0.5f), "reverse offset: stepping after Play(0.25) advances backwards to 0.5");
+
+        // CrossFade (normalized offset 0.25) and CrossFadeInFixedTime (fixed offset 0.05 s = 0.25 of 0.2 s clip).
+        anim::set_bool(ta, int32_t(h("Enable")), false);
+        anim::play(ta, int32_t(h("Default")), 0, 0.0f, false);  // alpha = 0.0
+        step(1, 0.0f);
+        anim::cross_fade(ta, int32_t(h("Disable")), 1.0f, 0, 0.25f, 0.5f, false);
+        step(1, 0.0f);  // 50/50 blend between Default (0.0) and Disable at normalized offset 0.25 (clip 0.75) -> 0.375
+        expect(anim::is_in_transition(ta, 0) && near(tsr->color.a, 0.375f),
+               "reverse offset: CrossFade(Disable, normalized offset 0.25) samples clip 0.75");
+
+        anim::play(ta, int32_t(h("Default")), 0, 0.0f, false);  // alpha = 0.0
+        step(1, 0.0f);
+        anim::cross_fade(ta, int32_t(h("Disable")), 0.2f, 0, 0.05f, 0.5f, true);
+        step(1, 0.0f);  // 50/50 blend between Default (0.0) and Disable at fixed offset 0.05 s (clip 0.75) -> 0.375
+        expect(anim::is_in_transition(ta, 0) && near(tsr->color.a, 0.375f),
+               "reverse offset: CrossFadeInFixedTime(Disable, 0.05 s) samples clip 0.75");
+        step(2, 0.05f);  // blend completes (0.1 s remaining); Disable advanced 0.25 -> 0.75 (clip 0.25)
+        expect(!anim::is_in_transition(ta, 0) && current_state(ta) == h("Disable") && near(tsr->color.a, 0.25f),
+               "reverse offset: CrossFadeInFixedTime(Disable, 0.05 s) completes at clip 0.25");
 
         retire_object(ta);
         retire_object(tsr);
@@ -1683,6 +1718,246 @@ int main() {
         flush_graveyard();
         delete toggle_ctrl;
         delete fade;
+    }
+
+    // 19. Any State -> B with exitTime >= 1, a held bool, a nonzero blend and canTransitionToSelf: the already-active
+    //     Any State transition must not restart itself every frame once past the exit time.
+    for (int sub = 0; sub < 2; sub++) {
+        AnimationClip* ca = event_clip("AnyA", 1.0f, false, {});
+        AnimationClip* cb = event_clip("AnyB", 1.0f, false, {});
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 1)};
+        anim::Transition any = go_to(1, {when("Go")}, 0.4f);
+        any.has_exit_time = true;
+        any.exit_time = 1.0f;
+        any.fixed_duration = true;
+        any.can_transition_to_self = true;
+        sm.any_state = {any};
+        RuntimeAnimatorController* ctrl19 = make_ctrl({ca, cb}, {param("Go", anim::kParamBool)}, {sm}, {anim::Layer{}});
+        Animator* x = make_animator(sub == 0 ? "any-late" : "any-cross", ctrl19);
+        if (sub == 0) {
+            step(6, 0.2f);  // A at nt = 1.2 with Go false
+            anim::set_bool(x, int32_t(h("Go")), true);
+            step(1, 0.1f);  // starts blend at progress 0
+        } else {
+            anim::set_bool(x, int32_t(h("Go")), true);
+            step(4, 0.2f);  // A at 0.8
+            step(1, 0.3f);  // crosses 1.0 -> 1.1, rest = 1/3 -> elapsed 0.1 / 0.4 = 0.25
+        }
+        expect(anim::is_in_transition(x, 0) && next_state(x) == h("B"),
+               sub == 0 ? "any-state exitTime >= 1 (late bool): blend starts"
+                        : "any-state exitTime >= 1 (crossing): blend starts");
+        anim::TransitionInfo ti0{}, ti1{};
+        anim::transition_info(x, 0, &ti0);
+        step(1, 0.1f);  // must advance, not reset to 0
+        anim::transition_info(x, 0, &ti1);
+        expect(anim::is_in_transition(x, 0) && ti1.normalized_time > ti0.normalized_time + 0.1f,
+               sub == 0 ? "any-state exitTime >= 1 (late bool): blend advances without restarting"
+                        : "any-state exitTime >= 1 (crossing): blend advances without restarting");
+        step(4, 0.1f);  // blend finishes
+        expect(!anim::is_in_transition(x, 0) && current_state(x) == h("B"),
+               sub == 0 ? "any-state exitTime >= 1 (late bool): blend completes with bool held true"
+                        : "any-state exitTime >= 1 (crossing): blend completes with bool held true");
+        x->enabled = false;
+        anim::behaviour_enabled_changed(x);
+    }
+
+    // 20. Persistent exitTime >= 1 eligibility applies only to non-looping states; looping states keep single-crossing
+    //     semantics for e >= 1 (both e = 1.0 and e = 2.5).
+    for (int loop_clip = 0; loop_clip < 2; loop_clip++) {
+        for (float exit_t : {1.0f, 2.5f}) {
+            AnimationClip* clip20 = event_clip("Clip20", 1.0f, loop_clip != 0, {});
+            anim::StateMachine sm;
+            sm.states = {state("Src", 0), state("Dst", 0)};
+            anim::Transition t = go_to(1, {when("Go")});
+            t.has_exit_time = true;
+            t.exit_time = exit_t;
+            sm.states[0].transitions = {t};
+            RuntimeAnimatorController* ctrl20 =
+                make_ctrl({clip20}, {param("Go", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            Animator* late = make_animator("ex20-late", ctrl20);
+            Animator* on_time = make_animator("ex20-ontime", ctrl20);
+            anim::set_bool(on_time, int32_t(h("Go")), true);
+            // Step past exit_t (to 1.2 for e=1.0, 2.8 for e=2.5).
+            const int pre_steps = exit_t > 2.0f ? 14 : 6;
+            step(pre_steps, 0.2f);
+            expect(current_state(on_time) == h("Dst"),
+                   loop_clip ? (exit_t > 2.0f ? "looping e=2.5: fires when condition holds at crossing"
+                                              : "looping e=1.0: fires when condition holds at crossing")
+                             : (exit_t > 2.0f ? "non-looping e=2.5: fires when condition holds at crossing"
+                                              : "non-looping e=1.0: fires when condition holds at crossing"));
+            expect(current_state(late) == h("Src"), "late animator stays in Src while condition is false");
+            anim::set_bool(late, int32_t(h("Go")), true);
+            step(6, 0.2f);  // well past exit_t
+            if (loop_clip) {
+                expect(current_state(late) == h("Src"),
+                       exit_t > 2.0f ? "looping e=2.5: late condition after crossing does not fire"
+                                     : "looping e=1.0: late condition after crossing does not fire");
+            } else {
+                expect(current_state(late) == h("Dst"),
+                       exit_t > 2.0f ? "non-looping e=2.5: late condition past exit time fires"
+                                     : "non-looping e=1.0: late condition past exit time fires");
+            }
+            late->enabled = false;
+            on_time->enabled = false;
+            anim::behaviour_enabled_changed(late);
+            anim::behaviour_enabled_changed(on_time);
+        }
+    }
+
+    // 21. Negative speedMultiplier: state time advances by |authoredSpeed| * multiplier (signed by multiplier), clip
+    //     samples signed, exit crossings and within-frame start points follow motion direction, and blends progress.
+    {
+        auto ramp_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = h("body");
+            b.attribute = h("m_Color.a");
+            b.type_id = 212;
+            ramp_data->bindings.push_back(b);
+            add_streamed_curve(*ramp_data, {{0.0f, 0.0f}, {1.0f, 1.0f}}, true);
+        }
+        AnimationClip* ramp = make_clip("Ramp21", 1.0f, false, ramp_data);
+        anim::State s_fwd = state("Fwd", 0);
+        s_fwd.speed = 1.0f;
+        s_fwd.speed_param = h("Mult");
+        anim::Transition to_done_75 = go_to(1, {});
+        to_done_75.has_exit_time = true;
+        to_done_75.exit_time = 0.75f;
+        anim::Transition to_done_50 = go_to(1, {when("BackExit")}, 0.4f);
+        to_done_50.has_exit_time = true;
+        to_done_50.exit_time = 0.5f;
+        to_done_50.fixed_duration = false;
+        s_fwd.transitions = {to_done_75, to_done_50};
+
+        anim::StateMachine sm;
+        sm.states = {s_fwd, state("Done", 0)};
+        anim::Parameter mult_p = param("Mult", anim::kParamFloat);
+        mult_p.default_float = 1.0f;
+        RuntimeAnimatorController* ctrl21 =
+            make_ctrl({ramp}, {mult_p, param("BackExit", anim::kParamBool)}, {sm}, {anim::Layer{}});
+
+        GameObject* r21 = make_go("mult-root", nullptr);
+        GameObject* b21 = make_go("body", r21->transform());
+        auto* sr21 = new render::SpriteRenderer();
+        b21->add_component(sr21);
+        auto* a21 = new Animator();
+        a21->controller = ctrl21;
+        r21->add_component(a21);
+        a21->ensure_initialized();
+
+        step(3, 0.2f);  // nt = 0.6
+        anim::StateInfo si21{};
+        expect(anim::state_info(a21, 0, false, &si21) && near(si21.normalized_time, 0.6f) && near(sr21->color.a, 0.6f),
+               "speedMultiplier +1: advances state and pose to 0.6");
+        // Flip multiplier to -1 and step 0.2 -> state and pose move to 0.4; exit at 0.75 must NOT fire.
+        anim::set_float(a21, int32_t(h("Mult")), -1.0f);
+        step(1, 0.2f);
+        expect(current_state(a21) == h("Fwd") && !anim::is_in_transition(a21, 0),
+               "speedMultiplier -1: moving 0.6 -> 0.4 does not fire exit at 0.75");
+        expect(anim::state_info(a21, 0, false, &si21) && near(si21.normalized_time, 0.4f) && near(sr21->color.a, 0.4f),
+               "speedMultiplier -1: both state normalizedTime and pose move to 0.4");
+
+        // Backward exit crossing with within-frame start point and normalized-duration blend progression.
+        anim::set_float(a21, int32_t(h("Mult")), 1.0f);
+        step(1, 0.2f);  // back up to 0.6
+        anim::set_bool(a21, int32_t(h("BackExit")), true);
+        anim::set_float(a21, int32_t(h("Mult")), -1.0f);
+        step(1, 0.2f);  // 0.6 -> 0.4 crosses 0.5 halfway (rest = 0.5, |span|*rest/0.4 = 0.25)
+        anim::TransitionInfo ti21{};
+        expect(anim::is_in_transition(a21, 0) && anim::transition_info(a21, 0, &ti21) && near(ti21.normalized_time, 0.25f),
+               "speedMultiplier -1: backward crossing at 0.5 starts normalized blend at 0.25 within the frame");
+        step(1, 0.2f);  // progress -> 0.75
+        expect(anim::is_in_transition(a21, 0) && anim::transition_info(a21, 0, &ti21) && near(ti21.normalized_time, 0.75f),
+               "speedMultiplier -1: active normalized-duration blend keeps progressing while moving backwards");
+        step(1, 0.2f);  // progress >= 1.0 -> completes to Done
+        expect(!anim::is_in_transition(a21, 0) && current_state(a21) == h("Done"),
+               "speedMultiplier -1: active blend completes to destination");
+
+        retire_object(a21);
+        retire_object(sr21);
+        retire_object(b21);
+        retire_object(r21);
+        flush_graveyard();
+        delete ctrl21;
+        delete ramp;
+    }
+
+    // 22. Reverse AnimationEvents: fire in playback order, deduplicate step boundaries and clamped ends, and wrap
+    //     across looping boundaries.
+    {
+        auto join = [](const std::vector<std::string>& v) {
+            std::string s;
+            for (size_t i = 0; i < v.size(); i++) {
+                if (i) s += ',';
+                s += v[i];
+            }
+            return s;
+        };
+        AnimationClip* rev_once =
+            event_clip("RevOnce", 1.0f, false,
+                       {{0.0f, "E00"}, {0.25f, "E25"}, {0.3f, "E30"}, {0.5f, "E50"}, {0.7f, "E70"}, {0.75f, "E75"}});
+        AnimationClip* rev_loop = event_clip("RevLoop", 1.0f, true,
+                                             {{0.0f, "L00"}, {0.125f, "L125"}, {0.75f, "L75"}, {0.875f, "L875"}});
+        anim::State s_once = state("Once", 0);
+        s_once.speed = 1.0f;
+        s_once.speed_param = h("Mult");
+        anim::State s_loop = state("Loop", 1);
+        s_loop.speed = 1.0f;
+        s_loop.speed_param = h("Mult");
+        anim::StateMachine sm;
+        sm.states = {s_once, s_loop};
+        anim::Parameter mult_p = param("Mult", anim::kParamFloat);
+        mult_p.default_float = 1.0f;
+        RuntimeAnimatorController* ctrl22 = make_ctrl({rev_once, rev_loop}, {mult_p}, {sm}, {anim::Layer{}});
+        Animator* a22 = make_animator("rev-events", ctrl22);
+        g_log_target = a22->game_object;
+
+        // Single reverse step 0.8 -> 0.2 fires interior events (0.75, 0.7, 0.5, 0.3, 0.25) in descending playback order.
+        step(1, 0.8f);  // forward 0.0 -> 0.8
+        g_event_log.clear();
+        anim::set_float(a22, int32_t(h("Mult")), -1.0f);
+        step(1, 0.6f);  // reverse 0.8 -> 0.2
+        const std::string single = join(g_event_log);
+        expect(single == "E75,E70,E50,E30,E25",
+               "reverse events: 0.8 -> 0.2 fires events in descending playback order");
+
+        // Endpoint dedup across consecutive reverse steps on exact binary boundaries (0.75 -> 0.5 -> 0.25 -> -0.25 -> -0.5).
+        anim::play(a22, int32_t(h("Once")), 0, 0.75f, false);
+        step(1, 0.0f);  // consume fresh at 0.75 (fires E75 once)
+        g_event_log.clear();
+        step(1, 0.25f);  // 0.75 -> 0.5 (E75 must not double-fire; E70, E50 fire)
+        const std::string s1 = join(g_event_log);
+        g_event_log.clear();
+        step(1, 0.25f);  // 0.5 -> 0.25 (E50 must not double-fire; E30, E25 fire)
+        const std::string s2 = join(g_event_log);
+        g_event_log.clear();
+        step(1, 0.5f);  // 0.25 -> -0.25 (E25 must not double-fire; E00 fires)
+        const std::string s3 = join(g_event_log);
+        g_event_log.clear();
+        step(1, 0.25f);  // -0.25 -> -0.5 (clamped at 0: E00 must not double-fire)
+        const std::string s4 = join(g_event_log);
+        expect(s1 == "E70,E50" && s2 == "E30,E25" && s3 == "E00" && s4.empty(),
+               "reverse events: consecutive steps deduplicate boundaries (0.75, 0.5, 0.25) and clamped 0.0");
+
+        // Looping reverse wrap across 0.0 and exact wrap-boundary dedup at -1.0.
+        anim::play(a22, int32_t(h("Loop")), 0, 0.25f, false);
+        step(1, 0.0f);  // consume fresh at 0.25
+        g_event_log.clear();
+        step(1, 0.5f);  // 0.25 -> -0.25 across loop wrap 0.0 (crosses 0.125, 0.0, -0.125=0.875, -0.25=0.75)
+        const std::string l1 = join(g_event_log);
+        g_event_log.clear();
+        step(1, 0.75f);  // -0.25 -> -1.0 (L75 at -0.25 must not double-fire; crosses -0.875=0.125 and -1.0=0.0)
+        const std::string l2 = join(g_event_log);
+        g_event_log.clear();
+        step(1, 0.25f);  // -1.0 -> -1.25 (L00 at -1.0 must not double-fire; crosses -1.125=0.875 and -1.25=0.75)
+        const std::string l3 = join(g_event_log);
+        expect(l1 == "L125,L00,L875,L75" && l2 == "L125,L00" && l3 == "L875,L75",
+               "reverse events: looping wrap fires in playback order and deduplicates wrap boundaries");
+
+        g_log_target = nullptr;
+        a22->enabled = false;
+        anim::behaviour_enabled_changed(a22);
     }
 
     delete move;
