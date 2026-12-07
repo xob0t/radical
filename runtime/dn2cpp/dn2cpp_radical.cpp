@@ -64,8 +64,13 @@ struct Il2CppDomain {
 };
 
 struct Il2CppImage {
-    const RadicalAssemblyDesc* desc;
+    const RadicalAssemblyDesc* desc = nullptr;
     std::vector<Il2CppClass*> classes;
+    // Lazy open-addressed hash table over `classes`, keyed by (namespace, name), built on first
+    // il2cpp_class_from_name() query. `classes` is populated once in build_tables() during
+    // il2cpp_init() and never mutated afterwards.
+    mutable std::atomic<bool> class_index_ready{false};
+    mutable std::vector<Il2CppClass*> class_index;
 };
 
 struct Il2CppAssembly {
@@ -251,6 +256,12 @@ std::string g_data_dir;
 std::string g_config_dir;
 std::string g_config_exe;
 int64_t g_max_time_slice_ns = 3000000;
+bool g_stop_limit_pinned = false;  // true when RADICAL_GC_STOP_LIMIT_MS explicitly pins Boehm's stop limit
+#ifdef __vita__
+int64_t g_stop_limit_cap_ns = 2000000;  // cap default world-stop limit to 2 ms so pauses stay under 4 ms on Vita
+#else
+int64_t g_stop_limit_cap_ns = 0;        // uncapped on PC (follow frame slice)
+#endif
 thread_local Il2CppThread g_tls_thread{};
 
 std::string utf16_to_utf8(const char16_t* s, int32_t len) {
@@ -661,6 +672,60 @@ bool ti_is_subclass_of(const Dn2CppTypeInfo* sub, const Dn2CppTypeInfo* target, 
     return false;
 }
 
+inline const char* class_namespace_cstr(const Il2CppClass* k) {
+    return k->desc ? (k->desc->namespaze ? k->desc->namespaze : "") : (k->dyn ? k->dyn->ns.c_str() : "");
+}
+
+inline const char* class_name_cstr(const Il2CppClass* k) {
+    return (k->desc && k->desc->name) ? k->desc->name : (k->dyn ? k->dyn->name.c_str() : "");
+}
+
+// FNV-1a 64-bit hash over (ns, separator, name).
+uint64_t hash_ns_name(const char* ns, const char* name) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(ns); *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xffu;
+    h *= 1099511628211ULL;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void ensure_class_index(const Il2CppImage* image) {
+    if (image->class_index_ready.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    if (image->class_index_ready.load(std::memory_order_relaxed)) return;
+    const size_t n = image->classes.size();
+    if (n > 0) {
+        size_t cap = 8;
+        while (cap < n * 2) cap <<= 1;
+        image->class_index.assign(cap, nullptr);
+        const size_t mask = cap - 1;
+        for (Il2CppClass* k : image->classes) {
+            if (!k) continue;
+            const char* kns = class_namespace_cstr(k);
+            const char* knm = class_name_cstr(k);
+            size_t slot = static_cast<size_t>(hash_ns_name(kns, knm)) & mask;
+            bool dup = false;
+            while (Il2CppClass* cur = image->class_index[slot]) {
+                if (std::strcmp(class_namespace_cstr(cur), kns) == 0 &&
+                    std::strcmp(class_name_cstr(cur), knm) == 0) {
+                    dup = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (!dup) image->class_index[slot] = k;
+        }
+    }
+    image->class_index_ready.store(true, std::memory_order_release);
+}
+
 }  // namespace
 
 extern "C" {
@@ -770,16 +835,90 @@ void GC_CALLBACK gc_stops_event(GC_EventType ev) {
 }
 #endif
 
+#ifdef DN2CPP_USE_BOEHM_GC
+void apply_gc_stop_limit_ns(int64_t ns) {
+    if (ns < 200000) ns = 200000;  // 0.2 ms floor so every stop makes forward progress
+    struct GC_timeval_s tv;
+    tv.tv_ms = static_cast<unsigned long>(ns / 1000000);
+    tv.tv_nsec = static_cast<unsigned long>(ns % 1000000);
+    GC_set_time_limit_tv(tv);
+}
+
+bool parse_positive_double(const char* s, double min_v, double max_v, double* out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end || !(v >= min_v) || v > max_v) return false;
+    *out = v;
+    return true;
+}
+
+bool parse_int_range(const char* s, int min_v, int max_v, int* out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end || v < min_v || v > max_v) return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+#endif
+
 // After the runtime's init, which chose the GC's mode (RADICAL_DN2CPP_GC_INCREMENTAL, or DN2CPP_GC_INCREMENTAL).
 void configure_gc() {
 #ifdef DN2CPP_USE_BOEHM_GC
     const bool incremental = GC_is_incremental_mode() != 0;
     if (incremental) {
+        // On PS Vita, default Boehm MAX_PRIOR_ATTEMPTS=1 sends every non-full collection's second stop to
+        // GC_never_stop_func (10-18 ms unbounded stops), GC_rate=10 causes ~1.5-2.5 ms collect_a_little steps,
+        // and a 2 ms stop cap keeps timed world stops under 4 ms. On faster PC CPUs, keep upstream defaults
+        // (attempts=1, rate=10, frame_slice cap) so PC does not incur extra stop/rescan cycles, while still
+        // allowing all knobs to be overridden by environment variables on every platform.
+#ifdef __vita__
+        int attempts = 5;
+        int rate = 4;
+        const int64_t platform_stop_cap_ns = 2000000;
+#else
+        int attempts = 1;
+        int rate = 10;
+        const int64_t platform_stop_cap_ns = 0;  // use frame slice
+#endif
+        parse_int_range(std::getenv("RADICAL_GC_MAX_PRIOR_ATTEMPTS"), 1, 64, &attempts);
+        GC_set_max_prior_attempts(attempts);
+
+        parse_int_range(std::getenv("RADICAL_GC_RATE"), 1, 100, &rate);
+        GC_set_rate(rate);
+
+        // Frame slice (gc::frame_slice) defaults to the build's time slice (typically 3 ms). World-stop timeout
+        // defaults to min(frame_slice, platform_stop_cap_ns) when capped (2 ms on Vita, frame_slice on PC).
+        const int default_slice_ms = RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3;
         const char* lim = std::getenv("DN2CPP_GC_TIME_LIMIT_MS");
-        if (!lim || !*lim) GC_set_time_limit(RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3);
-        g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
+        if (lim && *lim) {
+            g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
+            g_stop_limit_cap_ns = 0;
+        } else {
+            g_max_time_slice_ns = static_cast<int64_t>(default_slice_ms) * 1000000;
+            g_stop_limit_cap_ns = platform_stop_cap_ns;
+            const int64_t stop_ns = (g_stop_limit_cap_ns > 0 && g_max_time_slice_ns > g_stop_limit_cap_ns)
+                                        ? g_stop_limit_cap_ns
+                                        : g_max_time_slice_ns;
+            apply_gc_stop_limit_ns(stop_ns);
+        }
+
+        double stop_ms = 0;
+        if (parse_positive_double(std::getenv("RADICAL_GC_STOP_LIMIT_MS"), 0.2, 100.0, &stop_ms)) {
+            g_stop_limit_pinned = true;
+            apply_gc_stop_limit_ns(static_cast<int64_t>(stop_ms * 1000000.0 + 0.5));
+        }
+
+        const struct GC_timeval_s tv = GC_get_time_limit_tv();
+        const double actual_stop_ms = double(tv.tv_ms) + double(tv.tv_nsec) / 1e6;
+        dn2cpp_diag_printf("dn2cpp: GC incremental (stop limit %.2f ms, frame slice %.1f ms, max prior attempts %d, "
+                           "rate %d)",
+                           actual_stop_ms, double(g_max_time_slice_ns) / 1e6, GC_get_max_prior_attempts(),
+                           GC_get_rate());
+    } else {
+        dn2cpp_diag_printf("dn2cpp: GC stops the world for each mark");
     }
-    dn2cpp_diag_printf("dn2cpp: GC %s", incremental ? "incremental" : "stops the world for each mark");
 #if defined(_WIN32)
     if (const char* e = std::getenv("RADICAL_GC_PROFILE"); e && *e && std::strcmp(e, "0") != 0) {
         g_gc_stops_chained = GC_get_on_collection_event();
@@ -998,11 +1137,18 @@ RADICAL_DN2CPP_EXPORT const Il2CppClass* il2cpp_image_get_class(const Il2CppImag
 
 RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_name(const Il2CppImage* image, const char* ns, const char* name) {
     if (!image || !name) return nullptr;
+    ensure_class_index(image);
+    const size_t cap = image->class_index.size();
+    if (cap == 0) return nullptr;
     const char* want_ns = ns ? ns : "";
-    for (Il2CppClass* k : image->classes) {
-        const char* kns = k->desc ? (k->desc->namespaze ? k->desc->namespaze : "") : (k->dyn ? k->dyn->ns.c_str() : "");
-        const char* knm = (k->desc && k->desc->name) ? k->desc->name : (k->dyn ? k->dyn->name.c_str() : "");
-        if (std::strcmp(kns, want_ns) == 0 && std::strcmp(knm, name) == 0) return k;
+    const size_t mask = cap - 1;
+    size_t slot = static_cast<size_t>(hash_ns_name(want_ns, name)) & mask;
+    while (Il2CppClass* k = image->class_index[slot]) {
+        if (std::strcmp(class_namespace_cstr(k), want_ns) == 0 &&
+            std::strcmp(class_name_cstr(k), name) == 0) {
+            return k;
+        }
+        slot = (slot + 1) & mask;
     }
     return nullptr;
 }
@@ -1364,19 +1510,19 @@ RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) {
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str) {
-    if (!str) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!str || str[0] == '\0') return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     auto u16 = utf8_to_utf16(str, std::strlen(str));
     return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint32_t length) {
-    if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     auto u16 = utf8_to_utf16(str, length);
     return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
 }
 
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_utf16(const Il2CppChar* text, int32_t len) {
-    if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
     return reinterpret_cast<Il2CppString*>(
         dn2cpp_string_from_chars(reinterpret_cast<const char16_t*>(text), len));
 }
@@ -1673,9 +1819,11 @@ RADICAL_DN2CPP_EXPORT void il2cpp_gc_start_incremental_collection() {
 RADICAL_DN2CPP_EXPORT void il2cpp_gc_set_max_time_slice_ns(int64_t ns) {
     g_max_time_slice_ns = ns;
 #ifdef DN2CPP_USE_BOEHM_GC
-    long ms = static_cast<long>(ns / 1000000);
-    if (ms < 1) ms = 1;
-    GC_set_time_limit(static_cast<unsigned long>(ms));
+    if (!g_stop_limit_pinned) {
+        int64_t stop_ns = ns;
+        if (g_stop_limit_cap_ns > 0 && stop_ns > g_stop_limit_cap_ns) stop_ns = g_stop_limit_cap_ns;
+        apply_gc_stop_limit_ns(stop_ns);
+    }
 #endif
 }
 
@@ -1714,6 +1862,17 @@ RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 
 RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_max_time_slice_ns() { return g_max_time_slice_ns; }
 RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() { return false; }
+
+RADICAL_DN2CPP_EXPORT int32_t radical_gc_set_rate(int32_t rate) {
+#ifdef DN2CPP_USE_BOEHM_GC
+    const int prev = GC_get_rate();
+    if (rate > 0) GC_set_rate(rate);
+    return prev;
+#else
+    (void)rate;
+    return 0;
+#endif
+}
 
 // The attributes `klass` itself declares (not inherited) that are `attr_class` or derive from it, over dn2cpp's
 // reflection rows (Dn2CppTypeReflection::customAttrs). dn2cpp checks and constructs only the matching rows, so an

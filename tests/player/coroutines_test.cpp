@@ -25,6 +25,7 @@
 
 #include "assets/assets.h"
 #include "core/object.h"
+#include "test_env.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -889,9 +890,9 @@ void install_fake_runtime() {
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_FIXED_DT", "1");
-    _putenv_s("RADICAL_AUDIO", "null");
-    _putenv_s("RADICAL_WINDOW", "hidden");
+    radical::test::set_env("RADICAL_FIXED_DT", "1");
+    radical::test::set_env("RADICAL_AUDIO", "null");
+    radical::test::set_env("RADICAL_WINDOW", "hidden");
 
     install_fake_runtime();
 

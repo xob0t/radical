@@ -95,9 +95,16 @@ public:
 enum class BufferKind : uint8_t { Vertex, Index };
 
 // How the CPU writes a buffer.
-//   Dynamic: rewritten often. update_buffer replaces the whole contents; write_buffer streams
-//            into it: offset 0 starts the buffer over, and any other offset appends after what
-//            was written since then. Either way draws submitted earlier keep what they read.
+//   Dynamic: rewritten often.
+//            - update_buffer replaces the whole contents for draws in the current frame only:
+//              a backend (sceGxm) may copy into a per-frame transient ring that is recycled
+//              after present(), so buffers drawn on later frames without being updated each
+//              frame must use write_buffer instead.
+//            - write_buffer writes persistent buffer memory valid across frames until the next
+//              write: offset 0 starts the buffer over (getting fresh backing memory if draws in
+//              flight still read the old contents), and any other offset appends after what was
+//              written since then.
+//            Either way draws submitted earlier keep what they read.
 //   Static:  written in parts, rarely, with write_buffer. A range written must not be read by
 //            any draw the GPU hasn't finished: the caller waits for a fence (insert_fence /
 //            fence_done) inserted after the last draw that read it. So a backend whose GPU reads
@@ -253,11 +260,12 @@ public:
     // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
     virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
-    // Dynamic buffers: replaces the contents with size bytes. False if nothing was written (the
-    // buffer's contents are then unchanged).
+    // Dynamic buffers: replaces the contents with size bytes for the current frame (see
+    // BufferUsage::Dynamic; use write_buffer(b, 0, ...) when contents must survive across
+    // frames without re-uploading). False if nothing was written (contents are then unchanged).
     virtual bool update_buffer(Buffer* b, const void* data, size_t size) = 0;
-    // Writes size bytes at offset (see BufferUsage for the rules of each kind). False if nothing
-    // was written (the range's contents are then unchanged).
+    // Writes size bytes at offset into persistent buffer memory (see BufferUsage for the rules
+    // of each kind). False if nothing was written (the range's contents are then unchanged).
     virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
     // GPU fences. insert_fence marks the point after every command submitted so far and returns
     // its number (increasing, never 0); fence_done(n) is true once the GPU has finished
@@ -354,6 +362,8 @@ public:
         uint32_t copies = 0;
     };
     virtual bool gpu_profiling() const { return false; }
+    // True when stage_ms[] measures submitting-thread CPU time rather than hardware GPU timestamps (e.g. sceGxm).
+    virtual bool gpu_timings_are_cpu_submit() const { return false; }
     virtual void gpu_frame_begin(int /*frame*/) {}
     virtual void gpu_stage_begin(GpuStage /*stage*/) {}
     virtual void gpu_stage_end(GpuStage /*stage*/) {}

@@ -3750,6 +3750,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         std::vector<int32_t> to_unload;
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
+        if (!to_unload.empty()) gc::collect_at_transition("LoadScene(Single)");
     }
     assets::LoadedScene loaded;
     if (!fill(loaded)) {

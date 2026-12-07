@@ -94,6 +94,95 @@ int main() {
         expect(counter_advance(b64, uint64_t(5)) == 0 && b64 == 10, "64 bits: a low sample counts nothing");
     }
 
+    // 5. Scene-transition sweep cooldown and incremental drain.
+    {
+        expect(should_sweep_at_transition(false, 0, 0, 0, 0), "transition: first sweep always runs");
+        expect(!should_sweep_at_transition(true, 101, 100, 10 * 1024 * 1024, 10 * 1024 * 1024),
+               "transition: back-to-back UnloadUnusedAssets + LoadScene does not double-sweep");
+        expect(should_sweep_at_transition(true, 130, 100, 10 * 1024 * 1024, 10 * 1024 * 1024),
+               "transition: sweeps again once min_frames have elapsed");
+        expect(should_sweep_at_transition(true, 101, 100, 11 * 1024 * 1024, 10 * 1024 * 1024),
+               "transition: sweeps again when used bytes grew by >= 1 MiB");
+    }
+    {
+        Fake f;
+        f.disabled = true;
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            [&] {
+                f.steps++;
+                return true;
+            });
+        expect(r.disabled && !r.started && !r.finished && starts == 0 && f.steps == 0,
+               "transition sweep: GC disabled does nothing");
+    }
+    {
+        Fake f;
+        f.progress = 4;  // already in progress
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            [&] {
+                f.steps++;
+                f.t += f.step_s;
+                if (f.progress > 0) f.progress--;
+                return f.progress > 0;
+            });
+        expect(!r.disabled && !r.started && r.finished && starts == 0 && r.steps == 4,
+               "transition sweep: drains in-progress collection without starting a second one");
+    }
+    {
+        Fake f;
+        f.progress = 0;  // idle until start() kicks off a collection
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.25, [&] { return f.t; }, [&] { return f.disabled; },
+            [&] {
+                starts++;
+                f.progress = 5;
+            },
+            [&] {
+                f.steps++;
+                f.t += f.step_s;
+                if (f.progress > 0) f.progress--;
+                return f.progress > 0;
+            });
+        expect(!r.disabled && r.started && r.finished && starts == 1 && r.steps == 6,
+               "transition sweep: starts one incremental collection and drains it to completion");
+    }
+    {
+        // High step count (e.g. draining GC_deficit after an abandoned stop) must not abort early when under max_seconds.
+        Fake f;
+        f.progress = 6000;
+        f.step_s = 0.00001;  // 6000 * 10 us = 60 ms < 250 ms
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.25, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            [&] {
+                f.steps++;
+                f.t += f.step_s;
+                if (f.progress > 0) f.progress--;
+                return f.progress > 0;
+            });
+        expect(!r.disabled && !r.started && r.finished && r.steps == 6000,
+               "transition sweep: capped by time, not step count");
+    }
+    {
+        Fake f;
+        f.progress = 1000;
+        f.step_s = 0.01;
+        int starts = 0;
+        const TransitionSweep r = run_transition_sweep(
+            0.05, [&] { return f.t; }, [&] { return f.disabled; }, [&] { starts++; },
+            [&] {
+                f.steps++;
+                f.t += f.step_s;
+                return true;
+            });
+        expect(!r.finished && !r.disabled && r.steps == 5, "transition sweep: respects max_seconds cap");
+    }
+
     std::printf("gc_rules: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

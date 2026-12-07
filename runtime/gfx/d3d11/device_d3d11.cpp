@@ -750,7 +750,7 @@ bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
 
 bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size || offset >= b->size || size > b->size - offset) return false;
+    if (!db || !db->buf || !data || !size || offset >= b->size || size > b->size - offset) return false;
     // A dynamic buffer streamed from offset 0 gets a fresh copy (earlier draws keep theirs).
     D3D11_MAP mode = b->usage == BufferUsage::Dynamic && offset == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
     D3D11_MAPPED_SUBRESOURCE m;

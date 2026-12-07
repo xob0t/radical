@@ -98,6 +98,25 @@ size_t AssetDatabase::discover_shared() {
     return order_.size();
 }
 
+void AssetDatabase::release_object_table(SerializedFile* f) {
+    if (!f) return;
+    const auto& objs = f->objects();
+    if (!objs.empty()) {
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(objs.data());
+        const uintptr_t end = reinterpret_cast<uintptr_t>(objs.data() + objs.size());
+        for (auto it = cache_.begin(); it != cache_.end();) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
+            if (p >= begin && p < end) {
+                if (it->second.ptr) it->second.del(it->second.ptr);
+                it = cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    f->release_object_table();
+}
+
 SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (!from) return nullptr;
     if (file_id == 0) return from;

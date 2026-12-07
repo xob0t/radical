@@ -1,6 +1,10 @@
 // See language.h.
 #include "core/language.h"
 
+#include <cctype>
+#include <cstring>
+#include <string>
+
 namespace radical::language {
 
 SystemLanguage from_windows_langid(uint16_t langid) {
@@ -78,6 +82,54 @@ SystemLanguage from_vita_lang(int32_t lang) {
     };
     if (lang < 0 || lang >= int32_t(sizeof table / sizeof table[0])) return Unknown;
     return table[lang];
+}
+
+SystemLanguage from_posix_locale(const char* locale) {
+    if (!locale || !*locale) return Unknown;
+    // Strip encoding (".UTF-8") and modifier ("@euro").
+    std::string s(locale);
+    const size_t cut = s.find_first_of(".@");
+    if (cut != std::string::npos) s.resize(cut);
+    if (s.empty()) return Unknown;
+    if (s == "C" || s == "POSIX") return English;
+
+    std::string lang = s;
+    std::string region;
+    const size_t sep = s.find_first_of("_-");
+    if (sep != std::string::npos) {
+        lang = s.substr(0, sep);
+        region = s.substr(sep + 1);
+    }
+    for (char& c : lang) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : region) c = char(std::tolower(static_cast<unsigned char>(c)));
+
+    if (lang == "zh") {
+        if (region.rfind("tw", 0) == 0 || region.rfind("hk", 0) == 0 || region.rfind("mo", 0) == 0 ||
+            region.rfind("hant", 0) == 0) {
+            return ChineseTraditional;
+        }
+        return ChineseSimplified;
+    }
+    struct Entry {
+        const char* code;
+        SystemLanguage lang;
+    };
+    static const Entry kTable[] = {
+        {"af", Afrikaans},   {"ar", Arabic},     {"eu", Basque},     {"be", Belarusian}, {"bg", Bulgarian},
+        {"ca", Catalan},     {"cs", Czech},      {"da", Danish},     {"nl", Dutch},      {"en", English},
+        {"et", Estonian},    {"fo", Faroese},    {"fi", Finnish},    {"fr", French},     {"de", German},
+        {"el", Greek},       {"he", Hebrew},     {"iw", Hebrew},     {"hu", Hungarian},  {"is", Icelandic},
+        {"id", Indonesian},  {"in", Indonesian}, {"it", Italian},    {"ja", Japanese},   {"ko", Korean},
+        {"lv", Latvian},     {"lt", Lithuanian}, {"no", Norwegian},  {"nb", Norwegian},  {"nn", Norwegian},
+        {"pl", Polish},      {"pt", Portuguese}, {"ro", Romanian},   {"ru", Russian},    {"sh", SerboCroatian},
+        {"hr", SerboCroatian}, {"sr", SerboCroatian}, {"bs", SerboCroatian}, {"sk", Slovak}, {"sl", Slovenian},
+        {"es", Spanish},     {"sv", Swedish},    {"th", Thai},       {"tr", Turkish},    {"uk", Ukrainian},
+        {"vi", Vietnamese},  {"hi", Hindi},
+    };
+    for (const Entry& e : kTable) {
+        if (lang == e.code) return e.lang;
+    }
+    return Unknown;
 }
 
 }  // namespace radical::language
