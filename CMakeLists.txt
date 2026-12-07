@@ -28,10 +28,16 @@ if(VITA)
   # faster than 32-bit ARM on Cortex-A9's 32 KiB L1 I-cache). Honor an explicit -marm override.
   if(NOT CMAKE_C_FLAGS MATCHES "(^| )-marm( |$)" AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-marm( |$)")
     add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-mthumb>)
+    set(_VITA_ISA_MODE "thumb")
+  else()
+    set(_VITA_ISA_MODE "arm")
   endif()
-  # Link-time optimization across engine, dn2cpp runtime, and generated game TUs: shrinks .text, packed
-  # relocations, and static GC roots while speeding up scene loads and steady-state frame times.
-  option(RADICAL_VITA_LTO "enable link-time optimization (-flto=auto) for Vita builds" ON)
+  # Engine-only link-time optimization across Radical's C/C++ engine libraries. Generated game code
+  # and the dn2cpp runtime stay out of LTO (-fno-lto in runtime/dn2cpp/dn2cpp_vita.cmake) so GCC
+  # whole-program ipa.cc analysis cannot drop stores to write-only DN2CPP_GC_STATIC_ROOT globals
+  # that only Boehm GC scans via __start_dn2cpp_roots..__stop_dn2cpp_roots, and so dn2cpp's -O2 /
+  # -fwrapv / -fno-strict-aliasing flags never mix into the engine's LTO link.
+  option(RADICAL_VITA_LTO "enable engine-only link-time optimization (-flto=auto) for Vita builds" ON)
   if(RADICAL_VITA_LTO)
     find_program(_VITA_GCC_AR NAMES arm-vita-eabi-gcc-ar HINTS "${VITASDK}/bin")
     find_program(_VITA_GCC_RANLIB NAMES arm-vita-eabi-gcc-ranlib HINTS "${VITASDK}/bin")
@@ -44,6 +50,7 @@ if(VITA)
       set(RADICAL_VITA_LTO OFF CACHE BOOL "" FORCE)
     endif()
   endif()
+  message(STATUS "Radical Vita codegen: isa=${_VITA_ISA_MODE}, LTO=${RADICAL_VITA_LTO} (engine-only; dn2cpp/generated code uses -fno-lto)")
   # A game's code from IL2CPP (hosts/vita/game.cmake) instead of the engine probes: the folder the recovered
   # pipeline's armv7 package stage wrote (tools/recovered/build.py --arch armv7; docs/vita-game.md).
   set(RADICAL_VITA_GAME "" CACHE PATH "a game package (cpp/, il2cpp_data/, game.txt) to build into a VPK")
@@ -273,6 +280,23 @@ if(WIN32 OR RADICAL_LINUX_X64)
       INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
       DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
       COMPILE_OPTIONS -O1)
+    # Forced-GC root survival test under engine-only LTO: the driver compiles and links with -flto=auto
+    # while the TU holding write-only collector-scanned static roots (and Boehm GC) compiles with
+    # -fno-lto, mirroring Radical's Vita eboot LTO split.
+    set(_lto_gc_defines GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL)
+    if(NOT WIN32)
+      list(APPEND _lto_gc_defines GC_DONT_REGISTER_MAIN_STATIC_DATA)
+    endif()
+    radical_add_test(lto_gc_root
+      SOURCES tests/dn2cpp/lto_gc_root_test.cpp tests/dn2cpp/lto_gc_root_static.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+      INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
+      DEFINES ${_lto_gc_defines}
+      LIBS Threads::Threads)
+    set_source_files_properties(tests/dn2cpp/lto_gc_root_test.cpp PROPERTIES COMPILE_OPTIONS "-O2;-flto=auto")
+    set_source_files_properties(tests/dn2cpp/lto_gc_root_static.cpp PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
+    set_source_files_properties(runtime/dn2cpp/dn2cpp_gc_pc.c PROPERTIES COMPILE_OPTIONS "-O1;-fno-lto")
+    target_link_options(radical_lto_gc_root_test PRIVATE -flto=auto -O2)
     if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
       radical_add_test(invoke_valuetype
         SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c

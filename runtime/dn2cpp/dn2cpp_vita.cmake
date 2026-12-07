@@ -94,6 +94,12 @@ target_include_directories(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_INCLUDES}
 target_compile_definitions(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_DEFINES})
 target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES})
 target_compile_options(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_FLAGS} -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function)
+if(RADICAL_VITA_LTO)
+  # Keep the dn2cpp runtime out of LTO so GCC whole-program ipa.cc analysis cannot drop stores to
+  # write-only DN2CPP_GC_STATIC_ROOT globals that only Boehm GC scans via dn2cpp_roots, and so
+  # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags stay separate from the engine's LTO link.
+  target_compile_options(dn2cpp_vita_runtime PRIVATE -fno-lto)
+endif()
 set_target_properties(dn2cpp_vita_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
 
 function(radical_dn2cpp_generated target dir)
@@ -109,6 +115,12 @@ function(radical_dn2cpp_generated target dir)
   # Function symbols in .symtab and DWARF for the engine and dn2cpp runtime remain intact.
   target_compile_options(${target} PRIVATE ${RADICAL_DN2CPP_COMMON_FLAGS} -g0
     -Wno-invalid-offsetof -Wno-unused-variable -Wno-unused-but-set-variable)
+  if(RADICAL_VITA_LTO)
+    # Keep generated game TUs out of LTO: managed statics placed in dn2cpp_roots are ordinary stores
+    # scanned only via linker bounds by Boehm GC, which whole-program LTO can treat as write-only
+    # and eliminate. This also preserves dn2cpp's exact FP/overflow/aliasing flags.
+    target_compile_options(${target} PRIVATE -fno-lto)
+  endif()
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
   if(EXISTS "${dir}/generated.h")
     target_precompile_headers(${target} PRIVATE "${dir}/generated.h")

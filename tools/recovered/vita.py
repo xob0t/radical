@@ -105,10 +105,11 @@ VERIFY_TREE = (
     "    sys.exit(f'unpacked digest {got} != {want}')\n"
 )
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
-# The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB) and runtime/dn2cpp/dn2cpp_vita.cmake
-# (RADICAL_DN2CPP_OPT). Every build passes its values, defaults too.
+# The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB), runtime/dn2cpp/dn2cpp_vita.cmake
+# (RADICAL_DN2CPP_OPT), and CMakeLists.txt (RADICAL_VITA_LTO). Every build passes its values, defaults too.
 DEFAULT_HEAP_MB = 192
 DEFAULT_OPT = "-O2"
+DEFAULT_LTO = True
 # The GC: Boehm's incremental mode over dn2cpp's write barriers, with this time slice in ms, or 0 for collections that
 # stop the world for the whole mark (RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS). 3 is Unity's default; a game
 # pack's vita.gc_time_slice_ms says what the game shipped with (docs/game-pack.md).
@@ -134,6 +135,7 @@ SSH_BUILD_TIMEOUT = SSH_BUILD_REMOTE_TIMEOUT + 120  # matching local deadline wi
 ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
 BUILD_STAGE_PREFIX = "RADICAL_BUILD_STAGE "
 BUILD_TIMEOUT_PREFIX = "RADICAL_BUILD_TIMEOUT "
+BUILD_LTO_PREFIX = "RADICAL_BUILD_LTO "
 BUILD_STAGE_NAME = re.compile(r"[a-z0-9_-]+")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ARTIFACTS = (
@@ -417,9 +419,9 @@ def sha256(path):
     return h.hexdigest()
 
 
-def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False):
+def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False, lto=None):
     """The build's effective settings, with the defaults filled in. test_controls: the host honours run.txt's TEST-ONLY
-    controls (hosts/vita/game_main.cpp); off for every VPK a player gets."""
+    controls (hosts/vita/game_main.cpp); off for every VPK a player gets. lto: engine-only LTO (RADICAL_VITA_LTO)."""
     heap = DEFAULT_HEAP_MB if heap_mb is None else int(heap_mb)
     if not 16 <= heap <= 400:
         raise Failed(f"--heap-mb {heap}: between 16 and 400")
@@ -431,7 +433,10 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False)
         raise Failed(f"--gc-time-slice-ms {gc!r}: a whole number of ms from 0 (no incremental GC) to 100")
     if not isinstance(test_controls, bool):
         raise Failed(f"test_controls {test_controls!r}: True or False")
-    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls}
+    lto = DEFAULT_LTO if lto is None else lto
+    if not isinstance(lto, bool):
+        raise Failed(f"lto {lto!r}: True or False")
+    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls, "lto": lto}
 
 
 def gc_defs(eff):
@@ -785,8 +790,23 @@ def parse_build_output(stdout, build_id):
             if len(parts) == 3 and parts[1] == build_id and parts[2] in ("124", "137"):
                 timed_out = True
                 continue
+        elif line.startswith(BUILD_LTO_PREFIX):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == build_id and parts[2] in ("ON", "OFF"):
+                continue
         visible.append(line)
     return hashes, visible, failed_stage, timed_out
+
+
+def parse_effective_lto(stdout, build_id, default=None):
+    """Parses RADICAL_BUILD_LTO <build_id> <ON|OFF> emitted after CMake configure (capturing any CMake fallback)."""
+    eff = default
+    for line in (stdout or "").splitlines():
+        if line.startswith(BUILD_LTO_PREFIX):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == build_id and parts[2] in ("ON", "OFF"):
+                eff = (parts[2] == "ON")
+    return eff
 
 
 def parse_artifact_hashes(stdout, build_id):
@@ -1073,10 +1093,10 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 
 def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None):
+          fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None, lto=None):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
-    (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms.
+    (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt, lto and gc_time_slice_ms.
     host is the build host's ssh destination (build_host: the local config's when None). Raises Failed."""
     if backend not in AOT_BACKENDS:
         raise Failed(f"unsupported AOT backend {backend!r}: the PS Vita builds with dn2cpp only")
@@ -1090,7 +1110,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
         raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
-    eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls)
+    eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls, lto=lto)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
@@ -1098,6 +1118,8 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
             raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
         if re.match(r"-DRADICAL_VITA_TEST_CONTROLS[:=]", d):
             raise Failed(f"CMake option {d!r}: test controls are the build's test_controls setting (--test-controls)")
+        if re.match(r"-DRADICAL_VITA_LTO[:=]", d):
+            raise Failed(f"CMake option {d!r}: LTO is the build's lto setting (--no-lto)")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
@@ -1165,6 +1187,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
                     "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
                     f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}",
                     # Always given, so a build folder's cache can't carry one build's setting into the next.
+                    f"-DRADICAL_VITA_LTO={'ON' if eff['lto'] else 'OFF'}",
                     f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}"] + gc_defs(eff) + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
             stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
@@ -1195,6 +1218,10 @@ cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolch
   tail -40 cmake.log
   exit 1
 }}
+eff_lto=$(sed -n 's/^RADICAL_VITA_LTO:BOOL=//p' build/CMakeCache.txt | head -n 1)
+if [ "$eff_lto" = "ON" ] || [ "$eff_lto" = "OFF" ]; then
+  printf '{BUILD_LTO_PREFIX}%s %s\\n' "$bid" "$eff_lto"
+fi
 {c_lock_check}{c_inputs_check}
 stage=ninja
 ninja -C build -k 0 -j{int(jobs)} > build.log 2>&1 || {{
@@ -1230,7 +1257,8 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
 """
             if lock is not None:
                 lock.check_alive()
-            log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, {gc_text(eff)})")
+            log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, "
+                f"{'LTO' if eff['lto'] else 'no LTO'}, {gc_text(eff)})")
             t = time.time()
             r = None
             tmp_out = None
@@ -1251,8 +1279,12 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                 if isinstance(raw_out, bytes):
                     raw_out = raw_out.decode("utf-8", "replace")
                 expected_hashes, visible_lines, failed_stage, parsed_timed_out = parse_build_output(raw_out, build_id)
+                effective_lto = parse_effective_lto(raw_out, build_id, default=eff["lto"])
                 if visible_lines:
                     log("\n".join(visible_lines))
+                if effective_lto != eff["lto"]:
+                    log(f"note: CMake effective RADICAL_VITA_LTO={'ON' if effective_lto else 'OFF'} "
+                        f"(requested {'ON' if eff['lto'] else 'OFF'})")
                 if lock is not None:
                     lock.check_alive()
                 if r.returncode == LOCK_LOST_RC:
@@ -1385,7 +1417,7 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")
         return {"radical_sources": src_digest, "backend": backend, "package": pkg_digest,
-                "package_record": pkg_rec_digest, "title_id": tid, **eff,
+                "package_record": pkg_rec_digest, "title_id": tid, **eff, "lto": effective_lto,
                 "dn2cpp": d_digest, "dn2cpp_source": {**dn_source, "files": d_content}}
     raise Failed("package title_id kept changing while waiting for the lock")
 
@@ -1403,11 +1435,13 @@ def main():
     ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
     ap.add_argument("--test-controls", action="store_true",
                     help="a test build: the host honours run.txt's TEST-ONLY controls (never for a player's VPK)")
+    ap.add_argument("--no-lto", action="store_false", dest="lto", default=True,
+                    help="disable engine-only LTO (-DRADICAL_VITA_LTO=OFF)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
     try:
         build(a.package, a.dn2cpp, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
-              backend=a.backend, test_controls=a.test_controls)
+              backend=a.backend, test_controls=a.test_controls, lto=a.lto)
     except Failed as e:
         sys.exit(str(e))
 
