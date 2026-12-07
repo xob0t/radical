@@ -18,6 +18,56 @@ constexpr uint32_t kK[64] = {
 
 inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
+inline uint32_t load_be32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#else
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) | ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
+#endif
+}
+
+inline uint32_t sigma0(uint32_t x) { return rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3); }
+inline uint32_t sigma1(uint32_t x) { return rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10); }
+
+#define RADICAL_SHA256_STEP(a, b, c, d, e, f, g, h, k, wi)                                                      \
+    do {                                                                                                        \
+        const uint32_t t1 = (h) + (rotr((e), 6) ^ rotr((e), 11) ^ rotr((e), 25)) + ((g) ^ ((e) & ((f) ^ (g)))) + \
+                            (k) + (wi);                                                                         \
+        (d) += t1;                                                                                              \
+        (h) = t1 + (rotr((a), 2) ^ rotr((a), 13) ^ rotr((a), 22)) + (((a) & (b)) | ((c) & ((a) | (b))));        \
+    } while (0)
+
+#define RADICAL_SHA256_EXTEND(w, i) \
+    ((w)[(i) & 15] += sigma0((w)[((i) + 1) & 15]) + (w)[((i) + 9) & 15] + sigma1((w)[((i) + 14) & 15]))
+
+#define RADICAL_SHA256_R0_8(base)                                                                          \
+    do {                                                                                                   \
+        RADICAL_SHA256_STEP(a, b, c, d, e, f, g, h, kK[(base) + 0], (w[(base) + 0] = load_be32(p + 4 * ((base) + 0)))); \
+        RADICAL_SHA256_STEP(h, a, b, c, d, e, f, g, kK[(base) + 1], (w[(base) + 1] = load_be32(p + 4 * ((base) + 1)))); \
+        RADICAL_SHA256_STEP(g, h, a, b, c, d, e, f, kK[(base) + 2], (w[(base) + 2] = load_be32(p + 4 * ((base) + 2)))); \
+        RADICAL_SHA256_STEP(f, g, h, a, b, c, d, e, kK[(base) + 3], (w[(base) + 3] = load_be32(p + 4 * ((base) + 3)))); \
+        RADICAL_SHA256_STEP(e, f, g, h, a, b, c, d, kK[(base) + 4], (w[(base) + 4] = load_be32(p + 4 * ((base) + 4)))); \
+        RADICAL_SHA256_STEP(d, e, f, g, h, a, b, c, kK[(base) + 5], (w[(base) + 5] = load_be32(p + 4 * ((base) + 5)))); \
+        RADICAL_SHA256_STEP(c, d, e, f, g, h, a, b, kK[(base) + 6], (w[(base) + 6] = load_be32(p + 4 * ((base) + 6)))); \
+        RADICAL_SHA256_STEP(b, c, d, e, f, g, h, a, kK[(base) + 7], (w[(base) + 7] = load_be32(p + 4 * ((base) + 7)))); \
+    } while (0)
+
+#define RADICAL_SHA256_R1_8(base)                                                                       \
+    do {                                                                                                \
+        RADICAL_SHA256_STEP(a, b, c, d, e, f, g, h, kK[(base) + 0], RADICAL_SHA256_EXTEND(w, (base) + 0)); \
+        RADICAL_SHA256_STEP(h, a, b, c, d, e, f, g, kK[(base) + 1], RADICAL_SHA256_EXTEND(w, (base) + 1)); \
+        RADICAL_SHA256_STEP(g, h, a, b, c, d, e, f, kK[(base) + 2], RADICAL_SHA256_EXTEND(w, (base) + 2)); \
+        RADICAL_SHA256_STEP(f, g, h, a, b, c, d, e, kK[(base) + 3], RADICAL_SHA256_EXTEND(w, (base) + 3)); \
+        RADICAL_SHA256_STEP(e, f, g, h, a, b, c, d, kK[(base) + 4], RADICAL_SHA256_EXTEND(w, (base) + 4)); \
+        RADICAL_SHA256_STEP(d, e, f, g, h, a, b, c, kK[(base) + 5], RADICAL_SHA256_EXTEND(w, (base) + 5)); \
+        RADICAL_SHA256_STEP(c, d, e, f, g, h, a, b, kK[(base) + 6], RADICAL_SHA256_EXTEND(w, (base) + 6)); \
+        RADICAL_SHA256_STEP(b, c, d, e, f, g, h, a, kK[(base) + 7], RADICAL_SHA256_EXTEND(w, (base) + 7)); \
+    } while (0)
+
 }  // namespace
 
 Sha256::Sha256() {
@@ -26,27 +76,18 @@ Sha256::Sha256() {
 }
 
 void Sha256::block(const uint8_t* p) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++)
-        w[i] = uint32_t(p[4 * i]) << 24 | uint32_t(p[4 * i + 1]) << 16 | uint32_t(p[4 * i + 2]) << 8 | uint32_t(p[4 * i + 3]);
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
+    uint32_t w[16];
     uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + kK[i] + w[i];
-        uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-    }
+
+    RADICAL_SHA256_R0_8(0);
+    RADICAL_SHA256_R0_8(8);
+    RADICAL_SHA256_R1_8(16);
+    RADICAL_SHA256_R1_8(24);
+    RADICAL_SHA256_R1_8(32);
+    RADICAL_SHA256_R1_8(40);
+    RADICAL_SHA256_R1_8(48);
+    RADICAL_SHA256_R1_8(56);
+
     h_[0] += a;
     h_[1] += b;
     h_[2] += c;
@@ -56,6 +97,11 @@ void Sha256::block(const uint8_t* p) {
     h_[6] += g;
     h_[7] += h;
 }
+
+#undef RADICAL_SHA256_R1_8
+#undef RADICAL_SHA256_R0_8
+#undef RADICAL_SHA256_EXTEND
+#undef RADICAL_SHA256_STEP
 
 void Sha256::update(const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -79,13 +125,16 @@ void Sha256::update(const void* data, size_t size) {
 
 void Sha256::finish(uint8_t out[32]) {
     const uint64_t bits = bytes_ * 8;
-    const uint8_t pad = 0x80;
-    update(&pad, 1);
-    const uint8_t zero = 0;
-    while (used_ != 56) update(&zero, 1);
-    uint8_t len[8];
-    for (int i = 0; i < 8; i++) len[i] = uint8_t(bits >> (56 - 8 * i));
-    update(len, 8);
+    buf_[used_++] = 0x80;
+    if (used_ > 56) {
+        std::memset(buf_ + used_, 0, sizeof buf_ - used_);
+        block(buf_);
+        used_ = 0;
+    }
+    std::memset(buf_ + used_, 0, 56 - used_);
+    for (int i = 0; i < 8; i++) buf_[56 + i] = uint8_t(bits >> (56 - 8 * i));
+    block(buf_);
+    used_ = 0;
     for (int i = 0; i < 8; i++)
         for (int k = 0; k < 4; k++) out[4 * i + k] = uint8_t(h_[i] >> (24 - 8 * k));
 }
