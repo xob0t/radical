@@ -158,6 +158,7 @@ public:
     float friction = 0.4f, bounciness = 0.0f;
     int32_t friction_combine = Mean, bounce_combine = Maximum;
     size_t registry_index = SIZE_MAX;
+    int32_t step_idx = -1;  // transient index into world.cpp's per-step flat collider cache
 
     void changed() { shape_version++; }
 };

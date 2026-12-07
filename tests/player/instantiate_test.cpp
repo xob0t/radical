@@ -26,6 +26,7 @@
 #include "assets/managed_fields.h"
 #include "core/object.h"
 #include "particles/particles.h"
+#include "physics2d/physics2d.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -167,6 +168,8 @@ FakeClass g_destroy_observer;
 FakeClass g_unload_in_callback;
 FakeClass g_reparent_and_destroy_on_enable;
 FakeClass g_destroy_ps_and_enable_child_on_enable;
+FakeClass g_trigger_stay_listener;
+FakeClass g_trigger_enter_adds_stay;
 
 std::vector<std::string> g_events;
 bool g_needs_a_saw_req_a_in_awake = false;
@@ -180,6 +183,10 @@ PlayableDirector* g_unrelated_director = nullptr;
 particles::ParticleSystem* g_sub_emitter_root_ps = nullptr;
 GameObject* g_sub_emitter_child = nullptr;
 bool g_sub_emitter_reconciled_before_on_enable = false;
+int g_trigger_stay_calls = 0;
+int g_trigger_enter_calls = 0;
+int g_trigger_exit_calls = 0;
+GameObject* g_add_stay_target_in_enter = nullptr;
 
 FakeArray* make_fake_array(FakeClass* arr_class, size_t len) {
     size_t bytes = sizeof(FakeArray) + (len > 0 ? (len - 1) * sizeof(void*) : 0);
@@ -397,6 +404,29 @@ void install_fake_runtime() {
             player::destroy_immediate(ps);
         }
         if (g_sub_emitter_child) player::set_active(g_sub_emitter_child, true);
+        return nullptr;
+    });
+
+    // Physics2D OnTriggerStay2D listener and OnTriggerEnter2D script that adds a Stay listener mid-step.
+    register_class(g_trigger_stay_listener, "Game", "TriggerStayListener", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_trigger_stay_listener, "OnTriggerStay2D", [](void*, void**) -> Il2CppObject* {
+        g_trigger_stay_calls++;
+        return nullptr;
+    });
+    add_method(g_trigger_stay_listener, "OnTriggerExit2D", [](void*, void**) -> Il2CppObject* {
+        g_trigger_exit_calls++;
+        return nullptr;
+    });
+
+    register_class(g_trigger_enter_adds_stay, "Game", "TriggerEnterAddsStay", "Assembly-CSharp.dll",
+                   &g_ue_mono_behaviour);
+    add_method(g_trigger_enter_adds_stay, "OnTriggerEnter2D", [](void*, void**) -> Il2CppObject* {
+        g_trigger_enter_calls++;
+        if (g_add_stay_target_in_enter) {
+            GameObject* target = g_add_stay_target_in_enter;
+            g_add_stay_target_in_enter = nullptr;
+            player::add_component(target, as_il2cpp(&g_trigger_stay_listener));
+        }
         return nullptr;
     });
 
@@ -1492,6 +1522,102 @@ void test_set_active_director_and_sub_emitter_edge_cases() {
     }
 }
 
+// ---- Test 8: Physics2D TriggerStay fast-path + mid-contact handler add/remove/reparent ----
+
+void test_physics2d_trigger_stay_handler_lifecycle() {
+    physics2d::reset_for_test();
+    physics2d::set_event_sink(nullptr);  // use default send_event sink
+
+    auto add_trig_box = [](GameObject* go, Vector2 sz) {
+        auto* c = new physics2d::Collider2D(ClassID::BoxCollider2D);
+        c->size = sz;
+        c->is_trigger = true;
+        go->add_component(c);
+        return c;
+    };
+    auto add_kin_body = [](GameObject* go) {
+        auto* rb = new physics2d::Rigidbody2D();
+        rb->body_type = 1;  // Kinematic
+        go->add_component(rb);
+        return rb;
+    };
+
+    GameObject* zone = make_go("StayZone", nullptr, true);
+    physics2d::Collider2D* zone_c = add_trig_box(zone, {2, 2});
+
+    GameObject* mover = make_go("StayMover", nullptr, true);
+    add_kin_body(mover);
+    GameObject* mover_child = make_go("MoverColChild", mover->transform(), true);
+    physics2d::Collider2D* mover_c = add_trig_box(mover_child, {1, 1});
+
+    g_trigger_stay_calls = 0;
+    g_trigger_enter_calls = 0;
+    g_trigger_exit_calls = 0;
+    g_add_stay_target_in_enter = nullptr;
+
+    // Step 1: Enter (no Stay handler on either side).
+    physics2d::simulate(0.02f);
+    expect(physics2d::touching(zone_c, mover_c), "overlapping triggers are recorded in pair state");
+    expect_eq(g_trigger_stay_calls, 0, "no Stay calls on Enter step");
+
+    // Step 2: Continuing overlap with NO OnTriggerStay2D handler -> TriggerStay skipped from g_events, pair kept.
+    physics2d::simulate(0.02f);
+    expect(physics2d::touching(zone_c, mover_c), "pair state stays exact when unlistened TriggerStay is skipped");
+    expect(physics2d::last_events().empty(), "unlistened TriggerStay is skipped from generated events");
+
+    // Step 3: Add an OnTriggerStay2D handler mid-contact on zone -> fires on next step.
+    Component* stay_comp = player::add_component(zone, as_il2cpp(&g_trigger_stay_listener));
+    expect(stay_comp != nullptr, "added TriggerStayListener mid-contact");
+    physics2d::simulate(0.02f);
+    expect_eq(g_trigger_stay_calls, 1, "adding OnTriggerStay2D handler mid-contact receives TriggerStay");
+
+    // Step 4: Remove the handler mid-contact -> TriggerStay stops and is skipped again.
+    player::destroy_immediate(stay_comp);
+    physics2d::simulate(0.02f);
+    expect_eq(g_trigger_stay_calls, 1, "removing OnTriggerStay2D handler mid-contact stops TriggerStay");
+    expect(physics2d::last_events().empty() && physics2d::touching(zone_c, mover_c),
+           "after removing handler, unlistened TriggerStay is skipped while pair stays touching");
+
+    // Step 5: Add OnTriggerStay2D handler on attached Rigidbody2D parent GameObject -> receives TriggerStay.
+    Component* rb_stay = player::add_component(mover, as_il2cpp(&g_trigger_stay_listener));
+    physics2d::simulate(0.02f);
+    expect_eq(g_trigger_stay_calls, 2, "OnTriggerStay2D on attached Rigidbody2D parent receives TriggerStay");
+    player::destroy_immediate(rb_stay);
+    physics2d::simulate(0.02f);
+    expect_eq(g_trigger_stay_calls, 2, "removing RB parent OnTriggerStay2D stops TriggerStay");
+
+    // Step 6: Second pair enters and its OnTriggerEnter2D adds TriggerStayListener to `zone` mid-step ->
+    //         first continuing pair MUST receive TriggerStay in that very same step!
+    GameObject* zone2 = make_go("EnterZone2", nullptr, true);
+    zone2->transform()->set_position({10, 0, 0});
+    add_trig_box(zone2, {2, 2});
+    player::add_component(zone2, as_il2cpp(&g_trigger_enter_adds_stay));
+    GameObject* mover2 = make_go("EnterMover2", nullptr, true);
+    mover2->transform()->set_position({10, 0, 0});
+    add_kin_body(mover2);
+    add_trig_box(mover2, {1, 1});
+    g_add_stay_target_in_enter = zone;
+
+    physics2d::simulate(0.02f);
+    expect_eq(g_trigger_enter_calls, 1, "second pair OnTriggerEnter2D fired");
+    expect_eq(g_trigger_stay_calls, 3,
+              "OnTriggerStay2D handler added inside OnTriggerEnter2D fires on continuing pair in the same step");
+
+    // Step 7: Move mover out of zone -> TriggerExit fires and touching() clears.
+    mover->transform()->set_position({50, 0, 0});
+    physics2d::simulate(0.02f);
+    expect(!physics2d::touching(zone_c, mover_c), "moving apart clears touching() pair state");
+    expect_eq(g_trigger_exit_calls, 1, "TriggerExit fires when overlapping triggers separate");
+
+    g_add_stay_target_in_enter = nullptr;
+    player::destroy_immediate(mover2);
+    player::destroy_immediate(zone2);
+    player::destroy_immediate(mover);
+    player::destroy_immediate(zone);
+    flush_graveyard();
+    physics2d::reset_for_test();
+}
+
 }  // namespace
 
 int main() {
@@ -1503,5 +1629,6 @@ int main() {
     test_graveyard_deferral();
     test_object_remap_and_string_view();
     test_set_active_director_and_sub_emitter_edge_cases();
+    test_physics2d_trigger_stay_handler_lifecycle();
     return radical::test::summary("instantiate");
 }

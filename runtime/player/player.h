@@ -269,8 +269,18 @@ void send_hierarchy_message(GameObject* root, const char* message);
 // them: the overload with one parameter gets `arg`, else the parameterless one is called. Nothing when `go` is
 // inactive or gone. has_physics_message: whether any script on `go` would receive it (so callers can skip building
 // the argument).
+enum PhysicsMsgBit : uint8_t {
+    kPhysicsTriggerEnter2D   = 1u << 0,
+    kPhysicsTriggerStay2D    = 1u << 1,
+    kPhysicsTriggerExit2D    = 1u << 2,
+    kPhysicsCollisionEnter2D = 1u << 3,
+    kPhysicsCollisionStay2D  = 1u << 4,
+    kPhysicsCollisionExit2D  = 1u << 5,
+};
 void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg);
 bool has_physics_message(const GameObject* go, const char* message);
+// Bitmask of PhysicsMsgBit for the 6 standard 2D physics callbacks implemented by any script on active `go`.
+uint8_t physics_message_mask(const GameObject* go);
 
 // Copies the project settings of the open game data (assets/settings.h) into `state`.
 void apply_settings();

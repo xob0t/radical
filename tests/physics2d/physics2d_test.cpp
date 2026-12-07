@@ -711,6 +711,97 @@ int main() {
         destroy(anchor);
     }
 
+    // 16. Event ordering: Exit before Enter before Stay, triggers before collisions in each phase,
+    //     deduplicated kinematic-kinematic trigger pairs, and exact touching() state.
+    {
+        begin();
+        // Static trigger zone A (at x=0), static trigger zone B (at x=10), and static solid floor (at y=-1).
+        GameObject* zone_a = make_go("zone_a", {0, 0, 0});
+        Collider2D* ta = add_box(zone_a, {2, 2}, true);
+        GameObject* zone_b = make_go("zone_b", {10, 0, 0});
+        Collider2D* tb = add_box(zone_b, {2, 2}, true);
+        GameObject* floor = make_go("floor", {0, -1, 0});
+        Collider2D* fc = add_box(floor, {20, 1}, false);
+
+        // Two kinematic triggers overlapping at x=0 (kinematic-kinematic trigger pair, deduplicated).
+        GameObject* kin1 = make_go("kin1", {0, 0, 0});
+        Collider2D* k1c = add_box(kin1, {1, 1}, true);
+        add_body(kin1, 1);
+        GameObject* kin2 = make_go("kin2", {0, 0, 0});
+        Collider2D* k2c = add_box(kin2, {1, 1}, true);
+        add_body(kin2, 1);
+
+        // Dynamic solid box resting on floor (collision contact).
+        GameObject* dyn = make_go("dyn", {5, -0.05f, 0});
+        Collider2D* dc = add_box(dyn, {1, 1}, false);
+        add_body(dyn, 0);
+
+        // Step 1: all initial Enters happen; triggers before collisions.
+        g_seen.clear();
+        steps(1);
+        expect(touching(ta, k1c) && touching(ta, k2c) && touching(k1c, k2c),
+               "all overlapping static-kinematic and kinematic-kinematic trigger pairs are touching");
+        expect(count(EventKind::TriggerEnter, k1c->instance_id, k2c->instance_id) == 1,
+               "kinematic-kinematic trigger pair emits exactly one TriggerEnter (deduplicated)");
+        expect(count(EventKind::CollisionEnter, fc->instance_id, dc->instance_id) == 1,
+               "solid floor-box pair emits CollisionEnter");
+        {
+            int last_trig_enter = -1, first_coll_enter = 9999;
+            for (int i = 0; i < int(g_seen.size()); i++) {
+                if (g_seen[i].kind == EventKind::TriggerEnter) last_trig_enter = i;
+                if (g_seen[i].kind == EventKind::CollisionEnter) first_coll_enter = std::min(first_coll_enter, i);
+            }
+            expect(last_trig_enter >= 0 && first_coll_enter < 9999 && last_trig_enter < first_coll_enter,
+                   "TriggerEnter events precede CollisionEnter events");
+        }
+
+        // Step 2: move kin2 out of zone_a/kin1 and into zone_b -> simultaneously triggers Exit (ta,k2c), (k1c,k2c),
+        //         Enter (tb,k2c), and Stay (ta,k1c) + CollisionStay (fc,dc).
+        kin2->transform()->set_position({10, 0, 0});
+        g_seen.clear();
+        steps(1);
+        expect(!touching(ta, k2c) && !touching(k1c, k2c) && touching(tb, k2c) && touching(ta, k1c),
+               "touching() reflects exits, enters, and continuing stays");
+        {
+            int last_exit = -1, first_enter = 9999, last_enter = -1;
+            int first_trig_stay = 9999, last_trig_stay = -1, first_coll_stay = 9999;
+            for (int i = 0; i < int(g_seen.size()); i++) {
+                switch (g_seen[i].kind) {
+                    case EventKind::TriggerExit:
+                    case EventKind::CollisionExit:
+                        last_exit = i;
+                        break;
+                    case EventKind::TriggerEnter:
+                    case EventKind::CollisionEnter:
+                        first_enter = std::min(first_enter, i);
+                        last_enter = i;
+                        break;
+                    case EventKind::TriggerStay:
+                        first_trig_stay = std::min(first_trig_stay, i);
+                        last_trig_stay = i;
+                        break;
+                    case EventKind::CollisionStay:
+                        first_coll_stay = std::min(first_coll_stay, i);
+                        break;
+                }
+            }
+            expect(last_exit >= 0 && first_enter < 9999 && first_trig_stay < 9999,
+                   "step 2 emits Exit, Enter, and Stay together");
+            expect(last_exit < first_enter && last_enter < first_trig_stay,
+                   "strict ordering: all Exits before all Enters before all Stays");
+            if (first_coll_stay < 9999) {
+                expect(last_trig_stay < first_coll_stay,
+                       "TriggerStay events precede CollisionStay events");
+            }
+        }
+        destroy(dyn);
+        destroy(kin2);
+        destroy(kin1);
+        destroy(floor);
+        destroy(zone_b);
+        destroy(zone_a);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
