@@ -67,9 +67,15 @@ void flush_deferred_active() {
     }
     for (GameObject* go : unique_batch) {
         if (go->is_destroyed()) continue;
+        bool ancestor_in_batch = false;
         Transform* t = go->transform();
-        GameObject* parent_go = (t && t->parent) ? t->parent->game_object : nullptr;
-        if (!parent_go || !in_batch.count(parent_go)) go->refresh_active_in_hierarchy(true);
+        for (Transform* p = t ? t->parent : nullptr; p; p = p->parent) {
+            if (p->game_object && in_batch.count(p->game_object)) {
+                ancestor_in_batch = true;
+                break;
+            }
+        }
+        if (!ancestor_in_batch) go->refresh_active_in_hierarchy(true);
     }
 }
 
@@ -449,8 +455,10 @@ bool load_scene(int index, LoadedScene& out) {
         // Every object of the file, in file order: Unity creates the whole scene before any message.
         // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
         // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
-        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
-        // holding the larger arena in steady state.
+        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads (and any
+        // Awake/OnEnable Resources.Load calls later in the same frame) stay fast without holding the larger arena
+        // in steady state.
+        ser::BlockCache::boost_shared_for_frame();
         ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
         SceneLoadScope load_scope(f);
         {

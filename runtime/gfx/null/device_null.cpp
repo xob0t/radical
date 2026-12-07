@@ -18,7 +18,7 @@ std::string g_title = "Radical";
 }  // namespace
 
 Device* device() {
-    RLOG_ONCE("gfx", "null graphics backend: no GPU device (configure with -DRADICAL_DXVK_NATIVE_DIR for DXVK-native)");
+    RERROR_ONCE("gfx", "null graphics backend: no GPU device (configure with -DRADICAL_DXVK_NATIVE_DIR for DXVK-native)");
     return nullptr;
 }
 

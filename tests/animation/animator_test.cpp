@@ -1212,6 +1212,56 @@ int main() {
                "animated float and color-channel material overrides reach the draw property block");
     }
 
+    // ClipData::sample() fast paths: exact parity with sample_curve() across streamed, dense, and constant curves,
+    // including dense boundary clamping, dense_frames == 0, and lock-free resolve_pptr().
+    {
+        anim::ClipData d;
+        add_streamed_curve(d, {{0.0f, 1.0f}, {0.5f, 3.0f}, {1.0f, -2.0f}}, true);
+        add_streamed_curve(d, {{0.0f, 10.0f}, {0.25f, 20.0f}}, false);
+        d.dense_count = 3;
+        d.dense_frames = 3;
+        d.dense_begin = 0.2f;
+        d.dense_rate = 2.0f;  // frames at t = 0.2, 0.7, 1.2
+        d.dense = {
+            1.0f, 2.0f, 3.0f,
+            4.0f, 6.0f, 9.0f,
+            10.0f, 12.0f, 15.0f,
+        };
+        d.constants = {7.5f, -0.25f};
+        std::vector<float> buf(d.curve_count(), 0.0f);
+        bool all_match = true;
+        for (float t : {-1.0f, 0.0f, 0.2f, 0.45f, 0.7f, 0.95f, 1.2f, 2.0f}) {
+            d.sample(t, buf.data());
+            for (uint32_t i = 0; i < d.curve_count(); i++) {
+                if (!near(buf[i], d.sample_curve(i, t), 1e-6f)) all_match = false;
+            }
+        }
+        expect(all_match, "ClipData::sample matches sample_curve across streamed, dense, and constant curves");
+
+        // dense_frames == 0 fills dense outputs with zero without reading out of bounds.
+        anim::ClipData empty_dense;
+        empty_dense.dense_count = 2;
+        empty_dense.dense_frames = 0;
+        empty_dense.constants = {42.0f};
+        float out[3] = {9.0f, 9.0f, 9.0f};
+        empty_dense.sample(0.5f, out);
+        expect(out[0] == 0.0f && out[1] == 0.0f && out[2] == 42.0f,
+               "ClipData::sample handles dense_frames == 0 alongside constants");
+
+        // resolve_pptr lock-free fast path returns live objects and null for out-of-range/destroyed entries.
+        auto* sp_live = new render::Sprite();
+        auto* sp_dead = new render::Sprite();
+        d.pptrs.resize(3);
+        d.pptr_ids = {sp_live->instance_id, sp_dead->instance_id, 0};
+        d.pptr_resolved = {1, 1, 1};
+        expect(d.resolve_pptr(0) == sp_live && d.resolve_pptr(2) == nullptr && d.resolve_pptr(-1) == nullptr &&
+                   d.resolve_pptr(3) == nullptr,
+               "ClipData::resolve_pptr lock-free fast path returns live object and nulls");
+        retire_object(sp_dead);
+        expect(d.resolve_pptr(1) == nullptr, "ClipData::resolve_pptr returns null after target retirement");
+        delete sp_live;
+    }
+
     // Motion.isLooping: the clip's Loop Time.
     {
         auto is_looping = reinterpret_cast<bool (*)(intptr_t)>(
@@ -1223,6 +1273,98 @@ int main() {
             expect(is_looping(reinterpret_cast<intptr_t>(looping)) && !is_looping(reinterpret_cast<intptr_t>(once)),
                    "Motion.isLooping is the clip's Loop Time");
         }
+    }
+
+    // Pooled EvalScratch re-entrancy: an AnimationEvent firing on Animator A may step Animator B
+    // via anim::update_one() without clobbering A's pending events or B's pose.
+    {
+        static Animator* nested_target = nullptr;
+        static int nested_after = 0;
+        auto* go_a = new GameObject();
+        auto* tr_a = new Transform();
+        go_a->add_component(tr_a);
+        auto* anim_a = new Animator();
+        go_a->add_component(anim_a);
+
+        auto* go_b = new GameObject();
+        auto* tr_b = new Transform();
+        go_b->add_component(tr_b);
+        auto* anim_b = new Animator();
+        go_b->add_component(anim_b);
+        nested_target = anim_b;
+
+        auto d_a = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.first_curve = 0;
+            d_a->bindings.push_back(b);
+            anim::Event e1;
+            e1.time = 0.2f;
+            e1.function = "step_other";
+            e1.message_options = 1;
+            d_a->events.push_back(e1);
+            anim::Event e2;
+            e2.time = 0.4f;
+            e2.function = "after_nested";
+            e2.message_options = 1;
+            d_a->events.push_back(e2);
+        }
+        AnimationClip* clip_a = make_clip("NestedA", 1.0f, false, d_a);
+
+        auto d_b = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 20.0f}}, true);
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.first_curve = 0;
+            d_b->bindings.push_back(b);
+        }
+        AnimationClip* clip_b = make_clip("NestedB", 1.0f, false, d_b);
+
+        auto make_single_ctrl = [](AnimationClip* clip) {
+            anim::StateMachine sm;
+            sm.states.push_back(state("Play", 0));
+            anim::Layer layer;
+            layer.state_machine = 0;
+            layer.default_weight = 1.0f;
+            return make_ctrl({clip}, {}, {std::move(sm)}, {std::move(layer)});
+        };
+        RuntimeAnimatorController* ctrl_a = make_single_ctrl(clip_a);
+        RuntimeAnimatorController* ctrl_b = make_single_ctrl(clip_b);
+        anim_a->controller = ctrl_a;
+        anim_b->controller = ctrl_b;
+
+        nested_after = 0;
+        anim::set_event_observer_for_test([](GameObject*, const anim::Event& e) {
+            if (e.function == "step_other" && nested_target) anim::update_one(nested_target, 0.5f);
+            if (e.function == "after_nested") nested_after++;
+        });
+        anim::update_one(anim_a, 0.5f);
+        anim::set_event_observer_for_test(on_event);
+        expect(near(tr_a->local_position.x, 5.0f) && near(tr_b->local_position.x, 10.0f) && nested_after == 1,
+               "pooled EvalScratch supports re-entrant Animator evaluation from an AnimationEvent");
+
+        nested_target = nullptr;
+        delete ctrl_b;
+        delete ctrl_a;
+        delete clip_b;
+        delete clip_a;
+        delete anim_b;
+        delete tr_b;
+        delete go_b;
+        delete anim_a;
+        delete tr_a;
+        delete go_a;
     }
 
     delete move;

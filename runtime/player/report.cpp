@@ -132,6 +132,9 @@ bool write(const std::string& path) {
     for (const auto& ic : called) (ic.kind == icalls::Kind::Implemented ? called_impl : called_stub)++;
     std::fprintf(f, "\nIcalls called, in first-call order (%d: %d implemented, %d stubbed)\n", int(called.size()), called_impl,
                  called_stub);
+    if (!icalls::counting_implemented()) {
+        std::fprintf(f, "  (implemented icalls were bound directly; set RADICAL_ICALL_COUNT=1 to count them)\n");
+    }
     std::fprintf(f, "-----------------------------------------------------------------\n");
     std::fprintf(f, "  kinds: impl = ours; STUB = logging stub (returns zero, zeroes struct returns);\n"
                     "         STUB+o = stub that also gave the managed object being constructed a placeholder\n"

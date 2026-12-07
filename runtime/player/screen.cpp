@@ -31,23 +31,64 @@ bool g_script_focus = true;
 bool g_cursor_visible = true;
 int g_lock_state = 0;
 
+bool g_test_policy_override = false;
+bool g_test_fixed_display = false;
+int g_test_max_w = 0, g_test_max_h = 0;
+
 bool is_hidden_mode() { return std::strcmp(gfx::window_mode(), "normal") != 0; }
 
-// Fits a client size into the monitor's work area (less the window frame), keeping its aspect.
-void fit_to_work_area(int& w, int& h) {
+bool is_fixed_display(int& max_w, int& max_h) {
+    if (g_test_policy_override) {
+        if (!g_test_fixed_display || g_test_max_w <= 0 || g_test_max_h <= 0) return false;
+        max_w = g_test_max_w;
+        max_h = g_test_max_h;
+        return true;
+    }
+    if (!platform::fixed_display()) return false;
+    if (platform::window_client_limit(max_w, max_h) && max_w > 0 && max_h > 0) return true;
+    if (g_desktop.width > 0 && g_desktop.height > 0) {
+        max_w = g_desktop.width;
+        max_h = g_desktop.height;
+        return true;
+    }
+    return false;
+}
+
+bool query_client_limit(int& max_w, int& max_h) {
+    if (g_test_policy_override) {
+        if (g_test_max_w <= 0 || g_test_max_h <= 0) return false;
+        max_w = g_test_max_w;
+        max_h = g_test_max_h;
+        return true;
+    }
+    return platform::window_client_limit(max_w, max_h);
+}
+
+// Fits a client size into the fixed display or monitor work area (less the window frame).
+void fit_to_work_area(int& w, int& h, bool* clamped_fixed = nullptr) {
+    if (clamped_fixed) *clamped_fixed = false;
+    int max_w = 0, max_h = 0;
+    if (is_fixed_display(max_w, max_h)) {
+        const int orig_w = w, orig_h = h;
+        fit_size_for_display(w, h, true, max_w, max_h);
+        if (clamped_fixed) *clamped_fixed = (w != orig_w || h != orig_h);
+        return;
+    }
     if (std::strcmp(gfx::window_mode(), "hidden") == 0) return;  // never shown: any size
-    int max_w, max_h;
-    if (!platform::window_client_limit(max_w, max_h)) return;
-    if (w <= max_w && h <= max_h) return;
-    double s = std::min(double(max_w) / w, double(max_h) / h);
-    w = std::max(1, int(w * s));
-    h = std::max(1, int(h * s));
+    if (!query_client_limit(max_w, max_h)) return;
+    fit_size_for_display(w, h, false, max_w, max_h);
 }
 
 void apply_size(int w, int h, const char* why) {
     int fw = w, fh = h;
-    fit_to_work_area(fw, fh);
-    if (fw != w || fh != h) RLOG("screen", "%dx%d does not fit the work area: window %dx%d", w, h, fw, fh);
+    bool fixed = false;
+    fit_to_work_area(fw, fh, &fixed);
+    if (fw != w || fh != h) {
+        if (fixed)
+            RLOG("screen", "%dx%d clamped to fixed display %dx%d", w, h, fw, fh);
+        else
+            RLOG("screen", "%dx%d does not fit the work area: window %dx%d", w, h, fw, fh);
+    }
     if (fw == player::state.screen_width && fh == player::state.screen_height) return;
     RLOG("screen", "screen %dx%d -> %dx%d (%s)", player::state.screen_width, player::state.screen_height, fw, fh, why);
     player::state.screen_width = fw;
@@ -173,5 +214,44 @@ void set_cursor_visible(bool visible) {
 }
 int cursor_lock_state() { return g_lock_state; }
 void set_cursor_lock_state(int state) { g_lock_state = state < 0 || state > 2 ? 0 : state; }
+
+void fit_size_for_display(int& w, int& h, bool fixed_display, int max_w, int max_h) {
+    if (max_w <= 0 || max_h <= 0) return;
+    if (fixed_display) {
+        w = max_w;
+        h = max_h;
+        return;
+    }
+    if (w <= max_w && h <= max_h) return;
+    const double s = std::min(double(max_w) / w, double(max_h) / h);
+    w = std::max(1, int(w * s));
+    h = std::max(1, int(h * s));
+}
+
+void reset_for_test() {
+    g_modes.clear();
+    g_desktop = {};
+    g_refresh = 60;
+    g_inited = false;
+    g_mode = 3;
+    g_pending_w = g_pending_h = 0;
+    g_pending_mode = -1;
+    g_window_resized = false;
+    g_resized_w = g_resized_h = 0;
+    g_window_active = true;
+    g_script_focus = true;
+    g_cursor_visible = true;
+    g_lock_state = 0;
+    g_test_policy_override = false;
+    g_test_fixed_display = false;
+    g_test_max_w = g_test_max_h = 0;
+}
+
+void set_display_policy_for_test(bool override_active, bool fixed_display, int max_w, int max_h) {
+    g_test_policy_override = override_active;
+    g_test_fixed_display = fixed_display;
+    g_test_max_w = max_w;
+    g_test_max_h = max_h;
+}
 
 }  // namespace radical::screen

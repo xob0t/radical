@@ -98,7 +98,7 @@ void read_native_curve(intptr_t ptr, Curve& out) {
     }
     std::vector<NativeKeyframe> keys;
     {
-        std::lock_guard<std::mutex> lock(nc->mutex);
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
         keys = nc->keys;
     }
     out.set_keys(std::move(keys));

@@ -14,6 +14,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
 #include "test_assert.h"
 
 namespace radical::bindings {
@@ -342,7 +343,96 @@ int main() {
         std::vector<Object*> b_res = bindings::find_objects_of_type_for_test(class_b);
         expect(b_res.size() == 1 && b_res[0] == b1, "FindObjectsByType finds B without cross-class leakage");
 
+        // Same-batch add+destroy and lazy managed_class promotion under incremental delta tracking.
+        MonoBehaviour* transient = make_mb(class_a);
+        delete transient;
+        MonoBehaviour* lazy = new MonoBehaviour();
+        std::vector<Object*> before_bind = bindings::find_objects_of_type_for_test(class_b);
+        expect(before_bind.size() == 1 && before_bind[0] == b1,
+               "FindObjectsByType ignores transient deleted object and untyped object before class bind");
+        lazy->managed_class.store(class_b, std::memory_order_release);
+        std::vector<Object*> after_bind = bindings::find_objects_of_type_for_test(class_b);
+        expect(after_bind.size() == 2 &&
+                   ((after_bind[0] == b1 && after_bind[1] == lazy) ||
+                    (after_bind[0] == lazy && after_bind[1] == b1)),
+               "FindObjectsByType promotes lazily bound MonoBehaviour on unchanged generation");
+
+        // Interface and ScriptableObject queries still match objects stored under ClassID::MonoBehaviour
+        // even when managed::classes.mono_behaviour is unrelated to the queried type.
+        static int tag_mb_base = 0, tag_so_base = 0, tag_so_sub = 0, tag_iface = 0, tag_other = 0;
+        auto* class_so_base = reinterpret_cast<Il2CppClass*>(&tag_so_base);
+        auto* class_so_sub = reinterpret_cast<Il2CppClass*>(&tag_so_sub);
+        auto* prev_mb_cls = managed::classes.mono_behaviour;
+        auto* prev_so_cls = managed::classes.scriptable_object;
+        auto* prev_get_flags = il2cpp::il2cpp_class_get_flags;
+        managed::classes.mono_behaviour = reinterpret_cast<Il2CppClass*>(&tag_mb_base);
+        managed::classes.scriptable_object = class_so_base;
+        MonoBehaviour* so1 = make_mb(class_so_sub);
+        il2cpp::il2cpp_class_get_flags = +[](const Il2CppClass* k) -> int {
+            return k == reinterpret_cast<const Il2CppClass*>(&tag_iface) ? 0x20 : 0;
+        };
+        il2cpp::il2cpp_class_is_subclass_of = +[](Il2CppClass* k, Il2CppClass* base, bool check_ifaces) -> bool {
+            if (k == base) return true;
+            if (k == reinterpret_cast<Il2CppClass*>(&tag_a) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_mb_base))
+                return true;
+            if (k == reinterpret_cast<Il2CppClass*>(&tag_b) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_mb_base))
+                return true;
+            if (k == reinterpret_cast<Il2CppClass*>(&tag_so_sub) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_so_base))
+                return true;
+            if (check_ifaces && k == reinterpret_cast<Il2CppClass*>(&tag_a) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_iface))
+                return true;
+            return false;
+        };
+        std::vector<Object*> iface_res =
+            bindings::find_objects_of_type_for_test(reinterpret_cast<Il2CppClass*>(&tag_iface));
+        expect(iface_res.size() == 1 && iface_res[0] == a3,
+               "FindObjectsByType still scans MonoBehaviours for interface queries");
+        std::vector<Object*> so_base_res = bindings::find_objects_of_type_for_test(class_so_base);
+        expect(so_base_res.size() == 1 && so_base_res[0] == so1,
+               "FindObjectsByType finds ScriptableObject assets stored as ClassID::MonoBehaviour");
+        std::vector<Object*> so_sub_res = bindings::find_objects_of_type_for_test(class_so_sub);
+        expect(so_sub_res.size() == 1 && so_sub_res[0] == so1,
+               "FindObjectsByType finds derived ScriptableObject assets stored as ClassID::MonoBehaviour");
+        std::vector<Object*> other_res =
+            bindings::find_objects_of_type_for_test(reinterpret_cast<Il2CppClass*>(&tag_other));
+        expect(other_res.empty(), "FindObjectsByType skips MonoBehaviours for unrelated non-interface types");
+
+        // Changing an already-indexed object's managed_class must not return stale matches from its old bucket.
+        a3->managed_class.store(class_b, std::memory_order_release);
+        std::vector<Object*> after_reclass_a = bindings::find_objects_of_type_for_test(class_a);
+        expect(after_reclass_a.empty(),
+               "FindObjectsByType filters out and re-buckets an object whose managed_class changed");
+        std::vector<Object*> after_reclass_b = bindings::find_objects_of_type_for_test(class_b);
+        bool saw_a3_in_b = false;
+        for (Object* o : after_reclass_b)
+            if (o == a3) saw_a3_in_b = true;
+        expect(saw_a3_in_b, "FindObjectsByType finds re-bucketed object under its new managed_class");
+
+        // Deterministic slot order across multiple buckets and after swap-remove churn.
+        bool sorted_by_slot = true;
+        for (size_t i = 1; i < after_reclass_b.size(); i++) {
+            if (after_reclass_b[i - 1]->slot >= after_reclass_b[i]->slot) sorted_by_slot = false;
+        }
+        expect(after_reclass_b.size() >= 2 && sorted_by_slot,
+               "FindObjectsByType default sort_by_slot preserves deterministic ascending slot order");
+
+        // note_object_reclassified() moves an object even when the old bucket is not queried first.
+        b1->managed_class.store(class_a, std::memory_order_release);
+        note_object_reclassified(b1);
+        std::vector<Object*> direct_reclass_a = bindings::find_objects_of_type_for_test(class_a);
+        expect(direct_reclass_a.size() == 1 && direct_reclass_a[0] == b1,
+               "note_object_reclassified() moves object immediately for queries on its new class");
+
+        managed::classes.mono_behaviour = prev_mb_cls;
+        managed::classes.scriptable_object = prev_so_cls;
+        il2cpp::il2cpp_class_get_flags = prev_get_flags;
         il2cpp::il2cpp_class_is_subclass_of = prev_is_sub;
+        retire_object(so1);
+        retire_object(lazy);
         retire_object(a2);
         retire_object(a3);
         retire_object(b1);

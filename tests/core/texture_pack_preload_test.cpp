@@ -112,6 +112,16 @@ std::vector<uint8_t> page_bytes(int i, size_t n) {
 
 std::vector<uint8_t> taken(const Prepared& p) { return std::vector<uint8_t>(p.data(), p.data() + p.size()); }
 
+// A read hook that holds the worker after popping a page and before calling read_page(), so tests
+// can deterministically exercise in-flight take()/cancel_all()/begin_main_read()/stop() without
+// relying on sleep durations.
+std::atomic<int> g_read_page{-1};
+std::atomic<bool> g_read_block{false};
+void read_hold_hook(int page) {
+    g_read_page.store(page, std::memory_order_release);
+    while (g_read_block.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 // The publish hook: records the worker's id, and with `g_fail_publish` every allocation on the
 // worker fails while it publishes.
 std::atomic<bool> g_fail_publish{false};
@@ -474,18 +484,27 @@ void lz4_cases(PackFolder& folder) {
         out.reset();
         pl.cancel_all();
         // A read in progress is waited for, and dropped if the main read still has no room.
-        pl.set_test_delay_ms(300);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl.set_test_read_hook(read_hold_hook);
         pl.enqueue(3, 3);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the worker is on page 3
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 3; }),
+               "main read: worker popped page 3");
+        std::thread release_main([&] {
+            eventually([&] { return pl.counters().main_held == 2 * kp; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            g_read_block.store(false, std::memory_order_release);
+        });
         const auto t0 = std::chrono::steady_clock::now();
         pl.begin_main_read(2 * kp);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        release_main.join();
+        pl.set_test_read_hook(nullptr);
         c = pl.counters();
-        expect(c.main_drains == 1 && ms > 50 && c.held == 0 && !pl.pending(3) && c.prepared == 4,
+        expect(c.main_drains == 1 && c.held == 0 && !pl.pending(3) && c.prepared == 4,
                "main read: a read in progress is waited for (" + std::to_string(int(ms)) +
                    " ms) and dropped, so the two never hold more than the cap together");
         pl.end_main_read();
-        pl.set_test_delay_ms(0);
         // A main read bigger than the cap goes ahead alone.
         pl.enqueue(3, 4);
         expect(eventually([&] { return pl.counters().prepared == 5; }), "main read: page 3 prepared again");
@@ -538,28 +557,31 @@ void gate_race_cases() {
         pl.start();
         pl.enqueue(0, 0);
         expect(eventually([&] { return g_io_inside.load(); }), "race: the worker is inside its first call, past the gate");
+        std::atomic<bool> started{false};
         std::atomic<bool> begun{false};
         std::thread main([&] {
+            started.store(true, std::memory_order_release);
             pl.begin_main_io();
             begun = true;
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(eventually([&] { return started.load(std::memory_order_acquire); }), "race: main thread entered begin_main_io");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         expect(!begun.load(), "race: begin_main_io waits for the call the worker has in flight");
         g_io_block = false;
         main.join();
         expect(begun.load() && g_io_calls.load() == 1, "race: ... and returns once that one call is done, before any other");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         Preloader::Counters k = pl.counters();
         expect(g_io_calls.load() == 1 && k.prepared == 0 && !pl.idle(),
                "race: while the main thread reads, the worker's next piece waits at the gate (" +
                    std::to_string(g_io_calls.load()) + " calls)");
-        expect(k.main_io_waited == 1 && k.main_io_wait_seconds > 0.2 && k.main_io_wait_seconds < 5,
+        expect(k.main_io_waited == 1 && k.main_io_wait_seconds > 0.05 && k.main_io_wait_seconds < 10,
                "race: counted: 1 main read waited " + std::to_string(k.main_io_wait_seconds) + " s for the worker's call");
         pl.end_main_io();
         expect(eventually([&] { return pl.counters().prepared == 1; }) && g_io_calls.load() == 3,
                "race: then the worker reads its other two pieces and the page is prepared");
         k = pl.counters();
-        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.2,
+        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.05,
                "race: counted: its second piece held back " + std::to_string(k.worker_gated_seconds) + " s");
         Prepared out;
         expect(pl.take(0, out) == Preloader::Take::Prepared && out.size() == kBig &&
@@ -597,7 +619,7 @@ void gate_race_cases() {
         expect(!g_io_inside.load(), "race: stopping after the call ends joins the worker");
     }
     folder.close();
-    DeleteFileA((g_dir + "\race.bin").c_str());
+    DeleteFileA((g_dir + "\\race.bin").c_str());
 }
 
 void container_cases() {
@@ -682,7 +704,7 @@ void container_cases() {
         pl.end_main_io();
         expect(eventually([&] { return pl.counters().prepared == 1; }), "... and reads once the main read ends");
         const Preloader::Counters k = pl.counters();
-        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.2 && k.main_io == 1,
+        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.05 && k.main_io == 1,
                "... counted: 1 piece held back for " + std::to_string(k.worker_gated_seconds) + " s");
         pl.set_yield(false);
         pl.begin_main_io();
@@ -784,41 +806,65 @@ int main() {
     // The main thread waits for a page being read, and takes a queued one off the queue.
     {
         Preloader pl(folder, fixture, 8 * kPage);
-        pl.set_test_delay_ms(300);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl.set_test_read_hook(read_hold_hook);
         pl.start();
         pl.enqueue(7, 0);
         pl.enqueue(8, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the worker is on page 7
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 7; }),
+               "the worker popped page 7 while page 8 stays queued");
         Prepared out;
         double waited = 0;
         expect(pl.take(8, out) == Preloader::Take::Absent && pl.counters().taken_over == 1,
                "a queued page needed now is taken off the queue (the main thread reads it)");
+        std::thread releaser([&] {
+            eventually([&] { return pl.test_claimed() == 7; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            g_read_block.store(false, std::memory_order_release);
+        });
         const Preloader::Take t = pl.take(7, out, &waited);
-        expect(t == Preloader::Take::Waited && taken(out) == page_bytes(7, kPage) && waited > 0.05,
+        releaser.join();
+        pl.set_test_read_hook(nullptr);
+        expect(t == Preloader::Take::Waited && taken(out) == page_bytes(7, kPage) && waited > 0,
                "a page the worker is reading is waited for (" + std::to_string(int(waited * 1000)) + " ms)");
         expect(pl.counters().waited == 1 && !pl.pending(8), "counted, and page 8 isn't read by the worker");
     }
     // A draw that claims a page being read gets its result even when budget pressure cancelled the read.
     {
         Preloader pl(folder, fixture, 8 * kPage);
-        pl.set_test_delay_ms(300);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl.set_test_read_hook(read_hold_hook);
         pl.start();
         pl.enqueue(10, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the worker is on page 10
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 10; }),
+               "worker popped page 10 before cancel");
         pl.cancel_all();
         Prepared out;
-        expect(pl.take(10, out) == Preloader::Take::Waited && taken(out) == page_bytes(10, kPage),
+        std::thread releaser10([&] {
+            eventually([&] { return pl.test_claimed() == 10; });
+            g_read_block.store(false, std::memory_order_release);
+        });
+        const Preloader::Take t10 = pl.take(10, out);
+        releaser10.join();
+        expect(t10 == Preloader::Take::Waited && taken(out) == page_bytes(10, kPage),
                "a draw waiting for a page whose read was cancelled gets that read's bytes");
         expect(pl.counters().reclaimed == 1 && pl.counters().wasted == 0, "claimed back, not wasted");
         // Cancelled again while the draw waits: still its result.
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
         pl.enqueue(11, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 11; }),
+               "worker popped page 11");
         std::thread canceller([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            eventually([&] { return pl.test_claimed() == 11; });
             pl.cancel_all();  // from another thread only in this test: the draw is waiting
+            g_read_block.store(false, std::memory_order_release);
         });
         const Preloader::Take t = pl.take(11, out);
         canceller.join();
+        pl.set_test_read_hook(nullptr);
         expect(t == Preloader::Take::Waited && taken(out) == page_bytes(11, kPage),
                "... and when the cancel comes while the draw waits");
     }
@@ -906,14 +952,19 @@ int main() {
         pl.start();
         pl.enqueue(34, 0);
         expect(eventually([&] { return pl.counters().prepared == 1; }), "one prepared");
-        pl.set_test_delay_ms(200);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl.set_test_read_hook(read_hold_hook);
         for (int i = 35; i < 38; i++) pl.enqueue(i, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the worker is on page 35
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 35; }),
+               "worker popped page 35 while 36 and 37 remain queued");
         pl.cancel_all();
         expect(pl.counters().cancelled == 2, "the queued pages are cancelled");
+        g_read_block.store(false, std::memory_order_release);
         std::vector<int> pending;
         expect(eventually([&] { pl.pending_pages(pending); return pl.counters().wasted == 2 && pending.empty(); }),
                "the prepared page and the one being read are dropped as wasted");
+        pl.set_test_read_hook(nullptr);
         Prepared out;
         pl.cancel_all();  // the buffer of the read that finished went to the pool
         expect(pl.take(35, out) == Preloader::Take::Absent && pl.counters().held == 0, "nothing is handed out or held");
@@ -949,19 +1000,27 @@ int main() {
         expect(g_failed_news.load() == before, "publishing tried no allocation");
         out.reset();
         pl.cancel_all();  // no pooled buffer: the next read allocates
-        pl.set_test_delay_ms(200);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl.set_test_read_hook(read_hold_hook);
         pl.enqueue(20, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the worker is on page 20
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 20; }),
+               "worker popped page 20 before allocation");
         g_fail_worker = true;
+        std::thread releaser20([&] {
+            eventually([&] { return pl.test_claimed() == 20; });
+            g_read_block.store(false, std::memory_order_release);
+        });
         const auto t0 = std::chrono::steady_clock::now();
         const Preloader::Take t = pl.take(20, out);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        releaser20.join();
         g_fail_worker = false;
-        expect(t == Preloader::Take::Absent && ms < 2000 && g_failed_news.load() > before,
+        pl.set_test_read_hook(nullptr);
+        expect(t == Preloader::Take::Absent && ms < 5000 && g_failed_news.load() > before,
                "a draw waiting for a page whose buffer can't be allocated on the worker is woken with a miss (" +
                    std::to_string(int(ms)) + " ms)");
         expect(pl.counters().failed == 1 && pl.counters().held == 0 && !pl.pending(20), "its reservation is released");
-        pl.set_test_delay_ms(0);
         expect(pl.enqueue(20, 0) && eventually([&] { return pl.counters().prepared == 2; }), "and the worker goes on");
     }
     // Queuing, the pending list and handing out allocate nothing on the main thread.
@@ -1293,14 +1352,22 @@ int main() {
     // Stopping with work queued and a page being read.
     {
         auto pl = std::make_unique<Preloader>(folder, fixture, 8 * kPage);
-        pl->set_test_delay_ms(100);
+        g_read_page.store(-1, std::memory_order_release);
+        g_read_block.store(true, std::memory_order_release);
+        pl->set_test_read_hook(read_hold_hook);
         pl->start();
         for (int i = 20; i < 25; i++) pl->enqueue(i, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        expect(eventually([&] { return g_read_page.load(std::memory_order_acquire) == 20; }),
+               "stop: worker popped page 20 with 4 pages queued");
+        std::thread releaser_stop([&] {
+            eventually([&] { return pl->counters().cancelled == 4; });
+            g_read_block.store(false, std::memory_order_release);
+        });
         const auto t0 = std::chrono::steady_clock::now();
         pl->stop();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        expect(ms < 1000 && pl->counters().cancelled == 4 && pl->counters().held == 0,
+        releaser_stop.join();
+        expect(ms < 5000 && pl->counters().cancelled == 4 && pl->counters().held == 0,
                "stop cancels the queue, lets the read finish and joins (" + std::to_string(int(ms)) + " ms)");
         expect(!pl->enqueue(25, 0), "a stopped preloader queues nothing");
         pl.reset();

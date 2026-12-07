@@ -382,6 +382,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(test_calls SOURCES tests/player/test_calls_test.cpp RUNTIME BUILD_DIR)
   # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.
   radical_add_test(hidden_pacing SOURCES tests/player/hidden_pacing_test.cpp RUNTIME BUILD_DIR)
+  # Fixed-display Screen.SetResolution clamping and desktop work-area fitting.
+  radical_add_test(screen SOURCES tests/player/screen_test.cpp RUNTIME BUILD_DIR)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
   radical_add_test(send_message SOURCES tests/player/send_message_test.cpp RUNTIME BUILD_DIR)
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.

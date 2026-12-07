@@ -171,12 +171,13 @@ bool make_dir(const std::string& path) {
 }
 
 void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {
-    current = {1280, 720, 60};
+    current = {1920, 1080, 60};
     modes.push_back({1280, 720, 60});
     modes.push_back({1920, 1080, 60});
 }
 
 bool window_client_limit(int&, int&) { return false; }
+bool fixed_display() { return false; }
 
 int32_t system_language() {
     const char* loc = std::getenv("LC_ALL");

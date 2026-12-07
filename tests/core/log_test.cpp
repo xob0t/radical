@@ -22,6 +22,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#else
+#include <ctime>
 #endif
 
 #include "core/log.h"
@@ -60,6 +62,23 @@ int index_of(const std::vector<std::string>& lines, const std::string& text) {
 }
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+double thread_cpu_seconds() {
+#ifdef _WIN32
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut)) return -1.0;
+    const auto to_u64 = [](const FILETIME& ft) -> uint64_t {
+        return (uint64_t(ft.dwHighDateTime) << 32) | uint64_t(ft.dwLowDateTime);
+    };
+    return double(to_u64(kt) + to_u64(ut)) * 1e-7;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1.0;
+    return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+#else
+    return -1.0;
+#endif
+}
 
 // Ends the test if a step hangs (a deadlock is what some of these look for).
 class Watchdog {
@@ -845,6 +864,65 @@ int main() {
         expect(contains(lines, "I part1    inflight-1-partial-batch-must-finish-cleanly-end") &&
                    contains(lines, "E emerg1   emergency line after inflight == 1"),
                "emergency_drain with inflight == 1 drains remaining [batch_done, batch_n) bytes cleanly");
+    }
+
+    // High-priority producer flooding far more than the ring while the log device is slow:
+    // completes within bounded wall time (no deadlock or writer starvation), loses or reorders
+    // nothing, and sleeps rather than spin-waiting (producer CPU time stays well below wall time).
+    {
+        static std::atomic<int> g_slow_write_ms{0};
+        g_slow_write_ms.store(15);  // ~15 ms per 64 KiB batch (comparable to Vita memory card writes)
+        auto slow_device = [](size_t n) -> long {
+            const int delay = g_slow_write_ms.load(std::memory_order_relaxed);
+            if (delay > 0) sleep_ms(delay);
+            return long(n);
+        };
+        radical::log_set_device_hook_for_test(slow_device);
+        radical::log_open(path.c_str());
+
+        // ~12x kLogQueueBytes (~3 MiB = ~48 batches of 64 KiB -> ~700 ms of device I/O wall time),
+        // enough to fill the 256 KiB ring repeatedly and force the producer into QLock::wait.
+        const int n = int(radical::kLogQueueBytes / 1000) * 12;
+        double wall_s = 0.0;
+        double cpu_s = -1.0;
+        {
+            Watchdog dog(15, "high-priority producer flooding full ring");
+            std::thread producer([&] {
+#ifdef _WIN32
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+                const std::string body(980, 'f');
+                const auto t0 = std::chrono::steady_clock::now();
+                const double c0 = thread_cpu_seconds();
+                for (int i = 0; i < n; i++) RLOG("flood", "%06d %s", i, body.c_str());
+                const double c1 = thread_cpu_seconds();
+                wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (c0 >= 0.0 && c1 >= 0.0) cpu_s = c1 - c0;
+            });
+            producer.join();
+        }
+        g_slow_write_ms.store(0);
+        const bool closed = radical::log_close();
+        radical::log_set_device_hook_for_test(nullptr);
+
+        const std::vector<std::string> lines = lines_of(path);
+        int seen = 0;
+        bool ordered = true;
+        for (const std::string& l : lines) {
+            int i = -1;
+            if (std::sscanf(l.c_str(), "I flood    %d", &i) != 1) continue;
+            if (i != seen) ordered = false;
+            seen++;
+        }
+        const bool waited = !contains(lines, "callers waited for room 0 times");
+        const bool no_spin = cpu_s < 0.0 || wall_s < 0.2 || cpu_s < wall_s * 0.5;
+        std::printf("high-prio flood: %d lines in %.3f s wall, %.3f s producer CPU\n", seen, wall_s, cpu_s);
+        expect(closed && seen == n && ordered,
+               "high-priority ring flood completes without deadlock, loss, or reordering (" +
+                   std::to_string(seen) + " of " + std::to_string(n) + ")");
+        expect(waited, "high-priority ring flood filled the ring and waited for room");
+        expect(no_spin, "high-priority ring flood slept instead of spinning (" + std::to_string(cpu_s) +
+                            " s CPU vs " + std::to_string(wall_s) + " s wall)");
     }
 
     // A host that returns from main with the log open: the writer is stopped at exit, not left waiting.

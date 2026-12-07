@@ -88,6 +88,9 @@ void set_game_module(uintptr_t base, uintptr_t size);
 
 // Registers everything. Call after il2cpp_init. Returns false if no engine icalls were found.
 bool bind_all();
+// True if implemented icalls are wrapped in counting thunks (for icall-report.txt / RADICAL_ICALL_TRACE);
+// false when bound directly to their C++ implementation (default on PS Vita unless RADICAL_ICALL_COUNT=1).
+bool counting_implemented();
 // Writes every generated icall name, one per line, sorted.
 bool dump_names(const char* path);
 

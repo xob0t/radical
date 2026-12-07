@@ -147,6 +147,11 @@ public:
     size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
     // The producer will write no more (end without loop, a decode error, or no opening) and all was read.
     bool drained() const;
+    // The producer has finished writing (EOF without loop, decode error, or failed open); unread frames may remain.
+    bool producer_done() const {
+        return state_.load(std::memory_order_acquire) == kFailed || finished_.load(std::memory_order_acquire) ||
+               error_.load(std::memory_order_acquire);
+    }
 
     const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }
     // Once opened: the clip's channels, and the clip frame the stream starts at (atomic; requested_frame()
@@ -249,6 +254,7 @@ struct MixerConfig {
     int virtual_voices = 512;  // AudioManager m_VirtualVoiceCount
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
     int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
+    int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
 };
 
 class Mixer {
@@ -397,6 +403,8 @@ public:
         has_mem_worker_open_hook_.store(bool(mem_worker_open_hook_), std::memory_order_release);
     }
     void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
+    bool cached_pending_for_test() const { return cached_pending_.load(std::memory_order_acquire); }
+    uint64_t streamer_idle_timeouts() const { return streamer_idle_timeouts_.load(std::memory_order_acquire); }
 
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
@@ -532,6 +540,7 @@ private:
     std::atomic<int> worker_reads_{0}, worker_opens_{0};
     std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
     std::atomic<bool> cached_pending_{false};  // a Play made a stream whose first part is in memory (streamer_main)
+    std::atomic<uint64_t> streamer_idle_timeouts_{0};
     std::atomic<int64_t> worker_ns_{0};
     std::atomic<int> waiting_{0};
     // Start records (main thread), and the delays the mixer thread hands back for them (a ring it writes, collect()

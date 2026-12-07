@@ -141,6 +141,9 @@ struct DispatchScope {
     ~DispatchScope();
     DispatchScope(const DispatchScope&) = delete;
     DispatchScope& operator=(const DispatchScope&) = delete;
+
+private:
+    bool on_main_ = false;
 };
 
 // The run's distinct exceptions (scripting/exception_table.h).

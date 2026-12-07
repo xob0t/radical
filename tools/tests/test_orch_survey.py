@@ -353,6 +353,32 @@ class SurveyToolTest(unittest.TestCase):
             self.assertEqual(seen["audio"], "null")
             self.assertEqual(seen["keep"], "kept")
 
+    def test_parse_run_logs_direct_bound_icalls_not_reported_as_total(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            counted_work = tmp / "counted"
+            _write_fake_logs(counted_work, "TitleMenu", frames=100)
+            counted = survey.parse_run_logs(counted_work, "TitleMenu")
+            self.assertEqual(counted["total_icalls"], 120)
+            self.assertEqual(counted["stubbed_icalls"], 8)
+
+            direct_work = tmp / "direct"
+            run_dir = direct_work / "run"
+            run_dir.mkdir(parents=True)
+            (run_dir / "icall-report.txt").write_text(
+                "Frames completed: 100\n"
+                "end of run: active scene 'TitleMenu'\n\n"
+                "Managed exceptions (0 distinct)\n"
+                "----------------------------------------\n\n"
+                "Icalls called, in first-call order (13: 0 implemented, 13 stubbed)\n"
+                "  (implemented icalls were bound directly; set RADICAL_ICALL_COUNT=1 to count them)\n"
+                "-----------------------------------------------------------------\n",
+                encoding="utf-8",
+            )
+            direct = survey.parse_run_logs(direct_work, "TitleMenu")
+            self.assertIsNone(direct["total_icalls"])
+            self.assertEqual(direct["stubbed_icalls"], 13)
+
 
 if __name__ == "__main__":
     unittest.main()

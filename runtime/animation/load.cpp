@@ -676,17 +676,33 @@ Object* ClipData::resolve(int32_t file_id, int64_t path_id) const {
 
 Object* ClipData::resolve_pptr(int32_t index) const {
     if (index < 0 || size_t(index) >= pptrs.size()) return nullptr;
+    const size_t idx = size_t(index);
+#if defined(__GNUC__) || defined(__clang__)
+    if (idx < pptr_resolved.size() && __atomic_load_n(&pptr_resolved[idx], __ATOMIC_ACQUIRE) != 0) {
+        const int32_t id = pptr_ids[idx];
+        return id ? find_object(id) : nullptr;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lock(resolve_mutex);
-        if (pptr_resolved[size_t(index)]) {
-            const int32_t id = pptr_ids[size_t(index)];
+        if (pptr_resolved[idx]) {
+            const int32_t id = pptr_ids[idx];
             return id ? find_object(id) : nullptr;
         }
     }
-    Object* o = resolve(pptrs[size_t(index)].file_id, pptrs[size_t(index)].path_id);
+    Object* o = resolve(pptrs[idx].file_id, pptrs[idx].path_id);
     std::lock_guard<std::mutex> lock(resolve_mutex);
-    pptr_resolved[size_t(index)] = 1;
-    pptr_ids[size_t(index)] = o ? o->instance_id : 0;
+    if (!pptr_resolved[idx]) {
+        pptr_ids[idx] = o ? o->instance_id : 0;
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&pptr_resolved[idx], uint8_t(1), __ATOMIC_RELEASE);
+#else
+        pptr_resolved[idx] = 1;
+#endif
+    } else {
+        const int32_t id = pptr_ids[idx];
+        return id ? find_object(id) : nullptr;
+    }
     return o;
 }
 
@@ -724,8 +740,55 @@ float ClipData::sample_curve(uint32_t curve, float t) const {
 }
 
 void ClipData::sample(float t, float* out) const {
-    const uint32_t n = curve_count();
-    for (uint32_t i = 0; i < n; i++) out[i] = sample_curve(i, t);
+    // 1. Streamed curves.
+    const Segment* seg_data = segs.data();
+    const uint32_t* sb = seg_begin.data();
+    for (uint32_t i = 0; i < streamed_count; i++) {
+        const uint32_t b = sb[i], e = sb[i + 1];
+        if (b == e) {
+            out[i] = 0.0f;
+            continue;
+        }
+        uint32_t lo = b, hi = e;
+        while (hi - lo > 1) {
+            const uint32_t mid = (lo + hi) >> 1;
+            if (seg_data[mid].time <= t) lo = mid;
+            else hi = mid;
+        }
+        const Segment& s = seg_data[lo];
+        if (!std::isfinite(s.time) || s.time < -1e30f) {
+            out[i] = s.d;
+        } else {
+            const float dt = t - s.time;
+            out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+        }
+    }
+    // 2. Dense curves: compute frame indices and blend weight once for all curves.
+    float* out_d = out + streamed_count;
+    if (dense_count > 0) {
+        if (dense_frames <= 0) {
+            std::memset(out_d, 0, size_t(dense_count) * sizeof(float));
+        } else {
+            float f = (t - dense_begin) * dense_rate;
+            if (!(f > 0.0f)) f = 0.0f;
+            const float last = float(dense_frames - 1);
+            if (f > last) f = last;
+            const int32_t i0 = int32_t(f);
+            const int32_t i1 = i0 + 1 < dense_frames ? i0 + 1 : i0;
+            const float w = f - float(i0);
+            const float* row0 = dense.data() + size_t(i0) * dense_count;
+            if (i0 == i1 || w == 0.0f) {
+                std::memcpy(out_d, row0, size_t(dense_count) * sizeof(float));
+            } else {
+                const float* row1 = dense.data() + size_t(i1) * dense_count;
+                for (uint32_t i = 0; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
+            }
+        }
+    }
+    // 3. Constant curves.
+    if (!constants.empty()) {
+        std::memcpy(out_d + dense_count, constants.data(), constants.size() * sizeof(float));
+    }
 }
 
 }  // namespace radical::anim

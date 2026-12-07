@@ -10,8 +10,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +26,7 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 import build  # noqa: E402
 import pack as packs  # noqa: E402
+import vita  # noqa: E402
 from helpers import CSC, csc, fresh  # noqa: E402
 
 
@@ -284,10 +288,68 @@ class RadicalBackendRooting(unittest.TestCase):
     UnityEngine.UI MonoBehaviours, ISerializationCallbackReceiver, StateMachineBehaviour,
     PlayableBehaviour/PlayableAsset, [RuntimeInitializeOnLoadMethod], and --preserve-list."""
 
+    _staged_dn2cpp = None
+
+    @staticmethod
+    def _rmtree(path):
+        def _clear_ro(func, p, _exc):
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_ro)
+        else:
+            shutil.rmtree(path, onerror=_clear_ro)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._staged_dn2cpp is not None:
+            cls._rmtree(cls._staged_dn2cpp)
+            cls._staged_dn2cpp = None
+        super().tearDownClass()
+
     def _find_dn2cpp_and_dotnet(self):
         a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
         p = build.Paths(a, None)
-        return p.dn2cpp, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
+        dn2cpp_root = p.dn2cpp
+        if not dn2cpp_root or not p.dotnet:
+            return dn2cpp_root, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
+        if os.environ.get("RADICAL_DN2CPP_UNPINNED") != "1":
+            try:
+                vita.dn2cpp_source(dn2cpp_root, allow_unpinned=False)
+            except vita.Failed:
+                # work/dn2cpp is stale or unpatched relative to this branch's dn2cpp-radical.patch.
+                # Stage a clean temporary checkout at DN2CPP_BASE + DN2CPP_PATCH so the tests always
+                # exercise the current branch's patch without mutating the shared checkout.
+                if self.__class__._staged_dn2cpp is None:
+                    has_base = subprocess.run(
+                        ["git", "-C", str(dn2cpp_root), "cat-file", "-e", f"{vita.DN2CPP_BASE}^{{commit}}"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if has_base.returncode != 0:
+                        self.skipTest(
+                            f"local dn2cpp checkout ({dn2cpp_root}) does not contain pinned base {vita.DN2CPP_BASE}"
+                        )
+                    tmp = Path(tempfile.mkdtemp(prefix="radical-dn2cpp-test-"))
+                    try:
+                        subprocess.run(
+                            ["git", "clone", "--quiet", "--no-checkout", str(dn2cpp_root), str(tmp)],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                        subprocess.run(
+                            ["git", "-C", str(tmp), "checkout", "--quiet", vita.DN2CPP_BASE],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                        subprocess.run(
+                            ["git", "-C", str(tmp), "apply", str(vita.DN2CPP_PATCH)],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                    except (OSError, subprocess.CalledProcessError):
+                        self._rmtree(tmp)
+                        raise
+                    self.__class__._staged_dn2cpp = tmp
+                dn2cpp_root = self.__class__._staged_dn2cpp
+        return dn2cpp_root, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
 
     def test_multi_assembly_and_unity_callback_rooting(self):
         if not CSC.is_file():
@@ -1056,6 +1118,26 @@ namespace AppMain {
 
         # 4. Per-interface itfmethods_ tables omitted under --trim-reflection.
         self.assertNotIn("itfmethods_", gen)
+
+        # 5. Contiguous static array tail marker: dn2cpp_type_registry_array_start partitions non-array and array rows.
+        cnt_m = re.search(r"const int32_t dn2cpp_type_registry_count = (\d+);", gen)
+        arr_m = re.search(r"const int32_t dn2cpp_type_registry_array_start = (\d+);", gen)
+        self.assertIsNotNone(cnt_m, "dn2cpp_type_registry_count not found")
+        self.assertIsNotNone(arr_m, "dn2cpp_type_registry_array_start not found")
+        reg_count = int(cnt_m.group(1))
+        arr_start = int(arr_m.group(1))
+        self.assertGreater(arr_start, 0)
+        self.assertLess(arr_start, reg_count)
+        reg_m = re.search(r"const Dn2CppTypeRegEntry dn2cpp_type_registry\[\] = \{ (.*?) \};", gen)
+        self.assertIsNotNone(reg_m, "dn2cpp_type_registry[] not found")
+        handles = re.findall(r'\{ "(?:[^"\\]|\\.)*", (&[A-Za-z0-9_]+),', reg_m.group(1))
+        self.assertEqual(len(handles), reg_count)
+        for idx, h in enumerate(handles):
+            is_arr = h.startswith("&ti_arr_") or h.startswith("&ti_md_")
+            if idx < arr_start:
+                self.assertFalse(is_arr, f"array handle {h} appeared before array_start {arr_start} at {idx}")
+            else:
+                self.assertTrue(is_arr, f"non-array handle {h} appeared at/after array_start {arr_start} at {idx}")
 
 
 if __name__ == "__main__":

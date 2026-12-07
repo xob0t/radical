@@ -1425,7 +1425,7 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
                 return nullptr;
             std::shared_ptr<NativeAnimationCurve> native = acquire_animation_curve(ptr);
             if (!native) return nullptr;
-            std::lock_guard<std::mutex> lock(native->mutex);
+            std::lock_guard<NativeAnimationCurve::Mutex> lock(native->mutex);
             return native->keys.size() >= 2 ? native : nullptr;
         };
         c.mix_in_curve = authored("m_MixInCurve");
@@ -2691,10 +2691,12 @@ void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool inc
 namespace {
 
 void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
-                                        const std::vector<std::pair<int32_t, bool>>& mb_was_active) {
+                                        const std::vector<std::pair<int32_t, bool>>& mb_was_active,
+                                        bool has_particles, bool has_directors) {
     // Particle systems play on activation (Play On Awake) and stop and clear on deactivation, before scripts'
     // OnEnable and OnDisable see them.
-    particles::hierarchy_activity_changed(tree_ids);
+    if (has_particles) particles::hierarchy_activity_changed(tree_ids);
+    const uint64_t director_gen_before = has_directors ? 0 : class_generation(ClassID::PlayableDirector);
     // Activation pass: scripts that transitioned inactive -> active, in execution order.
     std::vector<MonoBehaviour*> to_wake;
     for (const auto& [mb_id, wa] : mb_was_active) {
@@ -2727,26 +2729,49 @@ void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
     }
 
     // PlayableDirector activation/deactivation transitions, re-checking state per director.
-    for (int32_t gid : tree_ids) {
-        GameObject* g = live_game_object(gid);
-        if (!g || g->destroying) continue;
-        const bool now_active = active_in_hierarchy(g);
+    // Skip scanning tree_ids when the subtree had no PlayableDirectors and none were created during script callbacks.
+    if (has_directors || class_generation(ClassID::PlayableDirector) != director_gen_before) {
         std::vector<int32_t> dir_ids;
-        for (Component* c : g->components)
-            if (c->class_id == ClassID::PlayableDirector) dir_ids.push_back(c->instance_id);
-        for (int32_t did : dir_ids) {
-            PlayableDirector* pd = live_director(did);
-            if (!pd || pd->destroying || !pd->game_object) continue;
-            if (now_active && active_in_hierarchy(pd->game_object)) {
-                if (pd->enabled && pd->initial_state == 1 && pd->play_state == 0 && !pd->started_initial) {
-                    pd->started_initial = true;
-                    director_play(pd);
+        for (int32_t gid : tree_ids) {
+            GameObject* g = live_game_object(gid);
+            if (!g || g->destroying) continue;
+            const bool now_active = active_in_hierarchy(g);
+            dir_ids.clear();
+            for (Component* c : g->components)
+                if (c->class_id == ClassID::PlayableDirector) dir_ids.push_back(c->instance_id);
+            for (int32_t did : dir_ids) {
+                PlayableDirector* pd = live_director(did);
+                if (!pd || pd->destroying || !pd->game_object) continue;
+                if (now_active && active_in_hierarchy(pd->game_object)) {
+                    if (pd->enabled && pd->initial_state == 1 && pd->play_state == 0 && !pd->started_initial) {
+                        pd->started_initial = true;
+                        director_play(pd);
+                    }
+                } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
+                    pd->play_state = 0;
+                    pd->graph_active = false;
+                    pd->started_initial = false;
                 }
-            } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
-                pd->play_state = 0;
-                pd->graph_active = false;
-                pd->started_initial = false;
             }
+        }
+    }
+}
+
+void reset_inactive_directors_in_subtree(GameObject* root) {
+    static ClassCache<PlayableDirector> director_cache{ClassID::PlayableDirector};
+    const auto dirs = director_cache.get();
+    if (!dirs || dirs->empty()) return;
+    Transform* root_t = root ? root->transform() : nullptr;
+    if (!root_t) return;
+    for (PlayableDirector* pd : *dirs) {
+        if (!pd || pd->destroying || !pd->game_object) continue;
+        if (pd->play_state == 0 && !pd->graph_active && !pd->started_initial) continue;
+        Transform* dt = pd->game_object->transform();
+        if (!dt) continue;
+        if ((dt == root_t || dt->is_child_of(root_t)) && !active_in_hierarchy(pd->game_object)) {
+            pd->play_state = 0;
+            pd->graph_active = false;
+            pd->started_initial = false;
         }
     }
 }
@@ -2760,21 +2785,35 @@ void set_active(GameObject* go, bool active) {
         go->set_active_self(active);
         return;
     }
+    // If an ancestor is inactive, toggling activeSelf changes no object's activeInHierarchy.
+    if (Transform* t = go->transform(); t && t->parent && t->parent->game_object &&
+        !active_in_hierarchy(t->parent->game_object)) {
+        go->set_active_self(active);
+        reset_inactive_directors_in_subtree(go);
+        return;
+    }
     std::vector<GameObject*> tree;
     collect_hierarchy(go, tree);
     std::vector<int32_t> tree_ids;
     tree_ids.reserve(tree.size());
     std::vector<std::pair<int32_t, bool>> mb_was_active;
+    mb_was_active.reserve(tree.size());
+    bool has_particles = false;
+    bool has_directors = false;
     for (GameObject* g : tree) {
         tree_ids.push_back(g->instance_id);
         bool wa = active_in_hierarchy(g);
         for (Component* c : g->components) {
             if (c->class_id == ClassID::MonoBehaviour)
                 mb_was_active.push_back({c->instance_id, wa});
+            else if (c->class_id == ClassID::ParticleSystem)
+                has_particles = true;
+            else if (c->class_id == ClassID::PlayableDirector)
+                has_directors = true;
         }
     }
     go->set_active_self(active);
-    dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
+    dispatch_hierarchy_activity_change(tree_ids, mb_was_active, has_particles, has_directors);
 }
 
 void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) {
@@ -2786,23 +2825,62 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         t->set_parent(new_parent, world_position_stays);
         return;
     }
-    std::vector<GameObject*> tree;
-    collect_hierarchy(go, tree);
+    const bool old_parent_active = !t->parent || !t->parent->game_object || active_in_hierarchy(t->parent->game_object);
+    const bool new_parent_active = !new_parent || !new_parent->game_object || active_in_hierarchy(new_parent->game_object);
+    const bool activity_may_change = go->active_self() && (old_parent_active != new_parent_active);
     std::vector<int32_t> tree_ids;
-    tree_ids.reserve(tree.size());
     std::vector<std::pair<int32_t, bool>> mb_was_active;
-    for (GameObject* g : tree) {
-        tree_ids.push_back(g->instance_id);
-        bool wa = active_in_hierarchy(g);
-        for (Component* c : g->components) {
-            if (c->class_id == ClassID::MonoBehaviour)
-                mb_was_active.push_back({c->instance_id, wa});
+    bool has_particles = false;
+    bool has_directors = false;
+    if (activity_may_change) {
+        std::vector<GameObject*> tree;
+        collect_hierarchy(go, tree);
+        tree_ids.reserve(tree.size());
+        mb_was_active.reserve(tree.size());
+        for (GameObject* g : tree) {
+            tree_ids.push_back(g->instance_id);
+            bool wa = active_in_hierarchy(g);
+            for (Component* c : g->components) {
+                if (c->class_id == ClassID::MonoBehaviour)
+                    mb_was_active.push_back({c->instance_id, wa});
+                else if (c->class_id == ClassID::ParticleSystem)
+                    has_particles = true;
+                else if (c->class_id == ClassID::PlayableDirector)
+                    has_directors = true;
+            }
         }
     }
     auto* rt = dynamic_cast<RectTransform*>(t);
     const Rect rect_before = rt ? rt->rect() : Rect{0, 0, 0, 0};
     t->set_parent(new_parent, world_position_stays);
-    dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
+    if (activity_may_change) {
+        dispatch_hierarchy_activity_change(tree_ids, mb_was_active, has_particles, has_directors);
+    } else {
+        // Even when activeInHierarchy did not change (e.g. fresh Instantiate then SetParent onto an
+        // active parent), unreconciled ParticleSystems must reconcile here so Play On Awake draws
+        // seeds from next_auto_seed() in the same order as main.
+        if (particles::has_unreconciled()) {
+            std::vector<GameObject*> tree;
+            collect_hierarchy(go, tree);
+            bool subtree_has_ps = false;
+            for (GameObject* g : tree) {
+                for (Component* c : g->components) {
+                    if (c->class_id == ClassID::ParticleSystem) {
+                        subtree_has_ps = true;
+                        break;
+                    }
+                }
+                if (subtree_has_ps) break;
+            }
+            if (subtree_has_ps) {
+                std::vector<int32_t> ps_tree_ids;
+                ps_tree_ids.reserve(tree.size());
+                for (GameObject* g : tree) ps_tree_ids.push_back(g->instance_id);
+                particles::hierarchy_activity_changed(ps_tree_ids);
+            }
+        }
+        reset_inactive_directors_in_subtree(go);
+    }
     // A new parent can change a stretched RectTransform's size: OnRectTransformDimensionsChange, as from a setter.
     if (rt && !rt->is_destroyed()) render::rect_transform_resized(rt, rect_before);
     // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.
@@ -2891,6 +2969,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     mb_pairs.reserve(orig_gos.size());
 
     int32_t target_scene = (parent && parent->game_object) ? parent->game_object->scene_handle : g_active_scene_handle;
+    std::vector<Component*> src_components;
     for (size_t gi = 0; gi < orig_gos.size(); gi++) {
         GameObject* src_go = orig_gos[gi];
         auto* dst_go = new GameObject();
@@ -2903,8 +2982,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         dst_go->managed_class = src_go->managed_class.load(std::memory_order_acquire);
         clone_map.insert(src_go, dst_go);
 
-        // A copy: script constructors below may add or destroy components of the source.
-        const std::vector<Component*> src_components = src_go->components;
+        // Reuse one scratch copy: script constructors below may add or destroy components of the source.
+        src_components.assign(src_go->components.begin(), src_go->components.end());
         if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
@@ -3096,30 +3175,32 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         Il2CppObject* dst_obj = managed::bound_wrapper(dst_mb);
         if (klass && src_obj && dst_obj) assets::clone_managed_fields(src_obj, dst_obj, klass, clone_map);
     }
-    // Remap internal PlayableDirector bindings and ParticleSystem references (instance ids) inside the cloned subtree.
-    std::unordered_map<int32_t, int32_t> id_map;
+    // Remap internal PlayableDirector bindings and ParticleSystem references (instance ids) inside the cloned subtree
+    // directly through find_object() + clone_map (avoids building an O(N) instance_id hash map for the whole prefab).
+    auto remap_instance_id = [](int32_t id, void* ctx) -> int32_t {
+        if (!id) return 0;
+        const auto& map = *static_cast<const assets::ObjectRemap*>(ctx);
+        if (Object* src = find_object(id)) {
+            if (Object* dst = map.find_or_null(src)) return dst->instance_id;
+        }
+        return id;
+    };
     for (GameObject* src_go : orig_gos) {
         auto* dst_go = static_cast<GameObject*>(clone_map.find_or_null(src_go));
         if (!dst_go || dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
-            if (c->class_id != ClassID::PlayableDirector && c->class_id != ClassID::ParticleSystem) continue;
-            if (id_map.empty()) {
-                id_map.reserve(clone_map.used);
-                for (const assets::ObjectRemap::Slot& s : clone_map.slots) {
-                    if (s.key && s.value) id_map[s.key->instance_id] = s.value->instance_id;
-                }
-            }
             if (c->class_id == ClassID::ParticleSystem) {
-                particles::remap_references(static_cast<particles::ParticleSystem*>(c), id_map);
+                particles::remap_references(static_cast<particles::ParticleSystem*>(c), remap_instance_id, &clone_map);
                 continue;
             }
+            if (c->class_id != ClassID::PlayableDirector) continue;
             auto* dpd = static_cast<PlayableDirector*>(c);
             for (auto& b : dpd->scene_bindings) {
-                if (auto it = id_map.find(b.key_id); it != id_map.end()) b.key_id = it->second;
-                if (auto it = id_map.find(b.value_id); it != id_map.end()) b.value_id = it->second;
+                b.key_id = remap_instance_id(b.key_id, &clone_map);
+                b.value_id = remap_instance_id(b.value_id, &clone_map);
             }
             for (auto& e : dpd->exposed_references)
-                if (auto it = id_map.find(e.value_id); it != id_map.end()) e.value_id = it->second;
+                e.value_id = remap_instance_id(e.value_id, &clone_map);
         }
     }
 
@@ -4189,6 +4270,14 @@ int run(const Options& options) {
         return 2;
     }
 
+    const char* render_shots = std::getenv("RADICAL_RENDER_SHOT");
+    if (render_shots && *render_shots && !render::device()) {
+        RERROR("player", "RADICAL_RENDER_SHOT=%s requested, but no GPU device is available (on headless Linux with DXVK-native, run under xvfb-run)",
+               render_shots);
+        report::write(options.report_path);
+        return 1;
+    }
+
     // Scene load: every object is created first, then Awake and OnEnable per script.
     icalls::set_phase("scene load");
     std::vector<MonoBehaviour*> scene_scripts;
@@ -4232,7 +4321,11 @@ int run(const Options& options) {
             RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
                    options.probe.c_str());
         }
-        icalls::set_phase("shutdown");
+        if (render::render_shot_failed()) {
+        RERROR("player", "RADICAL_RENDER_SHOT capture failed (see errors above)");
+        if (rc == 0) rc = 1;
+    }
+    icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;
     }
@@ -4395,6 +4488,10 @@ int run(const Options& options) {
     // Without a frame limit (or stopped early), the last frame's progress line is written here.
     if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
         probe_progress("frame " + std::to_string(last_frame) + " end");
+    if (render::render_shot_failed()) {
+        RERROR("player", "RADICAL_RENDER_SHOT capture failed (see errors above)");
+        if (rc == 0) rc = 1;
+    }
     icalls::set_phase("shutdown");
     player_loop::log_summary();
     flush_graveyard_and_prune_ticks();

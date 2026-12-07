@@ -27,20 +27,24 @@ void test_stream_underrun() {
     b.loop = true;
     m.play(a, Mixer::When::AtDsp, 0.5);                            // frame 22050
     m.play(b, Mixer::When::AtDsp, 0.5 + double(spec.samples) / 44100);  // exactly at a's end
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the streamer opens both, well before 0.5 s
+    check(wait_for([&] {
+              return a.stream && a.stream->opened() && a.stream->available() >= 4096 && b.stream && b.stream->opened();
+          }),
+          "both scheduled streams open and prefill before 0.5 s");
     std::vector<float> out(size_t(22050 + 60000 + 10000) * 2);
     int64_t at = 0;
-    auto render = [&](int64_t frames, int pace_ms) {
+    auto render = [&](int64_t frames, bool wait_a) {
         for (int64_t k = 0; k < frames; k += 1024) {
+            if (wait_a && at < 22050 + spec.samples)
+                wait_for([&] { return a.stream->available() >= 1024 || a.stream->producer_done(); });
             m.render(&out[size_t(at) * 2], 1024);
             at += 1024;
-            if (pace_ms) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
         }
     };
-    render(22528 + 10240, 0);  // a starts at 22050, has 4096 frames, then starves
+    render(22528 + 10240, false);  // a starts at 22050, has 4096 frames, then starves
     gated->open_all = true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the streamer catches up
-    render(int64_t(out.size() / 2) - at - 1024, 3);  // about 8x real time
+    wait_for([&] { return a.stream->available() >= 8192 || a.stream->producer_done(); });
+    render(int64_t(out.size() / 2) - at - 1024, true);
     const int64_t s0 = 22050;
     auto clip_l = [&](int64_t f) { return s16(pcm[size_t(2 * f)]); };
     bool head = true, tail = true, silent_gap = true;
@@ -97,8 +101,11 @@ void first_play_tests() {
               "while its read waits for the disk the voice waits, silent (1 waiting), and isPlaying stays true");
         o.bytes->open_all = true;
         check(wait_for([&] { return clip->ready(); }), "the loader reads it once the disk answers");
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the streamer opens it
-        rig.run(4096 * 9, 1);
+        wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 36; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
         const int64_t s0 = rig.first_sound();
         bool whole = s0 >= 8192 && s0 % 1024 == 0;
         for (int64_t f = 0; whole && f < spec.samples; f++) whole = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
@@ -117,8 +124,11 @@ void first_play_tests() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s, Mixer::When::AtDsp, 0.5);  // frame 22050
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        rig.run(22050 + 32000, 1);
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int64_t k = 0; k < 22050 + 32000; k += 1024) {
+            if (k >= 20480) wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
         const int64_t s0 = rig.first_sound();
         bool exact = s0 == 22050;
         for (int64_t f = 0; exact && f < spec.samples; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
@@ -139,9 +149,11 @@ void first_play_tests() {
         rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100);
         rig.run(10240, 1);  // past its time, the read still waiting
         o.bytes->open_all = true;
-        wait_for([&] { return clip->ready(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        rig.run(4096 * 9, 1);
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 36; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
         const int64_t s0 = rig.first_sound();
         bool whole = s0 >= 10240;
         for (int64_t f = 0; whole && f < spec.samples; f++) whole = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
@@ -156,9 +168,8 @@ void first_play_tests() {
         s.clip = clip;
         rig.mixer.play(s);
         check(rig.mixer.is_playing(s), "Play of a clip whose read will fail: isPlaying at first");
-        wait_for([&] { return clip->state() == ClipAudio::State::Failed; });
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        rig.run(4096, 1);
+        wait_for([&] { return clip->state() == ClipAudio::State::Failed && s.stream && s.stream->settled(); });
+        rig.run(4096);
         check(!rig.mixer.is_playing(s) && rig.first_sound() < 0 && rig.mixer.waiting() == 0,
               "then the voice ends, silent: isPlaying false");
         Source t;
@@ -179,8 +190,8 @@ void first_play_tests() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        rig.run(4096, 1);
+        wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 3072; });
+        rig.run(4096);
         const int64_t s0 = rig.first_sound();
         bool head = s0 >= 0;
         for (int64_t f = 0; head && f < 3072 - s0; f++) head = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
@@ -223,8 +234,8 @@ void first_play_review_tests() {
         Source s;
         s.clip = clip;
         rig.mixer.play(s);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        rig.run(4096, 2);
+        wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        rig.run(4096);
         const int64_t played = rig.first_sound();
         rig.mixer.set_position(s, 40000);
         const int64_t asked = rig.mixer.position(s);
@@ -236,8 +247,11 @@ void first_play_review_tests() {
               "a seek of a voice that plays (to 40000): while its stream opens the voice is silent and still, "
               "position %lld, isPlaying", (long long)rig.mixer.position(s));
         gated->open_all = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        rig.run(8192, 2);
+        wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 8; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
         int64_t s1 = -1;
         for (size_t i = seek_at; i < rig.out.size() / 2 && s1 < 0; i++)
             if (rig.out[2 * i] != 0) s1 = int64_t(i);
@@ -285,14 +299,20 @@ void first_play_review_tests() {
         sa.clip = a;
         sb.clip = b;
         rig.mixer.play(sa);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        wait_for([&] { return sa.stream && sa.stream->opened() && sa.stream->available() >= 4096; });
         rig.mixer.play(sb);  // the loader's read of b's bank waits on the card
-        run_realtime(rig, 44100);
+        const bool sb_stuck = wait_for([&] { return gate->waiting.load(); });
+        for (int64_t k = 0; k < 44100; k += 1024) {
+            wait_for([&] { return sa.stream->available() >= 1024 || sa.stream->producer_done(); });
+            rig.run(1024);
+        }
         bool whole = true;
         for (int64_t f = 0; whole && f < 44000; f++) whole = rig.l(f) == clip_l(f);
-        check(whole && rig.mixer.stats().underruns.load() == 0 && rig.mixer.is_playing(sb) && file->handles() >= 2,
-              "a clip's bank read stuck on the card (%d handles): another clip of the same file plays a second "
-              "whole, 0 underruns", file->handles());
+        check(sb_stuck && whole && rig.mixer.stats().underruns.load() == 0 && rig.mixer.is_playing(sb) &&
+                  file->handles() >= 2,
+              "a clip's bank read stuck on the card (%d handles, stuck=%d): another clip of the same file plays a "
+              "second whole, 0 underruns",
+              file->handles(), int(sb_stuck));
         gate->open = true;
     }
     {
@@ -315,14 +335,21 @@ void first_play_review_tests() {
         sa.clip = a;
         sa.loop = true;
         rig.mixer.play(sa);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        wait_for([&] { return sa.stream && sa.stream->opened() && sa.stream->available() >= 8192; });
         rig.run(1024);
         std::vector<Source> s(20);
         for (int i = 0; i < 20; i++) {
             s[size_t(i)].clip = slow[size_t(i)];
             rig.mixer.play(s[size_t(i)]);
         }
-        run_realtime(rig, 44100 * 3 / 2);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        auto all_opened = [&] {
+            for (const Source& x : s)
+                if (!x.stream || !x.stream->opened()) return false;
+            return true;
+        };
+        while (!all_opened() && std::chrono::steady_clock::now() < deadline) run_realtime(rig, 1024);
+        rig.run(2048);
         int started = 0;
         int64_t delay = 0;
         rig.mixer.take_starts(started, delay);
@@ -350,9 +377,8 @@ void first_play_review_tests() {
         double secs = 0;
         rig.mixer.take_worker(reads, opens, secs);
         gated->open_all = true;
-        wait_for([&] { return clip->ready(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        rig.run(2048, 2);
+        wait_for([&] { return clip->ready() && t.stream && t.stream->opened(); });
+        rig.run(2048);
         int reads2 = 0, opens2 = 0;
         rig.mixer.take_worker(reads2, opens2, secs);
         check(opens + opens2 == 1 && rig.mixer.is_playing(t) && !rig.mixer.is_playing(s),
@@ -375,8 +401,11 @@ void first_play_review_tests() {
             if (realtime) {
                 RtRig rig(44100);
                 rig.mixer.play(s);
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                rig.run(44100, 1);
+                wait_for([&] { return s.stream && s.stream->opened(); });
+                for (int b = 0; b < 64 && rig.mixer.is_playing(s); b++) {
+                    wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+                    rig.run(1024);
+                }
                 ended = !rig.mixer.is_playing(s);
             } else {
                 Rig rig(44100);
@@ -471,9 +500,11 @@ void first_play_review_tests() {
               "a voice waiting for its clip's read reports its preset position (%lld, %lld), and a seek's (%lld)",
               (long long)p0, (long long)p1, (long long)p2);
         gated->open_all = true;
-        wait_for([&] { return clip->ready(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        rig.run(8192, 1);
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 8; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
         const int64_t s0 = rig.first_sound();
         bool exact = s0 >= 0;
         for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(7000 + f);
@@ -657,11 +688,15 @@ void test_mixer_thread_no_alloc_voice_finish() {
     cfg.virtual_voices = 2048;
     cfg.frame_driven = false;
     Mixer m(cfg);
+    std::atomic<int> opened{0};
+    m.set_open_hook([&](const OpenTimes& o) {
+        if (!o.clip_read) opened.fetch_add(1, std::memory_order_release);
+    });
     auto clip = ramp_clip("tiny", 100, 44100, 1);
     Source s;
     for (int i = 0; i < 1500; i++) m.play_one_shot(s, clip, 0.01f);
-    // Wait for the streamer to open all 1,500 streams so every voice runs and finishes on the next block.
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // Wait deterministically for the worker to open all 1,500 streams so every voice runs and finishes.
+    wait_for([&] { return opened.load(std::memory_order_acquire) == 1500; });
     std::vector<float> buf(1024 * 2);
     uint64_t allocs = 0, frees = 0;
     {
@@ -693,10 +728,11 @@ void test_compressed_in_memory_vorbis_no_alloc() {
     Source s;
     s.clip = clip;
     m.play(s);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; });
     std::vector<float> out(size_t(samples + 4096) * 2);
     uint64_t allocs = 0, frees = 0;
     for (int64_t at = 0; at < samples; at += 1024) {
+        wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
         {
             TrackHeap th;
             m.render(&out[size_t(at) * 2], 1024);
@@ -704,7 +740,6 @@ void test_compressed_in_memory_vorbis_no_alloc() {
             frees += th.frees();
         }
         m.collect();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     double worst = 0;
     for (int64_t i = 0; i < samples * 2 && size_t(i) < ref.size(); i++)
@@ -721,11 +756,18 @@ void test_loader_to_streamer_handoff() {
         spec.samples = 10000;
         const std::vector<uint8_t> bank = make_bank(spec);
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
-        RtRig rig(44100);
+        // Use a long idle timeout so any lost loader->streamer wakeup triggers an idle timeout instead
+        // of depending on wall-clock scheduling latency under parallel test load.
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 1024;
+        cfg.frame_driven = false;
+        cfg.worker_idle_ms = 500;
+        Mixer m(cfg);
         std::mutex cv_mu;
         std::condition_variable cv;
         int opened_count = 0;
-        rig.mixer.set_open_hook([&](const OpenTimes& o) {
+        m.set_open_hook([&](const OpenTimes& o) {
             if (o.clip_read) return;
             {
                 std::lock_guard<std::mutex> lock(cv_mu);
@@ -733,8 +775,6 @@ void test_loader_to_streamer_handoff() {
             }
             cv.notify_one();
         });
-        // 30 sequential deferred plays with instant in-memory bank reads: without lost wakeups, each
-        // open completes right after loader_main finishes rather than sitting in a 4 ms+ wait_for.
         const double t0 = now_seconds();
         int opened_all = 0;
         for (int i = 0; i < 30; i++) {
@@ -744,17 +784,19 @@ void test_loader_to_streamer_handoff() {
             Source s;
             s.clip = clip;
             const int want = i + 1;
-            rig.mixer.play(s);
+            m.play(s);
             {
                 std::unique_lock<std::mutex> lock(cv_mu);
-                cv.wait_for(lock, std::chrono::seconds(2), [&] { return opened_count >= want; });
+                cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened_count >= want; });
             }
             opened_all += s.stream && s.stream->opened();
-            rig.mixer.stop(s);
+            m.stop(s);
         }
         const double ms = (now_seconds() - t0) * 1000.0;
-        check(opened_all == 30 && ms < 100.0,
-              "3a: 30 sequential deferred plays wake streamer promptly (%d opened in %.1f ms)", opened_all, ms);
+        const uint64_t timeouts = m.streamer_idle_timeouts();
+        check(opened_all == 30 && timeouts == 0,
+              "3a: 30 sequential deferred plays wake streamer promptly (%d opened in %.1f ms, %llu idle timeouts)",
+              opened_all, ms, (unsigned long long)timeouts);
     }
 
     // 3b. Recheck cancelled before open_on_streamer after top-ups that took time (with low == false so the
@@ -807,7 +849,9 @@ void test_loader_to_streamer_handoff() {
         // Cancel b while pass 2 is inside a2's top-up (which will end with low == false).
         rig.mixer.stop(sb);
         a2_bytes->hold = false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Wait for pass 2's top-up of a2 to finish (ring refilled past 20,000 frames) and streamer to settle.
+        wait_for([&] { return sa2.stream && sa2.stream->available() > 20000; });
+        rig.mixer.stop_workers();
         check(a2_bytes->waiting.load() && b_opens.load() == 0 && b_bytes->reads.size() == b_reads_after_load,
               "3b: stream cancelled during top-ups is never opened (opens=%d, extra reads=%llu)", b_opens.load(),
               (unsigned long long)(b_bytes->reads.size() - b_reads_after_load));
@@ -844,25 +888,32 @@ void test_loader_to_streamer_handoff() {
         rig.mixer.play(sc);
         wait_for([&] { return c_bytes->waiting.load(); });
         // Drain a1 1 block more than a2 so both are >= half full (in `rest`) and a1 ALWAYS sorts before a2.
+        a1_bytes->waiting = false;
         a1_bytes->hold = true;
-        a2_bytes->delay_ms = 250;
         rig.mixer.pause(sa2);
         render_block(rig);
         rig.mixer.unpause(sa2);
         for (int i = 0; i < 6; i++) render_block(rig);
         wait_for([&] { return a1_bytes->waiting.load(); });
-        // Let c finish loading while the streamer is blocked in a1's top-up (before a2's 250 ms top-up).
+        // Now streamer_ is blocked inside a1->fill(). Hold a2 as a barrier so if streamer_ ran a2's
+        // top-up before opening c, sc would block on a2_bytes->hold instead of opening first.
+        a2_bytes->waiting = false;
+        a2_bytes->hold = true;
+        // Let c finish loading while the streamer is blocked in a1's top-up, and wait until loader sets cached_pending_.
         c_bytes->hold = false;
-        wait_for([&] { return c->ready(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // let loader set cached_pending_
-        const double t0 = now_seconds();
+        wait_for([&] { return c->ready() && rig.mixer.cached_pending_for_test(); });
         a1_bytes->hold = false;
-        wait_for([&] { return sc.stream && sc.stream->opened(); });
-        const double open_ms = (now_seconds() - t0) * 1000.0;
-        a2_bytes->delay_ms = 0;
-        check(sc.stream && sc.stream->opened() && open_ms < 150.0,
-              "3c: loader finishing a live Play's cached clip wakes cached_pending_ (opened in %.1f ms, before 250 ms rest top-up)",
-              open_ms);
+        // Because a2_bytes->hold is still true, streamer_ would block inside a2's top-up before reaching
+        // the next pass if it didn't service cached_pending_ first. Observing sc.stream->opened() while a2
+        // is still held therefore proves deterministically that c opened before a2's rest top-up.
+        const bool opened_before_a2 = wait_for([&] { return sc.stream && sc.stream->opened(); });
+        // Confirm streamer_ actually entered a2's held top-up afterwards so the barrier wasn't vacuous.
+        const bool a2_hit_barrier = wait_for([&] { return a2_bytes->waiting.load(); });
+        a2_bytes->hold = false;
+        check(opened_before_a2 && a2_hit_barrier,
+              "3c: loader finishing a live Play's cached clip wakes cached_pending_ before rest top-up (opened=%d, "
+              "a2_barrier=%d)",
+              int(opened_before_a2), int(a2_hit_barrier));
     }
 }
 
@@ -1111,16 +1162,18 @@ void test_slow_file_read_in_memory_loop() {
     rig.mixer.play(fs);
     wait_for([&] { return vs.stream && vs.stream->opened() && fs.stream && fs.stream->opened(); });
     run_realtime(rig, 12 * 1024);  // both streams open and playing smoothly
-    // Hold the file stream's next disk read for >700 ms (longer than the 500 ms ring buffer).
+    // Hold the file stream's next disk read and drain fs until streamer_ blocks on fbytes->hold.
+    fbytes->waiting = false;
     fbytes->hold = true;
     for (int i = 0; i < 40 && !fbytes->waiting.load(); i++) {
+        wait_for([&] { return vs.stream->available() >= 1024; });
         render_block(rig);
-        std::this_thread::sleep_for(std::chrono::milliseconds(23));
+        if (fs.stream->wants_fill()) wait_for([&] { return fbytes->waiting.load(); });
     }
     const bool stalled = fbytes->waiting.load();
     uint64_t allocs = 0, frees = 0;
-    auto next = std::chrono::steady_clock::now();
-    for (int b = 0; b < 32; b++) {  // 32 * 23.22 ms = 743 ms while file read is blocked
+    for (int b = 0; b < 32; b++) {  // 32 * 1024 = 32,768 frames (~743 ms, >500 ms ring) while file read is blocked
+        wait_for([&] { return vs.stream->available() >= 1024; });
         size_t at = rig.out.size();
         rig.out.resize(at + 1024 * 2);
         {
@@ -1130,9 +1183,8 @@ void test_slow_file_read_in_memory_loop() {
             frees += th.frees();
         }
         rig.mixer.collect();
-        next += std::chrono::microseconds(23220);
-        std::this_thread::sleep_until(next);
     }
+    const bool still_stalled = fbytes->waiting.load();
     fbytes->hold = false;
     const int64_t s0 = rig.first_sound();
     const int64_t total = int64_t(rig.out.size() / 2);
@@ -1143,7 +1195,7 @@ void test_slow_file_read_in_memory_loop() {
             rig.out[size_t(2 * f + 1)] != vref[size_t(2 * vf + 1)])
             bad = f - s0;
     }
-    check(vclip && fclip && stalled && s0 >= 0 && bad < 0 && allocs == 0 && frees == 0,
+    check(vclip && fclip && stalled && still_stalled && s0 >= 0 && bad < 0 && allocs == 0 && frees == 0,
           "R3: CompressedInMemory Vorbis loop through 743 ms file stall: 0 underruns (%lld frames exact%s), "
           "%llu allocs, %llu frees on mixer thread",
           (long long)(total - std::max<int64_t>(0, s0)),
@@ -1191,40 +1243,49 @@ void test_cached_play_notification_race() {
         m.play(s);
         m.pause(s);
     }
-    for (int b = 0; b < 12; b++) {
+    wait_for([&] {
+        for (const Source& s : idle)
+            if (!s.stream || !s.stream->opened()) return false;
+        return true;
+    });
+    for (int b = 0; b < 4; b++) {
         m.render(buf.data(), 1024);
         m.collect();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    // Run 6 trials: hold a1, drain both a1 & a2 (a1 emptier than a2, both >= half), make a2 take 250 ms,
-    // seek sc (open_stream without preceding collect()) while a1 is held, then release a1.
-    // sc must always open via cached_pending_ before a2's 250 ms top-up runs.
-    double worst_ms = 0;
+    wait_for([&] { return sa1.stream->available() > 16000 && sa2.stream->available() > 16000; });
+    // Run 6 trials: hold both a1 and a2, drain both (a1 emptier than a2, both >= half), seek sc
+    // (open_stream without preceding collect()) while a1 is held, then release a1.
+    // sc must always open via cached_pending_ before streamer touches a2's held top-up.
     int fast_opens = 0;
     constexpr int kTrials = 6;
     for (int trial = 0; trial < kTrials; trial++) {
+        // Wait until both rings are nearly full so draining a1 one block more guarantees a1 sorts before a2.
+        wait_for([&] { return sa1.stream->available() > 20000 && sa2.stream->available() > 20000; });
         a1_bytes->waiting = false;
         a1_bytes->hold = true;
-        a2_bytes->delay_ms = 250;
         m.pause(sa2);
         m.render(buf.data(), 1024);
         m.unpause(sa2);
         for (int i = 0; i < 6; i++) m.render(buf.data(), 1024);
         wait_for([&] { return a1_bytes->waiting.load(); });
+        // Hold a2 only once streamer_ is confirmed inside a1->fill().
+        a2_bytes->waiting = false;
+        a2_bytes->hold = true;
         m.set_position(sc, 0);
-        const double t0 = now_seconds();
         a1_bytes->hold = false;
-        wait_for([&] { return sc.stream && sc.stream->opened(); });
-        const double open_ms = (now_seconds() - t0) * 1000.0;
-        worst_ms = std::max(worst_ms, open_ms);
-        fast_opens += (open_ms < 150.0);
-        a2_bytes->delay_ms = 0;
+        // Because a2_bytes->hold stays true throughout this wait, sc can only open if streamer_
+        // drains cached_pending_ before entering a2's held rest top-up.
+        const bool sc_opened = wait_for([&] { return sc.stream && sc.stream->opened(); });
+        // Confirm streamer_ actually hit a2's held top-up afterwards so the barrier wasn't vacuous.
+        const bool a2_hit_barrier = wait_for([&] { return a2_bytes->waiting.load(); });
+        fast_opens += (sc_opened && a2_hit_barrier);
+        a2_bytes->hold = false;
         wait_for([&] { return sa1.stream->available() > 16000 && sa2.stream->available() > 16000; });
         m.collect();
     }
     check(fast_opens == kTrials,
-          "R4: cached Play/seek keeps its priority notification across %d/%d trials (worst %.1f ms, before 250 ms top-up)",
-          fast_opens, kTrials, worst_ms);
+          "R4: cached Play/seek keeps its priority notification across %d/%d trials (opened before held rest top-up)",
+          fast_opens, kTrials);
 }
 
 void test_mem_worker_start_interleaving() {
@@ -1476,7 +1537,8 @@ void test_orphaned_set_stream_released() {
     m.render(buf.data(), 1024);
     const bool marked_released = orphan && orphan->released.load();
     gated->open_all = true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    wait_for([&] { return high.stream && high.stream->opened(); });
+    m.stop_workers();
     const bool never_opened = orphan && !orphan->opened();
     m.stop(high);
     m.render(buf.data(), 1024);
@@ -1522,6 +1584,7 @@ void test_streaming_stall_resilience() {
     std::vector<float> out(65 * 1024 * 2);
     bool stall_entered = false;
     bool short_opened_during_stall = false;
+    bool streamer_still_stalled = false;
     double short_open_ms = -1.0;
     auto read_count = [&] {
         std::lock_guard<std::mutex> lock(short_bytes->mutex);
@@ -1530,17 +1593,21 @@ void test_streaming_stall_resilience() {
     const int short_reads_before = read_count();
     for (int b = 0; b < 65; b++) {
         m.render(&out[size_t(b) * 1024 * 2], 1024);
-        if (!stall_entered && long_bytes->waiting.load()) {
-            stall_entered = true;
-            // While streamer_ is blocked inside long_bytes->read(), play the fully-cached Streaming SFX.
-            s_short.clip = short_clip;
-            const double t0 = now_seconds();
-            m.play(s_short);
-            short_opened_during_stall = wait_for([&] { return s_short.stream && s_short.stream->opened(); });
-            short_open_ms = (now_seconds() - t0) * 1000.0;
-            m.stop(s_short);
+        // Once s_long drops below its refill threshold, wait deterministically for streamer_ to enter
+        // long_bytes->read() rather than racing its 4 ms idle poll with tight render() blocks.
+        if (!stall_entered && (long_bytes->waiting.load() || s_long.stream->wants_fill())) {
+            stall_entered = wait_for([&] { return long_bytes->waiting.load(); });
+            if (stall_entered) {
+                // While streamer_ is blocked inside long_bytes->read(), play the fully-cached Streaming SFX.
+                s_short.clip = short_clip;
+                const double t0 = now_seconds();
+                m.play(s_short);
+                short_opened_during_stall = wait_for([&] { return s_short.stream && s_short.stream->opened(); });
+                short_open_ms = (now_seconds() - t0) * 1000.0;
+                streamer_still_stalled = long_bytes->waiting.load();
+                m.stop(s_short);
+            }
         }
-        if (b < 20 && !stall_entered) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     const int short_reads_after = read_count();
     const uint64_t underruns = m.stats().underruns.load();
@@ -1564,9 +1631,10 @@ void test_streaming_stall_resilience() {
               stall_entered && underruns == 0 && exact,
           "F5a: 3 s stream buffer rides through 1.5 s disk stall (stall=%d, underruns=%llu, exact=%d)",
           int(stall_entered), (unsigned long long)underruns, int(exact));
-    check(short_opened_during_stall && short_open_ms < 200.0 && short_reads_after == short_reads_before,
-          "F5b: fully-cached Streaming SFX opens on MemWorker while streamer is stalled (opened=%d in %.1f ms, extra reads=%d)",
-          int(short_opened_during_stall), short_open_ms, short_reads_after - short_reads_before);
+    check(short_opened_during_stall && streamer_still_stalled && short_reads_after == short_reads_before,
+          "F5b: fully-cached Streaming SFX opens on MemWorker while streamer is stalled (opened=%d in %.1f ms, stalled=%d, extra reads=%d)",
+          int(short_opened_during_stall), short_open_ms, int(streamer_still_stalled),
+          short_reads_after - short_reads_before);
 }
 
 }  // namespace
