@@ -726,19 +726,10 @@ std::string exception_stack_trace(Il2CppException* exc) {
 }
 
 namespace {
+int g_main_dispatch_depth = 0;
 thread_local int t_dispatch_depth = 0;
-}  // namespace
 
-int dispatch_depth() { return t_dispatch_depth; }
-DispatchScope::DispatchScope() { t_dispatch_depth++; }
-DispatchScope::~DispatchScope() { t_dispatch_depth--; }
-
-bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, Il2CppObject** result) {
-    DispatchScope scope;
-    Il2CppException* exc = nullptr;
-    Il2CppObject* r = il2cpp::il2cpp_runtime_invoke(method, obj, args, &exc);
-    if (result) *result = r;
-    if (!exc) return true;
+[[gnu::noinline, gnu::cold]] void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what) {
     char message[4096] = {0};
     char trace[8192] = {0};
     il2cpp::il2cpp_format_exception(exc, message, sizeof message);
@@ -750,7 +741,7 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
         method_name = std::string(k ? il2cpp::il2cpp_class_get_name(k) : "?") + "." + il2cpp::il2cpp_method_get_name(method);
     }
     std::string first_phase;
-    if (!add_exception(method, method_name, message, trace, what, &first_phase)) return false;
+    if (!add_exception(method, method_name, message, trace, what, &first_phase)) return;
     RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), message);
     RERROR("managed", "  managed stack:\n%s", trace[0] ? trace : "  (empty)");
     // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
@@ -771,6 +762,26 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
         il2cpp::il2cpp_field_get_value(inner, inner_field, &next);
         inner = next;
     }
+}
+}  // namespace
+
+int dispatch_depth() { return profile::on_main() ? g_main_dispatch_depth : t_dispatch_depth; }
+DispatchScope::DispatchScope() : on_main_(profile::on_main()) {
+    if (on_main_) g_main_dispatch_depth++;
+    else t_dispatch_depth++;
+}
+DispatchScope::~DispatchScope() {
+    if (on_main_) g_main_dispatch_depth--;
+    else t_dispatch_depth--;
+}
+
+bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, Il2CppObject** result) {
+    DispatchScope scope;
+    Il2CppException* exc = nullptr;
+    Il2CppObject* r = il2cpp::il2cpp_runtime_invoke(method, obj, args, &exc);
+    if (result) *result = r;
+    if (!exc) return true;
+    log_invoke_exception(method, exc, what);
     return false;
 }
 

@@ -677,10 +677,13 @@ private:
     friend ObjectSnapshot all_objects();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
-    ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
+    ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool on_main) noexcept;
     std::vector<Object*> objects_;
+#ifndef NDEBUG
     std::thread::id owner_{};
+#endif
     bool active_ = false;
+    bool on_main_ = false;
 };
 
 // Scoped snapshot of all live native objects (protects object lifetime while held).

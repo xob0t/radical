@@ -103,7 +103,9 @@ std::condition_variable g_snapshot_cv;
 size_t g_active_snapshots = 0;
 size_t g_blocked_snapshots = 0;  // snapshots held by threads currently blocked inside begin_destroy()
 size_t g_destroy_waiters = 0;
+size_t g_main_snapshot_depth = 0;
 thread_local size_t t_snapshot_depth = 0;
+size_t& current_snapshot_depth(bool on_main) { return on_main ? g_main_snapshot_depth : t_snapshot_depth; }
 std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
@@ -658,20 +660,22 @@ void set_allow_destroy_under_snapshot_for_test(bool allow) {
 
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
-    if (profile::main_thread_set() && !profile::on_main()) {
+    const bool on_main = profile::on_main();
+    if (profile::main_thread_set() && !on_main) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called off the main thread (%s %d)", class_id_name(class_id),
                   instance_id);
     }
-    if (t_snapshot_depth > 0) {
+    const size_t my_snap_depth = current_snapshot_depth(on_main);
+    if (my_snap_depth > 0) {
         // Contract: a thread holding an ObjectSnapshot must not destroy Objects (risk of AB-BA wait with
         // another thread doing the same). Debug builds assert; release builds warn once and avoid AB-BA hang.
         static std::atomic<bool> warned_snap{false};
         if (!warned_snap.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called while holding an ObjectSnapshot (%s %d)",
                   class_id_name(class_id), instance_id);
-        assert((g_allow_destroy_under_snapshot_for_test.load(std::memory_order_acquire) || t_snapshot_depth == 0) &&
+        assert((g_allow_destroy_under_snapshot_for_test.load(std::memory_order_acquire) || my_snap_depth == 0) &&
                "must not destroy an Object while holding an ObjectSnapshot");
     }
     {
@@ -709,19 +713,19 @@ void Object::begin_destroy() {
         // If a thread violates the contract and destroys while holding a snapshot (t_snapshot_depth > 0),
         // exclude snapshots held by blocked destroyers so two such threads cannot AB-BA deadlock while still
         // waiting for any unblocked snapshot reader.
-        if (t_snapshot_depth == 0) {
+        if (my_snap_depth == 0) {
             if (g_active_snapshots > 0) {
                 g_destroy_waiters++;
                 while (g_active_snapshots > 0) g_snapshot_cv.wait(lock);
                 g_destroy_waiters--;
             }
-        } else if (g_active_snapshots > t_snapshot_depth + g_blocked_snapshots) {
-            g_blocked_snapshots += t_snapshot_depth;
+        } else if (g_active_snapshots > my_snap_depth + g_blocked_snapshots) {
+            g_blocked_snapshots += my_snap_depth;
             g_destroy_waiters++;
             g_snapshot_cv.notify_all();
             while (g_active_snapshots > g_blocked_snapshots) g_snapshot_cv.wait(lock);
             g_destroy_waiters--;
-            g_blocked_snapshots -= t_snapshot_depth;
+            g_blocked_snapshots -= my_snap_depth;
         }
     }
     // Run the destroy hook outside g_objects_mutex so it never nests with managed.cpp's bind lock.
@@ -1256,20 +1260,26 @@ int32_t instance_id_offset() {
 #pragma GCC diagnostic pop
 }
 
-ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept
-    : objects_(std::move(objects)), owner_(std::this_thread::get_id()), active_(active) {}
+ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool on_main) noexcept
+    : objects_(std::move(objects)),
+#ifndef NDEBUG
+      owner_(std::this_thread::get_id()),
+#endif
+      active_(active),
+      on_main_(on_main) {}
 
 ObjectSnapshot::~ObjectSnapshot() {
     if (!active_) return;
     assert(owner_ == std::this_thread::get_id() && "ObjectSnapshot must be destroyed on the thread that created it");
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    t_snapshot_depth--;
+    current_snapshot_depth(on_main_)--;
     g_active_snapshots--;
     if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
 }
 
 ObjectSnapshot all_objects() {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         out.reserve(g_live_count);
@@ -1277,9 +1287,9 @@ ObjectSnapshot all_objects() {
             if (o) out.push_back(o);
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 size_t live_object_count() {
@@ -1289,15 +1299,16 @@ size_t live_object_count() {
 
 ObjectSnapshot objects_of_class_raw(ClassID id) {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         auto it = g_classes.find(int32_t(id));
         if (it != g_classes.end()) out = it->second;
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 std::vector<ClassID> live_class_ids() {
@@ -1310,6 +1321,7 @@ std::vector<ClassID> live_class_ids() {
 
 ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         size_t n = 0;
@@ -1321,9 +1333,9 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
                 out.insert(out.end(), it->second.begin(), it->second.end());
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 ObjectTableMemory object_table_memory() {

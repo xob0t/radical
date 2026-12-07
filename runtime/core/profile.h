@@ -24,19 +24,46 @@ struct Counter {
     uint64_t frame_serial = 0, frame_calls = 0, frame_total_ns = 0, frame_self_ns = 0;
 };
 
+namespace detail {
+extern std::atomic<bool> g_main_set;
+extern std::atomic<bool> g_enabled;
+#if defined(__vita__)
+extern uintptr_t g_main_stack_lo;
+extern uintptr_t g_main_stack_size;
+#endif
+bool read_env_enabled();
+bool on_main_slow();
+}  // namespace detail
+
 // Whether RADICAL_PROFILE is 1. Before set_main_thread() runs this reads the environment directly
 // (so early calls before a host's setenv loop don't latch false); set_main_thread() latches the
 // value for the rest of the run so hot-path checks are a single atomic load.
-bool enabled();
+inline bool enabled() {
+    if (detail::g_main_set.load(std::memory_order_acquire))
+        return detail::g_enabled.load(std::memory_order_relaxed);
+    return detail::read_env_enabled();
+}
 // Records the calling thread as the main thread (the hosts' game thread, before the engine starts)
 // and latches RADICAL_PROFILE / RADICAL_PROFILE_SLOW_MS. Always records the main thread id (for
 // on_main() / UnityEngine.Object::CurrentThreadIsMainThread and Excluded / excluding()); when
 // RADICAL_PROFILE=1, scopes on this thread are timed from here. Scopes on other threads aren't timed.
 void set_main_thread();
 // True if set_main_thread() has been called and the calling thread is that main thread.
-bool on_main();
+// Inlined on hot paths: on PS Vita, checks the calling thread's stack pointer against the main
+// thread's disjoint kernel stack bounds (zero syscalls, falling back to sceKernelGetThreadId only
+// if stack bounds were unavailable).
+inline bool on_main() {
+    if (!detail::g_main_set.load(std::memory_order_acquire)) return false;
+#if defined(__vita__)
+    if (detail::g_main_stack_size != 0) {
+        char anchor;
+        return (reinterpret_cast<uintptr_t>(&anchor) - detail::g_main_stack_lo) < detail::g_main_stack_size;
+    }
+#endif
+    return detail::on_main_slow();
+}
 // True once set_main_thread() has been called.
-bool main_thread_set();
+inline bool main_thread_set() { return detail::g_main_set.load(std::memory_order_acquire); }
 // A counter of this name, made on first use and kept to the end (a name made at run time, such as an
 // asset class's, is copied).
 Counter* counter(const char* name);
