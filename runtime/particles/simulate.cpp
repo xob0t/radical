@@ -985,6 +985,11 @@ void reconcile(ParticleSystem* ps) {
     }
 }
 
+bool has_unreconciled() {
+    std::lock_guard<std::mutex> lock(g_pending_mutex);
+    return !g_pending.empty();
+}
+
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids) {
     for (int32_t id : tree_ids) {
         auto* go = dynamic_cast<GameObject*>(find_object(id));
