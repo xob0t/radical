@@ -32,12 +32,15 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
 
 // One Cg program pair for a shader pass. Its source is compiled with each keyword of the variant defined, and HAS_<name>
 // defined for every constant the reflection data lists (so a program can use a value only when the game's program has
-// it). It is for the variants of `shader`'s pass `pass` that have every keyword in `keywords` (none: every variant).
+// it). It is for the variants of `shader`'s pass `pass` that have every keyword in `keywords` (none: every variant),
+// and when `allowed_keywords` is non-empty, only variants whose keywords are all in `allowed_keywords` (used for
+// multi-compile uber shaders where only a subset of features is implemented on the Vita).
 // The registry is built on every target, so the PC can name the programs GXM runs (cg_program_digest).
 struct CgProgram {
     std::string shader;
     int pass = 0;
     std::vector<std::string> keywords;
+    std::vector<std::string> allowed_keywords;  // empty: any extra keyword allowed
     std::string vertex;    // Cg source of the vertex program
     std::string fragment;  // and of the fragment program
     bool game = false;     // from the game's port (load_cg_programs), not one of Radical's built-ins

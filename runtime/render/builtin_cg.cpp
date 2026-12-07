@@ -882,6 +882,93 @@ float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1
 }
 )";
 
+// --- Hidden/PostProcessing/Uber (PPv2 lightweight Vita subset: passthrough + VIGNETTE) -----------------------------
+// Written from Unity Post Processing Stack v2's documented fullscreen-triangle Uber pass (MIT): supports classic and
+// masked VIGNETTE plus passthrough (ignoring FINALPASS dithering). Expensive PPv2 keywords (BLOOM, COLOR_GRADING_*,
+// GRAIN, DISTORT, CHROMATIC_ABERRATION*) are intentionally excluded via allowed_keywords so pre-compilation only
+// emits the lightweight variants and ports can opt into vignette-only post-processing on Vita.
+const char* kPostProcessUberVertex = R"(
+#ifdef HAS__UVTransform
+uniform float4 _UVTransform;
+#else
+#define _UVTransform float4(1.0, -1.0, 0.0, 1.0)
+#endif
+#ifdef HAS__RenderViewportScaleFactor
+uniform float _RenderViewportScaleFactor;
+#else
+#define _RenderViewportScaleFactor 1.0
+#endif
+void main(float3 position : POSITION,
+          out float4 o_position : POSITION,
+          out float2 o_uv : TEXCOORD0,
+          out float2 o_uv_stereo : TEXCOORD1) {
+    o_position = float4(position.xy, 0.0, 1.0);
+    float2 uv = (position.xy + 1.0) * _UVTransform.xy * 0.5 + _UVTransform.zw;
+    o_uv = uv;
+    o_uv_stereo = uv * _RenderViewportScaleFactor;
+}
+)";
+
+const char* kPostProcessUberFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef VIGNETTE
+#ifdef HAS__ScreenParams
+uniform float4 _ScreenParams;
+#else
+#define _ScreenParams float4(960.0, 544.0, 1.0, 1.0)
+#endif
+#ifdef HAS__Vignette_Color
+uniform float4 _Vignette_Color;
+#else
+#define _Vignette_Color float4(0.0, 0.0, 0.0, 1.0)
+#endif
+#ifdef HAS__Vignette_Center
+uniform float2 _Vignette_Center;
+#else
+#define _Vignette_Center float2(0.5, 0.5)
+#endif
+#ifdef HAS__Vignette_Settings
+uniform float4 _Vignette_Settings;
+#else
+#define _Vignette_Settings float4(0.0, 1.0, 1.0, 0.0)
+#endif
+#ifdef HAS__Vignette_Mode
+uniform float _Vignette_Mode;
+#else
+#define _Vignette_Mode 0.0
+#endif
+#ifdef HAS__Vignette_Opacity
+uniform float _Vignette_Opacity;
+#else
+#define _Vignette_Opacity 1.0
+#endif
+uniform sampler2D _Vignette_Mask;
+#endif
+float4 main(float2 uv : TEXCOORD0, float2 uv_stereo : TEXCOORD1) : COLOR {
+    float4 c = tex2D(_MainTex, uv_stereo);
+#ifdef VIGNETTE
+    float vfactor;
+    if (_Vignette_Mode < 0.5) {
+        float2 d = abs(uv - _Vignette_Center) * _Vignette_Settings.x;
+        d.x *= lerp(1.0, _ScreenParams.x / _ScreenParams.y, _Vignette_Settings.w);
+        d = pow(max(saturate(d), float2(1e-6, 1e-6)), _Vignette_Settings.zz);
+        vfactor = pow(max(saturate(1.0 - dot(d, d)), 1e-6), _Vignette_Settings.y);
+        // PPv2 applies vignette in linear space and converts back to sRGB in Gamma players:
+        // LinearToSRGB(SRGBToLinear(c) * m) ~= c * m^(1/2.2), avoiding 6 per-pixel sRGB pows.
+        float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
+        c.rgb *= pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
+    } else {
+        vfactor = tex2D(_Vignette_Mask, uv).a;
+        float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
+        float3 tinted = c.rgb * pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
+        c.rgb = lerp(c.rgb, tinted, _Vignette_Opacity);
+    }
+    c.a = lerp(1.0, c.a, vfactor);
+#endif
+    return c;
+}
+)";
+
 std::string cat(std::initializer_list<const char*> parts) {
     std::string s;
     for (const char* p : parts) s += p;
@@ -942,6 +1029,11 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         v.push_back(builtin("Unlit/Transparent", kTexturedVertex, kUnlitTextureFragment));
         v.push_back(builtin("Unlit/Transparent Cutout", kTexturedVertex, kUnlitCutoutFragment));
         v.push_back(builtin("Unlit/Color", kPositionVertex, kUnlitColorFragment));
+        {
+            CgProgram uber = builtin("Hidden/PostProcessing/Uber", kPostProcessUberVertex, kPostProcessUberFragment);
+            uber.allowed_keywords = {"VIGNETTE", "FINALPASS"};
+            v.push_back(std::move(uber));
+        }
         return v;
     }();
     return programs;

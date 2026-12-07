@@ -96,6 +96,7 @@ The constant names were checked against Rubinite's (Unity 6000.3) reflection dat
 | `Unlit/Texture`, `Unlit/Transparent`, `Unlit/Transparent Cutout`, `Unlit/Color` | The texture through `_MainTex_ST`; cutout below `_Cutoff`; `_Color` |
 | `Hidden/BlitCopy` | Texture times `_Color` when the program has it. Its source is pinned: T2D's texture pack declares its digest |
 | `Hidden/Internal-Colored` | Vertex colour times `_Color` |
+| `Hidden/PostProcessing/Uber` | Lightweight PPv2 subset restricted via `allowed_keywords` to `VIGNETTE` (classic and masked, Gamma-space `m^(1/2.2)` approximation) and `FINALPASS` (dithering skipped) plus passthrough; excludes expensive variants (`BLOOM`, `COLOR_GRADING_*`, `GRAIN`, `DISTORT`, `CHROMATIC_ABERRATION*`) |
 
 Blending, depth, cull and colour mask come from the pass's render state in the game's own shader data. A program writes the colour that state expects: premultiplied for `Sprites/Default`, `UI/Default` and the TMP SDF shaders, straight for `TextMeshPro/Sprite`.
 
