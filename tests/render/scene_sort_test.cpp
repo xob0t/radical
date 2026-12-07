@@ -1100,8 +1100,10 @@ int main() {
             go->set_active_self(true);
             sc.track(go);
 
+            gfx::flush_render_thread();
             const uint64_t draws1 = gfx::counters().draws;
             render::render_camera_scene(cam);
+            gfx::flush_render_thread();
             expect(gfx::counters().draws - draws1 == 2,
                    "Tilemap chunk bucketing: 8 alternating-texture cells collapse to 2 GPU draws");
 
@@ -1110,6 +1112,7 @@ int main() {
             const uint64_t writes2 = gfx::counters().buffer_writes;
             const uint64_t cbs2 = gfx::counters().cb_uploads;
             render::render_camera_scene(cam);
+            gfx::flush_render_thread();
             expect(gfx::counters().draws - draws2 == 2 && gfx::counters().buffers_created == bufs2 &&
                        (gfx::counters().buffer_writes - writes2) == (gfx::counters().cb_uploads - cbs2),
                    "Tilemap chunk GPU cache: unchanged frame reuses GPU buffers with zero vertex/index writes");
@@ -1141,6 +1144,7 @@ int main() {
             go->set_active_self(true);
             sc.track(go);
 
+            gfx::flush_render_thread();
             const uint64_t draws0 = gfx::counters().draws;
             render::render_camera_scene(cam);
             const bool ok = read_rt_px(rt, 32, 32, px);
@@ -1274,8 +1278,10 @@ int main() {
             sc.track(go);
 
             player::state.time = 0.0;
+            gfx::flush_render_thread();
             const uint64_t draws0 = gfx::counters().draws;
             render::render_camera_scene(cam);
+            gfx::flush_render_thread();
             expect(gfx::counters().draws - draws0 == 2,
                    "Tilemap bucketed animated growth: starts bucketed (2 draws)");
 

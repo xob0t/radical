@@ -929,7 +929,9 @@ void probe_mesh() {
             check(!dev->update_buffer(buf.get(), fit.data(), 16) && gfx::counters().buffer_writes == writes0,
                   "buffer: update_buffer returns false on failed map/allocation without recording a write");
             gfx::inject_buffer_update_failures(0);
-            check(dev->update_buffer(buf.get(), fit.data(), 16) && gfx::counters().buffer_writes == writes0 + 1,
+            const bool valid_ok = dev->update_buffer(buf.get(), fit.data(), 16);
+            gfx::flush_render_thread();
+            check(valid_ok && gfx::counters().buffer_writes == writes0 + 1,
                   "buffer: valid update_buffer succeeds after failures");
             const int64_t live0 = gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)];
             const int64_t bytes0 = gfx::counters().buffer_bytes_live[int(gfx::BufferKind::Vertex)];

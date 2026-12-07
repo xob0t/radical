@@ -785,9 +785,11 @@ void probe_stencil(gfx::Device* dev) {
     } else {
         dev->set_render_target(rt.get(), ds2.get());
         draw_quad(-1, -1, 1, 1, black, plain);  // sets back what the steps above left
+        gfx::flush_render_thread();
         const size_t calls = gfx::gxm::memory_stats().stencil_state_calls;
         dev->clear(true, clear_black, true, 0, true, 0);
         draw_quad(-1, -1, 1, 1, blue, plain);
+        gfx::flush_render_thread();
         const size_t plain_calls = gfx::gxm::memory_stats().stencil_state_calls - calls;
         if (plain_calls) bad.push_back("clear and plain draws on an unused surface: " + std::to_string(plain_calls) +
                                        " stencil state calls");

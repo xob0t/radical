@@ -294,12 +294,20 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
+    radical_add_test(render_thread
+      SOURCES tests/render/render_thread_test.cpp runtime/gfx/threaded_device.cpp runtime/gfx/device.cpp
+              runtime/core/log.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+      LIBS radical_native_thread winmm)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
     radical_add_test(object
       SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
               runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
       LIBS radical_native_thread winmm)
   else()
+    radical_add_test(render_thread
+      SOURCES tests/render/render_thread_test.cpp runtime/gfx/threaded_device.cpp runtime/gfx/device.cpp
+              runtime/core/log.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
+      LIBS radical_native_thread)
     radical_add_test(object
       SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
               runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp

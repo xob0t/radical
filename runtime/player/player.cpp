@@ -4416,7 +4416,9 @@ int run(const Options& options) {
     flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();
+    gfx::flush_render_thread();
     stats::run_end();
+    gfx::shutdown_render_thread();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

@@ -64,6 +64,7 @@ set_source_files_properties(runtime/render/bc_decode.cpp PROPERTIES INCLUDE_DIRE
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/gfx/threaded_device.cpp
   runtime/gfx/gxm/shader_cache.cpp
   runtime/render/bc_decode.cpp
   runtime/render/texture_budget.cpp

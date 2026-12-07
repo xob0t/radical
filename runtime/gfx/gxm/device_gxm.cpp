@@ -38,6 +38,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,7 @@
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
 #include "gfx/gxm/gxm_swizzle.h"
+#include "gfx/threaded_device.h"
 
 namespace radical::gfx {
 
@@ -74,9 +76,10 @@ struct BlockFigures {
     uint64_t made = 0, released = 0;
     double seconds = 0;
 };
+std::mutex g_figures_mu;
 BlockFigures g_blocks;
 BlockFigures g_blocks_ignored;  // the same, inside an Excluded scope
-BlockFigures& frame_blocks() { return profile::excluding() ? g_blocks_ignored : g_blocks; }
+BlockFigures& frame_blocks_locked() { return profile::excluding() ? g_blocks_ignored : g_blocks; }
 
 enum class AllocKind : uint8_t { Texture, Buffer, Transient };
 
@@ -108,7 +111,10 @@ public:
         }
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
-            frame_blocks().seconds += platform::now() - t0;
+            {
+                std::lock_guard<std::mutex> lock(g_figures_mu);
+                frame_blocks_locked().seconds += platform::now() - t0;
+            }
             if (!quiet) RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
             return {};
         }
@@ -117,9 +123,12 @@ public:
         const double t1 = platform::now();
         int r = sceGxmMapMemory(base, SceSize(size), SceGxmMemoryAttribFlags(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE));
         const double t2 = platform::now();
-        frame_blocks().seconds += t2 - t0;
+        {
+            std::lock_guard<std::mutex> lock(g_figures_mu);
+            frame_blocks_locked().seconds += t2 - t0;
+            if (r >= 0) frame_blocks_locked().made++;
+        }
         if (r >= 0) {
-            frame_blocks().made++;
             RLOG("gxm", "%s: block of %zu KiB%s made: allocated in %.1f ms, mapped in %.1f ms", name_, size >> 10,
                  own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
         }
@@ -139,8 +148,11 @@ public:
         const double t1 = platform::now();
         sceKernelFreeMemBlock(SceUID(h.uid));
         const double t2 = platform::now();
-        frame_blocks().seconds += t2 - t0;
-        frame_blocks().released++;
+        {
+            std::lock_guard<std::mutex> lock(g_figures_mu);
+            frame_blocks_locked().seconds += t2 - t0;
+            frame_blocks_locked().released++;
+        }
         RLOG("gxm", "%s: block of %zu KiB%s released: unmapped in %.1f ms, freed in %.1f ms", name_, size >> 10,
              own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
     }
@@ -420,6 +432,7 @@ double g_gpu_wait = 0;
 double g_frame_gpu_wait = 0;  // the same waits, for take_frame_figures
 double g_clear_seconds = 0;   // create_buffer's clearing of new buffers (uncached memory), this frame
 void add_gpu_wait(double seconds) {
+    std::lock_guard<std::mutex> lock(g_figures_mu);
     g_gpu_wait += seconds;
     if (!profile::excluding()) g_frame_gpu_wait += seconds;  // the frame's column: as its work, less test tooling
 }
@@ -488,10 +501,16 @@ public:
     void forget(GxmTexture* t);  // a texture going away: unbound everywhere
     void release_program(GxmProgram* p);  // a program going away: its variants, then itself
     gxm::MemoryStats stats() const;
+    void publish_stats();
     void limit_cdram(size_t free_bytes) {
         if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
+        publish_stats();
     }
-    size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
+    size_t prewarm_cdram(size_t target_bytes) {
+        const size_t n = heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0;
+        publish_stats();
+        return n;
+    }
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind);
@@ -725,6 +744,8 @@ private:
     size_t buffer_bytes_ = 0;   // live + retired vertex/index buffer allocations, tracked directly
 
     size_t draws_ = 0, scenes_ = 0;
+    mutable std::mutex stats_mu_;
+    gxm::MemoryStats cached_stats_;
 
     // Opt-in GXM CPU stage & per-draw profiling (RADICAL_GPU_PROFILE=1).
     bool gpu_profile_enabled_ = false;
@@ -936,6 +957,7 @@ bool GxmDevice::init() {
         gpu_profile_enabled_ = true;
         RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
     }
+    publish_stats();
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
          kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_loaded() ? "loaded" : "deferred");
@@ -1017,6 +1039,7 @@ void GxmDevice::shutdown() {
         sceGxmTerminate();
         gxm_up_ = false;
     }
+    publish_stats();
 }
 
 void GxmDevice::lose(const char* why) {
@@ -1150,6 +1173,7 @@ void GxmDevice::release_program(GxmProgram* p) {
     // Released, and the registration with them, once no scene in flight can run the variants.
     program_releases_.push_back(std::move(r));
     collect_retired();
+    publish_stats();
 }
 
 // --- memory ----------------------------------------------------------------------------------
@@ -1165,6 +1189,7 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
         a.kind = kind;
         if (kind == AllocKind::Texture) texture_bytes_ += got;
         else if (kind == AllocKind::Buffer) buffer_bytes_ += got;
+        publish_stats();
         return a;
     };
     for (;;) {
@@ -1191,6 +1216,7 @@ void GxmDevice::free_now(Allocation a) {
     if (a.kind == AllocKind::Texture) texture_bytes_ -= a.size;
     else if (a.kind == AllocKind::Buffer) buffer_bytes_ -= a.size;
     heaps_[a.heap]->free(a.ptr, a.size);
+    publish_stats();
 }
 
 void GxmDevice::retire(Allocation a, uint64_t scene) {
@@ -1409,7 +1435,10 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
         if (b->size > size) {
             const double t0 = platform::now();
             std::memset(b->mem.ptr + size, 0, b->size - size);
-            if (!profile::excluding()) g_clear_seconds += platform::now() - t0;
+            if (!profile::excluding()) {
+                std::lock_guard<std::mutex> lock(g_figures_mu);
+                g_clear_seconds += platform::now() - t0;
+            }
         }
     }
     counters().buffers_created++;
@@ -1906,6 +1935,7 @@ bool GxmDevice::end_scene() {
     ended_scenes_ = scene_number_;
     scene_number_++;
     scenes_++;
+    publish_stats();
     return true;
 }
 
@@ -1981,6 +2011,7 @@ void GxmDevice::check_lost(bool tests_depth, bool tests_stencil) {
     if (!depth && !stencil) return;
     lost_tests_++;
     k->keep = true;
+    publish_stats();
     if (k->reported) return;
     k->reported = true;
     RLOG("gxm", "a draw tested %s that a scene split dropped on a %dx%d depth surface; it keeps depth and stencil from "
@@ -2002,6 +2033,7 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
                                   SCE_GXM_STENCIL_OP_KEEP, 0xff, 0xff);
         sceGxmSetFrontStencilRef(ctx_, 0);
         stencil_dirty_ = false;
+        publish_stats();
         return;
     }
     // Unity's Stencil block gives both faces the same state unless it names Front/Back ops; then two-sided, with
@@ -2030,6 +2062,7 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
         sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_DISABLED);
     }
     stencil_dirty_ = true;
+    publish_stats();
 }
 
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
@@ -2452,6 +2485,7 @@ void GxmDevice::present(int vsync) {
     collect_retired();
     bind(c, d);
     viewport_ = vp;
+    publish_stats();
 }
 
 bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, std::vector<uint8_t>& rgba) {
@@ -2638,7 +2672,7 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
     }
 }
 
-gxm::MemoryStats GxmDevice::stats() const {
+void GxmDevice::publish_stats() {
     gxm::MemoryStats s;
     if (heaps_[0]) s.cdram = heaps_[0]->stats();
     if (heaps_[1]) s.lpddr = heaps_[1]->stats();
@@ -2654,7 +2688,13 @@ gxm::MemoryStats GxmDevice::stats() const {
     s.loaded_scenes = loaded_scenes_;
     s.dropped_scenes = dropped_scenes_;
     s.lost_tests = lost_tests_;
-    return s;
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    cached_stats_ = s;
+}
+
+gxm::MemoryStats GxmDevice::stats() const {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    return cached_stats_;
 }
 
 // Textures and buffers give their memory back through the device, once no draw reads it.
@@ -2679,7 +2719,7 @@ GxmBuffer::~GxmBuffer() {
 }  // namespace
 
 Device* device() {
-    if (g_device || g_tried) return g_device;
+    if (g_device || g_tried) return existing_wrapped_device(g_device);
     g_tried = true;
     auto* d = new GxmDevice();
     if (!d->init()) {
@@ -2688,10 +2728,10 @@ Device* device() {
         return nullptr;
     }
     g_device = d;
-    return g_device;
+    return wrap_device_for_render_thread(g_device);
 }
 
-Device* existing_device() { return g_device; }
+Device* existing_device() { return existing_wrapped_device(g_device); }
 void set_window_size(int, int) {}
 void set_window_title(const char*) {}
 const char* window_mode() { return "normal"; }
@@ -2705,6 +2745,7 @@ MemoryStats memory_stats() { return g_device ? g_device->stats() : MemoryStats()
 void cap_cdram_blocks_for_tests(size_t bytes) { g_cdram_block_cap = bytes; }
 
 void limit_cdram_for_tests(size_t free_bytes) {
+    flush_render_thread();
     if (g_device) g_device->limit_cdram(free_bytes);
 }
 
@@ -2727,9 +2768,13 @@ FreeMemory free_memory() {
     return f;
 }
 
-size_t prewarm_cdram(size_t target_bytes) { return g_device ? g_device->prewarm_cdram(target_bytes) : 0; }
+size_t prewarm_cdram(size_t target_bytes) {
+    flush_render_thread();
+    return g_device ? g_device->prewarm_cdram(target_bytes) : 0;
+}
 
 FrameFigures take_frame_figures() {
+    std::lock_guard<std::mutex> lock(g_figures_mu);
     FrameFigures f;
     f.gpu_wait_seconds = g_frame_gpu_wait;
     f.blocks_made = g_blocks.made;
@@ -2744,6 +2789,7 @@ FrameFigures take_frame_figures() {
 }
 
 double take_gpu_wait_seconds() {
+    std::lock_guard<std::mutex> lock(g_figures_mu);
     double w = g_gpu_wait;
     g_gpu_wait = 0;
     return w;
