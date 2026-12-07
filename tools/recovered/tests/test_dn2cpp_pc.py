@@ -1057,6 +1057,26 @@ namespace AppMain {
         # 4. Per-interface itfmethods_ tables omitted under --trim-reflection.
         self.assertNotIn("itfmethods_", gen)
 
+        # 5. Contiguous static array tail marker: dn2cpp_type_registry_array_start partitions non-array and array rows.
+        cnt_m = re.search(r"const int32_t dn2cpp_type_registry_count = (\d+);", gen)
+        arr_m = re.search(r"const int32_t dn2cpp_type_registry_array_start = (\d+);", gen)
+        self.assertIsNotNone(cnt_m, "dn2cpp_type_registry_count not found")
+        self.assertIsNotNone(arr_m, "dn2cpp_type_registry_array_start not found")
+        reg_count = int(cnt_m.group(1))
+        arr_start = int(arr_m.group(1))
+        self.assertGreater(arr_start, 0)
+        self.assertLess(arr_start, reg_count)
+        reg_m = re.search(r"const Dn2CppTypeRegEntry dn2cpp_type_registry\[\] = \{ (.*?) \};", gen)
+        self.assertIsNotNone(reg_m, "dn2cpp_type_registry[] not found")
+        handles = re.findall(r'\{ "(?:[^"\\]|\\.)*", (&[A-Za-z0-9_]+),', reg_m.group(1))
+        self.assertEqual(len(handles), reg_count)
+        for idx, h in enumerate(handles):
+            is_arr = h.startswith("&ti_arr_") or h.startswith("&ti_md_")
+            if idx < arr_start:
+                self.assertFalse(is_arr, f"array handle {h} appeared before array_start {arr_start} at {idx}")
+            else:
+                self.assertTrue(is_arr, f"non-array handle {h} appeared at/after array_start {arr_start} at {idx}")
+
 
 if __name__ == "__main__":
     unittest.main()
