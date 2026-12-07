@@ -292,6 +292,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
+  radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
@@ -457,6 +458,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
   if(RADICAL_TEST_PYTHON)
+    add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)

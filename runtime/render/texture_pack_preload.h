@@ -57,13 +57,13 @@
 // worker first), and the preloader must outlive the leases it hands out.
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "core/cond_var.h"
 #include "core/native_thread.h"
 #include "render/texture_pack_file.h"
 
@@ -363,7 +363,7 @@ private:
     const PackFolder& folder_;
     const size_t cap_;
     mutable std::mutex mu_;
-    std::condition_variable work_cv_, done_cv_, io_cv_;
+    platform::CondVar work_cv_, done_cv_, io_cv_;
     Gate gate_;
     bool main_io_ = false;    // the main thread is reading (begin_main_io)
     bool worker_io_ = false;  // the worker has a call to the device in flight (Gate::enter to leave)

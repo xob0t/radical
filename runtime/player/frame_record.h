@@ -6,7 +6,6 @@
 // (tests/core/frame_record_test.cpp) runs it on its own.
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "core/cond_var.h"
 #include "core/native_thread.h"
 
 namespace radical::player {
@@ -81,7 +81,7 @@ private:
     bool open_ = false, truncated_ = false, failed_ = false;
     bool async_active_ = false;
     std::mutex mu_;
-    std::condition_variable cv_;
+    platform::CondVar cv_;
     std::deque<Chunk> queue_;
     bool stop_ = false;
     bool writer_failed_ = false;

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
@@ -13,6 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "core/cond_var.h"
 #include "core/log.h"
 #include "core/profile.h"
 
@@ -99,7 +99,7 @@ namespace {
 // g_live answers "is this pointer a live object" for m_CachedPtr values; g_classes lists each class's live
 // objects with O(1) swap-and-pop removal via Object::class_index.
 std::mutex g_objects_mutex;
-std::condition_variable g_snapshot_cv;
+platform::CondVar g_snapshot_cv;
 size_t g_active_snapshots = 0;
 size_t g_blocked_snapshots = 0;  // snapshots held by threads currently blocked inside begin_destroy()
 size_t g_destroy_waiters = 0;

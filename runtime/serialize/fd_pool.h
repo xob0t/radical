@@ -18,17 +18,16 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
+
+#include "core/cond_var.h"
 
 namespace radical::serialize {
 
@@ -152,11 +151,10 @@ public:
                             lk.lock();
                         } else if (open_count_ > 0) {
                             stats_.waits++;
-                            cv_.wait_for(lk, std::chrono::milliseconds(50));  // all busy: one is released soon
+                            cv_.wait_for_ms(lk, 50);  // all busy: one is released soon
                         } else {
-                            lk.unlock();  // the pool holds none: wait for whoever does to give one back
-                            std::this_thread::sleep_for(std::chrono::milliseconds(attempt < 8 ? 5 : 50));
-                            lk.lock();
+                            // the pool holds none: wait for whoever does to give one back (or external_closed())
+                            cv_.wait_for_ms(lk, attempt < 8 ? 5 : 50);
                         }
                         retry = true;
                     }
@@ -273,7 +271,7 @@ private:
     OpenFn open_;
     CloseFn close_;
     mutable std::mutex m_;
-    std::condition_variable cv_;
+    platform::CondVar cv_;
     std::list<Slot> slots_;  // stable addresses
     size_t open_count_ = 0;
     size_t external_ = 0;
