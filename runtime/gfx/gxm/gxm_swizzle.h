@@ -110,27 +110,28 @@ inline void swizzle_tiled_fixed(uint8_t* dst, const uint8_t* src, uint32_t w, ui
 }  // namespace detail
 
 // Swizzles a linear power-of-two array of (w x h) elements of `elem_bytes` each from `src`
-// (row pitch `src_pitch` bytes) into `dst` in GXM's Morton layout.
+// (row pitch `src_pitch` bytes) into `dst` in GXM's Morton layout. Non-power-of-two dimensions
+// fall back to the scalar reference path so the tiled stack buffers are never overrun.
 inline void swizzle_blocks(uint8_t* dst, const uint8_t* src, uint32_t w, uint32_t h, size_t src_pitch,
                            size_t elem_bytes) {
     if (!dst || !src || w == 0 || h == 0 || elem_bytes == 0) return;
-    switch (elem_bytes) {
-        case 8:
-            detail::swizzle_tiled_fixed<8>(dst, src, w, h, src_pitch);
-            return;
-        case 16:
-            detail::swizzle_tiled_fixed<16>(dst, src, w, h, src_pitch);
-            return;
-        case 4:
-            detail::swizzle_tiled_fixed<4>(dst, src, w, h, src_pitch);
-            return;
-        default:
-            for (uint32_t y = 0; y < h; y++)
-                for (uint32_t x = 0; x < w; x++)
-                    std::memcpy(dst + swizzle_index_ref(x, y, w, h) * elem_bytes,
-                                src + size_t(y) * src_pitch + size_t(x) * elem_bytes, elem_bytes);
-            return;
+    const bool pot = (w & (w - 1u)) == 0 && (h & (h - 1u)) == 0;
+    if (pot) {
+        switch (elem_bytes) {
+            case 8:
+                detail::swizzle_tiled_fixed<8>(dst, src, w, h, src_pitch);
+                return;
+            case 16:
+                detail::swizzle_tiled_fixed<16>(dst, src, w, h, src_pitch);
+                return;
+            default:
+                break;
+        }
     }
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            std::memcpy(dst + swizzle_index_ref(x, y, w, h) * elem_bytes,
+                        src + size_t(y) * src_pitch + size_t(x) * elem_bytes, elem_bytes);
 }
 
 }  // namespace radical::gfx::gxm
