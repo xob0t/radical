@@ -439,5 +439,45 @@ int main() {
         flush_graveyard();
     }
 
+    // graveyard_flush_epoch() advances only when retired objects are freed, and player::set_active()
+    // handles deep/wide (>32 children) hierarchies, inactive child pruning, and MonoBehaviour wake/disable.
+    {
+        const uint64_t ep0 = graveyard_flush_epoch();
+        flush_graveyard();
+        expect(graveyard_flush_epoch() == ep0, "empty flush_graveyard does not advance graveyard_flush_epoch");
+
+        GameObject* root = new_game_object();
+        std::vector<GameObject*> children;
+        std::vector<MonoBehaviour*> mbs;
+        for (int i = 0; i < 40; i++) {
+            GameObject* ch = new_game_object(root->transform());
+            auto* mb = new MonoBehaviour();
+            mb->execution_order = (i % 3) - 1;
+            ch->add_component(mb);
+            if (i % 2 == 0) ch->set_active_self(false);  // half inactive: pruned during parent SetActive
+            children.push_back(ch);
+            mbs.push_back(mb);
+        }
+        player::set_active(root, false);
+        expect(!root->active_in_hierarchy(), "wide set_active(false) deactivates root");
+        for (int i = 0; i < 40; i++) {
+            expect(!children[i]->active_in_hierarchy(), "wide set_active(false) deactivates all 40 children");
+            expect(!mbs[i]->enabled_active, "wide set_active(false) disables active MonoBehaviours");
+        }
+        player::set_active(root, true);
+        expect(root->active_in_hierarchy(), "wide set_active(true) reactivates root");
+        for (int i = 0; i < 40; i++) {
+            const bool want = (i % 2 != 0);
+            expect(children[i]->active_in_hierarchy() == want,
+                   "wide set_active(true) preserves activeSelf on all 40 children");
+            expect(mbs[i]->enabled_active == want,
+                   "wide set_active(true) wakes active children and skips inactive subtrees");
+        }
+        player::destroy_immediate(root);
+        const uint64_t ep1 = graveyard_flush_epoch();
+        flush_graveyard();
+        expect(graveyard_flush_epoch() == ep1 + 1, "flush_graveyard with retired objects advances epoch");
+    }
+
     return radical::test::summary("layers_active");
 }

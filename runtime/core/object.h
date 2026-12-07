@@ -402,6 +402,7 @@ public:
     bool start_pending = false;
     bool enabled_active = false;   // true while OnEnable has been sent and OnDisable has not
     bool on_destroy_sent = false;  // true once OnDestroy has been dispatched (guarantees at most once)
+    bool has_coroutines = false;   // true once StartCoroutine ran on this script; cleared by stop_all_coroutines
     // destroyCancellationToken was asked for (MonoBehaviour.OnCancellationTokenCreated): its source is cancelled
     // (MonoBehaviour.RaiseCancellation) when the script is destroyed. cancellation_raised: the destroy has raised it,
     // so a token first asked for after that (in OnDestroy, in a cancel callback) is cancelled at once. Atomic: the
@@ -659,6 +660,9 @@ uint32_t next_object_creation();
 void retire_object(Object* o);
 void flush_graveyard();
 size_t graveyard_size();
+// Incremented each time flush_graveyard() actually frees retired objects; while unchanged, raw Object* pointers
+// collected on the main thread remain valid memory (callers still check o->is_destroyed() / o->destroying).
+uint64_t graveyard_flush_epoch() noexcept;
 // Runs at the start of every flush that frees something, for holders that keep raw pointers across
 // frames (the renderer's draw queue) to let go of destroyed objects first. One hook.
 using GraveyardFlushHook = void (*)();

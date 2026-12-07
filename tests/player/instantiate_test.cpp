@@ -19,11 +19,13 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "assets/managed_fields.h"
 #include "core/object.h"
+#include "particles/particles.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -163,6 +165,8 @@ FakeClass g_needs_abstract;
 FakeClass g_self_destroy_awake;
 FakeClass g_destroy_observer;
 FakeClass g_unload_in_callback;
+FakeClass g_reparent_and_destroy_on_enable;
+FakeClass g_destroy_ps_and_enable_child_on_enable;
 
 std::vector<std::string> g_events;
 bool g_needs_a_saw_req_a_in_awake = false;
@@ -170,6 +174,12 @@ GameObject* g_nested_destroy_target = nullptr;
 int32_t g_nested_unload_scene = 0;
 size_t g_graveyard_during_nested_unload = 0;
 int g_dispatch_depth_during_nested_unload = 0;
+GameObject* g_reparent_child = nullptr;
+GameObject* g_reparent_target = nullptr;
+PlayableDirector* g_unrelated_director = nullptr;
+particles::ParticleSystem* g_sub_emitter_root_ps = nullptr;
+GameObject* g_sub_emitter_child = nullptr;
+bool g_sub_emitter_reconciled_before_on_enable = false;
 
 FakeArray* make_fake_array(FakeClass* arr_class, size_t len) {
     size_t bytes = sizeof(FakeArray) + (len > 0 ? (len - 1) * sizeof(void*) : 0);
@@ -352,6 +362,41 @@ void install_fake_runtime() {
             player::unload_scene_runtime(g_nested_unload_scene);
             g_graveyard_during_nested_unload = graveyard_size();
         }
+        return nullptr;
+    });
+
+    // Reparents a director child to an active parent and destroys an unrelated PlayableDirector inside OnEnable.
+    register_class(g_reparent_and_destroy_on_enable, "Game", "ReparentAndDestroyOnEnable", "Assembly-CSharp.dll",
+                   &g_ue_mono_behaviour);
+    add_method(g_reparent_and_destroy_on_enable, "OnEnable", [](void*, void**) -> Il2CppObject* {
+        if (g_reparent_child && g_reparent_target)
+            player::set_parent(g_reparent_child->transform(), g_reparent_target->transform(), false);
+        if (g_unrelated_director) {
+            PlayableDirector* d = g_unrelated_director;
+            g_unrelated_director = nullptr;
+            player::destroy_immediate(d);
+        }
+        return nullptr;
+    });
+
+    // Destroys a parent ParticleSystem and activates its inactive sub-emitter child inside OnEnable.
+    register_class(g_destroy_ps_and_enable_child_on_enable, "Game", "DestroyPsAndEnableChildOnEnable",
+                   "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_destroy_ps_and_enable_child_on_enable, "OnEnable", [](void*, void**) -> Il2CppObject* {
+        if (g_sub_emitter_child) {
+            for (Component* c : g_sub_emitter_child->components) {
+                if (c && c->class_id == ClassID::ParticleSystem) {
+                    auto* ps = static_cast<particles::ParticleSystem*>(c);
+                    g_sub_emitter_reconciled_before_on_enable = ps->reconciled && ps->sub_emitter;
+                }
+            }
+        }
+        if (g_sub_emitter_root_ps) {
+            particles::ParticleSystem* ps = g_sub_emitter_root_ps;
+            g_sub_emitter_root_ps = nullptr;
+            player::destroy_immediate(ps);
+        }
+        if (g_sub_emitter_child) player::set_active(g_sub_emitter_child, true);
         return nullptr;
     });
 
@@ -1199,6 +1244,254 @@ void test_object_remap_and_string_view() {
     }
 }
 
+// ---- Test 7: SetActive edge cases (PlayableDirector reparent/inactive reset, sub-emitter reconciliation) ----
+
+void test_set_active_director_and_sub_emitter_edge_cases() {
+    // 1. Reparenting a director child onto an active parent + destroying an unrelated director during OnEnable
+    //    must still trigger Play On Awake on the moved child's PlayableDirector.
+    {
+        GameObject* other_parent = make_go("ActiveOtherParent", nullptr, true);
+        GameObject* unrelated_go = make_go("UnrelatedDirectorGo", nullptr, true);
+        auto* unrelated_pd = new PlayableDirector();
+        unrelated_go->add_component(unrelated_pd);
+
+        GameObject* root = make_go("ReparentRoot", nullptr, false);
+        player::create_script(root, as_il2cpp(&g_reparent_and_destroy_on_enable));
+        GameObject* dir_child = make_go("DirChild", root->transform(), true);
+        auto* pd = new PlayableDirector();
+        pd->enabled = true;
+        pd->initial_state = 1;
+        pd->play_state = 0;
+        pd->graph_active = false;
+        pd->started_initial = false;
+        dir_child->add_component(pd);
+
+        g_reparent_child = dir_child;
+        g_reparent_target = other_parent;
+        g_unrelated_director = unrelated_pd;
+
+        player::set_active(root, true);
+
+        expect(dir_child->transform()->parent == other_parent->transform(),
+               "OnEnable reparented director child onto active other parent");
+        expect(unrelated_pd->is_destroyed(), "OnEnable destroyed unrelated PlayableDirector");
+        expect(pd->started_initial && pd->play_state == 1 && pd->graph_active,
+               "moved director child still plays on awake after director generation bump");
+
+        g_reparent_child = nullptr;
+        g_reparent_target = nullptr;
+        g_unrelated_director = nullptr;
+        player::destroy_immediate(dir_child);
+        player::destroy_immediate(root);
+        player::destroy_immediate(other_parent);
+        player::destroy_immediate(unrelated_go);
+        flush_graveyard();
+    }
+
+    // 2. Activating a parent must still clear playback state/graph on still-inactive descendant PlayableDirectors.
+    {
+        GameObject* root = make_go("ActivateRoot", nullptr, false);
+        GameObject* inactive_child = make_go("InactiveDirChild", root->transform(), false);
+        auto* pd_child = new PlayableDirector();
+        pd_child->play_state = 1;
+        pd_child->graph_active = true;
+        pd_child->started_initial = true;
+        inactive_child->add_component(pd_child);
+
+        GameObject* inactive_mid = make_go("InactiveMid", root->transform(), false);
+        GameObject* grand = make_go("ActiveSelfUnderInactiveMid", inactive_mid->transform(), true);
+        auto* pd_grand = new PlayableDirector();
+        pd_grand->play_state = 1;
+        pd_grand->graph_active = true;
+        pd_grand->started_initial = true;
+        grand->add_component(pd_grand);
+
+        player::set_active(root, true);
+
+        expect(root->active_in_hierarchy(), "root activated");
+        expect(!inactive_child->active_in_hierarchy() && !grand->active_in_hierarchy(),
+               "descendants under inactive branches remain inactive");
+        expect(pd_child->play_state == 0 && !pd_child->graph_active && !pd_child->started_initial,
+               "activating parent clears inactive child PlayableDirector playback state and graph");
+        expect(pd_grand->play_state == 0 && !pd_grand->graph_active && !pd_grand->started_initial,
+               "activating parent clears activeSelf descendant under inactive intermediate PlayableDirector");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+
+    // 3. First-time ParticleSystem sub-emitter reconciliation under inactive branches must run on parent activation
+    //    before script callbacks and before particles::update(), so destroying the parent PS and activating the child
+    //    leaves the child marked as a sub-emitter (emitting nothing on its own).
+    {
+        // Drain any prior pending systems first.
+        particles::update(0.016f, 0.016f, 0.05f);
+        expect(!particles::has_unreconciled(), "no pending particle systems before sub-emitter test");
+
+        // 3a. Parent PS destroyed and inactive child activated inside root's OnEnable (before particles::update).
+        GameObject* root = make_go("SubEmitterRootCb", nullptr, false);
+        auto* root_ps = new particles::ParticleSystem();
+        root->add_component(root_ps);
+        player::create_script(root, as_il2cpp(&g_destroy_ps_and_enable_child_on_enable));
+
+        GameObject* child = make_go("SubEmitterChildCb", root->transform(), false);
+        auto* child_ps = new particles::ParticleSystem();
+        child_ps->edit().main.play_on_awake = true;
+        child_ps->edit().emission.rate_over_time = particles::MinMaxCurve{100.0f};
+        child->add_component(child_ps);
+        auto& subs = root_ps->edit().sub_emitters.ensure();
+        subs.enabled = true;
+        subs.emitters.push_back({child_ps->instance_id, 0, 0, 1.0f});
+
+        expect(particles::has_unreconciled() && !child_ps->reconciled,
+               "newly created inactive sub-emitter starts unreconciled");
+        g_sub_emitter_root_ps = root_ps;
+        g_sub_emitter_child = child;
+        g_sub_emitter_reconciled_before_on_enable = false;
+
+        player::set_active(root, true);
+
+        expect(g_sub_emitter_reconciled_before_on_enable,
+               "inactive child sub-emitter reconciled before root OnEnable callback");
+        expect(root_ps->is_destroyed() && child->active_in_hierarchy(),
+               "OnEnable destroyed root PS and activated sub-emitter child");
+        expect(child_ps->reconciled && child_ps->sub_emitter,
+               "sub-emitter child retains sub_emitter=true after root PS destroyed");
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect_eq(child_ps->particle_count(), 0,
+                  "sub-emitter child does not emit on its own after root PS destroyed in OnEnable");
+
+        g_sub_emitter_root_ps = nullptr;
+        g_sub_emitter_child = nullptr;
+        player::destroy_immediate(root);
+        flush_graveyard();
+
+        // 3b. Direct sequence without callbacks: activate root -> destroy root PS -> activate child -> update.
+        GameObject* root2 = make_go("SubEmitterRootDirect", nullptr, false);
+        auto* root_ps2 = new particles::ParticleSystem();
+        root2->add_component(root_ps2);
+        GameObject* child2 = make_go("SubEmitterChildDirect", root2->transform(), false);
+        auto* child_ps2 = new particles::ParticleSystem();
+        child_ps2->edit().main.play_on_awake = true;
+        child_ps2->edit().emission.rate_over_time = particles::MinMaxCurve{100.0f};
+        child2->add_component(child_ps2);
+        auto& subs2 = root_ps2->edit().sub_emitters.ensure();
+        subs2.enabled = true;
+        subs2.emitters.push_back({child_ps2->instance_id, 0, 0, 1.0f});
+
+        player::set_active(root2, true);
+        expect(child_ps2->reconciled && child_ps2->sub_emitter,
+               "activating root reconciles inactive child sub-emitter immediately");
+        player::destroy_immediate(root_ps2);
+        player::set_active(child2, true);
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect(child_ps2->sub_emitter && child_ps2->particle_count() == 0,
+               "activating sub-emitter child after destroying root PS emits nothing on its own");
+
+        player::destroy_immediate(root2);
+        flush_graveyard();
+    }
+
+    // 4. Director reconciliation order: inactive earlier sibling must be cleared BEFORE a later active sibling's
+    //    Play On Awake Timeline activates it (so the earlier sibling restarts from initial_time, matching main).
+    {
+        GameObject* root = make_go("TimelineOrderRoot", nullptr, false);
+        GameObject* first_child = make_go("InactiveFirst", root->transform(), false);
+        GameObject* second_child = make_go("ActiveSecond", root->transform(), true);
+
+        auto* first = new PlayableDirector();
+        first_child->add_component(first);
+        first->enabled = true;
+        first->initial_state = 1;
+        first->initial_time = 1.0;
+        player::director_play(first);
+        first->time = 10.0;
+
+        auto* second = new PlayableDirector();
+        second_child->add_component(second);
+        second->enabled = true;
+        second->initial_state = 1;
+        second->tracks_parsed = true;
+        auto& track = second->activation_tracks.emplace_back();
+        track.target_id = first_child->instance_id;
+        track.clips.push_back({0.0, 5.0});
+
+        player::set_active(root, true);
+        expect(first_child->active_in_hierarchy(), "later sibling Play On Awake Timeline activates earlier sibling");
+        expect_near(float(first->time), 1.0f, 1e-4f,
+                    "earlier inactive sibling director cleared before later sibling activates it (restarts at initial_time)");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+
+    // 5. Toggling activeSelf under an inactive ancestor must NOT reconcile ParticleSystems early.
+    {
+        GameObject* root = make_go("InactiveAncestorRoot", nullptr, false);
+        auto* parent_ps = new particles::ParticleSystem();
+        root->add_component(parent_ps);
+        GameObject* child = make_go("InactiveChildToggle", root->transform(), false);
+        auto* child_ps = new particles::ParticleSystem();
+        child_ps->edit().main.play_on_awake = true;
+        child_ps->edit().emission.rate_over_time = particles::MinMaxCurve{100.0f};
+        child->add_component(child_ps);
+        auto& sub = parent_ps->edit().sub_emitters.ensure();
+        sub.enabled = true;
+        sub.emitters.push_back({child_ps->instance_id, 0, 0, 1.0f});
+
+        player::set_active(child, true);
+        expect(!child_ps->reconciled,
+               "changing activeSelf under an inactive ancestor leaves particle reconciliation pending");
+        player::destroy_immediate(parent_ps);
+        player::set_active(root, true);
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect(!child_ps->sub_emitter && child_ps->particle_count() > 0,
+               "child emits independently when parent PS is destroyed before hierarchy activation");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+
+    // 6. Worker-thread ParticleSystem constructed before attachment stays pending across particles::update()
+    //    and decrements cleanly on destroy/graveyard flush.
+    {
+        particles::update(0.1f, 0.1f, 0.05f);
+        particles::ParticleSystem* ps = nullptr;
+        std::thread loader([&] { ps = new particles::ParticleSystem(); });
+        loader.join();
+        expect(particles::has_unreconciled(), "worker construction increments pending count");
+        player::destroy_immediate(ps);
+        expect(!particles::has_unreconciled(), "destroying pending worker system decrements count");
+        flush_graveyard();
+        expect(!particles::has_unreconciled(), "graveyard flush does not decrement twice");
+
+        GameObject* root = make_go("LateAttachRoot", nullptr, false);
+        auto* parent_ps = new particles::ParticleSystem();
+        root->add_component(parent_ps);
+        GameObject* child = make_go("LateAttachChild", root->transform(), false);
+        particles::ParticleSystem* child_ps = nullptr;
+        std::thread loader2([&] { child_ps = new particles::ParticleSystem(); });
+        loader2.join();
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect(!child_ps->reconciled && particles::has_unreconciled(),
+               "update leaves unattached worker ParticleSystem pending for late attachment");
+        child->add_component(child_ps);
+        auto& sub = parent_ps->edit().sub_emitters.ensure();
+        sub.enabled = true;
+        sub.emitters.push_back({child_ps->instance_id, 0, 0, 1.0f});
+
+        player::set_active(root, true);
+        expect(child_ps->reconciled && child_ps->sub_emitter,
+               "late-attached worker ParticleSystem under inactive branch is classified on parent activation");
+        player::destroy_immediate(parent_ps);
+        player::set_active(child, true);
+        expect(child_ps->sub_emitter, "late-attached sub-emitter retains classification after parent PS destroyed");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1209,5 +1502,6 @@ int main() {
     test_require_component();
     test_graveyard_deferral();
     test_object_remap_and_string_view();
+    test_set_active_director_and_sub_emitter_edge_cases();
     return radical::test::summary("instantiate");
 }

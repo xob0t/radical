@@ -435,6 +435,7 @@ public:
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
     bool pending = false;        // made but not yet reconciled (in the pending list)
+    bool pending_unreconciled = false;  // still counted in g_pending_unreconciled (guarded by g_pending_mutex)
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
     Vector3 frame_last_pos{0, 0, 0};

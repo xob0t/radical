@@ -366,6 +366,7 @@ void notify_component_attach(Component* c) {
 std::mutex g_graveyard_mutex;
 std::vector<Object*> g_graveyard;
 std::atomic<size_t> g_graveyard_count{0};
+std::atomic<uint64_t> g_graveyard_flush_epoch{0};
 std::atomic<GraveyardFlushHook> g_graveyard_flush_hook{nullptr};
 
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
@@ -918,11 +919,14 @@ void flush_graveyard() {
             dead.swap(g_graveyard);
             g_graveyard_count.store(0, std::memory_order_release);
         }
+        g_graveyard_flush_epoch.fetch_add(1, std::memory_order_release);
         for (Object* o : dead) delete o;
     }
 }
 
 size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquire); }
+
+uint64_t graveyard_flush_epoch() noexcept { return g_graveyard_flush_epoch.load(std::memory_order_acquire); }
 
 namespace {
 
@@ -934,13 +938,29 @@ bool is_transform_component(const Component* c) {
 
 void propagate_active_to_children(Transform* root, bool root_active, bool force) {
     if (!root || root->children.empty()) return;
-    std::vector<std::pair<Transform*, bool>> stack;
-    stack.reserve(root->children.size());
+    constexpr size_t kInlineCap = 32;
+    std::pair<Transform*, bool> inline_buf[kInlineCap];
+    size_t inline_n = 0;
+    std::vector<std::pair<Transform*, bool>> overflow;
+    auto push = [&](Transform* tr, bool active) {
+        if (overflow.empty() && inline_n < kInlineCap) {
+            inline_buf[inline_n++] = {tr, active};
+        } else {
+            overflow.emplace_back(tr, active);
+        }
+    };
     for (Transform* ch : root->children)
-        if (ch) stack.emplace_back(ch, root_active);
-    while (!stack.empty()) {
-        auto [node, parent_active] = stack.back();
-        stack.pop_back();
+        if (ch) push(ch, root_active);
+    while (!overflow.empty() || inline_n > 0) {
+        std::pair<Transform*, bool> item;
+        if (!overflow.empty()) {
+            item = overflow.back();
+            overflow.pop_back();
+        } else {
+            item = inline_buf[--inline_n];
+        }
+        Transform* node = item.first;
+        const bool parent_active = item.second;
         GameObject* g = node->game_object;
         bool node_active = false;
         if (g) {
@@ -949,7 +969,7 @@ void propagate_active_to_children(Transform* root, bool root_active, bool force)
             g->apply_active_in_hierarchy(node_active);
         }
         for (Transform* ch : node->children)
-            if (ch) stack.emplace_back(ch, node_active);
+            if (ch) push(ch, node_active);
     }
 }
 
