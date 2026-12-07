@@ -14,6 +14,10 @@ namespace radical::render {
 
 // The device, with the window sized to the player's screen. Null if there is no GPU.
 gfx::Device* device();
+// Test-only override for render::device(); pass nullptr to restore gfx::device().
+void set_device_for_test(gfx::Device* dev);
+// True if any RADICAL_RENDER_SHOT capture failed (e.g. no GPU device or write failure).
+bool render_shot_failed();
 
 // --- frame and cameras -------------------------------------------------------------------
 
@@ -153,6 +157,8 @@ void forget_texture_in_renderer(Texture* t);
 // Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
 void drop_destroyed_references();
 
+// Batching: whether dynamic draw batching is enabled (true unless RADICAL_BATCHING=0).
+bool draw_batching_enabled();
 // Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
 bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
@@ -193,6 +199,11 @@ struct TransientDraw {
 
 // Returns true if the draw reached the device (a valid material, shader and geometry); false if it was skipped.
 bool submit_transient_draw(const TransientDraw& draw);
+// Submits a pre-built GPU buffer draw call through the renderer's pass/state/constant pipeline
+// without copying geometry into the transient ring buffers.
+bool submit_draw_call(Material* material, const PropertySheet* override_props,
+                      const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
+                      const gfx::DrawCall& call);
 
 // A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
 // (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;

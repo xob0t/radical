@@ -282,39 +282,44 @@ void PropValue::set_array(const float* values, size_t floats) {
 }
 
 PropValue& PropertySheet::find_or_add(int32_t id) {
-    if (PropValue* v = find_mut(id)) return *v;
-    props_.emplace_back(id, PropValue());
-    return props_.back().second;
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) return props_[idx].second;
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    return it->second;
 }
 
 void PropertySheet::set_float(int32_t id, float f) {
-    if (PropValue* v = find_mut(id)) {
-        if (v->type() == PropValue::Type::Float) {
-            const float cur = v->as_float();
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Float) {
+            const float cur = v.as_float();
             if (std::memcmp(&cur, &f, sizeof f) == 0) return;
         }
-        v->set_float(f);
+        v.set_float(f);
         ++version_;
         return;
     }
-    props_.emplace_back(id, PropValue());
-    props_.back().second.set_float(f);
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_float(f);
     ++version_;
 }
 
 void PropertySheet::set_vector(int32_t id, const float f[4]) {
-    if (PropValue* v = find_mut(id)) {
-        if (v->type() == PropValue::Type::Vector) {
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Vector) {
             float cur[4];
-            v->copy_vec4(cur);
+            v.copy_vec4(cur);
             if (std::memcmp(cur, f, sizeof cur) == 0) return;
         }
-        v->set_vector(f);
+        v.set_vector(f);
         ++version_;
         return;
     }
-    props_.emplace_back(id, PropValue());
-    props_.back().second.set_vector(f);
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_vector(f);
     ++version_;
 }
 
@@ -324,34 +329,38 @@ void PropertySheet::set_matrix(int32_t id, const float m[16]) {
 }
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
-    if (PropValue* v = find_mut(id)) {
-        if (v->type() == PropValue::Type::Texture && v->texture() == t) return;
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Texture && v.texture() == t) return;
         float st[4] = {1, 1, 0, 0};
-        v->copy_st(st);
-        v->set_texture(t, st);
+        v.copy_st(st);
+        v.set_texture(t, st);
         ++version_;
         return;
     }
     const float st[4] = {1, 1, 0, 0};
-    props_.emplace_back(id, PropValue());
-    props_.back().second.set_texture(t, st);
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_texture(t, st);
     ++version_;
 }
 
 void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
-    if (PropValue* v = find_mut(id)) {
-        if (v->type() == PropValue::Type::Texture) {
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Texture) {
             float cur[4];
-            v->copy_st(cur);
+            v.copy_st(cur);
             if (std::memcmp(cur, st, sizeof cur) == 0) return;
         }
-        Texture* t = v->texture();
-        v->set_texture(t, st);
+        Texture* t = v.texture();
+        v.set_texture(t, st);
         ++version_;
         return;
     }
-    props_.emplace_back(id, PropValue());
-    props_.back().second.set_texture(nullptr, st);
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_texture(nullptr, st);
     ++version_;
 }
 
@@ -361,12 +370,12 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
 }
 
 bool PropertySheet::erase(int32_t id) {
-    for (auto it = props_.begin(); it != props_.end(); ++it)
-        if (it->first == id) {
-            props_.erase(it);
-            ++version_;
-            return true;
-        }
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        props_.erase(props_.begin() + ptrdiff_t(idx));
+        ++version_;
+        return true;
+    }
     return false;
 }
 

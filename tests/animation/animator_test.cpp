@@ -1212,6 +1212,56 @@ int main() {
                "animated float and color-channel material overrides reach the draw property block");
     }
 
+    // ClipData::sample() fast paths: exact parity with sample_curve() across streamed, dense, and constant curves,
+    // including dense boundary clamping, dense_frames == 0, and lock-free resolve_pptr().
+    {
+        anim::ClipData d;
+        add_streamed_curve(d, {{0.0f, 1.0f}, {0.5f, 3.0f}, {1.0f, -2.0f}}, true);
+        add_streamed_curve(d, {{0.0f, 10.0f}, {0.25f, 20.0f}}, false);
+        d.dense_count = 3;
+        d.dense_frames = 3;
+        d.dense_begin = 0.2f;
+        d.dense_rate = 2.0f;  // frames at t = 0.2, 0.7, 1.2
+        d.dense = {
+            1.0f, 2.0f, 3.0f,
+            4.0f, 6.0f, 9.0f,
+            10.0f, 12.0f, 15.0f,
+        };
+        d.constants = {7.5f, -0.25f};
+        std::vector<float> buf(d.curve_count(), 0.0f);
+        bool all_match = true;
+        for (float t : {-1.0f, 0.0f, 0.2f, 0.45f, 0.7f, 0.95f, 1.2f, 2.0f}) {
+            d.sample(t, buf.data());
+            for (uint32_t i = 0; i < d.curve_count(); i++) {
+                if (!near(buf[i], d.sample_curve(i, t), 1e-6f)) all_match = false;
+            }
+        }
+        expect(all_match, "ClipData::sample matches sample_curve across streamed, dense, and constant curves");
+
+        // dense_frames == 0 fills dense outputs with zero without reading out of bounds.
+        anim::ClipData empty_dense;
+        empty_dense.dense_count = 2;
+        empty_dense.dense_frames = 0;
+        empty_dense.constants = {42.0f};
+        float out[3] = {9.0f, 9.0f, 9.0f};
+        empty_dense.sample(0.5f, out);
+        expect(out[0] == 0.0f && out[1] == 0.0f && out[2] == 42.0f,
+               "ClipData::sample handles dense_frames == 0 alongside constants");
+
+        // resolve_pptr lock-free fast path returns live objects and null for out-of-range/destroyed entries.
+        auto* sp_live = new render::Sprite();
+        auto* sp_dead = new render::Sprite();
+        d.pptrs.resize(3);
+        d.pptr_ids = {sp_live->instance_id, sp_dead->instance_id, 0};
+        d.pptr_resolved = {1, 1, 1};
+        expect(d.resolve_pptr(0) == sp_live && d.resolve_pptr(2) == nullptr && d.resolve_pptr(-1) == nullptr &&
+                   d.resolve_pptr(3) == nullptr,
+               "ClipData::resolve_pptr lock-free fast path returns live object and nulls");
+        retire_object(sp_dead);
+        expect(d.resolve_pptr(1) == nullptr, "ClipData::resolve_pptr returns null after target retirement");
+        delete sp_live;
+    }
+
     // Motion.isLooping: the clip's Loop Time.
     {
         auto is_looping = reinterpret_cast<bool (*)(intptr_t)>(

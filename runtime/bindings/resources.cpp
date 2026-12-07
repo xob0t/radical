@@ -17,8 +17,10 @@
 #include "player/player.h"
 #include "render/texture_pack.h"
 #include "bindings/marshal.h"
+#include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 
 using namespace radical;
 using bindings::class_of;
@@ -132,15 +134,40 @@ struct ClassGroupCache {
             }
             qit = query_matches.emplace(k, std::move(matched)).first;
         }
+        std::vector<std::pair<Object*, Il2CppClass*>> drifted;
         for (Il2CppClass* cls : qit->second) {
             auto bit = by_class.find(cls);
             if (bit == by_class.end()) continue;
-            for (Object* o : bit->second)
-                if (!o->is_destroyed()) out.push_back(o);
+            for (Object* o : bit->second) {
+                if (o->is_destroyed()) continue;
+                Il2CppClass* actual = o->managed_class.load(std::memory_order_acquire);
+                if (actual != cls) {
+                    drifted.emplace_back(o, actual);
+                    Il2CppClass* eff = actual ? actual : assets::engine_class(assets::class_id_of(o));
+                    if (!managed::is_subclass(eff, k)) continue;
+                }
+                out.push_back(o);
+            }
+        }
+        for (const auto& [o, actual] : drifted) {
+            remove_opaque(o);
+            if (actual) {
+                auto [bit, added_key] = by_class.try_emplace(actual);
+                if (added_key) invalidate_queries();
+                auto& bucket = bit->second;
+                loc[o] = Location{actual, bucket.size()};
+                bucket.push_back(o);
+            } else {
+                insert_untyped(o);
+            }
         }
         for (Object* o : untyped) {
             if (o->is_destroyed()) continue;
-            if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
+            // Read without stamping o->managed_class so unbound MonoBehaviours stay in `untyped`
+            // until their concrete script class is bound.
+            Il2CppClass* c = o->managed_class.load(std::memory_order_acquire);
+            if (!c) c = assets::engine_class(assets::class_id_of(o));
+            if (managed::is_subclass(c, k)) out.push_back(o);
         }
     }
 
@@ -148,7 +175,7 @@ struct ClassGroupCache {
         std::lock_guard<std::mutex> lock(mutex);
         const uint64_t gen = class_generation(class_id);
         if (!initialized || gen != last_gen) {
-            const ClassDeltaBatch batch = drain_class_delta(class_id);
+            const ClassDeltaBatch batch = drain_class_delta(class_id, this);
             if (batch.full_reset) {
                 by_class.clear();
                 untyped.clear();
@@ -201,9 +228,13 @@ std::vector<Object*> find_objects_of_type(Il2CppClass* k, bool sort_by_slot = tr
     std::vector<Object*> out;
     if (!k) return out;
     const bool k_is_iface = is_interface_class(k);
-    const bool k_matches_mb =
-        k_is_iface || !managed::classes.mono_behaviour || managed::is_subclass(managed::classes.mono_behaviour, k) ||
-        managed::is_subclass(k, managed::classes.mono_behaviour);
+    // Radical stores both MonoBehaviours and ScriptableObjects under ClassID::MonoBehaviour
+    // (player::create_scriptable_object, scriptable_object_create, scene.cpp:load_mono_behaviour).
+    Il2CppClass* mb_cls = managed::classes.mono_behaviour;
+    Il2CppClass* so_cls = managed::classes.scriptable_object;
+    const bool k_matches_mb = k_is_iface || !mb_cls || !so_cls || managed::is_subclass(mb_cls, k) ||
+                              managed::is_subclass(k, mb_cls) || managed::is_subclass(so_cls, k) ||
+                              managed::is_subclass(k, so_cls);
     std::vector<ClassID> other_ids;
     bool need_mb = false;
     bool need_ph = false;
@@ -263,11 +294,15 @@ Object* load_resource(const std::string& raw_path, Il2CppClass* type) {
     std::vector<serialize::ObjectHandle> found = assets::db().find_resources(path);
     for (serialize::ObjectHandle h : found) {
         Il2CppClass* k = assets::managed_class_of(h);
-        if (!type || managed::is_subclass(k, type)) return assets::load(h);
+        if (!type || managed::is_subclass(k, type)) {
+            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
+            return assets::load(h);
+        }
     }
     if (type && managed::is_subclass(type, managed::classes.component)) {
         for (serialize::ObjectHandle h : found) {
             if (h.class_id() != int32_t(ClassID::GameObject)) continue;
+            if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
             if (Component* c = player::get_component(fast_object_cast<GameObject>(assets::load(h)), type)) return c;
         }
     }
@@ -337,9 +372,11 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
         for (serialize::ObjectHandle h : found) {
             Il2CppClass* k = assets::managed_class_of(h);
             if (!want || managed::is_subclass(k, want)) {
+                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
                 if (Object* o = assets::load(h); o && seen.insert(o).second) out.push_back(o);
             } else if (managed::is_subclass(want, managed::classes.component) &&
                        h.class_id() == int32_t(ClassID::GameObject)) {
+                if (!assets::is_loaded(h)) serialize::BlockCache::boost_shared_for_frame();
                 if (Component* c = player::get_component(fast_object_cast<GameObject>(assets::load(h)), want);
                     c && seen.insert(c).second)
                     out.push_back(c);
@@ -363,6 +400,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.Int
 }
 
 RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, resources_unload_unused, ()) {
+    gc::collect_at_transition("Resources.UnloadUnusedAssets");
     return player::create_completed_async_op();
 }
 
@@ -412,7 +450,7 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsByType(System.Type,UnityEngine.Fin
               (Il2CppReflectionType* type, int32_t find_inactive, int32_t sort_mode)) {
     // FindObjectsInactive: 0 Exclude, 1 Include. FindObjectsSortMode: 0 None, 1 InstanceID.
     Il2CppClass* k = class_of(type);
-    std::vector<Object*> out = find_objects_of_type(k, /*sort_by_slot=*/false);
+    std::vector<Object*> out = find_objects_of_type(k, /*sort_by_slot=*/sort_mode != 1);
     out.erase(std::remove_if(out.begin(), out.end(),
                              [&](Object* o) { return !is_scene_object(o) || (find_inactive == 0 && !active_for_find(o)); }),
               out.end());

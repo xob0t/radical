@@ -106,7 +106,7 @@ class GameObject;
 class CompactName {
 public:
     struct Entry {
-        uint32_t refs;
+        std::atomic<uint32_t> refs;
         uint32_t len;
         char data[1];
     };
@@ -267,6 +267,7 @@ protected:
 
 private:
     friend void retire_object(Object* o);
+    friend void note_object_reclassified(Object* o) noexcept;
     bool deferred_register_ = false;
     std::atomic<bool> registered_{false};
 };
@@ -680,11 +681,14 @@ private:
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
     friend struct ClassDeltaBatch;
-    friend ClassDeltaBatch drain_class_delta(ClassID id);
-    ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
+    friend ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag);
+    ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool on_main) noexcept;
     std::vector<Object*> objects_;
+#ifndef NDEBUG
     std::thread::id owner_{};
+#endif
     bool active_ = false;
+    bool on_main_ = false;
 };
 
 // Scoped snapshot of all live native objects (protects object lifetime while held).
@@ -705,13 +709,16 @@ uint64_t class_generation(ClassID id);
 // - On subsequent calls, `events` holds chronological {o, true} (registered) and {o, false} (begin_destroy)
 //   entries since the previous drain. Never dereference pointers from {o, false} entries!
 // `snapshot` keeps all live objects alive while the caller updates its index; drop it before calling managed code.
+// Draining is destructive, so each ClassID supports only a single reader (checked via `reader_tag` in debug builds).
 struct ClassDeltaBatch {
     bool full_reset = false;
     uint64_t generation = 0;
     std::vector<std::pair<Object*, bool>> events;
     ObjectSnapshot snapshot;
 };
-ClassDeltaBatch drain_class_delta(ClassID id);
+ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag = nullptr);
+// Notify tracked class-delta caches when an already-registered object's managed_class changes.
+void note_object_reclassified(Object* o) noexcept;
 // Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
 uint64_t layer_generation();
 void bump_layer_generation();
@@ -975,35 +982,53 @@ struct NativeKeyframe {
 };
 static_assert(sizeof(NativeKeyframe) == 28, "UnityEngine.Keyframe layout");
 
-// Lightweight reader-writer spinlock satisfying Lockable + SharedLockable.
+// Lightweight reader-writer lock satisfying Lockable + SharedLockable.
 // Used by NativeAnimationCurve so uncontended Evaluate() calls take a single atomic fetch_add/fetch_sub
 // instead of a pthread/Vita lwmutex lock, while rare writers stay strictly exclusive.
+// Under contention, spins a bounded number of iterations and then blocks on a striped wait table
+// (untimed condition variable wait — safe under PS Vita's strict priority scheduler and avoids
+// Vita's pthread_cond_timedwait clock mismatch).
 struct SpinRwMutex {
-    std::atomic<uint32_t> state{0};  // bit 0: writer active; bits 1..31: active reader count (step 2)
+    static constexpr uint32_t kWriter = 1u;
+    static constexpr uint32_t kWaiters = 2u;
+    static constexpr uint32_t kReaderUnit = 4u;
+
+    std::atomic<uint32_t> state{0};  // bit 0: writer active; bit 1: waiters parked; bits 2..31: active reader count
 
     void lock() {
-        for (;;) {
-            uint32_t expected = 0;
-            if (state.compare_exchange_weak(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed))
-                return;
-            std::this_thread::yield();
-        }
+        uint32_t expected = 0;
+        if (state.compare_exchange_strong(expected, kWriter, std::memory_order_acquire, std::memory_order_relaxed))
+            return;
+        lock_slow();
     }
     bool try_lock() {
-        uint32_t expected = 0;
-        return state.compare_exchange_strong(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed);
+        uint32_t expected = state.load(std::memory_order_relaxed);
+        while ((expected & ~kWaiters) == 0u) {
+            if (state.compare_exchange_weak(expected, expected | kWriter, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return true;
+        }
+        return false;
     }
-    void unlock() { state.fetch_sub(1u, std::memory_order_release); }
+    void unlock() {
+        const uint32_t prev = state.fetch_sub(kWriter, std::memory_order_release);
+        if ((prev & kWaiters) != 0u) wake_waiters();
+    }
 
     void lock_shared() {
-        for (;;) {
-            uint32_t prev = state.fetch_add(2u, std::memory_order_acquire);
-            if ((prev & 1u) == 0u) return;
-            state.fetch_sub(2u, std::memory_order_relaxed);
-            std::this_thread::yield();
-        }
+        const uint32_t prev = state.fetch_add(kReaderUnit, std::memory_order_acquire);
+        if ((prev & kWriter) == 0u) return;
+        lock_shared_slow();
     }
-    void unlock_shared() { state.fetch_sub(2u, std::memory_order_release); }
+    void unlock_shared() {
+        const uint32_t prev = state.fetch_sub(kReaderUnit, std::memory_order_release);
+        if ((prev & ~kWriter) == (kReaderUnit | kWaiters)) wake_waiters();
+    }
+
+private:
+    void lock_slow() noexcept;
+    void lock_shared_slow() noexcept;
+    void wake_waiters() noexcept;
 };
 
 struct NativeAnimationCurve {

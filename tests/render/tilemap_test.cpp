@@ -1,12 +1,19 @@
 // Grid cell geometry, Tilemap cells, assets and animation, and the TilemapRenderer's chunk cache
 // (render/tilemap.h).
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <vector>
 
 #include "core/object.h"
+#include "gfx/device.h"
 #include "player/player.h"
+#include "render/material.h"
 #include "render/objects.h"
+#include "render/renderer.h"
+#include "render/shader.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
 
@@ -350,6 +357,412 @@ void test_animation_frames() {
     for (Sprite* s : {s0, s1, s2}) retire_object(s);
 }
 
+// Models GxmDevice's buffer lifetimes: update_buffer copies into a per-frame transient ring whose contents are
+// clobbered on present(), whereas create_buffer and write_buffer use persistent per-buffer memory.
+class TransientRingTestDevice final : public gfx::Device {
+public:
+    struct TestBuffer final : public gfx::Buffer {
+        std::vector<uint8_t> persistent;
+        uint8_t* base = nullptr;
+    };
+    struct CapturedDraw {
+        uint32_t stride = 0;
+        uint32_t index_count = 0;
+        std::vector<uint8_t> vertices;
+        std::vector<uint16_t> indices;
+    };
+
+    std::vector<uint8_t> transient_ring = std::vector<uint8_t>(4096, 0);
+    size_t transient_head = 0;
+    uint64_t buffers_created = 0;
+    uint64_t update_buffer_calls = 0;
+    uint64_t write_buffer_calls = 0;
+    std::vector<CapturedDraw> draws;
+
+    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+        auto t = std::make_unique<gfx::Texture>();
+        t->desc = desc;
+        return t;
+    }
+    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+    void generate_mips(gfx::Texture*) override {}
+    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                               gfx::BufferUsage usage) override {
+        auto b = std::make_unique<TestBuffer>();
+        b->kind = kind;
+        b->usage = usage;
+        b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+        b->persistent.assign(b->size, 0);
+        if (data && size) std::memcpy(b->persistent.data(), data, size);
+        b->base = b->persistent.data();
+        buffers_created++;
+        return b;
+    }
+    bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+        auto* b = static_cast<TestBuffer*>(buf);
+        if (!b || !data || !size || size > b->size) return false;
+        update_buffer_calls++;
+        const size_t aligned = (size + 15) & ~size_t(15);
+        if (aligned <= transient_ring.size()) {
+            if (transient_head + aligned > transient_ring.size()) transient_head = 0;
+            uint8_t* p = transient_ring.data() + transient_head;
+            transient_head += aligned;
+            std::memcpy(p, data, size);
+            b->base = p;
+            return true;
+        }
+        std::memcpy(b->persistent.data(), data, size);
+        b->base = b->persistent.data();
+        return true;
+    }
+    bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+        auto* b = static_cast<TestBuffer*>(buf);
+        if (!b || !data || !size || offset >= b->size || size > b->size - offset) return false;
+        write_buffer_calls++;
+        std::memcpy(b->persistent.data() + offset, data, size);
+        b->base = b->persistent.data();
+        return true;
+    }
+    uint64_t insert_fence() override { return 1; }
+    bool fence_done(uint64_t) override { return true; }
+    std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                 const gfx::ProgramLayout*) override {
+        auto p = std::make_unique<gfx::Program>();
+        p->stage = stage;
+        return p;
+    }
+    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void target_size(int& w, int& h) const override { w = 64; h = 64; }
+    void set_viewport(const gfx::Viewport&) override {}
+    void set_scissor(const gfx::Viewport&) override {}
+    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+    void draw(const gfx::DrawCall& call) override {
+        CapturedDraw cd;
+        cd.index_count = call.index_count;
+        if (call.stream_count > 0 && call.streams[0].buffer) {
+            auto* vb = static_cast<TestBuffer*>(call.streams[0].buffer);
+            cd.stride = call.streams[0].stride;
+            if (vb->base && call.streams[0].offset < vb->size) {
+                const size_t avail = vb->size - call.streams[0].offset;
+                cd.vertices.assign(vb->base + call.streams[0].offset, vb->base + call.streams[0].offset + avail);
+            }
+        }
+        if (call.index_buffer && !call.index32 && call.index_count > 0) {
+            auto* ib = static_cast<TestBuffer*>(call.index_buffer);
+            const size_t byte_off = size_t(call.first_index) * sizeof(uint16_t);
+            const size_t byte_len = size_t(call.index_count) * sizeof(uint16_t);
+            if (ib->base && byte_off + byte_len <= ib->size) {
+                cd.indices.resize(call.index_count);
+                std::memcpy(cd.indices.data(), ib->base + byte_off, byte_len);
+            }
+        }
+        draws.push_back(std::move(cd));
+    }
+    void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+    void resize(int, int) override {}
+    void present(int) override {
+        // Simulate GXM recycling the per-frame transient ring after present().
+        std::memset(transient_ring.data(), 0xDD, transient_ring.size());
+        transient_head = 0;
+    }
+    bool pump_events() override { return true; }
+    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+};
+
+Material* make_dummy_material(gfx::Device* dev) {
+    auto* sh = new Shader();
+    sh->name = "Test/TilemapDummy";
+    auto sd = std::make_shared<ShaderData>();
+    sd->name = sh->name;
+    sd->ok = true;
+    SubShader sub;
+    ShaderPass pass;
+    ProgramVariant vv;
+    vv.program = std::shared_ptr<gfx::Program>(dev->create_program(gfx::Stage::Vertex, nullptr, 0));
+    pass.vs.variants.push_back(std::move(vv));
+    ProgramVariant pv;
+    pv.program = std::shared_ptr<gfx::Program>(dev->create_program(gfx::Stage::Fragment, nullptr, 0));
+    pass.ps.variants.push_back(std::move(pv));
+    sub.passes.push_back(std::move(pass));
+    sd->subshaders.push_back(std::move(sub));
+    sh->data = std::move(sd);
+
+    auto* mat = new Material();
+    mat->name = sh->name;
+    mat->shader = sh;
+    mat->render_queue = 3000;
+    return mat;
+}
+
+Sprite* make_sized_quad_sprite(Texture2D* tex, float w, float h) {
+    auto* sp = new Sprite();
+    sp->texture = tex;
+    sp->rect = {0, 0, w * 16.0f, h * 16.0f};
+    sp->pixels_per_unit = 16.0f;
+    sp->pivot_norm = {0.5f, 0.5f};
+    sp->build_fallback_quad();
+    return sp;
+}
+
+void test_gpu_cache_and_patch_invariants() {
+    TransientRingTestDevice fake;
+    set_device_for_test(&fake);
+
+    Material* mat = make_dummy_material(&fake);
+    auto* tex_a = new Texture2D();
+    auto* tex_b = new Texture2D();
+
+    // 1. Animated chunk GPU VB survives transient-ring recycling across frames (uses write_buffer, not update_buffer).
+    {
+        Sprite* s0 = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* s1 = make_sized_quad_sprite(tex_a, 0.5f, 0.5f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd;
+        cd.sprite = s0;
+        cd.animated = true;
+        cd.anim.sprites = {s0, s1};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const uint64_t bufs_after_f0 = fake.buffers_created;
+
+        player::state.time = 1.0;  // switch to 0.5x0.5 quad -> patches VB in place
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created == bufs_after_f0 && fake.write_buffer_calls == 1 && fake.update_buffer_calls == 0,
+               "animated patch uses write_buffer (never transient update_buffer) without reallocating buffers");
+
+        // Clobber the transient ring across multiple frames without advancing animation time (paused/slow tile).
+        for (int i = 0; i < 3; i++) fake.present(0);
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        bool verts_intact = fake.draws.size() == 1 && fake.draws[0].stride >= 20 &&
+                            fake.draws[0].vertices.size() >= size_t(fake.draws[0].stride) * 4;
+        if (verts_intact) {
+            const float want_x[4] = {-0.25f, -0.25f, 0.25f, 0.25f};
+            const float want_y[4] = {-0.25f, 0.25f, 0.25f, -0.25f};
+            for (int v = 0; v < 4; v++) {
+                float pos[3] = {};
+                std::memcpy(pos, fake.draws[0].vertices.data() + size_t(v) * fake.draws[0].stride, sizeof pos);
+                if (!near(pos[0], want_x[v]) || !near(pos[1], want_y[v])) verts_intact = false;
+            }
+        }
+        expect(verts_intact, "animated chunk vertices stay intact after transient ring recycle");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(s0);
+        retire_object(s1);
+        flush_graveyard();
+    }
+
+    // 2. Animated tile built from a 4-vertex non-standard-quad mesh (0,1,2,2,1,3) rebuilds when switching to a standard
+    //    quad (0,1,2,0,2,3) instead of patching vertices under the old strip indices.
+    {
+        Sprite* strip = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        // Tight 4-vertex mesh using triangle-strip winding 0,1,2,2,1,3 (not standard quad 0,1,2,0,2,3).
+        strip->positions = {{-0.5f, -0.5f, 0}, {-0.5f, 0.5f, 0}, {0.5f, -0.5f, 0}, {0.5f, 0.5f, 0}};
+        strip->indices = {0, 1, 2, 2, 1, 3};
+        strip->recompute_bounds();
+        Sprite* quad = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd;
+        cd.sprite = strip;
+        cd.animated = true;
+        cd.anim.sprites = {strip, quad};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const std::vector<uint16_t> strip_idx = {0, 1, 2, 2, 1, 3};
+        const std::vector<uint16_t> quad_idx = {0, 1, 2, 0, 2, 3};
+        expect(fake.draws.size() == 1 && fake.draws[0].indices == strip_idx,
+               "non-standard 4-vert initial frame draws with its own indices (0,1,2,2,1,3)");
+        const uint64_t bufs_f0 = fake.buffers_created;
+
+        player::state.time = 1.0;  // switch from strip (0,1,2,2,1,3) to standard quad (0,1,2,0,2,3)
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created > bufs_f0 && fake.draws.size() == 1 && fake.draws[0].indices == quad_idx,
+               "switching from non-standard 4-vert mesh to standard quad rebuilds IB to 0,1,2,0,2,3");
+
+        player::state.time = 0.0;  // switching back to strip also rebuilds IB to 0,1,2,2,1,3
+        const uint64_t bufs_f1 = fake.buffers_created;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created > bufs_f1 && fake.draws.size() == 1 && fake.draws[0].indices == strip_idx,
+               "switching from standard quad to non-standard 4-vert mesh rebuilds IB to 0,1,2,2,1,3");
+
+        retire_object(go);
+        retire_object(strip);
+        retire_object(quad);
+        flush_graveyard();
+    }
+
+    // 3. Bucketed chunk with an animated tile patches in place while the new frame stays within cell-relative bounds,
+    //    and rebuilds unbucketed in strict cell order when a frame exceeds those bounds.
+    {
+        Sprite* a_unit = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* a_small = make_sized_quad_sprite(tex_a, 0.6f, 0.6f);
+        Sprite* a_wide = make_sized_quad_sprite(tex_a, 3.0f, 3.0f);
+        Sprite* b_unit = make_sized_quad_sprite(tex_b, 1.0f, 1.0f);
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites.push_back(a_unit);
+        tm->sprites.push_back(b_unit);
+        Tilemap::CellData cd;
+        cd.sprite = a_unit;
+        cd.animated = true;
+        cd.anim.sprites = {a_unit, a_small, a_wide};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 0; c1.matrix = 0;  // tex B
+        auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 0; c2.color = 0; c2.matrix = 0;  // tex A
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        // Frame 0: all 1x1 -> bucketed into 2 runs (tex A: 2 tiles, tex B: 1 tile).
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 2 && fake.draws[0].index_count == 12 && fake.draws[1].index_count == 6,
+               "bucketed animated chunk collapses 3 alternating-texture tiles to 2 draws");
+        const uint64_t bufs_f0 = fake.buffers_created;
+        const uint64_t writes_f0 = fake.write_buffer_calls;
+
+        // Frame 1: (0,0) shrinks to 0.6x0.6 (inside [-0.5, 0.5]) -> patches in place, stays bucketed (2 draws).
+        player::state.time = 1.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created == bufs_f0 && fake.write_buffer_calls == writes_f0 + 1 && fake.draws.size() == 2,
+               "animated frame inside bucketed chunk bounds patches in place without rebuilding");
+
+        // Frame 2: (0,0) grows to 3x3 (outside [-0.5, 0.5], overlaps (1,0)) -> rebuilds unbucketed (3 draws).
+        player::state.time = 2.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created > bufs_f0 && fake.draws.size() == 3 &&
+                   fake.draws[0].index_count == 6 && fake.draws[1].index_count == 6 && fake.draws[2].index_count == 6,
+               "animated frame exceeding bucketed chunk bounds triggers rebuild in strict cell order (3 draws)");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(a_unit);
+        retire_object(a_small);
+        retire_object(a_wide);
+        retire_object(b_unit);
+        flush_graveyard();
+    }
+
+    // 4. Overlap tolerance in can_bucket rejects sub-millimetre (5e-4) overlap that old 1e-3 tolerance allowed.
+    {
+        Sprite* slight_a = make_sized_quad_sprite(tex_a, 1.0005f, 1.0f);
+        Sprite* slight_b = make_sized_quad_sprite(tex_b, 1.0005f, 1.0f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites.push_back(slight_a);
+        tm->sprites.push_back(slight_b);
+        auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;
+        auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 0; c1.matrix = 0;
+        auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 0; c2.color = 0; c2.matrix = 0;
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 3, "5e-4 sprite overlap is not bucketed (preserves 3 strict-order draws)");
+
+        retire_object(go);
+        retire_object(slight_a);
+        retire_object(slight_b);
+        flush_graveyard();
+    }
+
+    retire_object(mat->shader);
+    retire_object(mat);
+    retire_object(tex_a);
+    retire_object(tex_b);
+    flush_graveyard();
+    set_device_for_test(nullptr);
+}
+
+void test_cell_index_stress() {
+    Tilemap::CellIndex idx;
+    idx.reserve(1000);
+    const size_t cap_after_reserve = idx.slots.size();
+    expect(cap_after_reserve >= 1024 && (cap_after_reserve & (cap_after_reserve - 1)) == 0,
+           "CellIndex reserve picks power-of-two capacity");
+    for (int32_t i = 0; i < 1000; i++) {
+        idx.insert_or_assign(Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2}), uint32_t(i));
+    }
+    expect(idx.slots.size() == cap_after_reserve, "CellIndex reserve avoids rehash up to reserved count");
+    expect(idx.size() == 1000, "CellIndex size matches inserted count");
+    for (int32_t i = 0; i < 1000; i++) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        expect(idx.find(k) == uint32_t(i), "CellIndex finds every inserted cell");
+    }
+    // Overwrite existing keys without growing size.
+    for (int32_t i = 0; i < 1000; i += 2) {
+        idx.insert_or_assign(Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2}), uint32_t(i + 5000));
+    }
+    expect(idx.size() == 1000, "CellIndex overwrite keeps size");
+    // Backward-shift erase of half the keys must preserve probe chains for every surviving key.
+    for (int32_t i = 0; i < 1000; i += 2) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        expect(idx.erase(k), "CellIndex erase returns true for present key");
+        expect(!idx.erase(k), "CellIndex erase returns false when already erased");
+    }
+    expect(idx.size() == 500, "CellIndex size after half erased");
+    for (int32_t i = 0; i < 1000; i++) {
+        const uint64_t k = Tilemap::key({i - 500, (i * 7) % 113 - 56, (i % 5) - 2});
+        const uint32_t want = (i % 2 == 0) ? Tilemap::kNone : uint32_t(i);
+        expect(idx.find(k) == want, "CellIndex surviving keys intact after backward-shift erase");
+    }
+    idx.clear();
+    expect(idx.empty() && idx.find(Tilemap::key({1 - 500, 7 - 56, -1})) == Tilemap::kNone, "CellIndex clear empties table");
+}
+
 }  // namespace
 
 int main() {
@@ -360,6 +773,8 @@ int main() {
     test_chunk_cache();
     test_grid_changes_rebuild();
     test_individual_order();
+    test_gpu_cache_and_patch_invariants();
+    test_cell_index_stress();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

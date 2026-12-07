@@ -209,12 +209,34 @@ void Texture2D::apply(bool update_mips, bool make_non_readable) {
     }
 }
 
+namespace {
+
+// Ensures a SerializedFile's object table is loaded for a deferred lookup (e.g. a Texture2D
+// embedded in a level* scene file whose table was released after load_scene()) and releases it
+// again on scope exit if it was released on entry.
+struct ScopedObjectTable {
+    serialize::AssetDatabase& db;
+    serialize::SerializedFile* file = nullptr;
+    bool release_on_exit = false;
+
+    ScopedObjectTable(serialize::AssetDatabase& d, serialize::SerializedFile* f) : db(d), file(f) {
+        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
+    }
+    ~ScopedObjectTable() {
+        if (release_on_exit) db.release_object_table(file);
+    }
+};
+
+}  // namespace
+
 void Texture2D::load_source() {
     if (source_loaded || !source) return;
     source_loaded = true;
     serialize::AssetDatabase& db = assets::db();
+    ScopedObjectTable table(db, source.file);
+    serialize::ObjectHandle h = db.find(source.file, source.path_id);
     serialize::unity::Texture2D t;
-    if (!db.load(source, t)) return;
+    if (!db.load(h, t)) return;
     // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
     // falls through to the asset's own data. The reader is for the check of its own texels, on data the pack isn't
     // bound to.
@@ -222,7 +244,7 @@ void Texture2D::load_source() {
         return !t.stream_data.empty() ? db.read_stream(t.stream_data, out)
                                       : t.image_data.size && db.read_blob(source.file, t.image_data, out);
     };
-    if (texture_subst::load(*this, source.file->name(), source.info->path_id, t, own) == texture_subst::Load::Loaded)
+    if (texture_subst::load(*this, source.file->name(), source.path_id, t, own) == texture_subst::Load::Loaded)
         return;
     // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
     // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
@@ -262,8 +284,11 @@ void Texture2D::load_source() {
 
 bool Texture2D::is_readable() {
     if (readable && source && !source_loaded) {
+        serialize::AssetDatabase& db = assets::db();
+        ScopedObjectTable table(db, source.file);
+        serialize::ObjectHandle h = db.find(source.file, source.path_id);
         serialize::unity::Texture2D t;
-        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
             load_source();
     }
     return readable;
@@ -311,11 +336,14 @@ void Texture2D::sampled_size(int& w, int& h) const {
         h = stored_height;
         return;
     }
-    if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.info->path_id, w, h)) {
+    if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.path_id, w, h)) {
         if (!readable) return;
         // A readable asset is substituted only when the pack approves it (texture_subst.h).
+        serialize::AssetDatabase& db = assets::db();
+        ScopedObjectTable table(db, source.file);
+        serialize::ObjectHandle h = db.find(source.file, source.path_id);
         serialize::unity::Texture2D t;
-        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
             return;
     }
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
@@ -611,33 +639,41 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     tex->mip_bias = t.mip_bias;
     tex->wrap_u = t.wrap_u;
     tex->wrap_v = t.wrap_v;
-    tex->source = h;
+    tex->source = serialize::ObjectRef::from(h);
     tex->managed_class = render_classes().texture2d;
     return tex;
 }
 
+struct RenderTextureData {
+    std::string name;
+    int32_t width = 256;
+    int32_t height = 256;
+    int32_t color_format = fmt::R8G8B8A8_UNorm;
+    int32_t depth_format = fmt::None;
+    bool use_mipmap = false;
+};
+const serialize::Field kRenderTextureFields[] = {
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Name", String, name),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Width", I32, width),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Height", I32, height),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
+};
+const serialize::FieldTable kRenderTextureTable = {
+    "RenderTexture", kRenderTextureFields,
+    static_cast<uint32_t>(sizeof(kRenderTextureFields) / sizeof(kRenderTextureFields[0]))};
+
 Object* load_render_texture(serialize::ObjectHandle h) {
-    // RenderTexture assets: size and formats from the data would go here; the generic walker
-    // gives them without a typed binding.
-    serialize::Value v;
-    serialize::AssetDatabase& db = assets::db();
-    if (!db.walk(h, v).ok) return nullptr;
-    const serialize::TypeTree* t = h.file->layout(*h.info).tree;
-    auto num = [&](const char* name, int64_t def) -> int64_t {
-        const serialize::Value* f = v.field(*t, name);
-        if (!f) return def;
-        if (f->kind == serialize::Value::Kind::Int) return f->i;
-        if (f->kind == serialize::Value::Kind::UInt) return int64_t(f->u);
-        if (f->kind == serialize::Value::Kind::Bool) return f->b;
-        return def;
-    };
+    RenderTextureData d;
+    if (!assets::db().load_into(h, kRenderTextureTable, &d)) return nullptr;
     auto* rt = new RenderTexture();
-    rt->name = db.object_name(h);
-    rt->width = int(num("m_Width", 256));
-    rt->height = int(num("m_Height", 256));
-    rt->color_format = int32_t(num("m_ColorFormat", fmt::R8G8B8A8_UNorm));
-    rt->depth_format = int32_t(num("m_DepthStencilFormat", fmt::None));
-    rt->use_mipmap = num("m_MipMap", 0) != 0;
+    rt->name = std::move(d.name);
+    rt->width = d.width;
+    rt->height = d.height;
+    rt->color_format = d.color_format;
+    rt->depth_format = d.depth_format;
+    rt->use_mipmap = d.use_mipmap;
     rt->managed_class = render_classes().render_texture;
     return rt;
 }

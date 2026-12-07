@@ -30,6 +30,17 @@ struct ObjectHandle {
     uint32_t size() const { return file->object_size(*info); }
 };
 
+// Stable reference to an object in a SerializedFile that stays valid after release_object_table().
+// Callers resolve it back to an ObjectHandle via ensure_object_table() + AssetDatabase::find().
+struct ObjectRef {
+    SerializedFile* file = nullptr;
+    int64_t path_id = 0;
+    explicit operator bool() const { return file != nullptr; }
+    static ObjectRef from(ObjectHandle h) {
+        return h ? ObjectRef{h.file, h.info->path_id} : ObjectRef{};
+    }
+};
+
 class AssetDatabase {
 public:
     // data_dir: the game's *_Data folder. schema_dir: where <version>.bin schemas live.
@@ -47,6 +58,9 @@ public:
     // Opens globalgamemanagers, sharedassets*.assets for every scene in BuildSettings, resources.assets,
     // and all of their externals, without eagerly opening level* scene files. Idempotent.
     size_t discover_shared();
+    // Drops a file's parsed object table and evicts any decoded cache entries keyed into it.
+    // Call only after all ObjectHandles into f have been released (e.g. after load_scene() ends).
+    void release_object_table(SerializedFile* f);
     const std::vector<SerializedFile*>& files() const { return order_; }
     const std::string& data_dir() const { return data_dir_; }
     IFileSystem& file_system() { return fs_; }

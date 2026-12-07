@@ -1,9 +1,18 @@
-// The D3D11 backend of gfx::Device, with its Win32 window.
+// The D3D11 backend of gfx::Device (Win32 swapchain on Windows, headless offscreen via DXVK-native on Linux).
 //
-// One window, one flip-model swap chain (R8G8B8A8_UNORM, stretched into the client area when
-// the window is resized), immediate context only. State objects, input layouts, samplers and
-// constant buffers are cached by value; resources are plain D3D11 objects behind the gfx types.
+// On Windows: one window, one flip-model swap chain (R8G8B8A8_UNORM, stretched into the client area when
+// the window is resized), immediate context only. On Linux (DXVK-native): headless offscreen color + depth
+// textures with no window or swapchain, backed by Vulkan (hardware or Mesa lavapipe). State objects, input
+// layouts, samplers and constant buffers are cached by value; resources are plain D3D11 objects behind the gfx types.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sched.h>
+#include <strings.h>
+#include <unistd.h>
+#define _stricmp strcasecmp
+#endif
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -22,6 +31,17 @@
 
 #include "core/log.h"
 #include "core/unity_math.h"
+
+namespace {
+inline void sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    if (ms == 0) sched_yield();
+    else usleep(ms * 1000u);
+#endif
+}
+}  // namespace
 #include "gfx/device.h"
 
 namespace radical::gfx {
@@ -334,12 +354,16 @@ public:
     void forget_texture(const D3DTexture* t);
 
     bool closed = false;
+#ifdef _WIN32
     HWND hwnd = nullptr;
     std::string window_mode_ = "normal";
+#else
+    std::string window_mode_ = "hidden";
+#endif
 
 private:
     void bind_targets();
-    void create_backbuffer_views(int width, int height);
+    bool create_backbuffer_views(int width, int height);
     ID3D11BlendState* blend_state(const BlendState& b);
     ID3D11RasterizerState* raster_state(const PipelineState& s);
     ID3D11DepthStencilState* depth_state(const PipelineState& s);
@@ -348,7 +372,9 @@ private:
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
     ID3D11DeviceContext1* ctx1_ = nullptr;
+#ifdef _WIN32
     IDXGISwapChain1* swap_ = nullptr;
+#endif
     ID3D11RenderTargetView* bb_rtv_ = nullptr;
     ID3D11Texture2D* bb_tex_ = nullptr;
     D3DTexture bb_depth_;
@@ -461,6 +487,7 @@ int g_width = 960, g_height = 544;
 std::string g_title = "Radical";
 WindowHook g_hook = nullptr;
 
+#ifdef _WIN32
 LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     intptr_t result = 0;
     if (g_hook && g_hook(hwnd, msg, wp, lp, &result)) return result;
@@ -480,8 +507,10 @@ std::wstring widen(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), &w[0], n);
     return w;
 }
+#endif
 
 bool D3D11Device::init(int width, int height, const char* title) {
+#ifdef _WIN32
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof wc;
@@ -566,7 +595,67 @@ bool D3D11Device::init(int width, int height, const char* title) {
         RERROR("d3d11", "CreateSwapChainForHwnd failed: 0x%08lx", hr);
         return false;
     }
-    create_backbuffer_views(width, height);
+#else
+    (void)title;
+    window_mode_ = window_mode();
+    // DXVK-native requires a WSI driver (default SDL2) and expects the host to have initialized SDL2 video
+    // before D3D11CreateDevice queries Vulkan instance extensions. Load libSDL2 dynamically so Radical has
+    // no build-time SDL2 dependency and fails cleanly instead of crashing if no display server is available.
+    const char* wsi = std::getenv("DXVK_WSI_DRIVER");
+    if (!wsi || !*wsi) {
+        ::setenv("DXVK_WSI_DRIVER", "SDL2", 0);
+        wsi = "SDL2";
+    }
+    if (std::strcmp(wsi, "SDL2") == 0) {
+        constexpr uint32_t kSdlInitVideo = 0x00000020u;
+        if (void* sdl = ::dlopen("libSDL2-2.0.so.0", RTLD_LAZY | RTLD_GLOBAL)) {
+            using WasInitFn = uint32_t (*)(uint32_t);
+            using InitFn = int (*)(uint32_t);
+            using GetErrorFn = const char* (*)();
+            auto was_init = reinterpret_cast<WasInitFn>(::dlsym(sdl, "SDL_WasInit"));
+            auto init_fn = reinterpret_cast<InitFn>(::dlsym(sdl, "SDL_Init"));
+            auto get_err = reinterpret_cast<GetErrorFn>(::dlsym(sdl, "SDL_GetError"));
+            if (init_fn && (!was_init || (was_init(kSdlInitVideo) & kSdlInitVideo) == 0)) {
+                if (init_fn(kSdlInitVideo) != 0) {
+                    RERROR("d3d11", "SDL_Init(SDL_INIT_VIDEO) failed for DXVK-native: %s (for headless Linux without a display, run under xvfb-run)",
+                           get_err ? get_err() : "unknown error");
+                    return false;
+                }
+            }
+        } else {
+            RERROR("d3d11", "DXVK_WSI_DRIVER=SDL2 but libSDL2-2.0.so.0 could not be loaded: %s", ::dlerror());
+            return false;
+        }
+    }
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 3, D3D11_SDK_VERSION, &dev_,
+                                   &got, &ctx_);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "D3D11CreateDevice (DXVK-native) failed: 0x%08x", static_cast<unsigned int>(hr));
+        return false;
+    }
+    ctx_->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1_));
+    IDXGIDevice* dxgi_dev = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+    if (dxgi_dev) dxgi_dev->GetAdapter(&adapter);
+    if (adapter) {
+        DXGI_ADAPTER_DESC ad = {};
+        if (SUCCEEDED(adapter->GetDesc(&ad))) {
+            std::string name;
+            for (size_t i = 0; i < 128 && ad.Description[i]; ++i) {
+                const uint32_t ch = static_cast<uint32_t>(ad.Description[i]);
+                name.push_back(ch < 128 ? char(ch) : '?');
+            }
+            RLOG("d3d11", "adapter %s (DXVK-native headless), feature level %x", name.c_str(), unsigned(got));
+        }
+    }
+    release(adapter);
+    release(dxgi_dev);
+#endif
+    if (!create_backbuffer_views(width, height)) return false;
 
     // Constant vertex attributes for channels a mesh lacks: 16 bytes of zeros, then white.
     const float defaults[8] = {0, 0, 0, 0, 1, 1, 1, 1};
@@ -577,12 +666,14 @@ bool D3D11Device::init(int width, int height, const char* title) {
     D3D11_SUBRESOURCE_DATA init = {defaults, 0, 0};
     dev_->CreateBuffer(&bd, &init, &defaults_);
 
+#ifdef _WIN32
     if (window_mode_ == "normal") {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
     } else if (window_mode_ == "noactivate") {
         SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+#endif
     viewport_ = {0, 0, width, height};
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
         bool ok = true;
@@ -625,7 +716,9 @@ D3D11Device::~D3D11Device() {
     release(defaults_);
     release(bb_rtv_);
     release(bb_tex_);
+#ifdef _WIN32
     release(swap_);
+#endif
     release(ctx1_);
     release(ctx_);
     release(dev_);
@@ -662,7 +755,8 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
     HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
     while (hr == E_OUTOFMEMORY && reclaim_memory(texture_memory_for(desc))) hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
     if (FAILED(hr)) {
-        RERROR("d3d11", "CreateTexture2D %dx%d format %d failed: 0x%08lx", desc.width, desc.height, int(desc.format), hr);
+        RERROR("d3d11", "CreateTexture2D %dx%d format %d failed: 0x%08x", desc.width, desc.height, int(desc.format),
+               static_cast<unsigned int>(hr));
         return nullptr;
     }
     if (depth) {
@@ -710,7 +804,7 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     HRESULT hr = dev_->CreateBuffer(&bd, nullptr, &b->buf);
     if (FAILED(hr)) {
-        RERROR("d3d11", "CreateBuffer %zu failed: 0x%08lx", size, hr);
+        RERROR("d3d11", "CreateBuffer %zu failed: 0x%08x", size, static_cast<unsigned int>(hr));
         return nullptr;
     }
     b->size = bd.ByteWidth;
@@ -722,7 +816,7 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
         D3D11_MAPPED_SUBRESOURCE m;
         HRESULT mh = ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
         if (FAILED(mh)) {
-            RERROR("d3d11", "Map of a new %zu-byte buffer failed: 0x%08lx", size, mh);
+            RERROR("d3d11", "Map of a new %zu-byte buffer failed: 0x%08x", size, static_cast<unsigned int>(mh));
             return nullptr;  // the destructor fixes the counters
         }
         std::memset(m.pData, 0, b->size);
@@ -749,13 +843,13 @@ bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
 
 bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size || offset >= b->size || size > b->size - offset) return false;
+    if (!db || !db->buf || !data || !size || offset >= b->size || size > b->size - offset) return false;
     // A dynamic buffer streamed from offset 0 gets a fresh copy (earlier draws keep theirs).
     D3D11_MAP mode = b->usage == BufferUsage::Dynamic && offset == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr = ctx_->Map(db->buf, 0, mode, 0, &m);
     if (FAILED(hr)) {
-        RERROR("d3d11", "Map of a %zu-byte buffer at %zu failed: 0x%08lx", b->size, offset, hr);
+        RERROR("d3d11", "Map of a %zu-byte buffer at %zu failed: 0x%08x", b->size, offset, static_cast<unsigned int>(hr));
         return false;
     }
     std::memcpy(static_cast<uint8_t*>(m.pData) + offset, data, size);
@@ -828,7 +922,7 @@ bool D3D11Device::wait_fence(uint64_t fence) {
     const auto t0 = std::chrono::steady_clock::now();
     while (!fence_done(fence)) {
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) return false;
-        Sleep(0);
+        sleep_ms(0);
     }
     return true;
 }
@@ -846,7 +940,8 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
         parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
     }
     if (FAILED(hr)) {
-        RERROR("d3d11", "Create%sShader failed: 0x%08lx", stage == Stage::Vertex ? "Vertex" : "Pixel", hr);
+        RERROR("d3d11", "Create%sShader failed: 0x%08x", stage == Stage::Vertex ? "Vertex" : "Pixel",
+               static_cast<unsigned int>(hr));
         return nullptr;
     }
     return p;
@@ -1204,7 +1299,9 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
     ID3D11InputLayout*& layout = layouts_[key];
     if (!layout) {
         HRESULT hr = dev_->CreateInputLayout(elems, UINT(n), vs->blob.data(), vs->blob.size(), &layout);
-        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (vs=%p, elems=%d)", hr, (void*)vs, n);
+        if (FAILED(hr))
+            RERROR("d3d11", "CreateInputLayout failed: 0x%08x (vs=%p, elems=%d)", static_cast<unsigned int>(hr),
+                   (void*)vs, n);
     }
     return layout;
 }
@@ -1302,15 +1399,47 @@ void D3D11Device::draw(const DrawCall& c) {
 }
 
 void D3D11Device::present(int vsync) {
+#ifdef _WIN32
     if (!swap_) return;
     swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
     // The flip model unbinds the back buffer.
     targets_dirty_ = true;
+#else
+    (void)vsync;
+    if (ctx_) ctx_->Flush();
+#endif
 }
 
-void D3D11Device::create_backbuffer_views(int width, int height) {
-    swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
-    dev_->CreateRenderTargetView(bb_tex_, nullptr, &bb_rtv_);
+bool D3D11Device::create_backbuffer_views(int width, int height) {
+#ifdef _WIN32
+    HRESULT hr = swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
+    if (FAILED(hr) || !bb_tex_) {
+        RERROR("d3d11", "GetBuffer %dx%d failed: 0x%08x", width, height, static_cast<unsigned int>(hr));
+        return false;
+    }
+#else
+    D3D11_TEXTURE2D_DESC cd = {};
+    cd.Width = UINT(width);
+    cd.Height = UINT(height);
+    cd.MipLevels = 1;
+    cd.ArraySize = 1;
+    cd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cd.SampleDesc.Count = 1;
+    cd.Usage = D3D11_USAGE_DEFAULT;
+    cd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = dev_->CreateTexture2D(&cd, nullptr, &bb_tex_);
+    if (FAILED(hr) || !bb_tex_) {
+        RERROR("d3d11", "offscreen backbuffer CreateTexture2D %dx%d failed: 0x%08x", width, height,
+               static_cast<unsigned int>(hr));
+        return false;
+    }
+#endif
+    hr = dev_->CreateRenderTargetView(bb_tex_, nullptr, &bb_rtv_);
+    if (FAILED(hr) || !bb_rtv_) {
+        RERROR("d3d11", "backbuffer CreateRenderTargetView %dx%d failed: 0x%08x", width, height,
+               static_cast<unsigned int>(hr));
+        return false;
+    }
     bb_width_ = width;
     bb_height_ = height;
 
@@ -1323,15 +1452,30 @@ void D3D11Device::create_backbuffer_views(int width, int height) {
     dd.SampleDesc.Count = 1;
     dd.Usage = D3D11_USAGE_DEFAULT;
     dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    dev_->CreateTexture2D(&dd, nullptr, &bb_depth_.tex);
-    if (bb_depth_.tex) dev_->CreateDepthStencilView(bb_depth_.tex, nullptr, &bb_depth_.dsv);
+    hr = dev_->CreateTexture2D(&dd, nullptr, &bb_depth_.tex);
+    if (FAILED(hr) || !bb_depth_.tex) {
+        RERROR("d3d11", "backbuffer depth CreateTexture2D %dx%d failed: 0x%08x", width, height,
+               static_cast<unsigned int>(hr));
+        return false;
+    }
+    hr = dev_->CreateDepthStencilView(bb_depth_.tex, nullptr, &bb_depth_.dsv);
+    if (FAILED(hr) || !bb_depth_.dsv) {
+        RERROR("d3d11", "backbuffer CreateDepthStencilView %dx%d failed: 0x%08x", width, height,
+               static_cast<unsigned int>(hr));
+        return false;
+    }
     bb_depth_.desc.width = width;
     bb_depth_.desc.height = height;
     bb_depth_.desc.format = Format::D24S8;
+    return true;
 }
 
 void D3D11Device::resize(int width, int height) {
+#ifdef _WIN32
     if (!swap_ || width <= 0 || height <= 0) return;
+#else
+    if (!dev_ || width <= 0 || height <= 0) return;
+#endif
     if (width != bb_width_ || height != bb_height_) {
         // Every reference to the old buffers goes before ResizeBuffers.
         ctx_->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1340,12 +1484,17 @@ void D3D11Device::resize(int width, int height) {
         release(bb_depth_.dsv);
         release(bb_depth_.tex);
         ctx_->Flush();
+#ifdef _WIN32
         HRESULT hr = swap_->ResizeBuffers(0, UINT(width), UINT(height), DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr)) RWARN("d3d11", "ResizeBuffers %dx%d failed: 0x%08lx", width, height, hr);
-        create_backbuffer_views(width, height);
+#endif
+        if (!create_backbuffer_views(width, height)) {
+            RERROR("d3d11", "resize %dx%d: recreating backbuffer views failed", width, height);
+        }
         targets_dirty_ = true;
         RLOG("d3d11", "back buffer %dx%d", width, height);
     }
+#ifdef _WIN32
     RECT client;
     GetClientRect(hwnd, &client);
     if (client.right - client.left != width || client.bottom - client.top != height) {
@@ -1355,14 +1504,17 @@ void D3D11Device::resize(int width, int height) {
         SetWindowPos(hwnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
+#endif
 }
 
 bool D3D11Device::pump_events() {
+#ifdef _WIN32
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+#endif
     return !closed;
 }
 
@@ -1560,7 +1712,7 @@ void D3D11Device::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flu
             ctx_->Flush();
             const auto t0 = std::chrono::steady_clock::now();
             while (hr == S_FALSE && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500)) {
-                Sleep(1);
+                sleep_ms(1);
                 hr = ctx_->GetData(slot.disjoint, &d, sizeof d, 0);
             }
         }
@@ -1618,7 +1770,13 @@ void set_window_size(int width, int height) {
 
 Device* existing_device() { return g_device; }
 
-void* native_window() { return g_device ? g_device->hwnd : nullptr; }
+void* native_window() {
+#ifdef _WIN32
+    return g_device ? g_device->hwnd : nullptr;
+#else
+    return nullptr;
+#endif
+}
 
 void set_window_hook(WindowHook hook) { g_hook = hook; }
 
@@ -1626,18 +1784,30 @@ const char* window_mode() {
     static std::string mode;
     if (mode.empty()) {
         const char* env = std::getenv("RADICAL_WINDOW");
+#ifdef _WIN32
         mode = env && *env ? env : "normal";
+#else
+        mode = env && *env ? env : "hidden";
+#endif
         if (mode != "normal" && mode != "noactivate" && mode != "hidden") {
             RWARN("d3d11", "RADICAL_WINDOW=%s is not normal, noactivate or hidden; using hidden", mode.c_str());
             mode = "hidden";
         }
+#ifndef _WIN32
+        if (mode == "normal" || mode == "noactivate") {
+            RWARN("d3d11", "RADICAL_WINDOW=%s has no desktop window in headless Linux DXVK-native; rendering offscreen",
+                  mode.c_str());
+        }
+#endif
     }
     return mode.c_str();
 }
 
 void set_window_title(const char* title) {
     g_title = title ? title : "Radical";
+#ifdef _WIN32
     if (g_device && g_device->hwnd) SetWindowTextW(g_device->hwnd, widen(g_title).c_str());
+#endif
 }
 
 }  // namespace radical::gfx

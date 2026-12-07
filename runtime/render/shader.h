@@ -226,6 +226,8 @@ struct ShaderProperty {
 struct ShaderData {
     std::string name;
     std::vector<ShaderProperty> properties;
+    // Compact sorted (prop_id, properties index) lookup built after loading `properties`.
+    std::vector<std::pair<int32_t, uint32_t>> property_index;
     std::vector<SubShader> subshaders;
     std::vector<std::string> keyword_names;
     // m_KeywordFlags, one per keyword name: bit 0 set for a local keyword (shader_feature_local, multi_compile_local),
@@ -235,6 +237,7 @@ struct ShaderData {
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;
 
+    void build_property_index();
     const ShaderProperty* property(int32_t prop) const;
     // The subshader used to draw (the first one with a usable pass).
     const SubShader* active() const;
@@ -248,6 +251,9 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
 // Decodes raw serialized Shader bytes directly via compiled FieldTables when the layout uses nested platform blobs.
 std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
                                               bool big_endian = false);
+// True when a Shader TypeTree matches the Unity 2021+ nested layout handled by the compiled FieldTable fast path
+// (nested segment arrays, byte-like compressedBlob and m_KeywordFlags, and m_PlayerSubPrograms present).
+bool shader_uses_field_table(const serialize::TypeTree& tree);
 
 // Materializes and pairs the active shader variants for every live Material, then releases any transient
 // decompressed shader blob caches so uncompressed blobs are not retained in memory.

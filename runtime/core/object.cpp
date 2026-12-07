@@ -41,13 +41,22 @@ CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
     std::lock_guard<std::mutex> lock(pool.mtx);
     std::string_view sv(s, n);
     if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
-        ++it->second->refs;
-        return it->second;
+        Entry* cur = it->second;
+        // Increment only while refs > 0; an entry at 0 is dying and owned by its releasing thread,
+        // so it must never be revived (otherwise two threads could race to free the same entry).
+        uint32_t c = cur->refs.load(std::memory_order_relaxed);
+        while (c > 0) {
+            if (cur->refs.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return cur;
+        }
+        // cur is dying (refs == 0): detach it from the table and insert a fresh Entry below.
+        // Its releasing thread still owns freeing cur and will see the table no longer points to cur.
+        pool.by_text.erase(it);
     }
     const size_t bytes = offsetof(Entry, data) + n + 1;
     auto* e = static_cast<Entry*>(std::malloc(bytes));
     if (!e) throw std::bad_alloc();
-    e->refs = 1;
+    new (&e->refs) std::atomic<uint32_t>(1);
     e->len = uint32_t(n);
     std::memcpy(e->data, s, n);
     e->data[n] = '\0';
@@ -62,20 +71,23 @@ CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
 
 CompactName::Entry* CompactName::intern_retain(Entry* e) {
     if (!e) return nullptr;
-    NameInternPool& pool = name_pool();
-    std::lock_guard<std::mutex> lock(pool.mtx);
-    ++e->refs;
+    e->refs.fetch_add(1, std::memory_order_relaxed);
     return e;
 }
 
 void CompactName::intern_release(Entry* e) {
     if (!e) return;
-    NameInternPool& pool = name_pool();
-    std::lock_guard<std::mutex> lock(pool.mtx);
-    if (--e->refs == 0) {
-        pool.by_text.erase(std::string_view(e->data, e->len));
-        std::free(e);
+    if (e->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+    // Exactly one thread observes the 1 -> 0 transition and owns freeing `e`.
+    {
+        NameInternPool& pool = name_pool();
+        std::lock_guard<std::mutex> lock(pool.mtx);
+        if (auto it = pool.by_text.find(std::string_view(e->data, e->len));
+            it != pool.by_text.end() && it->second == e) {
+            pool.by_text.erase(it);
+        }
     }
+    std::free(e);
 }
 
 namespace {
@@ -91,7 +103,9 @@ std::condition_variable g_snapshot_cv;
 size_t g_active_snapshots = 0;
 size_t g_blocked_snapshots = 0;  // snapshots held by threads currently blocked inside begin_destroy()
 size_t g_destroy_waiters = 0;
+size_t g_main_snapshot_depth = 0;
 thread_local size_t t_snapshot_depth = 0;
+size_t& current_snapshot_depth(bool on_main) { return on_main ? g_main_snapshot_depth : t_snapshot_depth; }
 std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
@@ -350,6 +364,7 @@ constexpr size_t kMaxClassDeltaEvents = 4096;
 struct ClassDeltaState {
     int32_t class_id = 0;
     bool overflow = false;
+    const void* reader_tag = nullptr;
     std::vector<std::pair<Object*, bool>> events;
 };
 std::vector<ClassDeltaState> g_class_deltas;
@@ -680,20 +695,22 @@ void set_allow_destroy_under_snapshot_for_test(bool allow) {
 
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
-    if (profile::main_thread_set() && !profile::on_main()) {
+    const bool on_main = profile::on_main();
+    if (profile::main_thread_set() && !on_main) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called off the main thread (%s %d)", class_id_name(class_id),
                   instance_id);
     }
-    if (t_snapshot_depth > 0) {
+    const size_t my_snap_depth = current_snapshot_depth(on_main);
+    if (my_snap_depth > 0) {
         // Contract: a thread holding an ObjectSnapshot must not destroy Objects (risk of AB-BA wait with
         // another thread doing the same). Debug builds assert; release builds warn once and avoid AB-BA hang.
         static std::atomic<bool> warned_snap{false};
         if (!warned_snap.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called while holding an ObjectSnapshot (%s %d)",
                   class_id_name(class_id), instance_id);
-        assert((g_allow_destroy_under_snapshot_for_test.load(std::memory_order_acquire) || t_snapshot_depth == 0) &&
+        assert((g_allow_destroy_under_snapshot_for_test.load(std::memory_order_acquire) || my_snap_depth == 0) &&
                "must not destroy an Object while holding an ObjectSnapshot");
     }
     {
@@ -732,19 +749,19 @@ void Object::begin_destroy() {
         // If a thread violates the contract and destroys while holding a snapshot (t_snapshot_depth > 0),
         // exclude snapshots held by blocked destroyers so two such threads cannot AB-BA deadlock while still
         // waiting for any unblocked snapshot reader.
-        if (t_snapshot_depth == 0) {
+        if (my_snap_depth == 0) {
             if (g_active_snapshots > 0) {
                 g_destroy_waiters++;
                 while (g_active_snapshots > 0) g_snapshot_cv.wait(lock);
                 g_destroy_waiters--;
             }
-        } else if (g_active_snapshots > t_snapshot_depth + g_blocked_snapshots) {
-            g_blocked_snapshots += t_snapshot_depth;
+        } else if (g_active_snapshots > my_snap_depth + g_blocked_snapshots) {
+            g_blocked_snapshots += my_snap_depth;
             g_destroy_waiters++;
             g_snapshot_cv.notify_all();
             while (g_active_snapshots > g_blocked_snapshots) g_snapshot_cv.wait(lock);
             g_destroy_waiters--;
-            g_blocked_snapshots -= t_snapshot_depth;
+            g_blocked_snapshots -= my_snap_depth;
         }
     }
     // Run the destroy hook outside g_objects_mutex so it never nests with managed.cpp's bind lock.
@@ -1288,20 +1305,26 @@ int32_t instance_id_offset() {
 #pragma GCC diagnostic pop
 }
 
-ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept
-    : objects_(std::move(objects)), owner_(std::this_thread::get_id()), active_(active) {}
+ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool on_main) noexcept
+    : objects_(std::move(objects)),
+#ifndef NDEBUG
+      owner_(std::this_thread::get_id()),
+#endif
+      active_(active),
+      on_main_(on_main) {}
 
 ObjectSnapshot::~ObjectSnapshot() {
     if (!active_) return;
     assert(owner_ == std::this_thread::get_id() && "ObjectSnapshot must be destroyed on the thread that created it");
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    t_snapshot_depth--;
+    current_snapshot_depth(on_main_)--;
     g_active_snapshots--;
     if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
 }
 
 ObjectSnapshot all_objects() {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         out.reserve(g_live_count);
@@ -1309,9 +1332,9 @@ ObjectSnapshot all_objects() {
             if (o) out.push_back(o);
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 size_t live_object_count() {
@@ -1321,15 +1344,16 @@ size_t live_object_count() {
 
 ObjectSnapshot objects_of_class_raw(ClassID id) {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         auto it = g_classes.find(int32_t(id));
         if (it != g_classes.end()) out = it->second;
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 std::vector<ClassID> live_class_ids() {
@@ -1342,6 +1366,7 @@ std::vector<ClassID> live_class_ids() {
 
 ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
     std::vector<Object*> out;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         size_t n = 0;
@@ -1353,9 +1378,9 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
                 out.insert(out.end(), it->second.begin(), it->second.end());
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
-    return ObjectSnapshot(std::move(out), true);
+    return ObjectSnapshot(std::move(out), true, on_main);
 }
 
 ObjectTableMemory object_table_memory() {
@@ -1388,10 +1413,11 @@ HeapBytes object_table_bytes() { return object_table_memory().total(); }
 
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
-ClassDeltaBatch drain_class_delta(ClassID id) {
+ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
     bool full_reset = false;
     uint64_t generation = 0;
     std::vector<std::pair<Object*, bool>> events;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         const int32_t cid = int32_t(id);
@@ -1402,9 +1428,14 @@ ClassDeltaBatch drain_class_delta(ClassID id) {
                 break;
             }
         }
+        if (found && reader_tag) {
+            assert((!found->reader_tag || found->reader_tag == reader_tag) &&
+                   "drain_class_delta supports only one reader per ClassID");
+            found->reader_tag = reader_tag;
+        }
         if (!found || found->overflow) {
             if (!found) {
-                g_class_deltas.push_back(ClassDeltaState{cid, false, {}});
+                g_class_deltas.push_back(ClassDeltaState{cid, false, reader_tag, {}});
                 found = &g_class_deltas.back();
             } else {
                 found->overflow = false;
@@ -1421,10 +1452,22 @@ ClassDeltaBatch drain_class_delta(ClassID id) {
         }
         generation = generation_of(id).load(std::memory_order_acquire);
         g_active_snapshots++;
-        t_snapshot_depth++;
+        current_snapshot_depth(on_main)++;
     }
     std::vector<Object*> snap_empty;
-    return ClassDeltaBatch{full_reset, generation, std::move(events), ObjectSnapshot(std::move(snap_empty), true)};
+    return ClassDeltaBatch{full_reset, generation, std::move(events),
+                           ObjectSnapshot(std::move(snap_empty), true, on_main)};
+}
+
+void note_object_reclassified(Object* o) noexcept {
+    if (!o) return;
+    const ClassID cid = o->class_id;
+    if (cid != ClassID::MonoBehaviour && cid != ClassID::Placeholder) return;
+    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    if (!o->registered_.load(std::memory_order_acquire) || o->is_destroyed()) return;
+    record_class_delta_locked(cid, o, false);
+    record_class_delta_locked(cid, o, true);
+    generation_of(cid).fetch_add(1, std::memory_order_release);
 }
 
 Object* find_object(int32_t instance_id) {
@@ -1571,7 +1614,84 @@ void drain_anim_curve_graveyard() {
     // Release shared_ptrs outside g_native_types_mutex.
 }
 
+struct SpinRwWaitBucket {
+    std::mutex mu;
+    std::condition_variable cv;
+};
+constexpr size_t kSpinRwBuckets = 16;
+struct SpinRwWaitTable {
+    SpinRwWaitBucket buckets[kSpinRwBuckets];
+};
+SpinRwWaitBucket& spin_rw_bucket(const void* addr) noexcept {
+    static auto* table = new SpinRwWaitTable();
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    return table->buckets[((p >> 4) ^ (p >> 10)) & (kSpinRwBuckets - 1)];
+}
+constexpr int kSpinRwSpinLimit = 64;
+
 }  // namespace
+
+void SpinRwMutex::wake_waiters() noexcept {
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::lock_guard<std::mutex> lk(b.mu);
+    state.fetch_and(~kWaiters, std::memory_order_acq_rel);
+    b.cv.notify_all();
+}
+
+void SpinRwMutex::lock_slow() noexcept {
+    for (int i = 0; i < kSpinRwSpinLimit; ++i) {
+        uint32_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kWaiters) == 0u) {
+            if (state.compare_exchange_weak(cur, cur | kWriter, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+        }
+    }
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::unique_lock<std::mutex> lk(b.mu);
+    for (;;) {
+        uint32_t cur = state.load(std::memory_order_acquire);
+        if ((cur & ~kWaiters) == 0u) {
+            if (state.compare_exchange_weak(cur, cur | kWriter, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+            continue;
+        }
+        if ((cur & kWaiters) == 0u) {
+            cur = state.fetch_or(kWaiters, std::memory_order_acq_rel) | kWaiters;
+            if ((cur & ~kWaiters) == 0u) continue;
+        }
+        b.cv.wait(lk);
+    }
+}
+
+void SpinRwMutex::lock_shared_slow() noexcept {
+    const uint32_t undo_prev = state.fetch_sub(kReaderUnit, std::memory_order_release);
+    if ((undo_prev & ~kWriter) == (kReaderUnit | kWaiters)) wake_waiters();
+
+    for (int i = 0; i < kSpinRwSpinLimit; ++i) {
+        uint32_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & kWriter) == 0u) {
+            if (state.compare_exchange_weak(cur, cur + kReaderUnit, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return;
+        }
+    }
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::unique_lock<std::mutex> lk(b.mu);
+    for (;;) {
+        uint32_t cur = state.load(std::memory_order_acquire);
+        if ((cur & kWriter) == 0u) {
+            if (state.compare_exchange_weak(cur, cur + kReaderUnit, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return;
+            continue;
+        }
+        if ((cur & kWaiters) == 0u) {
+            cur = state.fetch_or(kWaiters, std::memory_order_acq_rel) | kWaiters;
+            if ((cur & kWriter) == 0u) continue;
+        }
+        b.cv.wait(lk);
+    }
+}
 
 NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
     auto* ro = new NativeRectOffset{left, right, top, bottom};

@@ -173,6 +173,26 @@ class PrecompileShadersTest(unittest.TestCase):
                 self.assertIn("missing 1/2", msg)
                 self.assertIn("re-run precompile_shaders.py", msg)
 
+    def test_cmake_shader_sources_match_python(self):
+        """CMakeLists.txt:_radical_shader_sources must stay in lockstep with SHADER_SOURCE_FILES (#287 follow-up)."""
+        import re
+
+        repo_root = Path(__file__).resolve().parents[3]
+        cmake_path = repo_root / "CMakeLists.txt"
+        cmake_text = cmake_path.read_text(encoding="utf-8")
+        m = re.search(r"set\s*\(\s*_radical_shader_sources\b(.*?)\)", cmake_text, re.S)
+        self.assertIsNotNone(m, "could not find set(_radical_shader_sources ...) in CMakeLists.txt")
+        # Strip CMake comments and extract quoted or bare path tokens in declared order.
+        body = "\n".join(ln.split("#", 1)[0] for ln in m.group(1).splitlines())
+        cmake_sources = tuple(tok.strip('"') for tok in body.split() if tok.strip('"'))
+        self.assertEqual(
+            cmake_sources,
+            precomp.SHADER_SOURCE_FILES,
+            "CMakeLists.txt _radical_shader_sources drifted from precompile_shaders.py SHADER_SOURCE_FILES",
+        )
+        for rel in cmake_sources:
+            self.assertTrue((repo_root / rel).is_file(), f"declared shader source missing: {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

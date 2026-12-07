@@ -795,7 +795,44 @@ int main() {
         for (Placeholder* p : pool) delete p;
     }
 
-    // 22. Fast evaluate_animation_curve (main-thread cache, off-main destroy deferral, concurrent rw),
+    // 22. Concurrent CompactName intern_acquire / intern_release stress test: 3 threads hammering the same
+    // hot keys so 1->0 releases continuously race with intern_acquire (must never revive a 0-ref entry or
+    // use/double-free it).
+    {
+        constexpr int kThreads = 3;
+        constexpr int kIters = 100000;
+        static const char* const kKeys[2] = {"hot_intern_key_alpha", "hot_intern_key_beta"};
+        std::atomic<bool> start{false};
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; t++) {
+            workers.emplace_back([t, &start, &ok] {
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int i = 0; i < kIters; i++) {
+                    const char* k = kKeys[(i + t) & 1];
+                    CompactName n(k);
+                    if (n.view() != k) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                    CompactName copy = n;
+                    if (copy != n || copy.view() != k) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (std::thread& th : workers) th.join();
+        CompactName check_a(kKeys[0]), check_b(kKeys[1]);
+        expect(ok.load() && check_a == kKeys[0] && check_b == kKeys[1],
+               "3-thread CompactName intern_acquire/intern_release stress keeps entries valid without double-free");
+    }
+
+    // 23. Fast evaluate_animation_curve (main-thread cache, off-main destroy deferral, concurrent rw),
+    // SpinRwMutex bounded-spin + blocking contention, drain_class_delta add/remove/re-add/overflow,
     // ClassCache::view(), and Transform::position() unrotated fast path.
     {
         auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
@@ -812,7 +849,7 @@ int main() {
         // Prime cache and verify repeated main-thread cache hits.
         expect(approx(evaluate_animation_curve(p1, 0.5f), 2.0f) && approx(evaluate_animation_curve(p1, 0.25f), 1.5f),
                "evaluate_animation_curve() evaluates via main-thread cache");
-        // Concurrent readers + writer + off-main destroy.
+        // Concurrent readers + off-main destroy.
         std::atomic<bool> stop{false};
         std::atomic<bool> bad{false};
         std::thread reader([&]() {
@@ -834,6 +871,110 @@ int main() {
         expect(approx(evaluate_animation_curve(p1, 0.5f), 0.0f) && acquire_animation_curve(p1) == nullptr,
                "evaluate_animation_curve() invalidates immediately after off-main destroy");
         flush_graveyard();
+
+        // SpinRwMutex: verify blocking wakeups when writer holds lock past the spin limit, and
+        // reader/writer mutual exclusion under multi-thread contention.
+        {
+            SpinRwMutex rw;
+            std::atomic<int> shared_val{0};
+            std::atomic<bool> rw_bad{false};
+            std::atomic<bool> writer_holding{false};
+            std::thread blocker([&]() {
+                rw.lock();
+                writer_holding.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                shared_val.store(42, std::memory_order_relaxed);
+                rw.unlock();
+            });
+            while (!writer_holding.load(std::memory_order_acquire)) std::this_thread::yield();
+            // Readers and a second writer both exceed the bounded spin and block until `blocker` unlocks.
+            std::thread w2([&]() {
+                rw.lock();
+                if (shared_val.load(std::memory_order_relaxed) != 42) rw_bad.store(true, std::memory_order_relaxed);
+                shared_val.store(43, std::memory_order_relaxed);
+                rw.unlock();
+            });
+            rw.lock_shared();
+            const int v = shared_val.load(std::memory_order_relaxed);
+            rw.unlock_shared();
+            if (v != 42 && v != 43) rw_bad.store(true, std::memory_order_relaxed);
+            blocker.join();
+            w2.join();
+
+            // Multi-thread reader/writer stress on SpinRwMutex.
+            std::atomic<int> active_readers{0};
+            std::atomic<int> active_writers{0};
+            std::atomic<bool> stress_stop{false};
+            std::vector<std::thread> readers;
+            for (int r = 0; r < 3; r++) {
+                readers.emplace_back([&]() {
+                    while (!stress_stop.load(std::memory_order_acquire)) {
+                        rw.lock_shared();
+                        active_readers.fetch_add(1, std::memory_order_relaxed);
+                        if (active_writers.load(std::memory_order_relaxed) != 0)
+                            rw_bad.store(true, std::memory_order_relaxed);
+                        active_readers.fetch_sub(1, std::memory_order_relaxed);
+                        rw.unlock_shared();
+                    }
+                });
+            }
+            for (int i = 0; i < 400; i++) {
+                rw.lock();
+                active_writers.fetch_add(1, std::memory_order_relaxed);
+                if (active_readers.load(std::memory_order_relaxed) != 0 ||
+                    active_writers.load(std::memory_order_relaxed) != 1)
+                    rw_bad.store(true, std::memory_order_relaxed);
+                active_writers.fetch_sub(1, std::memory_order_relaxed);
+                rw.unlock();
+            }
+            stress_stop.store(true, std::memory_order_release);
+            for (auto& th : readers) th.join();
+            expect(!rw_bad.load() && rw.try_lock(),
+                   "SpinRwMutex blocks cleanly past spin limit and preserves reader/writer mutual exclusion");
+            rw.unlock();
+        }
+
+        // drain_class_delta: first call full_reset, incremental add/remove/re-add, and overflow -> full_reset.
+        {
+            static int delta_reader = 0;
+            const ClassDeltaBatch init = drain_class_delta(ClassID::TextAsset, &delta_reader);
+            expect(init.full_reset, "drain_class_delta() first call returns full_reset=true");
+            // Drop init.snapshot before creating/destroying objects.
+        }
+        {
+            static int delta_reader = 0;
+            // Register reader tag on a fresh class id (AudioClip).
+            {
+                const ClassDeltaBatch b0 = drain_class_delta(ClassID::AudioClip, &delta_reader);
+                expect(b0.full_reset, "drain_class_delta(AudioClip) first call sets full_reset");
+            }
+            auto* ac1 = new AudioClip();
+            auto* ac2 = new AudioClip();
+            delete ac1;
+            {
+                const ClassDeltaBatch b1 = drain_class_delta(ClassID::AudioClip, &delta_reader);
+                expect(!b1.full_reset && b1.events.size() == 3 &&
+                           b1.events[0].first == ac1 && b1.events[0].second &&
+                           b1.events[1].first == ac2 && b1.events[1].second &&
+                           b1.events[2].first == ac1 && !b1.events[2].second &&
+                           b1.generation == class_generation(ClassID::AudioClip),
+                       "drain_class_delta() records chronological add/remove events and generation");
+            }
+            // Trigger overflow (>4096 events) and verify automatic full_reset containing only live ac2.
+            for (int i = 0; i < 2100; i++) {
+                auto* tmp = new AudioClip();
+                delete tmp;
+            }
+            {
+                const ClassDeltaBatch b2 = drain_class_delta(ClassID::AudioClip, &delta_reader);
+                bool found_ac2 = false;
+                for (const auto& [o, added] : b2.events)
+                    if (o == ac2 && added) found_ac2 = true;
+                expect(b2.full_reset && b2.events.size() == 1 && found_ac2,
+                       "drain_class_delta() falls back to full_reset with live objects on overflow");
+            }
+            delete ac2;
+        }
 
         // ClassCache::view() returns live objects without rebuilding on stable generation and updates on churn.
         ClassCache<Camera> cam_cache(ClassID::Camera);

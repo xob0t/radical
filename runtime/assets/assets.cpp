@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
+#include "assets/managed_fields.h"
 #include "assets/scene.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -392,6 +393,7 @@ ser::AssetDatabase& db() {
 
 struct SceneLoadScope::Impl {
     SceneLoadState state;
+    StringPoolScope string_pool;
 };
 
 SceneLoadScope::SceneLoadScope(const ser::SerializedFile* scene_file) : impl_(new Impl()) {
@@ -418,6 +420,16 @@ void adopt(ser::ObjectHandle h, Object* o) {
     }
     g_cache.upsert(h.file, h.info->path_id) = o;
     finish(h, o, nullptr);
+}
+
+bool is_loaded(ser::ObjectHandle h) {
+    if (!h) return false;
+    if (SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr) {
+        auto it = sc->entries.find(h.info->path_id);
+        return it != sc->entries.end() && it->second.object != nullptr;
+    }
+    Object** existing = g_cache.find(h.file, h.info->path_id);
+    return existing && *existing != nullptr && *existing != kLoadingSentinel();
 }
 
 Object* load(ser::ObjectHandle h) {

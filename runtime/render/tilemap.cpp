@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 #include "assets/assets.h"
@@ -154,13 +155,13 @@ uint64_t Tilemap::key(const Vector3Int& p) {
 }
 
 const Tilemap::Tile* Tilemap::find(const Vector3Int& p) const {
-    auto it = index.find(key(p));
-    return it == index.end() ? nullptr : &tiles[it->second];
+    const uint32_t idx = index.find(key(p));
+    return idx == kNone ? nullptr : &tiles[idx];
 }
 
 Tilemap::Tile* Tilemap::find(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    return it == index.end() ? nullptr : &tiles[it->second];
+    const uint32_t idx = index.find(key(p));
+    return idx == kNone ? nullptr : &tiles[idx];
 }
 
 void Tilemap::touch_cell(const Vector3Int& p) {
@@ -182,27 +183,28 @@ void Tilemap::touch_all() {
 }
 
 Tilemap::Tile& Tilemap::cell(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    if (it != index.end()) return tiles[it->second];
+    const uint64_t k = key(p);
+    const uint32_t idx = index.find(k);
+    if (idx != kNone) return tiles[idx];
     Tile t;
     t.pos = p;
     t.sprite = kNone;
     t.matrix = add_matrix(Matrix4::identity());
     t.color = add_color({1, 1, 1, 1});
-    index.emplace(key(p), uint32_t(tiles.size()));
+    index.insert_or_assign(k, uint32_t(tiles.size()));
     tiles.push_back(t);
     touch_cell(p);
     return tiles.back();
 }
 
 void Tilemap::remove(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    if (it == index.end()) return;
-    const uint32_t i = it->second;
-    index.erase(it);
+    const uint64_t k = key(p);
+    const uint32_t i = index.find(k);
+    if (i == kNone) return;
+    index.erase(k);
     if (i + 1 != tiles.size()) {
         tiles[i] = tiles.back();
-        index[key(tiles[i].pos)] = i;
+        index.insert_or_assign(key(tiles[i].pos), i);
     }
     tiles.pop_back();
     touch_cell(p);
@@ -408,6 +410,14 @@ void Tilemap::resize_bounds() {
 
 // --- TilemapRenderer cache ----------------------------------------------------------------------------------------
 
+struct TileVertex {
+    float x, y, z, u, v;
+};
+struct TileVertexCol {
+    float x, y, z, u, v;
+    float r, g, b, a;
+};
+
 struct TilemapRenderer::Cache {
     struct Run {
         Texture2D* texture = nullptr;
@@ -416,18 +426,34 @@ struct TilemapRenderer::Cache {
         uint32_t first_vertex = 0, vertex_count = 0;
         uint32_t first_index = 0, index_count = 0;
     };
+    struct AnimSlot {
+        Vector3Int pos;
+        uint32_t tile_idx = 0;
+        int32_t frame = -1;
+        uint32_t first_vert = 0;
+        bool patchable = false;  // true only when built from a standard quad without secondary textures
+        Texture2D* tex = nullptr;
+        Texture2D* alpha = nullptr;
+    };
     struct Chunk {
         Vector3Int key;
         std::vector<Vector3Int> cells;   // in draw order once `sorted`
         bool sorted = true;
         bool dirty = true;               // the geometry is missing or stale
-        std::vector<uint32_t> anim_cells;  // positions in `cells` of animated cells (set by a build)
-        std::vector<int32_t> anim_frames;  // the frames the geometry was built with
-        std::vector<Vector3> pos;
-        std::vector<Vector2> uv;
-        std::vector<Color> col;
+        std::vector<AnimSlot> anim_slots;  // animated cells and their vertex spans (set by a build)
+        std::vector<uint8_t> vb_bytes;     // packed TileVertex (all_white) or TileVertexCol
         std::vector<uint16_t> idx;
         std::vector<Run> runs;
+        std::unique_ptr<gfx::Buffer> vb;
+        std::unique_ptr<gfx::Buffer> ib;
+        uint32_t vert_count = 0;
+        bool all_white = true;
+        bool has_anim = false;
+        bool bucketed = false;             // true when texture bucketing reordered cells off strict cell order
+        float rel_min_x = 0.0f, rel_max_x = 0.0f;  // cell-relative XY bounds that proved non-overlap for `bucketed`
+        float rel_min_y = 0.0f, rel_max_y = 0.0f;
+        bool gpu_dirty = true;
+        bool ib_dirty = true;
         bool built = false;
         bool empty = true;
         Vector3 lo{0, 0, 0}, hi{0, 0, 0};  // the built geometry's bounds (local)
@@ -439,6 +465,7 @@ struct TilemapRenderer::Cache {
     GridGeometry geometry;
     Vector3 anchor{0, 0, 0};
     Matrix4 orientation = Matrix4::identity();
+    bool orientation_identity = true;
     Color color{1, 1, 1, 1};
     Vector3Int chunk_size;
     int32_t sort_order = -1;
@@ -452,6 +479,9 @@ struct TilemapRenderer::Cache {
     size_t built_count = 0;
     uint64_t builds = 0;  // chunk geometry builds, all time (tests and stats)
     std::vector<uint32_t> visible;  // the last prepare_view's chunks in view, in draw order
+    int last_view_frame = -1;
+    Matrix4 last_view_l2c = Matrix4::identity();
+    bool last_view_valid = false;
 };
 
 TilemapRenderer::~TilemapRenderer() {
@@ -575,45 +605,362 @@ void free_geometry(Cache& c, Cache::Chunk& ch) {
     if (ch.built) c.built_count--;
     ch.built = false;
     ch.dirty = true;
-    std::vector<Vector3>().swap(ch.pos);
-    std::vector<Vector2>().swap(ch.uv);
-    std::vector<Color>().swap(ch.col);
+    ch.gpu_dirty = true;
+    ch.ib_dirty = true;
+    ch.has_anim = false;
+    ch.bucketed = false;
+    ch.rel_min_x = ch.rel_max_x = ch.rel_min_y = ch.rel_max_y = 0.0f;
+    ch.vert_count = 0;
+    ch.vb.reset();
+    ch.ib.reset();
+    std::vector<Cache::AnimSlot>().swap(ch.anim_slots);
+    std::vector<uint8_t>().swap(ch.vb_bytes);
     std::vector<uint16_t>().swap(ch.idx);
     std::vector<Cache::Run>().swap(ch.runs);
 }
 
-void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
-    ch.pos.clear();
-    ch.uv.clear();
-    ch.col.clear();
-    ch.idx.clear();
-    ch.runs.clear();
-    ch.empty = true;
-    ch.anim_cells.clear();
-    ch.anim_frames.clear();
-    for (uint32_t k = 0; k < ch.cells.size(); k++) {
-        const Tilemap::Tile* t = tm.find(ch.cells[k]);
-        if (!t) continue;
-        append_tile(tm, cell_center(c.geometry, c.anchor, t->pos), *t, tm.current_sprite(*t), ch.pos, ch.uv, ch.col,
-                    ch.idx, ch.runs, ch.lo, ch.hi, ch.empty);
-        if (t->anim != Tilemap::kNone) {
-            ch.anim_cells.push_back(k);
-            ch.anim_frames.push_back(tm.current_frame(*t));
+inline bool is_identity_matrix(const Matrix4& m) {
+    return m.m[0] == 1.0f && m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
+           m.m[4] == 0.0f && m.m[5] == 1.0f && m.m[6] == 0.0f && m.m[7] == 0.0f &&
+           m.m[8] == 0.0f && m.m[9] == 0.0f && m.m[10] == 1.0f && m.m[11] == 0.0f &&
+           m.m[12] == 0.0f && m.m[13] == 0.0f && m.m[14] == 0.0f && m.m[15] == 1.0f;
+}
+
+inline bool is_standard_quad(const Sprite* sp) {
+    return sp->positions.size() == 4 && sp->indices.size() == 6 &&
+           sp->indices[0] == 0 && sp->indices[1] == 1 && sp->indices[2] == 2 &&
+           sp->indices[3] == 0 && sp->indices[4] == 2 && sp->indices[5] == 3;
+}
+
+inline void tile_rel_xy_bounds(const Sprite* sp, bool identity_mat, const Matrix4& mat,
+                               float& lx, float& hx, float& ly, float& hy) {
+    if (identity_mat) {
+        lx = sp->bounds_center.x - sp->bounds_extents.x;
+        hx = sp->bounds_center.x + sp->bounds_extents.x;
+        ly = sp->bounds_center.y - sp->bounds_extents.y;
+        hy = sp->bounds_center.y + sp->bounds_extents.y;
+    } else {
+        const Vector3 p0 = mat.point(sp->positions[0]);
+        lx = hx = p0.x;
+        ly = hy = p0.y;
+        for (size_t i = 1; i < sp->positions.size(); i++) {
+            const Vector3 tp = mat.point(sp->positions[i]);
+            lx = std::min(lx, tp.x);
+            hx = std::max(hx, tp.x);
+            ly = std::min(ly, tp.y);
+            hy = std::max(hy, tp.y);
         }
     }
+}
+
+inline const Tilemap::Tile* resolve_anim_tile(const Tilemap& tm, Cache::AnimSlot& s) {
+    if (s.tile_idx < tm.tiles.size()) {
+        const Tilemap::Tile& t = tm.tiles[s.tile_idx];
+        if (t.pos.x == s.pos.x && t.pos.y == s.pos.y && t.pos.z == s.pos.z) return &t;
+    }
+    const uint32_t idx = tm.index.find(Tilemap::key(s.pos));
+    if (idx == Tilemap::kNone) return nullptr;
+    s.tile_idx = idx;
+    return &tm.tiles[s.tile_idx];
+}
+
+void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
+    ch.vb_bytes.clear();
+    ch.idx.clear();
+    ch.runs.clear();
+    ch.anim_slots.clear();
+    ch.vert_count = 0;
+    ch.empty = true;
+    ch.all_white = true;
+    ch.bucketed = false;
+    ch.rel_min_x = ch.rel_max_x = ch.rel_min_y = ch.rel_max_y = 0.0f;
+
+    struct Resolved {
+        uint32_t tile_idx;
+        const Tilemap::Tile* tile;
+        Sprite* sprite;
+        Texture2D* tex;
+        Texture2D* alpha;
+        const Sprite* sec_key;
+        int32_t anim_frame;
+        Color color;
+        bool identity_mat;
+        Matrix4 mat;
+    };
+    static std::vector<Resolved> resolved;
+    resolved.clear();
+    resolved.reserve(ch.cells.size());
+
+    bool same_z = true;
+    int32_t first_z = 0;
+    bool have_rel = false;
+    float rel_min_x = 0, rel_max_x = 0, rel_min_y = 0, rel_max_y = 0;
+    size_t total_verts = 0, total_indices = 0;
+    bool all_white = true;
+
+    for (uint32_t k = 0; k < ch.cells.size(); k++) {
+        const uint32_t tile_idx = tm.index.find(Tilemap::key(ch.cells[k]));
+        if (tile_idx == Tilemap::kNone) continue;
+        const Tilemap::Tile& t = tm.tiles[tile_idx];
+        const int32_t af = (t.anim != Tilemap::kNone) ? tm.current_frame(t) : -1;
+        Sprite* sp = (af >= 0) ? tm.anims[t.anim].sprites[size_t(af)]
+                               : (t.sprite < tm.sprites.size() ? tm.sprites[t.sprite] : nullptr);
+        if (!sp || sp->is_destroyed() || sp->positions.empty() || sp->indices.empty()) {
+            if (t.anim != Tilemap::kNone) {
+                Cache::AnimSlot slot;
+                slot.pos = t.pos;
+                slot.tile_idx = tile_idx;
+                slot.frame = af;
+                slot.patchable = false;
+                ch.anim_slots.push_back(slot);
+            }
+            continue;
+        }
+
+        if (resolved.empty()) first_z = t.pos.z;
+        else if (t.pos.z != first_z) same_z = false;
+
+        Resolved r;
+        r.tile_idx = tile_idx;
+        r.tile = &t;
+        r.sprite = sp;
+        r.tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
+        r.alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
+        r.sec_key = sp->secondary_textures.empty() ? nullptr : sp;
+        r.anim_frame = af;
+        r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
+        if (r.color.r != 1.0f || r.color.g != 1.0f || r.color.b != 1.0f || r.color.a != 1.0f) all_white = false;
+
+        const bool tm_id = (t.matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t.matrix]);
+        r.identity_mat = c.orientation_identity && tm_id;
+        if (!r.identity_mat) {
+            if (c.orientation_identity) r.mat = tm.matrices[t.matrix];
+            else if (tm_id) r.mat = c.orientation;
+            else r.mat = c.orientation * tm.matrices[t.matrix];
+        }
+
+        // Track local relative XY reach around cell center to prove non-overlap for texture bucketing.
+        float lx, hx, ly, hy;
+        tile_rel_xy_bounds(sp, r.identity_mat, r.mat, lx, hx, ly, hy);
+        if (!have_rel) {
+            rel_min_x = lx; rel_max_x = hx; rel_min_y = ly; rel_max_y = hy;
+            have_rel = true;
+        } else {
+            rel_min_x = std::min(rel_min_x, lx); rel_max_x = std::max(rel_max_x, hx);
+            rel_min_y = std::min(rel_min_y, ly); rel_max_y = std::max(rel_max_y, hy);
+        }
+        total_verts += sp->positions.size();
+        total_indices += sp->indices.size();
+        resolved.push_back(r);
+    }
+
+    if (!resolved.empty()) {
+        // Group non-overlapping planar tiles by (texture, alpha, secondary) so alternating textures in a chunk
+        // collapse into one draw call per unique texture without changing any pixel.
+        const bool rect_xyz = (c.geometry.layout == 0 && c.geometry.swizzle == 0);
+        const float dx = c.geometry.cell_size.x + c.geometry.cell_gap.x;
+        const float dy = c.geometry.cell_size.y + c.geometry.cell_gap.y;
+        constexpr float kRelTol = 8.0f * std::numeric_limits<float>::epsilon();
+        const float tol_x = kRelTol * std::max({dx, std::fabs(rel_min_x), std::fabs(rel_max_x)});
+        const float tol_y = kRelTol * std::max({dy, std::fabs(rel_min_y), std::fabs(rel_max_y)});
+        const bool can_bucket = draw_batching_enabled() && rect_xyz && same_z && have_rel && dx > 0.0f && dy > 0.0f &&
+                                (rel_max_x - rel_min_x <= dx + tol_x) && (rel_max_y - rel_min_y <= dy + tol_y);
+
+        static std::vector<uint32_t> emit_order;
+        emit_order.clear();
+        emit_order.reserve(resolved.size());
+        if (can_bucket) {
+            struct Bucket {
+                Texture2D* tex;
+                Texture2D* alpha;
+                const Sprite* sec_key;
+                std::vector<uint32_t> items;
+            };
+            static std::vector<Bucket> buckets;
+            for (Bucket& b : buckets) b.items.clear();
+            size_t bcount = 0;
+            for (uint32_t ri = 0; ri < resolved.size(); ri++) {
+                const Resolved& r = resolved[ri];
+                size_t bi = 0;
+                for (; bi < bcount; bi++) {
+                    if (buckets[bi].tex == r.tex && buckets[bi].alpha == r.alpha && buckets[bi].sec_key == r.sec_key)
+                        break;
+                }
+                if (bi == bcount) {
+                    if (bcount == buckets.size()) buckets.emplace_back();
+                    buckets[bi].tex = r.tex;
+                    buckets[bi].alpha = r.alpha;
+                    buckets[bi].sec_key = r.sec_key;
+                    buckets[bi].items.clear();
+                    bcount++;
+                }
+                buckets[bi].items.push_back(ri);
+            }
+            bool reordered = false;
+            for (size_t bi = 0; bi < bcount; bi++) {
+                for (uint32_t ri : buckets[bi].items) {
+                    if (ri != emit_order.size()) reordered = true;
+                    emit_order.push_back(ri);
+                }
+            }
+            ch.bucketed = reordered;
+            if (reordered) {
+                ch.rel_min_x = rel_min_x;
+                ch.rel_max_x = rel_max_x;
+                ch.rel_min_y = rel_min_y;
+                ch.rel_max_y = rel_max_y;
+            }
+        } else {
+            for (uint32_t ri = 0; ri < resolved.size(); ri++) emit_order.push_back(ri);
+        }
+
+        ch.all_white = all_white;
+        const size_t vstride = all_white ? sizeof(TileVertex) : sizeof(TileVertexCol);
+        ch.vb_bytes.resize(total_verts * vstride);
+        ch.idx.reserve(total_indices);
+        uint8_t* vout = ch.vb_bytes.data();
+        uint32_t vcursor = 0;
+
+        for (uint32_t ri : emit_order) {
+            const Resolved& r = resolved[ri];
+            const Tilemap::Tile& t = *r.tile;
+            const Sprite* sp = r.sprite;
+            const size_t vn = sp->positions.size();
+            const size_t in = sp->indices.size();
+            if (ch.runs.empty() || ch.runs.back().texture != r.tex || ch.runs.back().alpha != r.alpha ||
+                (r.sec_key && ch.runs.back().sprite != sp) || ch.runs.back().vertex_count + vn > 0xffffu) {
+                Cache::Run run;
+                run.texture = r.tex;
+                run.alpha = r.alpha;
+                run.sprite = sp;
+                run.first_vertex = vcursor;
+                run.first_index = uint32_t(ch.idx.size());
+                ch.runs.push_back(run);
+            }
+            Cache::Run& run = ch.runs.back();
+            const uint32_t base = run.vertex_count;
+            const uint32_t first_vert = vcursor;
+            const Vector3 center = cell_center(c.geometry, c.anchor, t.pos);
+            const size_t uvn = sp->uvs.size();
+            for (size_t i = 0; i < vn; i++) {
+                const Vector3 p = r.identity_mat ? add(sp->positions[i], center) : add(r.mat.point(sp->positions[i]), center);
+                const Vector2 uv = i < uvn ? sp->uvs[i] : Vector2{0, 0};
+                if (all_white) {
+                    TileVertex tv{p.x, p.y, p.z, uv.x, uv.y};
+                    std::memcpy(vout, &tv, sizeof tv);
+                    vout += sizeof tv;
+                } else {
+                    TileVertexCol tv{p.x, p.y, p.z, uv.x, uv.y, r.color.r, r.color.g, r.color.b, r.color.a};
+                    std::memcpy(vout, &tv, sizeof tv);
+                    vout += sizeof tv;
+                }
+                if (ch.empty) {
+                    ch.lo = ch.hi = p;
+                    ch.empty = false;
+                } else {
+                    ch.lo = {std::min(ch.lo.x, p.x), std::min(ch.lo.y, p.y), std::min(ch.lo.z, p.z)};
+                    ch.hi = {std::max(ch.hi.x, p.x), std::max(ch.hi.y, p.y), std::max(ch.hi.z, p.z)};
+                }
+            }
+            vcursor += uint32_t(vn);
+            const uint16_t base16 = uint16_t(base);
+            for (size_t i = 0; i < in; i++) ch.idx.push_back(uint16_t(base16 + sp->indices[i]));
+            run.vertex_count += uint32_t(vn);
+            run.index_count += uint32_t(in);
+
+            if (t.anim != Tilemap::kNone) {
+                Cache::AnimSlot slot;
+                slot.pos = t.pos;
+                slot.tile_idx = r.tile_idx;
+                slot.frame = r.anim_frame;
+                slot.first_vert = first_vert;
+                slot.patchable = is_standard_quad(sp) && sp->secondary_textures.empty();
+                slot.tex = r.tex;
+                slot.alpha = r.alpha;
+                ch.anim_slots.push_back(slot);
+            }
+        }
+        ch.vert_count = vcursor;
+    }
+
+    ch.has_anim = !ch.anim_slots.empty();
+    ch.gpu_dirty = true;
+    ch.ib_dirty = true;
     if (!ch.built) c.built_count++;
     ch.built = true;
     ch.dirty = false;
     c.builds++;
 }
 
-// Whether a built chunk's animated tiles show other frames than the geometry has.
-bool frames_changed(const Tilemap& tm, const Cache::Chunk& ch) {
-    for (size_t k = 0; k < ch.anim_cells.size(); k++) {
-        const Tilemap::Tile* t = tm.find(ch.cells[ch.anim_cells[k]]);
-        if (!t || tm.current_frame(*t) != ch.anim_frames[k]) return true;
+enum class AnimUpdate { Unchanged, Patched, NeedsRebuild };
+
+// Checks animated tiles in a built chunk and, when frames changed on compatible quads, patches their vertices
+// in place instead of rebuilding the whole chunk.
+AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
+    if (ch.anim_slots.empty()) return AnimUpdate::Unchanged;
+    bool any_changed = false;
+    for (Cache::AnimSlot& s : ch.anim_slots) {
+        const Tilemap::Tile* t = resolve_anim_tile(tm, s);
+        if (!t || t->anim == Tilemap::kNone) return AnimUpdate::NeedsRebuild;
+        const int32_t f = tm.current_frame(*t);
+        if (f == s.frame) continue;
+        any_changed = true;
+        Sprite* sp = (f >= 0 && t->anim < tm.anims.size()) ? tm.anims[t->anim].sprites[size_t(f)] : nullptr;
+        if (!s.patchable || !sp || sp->is_destroyed() || !is_standard_quad(sp) || !sp->secondary_textures.empty())
+            return AnimUpdate::NeedsRebuild;
+        Texture2D* tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
+        Texture2D* alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
+        if (tex != s.tex || alpha != s.alpha) return AnimUpdate::NeedsRebuild;
+        if (ch.bucketed) {
+            const bool tm_id = (t->matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t->matrix]);
+            const bool id_mat = c.orientation_identity && tm_id;
+            Matrix4 mat;
+            if (!id_mat) {
+                if (c.orientation_identity) mat = tm.matrices[t->matrix];
+                else if (tm_id) mat = c.orientation;
+                else mat = c.orientation * tm.matrices[t->matrix];
+            }
+            float lx, hx, ly, hy;
+            tile_rel_xy_bounds(sp, id_mat, mat, lx, hx, ly, hy);
+            if (lx < ch.rel_min_x || hx > ch.rel_max_x || ly < ch.rel_min_y || hy > ch.rel_max_y)
+                return AnimUpdate::NeedsRebuild;
+        }
     }
-    return false;
+    if (!any_changed) return AnimUpdate::Unchanged;
+
+    const size_t vstride = ch.all_white ? sizeof(TileVertex) : sizeof(TileVertexCol);
+    if (ch.vb_bytes.size() < size_t(ch.vert_count) * vstride) return AnimUpdate::NeedsRebuild;
+
+    for (Cache::AnimSlot& s : ch.anim_slots) {
+        const Tilemap::Tile* t = resolve_anim_tile(tm, s);
+        if (!t) return AnimUpdate::NeedsRebuild;
+        const int32_t f = tm.current_frame(*t);
+        if (f == s.frame) continue;
+        Sprite* sp = tm.anims[t->anim].sprites[size_t(f)];
+        const Vector3 center = cell_center(c.geometry, c.anchor, t->pos);
+        const bool tm_id = (t->matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t->matrix]);
+        const bool id_mat = c.orientation_identity && tm_id;
+        Matrix4 mat;
+        if (!id_mat) {
+            if (c.orientation_identity) mat = tm.matrices[t->matrix];
+            else if (tm_id) mat = c.orientation;
+            else mat = c.orientation * tm.matrices[t->matrix];
+        }
+        uint8_t* dst = ch.vb_bytes.data() + size_t(s.first_vert) * vstride;
+        const size_t uvn = sp->uvs.size();
+        for (size_t i = 0; i < 4; i++, dst += vstride) {
+            const Vector3 p = id_mat ? add(sp->positions[i], center) : add(mat.point(sp->positions[i]), center);
+            const Vector2 uv = i < uvn ? sp->uvs[i] : Vector2{0, 0};
+            const float head[5] = {p.x, p.y, p.z, uv.x, uv.y};
+            std::memcpy(dst, head, sizeof head);
+            ch.lo = {std::min(ch.lo.x, p.x), std::min(ch.lo.y, p.y), std::min(ch.lo.z, p.z)};
+            ch.hi = {std::max(ch.hi.x, p.x), std::max(ch.hi.y, p.y), std::max(ch.hi.z, p.z)};
+        }
+        s.frame = f;
+    }
+    ch.gpu_dirty = true;
+    c.builds++;
+    return AnimUpdate::Patched;
 }
 
 Cache::Chunk& chunk_for(Cache& c, const Vector3Int& key) {
@@ -651,6 +998,7 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
         c.geometry = g;
         c.anchor = anchor;
         c.orientation = tm.orientation_matrix;
+        c.orientation_identity = is_identity_matrix(tm.orientation_matrix);
         c.color = tm.color;
         c.chunk_size = cs;
         c.sort_order = r->sort_order;
@@ -689,6 +1037,7 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
         c.margin_tables = tables;
     }
     c.version = tm.version;
+    c.last_view_valid = false;
     const int32_t so = c.sort_order;
     for (Cache::Chunk& ch : c.chunks) {
         if (ch.sorted) continue;
@@ -707,7 +1056,7 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
 // A chunk's local bounds: its geometry's, or (not built, or stale) its cell centers grown by the sprites' reach.
 bool chunk_bounds(const Cache& c, const Cache::Chunk& ch, Vector3& lo, Vector3& hi) {
     if (ch.cells.empty()) return false;
-    if (ch.built && !ch.dirty) {
+    if (ch.built && !ch.dirty && !(ch.empty && ch.has_anim)) {
         if (ch.empty) return false;
         lo = ch.lo;
         hi = ch.hi;
@@ -774,31 +1123,56 @@ Material* tilemap_material(const TilemapRenderer* r) {
     return mat;
 }
 
-void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, const Vector3* pos, const Vector2* uv,
-                const Color* col, const uint16_t* idx, const Cache::Run& run) {
-    if (run.index_count == 0 || run.vertex_count == 0) return;
-    static PropertySheet overrides;
-    if (const PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
-    else overrides.clear();
-    if (!overrides.find(prop_main_tex()))
-        overrides.set_texture(prop_main_tex(),
-                              run.texture ? static_cast<Texture*>(run.texture) : static_cast<Texture*>(white_texture()));
+void fill_run_overrides(const TilemapRenderer* r, const Cache::Run& run, PropertySheet& overrides) {
+    const PropertySheet* pb = r->property_block_if_any();
+    if (pb) {
+        overrides = *pb;
+        if (!overrides.find(prop_main_tex()))
+            overrides.set_texture(prop_main_tex(),
+                                  run.texture ? static_cast<Texture*>(run.texture) : static_cast<Texture*>(white_texture()));
+        if (run.alpha) {
+            if (!overrides.find(prop_alpha_tex())) overrides.set_texture(prop_alpha_tex(), run.alpha);
+            if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 1.0f);
+        } else if (!overrides.find(prop_enable_ext_alpha())) {
+            overrides.set_float(prop_enable_ext_alpha(), 0.0f);
+        }
+        if (run.sprite) {
+            for (const Sprite::SecondaryTexture& st : run.sprite->secondary_textures) {
+                if (st.name.empty() || !st.texture || st.texture->is_destroyed()) continue;
+                const int32_t pid = property_id(st.name);
+                if (!overrides.find(pid)) overrides.set_texture(pid, st.texture);
+            }
+        }
+        const float one[4] = {1, 1, 1, 1};
+        if (!overrides.find(prop_renderer_color())) overrides.set_vector(prop_renderer_color(), one);
+        if (!overrides.find(prop_flip())) overrides.set_vector(prop_flip(), one);
+        return;
+    }
+    overrides.clear();
+    overrides.set_texture(prop_main_tex(),
+                          run.texture ? static_cast<Texture*>(run.texture) : static_cast<Texture*>(white_texture()));
     if (run.alpha) {
-        if (!overrides.find(prop_alpha_tex())) overrides.set_texture(prop_alpha_tex(), run.alpha);
-        if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 1.0f);
-    } else if (!overrides.find(prop_enable_ext_alpha())) {
+        overrides.set_texture(prop_alpha_tex(), run.alpha);
+        overrides.set_float(prop_enable_ext_alpha(), 1.0f);
+    } else {
         overrides.set_float(prop_enable_ext_alpha(), 0.0f);
     }
     if (run.sprite) {
         for (const Sprite::SecondaryTexture& st : run.sprite->secondary_textures) {
             if (st.name.empty() || !st.texture || st.texture->is_destroyed()) continue;
-            const int32_t pid = property_id(st.name);
-            if (!overrides.find(pid)) overrides.set_texture(pid, st.texture);
+            overrides.set_texture(property_id(st.name), st.texture);
         }
     }
     const float one[4] = {1, 1, 1, 1};
-    if (!overrides.find(prop_renderer_color())) overrides.set_vector(prop_renderer_color(), one);
-    if (!overrides.find(prop_flip())) overrides.set_vector(prop_flip(), one);
+    overrides.set_vector(prop_renderer_color(), one);
+    overrides.set_vector(prop_flip(), one);
+}
+
+void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, const Vector3* pos, const Vector2* uv,
+                const Color* col, const uint16_t* idx, const Cache::Run& run) {
+    if (run.index_count == 0 || run.vertex_count == 0) return;
+    static PropertySheet overrides;
+    fill_run_overrides(r, run, overrides);
 
     TransientStream streams[3];
     streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
@@ -828,6 +1202,65 @@ void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, c
     submit_transient_draw(draw);
 }
 
+bool upload_chunk_gpu(Cache::Chunk& ch) {
+    if (!ch.gpu_dirty && ch.vb && ch.ib) return true;
+    gfx::Device* dev = device();
+    if (!dev || ch.vb_bytes.empty() || ch.idx.empty()) return false;
+    if (!ch.ib_dirty && ch.vb && ch.ib && ch.vb->usage == gfx::BufferUsage::Dynamic &&
+        ch.vb->size >= ch.vb_bytes.size()) {
+        // Use write_buffer (persistent across frames) rather than update_buffer (single-frame transient on GXM).
+        if (dev->write_buffer(ch.vb.get(), 0, ch.vb_bytes.data(), ch.vb_bytes.size())) {
+            ch.gpu_dirty = false;
+            return true;
+        }
+    }
+    const gfx::BufferUsage vusage = ch.has_anim ? gfx::BufferUsage::Dynamic : gfx::BufferUsage::Static;
+    ch.vb = dev->create_buffer(gfx::BufferKind::Vertex, ch.vb_bytes.size(), ch.vb_bytes.data(), vusage);
+    ch.ib = dev->create_buffer(gfx::BufferKind::Index, ch.idx.size() * sizeof(uint16_t), ch.idx.data(),
+                               gfx::BufferUsage::Static);
+    if (!ch.vb || !ch.ib) {
+        ch.vb.reset();
+        ch.ib.reset();
+        return false;
+    }
+    ch.gpu_dirty = false;
+    ch.ib_dirty = false;
+    // Static chunks live in GPU buffers until edited or evicted; drop the CPU staging copies to save RAM.
+    if (!ch.has_anim) {
+        std::vector<uint8_t>().swap(ch.vb_bytes);
+        std::vector<uint16_t>().swap(ch.idx);
+    }
+    return true;
+}
+
+void submit_chunk_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, const Cache::Chunk& ch,
+                      const Cache::Run& run) {
+    if (run.index_count == 0 || run.vertex_count == 0 || !ch.vb || !ch.ib) return;
+    static PropertySheet overrides;
+    fill_run_overrides(r, run, overrides);
+
+    const uint32_t stride = uint32_t(ch.all_white ? sizeof(TileVertex) : sizeof(TileVertexCol));
+    gfx::VertexAttrib attribs[3];
+    attribs[0] = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    attribs[1] = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12};
+    int attrib_count = 2;
+    if (!ch.all_white) {
+        attribs[2] = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 20};
+        attrib_count = 3;
+    }
+    gfx::DrawCall call;
+    call.streams[0] = {ch.vb.get(), stride, uint32_t(size_t(run.first_vertex) * stride)};
+    call.stream_count = 1;
+    call.attribs = attribs;
+    call.attrib_count = attrib_count;
+    call.index_buffer = ch.ib.get();
+    call.index32 = false;
+    call.first_index = run.first_index;
+    call.index_count = run.index_count;
+    call.topology = gfx::Topology::Triangles;
+    submit_draw_call(mat, &overrides, nullptr, world, true, call);
+}
+
 bool renderer_drawable(const TilemapRenderer* r, uint32_t mask) {
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off) return false;
     if (!r->game_object || r->game_object->is_destroyed() || r->game_object->persistent_asset) return false;
@@ -852,17 +1285,41 @@ size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, in
     refresh_structure(r, *tm, frame);
     evict(r, frame);
     Cache& c = *r->cache;
+    auto prepare_chunk = [&](Cache::Chunk& ch) -> bool {
+        if (!ch.built || ch.dirty) {
+            build_chunk(c, *tm, ch);
+        } else if (update_animated_chunk(c, *tm, ch) == AnimUpdate::NeedsRebuild) {
+            build_chunk(c, *tm, ch);
+        }
+        return !ch.empty;
+    };
+    if (c.last_view_valid && c.last_view_frame == frame && same_matrix(c.last_view_l2c, local_to_clip)) {
+        if (build) {
+            size_t out = 0;
+            for (size_t k = 0; k < c.visible.size(); k++) {
+                const uint32_t i = c.visible[k];
+                Cache::Chunk& ch = c.chunks[i];
+                if (!prepare_chunk(ch)) continue;
+                ch.last_used = frame;
+                c.visible[out++] = i;
+            }
+            c.visible.resize(out);
+        }
+        return c.visible.size();
+    }
     c.visible.clear();
     for (uint32_t i : c.order) {
         Cache::Chunk& ch = c.chunks[i];
         Vector3 lo, hi;
         if (!chunk_bounds(c, ch, lo, hi) || !box_visible(local_to_clip, lo, hi)) continue;
         // Only chunks in view are (re)built, and an animated chunk only while it's in view.
-        if (build && (!ch.built || ch.dirty || frames_changed(*tm, ch))) build_chunk(c, *tm, ch);
-        if (build && ch.empty) continue;
+        if (build && !prepare_chunk(ch)) continue;
         ch.last_used = frame;
         c.visible.push_back(i);
     }
+    c.last_view_frame = frame;
+    c.last_view_l2c = local_to_clip;
+    c.last_view_valid = true;
     return c.visible.size();
 }
 
@@ -905,11 +1362,11 @@ void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
             tilemap_visible_cells(r, cells);
             out.reserve(out.size() + cells.size());
             for (const Vector3Int& p : cells) {
-                auto it = tm->index.find(Tilemap::key(p));
-                if (it == tm->index.end()) continue;
+                const uint32_t tile_idx = tm->index.find(Tilemap::key(p));
+                if (tile_idx == Tilemap::kNone) continue;
                 TilemapItem item;
                 item.renderer = r;
-                item.tile = it->second;
+                item.tile = tile_idx;
                 item.world_pos = world.point(cell_center(c.geometry, c.anchor, p));
                 item.queue = q;
                 out.push_back(item);
@@ -973,11 +1430,11 @@ void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t
 
     const Matrix4 local_to_clip = cam && !cam->is_destroyed() ? local_to_clip_for(cam, world) : Matrix4::identity();
     tilemap_prepare_view(r, local_to_clip, frame_number(), true);
-    const Cache& c = *r->cache;
+    Cache& c = *r->cache;
     for (uint32_t i : c.visible) {
-        const Cache::Chunk& ch = c.chunks[i];
-        for (const auto& run : ch.runs)
-            submit_run(r, mat, world, ch.pos.data(), ch.uv.data(), ch.col.data(), ch.idx.data(), run);
+        Cache::Chunk& ch = c.chunks[i];
+        if (!upload_chunk_gpu(ch)) continue;
+        for (const auto& run : ch.runs) submit_chunk_run(r, mat, world, ch, run);
     }
 }
 
@@ -988,6 +1445,7 @@ void invalidate_tilemap_geometry() {
             for (Cache::Chunk& ch : r->cache->chunks) free_geometry(*r->cache, ch);
             r->cache->version = 0;
             r->cache->tilemap = nullptr;  // the next look rebuilds the chunk lists too
+            r->cache->last_view_valid = false;
         }
     }
 }
@@ -1198,21 +1656,26 @@ Object* load_tilemap(ser::ObjectHandle h) {
     };
     tm->sprites.reserve(d.sprites.size());
     for (const PPtrRef& r : d.sprites) tm->sprites.push_back(dynamic_cast<Sprite*>(load_ref(r)));
+    tm->assets.reserve(d.assets.size());
     for (const PPtrRef& r : d.assets) {
         Object* o = load_ref(r);
         tm->assets.push_back(o ? o->instance_id : 0);
     }
+    tm->objects_to_instantiate.reserve(d.objects.size());
     for (const PPtrRef& r : d.objects) {
         Object* o = load_ref(r);
         tm->objects_to_instantiate.push_back(o ? o->instance_id : 0);
     }
+    tm->matrices.reserve(std::max<size_t>(1, d.matrices.size()));
     for (const MatrixRef& r : d.matrices) tm->matrices.push_back(r.m);
+    tm->colors.reserve(std::max<size_t>(1, d.colors.size()));
     for (const ColorRef& r : d.colors) tm->colors.push_back({r.c.r, r.c.g, r.c.b, r.c.a});
     if (tm->matrices.empty()) tm->matrices.push_back(Matrix4::identity());
     if (tm->colors.empty()) tm->colors.push_back({1, 1, 1, 1});
 
     auto idx_or_none = [](uint32_t i, size_t n) { return (i == 0xffffu || i == 0xffffffffu || i >= n) ? Tilemap::kNone : i; };
     tm->tiles.reserve(d.tiles.size());
+    tm->index.reserve(d.tiles.size());
     for (const TileRaw& r : d.tiles) {
         Tilemap::Tile t;
         t.pos = {r.pos.x, r.pos.y, r.pos.z};
@@ -1222,7 +1685,7 @@ Object* load_tilemap(ser::ObjectHandle h) {
         t.asset = idx_or_none(r.tile_index, tm->assets.size());
         t.object_to_instantiate = idx_or_none(r.object_index, tm->objects_to_instantiate.size());
         t.flags = r.flags;
-        tm->index[Tilemap::key(t.pos)] = uint32_t(tm->tiles.size());
+        tm->index.insert_or_assign(Tilemap::key(t.pos), uint32_t(tm->tiles.size()));
         tm->tiles.push_back(t);
     }
     // Animated cells: identical animations share one entry (a tilemap of one AnimatedTile has one).

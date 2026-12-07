@@ -133,9 +133,16 @@ void collect_gpu_timings(bool flush) {
         g_gpu_path = (slash == std::string::npos ? std::string() : g_frames_path.substr(0, slash + 1)) + "gpu-profile.tsv";
         g_gpu_file = std::fopen(g_gpu_path.c_str(), "wb");
         if (g_gpu_file) {
-            std::fputs("frame\tgpu_frame_ms\tscene_draw_ms\tpost_process_ms\thdr_copy_ms\tui_canvas_ms\t"
-                       "final_resolve_ms\tdraws\trt_switches\tstate_changes\ttexture_binds\tcb_uploads\tcopies\n",
-                       g_gpu_file);
+            if (dev->gpu_timings_are_cpu_submit()) {
+                std::fputs("frame\tcpu_submit_frame_ms\tcpu_scene_draw_ms\tcpu_post_process_ms\tcpu_hdr_copy_ms\t"
+                           "cpu_ui_canvas_ms\tcpu_final_resolve_ms\tdraws\trt_switches\tstate_changes\ttexture_binds\t"
+                           "cb_uploads\tcopies\n",
+                           g_gpu_file);
+            } else {
+                std::fputs("frame\tgpu_frame_ms\tscene_draw_ms\tpost_process_ms\thdr_copy_ms\tui_canvas_ms\t"
+                           "final_resolve_ms\tdraws\trt_switches\tstate_changes\ttexture_binds\tcb_uploads\tcopies\n",
+                           g_gpu_file);
+            }
         } else {
             RWARN("gpu-profile", "couldn't open %s", g_gpu_path.c_str());
         }
@@ -164,10 +171,13 @@ void collect_gpu_timings(bool flush) {
 
 void finish_gpu_profile() {
     collect_gpu_timings(true);
+    gfx::Device* dev = gfx::existing_device();
+    const bool cpu_submit = dev && dev->gpu_timings_are_cpu_submit();
     if (g_gpu_file) {
         std::fclose(g_gpu_file);
         g_gpu_file = nullptr;
-        RLOG("gpu-profile", "per-frame GPU timings: %s", g_gpu_path.c_str());
+        RLOG("gpu-profile", "per-frame %s timings: %s",
+             cpu_submit ? "CPU-submit (submitting thread, not GPU time)" : "GPU", g_gpu_path.c_str());
     }
     if (g_gpu_frames == 0) return;
     using S = gfx::Device::GpuStage;
@@ -179,16 +189,17 @@ void finish_gpu_profile() {
         std::vector<float> v = g_gpu_stages[s];
         return quantile(v, 0.99);
     };
-    gfx::Device* dev = gfx::existing_device();
     const uint64_t skipped = dev ? dev->gpu_ring_skipped() : 0;
     const double inv = 1.0 / double(g_gpu_frames);
     RLOG("gpu-profile",
-         "run (frames %d on, %llu frames, %llu skipped ring full): gpu_frame p50 %.3f p99 %.3f ms "
-         "(scene %.3f, postfx %.3f, hdr_copy %.3f, ui %.3f, resolve %.3f ms p50); "
+         "run (frames %d on, %llu frames, %llu skipped ring full): %s p50 %.3f p99 %.3f ms "
+         "(scene %.3f, postfx %.3f, hdr_copy %.3f, ui %.3f, resolve %.3f ms p50%s); "
          "per frame avg: draws %.1f, rt_switches %.1f, state_changes %.1f, tex_binds %.1f, cb_uploads %.1f, copies %.1f",
-         kSkipFrames, (unsigned long long)g_gpu_frames, (unsigned long long)skipped, p50(int(S::Frame)),
+         kSkipFrames, (unsigned long long)g_gpu_frames, (unsigned long long)skipped,
+         cpu_submit ? "cpu_submit_frame" : "gpu_frame", p50(int(S::Frame)),
          p99(int(S::Frame)), p50(int(S::SceneDraw)), p50(int(S::PostProcess)), p50(int(S::HdrCopy)),
          p50(int(S::UiCanvas)), p50(int(S::FinalResolve)),
+         cpu_submit ? "; CPU submit time, not GPU time" : "",
          double(g_gpu_draws) * inv, double(g_gpu_rt_switches) * inv, double(g_gpu_state_changes) * inv,
          double(g_gpu_tex_binds) * inv, double(g_gpu_cb_uploads) * inv, double(g_gpu_copies) * inv);
 }
@@ -981,6 +992,7 @@ void frame_end(int frame, double work_seconds) {
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
             if (frame == 0) serialize::BlockCache::shrink_after_startup();
         }
+    serialize::BlockCache::end_shared_frame();
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);

@@ -111,9 +111,85 @@ set_source_files_properties(runtime/render/renderer.cpp PROPERTIES COMPILE_OPTIO
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
   target_link_libraries(radical_runtime PUBLIC d3d11 dxgi)
+  set(RADICAL_HAS_GPU TRUE)
 elseif(VITA)
   target_sources(radical_runtime PRIVATE
     runtime/gfx/gxm/device_gxm.cpp
     runtime/gfx/gxm/shader_compiler.cpp
   )
+  set(RADICAL_HAS_GPU TRUE)
+elseif(RADICAL_LINUX_X64)
+  set(RADICAL_DXVK_NATIVE_DIR "" CACHE PATH "Prefix containing DXVK-native headers (include/native/...) and libdxvk_d3d11/libdxvk_dxgi")
+  set(_dxvk_found FALSE)
+  if(RADICAL_DXVK_NATIVE_DIR)
+    find_library(_dxvk_d3d11 NAMES dxvk_d3d11 d3d11 PATHS "${RADICAL_DXVK_NATIVE_DIR}/lib" "${RADICAL_DXVK_NATIVE_DIR}/lib/x86_64-linux-gnu" "${RADICAL_DXVK_NATIVE_DIR}/lib64" NO_DEFAULT_PATH)
+    find_library(_dxvk_dxgi NAMES dxvk_dxgi dxgi PATHS "${RADICAL_DXVK_NATIVE_DIR}/lib" "${RADICAL_DXVK_NATIVE_DIR}/lib/x86_64-linux-gnu" "${RADICAL_DXVK_NATIVE_DIR}/lib64" NO_DEFAULT_PATH)
+    if(_dxvk_d3d11 AND _dxvk_dxgi)
+      set(_dxvk_found TRUE)
+      get_filename_component(_dxvk_lib_dir "${_dxvk_d3d11}" DIRECTORY)
+      set(_dxvk_inc_dirs)
+      set(_dxvk_found_d3d11_h FALSE)
+      foreach(_sub IN ITEMS
+        "include/dxvk"
+        "include/dxvk/directx"
+        "include/dxvk/windows"
+        "include/native/directx"
+        "include/native/windows"
+        "include/native"
+        "include/dxvk/native/directx"
+        "include/dxvk/native/windows"
+        "include/dxvk/native"
+        "include")
+        if(EXISTS "${RADICAL_DXVK_NATIVE_DIR}/${_sub}")
+          list(APPEND _dxvk_inc_dirs "${RADICAL_DXVK_NATIVE_DIR}/${_sub}")
+          if(EXISTS "${RADICAL_DXVK_NATIVE_DIR}/${_sub}/d3d11.h")
+            set(_dxvk_found_d3d11_h TRUE)
+          endif()
+        endif()
+      endforeach()
+      if(NOT _dxvk_found_d3d11_h)
+        message(FATAL_ERROR
+          "RADICAL_DXVK_NATIVE_DIR=${RADICAL_DXVK_NATIVE_DIR} found libraries (${_dxvk_d3d11}), "
+          "but d3d11.h was not found under ${_dxvk_inc_dirs}")
+      endif()
+      target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
+      target_include_directories(radical_runtime SYSTEM PRIVATE ${_dxvk_inc_dirs})
+      target_compile_definitions(radical_runtime PRIVATE RADICAL_DXVK_NATIVE=1)
+      target_link_libraries(radical_runtime PUBLIC "${_dxvk_d3d11}" "${_dxvk_dxgi}")
+      # Use DT_RPATH (--disable-new-dtags) so transitive deps (libdxvk_d3d11 -> libdxvk_dxgi) resolve both
+      # beside the executable ($ORIGIN, for shipped binaries) and from the build-time DXVK prefix.
+      target_link_options(radical_runtime PUBLIC
+        "-Wl,--disable-new-dtags"
+        "-Wl,-rpath,$ORIGIN"
+        "-Wl,-rpath,${_dxvk_lib_dir}")
+      set(RADICAL_HAS_GPU TRUE)
+      message(STATUS "Radical Linux GPU backend: DXVK-native (${_dxvk_d3d11})")
+    else()
+      message(FATAL_ERROR "RADICAL_DXVK_NATIVE_DIR=${RADICAL_DXVK_NATIVE_DIR} specified, but libdxvk_d3d11/libdxvk_dxgi not found")
+    endif()
+  else()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(_dxvk_pkg QUIET dxvk-d3d11 dxvk-dxgi)
+      if(_dxvk_pkg_FOUND)
+        set(_dxvk_found TRUE)
+        target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
+        target_include_directories(radical_runtime SYSTEM PRIVATE ${_dxvk_pkg_INCLUDE_DIRS})
+        target_compile_definitions(radical_runtime PRIVATE RADICAL_DXVK_NATIVE=1)
+        target_link_directories(radical_runtime PUBLIC ${_dxvk_pkg_LIBRARY_DIRS})
+        target_link_libraries(radical_runtime PUBLIC ${_dxvk_pkg_LINK_LIBRARIES})
+        target_link_options(radical_runtime PUBLIC "-Wl,--disable-new-dtags" "-Wl,-rpath,$ORIGIN")
+        foreach(_d IN LISTS _dxvk_pkg_LIBRARY_DIRS)
+          target_link_options(radical_runtime PUBLIC "-Wl,-rpath,${_d}")
+        endforeach()
+        set(RADICAL_HAS_GPU TRUE)
+        message(STATUS "Radical Linux GPU backend: DXVK-native (pkg-config)")
+      endif()
+    endif()
+  endif()
+  if(NOT _dxvk_found)
+    target_sources(radical_runtime PRIVATE runtime/gfx/null/device_null.cpp)
+    set(RADICAL_HAS_GPU FALSE)
+    message(STATUS "Radical Linux GPU backend: null (pass -DRADICAL_DXVK_NATIVE_DIR=<prefix> for DXVK-native D3D11)")
+  endif()
 endif()
