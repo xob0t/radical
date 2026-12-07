@@ -22,6 +22,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "audio/audio.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/platform.h"
@@ -4170,6 +4171,10 @@ void set_probe_runner(ProbeRunner fn) { g_probe_runner = fn; }
 
 int run(const Options& options) {
     timing::init();
+    {
+        const uint32_t nw = jobs::worker_count();
+        RLOG("core", "worker pool: %u background worker(s) (%u lanes)", nw, nw + 1);
+    }
     // The per-frame record goes beside the icall report (stats.h).
     if (!options.report_path.empty()) {
         const size_t slash = options.report_path.find_last_of("/\\");
@@ -4403,6 +4408,7 @@ int run(const Options& options) {
     gfx::flush_render_thread();
     stats::run_end();
     gfx::shutdown_render_thread();
+    jobs::shutdown();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

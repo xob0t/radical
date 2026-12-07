@@ -11,6 +11,7 @@
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "assets/asset_objects.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -1373,7 +1374,7 @@ struct LayerMotions {
     float wd_weight = 1;
 };
 
-void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) {
+void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, std::vector<Leaf>& leaves) {
     out.list.clear();
     out.state_weight[0] = 1, out.state_weight[1] = 0;
     out.state_wd[0] = out.state_wd[1] = true;
@@ -1382,7 +1383,7 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) 
     const MachineRuntime* m = machine_rt(rt, layer);
     if (!sm || !m) return;
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
-    std::vector<Leaf> leaves;
+    leaves.clear();
     // A state's clips. Weight 0 (a transition's first step, a state left this step) still fires their events.
     auto add = [&](const Playing& p, float sw, uint8_t which) {
         const State* st = state_at(*sm, p.state);
@@ -1625,141 +1626,146 @@ struct EvaluatingScope {
     ~EvaluatingScope() { rt->evaluating = false; }
 };
 
-// One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
-//
-// Lifetime: scripts run from here (OnEnable and OnDisable through the writes, OnDidApplyAnimationProperties,
-// OnAnimatorMove, events) may destroy the Animator, replace its controller or runtime, or call into it again.
-// `hold` keeps the runtime alive for the whole step, slots are walked by index, and after every managed call the
-// step goes on only while the Animator is alive (find_object: a destroyed one is retired, its memory kept until the
-// frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
-void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
-    if (!runtime(a)) return;
-    const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
-    AnimatorRuntime* rt = hold.get();
-    if (rt->evaluating) return;
-    EvaluatingScope scope(rt);
-    const int32_t id = a->instance_id;
-    auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
+struct AnimLaneScratch {
+    std::vector<uint8_t> stepped;
+    LayerMotions motions;
+    std::vector<Leaf> leaves;
+    std::vector<float> values;
+    std::vector<float> ref_values;
+    std::vector<int32_t> touched;
+};
+
+AnimLaneScratch g_anim_scratch[jobs::kMaxLanes];
+
+struct PoseOutput {
+    uint32_t out_stamp = 0;
+    float base_wd = 1.0f;
+    Vector3 root_delta{0, 0, 0};
+    std::vector<PendingEvent> events;
+};
+
+// Pure CPU pose computation (state machine advance + clip sampling + layer blending + event collection).
+// When worker_mode is true, refuses any operation that touches the scene or lazy asset loading (unbound
+// override clip, unresolved PPtr, or multi-layer rest_value needing a scene read) and returns false so
+// the main thread can replay this Animator synchronously.
+bool evaluate_pose(Animator* a, AnimatorRuntime& rt, float dt, AnimLaneScratch& sc, PoseOutput& out, bool worker_mode) {
     const float step = dt * a->speed;
-    if (!rt->bound) bind(a, *rt);
-
-    bool write = true;
-    if (a->culling_mode != 0 && !animator_visible(*rt)) {
-        if (a->culling_mode == 2) return;  // CullCompletely: nothing moves
-        write = false;                     // CullUpdateTransforms: the state machines run, nothing is written
-    }
-
-    const size_t nlayers = rt->data->layers.size();
-    std::vector<uint8_t> stepped(rt->machines.size(), 0);
+    const size_t nlayers = rt.data->layers.size();
+    sc.stepped.assign(rt.machines.size(), 0);
     for (size_t l = 0; l < nlayers; l++) {
-        const uint32_t m = rt->data->layers[l].state_machine;
-        if (m >= stepped.size() || stepped[m]) continue;
-        stepped[m] = 1;
-        step_machine(a, *rt, int32_t(l), step);
+        const uint32_t m = rt.data->layers[l].state_machine;
+        if (m >= sc.stepped.size() || sc.stepped[m]) continue;
+        sc.stepped[m] = 1;
+        step_machine(a, rt, int32_t(l), step);
     }
     // Every layer has seen this step's triggers: those a transition took are reset now.
-    flush_triggers(*rt);
+    flush_triggers(rt);
 
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
-    const uint32_t out_stamp = ++rt->stamp;
-    LayerMotions motions;
-    std::vector<float> values, ref_values;
-    std::vector<PendingEvent> events;
-    Vector3 root_delta{0, 0, 0};
-    float base_wd = 1;  // the base layer's write-defaults weight
+    const uint32_t out_stamp = ++rt.stamp;
+    out.out_stamp = out_stamp;
+    out.root_delta = {0, 0, 0};
+    out.base_wd = 1.0f;
+    out.events.clear();
     for (size_t l = 0; l < nlayers; l++) {
-        const float lw = rt->layer_weights[l];
-        gather(a, *rt, int32_t(l), motions);
-        if (l == 0) base_wd = motions.wd_weight;
+        const float lw = rt.layer_weights[l];
+        gather(a, rt, int32_t(l), sc.motions, sc.leaves);
+        if (l == 0) out.base_wd = sc.motions.wd_weight;
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
-        const uint32_t layer_stamp = ++rt->stamp;
-        std::vector<int32_t> touched;
-        for (const Contribution& c : motions.list) {
-            if (a->fire_events && composes) collect_events(a, c, events);
+        const uint32_t layer_stamp = ++rt.stamp;
+        sc.touched.clear();
+        for (const Contribution& c : sc.motions.list) {
+            if (a->fire_events && composes) collect_events(a, c, out.events);
             if (c.events_only || !composes) continue;
-            auto cs = rt->clip_slots.find(c.clip->instance_id);
-            if (cs == rt->clip_slots.end()) {
+            auto cs = rt.clip_slots.find(c.clip->instance_id);
+            if (cs == rt.clip_slots.end()) {
+                if (worker_mode) return false;
                 // A clip not seen at bind time (an override set later): bind it now.
                 std::vector<int32_t> per;
-                for (const Binding& b : c.data->bindings) per.push_back(bind_one(a, *rt, *c.data, b));
-                cs = rt->clip_slots.emplace(c.clip->instance_id, std::move(per)).first;
+                for (const Binding& b : c.data->bindings) per.push_back(bind_one(a, rt, *c.data, b));
+                cs = rt.clip_slots.emplace(c.clip->instance_id, std::move(per)).first;
             }
             const ClipData& d = *c.data;
             if (d.bindings.empty()) continue;
-            values.resize(d.curve_count());
+            sc.values.resize(d.curve_count());
             const float t = clip_time(c, c.nt);
-            d.sample(t, values.data());
+            d.sample(t, sc.values.data());
             // An additive layer adds each clip's difference from its reference pose, its first frame (Unity's default
             // additive reference pose).
-            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+            const bool additive = l > 0 && rt.data->layers[l].blending == kLayerAdditive;
             if (additive) {
-                ref_values.resize(d.curve_count());
-                d.sample(0.0f, ref_values.data());
+                sc.ref_values.resize(d.curve_count());
+                d.sample(0.0f, sc.ref_values.data());
             }
             for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
                 const int32_t si = cs->second[bi];
                 if (si < 0) continue;
-                Slot& s = rt->slots[size_t(si)];
+                Slot& s = rt.slots[size_t(si)];
                 const Binding& b = d.bindings[bi];
                 if (s.kind == Kind::Root) {
                     const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
                     const Vector3 p1 = root_at(c, b.first_curve, c.nt);
                     const float w = c.weight * (l == 0 ? 1.0f : lw);
-                    root_delta.x += (p1.x - p0.x) * w;
-                    root_delta.y += (p1.y - p0.y) * w;
-                    root_delta.z += (p1.z - p0.z) * w;
+                    out.root_delta.x += (p1.x - p0.x) * w;
+                    out.root_delta.y += (p1.y - p0.y) * w;
+                    out.root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
                 float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
-                auto value_of = [&](const std::vector<float>& vals, float* out) {
+                auto value_of = [&](const std::vector<float>& vals, float* dst) {
                     if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
                         const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
                                                            vals[b.first_curve + 2]);
-                        out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+                        dst[0] = q.x, dst[1] = q.y, dst[2] = q.z, dst[3] = q.w;
                     } else {
-                        for (int k = 0; k < b.curves && k < 4; k++) out[k] = vals[b.first_curve + uint32_t(k)];
-                        if (s.kind == Kind::Rotation) normalize_quat(out);
+                        for (int k = 0; k < b.curves && k < 4; k++) dst[k] = vals[b.first_curve + uint32_t(k)];
+                        if (s.kind == Kind::Rotation) normalize_quat(dst);
                     }
                 };
                 if (b.is_pptr) {
-                    Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
-                    obj = o ? o->instance_id : 0;
+                    const int32_t pidx = int32_t(std::lround(sc.values[b.first_curve]));
+                    if (worker_mode) {
+                        if (!d.try_resolve_pptr_cached(pidx, obj)) return false;
+                    } else {
+                        Object* o = d.resolve_pptr(pidx);
+                        obj = o ? o->instance_id : 0;
+                    }
                 } else {
-                    value_of(values, v);
-                    if (additive) value_of(ref_values, ref);
+                    value_of(sc.values, v);
+                    if (additive) value_of(sc.ref_values, ref);
                 }
-                if (s.layer_stamp != layer_stamp) touched.push_back(si);
+                if (s.layer_stamp != layer_stamp) sc.touched.push_back(si);
                 accumulate(s, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, c.weight, b.is_pptr, obj,
                            c.state);
             }
         }
         // This layer's values over the layers below.
-        for (int32_t si : touched) {
-            Slot& s = rt->slots[size_t(si)];
+        for (int32_t si : sc.touched) {
+            Slot& s = rt.slots[size_t(si)];
             // The weight the layer's states leave to the default: what each state that writes defaults doesn't
             // animate of this property. A state that doesn't write defaults leaves its part to the others.
             float wd_rest = 0;
             for (int k = 0; k < 2; k++)
-                if (motions.state_wd[k]) wd_rest += std::max(0.0f, motions.state_weight[k] - s.w_state[k]);
+                if (sc.motions.state_wd[k]) wd_rest += std::max(0.0f, sc.motions.state_weight[k] - s.w_state[k]);
             // The layer's value from an accumulation: the weighted values, plus the default for wd_rest.
-            auto layer_value = [&](const float* acc, float* out) {
+            auto layer_value = [&](const float* acc, float* dst) {
                 const float total = s.w + wd_rest;
                 if (s.kind == Kind::Rotation) {
                     const float dot = acc[0] * s.def[0] + acc[1] * s.def[1] + acc[2] * s.def[2] + acc[3] * s.def[3];
                     const float sign = dot < 0 ? -1.0f : 1.0f;
-                    for (int i = 0; i < 4; i++) out[i] = acc[i] + sign * wd_rest * s.def[i];
+                    for (int i = 0; i < 4; i++) dst[i] = acc[i] + sign * wd_rest * s.def[i];
                 } else {
-                    for (int i = 0; i < 4; i++) out[i] = acc[i] + wd_rest * s.def[i];
+                    for (int i = 0; i < 4; i++) dst[i] = acc[i] + wd_rest * s.def[i];
                 }
                 if (total > 0)
-                    for (int i = 0; i < 4; i++) out[i] /= total;
+                    for (int i = 0; i < 4; i++) dst[i] /= total;
                 else
-                    std::memcpy(out, s.def, sizeof s.def);
-                if (s.kind == Kind::Rotation) normalize_quat(out);
+                    std::memcpy(dst, s.def, sizeof s.def);
+                if (s.kind == Kind::Rotation) normalize_quat(dst);
             };
-            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+            const bool additive = l > 0 && rt.data->layers[l].blending == kLayerAdditive;
             float lv[4], ref[4];
             int32_t lobj = s.obj;
             if (s.discrete) {
@@ -1780,7 +1786,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 std::memcpy(base, s.out, sizeof base);
                 base_obj = s.out_obj;
             } else if (l > 0) {
-                rest_value(s, base_wd, base, &base_obj);  // what the base layer leaves there
+                if (worker_mode && out.base_wd < 1.0f) return false;
+                rest_value(s, out.base_wd, base, &base_obj);  // what the base layer leaves there
             } else {
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
@@ -1788,7 +1795,7 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             if (l == 0) set_hold(s, lv, lobj);
             float res[4];
             int32_t res_obj = lobj;
-            if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
+            if (l == 0 || (lw >= 1.0f && rt.data->layers[l].blending == kLayerOverride)) {
                 std::memcpy(res, lv, sizeof res);
             } else if (additive) {
                 if (s.discrete) {
@@ -1822,13 +1829,21 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             s.out_stamp = out_stamp;
         }
     }
+    return true;
+}
+
+template <class OnSideEffect>
+void apply_pose(Animator* a, AnimatorRuntime* rt, float dt, float time_scale, bool unscaled, bool write,
+                const PoseOutput& out, OnSideEffect&& on_side_effect) {
+    const int32_t id = a->instance_id;
+    auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
 
     // Root motion.
     rt->delta_position = {0, 0, 0};
     rt->velocity = {0, 0, 0};
     if (rt->root_motion && a->game_object) {
         if (Transform* t = a->game_object->transform()) {
-            const Vector3 wd = t->transform_vector(root_delta);
+            const Vector3 wd = t->transform_vector(out.root_delta);
             rt->delta_position = wd;
             const float ts = unscaled ? 1.0f : time_scale;
             if (dt > 0.0f) rt->velocity = {wd.x / dt * ts, wd.y / dt * ts, wd.z / dt * ts};
@@ -1841,8 +1856,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
         for (size_t si = 0; si < rt->slots.size(); si++) {
             Slot& s = rt->slots[si];
             if (s.kind == Kind::Root) continue;
-            const bool animated = s.out_stamp == out_stamp;
-            if (!animated && base_wd <= 0.0f) continue;
+            const bool animated = s.out_stamp == out.out_stamp;
+            if (!animated && out.base_wd <= 0.0f) continue;
             Object* o = slot_target(s);
             if (!o) continue;
             float v[4];
@@ -1851,33 +1866,42 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 std::memcpy(v, s.out, sizeof v);
                 obj = s.out_obj;
             } else {
-                rest_value(s, base_wd, v, &obj);
+                rest_value(s, out.base_wd, v, &obj);
             }
             std::memcpy(s.wrote, v, sizeof s.wrote);
             s.wrote_obj = obj;
             s.has_wrote = true;
             const Kind kind = s.kind;
             const int32_t target = s.target;
+            if ((kind == Kind::Active && static_cast<GameObject*>(o)->active_self() != (v[0] > 0.5f)) ||
+                (kind == Kind::BehaviourEnabled && static_cast<Behaviour*>(o)->enabled != (v[0] > 0.5f)) ||
+                kind == Kind::Registered) {
+                on_side_effect();
+            }
             const bool changed = write_slot(s, o, v, obj);
             if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject)) applied_scripts.push_back(target);
             // A write may run scripts (OnEnable, OnDisable): the Animator may be gone.
             if (!still_ours()) return;
         }
         // Scripts whose fields were animated hear OnDidApplyAnimationProperties (uGUI's Graphic redraws).
-        std::sort(applied_scripts.begin(), applied_scripts.end());
-        applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
-        for (int32_t sid : applied_scripts) {
-            Object* o = find_object(sid);
-            Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
-            const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
-            if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
-            if (!still_ours()) return;
+        if (!applied_scripts.empty()) {
+            on_side_effect();
+            std::sort(applied_scripts.begin(), applied_scripts.end());
+            applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
+            for (int32_t sid : applied_scripts) {
+                Object* o = find_object(sid);
+                Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
+                const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
+                if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
+                if (!still_ours()) return;
+            }
         }
     }
 
     // OnAnimatorMove, or the motion applied to the Transform.
     if (rt->root_motion && a->game_object) {
         if (rt->has_on_animator_move) {
+            on_side_effect();
             std::vector<int32_t> scripts;
             for (Component* c : a->game_object->components)
                 if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
@@ -1904,13 +1928,42 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     }
 
     // Animation events, after the pose is written. Each receiver is looked up again: a handler may destroy the next.
-    for (const PendingEvent& pe : events) {
-        auto* go = dynamic_cast<GameObject*>(find_object(pe.go_id));
-        if (!go || go->destroying) break;
-        const Event& e = pe.data->events[pe.index];
-        if (g_event_observer) g_event_observer(go, e);
-        send_event(go, *pe.data, e, dynamic_cast<AnimationClip*>(find_object(pe.clip_id)));
+    if (!out.events.empty()) {
+        on_side_effect();
+        for (const PendingEvent& pe : out.events) {
+            auto* go = dynamic_cast<GameObject*>(find_object(pe.go_id));
+            if (!go || go->destroying) break;
+            const Event& e = pe.data->events[pe.index];
+            if (g_event_observer) g_event_observer(go, e);
+            send_event(go, *pe.data, e, dynamic_cast<AnimationClip*>(find_object(pe.clip_id)));
+        }
     }
+}
+
+// One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
+//
+// Lifetime: scripts run from here (OnEnable and OnDisable through the writes, OnDidApplyAnimationProperties,
+// OnAnimatorMove, events) may destroy the Animator, replace its controller or runtime, or call into it again.
+// `hold` keeps the runtime alive for the whole step, slots are walked by index, and after every managed call the
+// step goes on only while the Animator is alive (find_object: a destroyed one is retired, its memory kept until the
+// frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
+void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
+    if (!runtime(a)) return;
+    const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+    AnimatorRuntime* rt = hold.get();
+    if (rt->evaluating) return;
+    EvaluatingScope scope(rt);
+    if (!rt->bound) bind(a, *rt);
+
+    bool write = true;
+    if (a->culling_mode != 0 && !animator_visible(*rt)) {
+        if (a->culling_mode == 2) return;  // CullCompletely: nothing moves
+        write = false;                     // CullUpdateTransforms: the state machines run, nothing is written
+    }
+
+    PoseOutput out;
+    evaluate_pose(a, *rt, dt, g_anim_scratch[0], out, false);
+    apply_pose(a, rt, dt, time_scale, unscaled, write, out, [] {});
 }
 
 // ---- animation events: SendMessage to the GameObject's scripts ----
@@ -2355,10 +2408,174 @@ void write_released_defaults(Animator* a) {
     }
 }
 
+struct MachineUndo {
+    Playing cur, next;
+    bool in_transition = false;
+    float progress = 0;
+    float elapsed = 0;
+    float duration = 0;
+    bool fixed = false;
+    int32_t interruption = kInterruptNone;
+    bool ordered = true;
+    int32_t source_index = -1;
+    bool any_state = false;
+    uint32_t full_path = 0, name = 0, user_name = 0;
+    bool started = false;
+    bool entry_pending = false;
+};
+
+struct SlotUndo {
+    float hold[4];
+    int32_t hold_obj;
+    bool hold_valid;
+    float out[4];
+    int32_t out_obj;
+    uint32_t out_stamp;
+};
+
+struct AnimCandidate {
+    Animator* a = nullptr;
+    float dt = 0.0f;
+    bool unscaled = false;
+    bool write = true;
+};
+
+struct AnimJob {
+    Animator* a = nullptr;
+    std::shared_ptr<AnimatorRuntime> hold;
+    float dt = 0.0f;
+    bool unscaled = false;
+    bool write = true;
+    bool fallback = false;
+    bool restored = false;
+    // Snapshot of mutable pre-step state for exact rollback if an earlier Animator triggers side effects.
+    uint32_t mach_begin = 0, mach_count = 0;
+    uint32_t bval_begin = 0, bval_count = 0;
+    uint32_t trig_begin = 0, trig_count = 0;
+    uint32_t slot_begin = 0, slot_count = 0;
+    uint32_t saved_stamp = 0;
+    PoseOutput out;
+};
+
+struct AnimBatchState {
+    std::vector<AnimCandidate> candidates;
+    std::vector<AnimJob> jobs;
+    uint32_t job_count = 0;
+    std::vector<MachineUndo> undo_machines;
+    std::vector<uint8_t> undo_bval;
+    std::vector<int32_t> undo_triggers;
+    std::vector<SlotUndo> undo_slots;
+    bool busy = false;
+};
+
+AnimBatchState g_anim_batch;
+
+void restore_anim_job(AnimBatchState& batch, AnimJob& job) {
+    if (job.restored || !job.hold) return;
+    job.restored = true;
+    AnimatorRuntime& rt = *job.hold;
+    if (rt.machines.size() == job.mach_count) {
+        for (uint32_t i = 0; i < job.mach_count; i++) {
+            const MachineUndo& u = batch.undo_machines[job.mach_begin + i];
+            MachineRuntime& m = rt.machines[i];
+            m.cur = u.cur;
+            m.next = u.next;
+            m.in_transition = u.in_transition;
+            m.progress = u.progress;
+            m.elapsed = u.elapsed;
+            m.duration = u.duration;
+            m.fixed = u.fixed;
+            m.interruption = u.interruption;
+            m.ordered = u.ordered;
+            m.source_index = u.source_index;
+            m.any_state = u.any_state;
+            m.full_path = u.full_path;
+            m.name = u.name;
+            m.user_name = u.user_name;
+            m.started = u.started;
+            m.entry_pending = u.entry_pending;
+            m.dropped.clear();
+        }
+    }
+    if (rt.bval.size() == job.bval_count && job.bval_count > 0) {
+        std::memcpy(rt.bval.data(), batch.undo_bval.data() + job.bval_begin, job.bval_count);
+    }
+    rt.fired_triggers.assign(batch.undo_triggers.begin() + job.trig_begin,
+                             batch.undo_triggers.begin() + job.trig_begin + job.trig_count);
+    // Never rewind rt.stamp: keep stamps strictly monotonic so aborted speculative layer_stamps can never collide
+    // with a synchronous replay's layer_stamp / out_stamp.
+    if (rt.slots.size() == job.slot_count) {
+        for (uint32_t i = 0; i < job.slot_count; i++) {
+            Slot& s = rt.slots[i];
+            const SlotUndo& u = batch.undo_slots[job.slot_begin + i];
+            std::memcpy(s.hold, u.hold, sizeof s.hold);
+            s.hold_obj = u.hold_obj;
+            s.hold_valid = u.hold_valid;
+            std::memcpy(s.out, u.out, sizeof s.out);
+            s.out_obj = u.out_obj;
+            s.out_stamp = u.out_stamp;
+        }
+    }
+}
+
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
     const std::shared_ptr<const std::vector<Animator*>> anims = animators_by_creation();
+
+    constexpr uint32_t kMinParallelAnimators = 16;
+    bool any_released = false;
+    if (jobs::worker_count() > 0 && !g_anim_batch.busy && anims->size() >= kMinParallelAnimators) {
+        for (Animator* a : *anims) {
+            if (a && !a->destroyed && !a->destroying && a->released_timeline) {
+                any_released = true;
+                break;
+            }
+        }
+    }
+    const bool can_parallel =
+        jobs::worker_count() > 0 && !g_anim_batch.busy && anims->size() >= kMinParallelAnimators && !any_released;
+    if (!can_parallel) {
+        for (Animator* a : *anims) {
+            if (a->destroyed || a->destroying) continue;
+            const bool fixed = a->update_mode == 1;
+            if ((which == 1) != fixed) continue;
+            if (!animator_runs(a)) {
+                note_inactive(a);
+                continue;
+            }
+            AnimatorRuntime* rt = runtime(a);
+            if (!rt) continue;
+            rt->was_active = true;
+            // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
+            if (a->timeline) continue;
+            if (a->released_timeline) {
+                write_released_defaults(a);
+                if (a->destroyed || a->destroying || !a->runtime) continue;
+            }
+            const bool unscaled = a->update_mode == 2;
+            evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled);
+        }
+        return;
+    }
+
+    AnimBatchState& batch = g_anim_batch;
+    batch.busy = true;
+    struct BatchRelease {
+        AnimBatchState& b;
+        ~BatchRelease() {
+            for (uint32_t i = 0; i < b.job_count; i++) b.jobs[i].hold.reset();
+            b.job_count = 0;
+            b.candidates.clear();
+            b.undo_machines.clear();
+            b.undo_bval.clear();
+            b.undo_triggers.clear();
+            b.undo_slots.clear();
+            b.busy = false;
+        }
+    } release{batch};
+
+    // Phase 1a (main thread): collect eligible Animators cheaply without snapshotting yet.
     for (Animator* a : *anims) {
         if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
@@ -2370,14 +2587,124 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         AnimatorRuntime* rt = runtime(a);
         if (!rt) continue;
         rt->was_active = true;
-        // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
         if (a->timeline) continue;
         if (a->released_timeline) {
             write_released_defaults(a);
             if (a->destroyed || a->destroying || !a->runtime) continue;
+            rt = a->runtime.get();
+        }
+        if (rt->evaluating) continue;
+        if (!rt->bound) bind(a, *rt);
+        bool write = true;
+        if (a->culling_mode != 0 && !animator_visible(*rt)) {
+            if (a->culling_mode == 2) continue;
+            write = false;
         }
         const bool unscaled = a->update_mode == 2;
-        evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled);
+        batch.candidates.push_back({a, unscaled ? unscaled_dt : dt, unscaled, write});
+    }
+
+    const uint32_t njobs = uint32_t(batch.candidates.size());
+    if (njobs == 0) return;
+
+    // Below threshold: skip snapshot and worker dispatch entirely and evaluate inline.
+    if (njobs < kMinParallelAnimators) {
+        for (uint32_t i = 0; i < njobs; i++) {
+            const AnimCandidate& c = batch.candidates[i];
+            if (!c.a || c.a->destroyed || c.a->destroying || !animator_runs(c.a) || c.a->timeline) continue;
+            evaluate(c.a, c.dt, time_scale, c.unscaled);
+        }
+        return;
+    }
+
+    // Phase 1b (main thread): snapshot mutable POD state for exact rollback on side effects.
+    if (batch.jobs.size() < njobs) batch.jobs.resize(njobs);
+    batch.job_count = njobs;
+    for (uint32_t i = 0; i < njobs; i++) {
+        const AnimCandidate& c = batch.candidates[i];
+        Animator* a = c.a;
+        AnimatorRuntime* rt = a->runtime.get();
+        AnimJob& job = batch.jobs[i];
+        job.a = a;
+        job.hold = a->runtime;
+        job.dt = c.dt;
+        job.unscaled = c.unscaled;
+        job.write = c.write;
+        job.fallback = false;
+        job.restored = false;
+        job.saved_stamp = rt->stamp;
+        job.mach_begin = uint32_t(batch.undo_machines.size());
+        job.mach_count = uint32_t(rt->machines.size());
+        for (const MachineRuntime& m : rt->machines) {
+            batch.undo_machines.push_back({m.cur, m.next, m.in_transition, m.progress, m.elapsed, m.duration, m.fixed,
+                                           m.interruption, m.ordered, m.source_index, m.any_state, m.full_path, m.name,
+                                           m.user_name, m.started, m.entry_pending});
+        }
+        job.bval_begin = uint32_t(batch.undo_bval.size());
+        job.bval_count = uint32_t(rt->bval.size());
+        batch.undo_bval.insert(batch.undo_bval.end(), rt->bval.begin(), rt->bval.end());
+        job.trig_begin = uint32_t(batch.undo_triggers.size());
+        job.trig_count = uint32_t(rt->fired_triggers.size());
+        batch.undo_triggers.insert(batch.undo_triggers.end(), rt->fired_triggers.begin(), rt->fired_triggers.end());
+        job.slot_begin = uint32_t(batch.undo_slots.size());
+        job.slot_count = uint32_t(rt->slots.size());
+        for (const Slot& s : rt->slots) {
+            SlotUndo u;
+            std::memcpy(u.hold, s.hold, sizeof u.hold);
+            u.hold_obj = s.hold_obj;
+            u.hold_valid = s.hold_valid;
+            std::memcpy(u.out, s.out, sizeof u.out);
+            u.out_obj = s.out_obj;
+            u.out_stamp = s.out_stamp;
+            batch.undo_slots.push_back(u);
+        }
+    }
+
+    // Phase 2 (parallel): advance state machines and sample/blend clips on worker lanes.
+    const uint32_t lanes = jobs::lane_count();
+    const uint32_t grain = std::max<uint32_t>(1u, njobs / (lanes * 4u));
+    jobs::parallel_for(njobs, grain, [&batch](uint32_t begin, uint32_t end, uint32_t lane) {
+        AnimLaneScratch& sc = g_anim_scratch[lane];
+        for (uint32_t i = begin; i < end; i++) {
+            AnimJob& job = batch.jobs[i];
+            if (!evaluate_pose(job.a, *job.hold, job.dt, sc, job.out, true)) {
+                job.fallback = true;
+            }
+        }
+    });
+
+    // Phase 3 (main thread, strict creation order): apply poses; if any Animator triggers a script/activity side
+    // effect, roll back all subsequent speculative jobs before the callback runs and evaluate the tail synchronously.
+    bool invalidated = false;
+    auto invalidate_tail = [&](uint32_t from) {
+        if (invalidated) return;
+        invalidated = true;
+        for (uint32_t j = from; j < njobs; j++) restore_anim_job(batch, batch.jobs[j]);
+    };
+
+    for (uint32_t i = 0; i < njobs; i++) {
+        AnimJob& job = batch.jobs[i];
+        if (invalidated) {
+            Animator* a = job.a;
+            if (!a || a->destroyed || a->destroying) continue;
+            if (!animator_runs(a)) {
+                note_inactive(a);
+                continue;
+            }
+            if (a->timeline) continue;
+            evaluate(a, job.dt, time_scale, job.unscaled);
+            continue;
+        }
+        if (job.fallback) {
+            restore_anim_job(batch, job);
+            // Any fallback may bind/resolve/fire scripts: restore tail first so scripts see exact pre-step state.
+            invalidate_tail(i + 1);
+            evaluate(job.a, job.dt, time_scale, job.unscaled);
+            continue;
+        }
+        EvaluatingScope scope(job.hold.get());
+        apply_pose(job.a, job.hold.get(), job.dt, time_scale, job.unscaled, job.write, job.out,
+                   [&] { invalidate_tail(i + 1); });
     }
 }
 

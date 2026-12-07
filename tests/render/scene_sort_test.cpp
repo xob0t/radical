@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "core/job_system.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
@@ -1365,6 +1366,33 @@ int main() {
         deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f};
         expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right),
                "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
+    }
+
+    // 5k. Parallel sprite culling (>=128 sprites) and deterministic parallel merge-sort (>=256 drawables):
+    //     1, 2, and 4 workers must produce pixels byte-identical to 0 workers.
+    {
+        SceneScope sc;
+        for (int i = 0; i < 320; i++) {
+            const float x = (i % 2 == 0) ? -2.5f : 2.5f;
+            const Color col = (i == 319) ? kGreen : ((i % 3 == 0) ? kRed : kBlue);
+            const int order = (i == 319) ? 500 : ((i * 73) % 400);
+            GameObject* go = make_sprite_go(sc, half_sp, col, mat_trans, 5.0f + float(i % 7) * 0.01f, kLayerDefault, order);
+            go->transform()->local_position.x = x;
+        }
+        auto render_all_pixels = [&](int workers) {
+            jobs::configure_for_tests(workers);
+            render_scene_into(cam);
+            std::vector<uint8_t> rgba;
+            render::read_back(rt, 0, 0, rt->width, rt->height, rgba);
+            return rgba;
+        };
+        const std::vector<uint8_t> ref = render_all_pixels(0);
+        const std::vector<uint8_t> w1 = render_all_pixels(1);
+        const std::vector<uint8_t> w2 = render_all_pixels(2);
+        const std::vector<uint8_t> w4 = render_all_pixels(4);
+        jobs::configure_for_tests(-1);
+        expect(!ref.empty() && ref == w1 && ref == w2 && ref == w4,
+               "parallel sprite culling and merge-sort (1/2/4 workers) produce byte-identical RT pixels to 0 workers");
     }
 
     // Clean up persistent test objects.

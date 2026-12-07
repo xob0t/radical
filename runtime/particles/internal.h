@@ -4,6 +4,10 @@
 #include "particles/math.h"
 #include "particles/particles.h"
 
+namespace radical::render {
+class Sprite;
+}
+
 namespace radical::particles {
 
 // Where a system's particles live (its simulation space) and how emitter-local and world vectors reach it.
@@ -22,6 +26,9 @@ struct Frame {
     // emitter_pos by their birth time, in world and custom space) and its length.
     Vector3 prev_emitter_pos{0, 0, 0};
     float step_dt = 0;
+    // Optional pre-resolved shape sprite (avoids find_object on worker threads).
+    const render::Sprite* shape_sprite = nullptr;
+    bool shape_sprite_pre = false;
 
     Vector3 to_world(Vector3 p) const { return space_pos + space_rot * mul(space_scale, p); }
     Vector3 vector_to_world(Vector3 v) const { return space_rot * mul(space_scale, v); }

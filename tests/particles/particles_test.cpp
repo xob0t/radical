@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "core/job_system.h"
 #include "core/object.h"
 #include "particles/internal.h"
 #include "particles/particles.h"
@@ -82,6 +83,82 @@ Curve linear01() {
 }  // namespace
 
 int main() {
+    // --- Parallel worker-job determinism: 32 systems x 30 steps match single-threaded bit-for-bit ----------------
+    // Runs first while g_active / g_nonempty contain no leftover systems from earlier tests.
+    {
+        auto run_batch = [&](int workers) {
+            jobs::configure_for_tests(workers);
+            reset_auto_seed(0x12345678u);
+            std::vector<GameObject*> gos;
+            std::vector<ParticleSystem*> pss;
+            for (int i = 0; i < 32; i++) {
+                GameObject* go = make_go("par_ps");
+                go->transform()->local_position = {float(i) * 0.5f, float(i % 5), 0.0f};
+                auto* ps = new ParticleSystem();
+                go->add_component(ps);
+                SystemConfig& c = ps->edit();
+                c.main.looping = true;
+                c.main.duration = 0.6f;
+                c.main.auto_random_seed = false;
+                c.main.random_seed = uint32_t(1000 + i * 37);
+                c.main.start_lifetime.mode = kTwoConstants;
+                c.main.start_lifetime.min_scalar = 0.25f;
+                c.main.start_lifetime.scalar = 0.55f;
+                c.main.start_speed.mode = kTwoConstants;
+                c.main.start_speed.min_scalar = 1.0f;
+                c.main.start_speed.scalar = 3.5f;
+                c.main.gravity_modifier = MinMaxCurve(0.5f);
+                c.main.simulation_space = (i & 1) ? 1 : 0;
+                c.emission.rate_over_time = MinMaxCurve(25.0f);
+                c.noise.ensure().enabled = (i % 3 == 0);
+                c.noise.ensure().strength = MinMaxCurve(0.8f);
+                c.noise.ensure().frequency = 1.5f;
+                play(ps);
+                gos.push_back(go);
+                pss.push_back(ps);
+            }
+            for (int f = 0; f < 30; f++) {
+                for (size_t i = 0; i < gos.size(); i++)
+                    gos[i]->transform()->local_position.x += 0.05f * float((i & 3) + 1);
+                particles::update(0.02f, 0.02f, 0.01f);
+            }
+            std::vector<uint8_t> bytes;
+            auto push_bytes = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                bytes.insert(bytes.end(), b, b + n);
+            };
+            for (ParticleSystem* ps : pss) {
+                const size_t cnt = ps->particles.size();
+                push_bytes(&cnt, sizeof cnt);
+                for (const Particle& pt : ps->particles) {
+                    push_bytes(&pt.position, sizeof pt.position);
+                    push_bytes(&pt.velocity, sizeof pt.velocity);
+                    push_bytes(&pt.lifetime, sizeof pt.lifetime);
+                    push_bytes(&pt.seed, sizeof pt.seed);
+                    push_bytes(&pt.start_color, sizeof pt.start_color);
+                }
+            }
+            const size_t ne_cnt = nonempty_systems().size();
+            push_bytes(&ne_cnt, sizeof ne_cnt);
+            for (ParticleSystem* ps : nonempty_systems()) {
+                int idx = -1;
+                for (size_t i = 0; i < pss.size(); i++)
+                    if (pss[i] == ps) idx = int(i);
+                push_bytes(&idx, sizeof idx);
+            }
+            for (ParticleSystem* ps : pss) retire_object(ps);
+            for (GameObject* go : gos) retire_object(go);
+            flush_graveyard();
+            return bytes;
+        };
+        const std::vector<uint8_t> ref = run_batch(0);
+        const std::vector<uint8_t> par1 = run_batch(1);
+        const std::vector<uint8_t> par4 = run_batch(4);
+        jobs::configure_for_tests(-1);
+        expect(!ref.empty() && ref == par1 && ref == par4,
+               "parallel particles::update (1 and 4 workers) is bit-for-bit identical to single-threaded");
+    }
+
     reset_auto_seed();
 
     // --- Curves and gradients ---------------------------------------------------------------------------------------

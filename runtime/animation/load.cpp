@@ -690,6 +690,22 @@ Object* ClipData::resolve_pptr(int32_t index) const {
     return o;
 }
 
+bool ClipData::try_resolve_pptr_cached(int32_t index, int32_t& out_id) const {
+    if (index < 0 || size_t(index) >= pptrs.size()) {
+        out_id = 0;
+        return true;
+    }
+    if (!pptr_resolved[size_t(index)]) return false;
+    const int32_t id = pptr_ids[size_t(index)];
+    if (!id) {
+        out_id = 0;
+        return true;
+    }
+    Object* o = find_object(id);
+    out_id = o ? o->instance_id : 0;
+    return true;
+}
+
 float ClipData::sample_curve(uint32_t curve, float t) const {
     if (curve < streamed_count) {
         const uint32_t b = seg_begin[curve], e = seg_begin[curve + 1];

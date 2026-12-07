@@ -111,6 +111,8 @@ struct ClipData {
     float sample_curve(uint32_t curve, float t) const;
     // The object pptrCurveMapping[index] names (loaded on first use), or null.
     Object* resolve_pptr(int32_t index) const;
+    // Worker-safe fast path: returns true and sets out_id (0 = null) if already resolved; false if asset load needed.
+    bool try_resolve_pptr_cached(int32_t index, int32_t& out_id) const;
     // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.
     Object* resolve(int32_t file_id, int64_t path_id) const;
 };
