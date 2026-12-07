@@ -249,6 +249,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
       INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
       DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
       COMPILE_OPTIONS -O1)
+    radical_add_test(gc_parallel_mark
+      SOURCES tests/dn2cpp/gc_parallel_mark_test.c runtime/dn2cpp/dn2cpp_gc_pc.c
+      NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
+      INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
+      DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL PARALLEL_MARK=1
+      COMPILE_OPTIONS -O1)
     if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
       radical_add_test(invoke_valuetype
         SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c

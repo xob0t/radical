@@ -53,6 +53,10 @@ extern "C" int radical_gc_verify_barriers_start(void (*report)(const char* line)
 extern "C" size_t radical_gc_root_bytes(void);
 #endif
 
+#if defined(__vita__) && defined(DN2CPP_USE_BOEHM_GC)
+extern "C" void radical_gc_warm_mark_cv(void);
+#endif
+
 // Defined in dn2cpp_gc.cpp (dn2cpp_runtime_internal.h): releases per-thread
 // GC-rooted [ThreadStatic] storage and SynchronizationContext on detach/exit.
 extern void dn2cpp_threadstatic_release();
@@ -836,6 +840,20 @@ void GC_CALLBACK gc_stops_event(GC_EventType ev) {
 #endif
 
 #ifdef DN2CPP_USE_BOEHM_GC
+// RADICAL_GC_MARKERS=N (1..8) sets total Boehm parallel markers (initiating thread + N-1 helpers).
+// 1 disables parallel marking cleanly for A/B testing. Defaults to 2 on Vita (main + 1 helper across
+// 3 app cores) and 2 on PC (avoids over-spawning markers on high-core hosts).
+unsigned desired_gc_markers() {
+    if (const char* e = std::getenv("RADICAL_GC_MARKERS"); e && *e) {
+        char* end = nullptr;
+        long v = std::strtol(e, &end, 10);
+        if (end && end != e && v >= 1) {
+            return static_cast<unsigned>(std::min<long>(v, 8));
+        }
+    }
+    return 2u;
+}
+
 void apply_gc_stop_limit_ns(int64_t ns) {
     if (ns < 200000) ns = 200000;  // 0.2 ms floor so every stop makes forward progress
     struct GC_timeval_s tv;
@@ -862,10 +880,16 @@ bool parse_int_range(const char* s, int min_v, int max_v, int* out) {
     return true;
 }
 #endif
-
 // After the runtime's init, which chose the GC's mode (RADICAL_DN2CPP_GC_INCREMENTAL, or DN2CPP_GC_INCREMENTAL).
 void configure_gc() {
 #ifdef DN2CPP_USE_BOEHM_GC
+    if (desired_gc_markers() > 1u) {
+        GC_start_mark_threads();
+    }
+#if defined(__vita__)
+    radical_gc_warm_mark_cv();
+#endif
+    const int helpers = GC_get_parallel();
     const bool incremental = GC_is_incremental_mode() != 0;
     if (incremental) {
         // On PS Vita, default Boehm MAX_PRIOR_ATTEMPTS=1 sends every non-full collection's second stop to
@@ -913,11 +937,12 @@ void configure_gc() {
         const struct GC_timeval_s tv = GC_get_time_limit_tv();
         const double actual_stop_ms = double(tv.tv_ms) + double(tv.tv_nsec) / 1e6;
         dn2cpp_diag_printf("dn2cpp: GC incremental (stop limit %.2f ms, frame slice %.1f ms, max prior attempts %d, "
-                           "rate %d)",
+                           "rate %d, parallel mark: %d marker%s, %d helper%s)",
                            actual_stop_ms, double(g_max_time_slice_ns) / 1e6, GC_get_max_prior_attempts(),
-                           GC_get_rate());
+                           GC_get_rate(), helpers + 1, helpers == 0 ? "" : "s", helpers, helpers == 1 ? "" : "s");
     } else {
-        dn2cpp_diag_printf("dn2cpp: GC stops the world for each mark");
+        dn2cpp_diag_printf("dn2cpp: GC stops the world for each mark (parallel mark: %d marker%s, %d helper%s)",
+                           helpers + 1, helpers == 0 ? "" : "s", helpers, helpers == 1 ? "" : "s");
     }
 #if defined(_WIN32)
     if (const char* e = std::getenv("RADICAL_GC_PROFILE"); e && *e && std::strcmp(e, "0") != 0) {
@@ -946,6 +971,9 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
         // RADICAL_GC_INCREMENTAL=0/1 overrides the build's mode (the console's run settings take RADICAL_ names only).
         if (const char* e = std::getenv("RADICAL_GC_INCREMENTAL"); e && (e[0] == '0' || e[0] == '1') && !e[1])
             dn2cpp_gc_set_incremental_startup_override(e[0] == '1');
+#ifdef DN2CPP_USE_BOEHM_GC
+        GC_set_markers_count(desired_gc_markers());
+#endif
         if (g_reg && g_reg->init_runtime) g_reg->init_runtime();
         configure_gc();
         build_tables();
