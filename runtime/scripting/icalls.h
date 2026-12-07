@@ -65,7 +65,7 @@ struct Icall {
     std::string image;
     Kind kind = Kind::Stubbed;
     // Stubs: bytes of the struct the stub must zero and return through the hidden return pointer
-    // (Win64: in RCX; 32-bit ARM: in r0), 0 when the result comes back in registers.
+    // (Win64: in RCX; SysV x86-64: in RDI; 32-bit ARM: in r0), 0 when the result comes back in registers.
     int32_t hidden_return_size = 0;
     std::string return_type;
     // Stubs of engine-object constructors (static, "Create" in the name, first parameter the
@@ -142,16 +142,16 @@ void trace_stub(size_t index);
 
 }  // namespace radical::icalls
 
-// Entry points of the Win64 thunks (stubs_win64.cpp).
+// Entry points of the icall thunks (stubs_win64.cpp, stubs_sysv_x64.cpp, stubs_arm.S).
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address);
 // regs: the counting thunk's save area (argument registers and the caller's stack), for the trace.
 extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs);
 
 namespace radical::icalls {
-// Builds the executable thunks. Implemented in stubs_win64.cpp.
+// Builds the executable thunks (stubs_win64.cpp, stubs_sysv_x64.cpp, stubs_arm.cpp).
 // Null when no thunk can be made (bind_all then fails).
 void* make_stub_thunk(size_t index);
 void* make_counting_thunk(size_t index, void* target);
-// How many icalls the thunks can carry: the ARM tables' fixed size; Win64 makes them as needed.
+// How many icalls the thunks can carry: the ARM tables' fixed size; x86-64 hosts make them as needed.
 size_t thunk_capacity();
 }  // namespace radical::icalls

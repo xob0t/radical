@@ -5,6 +5,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(RADICAL_LINUX_X64 FALSE)
+if(NOT WIN32 AND NOT VITA)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(RADICAL_LINUX_X64 TRUE)
+  else()
+    message(FATAL_ERROR
+      "Unsupported target platform: system='${CMAKE_SYSTEM_NAME}' processor='${CMAKE_SYSTEM_PROCESSOR}'. "
+      "Radical supports Windows x64, PS Vita (vitasdk), and Linux x86_64.")
+  endif()
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
@@ -59,10 +70,16 @@ elseif(VITA)
   # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
   target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/core/trophy_vita.cpp
                  runtime/scripting/stubs_arm.cpp runtime/scripting/stubs_arm.S)
+elseif(RADICAL_LINUX_X64)
+  # Linux x86-64: POSIX platform layer, PC trophy stub, and System V AMD64 icall thunks.
+  target_sources(radical_runtime PRIVATE runtime/core/platform_posix.cpp runtime/core/trophy_win32.cpp
+                 runtime/scripting/stubs_sysv_x64.cpp)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
 if(WIN32)
   target_link_libraries(radical_runtime PUBLIC psapi)  # GetProcessMemoryInfo (player/stats)
+elseif(RADICAL_LINUX_X64)
+  target_link_libraries(radical_runtime PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
@@ -98,8 +115,8 @@ target_include_directories(radical_probes PRIVATE runtime)
 target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radical_xxhash)
 target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
-if(WIN32)
-  # Stamp a SHA-256 digest of the shader-pipeline sources into radical.exe (--shader-sources-digest) so
+if(WIN32 OR RADICAL_LINUX_X64)
+  # Stamp a SHA-256 digest of the shader-pipeline sources into radical (--shader-sources-digest) so
   # tools/recovered/precompile_shaders.py can verify exe freshness directly instead of comparing file mtimes.
   # Must match tools/recovered/precompile_shaders.py:SHADER_SOURCE_FILES and shader_sources_digest().
   set(_radical_shader_sources
@@ -111,7 +128,7 @@ if(WIN32)
     "runtime/render/program_source.cpp"
     "runtime/render/shader.h"
     "runtime/render/shader.cpp"
-    "hosts/pc/main.cpp"
+    "hosts/common/host_common.cpp"
   )
   set(_radical_shader_digest_input "")
   foreach(_rel IN LISTS _radical_shader_sources)
@@ -133,20 +150,29 @@ if(WIN32)
     file(WRITE "${_radical_shader_digest_h}" "${_radical_shader_digest_content}")
   endif()
 
-  # The PC host: runs the game's own GameAssembly.dll.
-  add_executable(radical hosts/pc/main.cpp)
-  target_include_directories(radical PRIVATE "${CMAKE_BINARY_DIR}/generated")
-  target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
+  # The PC/Linux host: runs the game's own GameAssembly.dll (Windows) or GameAssembly.so (Linux).
+  if(WIN32)
+    add_executable(radical hosts/pc/main.cpp hosts/common/host_common.cpp)
+    target_include_directories(radical PRIVATE hosts "${CMAKE_BINARY_DIR}/generated")
+    target_link_libraries(radical PRIVATE radical_runtime radical_probes bcrypt)
+    target_link_options(radical PRIVATE -static -municode)
+  else()
+    add_executable(radical hosts/linux/main.cpp hosts/common/host_common.cpp)
+    target_include_directories(radical PRIVATE hosts "${CMAKE_BINARY_DIR}/generated")
+    target_link_libraries(radical PRIVATE radical_runtime radical_probes ${CMAKE_DL_LIBS})
+  endif()
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
-  target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).
   enable_testing()
   function(radical_add_test name)
     cmake_parse_arguments(ARG
-      "RUNTIME;BUILD_DIR;NO_DEFAULT_WARNINGS;NO_DEFAULT_INCLUDES"
+      "RUNTIME;BUILD_DIR;NO_DEFAULT_WARNINGS;NO_DEFAULT_INCLUDES;GPU"
       "TARGET"
       "SOURCES;LIBS;INCLUDES;DEFINES;COMPILE_OPTIONS;LABELS"
       ${ARGN})
+    if(ARG_GPU AND NOT RADICAL_HAS_GPU)
+      return()
+    endif()
     set(tgt "${ARG_TARGET}")
     if(NOT tgt)
       set(tgt "radical_${name}_test")
@@ -176,7 +202,9 @@ if(WIN32)
     if(ARG_COMPILE_OPTIONS)
       target_compile_options(${tgt} PRIVATE ${ARG_COMPILE_OPTIONS})
     endif()
-    target_link_options(${tgt} PRIVATE -static)
+    if(WIN32)
+      target_link_options(${tgt} PRIVATE -static)
+    endif()
     if(ARG_BUILD_DIR)
       add_test(NAME ${name} COMMAND ${tgt} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     else()
@@ -247,11 +275,18 @@ if(WIN32)
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
-  radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
-  radical_add_test(object
-    SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
-            runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
-    LIBS radical_native_thread winmm)
+  if(WIN32)
+    radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
+    radical_add_test(object
+      SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+              runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+      LIBS radical_native_thread winmm)
+  else()
+    radical_add_test(object
+      SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+              runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
+      LIBS radical_native_thread)
+  endif()
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
@@ -299,7 +334,7 @@ if(WIN32)
   # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
   radical_add_test(sprite_batch SOURCES tests/render/sprite_batch_test.cpp RUNTIME)
   # Scene renderer sorting (opaque/transparent, sortingLayer, sortingOrder, sortingFudge, creation tie-breaker) and SpriteMask interaction.
-  radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR GPU)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
@@ -323,6 +358,8 @@ if(WIN32)
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
   radical_add_test(timing SOURCES tests/player/timing_test.cpp RUNTIME BUILD_DIR)
+  # Test-calls path canonicalization and sandbox boundary checks.
+  radical_add_test(test_calls SOURCES tests/player/test_calls_test.cpp RUNTIME BUILD_DIR)
   # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.
   radical_add_test(hidden_pacing SOURCES tests/player/hidden_pacing_test.cpp RUNTIME BUILD_DIR)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
@@ -332,15 +369,15 @@ if(WIN32)
   # Camera point conversions: world to viewport and screen, aspect, viewport rect and target texture.
   radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
-  radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR)
-  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR GPU)
+  radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR GPU)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
-  radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR)
-  radical_add_test(camera_stacking SOURCES tests/render/camera_stacking_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR GPU)
+  radical_add_test(camera_stacking SOURCES tests/render/camera_stacking_test.cpp RUNTIME BUILD_DIR GPU)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.
   radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
-  radical_add_test(grab SOURCES tests/render/grab_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(grab SOURCES tests/render/grab_test.cpp RUNTIME BUILD_DIR GPU)
   # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
   radical_add_test(rect_dimensions SOURCES tests/render/rect_dimensions_test.cpp RUNTIME BUILD_DIR)
   # Canvas.renderMode and worldCamera of a nested canvas are its root's.
