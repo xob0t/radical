@@ -23,6 +23,19 @@ namespace radical::gfx::gxm {
 
 inline size_t align_up_size(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
+// Computes a safe shared-heap prewarm target in bytes without eating into `keep_free` of the OS
+// memory partition. Rounds additional blocks down to whole `block_size` units so prewarming never
+// overshoots `keep_free` and returns `reserved` unchanged when `desired <= reserved` or headroom
+// is insufficient.
+inline size_t prewarm_target(size_t desired, size_t reserved, size_t kernel_free, size_t keep_free,
+                             size_t block_size) {
+    if (desired <= reserved || kernel_free <= keep_free || block_size == 0) return reserved;
+    const size_t headroom = ((kernel_free - keep_free) / block_size) * block_size;
+    if (headroom == 0) return reserved;
+    const size_t need = align_up_size(desired - reserved, block_size);
+    return reserved + std::min(need, headroom);
+}
+
 struct BlockHandle {
     int32_t uid = -1;
     uint8_t* base = nullptr;

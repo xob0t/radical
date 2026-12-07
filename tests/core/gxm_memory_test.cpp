@@ -129,6 +129,56 @@ void test_clamp_kernel_free_bytes() {
     expect(clamp_kernel_free_bytes(0x7FFFFFFFu) == 0x7FFFFFFFu, "clamp INT32_MAX unchanged");
 }
 
+void test_prewarm_target_headroom() {
+    constexpr size_t kM = 1024u * 1024u;
+    // CDRAM: 16 MiB reserved, 74 MiB free, keep 32 MiB free -> 42 MiB headroom -> 2x16 = 32 MiB -> 48 MiB.
+    expect(prewarm_target(48 * kM, 16 * kM, 74 * kM, 32 * kM, 16 * kM) == 48 * kM,
+           "prewarm_target CDRAM reaches 48 MiB with 42 MiB headroom");
+    // Already above desired (e.g. texture pack prewarmed 64 MiB): no-op.
+    expect(prewarm_target(48 * kM, 64 * kM, 42 * kM, 32 * kM, 16 * kM) == 64 * kM,
+           "prewarm_target no-op when already at or above desired");
+    // Disabled (desired == 0): no-op.
+    expect(prewarm_target(0, 16 * kM, 74 * kM, 32 * kM, 16 * kM) == 16 * kM,
+           "prewarm_target disabled when desired is 0");
+    // LPDDR: 4 MiB reserved, 175 MiB user free, keep 64 MiB -> reaches 16 MiB (4x4 MiB).
+    expect(prewarm_target(16 * kM, 4 * kM, 175 * kM, 64 * kM, 4 * kM) == 16 * kM,
+           "prewarm_target LPDDR reaches 16 MiB with ample user memory");
+    // Tight user memory (51 MiB free <= 64 MiB keep_free): skips prewarm completely.
+    expect(prewarm_target(16 * kM, 4 * kM, 51 * kM, 64 * kM, 4 * kM) == 4 * kM,
+           "prewarm_target LPDDR skips when kernel_free <= keep_free");
+    // Partial headroom (70 MiB free - 64 MiB keep = 6 MiB -> 1x4 MiB block = 8 MiB).
+    expect(prewarm_target(16 * kM, 4 * kM, 70 * kM, 64 * kM, 4 * kM) == 8 * kM,
+           "prewarm_target LPDDR rounds down to whole blocks within headroom");
+}
+
+void test_lpddr_prewarm_and_zero_midframe_blocks() {
+    constexpr size_t kBlock = 4 * 1024 * 1024;
+    constexpr size_t kGranule = 4096;
+    FakeBackend be;
+    be.max_bytes = 32 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "LPDDR");
+
+    size_t got = 0;
+    uint8_t* transient = heap.alloc(1024 * 1024, 16, got);
+    expect(transient != nullptr && heap.stats().blocks == 1, "initial LPDDR transient alloc takes 1 block");
+
+    const size_t res = heap.prewarm(16 * 1024 * 1024);
+    expect(res == 16 * 1024 * 1024 && be.alloc_calls == 4, "LPDDR prewarm reserves 4x4 MiB shared blocks");
+
+    // Simulate 5x 2040 KiB depth surfaces + small vertex/index buffers: zero new kernel blocks.
+    std::vector<std::pair<uint8_t*, size_t>> allocs;
+    for (int i = 0; i < 5; i++) {
+        size_t g = 0;
+        uint8_t* p = heap.alloc(2040 * 1024, 256, g);
+        expect(p != nullptr, "depth surface " + std::to_string(i) + " fits in prewarmed LPDDR");
+        if (p) allocs.push_back({p, g});
+    }
+    expect(be.alloc_calls == 4, "zero mid-frame LPDDR block allocations after prewarm");
+    for (auto [p, g] : allocs) heap.free(p, g);
+    heap.free(transient, got);
+    expect(heap.stats().used == 0 && be.bad_frees == 0, "LPDDR prewarmed blocks freed cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -136,6 +186,8 @@ int main() {
     test_prewarm_reclaimable_for_dedicated_alloc();
     test_prewarm_respects_backend_and_limit();
     test_clamp_kernel_free_bytes();
+    test_prewarm_target_headroom();
+    test_lpddr_prewarm_and_zero_midframe_blocks();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -492,6 +492,7 @@ public:
         if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
     }
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
+    size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind);
@@ -2728,6 +2729,7 @@ FreeMemory free_memory() {
 }
 
 size_t prewarm_cdram(size_t target_bytes) { return g_device ? g_device->prewarm_cdram(target_bytes) : 0; }
+size_t prewarm_lpddr(size_t target_bytes) { return g_device ? g_device->prewarm_lpddr(target_bytes) : 0; }
 
 FrameFigures take_frame_figures() {
     FrameFigures f;

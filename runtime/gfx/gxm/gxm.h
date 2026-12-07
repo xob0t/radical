@@ -67,9 +67,11 @@ inline size_t clamp_kernel_free_bytes(uint32_t raw) {
     const int32_t signed_bytes = static_cast<int32_t>(raw);
     return signed_bytes > 0 ? static_cast<size_t>(signed_bytes) : 0;
 }
-// Pre-allocates shared CDRAM heap blocks up to `target_bytes` so later texture uploads don't stall
-// mid-frame on sceKernelAllocMemBlock + sceGxmMapMemory. Empty blocks remain reclaimable.
+// Pre-allocates shared CDRAM / LPDDR heap blocks up to `target_bytes` so later texture, render-target,
+// depth-surface, and buffer allocations don't stall mid-frame on sceKernelAllocMemBlock + sceGxmMapMemory.
+// Empty blocks remain reclaimable.
 size_t prewarm_cdram(size_t target_bytes);
+size_t prewarm_lpddr(size_t target_bytes);
 
 // Per-frame GPU figures for the probes: how long the CPU waited for the GPU (fences, read-back,
 // finish) since the last call.
