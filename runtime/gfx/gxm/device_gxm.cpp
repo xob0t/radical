@@ -274,6 +274,8 @@ bool texture_format(Format f, SceGxmTextureFormat& out) {
         case Format::RGBA8: case Format::RGBA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR; return true;
         case Format::RGBX8: out = SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR; return true;
         case Format::BGRA8: case Format::BGRA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB; return true;
+        // GXM has no 001R swizzle, so R8 samples as (r, 1, 1, 1) via U8_111R rather than D3D11's (r, 0, 0, 1);
+        // shaders reading only .r/.a match D3D11, while .g/.b will read 1 instead of 0.
         case Format::R8: out = SCE_GXM_TEXTURE_FORMAT_U8_111R; return true;
         case Format::A8: out = SCE_GXM_TEXTURE_FORMAT_U8_R000; return true;
         case Format::RG8: out = SCE_GXM_TEXTURE_FORMAT_U8U8_00GR; return true;
@@ -1300,19 +1302,37 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         return nullptr;
     }
     if (desc.render_target) {
-        if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB && desc.format != Format::RGBX8) {
+        SceGxmColorFormat cf = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
+        size_t bpp = 4;
+        size_t align_px = 32;
+        if (desc.format == Format::R8) {
+            cf = SCE_GXM_COLOR_FORMAT_U8_R;
+            bpp = 1;
+            align_px = 64;
+        } else if (desc.format != Format::RGBA8 && desc.format != Format::RGBA8_SRGB && desc.format != Format::RGBX8) {
             RWARN("gxm", "render target format %d drawn as RGBA8", int(desc.format));
             t->desc.format = Format::RGBA8;
             tf = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
         }
-        size_t stride_px = align_up(size_t(w), 32);
-        t->stride = stride_px * 4;
+        size_t stride_px = align_up(size_t(w), align_px);
+        t->stride = stride_px * bpp;
         t->mem = alloc_texture_memory(t->stride * size_t(h), 256, desc.fast_memory_only);
         if (!t->mem) return nullptr;
         std::memset(t->mem.ptr, 0, t->stride * size_t(h));
-        sceGxmColorSurfaceInit(&t->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-                               SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h), unsigned(stride_px), t->mem.ptr);
-        sceGxmTextureInitLinearStrided(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), unsigned(t->stride));
+        int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                        SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
+                                        unsigned(stride_px), t->mem.ptr);
+        if (sr < 0) {
+            RERROR("gxm", "sceGxmColorSurfaceInit(%dx%d, format %d) failed: 0x%08x", w, h, int(t->desc.format),
+                   unsigned(sr));
+            return nullptr;
+        }
+        int tr = sceGxmTextureInitLinearStrided(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), unsigned(t->stride));
+        if (tr < 0) {
+            RERROR("gxm", "sceGxmTextureInitLinearStrided(%dx%d, stride %zu) failed: 0x%08x", w, h, t->stride,
+                   unsigned(tr));
+            return nullptr;
+        }
         t->is_color_target = true;
         if (!render_target(w, h)) return nullptr;
     } else if (is_block(desc.format)) {
@@ -1481,8 +1501,10 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
     // block in whole granules from half a block up).
     const size_t w = size_t(std::max(1, d.width)), h = size_t(std::max(1, d.height));
     size_t bytes;
-    if (d.render_target && !is_depth(d.format)) bytes = align_up(w, 32) * 4 * h;
-    else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
+    if (d.render_target && !is_depth(d.format)) {
+        const bool is_r8 = d.format == Format::R8;
+        bytes = align_up(w, is_r8 ? size_t(64) : size_t(32)) * (is_r8 ? size_t(1) : size_t(4)) * h;
+    } else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
     else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
@@ -2438,15 +2460,21 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     size_t stride;
     int tw, th;
     bool bgra = false;
+    bool r8 = false;
     bool opaque_alpha = false;
     if (lost_) return false;
     if (t) {
         if (!t->mem || t->swizzled) return false;
-        if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::RGBX8 &&
-            t->desc.format != Format::BGRA8 && t->desc.format != Format::BGRA8_SRGB)
+        if (t->desc.format == Format::R8) {
+            r8 = true;
+        } else if (t->desc.format == Format::RGBA8 || t->desc.format == Format::RGBA8_SRGB) {
+        } else if (t->desc.format == Format::RGBX8) {
+            opaque_alpha = true;
+        } else if (t->desc.format == Format::BGRA8 || t->desc.format == Format::BGRA8_SRGB) {
+            bgra = true;
+        } else {
             return false;
-        bgra = t->desc.format == Format::BGRA8 || t->desc.format == Format::BGRA8_SRGB;
-        opaque_alpha = t->desc.format == Format::RGBX8;
+        }
         base = t->mem.ptr;
         stride = t->stride;
         tw = t->desc.width;
@@ -2496,13 +2524,24 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     }
     rgba.resize(size_t(width) * size_t(height) * 4);
     for (int r = 0; r < height; r++) {
-        const uint8_t* src = base + size_t(y + r) * stride + size_t(x) * 4;
         uint8_t* dst = &rgba[size_t(r) * size_t(width) * 4];
-        std::memcpy(dst, src, size_t(width) * 4);
-        if (bgra)
-            for (int i = 0; i < width; i++) std::swap(dst[i * 4], dst[i * 4 + 2]);
-        if (opaque_alpha)
-            for (int i = 0; i < width; i++) dst[i * 4 + 3] = 255;
+        if (r8) {
+            // Single-channel R8 target: expand as (r, 0, 0, 1), matching D3D11 read_pixels.
+            const uint8_t* src = base + size_t(y + r) * stride + size_t(x);
+            for (int i = 0; i < width; i++) {
+                dst[i * 4 + 0] = src[i];
+                dst[i * 4 + 1] = 0;
+                dst[i * 4 + 2] = 0;
+                dst[i * 4 + 3] = 255;
+            }
+        } else {
+            const uint8_t* src = base + size_t(y + r) * stride + size_t(x) * 4;
+            std::memcpy(dst, src, size_t(width) * 4);
+            if (bgra)
+                for (int i = 0; i < width; i++) std::swap(dst[i * 4], dst[i * 4 + 2]);
+            if (opaque_alpha)
+                for (int i = 0; i < width; i++) dst[i * 4 + 3] = 255;
+        }
     }
     return true;
 }

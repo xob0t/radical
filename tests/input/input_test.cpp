@@ -14,13 +14,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "assets/assets.h"
 #include "input/devices.h"
+#include "test_env.h"
 #include "input/input.h"
 #include "test_assert.h"
 
@@ -284,7 +290,7 @@ void test_keycode_names() {
 }
 
 void test_input_script_playback(const std::string& script_path) {
-    _putenv_s("RADICAL_INPUT_SCRIPT", script_path.c_str());
+    radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path.c_str());
     input::init();
     expect(!input::script_failed(), "valid input script parses without error");
     expect(input::script_active(), "input script is active after init");
@@ -347,7 +353,7 @@ void test_input_script_playback(const std::string& script_path) {
 
     // Clear edges with one idle frame.
     input::begin_frame(5, 0.05f);
-    _putenv_s("RADICAL_INPUT_SCRIPT", "");
+    radical::test::set_env("RADICAL_INPUT_SCRIPT", "");
 }
 
 // ---- Test 2: Axis gravity, sensitivity, deadzone, snap, invert, mouse delta, GetButton ----
@@ -647,6 +653,22 @@ void test_touch_to_mouse() {
 
 // ---- Test 5: Malformed input scripts rejected (each checked in a pristine subprocess) ----
 
+intptr_t spawn_wait(const char* exe, const char* const* argv) {
+#ifdef _WIN32
+    return _spawnv(_P_WAIT, exe, argv);
+#else
+    pid_t pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        ::execv(exe, const_cast<char* const*>(argv));
+        ::_exit(127);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? intptr_t(WEXITSTATUS(status)) : -1;
+#endif
+}
+
 void test_malformed_scripts(const char* self_exe, const radical::test::TempDir& tmp) {
     struct BadCase {
         const char* label;
@@ -665,13 +687,13 @@ void test_malformed_scripts(const char* self_exe, const radical::test::TempDir& 
         std::string p = (tmp.path() / ("bad_" + std::to_string(i) + ".txt")).string();
         expect(write_text(p, cases[i].content), "wrote malformed script fixture");
         const char* argv[4] = {self_exe, "--check-bad-script", p.c_str(), nullptr};
-        intptr_t rc = _spawnv(_P_WAIT, self_exe, argv);
+        intptr_t rc = spawn_wait(self_exe, argv);
         expect_eq(rc, intptr_t(0), (std::string("malformed script rejected: ") + cases[i].label).c_str());
     }
     // Missing file path also fails cleanly.
     std::string missing = (tmp.path() / "does_not_exist.txt").string();
     const char* argv[4] = {self_exe, "--check-bad-script", missing.c_str(), nullptr};
-    intptr_t rc = _spawnv(_P_WAIT, self_exe, argv);
+    intptr_t rc = spawn_wait(self_exe, argv);
     expect_eq(rc, intptr_t(0), "missing input script file sets script_failed()");
 }
 
@@ -679,7 +701,7 @@ void test_malformed_scripts(const char* self_exe, const radical::test::TempDir& 
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--check-bad-script") == 0) {
-        _putenv_s("RADICAL_INPUT_SCRIPT", argv[2]);
+        radical::test::set_env("RADICAL_INPUT_SCRIPT", argv[2]);
         input::script_init();
         return (input::script_failed() && !input::script_active()) ? 0 : 1;
     }

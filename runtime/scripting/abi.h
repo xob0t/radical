@@ -27,6 +27,10 @@ bool aapcs_vfp_returns_in_memory(int32_t size, const std::vector<Leaf>& leaves);
 // Win64: a struct of 1, 2, 4 or 8 bytes comes back in RAX, any other through the pointer the caller passes in RCX.
 bool win64_returns_in_memory(int32_t size);
 
+// System V AMD64 (Linux x86-64): trivial structs up to 16 bytes come back in registers (RAX/RDX and/or XMM0/XMM1);
+// larger structs come back through the hidden pointer the caller passes in RDI (returned in RAX).
+bool sysv_x64_returns_in_memory(int32_t size);
+
 // The thunk tables have room for `capacity` icalls (stubs_arm.S's fixed tables; Win64's pool). Binding `needed`
 // icalls that need thunks must fail, not fall back, when they don't fit.
 inline bool thunks_fit(size_t needed, size_t capacity) { return needed <= capacity; }

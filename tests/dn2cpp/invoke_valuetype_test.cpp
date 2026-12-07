@@ -78,7 +78,10 @@ Dn2CppObject* dn2cpp_box_by_handle(const Dn2CppTypeInfo* ti, const void* data) {
     return box;
 }
 
+int g_string_from_chars_calls = 0;
+
 Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
+    g_string_from_chars_calls++;
     auto* s = static_cast<Dn2CppString*>(dn2cpp_alloc(sizeof(Dn2CppString)));
     auto* buf = static_cast<char16_t*>(dn2cpp_alloc(size_t(len + 1) * sizeof(char16_t)));
     s->type = &dn2cpp_string_type;
@@ -87,6 +90,14 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
     buf[len] = 0;
     s->chars = buf;
     return s;
+}
+
+Dn2CppString* dn2cpp_string_literal(const char16_t* chars, int32_t len) {
+    if (len == 0) {
+        static Dn2CppString empty_lit{&dn2cpp_string_type, 0, u""};
+        return &empty_lit;
+    }
+    return dn2cpp_string_from_chars(chars, len);
 }
 
 int g_arr_create_calls = 0;
@@ -436,7 +447,20 @@ int main() {
                "il2cpp_array_new caches byte-backed enum and dispatches to atomic dn2cpp_newarr_n_atomic_t");
     }
 
-    // 5. Lazy open-addressed hash index in il2cpp_class_from_name:
+    // 6. Empty strings return the shared dn2cpp_string_literal(u"", 0) singleton with zero heap allocations.
+    {
+        g_string_from_chars_calls = 0;
+        Il2CppString* e0 = il2cpp_string_new(nullptr);
+        Il2CppString* e1 = il2cpp_string_new("");
+        Il2CppString* e2 = il2cpp_string_new_len("abc", 0);
+        Il2CppString* e3 = il2cpp_string_new_utf16(nullptr, 0);
+        Il2CppString* e4 = il2cpp_string_new_utf16(reinterpret_cast<const Il2CppChar*>(u"x"), 0);
+        expect(e0 && e0 == e1 && e1 == e2 && e2 == e3 && e3 == e4 && il2cpp_string_length(e0) == 0 &&
+                   g_string_from_chars_calls == 0,
+               "empty il2cpp_string_new* calls return shared empty literal without heap allocation");
+    }
+
+    // 7. Lazy open-addressed hash index in il2cpp_class_from_name:
     //    unqueried images allocate nothing; static + dynamic classes, empty/null namespaces,
     //    duplicate first-match preservation, misses, and high-cardinality lookup.
     {

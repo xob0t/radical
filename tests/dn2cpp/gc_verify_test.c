@@ -13,6 +13,7 @@
 #include <gc.h>
 
 int radical_gc_verify_barriers_start(void (*report)(const char* line), const char* (*describe)(const void* type));
+int radical_gc_has_fast_dirty_scan(void);
 
 enum { kSlots = 64 };
 
@@ -39,8 +40,38 @@ static void report(const char* line)
 /* The holders. */
 static void** g_missed;
 static void** g_barriered;
+static void** g_large_holder;
+static void** g_multi_bi_holders[64];
 /* Hidden weak references (bdwgc clears one when its object is collected). */
 static GC_hidden_pointer g_weak_missed[kSlots], g_weak_barriered[kSlots];
+static GC_hidden_pointer g_weak_large[kSlots], g_weak_multi_bi[kSlots];
+
+/* Stores referents into continuation pages of a multi-page object (leaving page 0 clean), with write barriers on
+ * the written continuation pages. Exercises GC_next_dirty_block's forwarding-header walkback. */
+static __attribute__((noinline)) void publish_large_tail(void** holder, size_t start_slot, GC_hidden_pointer* weak)
+{
+    int i;
+    for (i = 0; i < kSlots; i++) {
+        void* v = GC_MALLOC(32);
+        weak[i] = GC_HIDE_POINTER(v);
+        GC_general_register_disappearing_link((void**)&weak[i], v);
+        GC_end_stubborn_change(&holder[start_slot + (size_t)i]);
+        holder[start_slot + (size_t)i] = v;
+    }
+}
+
+/* Stores referents into a holder located in a later bottom_index (> 4 MiB apart from earlier clean blocks). */
+static __attribute__((noinline)) void publish_sparse(void** holder, GC_hidden_pointer* weak)
+{
+    int i;
+    for (i = 0; i < kSlots; i++) {
+        void* v = GC_MALLOC(32);
+        weak[i] = GC_HIDE_POINTER(v);
+        GC_general_register_disappearing_link((void**)&weak[i], v);
+        GC_end_stubborn_change(&holder[i]);
+        holder[i] = v;
+    }
+}
 
 /* Allocates an object per slot, keeps only a hidden weak reference to it and stores it into holder[slot], with or
  * without the barrier first; nothing else holds them once this returns. */
@@ -83,6 +114,7 @@ int main(void)
     GC_INIT();
     GC_enable_incremental();
     expect(GC_is_incremental_mode(), "the collector is incremental (manual VDB)");
+    expect(radical_gc_has_fast_dirty_scan(), "fast dirty-page bitmap scan (GC_next_dirty_block) is active");
     expect(radical_gc_verify_barriers_start(report, NULL), "the check starts");
 
     /* The holders are uncollectable (always marked, rescanned only when dirty, like any marked object), so no block
@@ -112,6 +144,61 @@ int main(void)
            g_missed_lines - reported, collected(g_weak_barriered), (int)kSlots);
     expect(g_missed_lines == reported, "stores with their barrier first aren't reported");
     expect(collected(g_weak_barriered) == 0, "and their referents stay");
+
+    /* Multi-page large object (64 KiB = 16 HBLKs): dirty ONLY continuation pages (offset >= 48 KiB, leaving page 0
+     * clean) to verify GC_next_dirty_block walks forwarding headers back to the block start. */
+    {
+        const size_t n_slots = (64 * 1024) / sizeof(void*);
+        const size_t tail_slot = (48 * 1024) / sizeof(void*);
+        int reported_large;
+        g_large_holder = (void**)GC_MALLOC_UNCOLLECTABLE(n_slots * sizeof(void*));
+        GC_gcollect();
+        incremental_cycle();
+        reported_large = g_missed_lines;
+        publish_large_tail(g_large_holder, tail_slot, g_weak_large);
+        scrub();
+        incremental_cycle();
+        incremental_cycle();
+        printf("large multi-page tail barrier: %d more site(s) reported, %d of %d referents collected\n",
+               g_missed_lines - reported_large, collected(g_weak_large), (int)kSlots);
+        expect(g_missed_lines == reported_large, "large multi-page tail barriers aren't reported");
+        expect(collected(g_weak_large) == 0, "large multi-page tail referents survive incremental GC");
+    }
+
+    /* Multi-bottom_index scan: allocate > 8 MiB of clean blocks spanning multiple 4 MiB bottom_index buckets and
+     * dirty only the last holder to verify GC_next_dirty_block walks GC_all_bottom_indices cleanly. */
+    {
+        int i, reported_sparse;
+        for (i = 0; i < 64; i++) {
+            g_multi_bi_holders[i] = (void**)GC_MALLOC_UNCOLLECTABLE(160 * 1024);
+        }
+        GC_gcollect();
+        incremental_cycle();
+        reported_sparse = g_missed_lines;
+        publish_sparse(g_multi_bi_holders[63], g_weak_multi_bi);
+        scrub();
+        incremental_cycle();
+        incremental_cycle();
+        printf("multi-bottom_index sparse barrier: %d more site(s) reported, %d of %d referents collected\n",
+               g_missed_lines - reported_sparse, collected(g_weak_multi_bi), (int)kSlots);
+        expect(g_missed_lines == reported_sparse, "sparse multi-bottom_index barriers aren't reported");
+        expect(collected(g_weak_multi_bi) == 0, "sparse multi-bottom_index referents survive incremental GC");
+    }
+
+    /* Transition sweep with raised GC_rate drains a collection cleanly even with a tight stop limit. */
+    {
+        struct GC_timeval_s prev_tv = GC_get_time_limit_tv();
+        struct GC_timeval_s tight = {1, 0};
+        int prev_rate = GC_get_rate();
+        int steps = 0;
+        GC_set_time_limit_tv(tight);
+        GC_set_rate(128);
+        GC_start_incremental_collection();
+        while (GC_collect_a_little() && steps < 4096) steps++;
+        GC_set_rate(prev_rate);
+        GC_set_time_limit_tv(prev_tv);
+        expect(steps > 0 && steps < 4096, "raised-rate transition sweep finishes cleanly under tight stop limit");
+    }
 
     expect(g_selftest_found, "the check's self-test was found");
     printf("%d passed, %d failed\n", g_passed, g_failed);

@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
+#include "assets/managed_fields.h"
 #include "assets/scene.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -392,6 +393,7 @@ ser::AssetDatabase& db() {
 
 struct SceneLoadScope::Impl {
     SceneLoadState state;
+    StringPoolScope string_pool;
 };
 
 SceneLoadScope::SceneLoadScope(const ser::SerializedFile* scene_file) : impl_(new Impl()) {
