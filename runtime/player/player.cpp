@@ -2711,6 +2711,11 @@ void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool inc
 
 namespace {
 
+struct GoEntry {
+    GameObject* go = nullptr;
+    int32_t id = 0;
+};
+
 struct MbEntry {
     MonoBehaviour* mb = nullptr;
     int32_t id = 0;
@@ -2724,16 +2729,16 @@ struct DirectorEntry {
 // Re-entrant main-thread scratch buffers for SetActive / SetParent so steady-state calls allocate zero heap memory
 // even across nested Awake/OnEnable/OnDisable re-entry.
 struct HierarchyActivityScratch {
+    std::vector<GoEntry> tree;
     std::vector<MbEntry> mbs;
     std::vector<particles::ParticleSystem*> particle_systems;
     std::vector<DirectorEntry> directors;
-    std::vector<GameObject*> dir_tree;
 
     void clear() {
+        tree.clear();
         mbs.clear();
         particle_systems.clear();
         directors.clear();
-        dir_tree.clear();
     }
 };
 
@@ -2763,35 +2768,85 @@ struct ActivityScratchScope {
     }
 };
 
-// Walks `root` and only descendants whose `active_self()` is true: inactive children already have
-// activeInHierarchy == false both before and after toggling `root` (whose ancestors are all active).
-void collect_active_changing_hierarchy(GameObject* node, bool is_root, bool activating, HierarchyActivityScratch& sc,
+// Walks `root` and active-self descendants; when `walk_inactive_for_unreconciled_ps` is true, also visits
+// inactive branches solely to collect unreconciled ParticleSystems (so sub-emitter relationships are captured
+// before any script callback or subsequent activation, matching Unity/main).
+void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, bool activating,
+                                       bool walk_inactive_for_unreconciled_ps, HierarchyActivityScratch& sc,
                                        bool& has_physics2d, bool& has_directors) {
-    if (!node || (!is_root && !node->active_self())) return;
-    for (Component* c : node->components) {
-        if (!c || c->destroyed) continue;
-        const ClassID cid = c->class_id;
-        if (cid == ClassID::MonoBehaviour) {
-            auto* mb = static_cast<MonoBehaviour*>(c);
-            if (activating) {
-                if (!mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
-            } else if (mb->enabled_active || mb->has_coroutines) {
-                sc.mbs.push_back({mb, mb->instance_id});
+    if (!node) return;
+    if (in_active_branch) {
+        sc.tree.push_back({node, node->instance_id});
+        for (Component* c : node->components) {
+            if (!c || c->destroyed) continue;
+            const ClassID cid = c->class_id;
+            if (cid == ClassID::MonoBehaviour) {
+                auto* mb = static_cast<MonoBehaviour*>(c);
+                if (activating) {
+                    if (!mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
+                } else if (mb->enabled_active || mb->has_coroutines) {
+                    sc.mbs.push_back({mb, mb->instance_id});
+                }
+            } else if (cid == ClassID::ParticleSystem) {
+                sc.particle_systems.push_back(static_cast<particles::ParticleSystem*>(c));
+            } else if (cid == ClassID::PlayableDirector) {
+                has_directors = true;
+            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid)) {
+                has_physics2d = true;
             }
-        } else if (cid == ClassID::ParticleSystem) {
-            sc.particle_systems.push_back(static_cast<particles::ParticleSystem*>(c));
-        } else if (cid == ClassID::PlayableDirector) {
-            has_directors = true;
-            auto* pd = static_cast<PlayableDirector*>(c);
-            sc.directors.push_back({pd, pd->instance_id});
-        } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid)) {
-            has_physics2d = true;
+        }
+    } else {
+        for (Component* c : node->components) {
+            if (!c || c->destroyed) continue;
+            if (c->class_id == ClassID::ParticleSystem) {
+                auto* ps = static_cast<particles::ParticleSystem*>(c);
+                if (!ps->reconciled) sc.particle_systems.push_back(ps);
+            }
         }
     }
     if (Transform* t = node->transform()) {
-        for (Transform* ch : t->children)
-            if (ch && ch->game_object)
-                collect_active_changing_hierarchy(ch->game_object, false, activating, sc, has_physics2d, has_directors);
+        for (Transform* ch : t->children) {
+            if (!ch || !ch->game_object) continue;
+            const bool child_active = in_active_branch && ch->game_object->active_self();
+            if (!child_active && !walk_inactive_for_unreconciled_ps) continue;
+            collect_active_changing_hierarchy(ch->game_object, child_active, activating,
+                                              walk_inactive_for_unreconciled_ps, sc, has_physics2d, has_directors);
+        }
+    }
+}
+
+// Preserves inactive-branch PlayableDirectors in `sc.tree` without walking pruned inactive subtrees:
+// scenes have only a handful of PlayableDirectors, so checking director_cache keeps both activation and
+// deactivation director reconciliation identical to an unpruned tree walk (even if OnEnable reparents them).
+void collect_inactive_subtree_directors(GameObject* root, HierarchyActivityScratch& sc, bool& has_directors) {
+    Transform* root_t = root ? root->transform() : nullptr;
+    if (!root_t || root_t->children.empty()) return;
+    static ClassCache<PlayableDirector> director_cache{ClassID::PlayableDirector};
+    const auto dirs = director_cache.get();
+    if (!dirs || dirs->empty()) return;
+    for (PlayableDirector* pd : *dirs) {
+        if (!pd || pd->destroying || !pd->game_object || pd->game_object->destroying) continue;
+        GameObject* dg = pd->game_object;
+        if (dg == root) continue;
+        Transform* dt = dg->transform();
+        if (!dt || !dt->is_child_of(root_t)) continue;
+        bool in_inactive_branch = false;
+        for (Transform* p = dt; p && p != root_t; p = p->parent) {
+            if (!p->game_object || !p->game_object->active_self()) {
+                in_inactive_branch = true;
+                break;
+            }
+        }
+        if (!in_inactive_branch) continue;
+        has_directors = true;
+        bool dup = false;
+        for (const GoEntry& ge : sc.tree) {
+            if (ge.id == dg->instance_id) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) sc.tree.push_back({dg, dg->instance_id});
     }
 }
 
@@ -2825,20 +2880,6 @@ void sort_mbs_execution_order(std::vector<MbEntry>& mbs) {
 
 void reset_inactive_directors_in_subtree(GameObject* root);
 
-void process_director_transition(PlayableDirector* pd) {
-    if (!pd || pd->destroying || !pd->game_object || pd->game_object->destroying) return;
-    if (active_in_hierarchy(pd->game_object)) {
-        if (pd->enabled && pd->initial_state == 1 && pd->play_state == 0 && !pd->started_initial) {
-            pd->started_initial = true;
-            director_play(pd);
-        }
-    } else {
-        pd->play_state = 0;
-        pd->graph_active = false;
-        pd->started_initial = false;
-    }
-}
-
 void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activating, HierarchyActivityScratch& sc,
                                    bool has_directors) {
     // Particle systems play on activation (Play On Awake) and stop and clear on deactivation, before scripts'
@@ -2867,35 +2908,40 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
         }
     }
 
-    // PlayableDirector activation/deactivation transitions, re-checking state per director.
-    // Skip scanning when the subtree had no PlayableDirectors and none were created during script callbacks.
-    const bool directors_created = class_generation(ClassID::PlayableDirector) != director_gen_before;
-    if (directors_created) {
-        if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0)) {
-            sc.dir_tree.clear();
-            collect_hierarchy(g_root, sc.dir_tree);
+    // PlayableDirector activation/deactivation transitions over the original collected GameObject set,
+    // resolving each object's directors when its turn comes (handles reparenting and add/remove during OnEnable).
+    const bool director_gen_changed = class_generation(ClassID::PlayableDirector) != director_gen_before;
+    if (has_directors || director_gen_changed) {
+        for (const GoEntry& ge : sc.tree) {
+            GameObject* g = resolve_go_fast(ge.go, ge.id, epoch0);
+            if (!g || g->destroying) continue;
+            const bool now_active = active_in_hierarchy(g);
             sc.directors.clear();
-            for (GameObject* g : sc.dir_tree) {
-                if (!g || g->destroying) continue;
-                for (Component* c : g->components) {
-                    if (c && !c->destroyed && c->class_id == ClassID::PlayableDirector) {
-                        auto* pd = static_cast<PlayableDirector*>(c);
-                        sc.directors.push_back({pd, pd->instance_id});
-                    }
+            for (Component* c : g->components) {
+                if (c && !c->destroyed && c->class_id == ClassID::PlayableDirector) {
+                    auto* pd = static_cast<PlayableDirector*>(c);
+                    sc.directors.push_back({pd, pd->instance_id});
                 }
             }
-            const uint64_t dir_epoch = graveyard_flush_epoch();
             for (const DirectorEntry& de : sc.directors) {
-                process_director_transition(resolve_director_fast(de.pd, de.id, dir_epoch));
+                PlayableDirector* pd = resolve_director_fast(de.pd, de.id, epoch0);
+                if (!pd || pd->destroying || !pd->game_object) continue;
+                if (now_active && active_in_hierarchy(pd->game_object)) {
+                    if (pd->enabled && pd->initial_state == 1 && pd->play_state == 0 && !pd->started_initial) {
+                        pd->started_initial = true;
+                        director_play(pd);
+                    }
+                } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
+                    pd->play_state = 0;
+                    pd->graph_active = false;
+                    pd->started_initial = false;
+                }
             }
         }
-    } else if (has_directors) {
-        for (const DirectorEntry& de : sc.directors) {
-            process_director_transition(resolve_director_fast(de.pd, de.id, epoch0));
+        // If callbacks added a director on an inactive descendant that wasn't in sc.tree, clear it too.
+        if (director_gen_changed) {
+            if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0)) reset_inactive_directors_in_subtree(g_root);
         }
-    }
-    if (!activating) {
-        if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0)) reset_inactive_directors_in_subtree(g_root);
     }
 }
 
@@ -2943,6 +2989,7 @@ void set_active(GameObject* go, bool active) {
     if (Transform* t = go->transform(); t && t->parent && t->parent->game_object &&
         !active_in_hierarchy(t->parent->game_object)) {
         go->set_active_self(active);
+        if (particles::has_unreconciled()) reconcile_particles_in_subtree(go);
         reset_inactive_directors_in_subtree(go);
         return;
     }
@@ -2950,7 +2997,8 @@ void set_active(GameObject* go, bool active) {
     HierarchyActivityScratch& sc = *scratch_scope.scratch;
     bool has_physics2d = false;
     bool has_directors = false;
-    collect_active_changing_hierarchy(go, true, active, sc, has_physics2d, has_directors);
+    collect_active_changing_hierarchy(go, true, active, particles::has_unreconciled(), sc, has_physics2d, has_directors);
+    collect_inactive_subtree_directors(go, sc, has_directors);
     if (has_physics2d) physics2d::mark_dirty(go);
     const int32_t root_id = go->instance_id;
     go->set_active_self(active);
@@ -2978,7 +3026,9 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         HierarchyActivityScratch& sc = *scratch_scope.scratch;
         bool has_physics2d = false;
         bool has_directors = false;
-        collect_active_changing_hierarchy(go, true, new_parent_active, sc, has_physics2d, has_directors);
+        collect_active_changing_hierarchy(go, true, new_parent_active, particles::has_unreconciled(), sc, has_physics2d,
+                                          has_directors);
+        collect_inactive_subtree_directors(go, sc, has_directors);
         t->set_parent(new_parent, world_position_stays);
         dispatch_hierarchy_transition(go, root_id, new_parent_active, sc, has_directors);
     } else {

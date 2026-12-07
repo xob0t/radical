@@ -1,5 +1,6 @@
 // ParticleSystem playback and simulation (particles/particles.h).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -818,6 +819,7 @@ std::vector<ParticleSystem*> g_active, g_active_scratch;
 std::vector<ParticleSystem*> g_nonempty;
 std::vector<ParticleSystem*> g_pending, g_pending_scratch;
 std::mutex g_pending_mutex;  // systems may be made by a loading thread
+std::atomic<size_t> g_pending_unreconciled{0};
 
 void set_listed_nonempty(ParticleSystem* ps, bool on) {
     if (!ps || on == (ps->nonempty_slot >= 0)) return;
@@ -856,6 +858,10 @@ void forget(ParticleSystem* ps) {
         std::lock_guard<std::mutex> lock(g_pending_mutex);
         g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), ps), g_pending.end());
         ps->pending = false;
+        if (ps->pending_unreconciled) {
+            ps->pending_unreconciled = false;
+            g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
+        }
     }
 }
 
@@ -885,6 +891,8 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
         std::lock_guard<std::mutex> lock(g_pending_mutex);
         g_pending.push_back(this);
         pending = true;
+        pending_unreconciled = true;
+        g_pending_unreconciled.fetch_add(1, std::memory_order_release);
     }
     register_object();
 }
@@ -961,6 +969,13 @@ void reconcile(ParticleSystem* ps) {
     const bool now = player::active_in_hierarchy(ps->game_object);
     if (!ps->reconciled) {
         ps->reconciled = true;
+        if (ps->pending) {
+            std::lock_guard<std::mutex> lock(g_pending_mutex);
+            if (ps->pending_unreconciled) {
+                ps->pending_unreconciled = false;
+                g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
+            }
+        }
         ps->sub_emitter = listed_as_sub_emitter(ps);
         ps->was_active = now;
         set_listed_active(ps, now);
@@ -986,10 +1001,7 @@ void reconcile(ParticleSystem* ps) {
     }
 }
 
-bool has_unreconciled() {
-    std::lock_guard<std::mutex> lock(g_pending_mutex);
-    return !g_pending.empty();
-}
+bool has_unreconciled() { return g_pending_unreconciled.load(std::memory_order_acquire) != 0; }
 
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids) {
     for (int32_t id : tree_ids) {
@@ -1155,7 +1167,11 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
     {
         std::lock_guard<std::mutex> lock(g_pending_mutex);
         g_pending_scratch.swap(g_pending);
-        for (ParticleSystem* ps : g_pending_scratch) ps->pending = false;
+        for (ParticleSystem* ps : g_pending_scratch) {
+            ps->pending = false;
+            ps->pending_unreconciled = false;
+        }
+        g_pending_unreconciled.store(0, std::memory_order_release);
     }
     for (ParticleSystem* ps : g_pending_scratch)
         if (simulated(ps)) reconcile(ps);
