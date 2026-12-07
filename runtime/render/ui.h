@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "render/geometry_pool.h"
 #include "render/matrix.h"
 #include "render/objects.h"
 
@@ -110,15 +111,49 @@ public:
     };
     // Render payload allocated on demand when mesh, materials, textures, or clipping are set.
     struct Data {
+        struct GpuCache {
+            const gfx::Device* dev = nullptr;
+            uint64_t ib_mesh_version = 0;
+            geometry::Span ib;
+            uint32_t ib_bytes = 0;
+            uint32_t ib_count = 0;
+            bool ib_index32 = false;
+            bool ib_attempted = false;
+
+            uint64_t vb_mesh_version = 0;
+            Matrix4 vb_to_canvas = Matrix4::identity();
+            Color vb_color{1, 1, 1, 1};
+            float vb_eff_a = 1.0f;
+            geometry::Span vb;
+            uint32_t vb_bytes = 0;
+            uint32_t vb_stride = 0;
+            uint32_t vb_vertex_count = 0;
+            gfx::VertexAttrib vb_attribs[Mesh::kChannels]{};
+            int vb_attrib_count = 0;
+
+            uint64_t last_mesh_version = 0;
+            Matrix4 last_to_canvas = Matrix4::identity();
+            Color last_color{1, 1, 1, 1};
+            float last_eff_a = 1.0f;
+            bool last_valid = false;
+
+            void release_vb();
+            void release_all();
+        };
+
+        ~Data();
+
         Rect clip_rect{0, 0, 0, 0};
         Vector2 clipping_softness{0, 0};
         Mesh* source_mesh = nullptr;  // last Mesh passed to SetMesh (for GetMesh)
         CanvasMesh mesh_data;
+        uint64_t mesh_version = 1;
         std::vector<Material*> materials;
         std::vector<Material*> pop_materials;
         Texture* texture = nullptr;
         Texture* alpha_texture = nullptr;
         std::vector<SecondaryTexture> secondary_textures;
+        mutable GpuCache gpu_cache;
     };
 
     Color color{1, 1, 1, 1};
