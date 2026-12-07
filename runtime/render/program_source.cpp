@@ -22,7 +22,8 @@ std::vector<CgProgram>& game_programs() {
     return programs;
 }
 
-// The best of `list` for a variant: every keyword of the program in the variant's, the most keywords, the first listed.
+// The best of `list` for a variant: every keyword of the program in the variant's (and every variant keyword in
+// `allowed_keywords` when non-empty), the most keywords, the first listed.
 const CgProgram* best_of(const std::vector<CgProgram>& list, const std::string& shader, int pass,
                          const std::vector<std::string>& keywords) {
     const CgProgram* best = nullptr;
@@ -34,6 +35,13 @@ const CgProgram* best_of(const std::vector<CgProgram>& list, const std::string& 
                 all = false;
                 break;
             }
+        if (all && !p.allowed_keywords.empty()) {
+            for (const std::string& k : keywords)
+                if (std::find(p.allowed_keywords.begin(), p.allowed_keywords.end(), k) == p.allowed_keywords.end()) {
+                    all = false;
+                    break;
+                }
+        }
         if (all && (!best || p.keywords.size() > best->keywords.size())) best = &p;
     }
     return best;

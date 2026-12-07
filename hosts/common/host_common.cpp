@@ -1,6 +1,7 @@
 // Shared desktop host logic for Windows (hosts/pc/main.cpp) and Linux (hosts/linux/main.cpp).
 #include "common/host_common.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -220,7 +221,8 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                 for (size_t pi = 0; pi < sub.passes.size(); pi++) {
                     const render::ShaderPass& pass = sub.passes[pi];
                     // Only materialize variants for passes with a built-in or game Cg program;
-                    // unported shaders (e.g. PostProcessing/Uber) have no Vita Cg jobs to export.
+                    // unported shaders have no Vita Cg jobs to export, and passes whose programs
+                    // restrict allowed_keywords skip disallowed variants without decompressing them.
                     auto has_pass_cg = [&](const std::vector<render::CgProgram>& list) {
                         for (const render::CgProgram& p : list)
                             if (p.pass == int(pi) && p.shader == sd->name) return true;
@@ -228,6 +230,29 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                     };
                     if (!has_pass_cg(render::game_cg_programs()) && !has_pass_cg(render::builtin_cg_programs()))
                         continue;
+                    auto variant_kws = [](const render::ProgramVariant& v) -> const std::vector<std::string>& {
+                        static const std::vector<std::string> empty;
+                        if (v.materialized) return v.key.keywords;
+                        return v.deferred ? v.deferred->keyword_names : empty;
+                    };
+                    auto variant_allowed = [&](const std::vector<std::string>& kws) {
+                        auto check = [&](const std::vector<render::CgProgram>& list) {
+                            for (const render::CgProgram& p : list) {
+                                if (p.pass != int(pi) || p.shader != sd->name) continue;
+                                if (p.allowed_keywords.empty()) return true;
+                                bool ok = true;
+                                for (const std::string& k : kws)
+                                    if (std::find(p.allowed_keywords.begin(), p.allowed_keywords.end(), k) ==
+                                        p.allowed_keywords.end()) {
+                                        ok = false;
+                                        break;
+                                    }
+                                if (ok) return true;
+                            }
+                            return false;
+                        };
+                        return check(render::game_cg_programs()) || check(render::builtin_cg_programs());
+                    };
                     auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg) {
                         if (!cg) return;
                         had_cg = true;
@@ -242,21 +267,26 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                         }
                         add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
                     };
+                    std::vector<const render::ProgramVariant*> active_vs, active_ps;
                     for (const render::ProgramVariant& vs : pass.vs.variants) {
+                        if (!variant_allowed(variant_kws(vs))) continue;
                         render::ensure_variant_ready(vs);
+                        active_vs.push_back(&vs);
                         emit_variant(vs, vs.cg);
                     }
                     for (const render::ProgramVariant& ps : pass.ps.variants) {
+                        if (!variant_allowed(variant_kws(ps))) continue;
                         render::ensure_variant_ready(ps);
+                        active_ps.push_back(&ps);
                         emit_variant(ps, ps.cg);
                     }
-                    for (const render::ProgramVariant& vs : pass.vs.variants) {
-                        for (const render::ProgramVariant& ps : pass.ps.variants) {
+                    for (const render::ProgramVariant* vs : active_vs) {
+                        for (const render::ProgramVariant* ps : active_ps) {
                             const render::CgProgram* pair_cg = render::pick_cg_pair_program(
-                                vs.cg, ps.cg, vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
+                                vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
                             if (!pair_cg) continue;
-                            if (pair_cg != vs.cg) emit_variant(vs, pair_cg);
-                            if (pair_cg != ps.cg) emit_variant(ps, pair_cg);
+                            if (pair_cg != vs->cg) emit_variant(*vs, pair_cg);
+                            if (pair_cg != ps->cg) emit_variant(*ps, pair_cg);
                         }
                     }
                 }

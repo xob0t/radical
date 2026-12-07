@@ -231,12 +231,33 @@ int main() {
             expect(src->find('\r') == std::string::npos, b.shader + ": LF only");
         }
     }
-    for (const char* want : {"Hidden/BlitCopy", "Hidden/Internal-Colored", "Sprites/Default", "UI/Default",
+    for (const char* want : {"Hidden/BlitCopy", "Hidden/Internal-Colored", "Hidden/PostProcessing/Uber",
+                             "Sprites/Default", "UI/Default",
                              "TextMeshPro/Distance Field", "TextMeshPro/Mobile/Distance Field",
                              "TextMeshPro/Distance Field SSD", "TextMeshPro/Mobile/Distance Field SSD",
                              "Legacy Shaders/Particles/Alpha Blended", "Legacy Shaders/Particles/Additive",
                              "Particles/Alpha Blended", "Particles/Additive"})
         expect(names.count(std::string(want) + "\t0") == 1, std::string("built in: ") + want);
+
+    // Hidden/PostProcessing/Uber restricts allowed_keywords to lightweight Vita variants (VIGNETTE, FINALPASS).
+    {
+        const CgProgram* u0 = find_cg_program("Hidden/PostProcessing/Uber", 0, {});
+        const CgProgram* uv = find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE"});
+        const CgProgram* uf = find_cg_program("Hidden/PostProcessing/Uber", 0, {"FINALPASS"});
+        const CgProgram* uvf = find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE", "FINALPASS"});
+        expect(u0 && uv == u0 && uf == u0 && uvf == u0,
+               "Hidden/PostProcessing/Uber matches passthrough, VIGNETTE, and FINALPASS");
+        expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"BLOOM"}),
+               "Hidden/PostProcessing/Uber rejects BLOOM");
+        expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE", "BLOOM"}),
+               "Hidden/PostProcessing/Uber rejects VIGNETTE + BLOOM");
+        expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"COLOR_GRADING_HDR_2D"}),
+               "Hidden/PostProcessing/Uber rejects COLOR_GRADING_HDR_2D");
+        expect(find_cg_pair_program("Hidden/PostProcessing/Uber", 0, {}, {"VIGNETTE"}) == u0,
+               "Uber pair {} + {VIGNETTE} matches");
+        expect(!find_cg_pair_program("Hidden/PostProcessing/Uber", 0, {}, {"VIGNETTE", "BLOOM"}),
+               "Uber pair {} + {VIGNETTE, BLOOM} rejected");
+    }
     for (const char* game_shader : {"Unlit/NormalShader", "Unlit/ColorTransformShader", "Unlit/CRTShader"})
         expect(names.count(std::string(game_shader) + "\t0") == 0, std::string("not built in: ") + game_shader);
 
