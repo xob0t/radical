@@ -333,7 +333,8 @@ std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {
 std::atomic<size_t> g_component_attach_hook_count{0};
 
 bool is_activity_observed_component(const Component* c) {
-    return c && (c->class_id == ClassID::SpriteRenderer || c->class_id == ClassID::Animator);
+    return c && (c->class_id == ClassID::SpriteRenderer || c->class_id == ClassID::Animator ||
+                 c->class_id == ClassID::Canvas);
 }
 
 void notify_activity_changed(GameObject* go) {

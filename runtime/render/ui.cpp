@@ -2,6 +2,7 @@
 #include "render/ui.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -195,10 +196,33 @@ void invoke_canvas_static_event(int slot, const char* method_name, const char* f
     icalls::set_phase(prev_phase);
 }
 
+std::atomic<uint64_t> g_canvas_enable_seq{0};
+
 bool live_active_canvas(Canvas* c) {
     return c && !c->is_destroyed() && !c->persistent_asset && c->enabled && c->game_object &&
            !c->game_object->is_destroyed() && !c->game_object->persistent_asset &&
            player::active_in_hierarchy(c->game_object);
+}
+
+void on_canvas_activity_changed(GameObject* go) {
+    if (!go) return;
+    for (Component* c : go->components) {
+        if (c && c->class_id == ClassID::Canvas) sync_canvas_enable_order(static_cast<Canvas*>(c));
+    }
+}
+
+void on_canvas_attached_or_unlinked(Component* c) {
+    if (!c || c->class_id != ClassID::Canvas) return;
+    sync_canvas_enable_order(static_cast<Canvas*>(c));
+}
+
+void ensure_canvas_hooks() {
+    static const bool installed = []() {
+        add_game_object_activity_hook(on_canvas_activity_changed);
+        add_component_attach_hook(on_canvas_attached_or_unlinked);
+        return true;
+    }();
+    (void)installed;
 }
 
 // True when a Canvas acts as an Overlay canvas (renderMode == Overlay, or Camera mode with null camera).
@@ -1208,8 +1232,28 @@ const bool g_ui_registered =
 
 // --- Canvas --------------------------------------------------------------------------------
 
+Canvas::Canvas() : Behaviour(ClassID::Canvas, DeferRegister{}) {
+    ensure_canvas_hooks();
+    register_object();
+}
+
+void reset_canvas_enable_order(Canvas* c) {
+    if (c) c->enable_order = 0;
+}
+
+void sync_canvas_enable_order(Canvas* c) {
+    if (!c) return;
+    if (live_active_canvas(c)) {
+        if (c->enable_order == 0)
+            c->enable_order = g_canvas_enable_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    } else {
+        c->enable_order = 0;
+    }
+}
+
 void Canvas::on_retire() {
     world_camera = nullptr;
+    enable_order = 0;
     Behaviour::on_retire();  // unlinks from game_object->components
 }
 
@@ -1605,25 +1649,33 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
     flush_canvas_batch(batch, canvas_to_world);
 }
 
-void render_overlay_canvases() {
+std::vector<Canvas*> sorted_overlay_canvases() {
     const auto all = cached_canvases();
-    if (all->empty()) return;
-
     std::vector<Canvas*> overlays;
+    if (all->empty()) return overlays;
+
     for (Canvas* c : *all) {
+        sync_canvas_enable_order(c);
         if (!live_active_canvas(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;
         overlays.push_back(c);
     }
-    if (overlays.empty()) return;
+    if (overlays.empty()) return overlays;
 
     std::stable_sort(overlays.begin(), overlays.end(), [](const Canvas* a, const Canvas* b) {
         int32_t oa = a->effective_sorting_order();
         int32_t ob = b->effective_sorting_order();
         if (oa != ob) return oa < ob;
+        if (a->enable_order != b->enable_order) return a->enable_order < b->enable_order;
         return a->creation < b->creation;
     });
+    return overlays;
+}
+
+void render_overlay_canvases() {
+    std::vector<Canvas*> overlays = sorted_overlay_canvases();
+    if (overlays.empty()) return;
 
     gfx::Device* dev = device();
     if (!dev) return;
