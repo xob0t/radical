@@ -634,6 +634,16 @@ void Preloader::set_test_delay_ms(int ms) {
     test_delay_ms_ = ms;
 }
 
+void Preloader::set_test_read_hook(void (*hook)(int page)) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_read_hook_ = hook;
+}
+
+int Preloader::test_claimed() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return claimed_;
+}
+
 void Preloader::set_test_publish_hook(void (*hook)(bool before)) {
     std::lock_guard<std::mutex> lk(mu_);
     test_publish_hook_ = hook;
@@ -676,9 +686,11 @@ void Preloader::run() {
         c_.peak_held = std::max(c_.peak_held, c_.held);
         c_.peak_with_main = std::max(c_.peak_with_main, add_sat(c_.held, main_held_));
         const int delay = test_delay_ms_;
+        void (*read_hook)(int) = test_read_hook_;
         void (*hook)(bool) = test_publish_hook_;
         lk.unlock();
 
+        if (read_hook) read_hook(page);
         if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         std::string why;
         bool ok = false;

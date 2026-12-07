@@ -261,7 +261,44 @@ int main() {
         c.main.duration = 2;
         c.main.start_lifetime = MinMaxCurve(1.0f);
         play(ps);
-        expect(ps->particle_count() >= 9 && ps->particle_count() <= 11, "prewarm fills a looping system at Play");
+        expect(ps->particle_count() == 0, "prewarm defers until first update");
+        update(1.0f / 60.0f, 1.0f / 60.0f, 1.0f / 30.0f);
+        expect(ps->particle_count() >= 9 && ps->particle_count() <= 11, "prewarm fills a looping system on first update");
+        stop(ps, 0);
+    }
+    {
+        // Pooled world-space prewarmed system: SetActive(true) runs Play On Awake at the old position,
+        // then the pool moves transform.position before the first update(). Prewarm must happen at the new position.
+        ParticleSystem* ps = make_system("prewarm-pooled-world");
+        SystemConfig& c = ps->edit();
+        c.emission.rate_over_time = MinMaxCurve(20.0f);
+        c.main.prewarm = true;
+        c.main.looping = true;
+        c.main.play_on_awake = true;
+        c.main.duration = 1.0f;
+        c.main.start_lifetime = MinMaxCurve(0.5f);
+        c.main.start_speed = MinMaxCurve(0.0f);
+        c.main.simulation_space = 1;  // World
+        c.shape.enabled = false;
+        GameObject* go = ps->game_object;
+        Transform* tr = go->transform();
+        tr->local_position = {0, 0, 0};
+        go->set_active_self(false);
+        reconcile(ps);
+        // Simulate ObjectPool.SpawnFromPool: activate first (triggers play_on_awake), then move.
+        go->set_active_self(true);
+        reconcile(ps);
+        expect(ps->particle_count() == 0, "pooled prewarm: no particles emitted before move/update");
+        tr->local_position = {100.0f, 200.0f, 0.0f};
+        update(1.0f / 60.0f, 1.0f / 60.0f, 1.0f / 30.0f);
+        bool all_at_new_pos = !ps->particles.empty();
+        for (const Particle& p : ps->particles) {
+            if (std::fabs(p.position.x - 100.0f) > 1e-3f || std::fabs(p.position.y - 200.0f) > 1e-3f)
+                all_at_new_pos = false;
+        }
+        expect(all_at_new_pos && ps->particle_count() >= 9 && ps->particle_count() <= 11,
+               "pooled prewarm: world-space particles prewarm at moved position (100, 200), not old (0, 0)");
+        stop(ps, 0);
     }
     {
         ParticleSystem* ps = make_system("time");

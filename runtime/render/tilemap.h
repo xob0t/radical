@@ -14,7 +14,6 @@
 #pragma once
 
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 #include "core/object.h"
@@ -81,8 +80,95 @@ public:
     };
     static constexpr uint32_t kNone = 0xffffffffu;
 
+    // Flat open-addressed cell key -> tiles index table (linear probing, backward-shift erase).
+    // Uses kNone as the empty-slot sentinel so a whole tilemap's index is one contiguous allocation.
+    struct CellIndex {
+        struct Slot {
+            uint64_t key = 0;
+            uint32_t value = kNone;
+        };
+        std::vector<Slot> slots;
+        size_t used = 0;
+
+        static size_t hash(uint64_t k) {
+            k ^= k >> 33;
+            k *= 0xff51afd7ed558ccdull;
+            k ^= k >> 33;
+            k *= 0xc4ceb9fe1a85ec53ull;
+            k ^= k >> 33;
+            return size_t(k);
+        }
+        size_t mask() const { return slots.size() - 1; }
+        bool empty() const { return used == 0; }
+        size_t size() const { return used; }
+        void clear() {
+            slots.clear();
+            used = 0;
+        }
+        void rehash(size_t cap) {
+            std::vector<Slot> grown(cap);
+            std::vector<Slot> old;
+            old.swap(slots);
+            slots.swap(grown);
+            const size_t m = mask();
+            for (const Slot& s : old) {
+                if (s.value == kNone) continue;
+                size_t i = hash(s.key) & m;
+                while (slots[i].value != kNone) i = (i + 1) & m;
+                slots[i] = s;
+            }
+        }
+        void reserve(size_t count) {
+            if (count == 0) return;
+            const size_t need = (count * 10 + 6) / 7;  // load factor <= 0.7
+            size_t cap = 16;
+            while (cap < need) cap <<= 1;
+            if (cap > slots.size()) rehash(cap);
+        }
+        uint32_t find(uint64_t k) const {
+            if (slots.empty()) return kNone;
+            const size_t m = mask();
+            for (size_t i = hash(k) & m; slots[i].value != kNone; i = (i + 1) & m) {
+                if (slots[i].key == k) return slots[i].value;
+            }
+            return kNone;
+        }
+        void insert_or_assign(uint64_t k, uint32_t v) {
+            if (slots.empty() || (used + 1) * 10 > slots.size() * 7)
+                rehash(slots.empty() ? 16 : slots.size() * 2);
+            const size_t m = mask();
+            size_t i = hash(k) & m;
+            while (slots[i].value != kNone) {
+                if (slots[i].key == k) {
+                    slots[i].value = v;
+                    return;
+                }
+                i = (i + 1) & m;
+            }
+            slots[i] = Slot{k, v};
+            used++;
+        }
+        bool erase(uint64_t k) {
+            if (slots.empty()) return false;
+            const size_t m = mask();
+            size_t i = hash(k) & m;
+            while (slots[i].value != kNone && slots[i].key != k) i = (i + 1) & m;
+            if (slots[i].value == kNone) return false;
+            for (size_t j = (i + 1) & m; slots[j].value != kNone; j = (j + 1) & m) {
+                const size_t home = hash(slots[j].key) & m;
+                if (((j - home) & m) >= ((j - i) & m)) {
+                    slots[i] = slots[j];
+                    i = j;
+                }
+            }
+            slots[i] = Slot{};
+            used--;
+            return true;
+        }
+    };
+
     std::vector<Tile> tiles;
-    std::unordered_map<uint64_t, uint32_t> index;  // cell key -> tiles index
+    CellIndex index;  // cell key -> tiles index
     std::vector<Sprite*> sprites;
     std::vector<Matrix4> matrices;
     std::vector<Color> colors;

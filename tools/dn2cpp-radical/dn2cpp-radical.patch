@@ -1,3 +1,27 @@
+diff --git a/gates/fixtures/console-handles.cpp b/gates/fixtures/console-handles.cpp
+index f7fa1a5..a6a4ab6 100644
+--- a/gates/fixtures/console-handles.cpp
++++ b/gates/fixtures/console-handles.cpp
+@@ -13,6 +13,7 @@ const std::size_t dn2cpp_metadata_block_count = 0;
+ // This native probe supplies the empty generated-image tables required by the runtime.
+ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
+diff --git a/gates/fixtures/reflection-metadata-codec.cpp b/gates/fixtures/reflection-metadata-codec.cpp
+index 35b63f6..e40b0c8 100644
+--- a/gates/fixtures/reflection-metadata-codec.cpp
++++ b/gates/fixtures/reflection-metadata-codec.cpp
+@@ -1165,6 +1165,7 @@ const std::size_t dn2cpp_metadata_block_count = 129;
+ // This native probe supplies the empty generated-image tables required by the runtime.
+ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
 diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
 index 822188c..79cb1d3 100644
 --- a/runtime/CMakeLists.txt
@@ -21,7 +45,7 @@ index 822188c..79cb1d3 100644
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 66149bc..847d3d6 100644
+index 66149bc..2f41f4c 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -35,12 +35,13 @@
@@ -42,7 +66,15 @@ index 66149bc..847d3d6 100644
  #define DN2CPP_GC_STATIC_ROOT __attribute__((section("dn2cpp_roots")))
  #else
  #define DN2CPP_GC_STATIC_ROOT
-@@ -3570,6 +3571,14 @@ void dn2cpp_gc_set_incremental_default(int on);
+@@ -2057,6 +2058,7 @@ struct Dn2CppTypeRegEntry
+ };
+ extern const Dn2CppTypeRegEntry dn2cpp_type_registry[];
+ extern const int32_t dn2cpp_type_registry_count;
++extern const int32_t dn2cpp_type_registry_array_start;
+ struct Dn2CppTypeForwarder
+ {
+     const char* name;
+@@ -3570,6 +3572,14 @@ void dn2cpp_gc_set_incremental_default(int on);
  // dn2cpp_runtime_init. Passing 0 or 1 selects the mode, while any other value
  // clears the override. The platform's force-off policy still applies last.
  void dn2cpp_gc_set_incremental_startup_override(int on);
@@ -57,7 +89,7 @@ index 66149bc..847d3d6 100644
  // Default the collector to Apple self-roots mode (default off): disable Boehm's
  // dynamic-library scanning and register only the runtime image's __DATA as
  // static roots. The Godot hosts call this with 1 before managed init — a
-@@ -4781,10 +4790,16 @@ void* dn2cpp_alloc_atomic(size_t size);
+@@ -4781,10 +4791,16 @@ void* dn2cpp_alloc_atomic(size_t size);
  void* dn2cpp_alloc_pinned(size_t size);
  void dn2cpp_free_pinned(void* p);
  
@@ -78,7 +110,7 @@ index 66149bc..847d3d6 100644
  //
  // Barrier every managed-reference store rather than reasoning about the
  // target's colour: a just-allocated object is not reliably white, since mark
-@@ -4797,19 +4812,19 @@ void dn2cpp_gc_write_barrier_if_heap(void* address);
+@@ -4797,19 +4813,19 @@ void dn2cpp_gc_write_barrier_if_heap(void* address);
  template <typename T>
  inline void dn2cpp_gc_store_ref(T** slot, T* value)
  {
@@ -101,7 +133,7 @@ index 66149bc..847d3d6 100644
  }
  
  // Reference-bearing bulk moves must use this rather than raw memmove.
-@@ -5438,6 +5453,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
+@@ -5438,6 +5454,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
  // value (0..29) from a two-level BMP table generated from the real .NET
  // data (dn2cpp_unicode_category.cpp); exact for every BMP code point.
  int32_t dn2cpp_char_unicode_category(char16_t c);
@@ -110,7 +142,7 @@ index 66149bc..847d3d6 100644
  
  // Common System.String members (ordinal). UTF-16 code-unit based; the
  // ignore-case comparisons use the exact BMP ordinal fold, and ToUpper/
-@@ -5501,6 +5518,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
+@@ -5501,6 +5519,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
  int32_t dn2cpp_str_lastindexofany(Dn2CppString* s, const char16_t* set, int32_t setLen,
                                    int32_t start, int32_t count);
  Dn2CppString* dn2cpp_str_to_case(Dn2CppString* s, int32_t toUpper);
@@ -118,7 +150,7 @@ index 66149bc..847d3d6 100644
  Dn2CppString* dn2cpp_str_replace_char(Dn2CppString* s, char16_t oldc, char16_t newc);
  Dn2CppString* dn2cpp_str_replace_str(Dn2CppString* s, Dn2CppString* oldValue, Dn2CppString* newValue);
  // Replace(string, string, StringComparison): Ordinal (4) / OrdinalIgnoreCase
-@@ -6230,17 +6248,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
+@@ -6230,17 +6249,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
          dn2cpp_throw_argument_null_param("callBack");
      auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
          dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
@@ -139,7 +171,7 @@ index 66149bc..847d3d6 100644
      return dn2cpp_threadpool_queue(del, nullptr);
  }
  // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
-@@ -7346,6 +7364,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7346,6 +7365,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -155,7 +187,7 @@ index 66149bc..847d3d6 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7354,14 +7381,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7354,14 +7382,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -176,7 +208,7 @@ index 66149bc..847d3d6 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -7771,7 +7804,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -7771,7 +7805,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -187,7 +219,7 @@ index 66149bc..847d3d6 100644
      return arr;
  }
  
-@@ -8604,6 +8640,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
+@@ -8604,6 +8641,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
  // setter, as .NET's OS-installed-language answer is.
  const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui();
  void dn2cpp_culture_set_current_ui(const Dn2CppNumberFormatInfo* c);
@@ -1155,7 +1187,7 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 350544e..aad8c8b 100644
+index 350544e..1820f0e 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 @@ -1712,6 +1712,33 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
@@ -1285,65 +1317,89 @@ index 350544e..aad8c8b 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -11950,15 +11989,50 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
+@@ -11950,13 +11989,76 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
  // `new T[,]` of the shape, keeping the identity unique per (elem, rank).
  const Dn2CppTypeInfo* dn2cpp_find_array_ti_rank(const Dn2CppTypeInfo* elem, int32_t rank, bool nonSz)
  {
 -    for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
-+    // Index static array rows once: dn2cpp_array_ti / Type.MakeArrayType call this on hot paths
-+    // where scanning the whole type registry linearly takes milliseconds per frame.
-+    struct ArrayTiKey
++    // Index only the static array tail [dn2cpp_type_registry_array_start, dn2cpp_type_registry_count)
++    // once into a flat open-addressed table: scanning the full registry faults in tens of thousands
++    // of non-array Dn2CppTypeInfo structs across .rdata on the very first il2cpp_array_new call.
++    auto hash_key = [](const Dn2CppTypeInfo* e, int32_t r, bool ns) -> size_t
      {
 -        const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
 -        if ((cand->flags & DN2CPP_TF_ARRAY) != 0 && cand->elementType == elem
 -            && cand->arrayRank == rank
 -            && (rank != 1 || dn2cpp_is_md_array(cand) == nonSz))
--            return cand;
-+        const Dn2CppTypeInfo* elem;
-+        int32_t rank;
-+        bool nonSz;
-+        bool operator==(const ArrayTiKey& o) const { return elem == o.elem && rank == o.rank && nonSz == o.nonSz; }
++        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e)) >> 3;
++        h *= 11400714819323198485ull;
++        return static_cast<size_t>(h ^ (h >> 32)) ^ (static_cast<size_t>(r) * 2654435761u)
++            ^ (ns ? 1u : 0u);
 +    };
-+    struct ArrayTiKeyHash
++    struct ArrayTable
 +    {
-+        size_t operator()(const ArrayTiKey& k) const
-+        {
-+            uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.elem)) >> 3;
-+            h *= 11400714819323198485ull;
-+            return static_cast<size_t>(h ^ (h >> 32)) ^ (static_cast<size_t>(k.rank) * 2654435761u)
-+                ^ (k.nonSz ? 1u : 0u);
-+        }
++        const Dn2CppTypeInfo** slots = nullptr;
++        size_t mask = 0;
 +    };
-+    using ArrayMap = std::unordered_map<ArrayTiKey, const Dn2CppTypeInfo*, ArrayTiKeyHash>;
-+    static std::atomic<const ArrayMap*> s_arrays{nullptr};
-+    const ArrayMap* map = s_arrays.load(std::memory_order_acquire);
-+    if (map == nullptr)
++    static std::atomic<const ArrayTable*> s_arrays{nullptr};
++    const ArrayTable* table = s_arrays.load(std::memory_order_acquire);
++    if (table == nullptr)
 +    {
 +        static std::mutex& mu = dn2cpp_never_destroyed<std::mutex>();
 +        std::lock_guard<std::mutex> lk(mu);
-+        map = s_arrays.load(std::memory_order_acquire);
-+        if (map == nullptr)
++        table = s_arrays.load(std::memory_order_acquire);
++        if (table == nullptr)
 +        {
-+            auto* built = new ArrayMap;
-+            for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
++            auto* built = new ArrayTable;
++            int32_t start = dn2cpp_type_registry_array_start;
++            if (start < 0 || start > dn2cpp_type_registry_count)
++                start = 0;
++            const int32_t span = dn2cpp_type_registry_count - start;
++            if (span > 0)
 +            {
-+                const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
-+                if ((cand->flags & DN2CPP_TF_ARRAY) == 0)
-+                    continue;
-+                const bool candNonSz = (cand->arrayRank == 1) && dn2cpp_is_md_array(cand);
-+                built->emplace(ArrayTiKey{cand->elementType, cand->arrayRank, candNonSz}, cand);
++                size_t cap = 16;
++                const size_t minCap = static_cast<size_t>(span) * 2;
++                while (cap < minCap)
++                    cap <<= 1;
++                built->slots = new const Dn2CppTypeInfo*[cap]();
++                built->mask = cap - 1;
++                for (int32_t k = start; k < dn2cpp_type_registry_count; k++)
++                {
++                    const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
++                    if (cand == nullptr || (cand->flags & DN2CPP_TF_ARRAY) == 0)
++                        continue;
++                    const bool candNonSz = (cand->arrayRank == 1) && dn2cpp_is_md_array(cand);
++                    size_t idx = hash_key(cand->elementType, cand->arrayRank, candNonSz) & built->mask;
++                    while (const Dn2CppTypeInfo* existing = built->slots[idx])
++                    {
++                        const bool exNonSz = (existing->arrayRank == 1) && dn2cpp_is_md_array(existing);
++                        if (existing->elementType == cand->elementType && existing->arrayRank == cand->arrayRank
++                            && exNonSz == candNonSz)
++                            break;
++                        idx = (idx + 1) & built->mask;
++                    }
++                    if (built->slots[idx] == nullptr)
++                        built->slots[idx] = cand;
++                }
 +            }
 +            s_arrays.store(built, std::memory_order_release);
-+            map = built;
++            table = built;
 +        }
++    }
++    if (table->slots == nullptr)
++        return nullptr;
++    const bool wantNonSz = (rank == 1) && nonSz;
++    size_t idx = hash_key(elem, rank, wantNonSz) & table->mask;
++    while (const Dn2CppTypeInfo* cand = table->slots[idx])
++    {
++        if (cand->elementType == elem && cand->arrayRank == rank
++            && (rank != 1 || dn2cpp_is_md_array(cand) == wantNonSz))
+             return cand;
++        idx = (idx + 1) & table->mask;
      }
--    return nullptr;
-+    auto it = map->find(ArrayTiKey{elem, rank, rank == 1 && nonSz});
-+    return it == map->end() ? nullptr : it->second;
+     return nullptr;
  }
- 
- const Dn2CppTypeInfo* dn2cpp_find_array_ti(const Dn2CppTypeInfo* elem)
-@@ -13063,8 +13137,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -13063,8 +13165,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind >= 1 && kind <= 3)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -1353,7 +1409,7 @@ index 350544e..aad8c8b 100644
  }
  
  void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
-@@ -13131,8 +13205,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
+@@ -13131,8 +13233,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
      // Any other value type (struct / IntPtr / decimal / …): exact type, bitwise.
      if (v->type != elem)
          dn2cpp_throw_array_store_mismatch();
@@ -1363,7 +1419,7 @@ index 350544e..aad8c8b 100644
  }
  
  // Box the element of `elem` stored at `src` (`elemSize` bytes) — the
-@@ -13375,7 +13449,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13375,7 +13477,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -1373,7 +1429,7 @@ index 350544e..aad8c8b 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13473,8 +13548,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13473,8 +13576,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              Dn2CppObject* b = dn2cpp_array_box_element(
                  se, sp + static_cast<size_t>(k) * s.stride, static_cast<int32_t>(s.stride), false);
              char* slot = dp + static_cast<size_t>(k) * d.stride;
@@ -1383,7 +1439,7 @@ index 350544e..aad8c8b 100644
          }
          return;
      }
-@@ -13505,6 +13580,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13505,6 +13608,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -1391,7 +1447,7 @@ index 350544e..aad8c8b 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13517,7 +13593,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13517,7 +13621,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  std::memcpy(slot, v + 1, d.stride);
              }
@@ -2843,6 +2899,54 @@ index 26376f9..3435c1a 100644
 +    uint32_t page = (scalar >> 8) - 0x100u;
 +    return s_supplementaryCategoryPages[s_supplementaryCategoryPageIndex[page]][scalar & 0xFFu];
 +}
+diff --git a/samples/native/gcbarrier/gcbarrier.cpp b/samples/native/gcbarrier/gcbarrier.cpp
+index 8c1eab9..73704b7 100644
+--- a/samples/native/gcbarrier/gcbarrier.cpp
++++ b/samples/native/gcbarrier/gcbarrier.cpp
+@@ -47,6 +47,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
+ const std::size_t dn2cpp_metadata_block_count = 1;
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
+diff --git a/samples/native/godotanchorchurn/churn.cpp b/samples/native/godotanchorchurn/churn.cpp
+index b9e6958..e518fb5 100644
+--- a/samples/native/godotanchorchurn/churn.cpp
++++ b/samples/native/godotanchorchurn/churn.cpp
+@@ -56,6 +56,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
+ const std::size_t dn2cpp_metadata_block_count = 1;
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
+diff --git a/samples/native/godotshutdown/shutdown.cpp b/samples/native/godotshutdown/shutdown.cpp
+index 075ccaf..df08d70 100644
+--- a/samples/native/godotshutdown/shutdown.cpp
++++ b/samples/native/godotshutdown/shutdown.cpp
+@@ -18,6 +18,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
+ const std::size_t dn2cpp_metadata_block_count = 1;
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
+diff --git a/samples/native/stringguards/stringguards.cpp b/samples/native/stringguards/stringguards.cpp
+index d0257ed..1c0b68c 100644
+--- a/samples/native/stringguards/stringguards.cpp
++++ b/samples/native/stringguards/stringguards.cpp
+@@ -16,6 +16,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
+ const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
+ const std::size_t dn2cpp_metadata_block_count = 1;
+ const int32_t dn2cpp_type_registry_count = 0;
++const int32_t dn2cpp_type_registry_array_start = 0;
+ const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
+ const int32_t dn2cpp_type_bind_count = 0;
+ const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 index cda334f..7b440d7 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
@@ -3280,7 +3384,7 @@ index eaf2f71..f67e741 100644
                      // SetValue that runs the getter to initialize the type reports it.
                      if (uninitialized is not null)
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 2aab79c..8626b9b 100644
+index 2aab79c..772a81f 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
 @@ -3564,6 +3564,30 @@ internal sealed partial class CppEmitter
@@ -3348,7 +3452,27 @@ index 2aab79c..8626b9b 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -7612,10 +7636,11 @@ internal sealed partial class CppEmitter
+@@ -6437,7 +6461,10 @@ internal sealed partial class CppEmitter
+             Add(Compilation.GenericDefinitionName(defName), "&" + sym, _c.OpenGenericDefHandleByName(defName)?.Module.AssemblyName);
+         // Per-element array type names: Type.GetType("System.Int32[]") etc.
+         // resolve to the emitted ti_arr_ handle. Populated by EmitArrayTypeInfos (run by
+-        // EmitTypeInfos, which precedes this method).
++        // EmitTypeInfos, which precedes this method). Recorded as a contiguous tail slice
++        // starting at dn2cpp_type_registry_array_start so dn2cpp_find_array_ti_rank never
++        // has to fault in non-array Dn2CppTypeInfo pages across the entire registry.
++        int arrayStart = rows.Count;
+         foreach (var (name, handle) in _arrayTypeSyms)
+             Add(name, handle);
+         var forwarders = BuildTypeForwarders(caseRanks,
+@@ -6467,6 +6494,7 @@ internal sealed partial class CppEmitter
+         }
+         sb.AppendLine(" };");
+         sb.AppendLine($"const int32_t dn2cpp_type_registry_count = {rows.Count};");
++        sb.AppendLine($"const int32_t dn2cpp_type_registry_array_start = {arrayStart};");
+         sb.AppendLine();
+     }
+ 
+@@ -7612,10 +7640,11 @@ internal sealed partial class CppEmitter
              sb.AppendLine("    intptr_t ip = (intptr_t)p;");
              sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
              sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
@@ -3362,7 +3486,7 @@ index 2aab79c..8626b9b 100644
              sb.AppendLine("    return (Dn2CppObject*)dg;");
              sb.AppendLine("}");
          }
-@@ -8224,12 +8249,10 @@ internal sealed partial class CppEmitter
+@@ -8224,12 +8253,10 @@ internal sealed partial class CppEmitter
              // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
              o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
              o.Data.AppendLine("{");
@@ -3377,7 +3501,7 @@ index 2aab79c..8626b9b 100644
              o.Data.AppendLine("}");
          }
          o.Header.AppendLine();
-@@ -9117,6 +9140,8 @@ internal sealed partial class CppEmitter
+@@ -9117,6 +9144,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.
@@ -3386,7 +3510,7 @@ index 2aab79c..8626b9b 100644
          if (taskCache)
          {
              switch (ct)
-@@ -10157,6 +10182,11 @@ internal sealed class CppOutput
+@@ -10157,6 +10186,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  
@@ -4297,3 +4421,160 @@ index ff096f1..20518ac 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+diff --git a/third_party/bdwgc-upstream/alloc.c b/third_party/bdwgc-upstream/alloc.c
+index 9627c79..61cb889 100644
+--- a/third_party/bdwgc-upstream/alloc.c
++++ b/third_party/bdwgc-upstream/alloc.c
+@@ -268,7 +268,7 @@ GC_API GC_stop_func GC_CALL GC_get_stop_func(void)
+     if ((*GC_default_stop_func)())
+       return(1);
+ 
+-    if ((count++ & 3) != 0) return(0);
++    if (GC_time_limit > 4 && (count++ & 3) != 0) return(0);
+     GET_TIME(current_time);
+     time_diff = MS_TIME_DIFF(current_time,GC_start_time);
+     nsec_diff = NS_FRAC_TIME_DIFF(current_time, GC_start_time);
+diff --git a/third_party/bdwgc-upstream/mark.c b/third_party/bdwgc-upstream/mark.c
+index 50e6cfd..56693d6 100644
+--- a/third_party/bdwgc-upstream/mark.c
++++ b/third_party/bdwgc-upstream/mark.c
+@@ -1878,27 +1878,123 @@ STATIC struct hblk * GC_push_next_marked(struct hblk *h)
+ }
+ 
+ #ifndef GC_DISABLE_INCREMENTAL
++# if !defined(CHECKSUMS) && (LOG_PHT_ENTRIES >= LOG_BOTTOM_SZ) \
++     && (BOTTOM_SZ >= CPP_WORDSZ)
++#   define RADICAL_GC_NEXT_DIRTY_BLOCK 1
++    /* Fast bitmap scan over GC_grungy_pages for MANUAL_VDB: instead of      */
++    /* walking every hblkhdr in the heap (O(heap_pages)), scan the dirty-bit */
++    /* words for each active bottom_index (O(heap_pages/wordsz + dirty)).    */
++    STATIC struct hblk * GC_next_dirty_block(struct hblk *h, hdr **hhdr_out)
++    {
++      bottom_index *bi;
++      word j;
++
++      GC_ASSERT(I_HOLD_LOCK());
++      if (NULL == h) {
++        bi = GC_all_bottom_indices;
++        j = 0;
++      } else {
++        GET_BI(h, bi);
++        if (bi == GC_all_nils) {
++          word hi = (word)h >> (LOG_BOTTOM_SZ + LOG_HBLKSIZE);
++
++          bi = GC_all_bottom_indices;
++          while (bi != 0 && bi -> key < hi) bi = bi -> asc_link;
++          j = 0;
++        } else {
++          j = ((word)h >> LOG_HBLKSIZE) & (BOTTOM_SZ - 1);
++        }
++      }
++
++      while (bi != 0) {
++        word base_idx = (bi -> key << LOG_BOTTOM_SZ) & (PHT_ENTRIES - 1);
++        word word_off = divWORDSZ(base_idx);
++        word wi = divWORDSZ(j);
++        word bit_skip = modWORDSZ(j);
++
++        for (; wi < (BOTTOM_SZ >> LOGWL); wi++) {
++          word w = GC_grungy_pages[word_off + wi];
++
++          if (bit_skip != 0) {
++            w &= (~(word)0) << bit_skip;
++            bit_skip = 0;
++          }
++          while (w != 0) {
++            unsigned bit;
++            word page_j;
++            hdr *hhdr;
++            struct hblk *p;
++
++#           if defined(__GNUC__) || defined(__clang__)
++              bit = (sizeof(word) > sizeof(unsigned))
++                      ? (unsigned)__builtin_ctzll((unsigned long long)w)
++                      : (unsigned)__builtin_ctz((unsigned)w);
++#           else
++              {
++                word tmp = w & (0 - w);
++                bit = 0;
++                while ((tmp >>= 1) != 0) bit++;
++              }
++#           endif
++            w &= w - 1;
++            page_j = (wi << LOGWL) + bit;
++            hhdr = bi -> index[page_j];
++            if (NULL == hhdr) continue;
++            p = (struct hblk *)(((bi -> key << LOG_BOTTOM_SZ) + page_j)
++                                << LOG_HBLKSIZE);
++            if (IS_FORWARDING_ADDR_OR_NIL(hhdr)) {
++              while (IS_FORWARDING_ADDR_OR_NIL(hhdr)) {
++                if (NULL == hhdr) break;
++                p -= (word)hhdr;
++                hhdr = HDR(p);
++              }
++              if (NULL == hhdr || HBLK_IS_FREE(hhdr)) continue;
++              if ((word)p < (word)h) continue;
++            } else if (HBLK_IS_FREE(hhdr)) {
++              continue;
++            }
++            *hhdr_out = hhdr;
++            return p;
++          }
++        }
++        bi = bi -> asc_link;
++        j = 0;
++      }
++      return NULL;
++    }
++# endif
++
+   /* Identical to above, but mark only from dirty pages.        */
+   STATIC struct hblk * GC_push_next_marked_dirty(struct hblk *h)
+   {
+-    hdr * hhdr = HDR(h);
++    hdr * hhdr;
+ 
+     if (!GC_incremental) ABORT("Dirty bits not set up");
+-    for (;;) {
+-        if (EXPECT(IS_FORWARDING_ADDR_OR_NIL(hhdr)
+-                   || HBLK_IS_FREE(hhdr), FALSE)) {
+-          h = GC_next_block(h, FALSE);
+-          if (NULL == h) return NULL;
+-          hhdr = GC_find_header((ptr_t)h);
+-        } else {
+-#         ifdef LINT2
+-            if (NULL == h) ABORT("Bad HDR() definition");
+-#         endif
+-        }
+-        if (GC_block_was_dirty(h, hhdr))
+-          break;
+-        h += OBJ_SZ_TO_BLOCKS(hhdr -> hb_sz);
+-        hhdr = HDR(h);
++#   if !defined(CHECKSUMS) && (LOG_PHT_ENTRIES >= LOG_BOTTOM_SZ) \
++       && (BOTTOM_SZ >= CPP_WORDSZ)
++      if (EXPECT(GC_manual_vdb, TRUE)) {
++        h = GC_next_dirty_block(h, &hhdr);
++        if (NULL == h) return NULL;
++      } else
++#   endif
++    {
++      hhdr = HDR(h);
++      for (;;) {
++          if (EXPECT(IS_FORWARDING_ADDR_OR_NIL(hhdr)
++                     || HBLK_IS_FREE(hhdr), FALSE)) {
++            h = GC_next_block(h, FALSE);
++            if (NULL == h) return NULL;
++            hhdr = GC_find_header((ptr_t)h);
++          } else {
++#           ifdef LINT2
++              if (NULL == h) ABORT("Bad HDR() definition");
++#           endif
++          }
++          if (GC_block_was_dirty(h, hhdr))
++            break;
++          h += OBJ_SZ_TO_BLOCKS(hhdr -> hb_sz);
++          hhdr = HDR(h);
++      }
+     }
+ #   ifdef ENABLE_DISCLAIM
+       if ((hhdr -> hb_flags & MARK_UNCONDITIONALLY) != 0) {

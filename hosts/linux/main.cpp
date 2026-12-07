@@ -1,0 +1,349 @@
+// Native Linux x86-64 host for Radical (OS glue over hosts/common/host_common.cpp; see docs/linux.md).
+#include <dlfcn.h>
+#include <dirent.h>
+#include <execinfo.h>
+#include <limits.h>
+#include <link.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "common/host_common.h"
+#include "core/log.h"
+#include "player/timing.h"
+#include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+
+using namespace radical;
+
+namespace {
+
+bool linux_exists(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0;
+}
+
+bool linux_is_dir(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// Resolves `p` against the current working directory without requiring the target to exist yet.
+bool linux_full_path(const std::string& p, std::string& out, std::string& err) {
+    if (p.empty()) {
+        err = "empty path";
+        return false;
+    }
+    std::string combined;
+    if (p[0] == '/') {
+        combined = p;
+    } else {
+        char cwd[PATH_MAX];
+        if (!::getcwd(cwd, sizeof cwd)) {
+            err = std::strerror(errno);
+            return false;
+        }
+        combined = std::string(cwd) + "/" + p;
+    }
+    // Lexically normalize '.' and '..' components so non-existent output paths work cleanly.
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < combined.size()) {
+        while (i < combined.size() && combined[i] == '/') i++;
+        size_t j = i;
+        while (j < combined.size() && combined[j] != '/') j++;
+        if (j > i) {
+            std::string seg = combined.substr(i, j - i);
+            if (seg == ".") {
+                // skip
+            } else if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(std::move(seg));
+            }
+        }
+        i = j;
+    }
+    std::string res = "/";
+    for (size_t k = 0; k < parts.size(); k++) {
+        if (k > 0) res += '/';
+        res += parts[k];
+    }
+    out = std::move(res);
+    return true;
+}
+
+void linux_make_dirs(const std::string& p) {
+    for (size_t i = 1; i <= p.size(); i++) {
+        if (i == p.size() || p[i] == '/') ::mkdir(p.substr(0, i).c_str(), 0755);
+    }
+}
+
+bool linux_chdir_to(const std::string& path, std::string& err) {
+    if (::chdir(path.c_str()) == 0) return true;
+    err = std::strerror(errno);
+    return false;
+}
+
+std::FILE* linux_fopen_rb(const std::string& path) { return std::fopen(path.c_str(), "rb"); }
+std::FILE* linux_fopen_wb(const std::string& path) { return std::fopen(path.c_str(), "wb"); }
+
+bool linux_remove_file_if_exists(const std::string& path, std::string& err) {
+    if (::unlink(path.c_str()) == 0 || errno == ENOENT) return true;
+    err = std::strerror(errno);
+    return false;
+}
+
+host::Platform make_platform();
+
+std::string linux_sha256_file(const std::string& path) { return host::sha256_file_software(path, make_platform()); }
+
+std::string linux_exe_dir() {
+    char buf[PATH_MAX];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return ".";
+    buf[n] = '\0';
+    const std::string s(buf);
+    const size_t slash = s.find_last_of('/');
+    return slash == std::string::npos ? "." : s.substr(0, slash);
+}
+
+bool linux_get_env(const char* name, std::string& out) {
+    const char* v = std::getenv(name);
+    if (!v) return false;
+    out = v;
+    return true;
+}
+
+bool linux_set_env(const char* name, const std::string& value, std::string& err) {
+    if (::setenv(name, value.c_str(), 1) == 0) return true;
+    err = std::strerror(errno);
+    return false;
+}
+
+bool linux_find_data_dir(const std::string& game_dir, std::string& data_dir, std::string& exe_path) {
+    DIR* d = ::opendir(game_dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (struct dirent* ent = ::readdir(d)) {
+        const std::string name = ent->d_name;
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, "_Data") == 0 && linux_is_dir(game_dir + "/" + name)) {
+            data_dir = game_dir + "/" + name;
+            exe_path = game_dir + "/" + name.substr(0, name.size() - 5);
+            found = true;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+std::vector<std::string> linux_list_plugins(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return out;
+    while (struct dirent* ent = ::readdir(d)) {
+        const std::string name = ent->d_name;
+        if (name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0 && !linux_is_dir(dir + "/" + name)) {
+            out.push_back(name);
+        }
+    }
+    ::closedir(d);
+    return out;
+}
+
+std::string linux_to_unity_path(std::string path) { return path; }
+
+// --- GameAssembly and plugins -----------------------------------------------------------------
+
+void* g_game_assembly = nullptr;
+std::string g_plugins_dir;
+std::mutex g_plugin_paths_mutex;
+std::deque<std::string> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
+std::vector<uint8_t> g_alt_stack;
+std::atomic<bool> g_in_crash{false};
+
+void* resolve_export(const char* name, void*) { return ::dlsym(g_game_assembly, name); }
+
+void linux_set_plugins_dir(const std::string& dir) { g_plugins_dir = dir; }
+
+const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
+    if (!name || !*name) return name;
+    const std::string n = name;
+    if (n.find('/') == std::string::npos && n.find('\\') == std::string::npos) {
+        for (const std::string& candidate : {g_plugins_dir + "/" + n, g_plugins_dir + "/" + n + ".so",
+                                             g_plugins_dir + "/lib" + n + ".so"}) {
+            if (linux_exists(candidate)) {
+                const char* stored = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(g_plugin_paths_mutex);
+                    for (const std::string& existing : g_plugin_paths) {
+                        if (existing == candidate) {
+                            stored = existing.c_str();
+                            break;
+                        }
+                    }
+                    if (!stored) {
+                        g_plugin_paths.push_back(candidate);
+                        stored = g_plugin_paths.back().c_str();
+                    }
+                }
+                RLOG("plugin", "P/Invoke library '%s' -> %s", n.c_str(), candidate.c_str());
+                return stored;
+            }
+        }
+    }
+    RLOG("plugin", "P/Invoke library '%s' (not in Plugins, left to the system search)", n.c_str());
+    return name;
+}
+
+struct ModuleRange {
+    uintptr_t target = 0;
+    uintptr_t base = 0;
+    uintptr_t size = 0;
+    bool found = false;
+};
+
+int find_module_range_cb(struct dl_phdr_info* info, size_t, void* data) {
+    auto* out = static_cast<ModuleRange*>(data);
+    uintptr_t min_start = UINTPTR_MAX;
+    uintptr_t max_end = 0;
+    bool contains_target = false;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        const uintptr_t seg_start = uintptr_t(info->dlpi_addr) + uintptr_t(ph.p_vaddr);
+        const uintptr_t seg_end = seg_start + uintptr_t(ph.p_memsz);
+        if (seg_start < min_start) min_start = seg_start;
+        if (seg_end > max_end) max_end = seg_end;
+        if (out->target >= seg_start && out->target < seg_end) contains_target = true;
+    }
+    if (contains_target && max_end > min_start) {
+        out->base = min_start;
+        out->size = max_end - min_start;
+        out->found = true;
+        return 1;
+    }
+    return 0;
+}
+
+bool linux_load_game_assembly(const std::string& ga_path) {
+    g_game_assembly = ::dlopen(ga_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!g_game_assembly) {
+        RERROR("host", "dlopen %s failed: %s", ga_path.c_str(), ::dlerror());
+        return false;
+    }
+    if (void* sym = ::dlsym(g_game_assembly, "il2cpp_init")) {
+        ModuleRange range{};
+        range.target = reinterpret_cast<uintptr_t>(sym);
+        ::dl_iterate_phdr(find_module_range_cb, &range);
+        if (range.found) {
+            icalls::set_game_module(range.base, range.size);
+            RLOG("host", "GameAssembly.so at 0x%llx, %llu bytes", (unsigned long long)range.base,
+                 (unsigned long long)range.size);
+        }
+    }
+    RLOG("host", "loaded %s", ga_path.c_str());
+    player::timing::init();
+    return il2cpp::load(resolve_export, nullptr);
+}
+
+void on_crash_signal(int sig) {
+    if (g_in_crash.exchange(true)) ::_exit(3);
+    log_enter_emergency();
+    char phase[256];
+    icalls::current_phase_copy(phase, sizeof phase);
+    RERROR("native", "signal %d [%s]", sig, phase);
+    void* bt[32];
+    const int n = ::backtrace(bt, 32);
+    for (int i = 0; i < n; i++) {
+        Dl_info info{};
+        if (::dladdr(bt[i], &info) && info.dli_fname) {
+            const uintptr_t off = uintptr_t(bt[i]) - uintptr_t(info.dli_fbase);
+            RERROR("native", "    %s+0x%llx (%s)", info.dli_fname, (unsigned long long)off,
+                   info.dli_sname ? info.dli_sname : "?");
+        } else {
+            RERROR("native", "    0x%llx", (unsigned long long)uintptr_t(bt[i]));
+        }
+    }
+    ::_exit(3);
+}
+
+void linux_install_crash_handlers() {
+    // Give crash signals their own alternate stack so stack overflow can still be reported,
+    // and warm up backtrace() once so libgcc_s is already loaded outside signal context.
+    const long sys_stksz = ::sysconf(_SC_SIGSTKSZ);
+    const size_t alt_size = std::max<size_t>(64 * 1024, sys_stksz > 0 ? size_t(sys_stksz) : 0);
+    g_alt_stack.resize(alt_size);
+    stack_t ss{};
+    ss.ss_sp = g_alt_stack.data();
+    ss.ss_size = g_alt_stack.size();
+    ss.ss_flags = 0;
+    ::sigaltstack(&ss, nullptr);
+
+    void* warmup_bt[4];
+    (void)::backtrace(warmup_bt, 4);
+
+    struct sigaction sa {};
+    sa.sa_handler = on_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_ONSTACK;
+    ::sigaction(SIGSEGV, &sa, nullptr);
+    ::sigaction(SIGILL, &sa, nullptr);
+    ::sigaction(SIGBUS, &sa, nullptr);
+    ::sigaction(SIGFPE, &sa, nullptr);
+    ::sigaction(SIGABRT, &sa, nullptr);
+}
+
+[[noreturn]] void linux_fast_exit(int rc) {
+    std::fflush(stdout);
+    ::_exit(rc);
+}
+
+host::Platform make_platform() {
+    host::Platform p;
+    p.path_sep = '/';
+    p.default_game_assembly = "GameAssembly.so";
+    p.full_path = &linux_full_path;
+    p.exists = &linux_exists;
+    p.is_dir = &linux_is_dir;
+    p.make_dirs = &linux_make_dirs;
+    p.chdir_to = &linux_chdir_to;
+    p.fopen_rb = &linux_fopen_rb;
+    p.fopen_wb = &linux_fopen_wb;
+    p.remove_file_if_exists = &linux_remove_file_if_exists;
+    p.sha256_file = &linux_sha256_file;
+    p.exe_dir = &linux_exe_dir;
+    p.get_env = &linux_get_env;
+    p.set_env = &linux_set_env;
+    p.find_data_dir = &linux_find_data_dir;
+    p.list_plugins = &linux_list_plugins;
+    p.to_unity_path = &linux_to_unity_path;
+    p.install_crash_handlers = &linux_install_crash_handlers;
+    p.set_plugins_dir = &linux_set_plugins_dir;
+    p.find_plugin_callback = &find_plugin;
+    p.load_game_assembly = &linux_load_game_assembly;
+    p.fast_exit = &linux_fast_exit;
+    return p;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<std::string> args;
+    args.reserve(argc > 1 ? size_t(argc - 1) : 0);
+    for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
+    return host::run(args, make_platform());
+}

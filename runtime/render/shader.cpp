@@ -717,7 +717,29 @@ void warmup_scene_shaders() {
              grouped.size(), materialized, (platform::now() - t0) * 1000.0, double(peak_cache) / (1024.0 * 1024.0));
 }
 
+void ShaderData::build_property_index() {
+    property_index.clear();
+    property_index.reserve(properties.size());
+    for (uint32_t i = 0; i < uint32_t(properties.size()); i++) {
+        property_index.emplace_back(properties[i].prop, i);
+    }
+    std::stable_sort(property_index.begin(), property_index.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
 const ShaderProperty* ShaderData::property(int32_t prop) const {
+    if (!property_index.empty() && property_index.size() == properties.size()) {
+        size_t lo = 0, hi = property_index.size();
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (property_index[mid].first < prop) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < property_index.size() && property_index[lo].first == prop) {
+            return &properties[property_index[lo].second];
+        }
+        return nullptr;
+    }
     for (const ShaderProperty& p : properties)
         if (p.prop == prop) return &p;
     return nullptr;
@@ -1054,13 +1076,54 @@ const ser::Field kShaderFields[] = {
 };
 const ser::FieldTable kShaderTable = {"Shader", kShaderFields, sizeof kShaderFields / sizeof kShaderFields[0]};
 
-// True when the tree uses Unity 2019.3+/2021+ nested platform segment arrays (offsets is vector<vector<uint32>>).
-bool has_nested_shader_blobs(const TypeTree& tree) {
-    if (tree.nodes.empty()) return false;
-    uint32_t offs = tree.find_child(0, "offsets");
-    if (offs == ser::kNoNode || !tree.nodes[offs].is_vector) return false;
-    uint32_t elem = tree.vector_element(offs);
+bool is_byte_like_node(const TypeTree& tree, uint32_t node) {
+    if (node == ser::kNoNode) return false;
+    const ser::TypeNode& n = tree.nodes[node];
+    if (n.prim == ser::Prim::String || n.prim == ser::Prim::TypelessData) return true;
+    if (!n.is_vector) return false;
+    const uint32_t elem = tree.vector_element(node);
+    if (elem == ser::kNoNode) return false;
+    const ser::Prim ep = tree.nodes[elem].prim;
+    return ep == ser::Prim::UInt8 || ep == ser::Prim::SInt8 || ep == ser::Prim::Char;
+}
+
+bool is_nested_vector_node(const TypeTree& tree, uint32_t node) {
+    if (node == ser::kNoNode || !tree.nodes[node].is_vector) return false;
+    const uint32_t elem = tree.vector_element(node);
     return elem != ser::kNoNode && tree.nodes[elem].is_vector;
+}
+
+// True when the tree matches the compiled FieldTable layout: nested platform segment arrays,
+// byte-like compressedBlob and m_KeywordFlags (if present), and present nested m_PlayerSubPrograms.
+// Drifted layouts (e.g. vector<SInt32> m_KeywordFlags, non-byte compressedBlob, or pre-2021
+// m_SubPrograms without m_PlayerSubPrograms) fall back to the Value walker.
+bool can_use_shader_field_table(const TypeTree& tree) {
+    if (tree.nodes.empty()) return false;
+    if (!is_nested_vector_node(tree, tree.find_child(0, "offsets"))) return false;
+    if (!is_nested_vector_node(tree, tree.find_child(0, "compressedLengths"))) return false;
+    if (!is_nested_vector_node(tree, tree.find_child(0, "decompressedLengths"))) return false;
+    if (!is_byte_like_node(tree, tree.find_child(0, "compressedBlob"))) return false;
+
+    const uint32_t pf = tree.find_child(0, "m_ParsedForm");
+    if (pf == ser::kNoNode) return false;
+    const uint32_t kw_flags = tree.find_child(pf, "m_KeywordFlags");
+    if (kw_flags != ser::kNoNode && !is_byte_like_node(tree, kw_flags)) return false;
+
+    const uint32_t subs = tree.find_child(pf, "m_SubShaders");
+    if (subs == ser::kNoNode || !tree.nodes[subs].is_vector) return false;
+    const uint32_t sub_elem = tree.vector_element(subs);
+    if (sub_elem == ser::kNoNode) return false;
+    const uint32_t passes = tree.find_child(sub_elem, "m_Passes");
+    if (passes == ser::kNoNode || !tree.nodes[passes].is_vector) return false;
+    const uint32_t pass_elem = tree.vector_element(passes);
+    if (pass_elem == ser::kNoNode) return false;
+
+    const uint32_t pv = tree.find_child(pass_elem, "progVertex");
+    const uint32_t pp = tree.find_child(pass_elem, "progFragment");
+    if (pv == ser::kNoNode && pp == ser::kNoNode) return false;
+    if (pv != ser::kNoNode && !is_nested_vector_node(tree, tree.find_child(pv, "m_PlayerSubPrograms"))) return false;
+    if (pp != ser::kNoNode && !is_nested_vector_node(tree, tree.find_child(pp, "m_PlayerSubPrograms"))) return false;
+    return true;
 }
 
 StateValue state_value_raw(const FloatValRaw& sv) {
@@ -1242,6 +1305,7 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_
         sp.tex_dim = p.def_tex_dim;
         data->properties.push_back(std::move(sp));
     }
+    data->build_property_index();
     data->keyword_names = std::move(raw.keyword_names);
     data->keyword_flags = std::move(raw.keyword_flags);
 
@@ -1336,10 +1400,12 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_
 
 }  // namespace
 
+bool shader_uses_field_table(const serialize::TypeTree& tree) { return can_use_shader_field_table(tree); }
+
 std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
                                               bool big_endian) {
     if (!data && size > 0) return std::make_shared<ShaderData>();
-    if (has_nested_shader_blobs(tree)) {
+    if (can_use_shader_field_table(tree)) {
         if (auto prog = ser::Program::compile(tree, kShaderTable, nullptr)) {
             ser::ByteReader r(data, size, big_endian);
             ShaderRaw raw;
@@ -1355,7 +1421,7 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
     if (!h) return std::make_shared<ShaderData>();
     const TypeTree* tree = h.file->layout(*h.info).tree;
-    if (tree && has_nested_shader_blobs(*tree)) {
+    if (tree && can_use_shader_field_table(*tree)) {
         if (const ser::Program* prog = db.program(h.file, *h.info, kShaderTable)) {
             std::vector<uint8_t> obj_bytes;
             if (h.file->read_object(*h.info, obj_bytes)) {
@@ -1398,6 +1464,7 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
         sp.tex_dim = int(p["m_DefTexture"]["m_TexDim"].i(2));
         data->properties.push_back(sp);
     }
+    data->build_property_index();
     V kws = pf["m_KeywordNames"];
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
     V kwflags = pf["m_KeywordFlags"];

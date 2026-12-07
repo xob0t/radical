@@ -70,5 +70,22 @@ int main() {
     check("vita 20", from_vita_lang(20), Unknown);
     check("vita -1", from_vita_lang(-1), Unknown);
 
+    // POSIX locales (LC_ALL / LC_MESSAGES / LANG).
+    check("posix C", from_posix_locale("C"), English);
+    check("posix C.UTF-8", from_posix_locale("C.UTF-8"), English);
+    check("posix POSIX", from_posix_locale("POSIX"), English);
+    check("posix en_US.UTF-8", from_posix_locale("en_US.UTF-8"), English);
+    check("posix ja_JP.UTF-8", from_posix_locale("ja_JP.UTF-8"), Japanese);
+    check("posix de_DE@euro", from_posix_locale("de_DE@euro"), German);
+    check("posix zh_TW.UTF-8", from_posix_locale("zh_TW.UTF-8"), ChineseTraditional);
+    check("posix zh_HK", from_posix_locale("zh_HK"), ChineseTraditional);
+    check("posix zh-Hant", from_posix_locale("zh-Hant"), ChineseTraditional);
+    check("posix zh_CN.UTF-8", from_posix_locale("zh_CN.UTF-8"), ChineseSimplified);
+    check("posix zh", from_posix_locale("zh"), ChineseSimplified);
+    check("posix pt_BR", from_posix_locale("pt_BR"), Portuguese);
+    check("posix empty", from_posix_locale(""), Unknown);
+    check("posix null", from_posix_locale(nullptr), Unknown);
+    check("posix unknown", from_posix_locale("zz_ZZ"), Unknown);
+
     return radical::test::summary("language");
 }

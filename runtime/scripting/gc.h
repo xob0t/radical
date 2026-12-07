@@ -25,6 +25,12 @@ namespace radical::gc {
 // runs managed code.
 void frame_slice();
 
+// Called at natural transition points (Resources.UnloadUnusedAssets() and after unloading scenes in LoadScene(Single))
+// to reclaim dead scene garbage incrementally before the next scene allocates, keeping timed world stops within the
+// collector's incremental time limit (up to max_prior_attempts before any fallback unbounded stop) so audio is not
+// starved. Set RADICAL_GC_TRANSITION=0 to disable.
+void collect_at_transition(const char* where);
+
 // The time frame_slice took since the last call, in seconds; how many of its calls did collector work (found a
 // collection in progress); and how many found the GC disabled (GarbageCollector.GCMode), and so did nothing.
 struct SliceFigures {

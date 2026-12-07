@@ -99,71 +99,9 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
 
     if (format_ >= 7 && format_ < 14) big_id_enabled_ = r.i32();
 
-    int32_t object_count = r.i32();
-    if (!r.ok() || object_count < 0 || static_cast<size_t>(object_count) > r.remaining())
-        return fail(error, "bad object count");
-    objects_.resize(static_cast<size_t>(object_count));
-    objects_sorted_ = true;
-    for (uint32_t idx = 0; idx < static_cast<uint32_t>(object_count); ++idx) {
-        ObjectInfo& o = objects_[idx];
-        if (big_id_enabled_) o.path_id = r.i64();
-        else if (format_ < 14) o.path_id = r.i32();
-        else {
-            r.align(4);
-            o.path_id = r.i64();
-        }
-        if (idx > 0 && objects_[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
-        const uint64_t start = format_ >= 22 ? r.u64() : r.u32();
-        if (data_offset_ > file_->size() || start > file_->size() - data_offset_)
-            return fail(error, "object data out of range");
-        const uint64_t abs_offset = data_offset_ + start;
-        const uint32_t size = r.u32();
-        const int32_t type_id = r.i32();
-        int32_t type_index = -1;
-        int32_t class_id = 0;
-        int16_t script_type_index = -1;
-        if (format_ < 16) {
-            class_id = r.u16();
-            for (size_t i = 0; i < types_.size(); ++i)
-                if (types_[i].class_id == type_id) { type_index = static_cast<int32_t>(i); break; }
-        } else {
-            if (type_id < 0 || static_cast<size_t>(type_id) >= types_.size()) return fail(error, "object type index out of range");
-            type_index = type_id;
-            class_id = types_[static_cast<size_t>(type_id)].class_id;
-            script_type_index = types_[static_cast<size_t>(type_id)].script_type_index;
-        }
-        if (format_ < 11) r.u16();  // isDestroyed
-        if (format_ >= 11 && format_ < 17) {
-            script_type_index = r.i16();
-            if (type_index >= 0) types_[static_cast<size_t>(type_index)].script_type_index = script_type_index;
-        }
-        if (format_ == 15 || format_ == 16) r.u8();  // stripped
-        if (abs_offset > file_->size() || size > file_->size() - abs_offset) return fail(error, "object data out of range");
-
-        if (start < ObjectInfo::kOverflowOffset) {
-            o.rel_offset = static_cast<uint32_t>(start);
-        } else {
-            o.rel_offset = ObjectInfo::kOverflowOffset;
-            overflow_offsets_.push_back({idx, abs_offset});
-        }
-        uint32_t packed_size = size;
-        if (size >= ObjectInfo::kOverflowSize) {
-            packed_size = ObjectInfo::kOverflowSize;
-            overflow_sizes_.push_back({idx, size});
-        }
-        const bool inline_type =
-            type_index >= 0 && static_cast<uint32_t>(type_index) < ObjectInfo::kOverflowType &&
-            types_[static_cast<size_t>(type_index)].class_id == class_id &&
-            types_[static_cast<size_t>(type_index)].script_type_index == script_type_index;
-        uint32_t packed_type = ObjectInfo::kOverflowType;
-        if (inline_type) {
-            packed_type = static_cast<uint32_t>(type_index);
-        } else {
-            overflow_types_.push_back({idx, type_index, class_id, script_type_index});
-        }
-        o.size_and_type = (packed_type << ObjectInfo::kTypeShift) | packed_size;
-    }
-    if (!r.ok()) return fail(error, "truncated object table");
+    object_table_offset_ = r.pos();
+    if (!parse_objects(r, error)) return false;
+    object_table_bytes_ = r.pos() - object_table_offset_;
 
     if (format_ >= 11) {
         int32_t n = r.i32();
@@ -202,6 +140,83 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
     if (format_ >= 5) r.cstr(user_info_);
     if (!r.ok()) return fail(error, "truncated metadata");
 
+    layouts_.resize(types_.size());
+    return true;
+}
+
+bool SerializedFile::parse_objects(ByteReader& r, std::string* error) {
+    int32_t object_count = r.i32();
+    if (!r.ok() || object_count < 0 || static_cast<size_t>(object_count) > r.remaining())
+        return fail(error, "bad object count");
+    objects_.resize(static_cast<size_t>(object_count));
+    overflow_offsets_.clear();
+    overflow_sizes_.clear();
+    overflow_types_.clear();
+    sorted_indices_.clear();
+    objects_sorted_ = true;
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(object_count); ++idx) {
+        ObjectInfo& o = objects_[idx];
+        if (big_id_enabled_) o.path_id = r.i64();
+        else if (format_ < 14) o.path_id = r.i32();
+        else {
+            r.align(4);
+            o.path_id = r.i64();
+        }
+        if (idx > 0 && objects_[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
+        const uint64_t start = format_ >= 22 ? r.u64() : r.u32();
+        if (data_offset_ > file_->size() || start > file_->size() - data_offset_)
+            return fail(error, "object data out of range");
+        const uint64_t abs_offset = data_offset_ + start;
+        const uint32_t size = r.u32();
+        const int32_t type_id = r.i32();
+        int32_t type_index = -1;
+        int32_t class_id = 0;
+        int16_t script_type_index = -1;
+        if (format_ < 16) {
+            class_id = r.u16();
+            for (size_t i = 0; i < types_.size(); ++i)
+                if (types_[i].class_id == type_id) { type_index = static_cast<int32_t>(i); break; }
+        } else {
+            if (type_id < 0 || static_cast<size_t>(type_id) >= types_.size())
+                return fail(error, "object type index out of range");
+            type_index = type_id;
+            class_id = types_[static_cast<size_t>(type_id)].class_id;
+            script_type_index = types_[static_cast<size_t>(type_id)].script_type_index;
+        }
+        if (format_ < 11) r.u16();  // isDestroyed
+        if (format_ >= 11 && format_ < 17) {
+            script_type_index = r.i16();
+            if (type_index >= 0) types_[static_cast<size_t>(type_index)].script_type_index = script_type_index;
+        }
+        if (format_ == 15 || format_ == 16) r.u8();  // stripped
+        if (abs_offset > file_->size() || size > file_->size() - abs_offset)
+            return fail(error, "object data out of range");
+
+        if (start < ObjectInfo::kOverflowOffset) {
+            o.rel_offset = static_cast<uint32_t>(start);
+        } else {
+            o.rel_offset = ObjectInfo::kOverflowOffset;
+            overflow_offsets_.push_back({idx, abs_offset});
+        }
+        uint32_t packed_size = size;
+        if (size >= ObjectInfo::kOverflowSize) {
+            packed_size = ObjectInfo::kOverflowSize;
+            overflow_sizes_.push_back({idx, size});
+        }
+        const bool inline_type =
+            type_index >= 0 && static_cast<uint32_t>(type_index) < ObjectInfo::kOverflowType &&
+            types_[static_cast<size_t>(type_index)].class_id == class_id &&
+            types_[static_cast<size_t>(type_index)].script_type_index == script_type_index;
+        uint32_t packed_type = ObjectInfo::kOverflowType;
+        if (inline_type) {
+            packed_type = static_cast<uint32_t>(type_index);
+        } else {
+            overflow_types_.push_back({idx, type_index, class_id, script_type_index});
+        }
+        o.size_and_type = (packed_type << ObjectInfo::kTypeShift) | packed_size;
+    }
+    if (!r.ok()) return fail(error, "truncated object table");
+
     if (!objects_sorted_) {
         sorted_indices_.resize(objects_.size());
         for (uint32_t i = 0; i < objects_.size(); ++i) sorted_indices_[i] = i;
@@ -210,8 +225,34 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
             return pa != pb ? pa < pb : a < b;
         });
     }
-    layouts_.resize(types_.size());
+    objects_released_ = false;
     return true;
+}
+
+void SerializedFile::release_object_table() {
+    std::vector<ObjectInfo>().swap(objects_);
+    std::vector<uint32_t>().swap(sorted_indices_);
+    std::vector<std::pair<uint32_t, uint64_t>>().swap(overflow_offsets_);
+    std::vector<std::pair<uint32_t, uint32_t>>().swap(overflow_sizes_);
+    std::vector<OverflowType>().swap(overflow_types_);
+    objects_sorted_ = true;
+    objects_released_ = true;
+}
+
+bool SerializedFile::ensure_object_table(std::string* error) {
+    if (!objects_released_) return true;
+    if (!file_ || object_table_bytes_ == 0) return fail(error, "cannot reload object table");
+    // Align the read buffer to match absolute 4-byte file alignment for r.align(4).
+    const size_t pad = object_table_offset_ & 3;
+    std::vector<uint8_t> buf(pad + object_table_bytes_);
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (!file_->read(object_table_offset_, buf.data() + pad, object_table_bytes_))
+            return fail(error, "object table reload read failed");
+    }
+    ByteReader r(buf.data(), buf.size(), big_endian_);
+    r.seek(pad);
+    return parse_objects(r, error);
 }
 
 bool SerializedFile::parse_type(ByteReader& r, bool is_ref, SerializedType& t) {

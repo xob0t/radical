@@ -16,6 +16,8 @@ namespace radical::render {
 gfx::Device* device();
 // Test-only override for render::device(); pass nullptr to restore gfx::device().
 void set_device_for_test(gfx::Device* dev);
+// True if any RADICAL_RENDER_SHOT capture failed (e.g. no GPU device or write failure).
+bool render_shot_failed();
 
 // --- frame and cameras -------------------------------------------------------------------
 

@@ -21,6 +21,15 @@
 
 namespace radical::profile {
 
+namespace detail {
+std::atomic<bool> g_main_set{false};
+std::atomic<bool> g_enabled{false};
+#if defined(__vita__)
+uintptr_t g_main_stack_lo = 0;
+uintptr_t g_main_stack_size = 0;
+#endif
+}  // namespace detail
+
 namespace {
 
 std::atomic<Counter*> g_counters{nullptr};
@@ -35,8 +44,6 @@ SceUID g_main_tid = -1;
 #else
 std::thread::id g_main;
 #endif
-std::atomic<bool> g_main_set{false};
-std::atomic<bool> g_enabled{false};
 std::atomic<double> g_slow_ms{50.0};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
@@ -54,11 +61,6 @@ uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
-bool read_env_enabled() {
-    const char* v = std::getenv("RADICAL_PROFILE");
-    return v && std::strcmp(v, "1") == 0;
-}
-
 double read_env_slow_ms() {
     const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
     const double ms = v ? std::atof(v) : 0.0;
@@ -67,16 +69,24 @@ double read_env_slow_ms() {
 
 }  // namespace
 
-bool on_main() {
+namespace detail {
+
+bool read_env_enabled() {
+    const char* v = std::getenv("RADICAL_PROFILE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+bool on_main_slow() {
 #ifdef _WIN32
-    return g_main_set.load(std::memory_order_acquire) && GetCurrentThreadId() == g_main_tid;
+    return GetCurrentThreadId() == g_main_tid;
 #elif defined(__vita__)
-    return g_main_set.load(std::memory_order_acquire) && sceKernelGetThreadId() == g_main_tid;
+    return sceKernelGetThreadId() == g_main_tid;
 #else
-    return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main;
+    return std::this_thread::get_id() == g_main;
 #endif
 }
-bool main_thread_set() { return g_main_set.load(std::memory_order_acquire); }
+
+}  // namespace detail
 
 Counter::Counter(const char* n) : name(n) {
     Counter* head = g_counters.load();
@@ -84,24 +94,34 @@ Counter::Counter(const char* n) : name(n) {
     while (!g_counters.compare_exchange_weak(head, this));
 }
 
-bool enabled() {
-    if (g_main_set.load(std::memory_order_acquire)) return g_enabled.load(std::memory_order_relaxed);
-    return read_env_enabled();
-}
-
 void set_main_thread() {
-    const bool on = read_env_enabled();
+    const bool on = detail::read_env_enabled();
+    detail::g_main_set.store(false, std::memory_order_release);
 #ifdef _WIN32
     g_main_tid = GetCurrentThreadId();
 #elif defined(__vita__)
     g_main_tid = sceKernelGetThreadId();
+    detail::g_main_stack_lo = 0;
+    detail::g_main_stack_size = 0;
+    SceKernelThreadInfo info{};
+    info.size = sizeof(info);
+    if (sceKernelGetThreadInfo(g_main_tid, &info) >= 0 && info.stack && info.stackSize > 0) {
+        char anchor;
+        const uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(info.stack);
+        const uintptr_t sz = static_cast<uintptr_t>(info.stackSize);
+        if ((sp - lo) < sz) {
+            detail::g_main_stack_lo = lo;
+            detail::g_main_stack_size = sz;
+        }
+    }
 #else
     g_main = std::this_thread::get_id();
 #endif
     g_started_ms = platform::process_age_ms();
-    g_enabled.store(on, std::memory_order_relaxed);
+    detail::g_enabled.store(on, std::memory_order_relaxed);
     g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);
-    g_main_set.store(true, std::memory_order_release);
+    detail::g_main_set.store(true, std::memory_order_release);
     if (on) {
         RLOG("profile", "on (RADICAL_PROFILE=1): this thread's icalls, asset loads and engine phases are timed from here, "
              "%.0f ms after the process started", g_started_ms);
@@ -157,7 +177,7 @@ Scope::~Scope() {
 }
 
 Excluded::Excluded() {
-    if (g_main_set.load(std::memory_order_acquire) && !on_main()) return;
+    if (detail::g_main_set.load(std::memory_order_acquire) && !on_main()) return;
     active_ = true;
     start_ns_ = now_ns();
     if (g_excluding.fetch_add(1, std::memory_order_relaxed) == 0) g_excluded_open_ns = start_ns_;
@@ -172,7 +192,7 @@ Excluded::~Excluded() {
 }
 
 bool excluding() {
-    if (g_main_set.load(std::memory_order_acquire) && !on_main()) return false;
+    if (detail::g_main_set.load(std::memory_order_acquire) && !on_main()) return false;
     return g_excluding.load(std::memory_order_relaxed) > 0;
 }
 
@@ -221,7 +241,7 @@ double frame_end(int frame, double work_ms, int top) {
 }
 
 void log(const char* when, int top) {
-    if (!enabled() || !g_main_set.load()) return;
+    if (!enabled() || !detail::g_main_set.load()) return;
     std::vector<Counter*> all;
     for (Counter* c = g_counters.load(); c; c = c->next)
         if (c->calls.load()) all.push_back(c);

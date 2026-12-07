@@ -176,8 +176,9 @@ void test_realtime_in_memory_stream() {
     Source s;
     s.clip = c;
     m.play(s);
-    // The streamer opens the voice's stream (a Play reads nothing itself): once it has, the mixer fills it.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // The streamer/mem_worker opens the voice's stream (a Play reads nothing itself): once it has,
+    // the mixer fills it. Wait deterministically instead of sleeping a fixed interval.
+    check(wait_for([&] { return s.stream && s.stream->opened(); }), "in-memory stream opens on worker");
     std::vector<float> out(200000 * 2 + 4096);
     for (int at = 0; at < 200000; at += 512) m.render(&out[size_t(at) * 2], 512);
     int64_t bad = 0;
@@ -938,15 +939,20 @@ void test_device_loss_fallback() {
         std::atomic<bool> quit{false};
         bool fell_back = false;
         std::thread t([&] { fell_back = run_device_loop(m, quit, port); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(fail == FakePort::NoEvents ? 800 : 300));
+        // FakePort renders at most (fail_after + 1) * 441 = 2646 frames before triggering fallback.
+        // Wait deterministically until dsp_frames passes that mark (proving null output is running),
+        // then verify port.calls stays frozen while dsp_frames advances by >= 100 ms.
+        const int64_t past_port_frames = int64_t(port.fail_after + 3) * 441;
+        const bool entered_fallback = wait_for([&] { return m.dsp_frames() >= past_port_frames; });
         const int calls = port.calls.load();
         const int64_t c1 = m.dsp_frames();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const bool advanced = wait_for([&] { return m.dsp_frames() - c1 >= 44100 / 10; });
         const int64_t c2 = m.dsp_frames();
+        const int calls_after = port.calls.load();
         quit = true;
         t.join();
-        check(fell_back && port.calls.load() == calls && c2 - c1 > 44100 / 10,
-              "%s fails: the loop falls back to the wall clock and dspTime keeps advancing (+%lld frames in 200 ms)",
+        check(entered_fallback && advanced && fell_back && calls_after == calls && c2 - c1 >= 44100 / 10,
+              "%s fails: the loop falls back to the wall clock and dspTime keeps advancing (+%lld frames)",
               names[fail], (long long)(c2 - c1));
     }
 }

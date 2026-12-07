@@ -91,9 +91,8 @@ public:
     }
 
     const PropValue* find(int32_t id) const {
-        for (const auto& p : props_)
-            if (p.first == id) return &p.second;
-        return nullptr;
+        const size_t idx = lower_bound_index(id);
+        return (idx < props_.size() && props_[idx].first == id) ? &props_[idx].second : nullptr;
     }
     void set_float(int32_t id, float v);
     void set_vector(int32_t id, const float v[4]);
@@ -118,13 +117,23 @@ public:
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
 
 private:
-    PropValue* find_mut(int32_t id) {
-        for (auto& p : props_)
-            if (p.first == id) return &p.second;
-        return nullptr;
+    size_t lower_bound_index(int32_t id) const {
+        const size_t n = props_.size();
+        if (n <= 8) {
+            size_t i = 0;
+            while (i < n && props_[i].first < id) i++;
+            return i;
+        }
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (props_[mid].first < id) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
     PropValue& find_or_add(int32_t id);
-    std::vector<std::pair<int32_t, PropValue>> props_;  // few entries: a vector beats a map
+    std::vector<std::pair<int32_t, PropValue>> props_;  // sorted by property id: O(log N) lookup, compact layout
     uint64_t version_ = 1;
 };
 

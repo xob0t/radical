@@ -953,16 +953,15 @@ float4 main(float2 uv : TEXCOORD0, float2 uv_stereo : TEXCOORD1) : COLOR {
         d.x *= lerp(1.0, _ScreenParams.x / _ScreenParams.y, _Vignette_Settings.w);
         d = pow(max(saturate(d), float2(1e-6, 1e-6)), _Vignette_Settings.zz);
         vfactor = pow(max(saturate(1.0 - dot(d, d)), 1e-6), _Vignette_Settings.y);
-        // PPv2 applies vignette in linear space and converts back to sRGB in Gamma players:
-        // LinearToSRGB(SRGBToLinear(c) * m) ~= c * m^(1/2.2), avoiding 6 per-pixel sRGB pows.
-        float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
-        c.rgb *= pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
     } else {
-        vfactor = tex2D(_Vignette_Mask, uv).a;
-        float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
-        float3 tinted = c.rgb * pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
-        c.rgb = lerp(c.rgb, tinted, _Vignette_Opacity);
+        // Masked mode lerps in linear space: c_lin * lerp(1, lerp(col, 1, mask), op) == c_lin * lerp(col, 1, lerp(1, mask, op)).
+        vfactor = lerp(1.0, tex2D(_Vignette_Mask, uv).a, _Vignette_Opacity);
     }
+    // Built-in Cg programs assume Radical's gamma rendering path (see header note: "Radical renders in gamma space",
+    // linear colour space not done). PPv2 applies vignette in linear space and converts back to sRGB:
+    // LinearToSRGB(SRGBToLinear(c) * m) ~= c * m^(1/2.2), avoiding 6 per-pixel sRGB pows.
+    float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
+    c.rgb *= pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
     c.a = lerp(1.0, c.a, vfactor);
 #endif
     return c;

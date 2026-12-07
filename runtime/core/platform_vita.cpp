@@ -100,7 +100,13 @@ void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {
     modes.push_back(current);
 }
 
-bool window_client_limit(int&, int&) { return false; }
+bool window_client_limit(int& max_w, int& max_h) {
+    max_w = 960;
+    max_h = 544;
+    return true;
+}
+
+bool fixed_display() { return true; }
 
 // language::from_vita_lang's table is in SceSystemParamLang's order.
 static_assert(SCE_SYSTEM_PARAM_LANG_JAPANESE == 0 && SCE_SYSTEM_PARAM_LANG_CHINESE_S == 11 &&

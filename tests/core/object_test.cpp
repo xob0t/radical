@@ -795,6 +795,42 @@ int main() {
         for (Placeholder* p : pool) delete p;
     }
 
+    // 22. Concurrent CompactName intern_acquire / intern_release stress test: 3 threads hammering the same
+    // hot keys so 1->0 releases continuously race with intern_acquire (must never revive a 0-ref entry or
+    // use/double-free it).
+    {
+        constexpr int kThreads = 3;
+        constexpr int kIters = 100000;
+        static const char* const kKeys[2] = {"hot_intern_key_alpha", "hot_intern_key_beta"};
+        std::atomic<bool> start{false};
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; t++) {
+            workers.emplace_back([t, &start, &ok] {
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int i = 0; i < kIters; i++) {
+                    const char* k = kKeys[(i + t) & 1];
+                    CompactName n(k);
+                    if (n.view() != k) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                    CompactName copy = n;
+                    if (copy != n || copy.view() != k) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (std::thread& th : workers) th.join();
+        CompactName check_a(kKeys[0]), check_b(kKeys[1]);
+        expect(ok.load() && check_a == kKeys[0] && check_b == kKeys[1],
+               "3-thread CompactName intern_acquire/intern_release stress keeps entries valid without double-free");
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

@@ -7,6 +7,7 @@
 #include <limits>
 #include <vector>
 
+#include "test_env.h"
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "audio/mixer.h"
@@ -31,8 +32,8 @@ F icall(const char* name) {
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_AUDIO", "null");
-    _putenv_s("RADICAL_AUDIO_CLOCK", "frames");
+    radical::test::set_env("RADICAL_AUDIO", "null");
+    radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
     using SetI = void (*)(intptr_t, int32_t);
     using GetI = int32_t (*)(intptr_t);
     using SetF = void (*)(intptr_t, float);

@@ -14,6 +14,7 @@ namespace radical::serialize {
 
 namespace {
 std::atomic<size_t> g_initial_blocks{0};
+std::atomic<BlockCache*> g_shared_cache{nullptr};
 std::atomic<BlockCache::FreeHeapProbe> g_free_heap_probe{nullptr};
 std::atomic<BlockCache::AllocFn> g_alloc_for_tests{nullptr};
 
@@ -54,13 +55,30 @@ void BlockCache::set_alloc_for_tests(AllocFn fn) {
 BlockCache& BlockCache::shared() {
     // Never destroyed: SerializedFiles owned by other globals (the asset database) call forget() from
     // their destructors at exit, which may run after a function-local static here would be gone.
-    static BlockCache& cache = *new BlockCache([] {
+    static BlockCache& cache = []() -> BlockCache& {
         size_t blocks = env_count("RADICAL_IO_CACHE_BLOCKS");
         if (!blocks) blocks = g_initial_blocks.load(std::memory_order_acquire);
         if (!blocks) blocks = kDefaultBlocks;
-        return blocks;
-    }());
+        auto* c = new BlockCache(blocks);
+        g_shared_cache.store(c, std::memory_order_release);
+        return *c;
+    }();
     return cache;
+}
+
+void BlockCache::reset_frame_counters_locked() noexcept {
+    frame_misses_ = 0;
+    frame_misses_fast_.store(0, std::memory_order_relaxed);
+    frame_boost_tried_ = false;
+    frame_boost_tried_fast_.store(false, std::memory_order_release);
+    frame_boost_activity_ = false;
+    quiet_frames_ = 0;
+}
+
+void BlockCache::set_post_startup_for_tests(bool on) {
+    std::lock_guard<std::mutex> lk(m_);
+    reset_frame_counters_locked();
+    post_startup_.store(on, std::memory_order_release);
 }
 
 void BlockCache::shrink_after_startup() {
@@ -83,6 +101,9 @@ void BlockCache::shrink_after_startup() {
     bool shrunk = false;
     {
         std::lock_guard<std::mutex> lk(bc.m_);
+        // Reset start-up frame counters before marking post-startup so frame-0 misses cannot carry into frame 1.
+        bc.reset_frame_counters_locked();
+        bc.post_startup_.store(true, std::memory_order_release);
         before_cap = bc.capacity_;
         if (bc.boost_depth_ > 0) {
             if (target < bc.boost_restore_blocks_) bc.boost_restore_blocks_ = target;
@@ -96,11 +117,7 @@ void BlockCache::shrink_after_startup() {
          before_cap, target, double(before_cap * kBlock) / 1048576.0, double(target * kBlock) / 1048576.0);
 }
 
-void BlockCache::begin_boost(size_t min_blocks) {
-    // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
-    const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
-    const size_t free_bytes = probe ? probe() : SIZE_MAX;
-    std::lock_guard<std::mutex> lk(m_);
+void BlockCache::begin_boost_locked(size_t min_blocks, size_t free_bytes) {
     if (boost_depth_ == 0) boost_restore_blocks_ = capacity_;
     boost_depth_++;
     if (capacity_ >= min_blocks) return;
@@ -114,12 +131,137 @@ void BlockCache::begin_boost(size_t min_blocks) {
     }
 }
 
-void BlockCache::end_boost() {
-    std::lock_guard<std::mutex> lk(m_);
+void BlockCache::end_boost_locked() {
     if (boost_depth_ == 0) return;
     boost_depth_--;
     if (boost_depth_ == 0 && capacity_ != boost_restore_blocks_) resize_locked(boost_restore_blocks_);
 }
+
+void BlockCache::begin_boost(size_t min_blocks) {
+    // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
+    const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
+    const size_t free_bytes = probe ? probe() : SIZE_MAX;
+    std::lock_guard<std::mutex> lk(m_);
+    begin_boost_locked(min_blocks, free_bytes);
+}
+
+void BlockCache::end_boost() {
+    std::lock_guard<std::mutex> lk(m_);
+    end_boost_locked();
+}
+
+void BlockCache::boost_for_frame(size_t min_blocks) {
+    if (frame_boost_tried_fast_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (frame_boost_tried_) return;
+        frame_boost_tried_ = true;
+        frame_boost_tried_fast_.store(true, std::memory_order_release);
+        if (frame_boosted_) {
+            frame_boost_activity_ = true;
+            if (capacity_ >= min_blocks) return;
+        } else if (capacity_ >= min_blocks) {
+            return;
+        }
+    }
+    // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
+    const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
+    const size_t free_bytes = probe ? probe() : SIZE_MAX;
+    std::lock_guard<std::mutex> lk(m_);
+    if (capacity_ >= min_blocks) return;
+    if (frame_boosted_) {
+        // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
+        for (size_t target = min_blocks; target > capacity_; target /= 2) {
+            const size_t needed = target * (kBlock + sizeof(Slot));
+            if (free_bytes != SIZE_MAX) {
+                if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
+            }
+            if (resize_locked(target)) {
+                frame_boost_activity_ = true;
+                quiet_frames_ = 0;
+                return;
+            }
+        }
+        return;
+    }
+    const size_t before_cap = capacity_;
+    begin_boost_locked(min_blocks, free_bytes);
+    if (capacity_ > before_cap) {
+        frame_boosted_ = true;
+        frame_boosted_fast_.store(true, std::memory_order_release);
+        frame_boost_activity_ = true;
+        quiet_frames_ = 0;
+        stats_.frame_boosts++;
+    } else {
+        end_boost_locked();
+    }
+}
+
+void BlockCache::end_frame() {
+    if (!frame_boosted_fast_.load(std::memory_order_acquire) &&
+        !frame_boost_tried_fast_.load(std::memory_order_acquire) &&
+        frame_misses_fast_.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(m_);
+    const bool busy = frame_boost_activity_ || frame_misses_ >= kFrameMissBurstThreshold;
+    frame_misses_ = 0;
+    frame_misses_fast_.store(0, std::memory_order_relaxed);
+    frame_boost_tried_ = false;
+    frame_boost_tried_fast_.store(false, std::memory_order_release);
+    frame_boost_activity_ = false;
+    if (frame_boosted_) {
+        if (busy) {
+            quiet_frames_ = 0;
+        } else if (++quiet_frames_ >= kFrameBoostQuietFrames) {
+            frame_boosted_ = false;
+            frame_boosted_fast_.store(false, std::memory_order_release);
+            quiet_frames_ = 0;
+            end_boost_locked();
+        }
+    }
+}
+
+size_t BlockCache::try_release_for_oom() noexcept {
+    std::unique_lock<std::mutex> lk(m_, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;
+    size_t freed = arena_bytes_ + (slots_ ? capacity_ * sizeof(Slot) : 0);
+    for (const ScratchBuf& b : scratch_pool_) freed += b.cap;
+    clear_scratch_pool_locked();
+    size_t new_cap = capacity_;
+    if (frame_boosted_) {
+        frame_boosted_ = false;
+        frame_boosted_fast_.store(false, std::memory_order_release);
+        frame_boost_activity_ = false;
+        quiet_frames_ = 0;
+        if (boost_depth_ > 0) boost_depth_--;
+        if (boost_restore_blocks_ > 0 && boost_restore_blocks_ < new_cap) new_cap = boost_restore_blocks_;
+    } else if (boost_depth_ > 0 && boost_restore_blocks_ > 0 && boost_restore_blocks_ < new_cap) {
+        new_cap = boost_restore_blocks_;
+    }
+    // Suppress another frame boost for the rest of this frame after an OOM drop.
+    frame_boost_tried_ = true;
+    frame_boost_tried_fast_.store(true, std::memory_order_release);
+    if (arena_ || slots_) drop_arena_locked(new_cap);
+    else capacity_ = new_cap;
+    return freed;
+}
+
+size_t BlockCache::try_release_shared_for_oom() noexcept {
+    BlockCache* bc = g_shared_cache.load(std::memory_order_acquire);
+    return bc ? bc->try_release_for_oom() : 0;
+}
+
+void BlockCache::boost_shared_for_frame(size_t min_blocks) {
+    BlockCache& bc = shared();
+    if (!bc.is_post_startup()) return;
+    if (bc.frame_boost_tried_fast_.load(std::memory_order_acquire)) return;
+    const char* post_env = std::getenv("RADICAL_IO_CACHE_POST_STARTUP_BLOCKS");
+    if (env_count("RADICAL_IO_CACHE_BLOCKS") && !(post_env && *post_env)) return;
+    bc.boost_for_frame(min_blocks);
+}
+
+void BlockCache::end_shared_frame() { shared().end_frame(); }
 
 BlockCache::ScopedBoost::ScopedBoost(BlockCache& cache, size_t min_blocks) : cache_(&cache) {
     cache_->begin_boost(min_blocks);
@@ -353,58 +495,73 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
         }
         // Lock order is strictly `io` before `m_`: drop `m_`, take `io`, then re-check the map so a second thread
         // waiting on `io` for the same block hits the cache instead of issuing a duplicate read.
-        lk.unlock();
-        std::lock_guard<std::mutex> io_guard(io);
-        lk.lock();
-        it = map_.find(Key{owner, k});
-        if (it != map_.end()) {
-            const int i = it->second;
-            unlink(i);
-            push_front(i);
-            take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
-            stats_.hits++;
-            k++;
-            continue;
-        }
-        uint64_t start_block = k, run = 1;
-        plan_read_locked(owner, k, last, file_blocks, ra, start_block, run);
-        stats_.misses++;
-        uint64_t start = start_block * kBlock;
-        size_t n = size_t(std::min<uint64_t>(run * kBlock, total - start));
-        uint8_t single_buf[kBlock];
-        ScratchBuf multi_buf;
-        size_t tracked_cap = 0;
-        uint8_t* read_dst = single_buf;
-        if (n > kBlock) {
-            multi_buf = take_scratch_locked(n);
-            if (multi_buf.data) {
-                tracked_cap = multi_buf.cap;
-                read_dst = multi_buf.data;
-            } else {
-                // Scratch malloc failed under memory pressure: fall back to a single-block stack read.
-                start_block = k;
-                run = 1;
-                start = start_block * kBlock;
-                n = size_t(std::min<uint64_t>(kBlock, total - start));
+        bool want_burst_boost = false;
+        {
+            lk.unlock();
+            std::lock_guard<std::mutex> io_guard(io);
+            lk.lock();
+            it = map_.find(Key{owner, k});
+            if (it != map_.end()) {
+                const int i = it->second;
+                unlink(i);
+                push_front(i);
+                take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
+                stats_.hits++;
+                k++;
+                continue;
             }
-        }
-        lk.unlock();
-        const bool ok = file.read(start, read_dst, n);
-        lk.lock();
-        if (!ok) {
+            uint64_t start_block = k, run = 1;
+            plan_read_locked(owner, k, last, file_blocks, ra, start_block, run);
+            stats_.misses++;
+            const size_t fm = ++frame_misses_;
+            frame_misses_fast_.store(fm, std::memory_order_relaxed);
+            if (post_startup_.load(std::memory_order_relaxed) && !frame_boost_tried_ &&
+                fm >= kFrameMissBurstThreshold && capacity_ < kSceneLoadBlocks) {
+                want_burst_boost = true;
+            }
+            uint64_t start = start_block * kBlock;
+            size_t n = size_t(std::min<uint64_t>(run * kBlock, total - start));
+            uint8_t single_buf[kBlock];
+            ScratchBuf multi_buf;
+            size_t tracked_cap = 0;
+            uint8_t* read_dst = single_buf;
+            if (n > kBlock) {
+                multi_buf = take_scratch_locked(n);
+                if (multi_buf.data) {
+                    tracked_cap = multi_buf.cap;
+                    read_dst = multi_buf.data;
+                } else {
+                    // Scratch malloc failed under memory pressure: fall back to a single-block stack read.
+                    start_block = k;
+                    run = 1;
+                    start = start_block * kBlock;
+                    n = size_t(std::min<uint64_t>(kBlock, total - start));
+                }
+            }
+            lk.unlock();
+            const bool ok = file.read(start, read_dst, n);
+            lk.lock();
+            if (!ok) {
+                if (multi_buf.data) return_scratch_locked(multi_buf, tracked_cap);
+                return false;
+            }
+            stats_.bytes += n;
+            for (uint64_t j = 0; j < run; j++) {
+                const uint64_t bk = start_block + j;
+                const size_t at = size_t(j * kBlock);
+                const uint32_t blen = uint32_t(std::min<size_t>(kBlock, n - at));
+                insert_locked(Key{owner, bk}, read_dst + at, blen);
+                if (bk >= k && bk <= last) take(bk, read_dst + at, blen);
+            }
             if (multi_buf.data) return_scratch_locked(multi_buf, tracked_cap);
-            return false;
+            k = start_block + run;
         }
-        stats_.bytes += n;
-        for (uint64_t j = 0; j < run; j++) {
-            const uint64_t bk = start_block + j;
-            const size_t at = size_t(j * kBlock);
-            const uint32_t blen = uint32_t(std::min<size_t>(kBlock, n - at));
-            insert_locked(Key{owner, bk}, read_dst + at, blen);
-            if (bk >= k && bk <= last) take(bk, read_dst + at, blen);
+        // Outside both `io` and `m_`: auto-boost for the rest of this frame when post-startup misses burst.
+        if (want_burst_boost) {
+            lk.unlock();
+            boost_for_frame(kSceneLoadBlocks);
+            lk.lock();
         }
-        if (multi_buf.data) return_scratch_locked(multi_buf, tracked_cap);
-        k = start_block + run;
     }
     return true;
 }

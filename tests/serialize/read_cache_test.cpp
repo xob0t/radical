@@ -516,6 +516,158 @@ void shrink_and_scratch() {
            "direct shrink failure drops arena and lowers capacity to target");
 }
 
+void frame_boost_and_miss_burst() {
+    auto drain_quiet_frames = [](BlockCache& c) {
+        // One end_frame() ends the busy frame; kFrameBoostQuietFrames more quiet frames trigger shrink.
+        for (size_t i = 0; i <= BlockCache::kFrameBoostQuietFrames; i++) c.end_frame();
+    };
+
+    // 1. Explicit boost_for_frame + idempotence + hysteresis + ScopedBoost overlap.
+    BlockCache cache(16);
+    std::vector<uint8_t> raw(256 * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 13 + 7) & 0xFF);
+    size_t reads = 0;
+    CountingFile file(raw, &reads);
+    BlockCache::ReadAhead ra;
+    std::mutex io;
+    uint8_t buf[32];
+    expect(cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io), "seed arena before frame boost");
+    expect(cache.stats().capacity == 16 && cache.stats().frame_boosts == 0, "cache starts at 16 blocks");
+
+    cache.boost_for_frame(64);
+    expect(cache.stats().capacity == 64 && cache.arena_bytes() == 64 * BlockCache::kBlock &&
+               cache.stats().frame_boosts == 1,
+           "boost_for_frame grows cache to target and increments frame_boosts");
+    cache.boost_for_frame(64);  // idempotent within the same frame
+    expect(cache.stats().frame_boosts == 1, "repeat boost_for_frame in same frame does not increment frame_boosts");
+    {
+        BlockCache::ScopedBoost sb(cache, 32);
+        drain_quiet_frames(cache);
+        expect(cache.stats().capacity == 64, "end_frame does not shrink while an overlapping ScopedBoost lives");
+    }
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+           "cache shrinks back to 16 once both frame boost and ScopedBoost end");
+
+    // Normal boost_for_frame -> hysteresis (stays warm until kFrameBoostQuietFrames quiet frames).
+    cache.boost_for_frame(64);
+    expect(cache.stats().capacity == 64 && cache.stats().frame_boosts == 2,
+           "boost_for_frame can boost again after shrinking");
+    cache.end_frame();  // end of busy frame
+    expect(cache.stats().capacity == 64, "boost stays warm immediately after the busy frame");
+    for (size_t q = 1; q < BlockCache::kFrameBoostQuietFrames; q++) {
+        cache.end_frame();
+        expect(cache.stats().capacity == 64, "boost stays warm before reaching kFrameBoostQuietFrames quiet frames");
+    }
+    cache.end_frame();  // kFrameBoostQuietFrames-th quiet frame -> shrink
+    expect(cache.stats().capacity == 16 && cache.arena_bytes() == 16 * BlockCache::kBlock,
+           "end_frame restores baseline capacity after kFrameBoostQuietFrames consecutive quiet frames");
+
+    // 2. Low-headroom probe is tried at most once per frame and does not count as a frame boost.
+    static size_t probe_calls = 0;
+    static size_t probe_free = 0;
+    auto counting_probe = []() -> size_t {
+        probe_calls++;
+        return probe_free;
+    };
+    probe_calls = 0;
+    probe_free = BlockCache::kBoostHeadroomBytes;  // no headroom
+    BlockCache::set_free_heap_probe(counting_probe);
+    cache.boost_for_frame(64);
+    cache.boost_for_frame(64);
+    cache.boost_for_frame(64);
+    expect(probe_calls == 1 && cache.stats().capacity == 16 && cache.stats().frame_boosts == 2,
+           "low-headroom boost_for_frame probes free heap at most once per frame and skips counter");
+    cache.end_frame();
+    probe_free = BlockCache::kBoostHeadroomBytes + 128 * BlockCache::kBlock;
+    cache.boost_for_frame(64);
+    expect(probe_calls == 2 && cache.stats().capacity == 64 && cache.stats().frame_boosts == 3,
+           "after end_frame, boost_for_frame probes again and boosts when headroom returns");
+    drain_quiet_frames(cache);
+    expect(cache.stats().capacity == 16, "cache shrinks back after quiet frames");
+    BlockCache::set_free_heap_probe(nullptr);
+
+    // 3. Startup misses are reset when entering post-startup so a single frame-1 miss cannot boost.
+    std::vector<uint8_t> big(8192 * BlockCache::kBlock, 0x5A);
+    size_t burst_reads = 0;
+    CountingFile big_file(big, &burst_reads);
+    {
+        BlockCache startup(BlockCache::kPostStartupBlocks);
+        BlockCache::ReadAhead sra;
+        for (size_t i = 0; i < 20; i++) {
+            const uint64_t off = (i * 700 % 8000) * BlockCache::kBlock;
+            expect(startup.read(1, big_file, big.size(), off, buf, sizeof buf, sra, io), "startup miss read ok");
+        }
+        startup.set_post_startup_for_tests(true);
+        expect(startup.read(1, big_file, big.size(), 7777ull * BlockCache::kBlock, buf, sizeof buf, sra, io),
+               "single frame-1 miss read ok");
+        expect(startup.stats().capacity == BlockCache::kPostStartupBlocks && startup.stats().frame_boosts == 0,
+               "startup misses do not carry across shrink_after_startup into frame 1");
+    }
+
+    // 4. Post-startup miss-burst auto-boost + hysteresis under steady miss rate (no grow/shrink thrashing).
+    BlockCache burst(BlockCache::kPostStartupBlocks);
+    burst.set_post_startup_for_tests(true);
+    BlockCache::ReadAhead bra;
+    // Spread reads far apart (> kBandRadius) so each read is a distinct single-block miss.
+    for (size_t i = 0; i < BlockCache::kFrameMissBurstThreshold - 1; i++) {
+        const uint64_t off = (i * 600) % 3600 * BlockCache::kBlock;
+        expect(burst.read(1, big_file, big.size(), off, buf, sizeof buf, bra, io), "sub-threshold miss read ok");
+    }
+    expect(burst.stats().capacity == BlockCache::kPostStartupBlocks && burst.stats().frame_boosts == 0,
+           "fewer than kFrameMissBurstThreshold misses in a frame does not auto-boost");
+    burst.end_frame();
+
+    // Steady miss rate across 4 frames: frame 0 boosts once; frames 1..3 keep the warm arena with zero resize allocs.
+    static size_t arena_allocs = 0;
+    auto counting_alloc = [](size_t n) -> void* {
+        if (n >= BlockCache::kPostStartupBlocks * BlockCache::kBlock) arena_allocs++;
+        return std::malloc(n);
+    };
+    BlockCache::set_alloc_for_tests(counting_alloc);
+    for (int f = 0; f < 4; f++) {
+        arena_allocs = 0;
+        for (size_t i = 0; i < BlockCache::kFrameMissBurstThreshold; i++) {
+            const uint64_t off = ((size_t(f) * BlockCache::kFrameMissBurstThreshold + i) * 997 % 8000) * BlockCache::kBlock;
+            expect(burst.read(2, big_file, big.size(), off, buf, sizeof buf, bra, io), "burst miss read ok");
+        }
+        expect(burst.stats().capacity == BlockCache::kSceneLoadBlocks,
+               "miss burst in post-startup frame keeps capacity at kSceneLoadBlocks");
+        burst.end_frame();
+        if (f > 0) {
+            expect(arena_allocs == 0 && burst.stats().capacity == BlockCache::kSceneLoadBlocks,
+                   "steady miss rate does not thrash grow/shrink across consecutive frames");
+        }
+    }
+    BlockCache::set_alloc_for_tests(nullptr);
+    expect(burst.stats().frame_boosts == 1, "4 consecutive busy frames count as a single frame boost");
+    for (size_t q = 0; q < BlockCache::kFrameBoostQuietFrames; q++) burst.end_frame();
+    expect(burst.stats().capacity == BlockCache::kPostStartupBlocks,
+           "after kFrameBoostQuietFrames quiet frames, auto-boosted cache shrinks back to post-startup capacity");
+
+    // 5. Emergency OOM release drops arena + cancels active frame boost without allocating.
+    burst.boost_for_frame(BlockCache::kSceneLoadBlocks);
+    expect(burst.stats().capacity == BlockCache::kSceneLoadBlocks &&
+               burst.arena_bytes() == BlockCache::kSceneLoadBlocks * BlockCache::kBlock,
+           "cache boosted before simulated OOM release");
+    const size_t freed = burst.try_release_for_oom();
+    expect(freed >= BlockCache::kSceneLoadBlocks * BlockCache::kBlock,
+           "try_release_for_oom frees boosted arena and reports bytes freed");
+    expect(burst.arena_bytes() == 0 && burst.scratch_bytes() == 0 &&
+               burst.stats().capacity == BlockCache::kPostStartupBlocks && burst.stats().blocks == 0,
+           "try_release_for_oom cancels active frame boost and drops arena/scratch");
+    expect(burst.try_release_for_oom() == 0, "second try_release_for_oom returns 0 once nothing is held");
+    // Same-frame boost is suppressed right after OOM drop; next read lazily reallocates at baseline capacity.
+    burst.boost_for_frame(BlockCache::kSceneLoadBlocks);
+    expect(burst.stats().capacity == BlockCache::kPostStartupBlocks,
+           "same-frame boost is suppressed after an OOM drop");
+    expect(burst.read(2, big_file, big.size(), 123 * BlockCache::kBlock, buf, sizeof buf, bra, io),
+           "read after OOM drop succeeds");
+    expect(burst.arena_bytes() == BlockCache::kPostStartupBlocks * BlockCache::kBlock &&
+               burst.stats().capacity == BlockCache::kPostStartupBlocks,
+           "read after OOM drop lazily reallocates at baseline capacity");
+    burst.end_frame();
+}
+
 // A scan in file order reads ahead: few reads for many blocks.
 void sequential_scan() {
     const size_t kCount = 2000, kSize = 200;  // 400 KiB: 98 blocks
@@ -547,6 +699,7 @@ int main() {
     dense_band_clustering();
     concurrent_dedup();
     shrink_and_scratch();
+    frame_boost_and_miss_burst();
     sequential_scan();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -1122,12 +1122,9 @@ Component* clone_component(const Component* src) {
     return nullptr;
 }
 
-void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids) {
-    if (!ps) return;
-    auto mapped = [&](int32_t id) {
-        auto it = id ? ids.find(id) : ids.end();
-        return it != ids.end() ? it->second : id;
-    };
+void remap_references(ParticleSystem* ps, int32_t (*remap)(int32_t, void*), void* ctx) {
+    if (!ps || !remap) return;
+    auto mapped = [&](int32_t id) { return id ? remap(id, ctx) : 0; };
     const SystemConfig& c = ps->cfg();
     bool changed = mapped(c.main.custom_space_id) != c.main.custom_space_id ||
                    mapped(c.shape.sprite_renderer_id) != c.shape.sprite_renderer_id;
@@ -1139,6 +1136,17 @@ void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int3
     w.shape.sprite_renderer_id = mapped(w.shape.sprite_renderer_id);
     if (w.sub_emitters)
         for (SubEmitter& e : w.sub_emitters.ensure().emitters) e.system_id = mapped(e.system_id);
+}
+
+void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids) {
+    remap_references(
+        ps,
+        [](int32_t id, void* ctx) -> int32_t {
+            const auto& map = *static_cast<const std::unordered_map<int32_t, int32_t>*>(ctx);
+            auto it = map.find(id);
+            return it != map.end() ? it->second : id;
+        },
+        const_cast<std::unordered_map<int32_t, int32_t>*>(&ids));
 }
 
 }  // namespace radical::particles

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "test_env.h"
 #include "player/player.h"
 #include "player/screen.h"
 #include "player/timing.h"
@@ -24,8 +25,8 @@ void expect(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_WINDOW", "hidden");
-    _putenv_s("RADICAL_FIXED_DT", "0");
+    radical::test::set_env("RADICAL_WINDOW", "hidden");
+    radical::test::set_env("RADICAL_FIXED_DT", "0");
     state.vsync_count = 1;
     state.target_frame_rate = -1;
     player::timing::init();

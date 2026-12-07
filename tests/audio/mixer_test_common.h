@@ -219,6 +219,7 @@ struct FileGate {
     std::vector<uint8_t> bytes;
     uint64_t lo = 0, hi = 0;
     std::atomic<bool> open{false};
+    std::atomic<bool> waiting{false};
     std::atomic<int> handles{0};
 };
 class GatedFile : public ser::IFile {
@@ -227,8 +228,10 @@ public:
     uint64_t size() const override { return g_->bytes.size(); }
     bool read(uint64_t off, void* dst, size_t len) override {
         if (off > g_->bytes.size() || len > g_->bytes.size() - off) return false;
-        while (off < g_->hi && off + len > g_->lo && !g_->open.load())
+        while (off < g_->hi && off + len > g_->lo && !g_->open.load()) {
+            g_->waiting.store(true);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::memcpy(dst, g_->bytes.data() + off, len);
         return true;
     }
