@@ -162,6 +162,13 @@ RADICAL_ICALL("UnityEngine.Time::get_time()", float, time_get_time, ()) {
     return float(state.in_fixed_update ? state.fixed_time : state.time);
 }
 
+// Time.fixedTime: the time the latest FixedUpdate started (scaled, seconds since start-up).
+RADICAL_ICALL("UnityEngine.Time::get_fixedTime()", float, time_get_fixed_time, ()) { return float(state.fixed_time); }
+
+RADICAL_ICALL("UnityEngine.Time::get_fixedTimeAsDouble()", double, time_get_fixed_time_double, ()) {
+    return state.fixed_time;
+}
+
 RADICAL_ICALL("UnityEngine.Time::get_timeSinceLevelLoad()", float, time_get_time_since_level_load, ()) {
     return float((state.in_fixed_update ? state.fixed_time : state.time) - state.level_load_time);
 }

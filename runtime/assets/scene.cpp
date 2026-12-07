@@ -13,6 +13,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "player/report.h"
+#include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/block_cache.h"
@@ -482,8 +483,16 @@ bool load_scene(int index, LoadedScene& out) {
             Object* obj = load(ser::ObjectHandle{f, &o});
             if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
             if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
-                if (f->object_class_id(o) == u::MonoBehaviour::kClassId)
+                if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
                     if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
+                } else if (obj->class_id == ClassID::Canvas) {
+                    // Stamp scene canvases in serialized file order rather than recursive transform-load creation
+                    // order from pass 1; Unity leaves equal-sortingOrder overlay order undocumented, and this
+                    // matches the shipped game's observed startup.
+                    auto* cv = static_cast<render::Canvas*>(obj);
+                    render::reset_canvas_enable_order(cv);
+                    render::sync_canvas_enable_order(cv);
+                }
             } else if (seen_standalone.insert(obj).second) {
                 // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene
                 // (MonoBehaviours without a GameObject): candidates for reclaiming at the scene's unload.

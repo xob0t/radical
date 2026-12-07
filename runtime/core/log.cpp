@@ -4,7 +4,6 @@
 #include <atomic>
 #ifndef __vita__
 #include <chrono>
-#include <condition_variable>
 #endif
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/cond_var.h"
 #include "core/native_thread.h"
 
 #ifdef __vita__
@@ -109,90 +109,7 @@ OnceKeyTable& once_key_table(LogOnceKeySite& site) {
     return *static_cast<OnceKeyTable*>(p);
 }
 
-// Condition variable wrapper. On PS Vita, sleeps directly on a kernel semaphore with a relative
-// kernel timeout instead of going through std::condition_variable::wait_for -> pthread-embedded's
-// pthread_cond_timedwait. In vitasdk, libstdc++'s system_clock::now() reads gettimeofday()
-// (sceKernelLibcGettimeofday), whereas pthread-embedded's pte_relmillisecs() compares against
-// ftime() -> clock_gettime(CLOCK_REALTIME) -> sceRtcGetCurrentClock(&dt, 0). When those clocks
-// disagree (e.g. local time vs UTC), the deadline is already in the past, pte_relmillisecs()
-// returns 0 ms, and timed waits return ETIMEDOUT immediately in a 100%-CPU spin — starving
-// lower-priority threads such as radical_log.
-// Callers MUST hold the mutex associated with `lock` when calling notify_one() / notify_all().
-class CondVar {
-public:
-#ifdef __vita__
-    CondVar() : sema_(sceKernelCreateSema("radical_log_cv", 0, 0, 0x7fff, nullptr)) {}
-    ~CondVar() {
-        if (sema_ >= 0) sceKernelDeleteSema(sema_);
-    }
-    CondVar(const CondVar&) = delete;
-    CondVar& operator=(const CondVar&) = delete;
-
-    void notify_one() {
-        if (waiters_ > 0) {
-            waiters_--;
-            if (sema_ >= 0) sceKernelSignalSema(sema_, 1);
-        }
-    }
-    void notify_all() {
-        if (waiters_ > 0) {
-            const int n = waiters_;
-            waiters_ = 0;
-            if (sema_ >= 0) sceKernelSignalSema(sema_, n);
-        }
-    }
-    void wait(std::unique_lock<std::mutex>& lock) {
-        if (sema_ < 0) {
-            lock.unlock();
-            sceKernelDelayThread(1000);
-            lock.lock();
-            return;
-        }
-        waiters_++;
-        lock.unlock();
-        const int rc = sceKernelWaitSema(sema_, 1, nullptr);
-        lock.lock();
-        if (rc < 0) {
-            if (waiters_ > 0) waiters_--;
-            else sceKernelPollSema(sema_, 1);
-        }
-    }
-    void wait_for_ms(std::unique_lock<std::mutex>& lock, int timeout_ms) {
-        const int clamped_ms = timeout_ms <= 0 ? 0 : std::min(timeout_ms, 3600 * 1000);
-        SceUInt timeout_us = clamped_ms > 0 ? SceUInt(clamped_ms) * 1000u : 1u;
-        if (sema_ < 0) {
-            lock.unlock();
-            sceKernelDelayThread(timeout_us);
-            lock.lock();
-            return;
-        }
-        waiters_++;
-        lock.unlock();
-        const int rc = sceKernelWaitSema(sema_, 1, &timeout_us);
-        lock.lock();
-        if (rc < 0) {
-            if (waiters_ > 0) waiters_--;
-            else sceKernelPollSema(sema_, 1);
-        }
-    }
-
-private:
-    SceUID sema_ = -1;
-    int waiters_ = 0;  // protected by the caller's mutex
-#else
-    void notify_one() { cv_.notify_one(); }
-    void notify_all() { cv_.notify_all(); }
-    void wait(std::unique_lock<std::mutex>& lock) { cv_.wait(lock); }
-    void wait_for_ms(std::unique_lock<std::mutex>& lock, int timeout_ms) {
-        cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms));
-    }
-
-private:
-    std::condition_variable cv_;
-#endif
-};
-
-void notify_cv(CondVar& cv, bool all) {
+void notify_cv(platform::CondVar& cv, bool all) {
     if (LogCvNotifyHookForTest hook = g_cv_notify_hook.load(std::memory_order_acquire)) hook(&cv);
     if (all) cv.notify_all();
     else cv.notify_one();
@@ -350,8 +267,8 @@ void console_raw(const char* text, size_t n) {
 struct Console {
     static constexpr size_t kCap = size_t(128) << 10;
     std::mutex m;
-    CondVar cv;    // the console thread: something to write
-    CondVar idle;  // waiters: everything written
+    platform::CondVar cv;    // the console thread: something to write
+    platform::CondVar idle;  // waiters: everything written
     std::unique_ptr<char[]> ring, out;
     size_t read = 0, used = 0;
     bool busy = false;
@@ -489,8 +406,8 @@ struct Log {
     // Atomic ring-ownership state so emergency_drain() never touches std::mutex q:
     //   0 = free, 1 = normal holder inside QLock, 2 = claimed by emergency_drain() (until next log_open).
     std::atomic<int> q_state{0};
-    CondVar wake;      // the writer: something queued, or stop
-    CondVar progress;  // callers: room freed, their turn, lines written
+    platform::CondVar wake;      // the writer: something queued, or stop
+    platform::CondVar progress;  // callers: room freed, their turn, lines written
     std::unique_ptr<char[]> ring;
     size_t cap = 0, read = 0, used = 0;
     // Stream positions: bytes admitted, and of them processed by the writer (written, or lost).
@@ -586,7 +503,7 @@ struct QLock {
         release_q_state();
         lock.unlock();
     }
-    void wait(CondVar& cv, int timeout_ms = 50) {
+    void wait(platform::CondVar& cv, int timeout_ms = 50) {
         release_q_state();
         cv.wait_for_ms(lock, timeout_ms);
         acquire_q_state();

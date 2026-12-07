@@ -15,7 +15,7 @@ A shader pass that has no program in either place draws nothing on the Vita and 
 | `runtime/render/program_source.{h,cpp}` | The registry: `find_cg_program`, `find_cg_pair_program`, `load_cg_programs` and the manifest parser, `cg_defines`, `cg_program_digest`, and `make_program` (on the Vita, Cg to GXP) |
 | `runtime/render/shader.{h,cpp}` | `pair_programs`: the device programs and Cg digests a vertex and a fragment variant run together |
 | `runtime/render/builtin_cg.cpp` | The built-in programs |
-| `hosts/pc/main.cpp` | `--cg-programs <manifest>` (or `RADICAL_CG_PROGRAMS`): loads a port's programs on PC so that `--probe programs` and a texture pack's pass declarations get the digests GXM would run |
+| `hosts/common/host_common.cpp` | `--cg-programs <manifest>` (or `RADICAL_CG_PROGRAMS`): loads a port's programs on PC/Linux so that `--probe programs`, `--export-cg-jobs`, and a texture pack's pass declarations get the digests GXM would run |
 | `hosts/vita/game_main.cpp` | `cg_programs` in `radical-game.txt` (`app0:cg/cg-programs.txt`; `RADICAL_CG_PROGRAMS` in `run.txt` wins) |
 | `hosts/vita/main.cpp` | The engine probes: `builtin-cg` compiles every built-in program, and the probes load `app0:cg/cg-programs.txt` when `tools/vita-engine/build.sh --cg <folder>` packed a port's programs into the VPK |
 | `tools/recovered/pack.py` | `vita.cg_programs` and `cg_program_files`: the manifest checked the way the engine reads it. `cg_digest`: the programs' fingerprint |

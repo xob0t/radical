@@ -47,7 +47,7 @@ Toolchain choices:
 - **Release, not Master.** It's faster to iterate. Master adds LTCG. Neither was compared for behaviour.
 - Bee runs each compile through `cmd /c`, and this machine's AutoRun calls doskey. So il2cpp runs in a folder with a no-op `doskey.cmd`, and `NoDefaultCurrentDirectoryInExePath` is dropped.
 
-Running it uses the host options in `hosts/pc/main.cpp`:
+Running it uses the host options in `hosts/common/host_common.cpp` (shared by `hosts/pc/main.cpp` and `hosts/linux/main.cpp`):
 
 ```
 python -I tools/recovered/build.py --pack <pack> [--work <dir>]                 # all stages
@@ -57,7 +57,7 @@ python -I tools/recovered/compare.py run --game "<game folder>" --name title --f
 python -I -m unittest discover -s tools/recovered/tests      # the checks, on synthetic inputs
 ```
 
-- `--game-assembly <dll>` and `--il2cpp-data <dir>` go together: code built from other IL needs the metadata built with it. Both must match the manifest next to the DLL, or `radical.exe` exits 2. Scenes, assets and settings still come from `--game`.
+- `--game-assembly <dll>` and `--il2cpp-data <dir>` go together for IL2CPP builds: code built from other IL needs the metadata built with it (`dn2cpp` builds embed their metadata and take no `--il2cpp-data`). Both must match `radical-manifest.txt` next to the library, or `radical.exe` exits 2. Scenes, assets and settings still come from `--game`.
 - `--plugins <dir>` replaces `<data>/Plugins/x86_64`. The folder must exist and hold every DLL the game's own plugins folder holds, so a mistyped path can't send a library to the system search; otherwise `radical.exe` exits 2.
 
 ## The driver's passes

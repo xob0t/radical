@@ -1,5 +1,6 @@
 // Engine threads outside the garbage collector (native_thread.h).
 #include "core/native_thread.h"
+#include "core/cond_var.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,9 @@ int entry(SceSize, void* argp) noexcept {
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
     body->run();
     delete body;
+    // Raw kernel threads return straight to the kernel without running pthread TLS destructors;
+    // explicitly release any CondVar kernel semaphore cached in this thread's TLS.
+    release_thread_cond_var();
     return 0;
 }
 

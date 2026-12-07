@@ -46,6 +46,7 @@ set(RADICAL_DN2CPP_DEFINES
 )
 
 set(RADICAL_DN2CPP_INCLUDES
+  "${CMAKE_CURRENT_LIST_DIR}/.."
   "${_RAD_DN}"
   "${_DN_CORE}"
   "${_DN_GC}/include"

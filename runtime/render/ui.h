@@ -14,7 +14,7 @@ namespace radical::render {
 
 class Canvas final : public Behaviour {
 public:
-    Canvas() : Behaviour(ClassID::Canvas, DeferRegister{}) { register_object(); }
+    Canvas();
     ~Canvas() override;
     void on_retire() override;
 
@@ -35,6 +35,10 @@ public:
     float scale_factor = 1.0f;
     float reference_pixels_per_unit = 100.0f;
     int32_t render_order = 0;
+    // Monotonic sequence assigned when active+enabled (serialized file order at scene load, then activation order
+    // at runtime); 0 while inactive. Unity leaves equal-sortingOrder overlay order undocumented, and this tie-break
+    // matches the shipped game's observed startup behaviour.
+    uint64_t enable_order = 0;
 
     // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
     float last_driven_w = -1.0f;
@@ -113,31 +117,22 @@ public:
     struct Data {
         struct GpuCache {
             const gfx::Device* dev = nullptr;
-            uint64_t ib_mesh_version = 0;
+            uint64_t mesh_version = 0;
+            Matrix4 to_canvas = Matrix4::identity();
+            Color color{1, 1, 1, 1};
+            float eff_a = 1.0f;
             geometry::Span ib;
-            uint32_t ib_bytes = 0;
-            uint32_t ib_count = 0;
-            bool ib_index32 = false;
-            bool ib_attempted = false;
-
-            uint64_t vb_mesh_version = 0;
-            Matrix4 vb_to_canvas = Matrix4::identity();
-            Color vb_color{1, 1, 1, 1};
-            float vb_eff_a = 1.0f;
             geometry::Span vb;
+            uint32_t ib_bytes = 0;
             uint32_t vb_bytes = 0;
             uint32_t vb_stride = 0;
             uint32_t vb_vertex_count = 0;
-            gfx::VertexAttrib vb_attribs[Mesh::kChannels]{};
-            int vb_attrib_count = 0;
+            bool has_state = false;
+            bool promote_tried = false;
 
-            uint64_t last_mesh_version = 0;
-            Matrix4 last_to_canvas = Matrix4::identity();
-            Color last_color{1, 1, 1, 1};
-            float last_eff_a = 1.0f;
-            bool last_valid = false;
-
+            ~GpuCache() { release_all(); }
             void release_vb();
+            void release_ib();
             void release_all();
         };
 
@@ -153,7 +148,7 @@ public:
         Texture* texture = nullptr;
         Texture* alpha_texture = nullptr;
         std::vector<SecondaryTexture> secondary_textures;
-        mutable GpuCache gpu_cache;
+        mutable std::unique_ptr<GpuCache> gpu_cache;
     };
 
     Color color{1, 1, 1, 1};
@@ -191,6 +186,14 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 // Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)
 // that should draw in `cam`.
 std::vector<Canvas*> canvases_for_camera(Camera* cam);
+// Tracks canvas activation order (serialized file order at scene load, then active+enabled order at runtime).
+// Unity documents equal-sortingOrder overlay order as undefined; this deterministic tie-break matches the shipped
+// game's observed startup behaviour instead of depending on recursive transform-load creation order.
+// Returns true iff `c` is currently live and active.
+bool sync_canvas_enable_order(Canvas* c);
+void reset_canvas_enable_order(Canvas* c);
+// Collects active ScreenSpaceOverlay canvases sorted in render order.
+std::vector<Canvas*> sorted_overlay_canvases();
 // Renders all active ScreenSpaceOverlay canvases onto the back buffer after cameras finish.
 void render_overlay_canvases();
 

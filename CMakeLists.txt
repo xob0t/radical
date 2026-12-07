@@ -292,6 +292,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
+  radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
@@ -404,6 +405,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(rect_dimensions SOURCES tests/render/rect_dimensions_test.cpp RUNTIME BUILD_DIR)
   # Canvas.renderMode and worldCamera of a nested canvas are its root's.
   radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
+  # Screen Space - Overlay canvas draw order: sortingOrder, then CanvasManager enable order.
+  radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
@@ -457,6 +460,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
   if(RADICAL_TEST_PYTHON)
+    add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)

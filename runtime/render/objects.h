@@ -309,29 +309,32 @@ public:
     // calls until the shader or PropertySheet version changes.
     int32_t compute_crc() const;
 
-    // Per-material resolved single-pass variant/program & batching eligibility cache (populated
+    // Per-material resolved single-pass variant/program & batching eligibility cache (allocated
     // lazily by renderer.cpp, validated against shader instance id, subshader, device, and keyword
     // generations). Slot 0: no extra_keywords; Slot 1: single extra keyword (e.g. UNITY_UI_CLIP_RECT).
     struct PassCache {
-        int32_t shader_id = 0;
+        uint64_t global_kw_gen = ~uint64_t(0);
+        uint64_t mat_kw_ver = 0;
         const ShaderData* sd = nullptr;
         const SubShader* sub = nullptr;
         const gfx::Device* dev = nullptr;
-        uint64_t global_kw_gen = ~uint64_t(0);
-        uint64_t mat_kw_ver = 0;
-        size_t mat_kw_count = 0;
-        bool camera_pass_only = false;
-        bool valid_single_pass = false;
-        int32_t single_pass_index = -1;
         const ProgramVariant* vs = nullptr;
         const ProgramVariant* ps = nullptr;
         PairPrograms programs;
+        size_t mat_kw_count = 0;
+        int32_t shader_id = 0;
+        int32_t single_pass_index = -1;
+        bool camera_pass_only = false;
+        bool valid_single_pass = false;
         bool batch_checked = false;
         bool allows_cpu_xform = false;
         bool allows_geom_batch = false;
-        std::string extra_kw;
     };
-    mutable PassCache pass_cache_[2];
+    struct PassCaches {
+        PassCache slots[2];
+        std::string slot1_extra_kw;
+    };
+    mutable std::unique_ptr<PassCaches> pass_cache_;
 
 private:
     mutable uint64_t crc_props_version_ = 0;
