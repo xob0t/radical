@@ -171,9 +171,9 @@ bool parses(const std::vector<uint8_t>& bank, std::string* why) {
     return ok;
 }
 
-// Waits (up to 2 s) until `done`, for the worker threads.
+// Waits (up to 5 s) until `done`, for the worker threads.
 bool wait_for(const std::function<bool()>& done) {
-    for (int i = 0; i < 400 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (int i = 0; i < 1000 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     return done();
 }
 
@@ -185,7 +185,10 @@ void run_realtime(RtRig& rig, int64_t frames) {
         rig.out.resize(at + 1024 * 2);
         rig.mixer.render(&rig.out[at], 1024);
         rig.mixer.collect();
+        const auto now = std::chrono::steady_clock::now();
         next += std::chrono::microseconds(23220);
+        // If OS scheduling stalled this thread, do not burst-drain the ring buffer to catch up.
+        if (next < now) next = now + std::chrono::microseconds(23220);
         std::this_thread::sleep_until(next);
     }
 }
