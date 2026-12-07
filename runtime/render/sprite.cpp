@@ -702,8 +702,8 @@ void on_component_attached_or_unlinked(Component* c) {
 
 void ensure_sprite_hooks() {
     static const bool installed = []() {
-        set_game_object_activity_hook(on_game_object_activity_changed);
-        set_component_attach_hook(on_component_attached_or_unlinked);
+        add_game_object_activity_hook(on_game_object_activity_changed);
+        add_component_attach_hook(on_component_attached_or_unlinked);
         return true;
     }();
     (void)installed;

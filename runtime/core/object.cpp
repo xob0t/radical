@@ -110,7 +110,7 @@ std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
-uint32_t g_next_creation = 0;
+std::atomic<uint32_t> g_next_creation{0};
 constexpr int32_t kRecycledIdBase = -0x40000000;
 int32_t g_next_recycled_id = kRecycledIdBase;
 
@@ -325,19 +325,29 @@ void evict_main_id(int32_t id) {
 }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
-std::atomic<GameObjectActivityHook> g_activity_hook{nullptr};
-std::atomic<ComponentAttachHook> g_component_attach_hook{nullptr};
+constexpr size_t kMaxActivityHooks = 8;
+std::mutex g_hooks_mutex;
+std::atomic<GameObjectActivityHook> g_activity_hooks[kMaxActivityHooks] = {};
+std::atomic<size_t> g_activity_hook_count{0};
+std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
+std::atomic<size_t> g_component_attach_hook_count{0};
 
 bool is_activity_observed_component(const Component* c) {
-    return c && c->class_id == ClassID::SpriteRenderer;
+    return c && (c->class_id == ClassID::SpriteRenderer || c->class_id == ClassID::Animator);
 }
 
 void notify_activity_changed(GameObject* go) {
-    if (GameObjectActivityHook hook = g_activity_hook.load(std::memory_order_acquire)) hook(go);
+    const size_t n = g_activity_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        if (GameObjectActivityHook hook = g_activity_hooks[i].load(std::memory_order_relaxed)) hook(go);
+    }
 }
 
 void notify_component_attach(Component* c) {
-    if (ComponentAttachHook hook = g_component_attach_hook.load(std::memory_order_acquire)) hook(c);
+    const size_t n = g_component_attach_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        if (ComponentAttachHook hook = g_component_attach_hooks[i].load(std::memory_order_relaxed)) hook(c);
+    }
 }
 
 // Graveyard: logically destroyed Objects wait here until a safe point (frame boundary or top-level
@@ -670,7 +680,7 @@ void Object::register_object() {
     }
 
     // Commit point (noexcept): publish count and registered_ only once all allocations succeeded.
-    creation = g_next_creation++;
+    creation = g_next_creation.fetch_add(1, std::memory_order_acq_rel);
     class_index = uint32_t(cv.size());
     cv.push_back(this);
     record_class_delta_locked(class_id, this, true);
@@ -681,12 +691,42 @@ void Object::register_object() {
     cache_live_object(this);
 }
 
+uint32_t next_object_creation() { return g_next_creation.load(std::memory_order_acquire); }
+
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
-void set_game_object_activity_hook(GameObjectActivityHook hook) {
-    g_activity_hook.store(hook, std::memory_order_release);
+
+void add_game_object_activity_hook(GameObjectActivityHook hook) {
+    if (!hook) return;
+    std::lock_guard<std::mutex> lock(g_hooks_mutex);
+    const size_t n = g_activity_hook_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; i++) {
+        if (g_activity_hooks[i].load(std::memory_order_relaxed) == hook) return;
+    }
+    if (n < kMaxActivityHooks) {
+        g_activity_hooks[n].store(hook, std::memory_order_relaxed);
+        g_activity_hook_count.store(n + 1, std::memory_order_release);
+    } else {
+        assert(false && "GameObject activity hook table full");
+        RWARN_ONCE("object", "GameObject activity hook table full (limit %zu); ignoring extra registration",
+                   kMaxActivityHooks);
+    }
 }
-void set_component_attach_hook(ComponentAttachHook hook) {
-    g_component_attach_hook.store(hook, std::memory_order_release);
+
+void add_component_attach_hook(ComponentAttachHook hook) {
+    if (!hook) return;
+    std::lock_guard<std::mutex> lock(g_hooks_mutex);
+    const size_t n = g_component_attach_hook_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; i++) {
+        if (g_component_attach_hooks[i].load(std::memory_order_relaxed) == hook) return;
+    }
+    if (n < kMaxActivityHooks) {
+        g_component_attach_hooks[n].store(hook, std::memory_order_relaxed);
+        g_component_attach_hook_count.store(n + 1, std::memory_order_release);
+    } else {
+        assert(false && "Component attach hook table full");
+        RWARN_ONCE("object", "Component attach hook table full (limit %zu); ignoring extra registration",
+                   kMaxActivityHooks);
+    }
 }
 
 void set_allow_destroy_under_snapshot_for_test(bool allow) {
@@ -1025,6 +1065,23 @@ void PlayableDirector::set_playable_asset(Object* o) {
 Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : nullptr; }
 
 void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
+
+void Animator::on_retire() {
+    const bool had_go = game_object != nullptr;
+    Component::on_retire();
+    if (!had_go) notify_component_attach(this);
+}
+
+Animator::~Animator() {
+    destroying = true;
+    destroyed = true;
+    begin_destroy();
+    if (!retired_) {
+        const bool had_go = game_object != nullptr;
+        unlink_component();
+        if (!had_go) notify_component_attach(this);
+    }
+}
 
 namespace {
 

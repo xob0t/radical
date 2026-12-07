@@ -16,6 +16,7 @@
 //   (Evaluate), a track in a gap leaving the tracks before it, a destroyed director's pose released;
 // - Timeline clip timing: extrapolation and its weights, the held last frame, infinite clips, authored mix curves.
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -25,6 +26,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "player/player.h"
 #include "animation/timeline.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
@@ -1365,6 +1367,209 @@ int main() {
         delete anim_a;
         delete tr_a;
         delete go_a;
+    }
+
+    // Active-Animator index: tracks hierarchy activity, Behaviour.enabled, note_inactive timing,
+    // mid-pass same-frame activation in creation order, and detached destruction.
+    {
+        const size_t base_idx = anim::active_animator_index_size();
+        GameObject* parent = make_go("idx_parent", nullptr);
+        parent->set_active_self(false);
+
+        auto pos_clip = [&](const char* cname, float xval) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = 1;  // Transform.localPosition (3 floats)
+            b.type_id = int32_t(ClassID::Transform);
+            b.first_curve = 0;
+            d->bindings = {b};
+            d->constants = {xval, 0.0f, 0.0f};
+            return make_clip(cname, 1.0f, true, d);
+        };
+        auto act_clip = [&](const char* cname, const char* target_path) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = h(target_path);
+            b.attribute = h("m_IsActive");
+            b.type_id = int32_t(ClassID::GameObject);
+            b.first_curve = 0;
+            d->bindings = {b};
+            d->constants = {1.0f};
+            return make_clip(cname, 1.0f, true, d);
+        };
+        auto simple_ctrl = [&](AnimationClip* cl) {
+            anim::StateMachine sm;
+            sm.states = {state("S", 0)};
+            return make_ctrl({cl}, {}, {sm}, {anim::Layer{}});
+        };
+
+        // 1. Inactive subtree stays out of the active index.
+        GameObject* child = make_go("idx_child", parent->transform());
+        auto* ca = new Animator();
+        AnimationClip* c_clip = pos_clip("ChildX", 7.0f);
+        auto* c_ctrl = simple_ctrl(c_clip);
+        ca->controller = c_ctrl;
+        ca->write_defaults_on_disable = true;
+        child->add_component(ca);
+        expect(anim::active_animator_index_size() == base_idx,
+               "active index: inactive subtree Animator stays out of index");
+
+        // 2. Activating parent inserts child; running sets default (0) -> 7.
+        parent->set_active_self(true);
+        expect(anim::active_animator_index_size() == base_idx + 1,
+               "active index: activating parent inserts child Animator");
+        step(1, 0.1f);
+        expect(near(child->transform()->local_position.x, 7.0f),
+               "active index: activated child Animator evaluates");
+
+        // 3. Disabling keeps it indexed until update() runs note_inactive (writing default 0), then drops it.
+        player::set_behaviour_enabled(ca, false);
+        expect(anim::active_animator_index_size() == base_idx + 1,
+               "active index: disabled previously-active Animator stays queued for note_inactive");
+        step(1, 0.1f);
+        expect(near(child->transform()->local_position.x, 0.0f) &&
+                   anim::active_animator_index_size() == base_idx,
+               "active index: update() runs write_defaults_on_disable and removes disabled Animator");
+
+        // 4. Re-enabling via set_behaviour_enabled re-inserts and evaluates.
+        player::set_behaviour_enabled(ca, true);
+        expect(anim::active_animator_index_size() == base_idx + 1,
+               "active index: re-enabling Animator re-inserts into index");
+        step(1, 0.1f);
+        expect(near(child->transform()->local_position.x, 7.0f),
+               "active index: re-enabled Animator evaluates again");
+
+        // 5. Mid-pass activation: earlier Animator activating a later-creation inactive GameObject
+        //    evaluates the later Animator on the SAME frame (matching full-table creation order),
+        //    while an earlier-creation inactive GameObject waits for the next frame.
+        GameObject* mid_root = make_go("mid_root", nullptr);
+        GameObject* early_go = make_go("early_go", mid_root->transform());
+        early_go->set_active_self(false);
+        auto* early_a = new Animator();
+        AnimationClip* early_clip = pos_clip("EarlyX", 11.0f);
+        auto* early_ctrl = simple_ctrl(early_clip);
+        early_a->controller = early_ctrl;
+        early_go->add_component(early_a);
+
+        auto* driver_a = new Animator();
+        AnimationClip* drv_late_clip = act_clip("ActivateLate", "late_go");
+        auto* drv_late_ctrl = simple_ctrl(drv_late_clip);
+        driver_a->controller = drv_late_ctrl;
+        mid_root->add_component(driver_a);
+
+        GameObject* late_go = make_go("late_go", mid_root->transform());
+        late_go->set_active_self(false);
+        auto* late_a = new Animator();
+        AnimationClip* late_clip = pos_clip("LateX", 19.0f);
+        auto* late_ctrl = simple_ctrl(late_clip);
+        late_a->controller = late_ctrl;
+        late_go->add_component(late_a);
+
+        step(1, 0.1f);
+        expect(late_go->active_in_hierarchy() && near(late_go->transform()->local_position.x, 19.0f),
+               "active index: later-creation Animator activated mid-pass runs on the same frame");
+
+        // Activate earlier-creation inactive Animator mid-pass -> must wait for the NEXT frame.
+        AnimationClip* drv_early_clip = act_clip("ActivateEarly", "early_go");
+        auto* drv_early_ctrl = simple_ctrl(drv_early_clip);
+        anim::set_controller(driver_a, drv_early_ctrl);
+        step(1, 0.1f);
+        expect(early_go->active_in_hierarchy() && near(early_go->transform()->local_position.x, 0.0f),
+               "active index: earlier-creation Animator activated mid-pass waits for next frame");
+        step(1, 0.1f);
+        expect(near(early_go->transform()->local_position.x, 11.0f),
+               "active index: earlier-creation Animator evaluates on the following frame");
+
+        // 6. Retiring a detached Animator that still had was_active=true cleans up its index slot.
+        retire_object(parent);  // unlinks child? parent unlink only affects parent's components
+        retire_object(child);   // unlinks ca while ca->runtime->was_active == true
+        retire_object(ca);
+        retire_object(late_a);
+        retire_object(driver_a);
+        retire_object(early_a);
+        retire_object(late_go);
+        retire_object(early_go);
+        retire_object(mid_root);
+        flush_graveyard();
+        expect(anim::active_animator_index_size() == base_idx,
+               "active index: retiring active/detached Animators leaves index count unchanged");
+
+        // 7. Prefab-asset (persistent_asset) Animator stepped via update_one never enters the active index
+        // and never gets note_inactive defaults written onto the asset during anim::update().
+        {
+            GameObject* prefab_go = make_go("prefab_anim_go", nullptr);
+            prefab_go->persistent_asset = true;
+            auto* prefab_a = new Animator();
+            prefab_a->persistent_asset = true;
+            prefab_a->controller = c_ctrl;
+            prefab_a->write_defaults_on_disable = true;
+            prefab_go->add_component(prefab_a);
+            anim::update_one(prefab_a, 0.1f);
+            expect(anim::active_animator_index_size() == base_idx,
+                   "active index: persistent_asset Animator stepped via update_one stays out of active index");
+            prefab_go->set_active_self(false);
+            step(1, 0.1f);
+            expect(near(prefab_go->transform()->local_position.x, 7.0f),
+                   "active index: persistent_asset Animator does not get note_inactive write-defaults");
+            retire_object(prefab_a);
+            retire_object(prefab_go);
+            flush_graveyard();
+        }
+
+        // 8. Bulk deactivation stress test: SetActive(false) on a root holding N running Animators
+        // must drain note_inactive in O(N) without quadratic re-copy/re-sort per Animator.
+        for (int bulk_n : {500, 1000, 2000}) {
+            GameObject* bulk_root = make_go("bulk_root", nullptr);
+            std::vector<GameObject*> bulk_gos;
+            std::vector<Animator*> bulk_anims;
+            bulk_gos.reserve(size_t(bulk_n));
+            bulk_anims.reserve(size_t(bulk_n));
+            for (int i = 0; i < bulk_n; ++i) {
+                GameObject* g = make_go("bulk_child", bulk_root->transform());
+                auto* ba = new Animator();
+                ba->controller = c_ctrl;
+                ba->write_defaults_on_disable = true;
+                g->add_component(ba);
+                bulk_gos.push_back(g);
+                bulk_anims.push_back(ba);
+            }
+            step(1, 0.1f);  // mark all N running (was_active = true)
+            expect(anim::active_animator_index_size() == base_idx + size_t(bulk_n),
+                   "bulk deactivation: all running Animators indexed");
+
+            bulk_root->set_active_self(false);
+            const auto t0 = std::chrono::steady_clock::now();
+            step(1, 0.1f);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double bulk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::printf("bulk deactivation stress (N=%d): %.3f ms\n", bulk_n, bulk_ms);
+            expect(anim::active_animator_index_size() == base_idx,
+                   "bulk deactivation: all Animators evicted after single note_inactive pass");
+            expect(near(bulk_gos.front()->transform()->local_position.x, 0.0f) &&
+                       near(bulk_gos.back()->transform()->local_position.x, 0.0f),
+                   "bulk deactivation: write_defaults_on_disable restored defaults across bulk subtree");
+            // Quadratic regression was ~20 ms on PC for N=2000; linear pass stays well under 10 ms.
+            expect(bulk_ms < 10.0, "bulk deactivation: drain stays O(N) (< 10 ms)");
+
+            for (Animator* ba : bulk_anims) retire_object(ba);
+            for (GameObject* g : bulk_gos) retire_object(g);
+            retire_object(bulk_root);
+            flush_graveyard();
+            expect(anim::active_animator_index_size() == base_idx,
+                   "bulk deactivation: cleanup leaves active index unchanged");
+        }
+
+        delete drv_early_ctrl;
+        delete drv_early_clip;
+        delete late_ctrl;
+        delete late_clip;
+        delete drv_late_ctrl;
+        delete drv_late_clip;
+        delete early_ctrl;
+        delete early_clip;
+        delete c_ctrl;
+        delete c_clip;
     }
 
     delete move;

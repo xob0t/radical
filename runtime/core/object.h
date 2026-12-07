@@ -540,7 +540,8 @@ public:
 class Animator final : public Behaviour {
 public:
     Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
-    ~Animator() override { begin_destroy(); }
+    ~Animator() override;
+    void on_retire() override;
     RuntimeAnimatorController* controller = nullptr;
     // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
     // reads as null instead of dangling.
@@ -567,6 +568,8 @@ public:
 
     // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
     void ensure_initialized();
+    // Slot inside animation/animator.cpp's active-animator index (-1 when absent).
+    int32_t active_slot = -1;
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
@@ -621,14 +624,16 @@ private:
     bool has_activity_observer_ = false;
 };
 
-// Hooks notified when a GameObject with an observed component (e.g. SpriteRenderer) flips
-// active_in_hierarchy(), or when an observed component is attached/unlinked, or when an object is
-// marked persistent_asset after attach (prefab finishing).
+// Hooks notified when a GameObject with an observed component (SpriteRenderer, Animator) flips
+// active_in_hierarchy(), or when an observed component is attached/unlinked/retired, or when an
+// object is marked persistent_asset after attach (prefab finishing). Multiple observers may register.
 using GameObjectActivityHook = void (*)(GameObject* go);
 using ComponentAttachHook = void (*)(Component* c);
-void set_game_object_activity_hook(GameObjectActivityHook hook);
-void set_component_attach_hook(ComponentAttachHook hook);
+void add_game_object_activity_hook(GameObjectActivityHook hook);
+void add_component_attach_hook(ComponentAttachHook hook);
 void notify_persistent_asset_changed(Object* o);
+// Next Object::creation value to be assigned (monotonically increasing).
+uint32_t next_object_creation();
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object

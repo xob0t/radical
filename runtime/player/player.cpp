@@ -2891,6 +2891,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled) {
     if (!b || b->enabled == enabled) return;
     b->enabled = enabled;
     physics2d::behaviour_enabled_changed(b);
+    anim::behaviour_enabled_changed(b);
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
     if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
         send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");
