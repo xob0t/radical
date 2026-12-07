@@ -841,12 +841,14 @@ static void *radical_alloc_memblock(const char *name, SceKernelMemBlockType type
     memset(&fm, 0, sizeof(fm));
     fm.size = sizeof(fm);
     if (sceKernelGetFreeMemorySize(&fm) == 0) {
+        const uint32_t free_user = (int32_t)fm.size_user > 0 ? (uint32_t)fm.size_user : 0u;
+        const uint32_t free_phycont = (int32_t)fm.size_phycont > 0 ? (uint32_t)fm.size_phycont : 0u;
         sceClibPrintf("vita_platform: GC heap +%u KiB (%s, total %llu KiB); kernel free: user %u KiB, phycont %u KiB\n",
                       (unsigned)(size >> 10),
                       type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW ? "phycont" : "user",
                       radical_arena_bytes >> 10,
-                      (unsigned)(fm.size_user >> 10),
-                      (unsigned)(fm.size_phycont >> 10));
+                      (unsigned)(free_user >> 10),
+                      (unsigned)(free_phycont >> 10));
     }
     return base;
 }
