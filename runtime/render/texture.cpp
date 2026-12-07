@@ -209,12 +209,34 @@ void Texture2D::apply(bool update_mips, bool make_non_readable) {
     }
 }
 
+namespace {
+
+// Ensures a SerializedFile's object table is loaded for a deferred lookup (e.g. a Texture2D
+// embedded in a level* scene file whose table was released after load_scene()) and releases it
+// again on scope exit if it was released on entry.
+struct ScopedObjectTable {
+    serialize::AssetDatabase& db;
+    serialize::SerializedFile* file = nullptr;
+    bool release_on_exit = false;
+
+    ScopedObjectTable(serialize::AssetDatabase& d, serialize::SerializedFile* f) : db(d), file(f) {
+        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
+    }
+    ~ScopedObjectTable() {
+        if (release_on_exit) db.release_object_table(file);
+    }
+};
+
+}  // namespace
+
 void Texture2D::load_source() {
     if (source_loaded || !source) return;
     source_loaded = true;
     serialize::AssetDatabase& db = assets::db();
+    ScopedObjectTable table(db, source.file);
+    serialize::ObjectHandle h = db.find(source.file, source.path_id);
     serialize::unity::Texture2D t;
-    if (!db.load(source, t)) return;
+    if (!db.load(h, t)) return;
     // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
     // falls through to the asset's own data. The reader is for the check of its own texels, on data the pack isn't
     // bound to.
@@ -222,7 +244,7 @@ void Texture2D::load_source() {
         return !t.stream_data.empty() ? db.read_stream(t.stream_data, out)
                                       : t.image_data.size && db.read_blob(source.file, t.image_data, out);
     };
-    if (texture_subst::load(*this, source.file->name(), source.info->path_id, t, own) == texture_subst::Load::Loaded)
+    if (texture_subst::load(*this, source.file->name(), source.path_id, t, own) == texture_subst::Load::Loaded)
         return;
     // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
     // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
@@ -262,8 +284,11 @@ void Texture2D::load_source() {
 
 bool Texture2D::is_readable() {
     if (readable && source && !source_loaded) {
+        serialize::AssetDatabase& db = assets::db();
+        ScopedObjectTable table(db, source.file);
+        serialize::ObjectHandle h = db.find(source.file, source.path_id);
         serialize::unity::Texture2D t;
-        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
             load_source();
     }
     return readable;
@@ -311,11 +336,14 @@ void Texture2D::sampled_size(int& w, int& h) const {
         h = stored_height;
         return;
     }
-    if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.info->path_id, w, h)) {
+    if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.path_id, w, h)) {
         if (!readable) return;
         // A readable asset is substituted only when the pack approves it (texture_subst.h).
+        serialize::AssetDatabase& db = assets::db();
+        ScopedObjectTable table(db, source.file);
+        serialize::ObjectHandle h = db.find(source.file, source.path_id);
         serialize::unity::Texture2D t;
-        if (assets::db().load(source, t) && texture_subst::approved_readable(source.file->name(), source.info->path_id, t))
+        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
             return;
     }
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
@@ -611,7 +639,7 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     tex->mip_bias = t.mip_bias;
     tex->wrap_u = t.wrap_u;
     tex->wrap_v = t.wrap_v;
-    tex->source = h;
+    tex->source = serialize::ObjectRef::from(h);
     tex->managed_class = render_classes().texture2d;
     return tex;
 }
