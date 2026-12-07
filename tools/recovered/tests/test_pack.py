@@ -251,6 +251,70 @@ class PackLoad(unittest.TestCase):
             data["vita"]["gc_time_slice_ms"] = ms
             self.assertEqual(packs.load(self.write(data, f"vita-gc-{ms}"), self.env).vita.gc_time_slice_ms, ms)
 
+    def test_vita_env(self):
+        base = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
+                "platform": "WindowsPlayer"}
+        data = copy.deepcopy(FULL)
+        data["vita"] = dict(base)
+        self.assertEqual(packs.load(self.write(data, "vita-env-none"), self.env).vita.env, {})
+        data["vita"] = dict(base, env={})
+        self.assertEqual(packs.load(self.write(data, "vita-env-empty"), self.env).vita.env, {})
+        # Exact 1022-byte line: "env A=" (6 bytes) + 1016 bytes = 1022 bytes.
+        max_val = "x" * (packs.VITA_CONFIG_LINE_MAX_BYTES - len("env A="))
+        data["vita"] = dict(base, env={
+            "Z_GAME_FLAG": "hello world",
+            "RADICAL_VITA_GXM_PREWARM_LPDDR_MIB": "16",
+            "GAME_EMPTY": "",
+            "_PRIVATE_1": "a=b;c:/d",
+            "A": max_val,
+        })
+        v = packs.load(self.write(data, "vita-env-ok"), self.env).vita
+        self.assertEqual(list(v.env.keys()), [
+            "A", "GAME_EMPTY", "RADICAL_VITA_GXM_PREWARM_LPDDR_MIB", "Z_GAME_FLAG", "_PRIVATE_1",
+        ])
+        self.assertEqual(v.env["RADICAL_VITA_GXM_PREWARM_LPDDR_MIB"], "16")
+        self.assertEqual(v.env["GAME_EMPTY"], "")
+        self.assertEqual(v.env["Z_GAME_FLAG"], "hello world")
+        self.assertEqual(v.env["_PRIVATE_1"], "a=b;c:/d")
+        self.assertEqual(v.env["A"], max_val)
+
+    def test_vita_env_refused(self):
+        good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
+                "platform": "WindowsPlayer"}
+        for bad in ([], "FOO=1", 123, None, True):
+            with self.subTest(env=bad):
+                self.refused(lambda d: d.update(vita=dict(good, env=bad)), "vita.env: expected an object")
+        for bad_name in ("", "1FOO", "foo", "FOO-BAR", "FOO BAR", "FOO=1", "FOO\n", "FOO.BAR"):
+            with self.subTest(name=bad_name):
+                self.refused(lambda d: d.update(vita=dict(good, env={bad_name: "1"})),
+                             "not a valid environment variable name")
+        for bad_val in (16, True, None, ["16"], {"a": "b"}):
+            with self.subTest(val=bad_val):
+                self.refused(lambda d: d.update(vita=dict(good, env={"RADICAL_X": bad_val})),
+                             "vita.env.RADICAL_X: expected a string value")
+        for bad_val in ("16\n", "16\r", "a\r\nb", "a\x00b", "a\tb", "a\x7fb", "a\u2028b", "a\u2029b", "a\u0085b"):
+            with self.subTest(ctrl=bad_val):
+                self.refused(lambda d: d.update(vita=dict(good, env={"RADICAL_X": bad_val})),
+                             "must not contain newlines or control characters")
+        for bad_val in ("16 ", " "):
+            with self.subTest(trail=bad_val):
+                self.refused(lambda d: d.update(vita=dict(good, env={"RADICAL_X": bad_val})),
+                             "must not have trailing whitespace")
+        too_long = "x" * (packs.VITA_CONFIG_LINE_MAX_BYTES - len("env A=") + 1)
+        self.refused(lambda d: d.update(vita=dict(good, env={"A": too_long})), "line limit")
+        # Multi-byte UTF-8 exceeding byte limit even when char count is smaller.
+        utf8_too_long = "\u3042" * (packs.VITA_CONFIG_LINE_MAX_BYTES // 3)
+        self.refused(lambda d: d.update(vita=dict(good, env={"A": utf8_too_long})), "line limit")
+        # Duplicate keys inside vita.env are refused by JSON loader.
+        d = self.write(FULL, "vita-env-dup")
+        data = copy.deepcopy(FULL)
+        data["vita"] = dict(good, env={"RADICAL_X": "1"})
+        raw = json.dumps(data).replace('"RADICAL_X": "1"', '"RADICAL_X": "1", "RADICAL_X": "2"')
+        (d / "game-pack.json").write_text(raw, encoding="utf-8")
+        with self.assertRaises(packs.PackError) as e:
+            packs.load(d, self.env)
+        self.assertIn("appears twice", str(e.exception))
+
     def cg_folder(self, name, manifest, files=None):
         d = self.write(FULL, name) / "cg"
         d.mkdir(exist_ok=True)

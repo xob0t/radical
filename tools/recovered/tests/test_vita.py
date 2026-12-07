@@ -565,6 +565,43 @@ class VitaPackage(Chain):
         bi = json.loads((self.p.package / "build-info.json").read_text(encoding="utf-8"))
         self.assertEqual(bi["vita"]["short_title"], "Demo Bubble")
 
+    def test_package_writes_vita_env_sorted(self):
+        self.chain()
+        # No env lines emitted when vita.env is empty.
+        build.stage_package(self.p, self.a)
+        cfg_empty = (self.p.package / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertFalse(any(line.startswith("env ") for line in cfg_empty.splitlines()))
+        bi_empty = json.loads((self.p.package / "build-info.json").read_text(encoding="utf-8"))
+        self.assertNotIn("env", bi_empty["vita"])
+
+        # Unsorted entries in vita.env are emitted in sorted name order.
+        self.p.pack.vita.env = {
+            "Z_GAME_FLAG": "on",
+            "RADICAL_VITA_GXM_PREWARM_LPDDR_MIB": "16",
+            "A_PREFIX_MODE": "a=b;c",
+        }
+        build.stage_package(self.p, self.a)
+        cfg = (self.p.package / "radical-game.txt").read_text(encoding="utf-8")
+        env_lines = [line for line in cfg.splitlines() if line.startswith("env ")]
+        self.assertEqual(env_lines, [
+            "env A_PREFIX_MODE=a=b;c",
+            "env RADICAL_VITA_GXM_PREWARM_LPDDR_MIB=16",
+            "env Z_GAME_FLAG=on",
+        ])
+        bi = json.loads((self.p.package / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(bi["vita"]["env"].items()), [
+            ("A_PREFIX_MODE", "a=b;c"),
+            ("RADICAL_VITA_GXM_PREWARM_LPDDR_MIB", "16"),
+            ("Z_GAME_FLAG", "on"),
+        ])
+        files, _ = vita.package_files(self.p.package)
+        self.assertIn("radical-game.txt", [n for _, n in files])
+
+        # Programmatic invalid mutation is still caught by vita_config.
+        self.p.pack.vita.env = {"BAD": "line1\nline2"}
+        with self.assertRaises(packs.PackError):
+            build.vita_config(self.p)
+
     def test_stage_vpk_injects_livearea_and_records_provenance(self):
         from PIL import Image
         sys.path.insert(0, str(TOOLS.parent / "web-builder"))
