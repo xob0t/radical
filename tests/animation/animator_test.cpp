@@ -1275,6 +1275,98 @@ int main() {
         }
     }
 
+    // Pooled EvalScratch re-entrancy: an AnimationEvent firing on Animator A may step Animator B
+    // via anim::update_one() without clobbering A's pending events or B's pose.
+    {
+        static Animator* nested_target = nullptr;
+        static int nested_after = 0;
+        auto* go_a = new GameObject();
+        auto* tr_a = new Transform();
+        go_a->add_component(tr_a);
+        auto* anim_a = new Animator();
+        go_a->add_component(anim_a);
+
+        auto* go_b = new GameObject();
+        auto* tr_b = new Transform();
+        go_b->add_component(tr_b);
+        auto* anim_b = new Animator();
+        go_b->add_component(anim_b);
+        nested_target = anim_b;
+
+        auto d_a = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        add_streamed_curve(*d_a, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.first_curve = 0;
+            d_a->bindings.push_back(b);
+            anim::Event e1;
+            e1.time = 0.2f;
+            e1.function = "step_other";
+            e1.message_options = 1;
+            d_a->events.push_back(e1);
+            anim::Event e2;
+            e2.time = 0.4f;
+            e2.function = "after_nested";
+            e2.message_options = 1;
+            d_a->events.push_back(e2);
+        }
+        AnimationClip* clip_a = make_clip("NestedA", 1.0f, false, d_a);
+
+        auto d_b = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 20.0f}}, true);
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        add_streamed_curve(*d_b, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.first_curve = 0;
+            d_b->bindings.push_back(b);
+        }
+        AnimationClip* clip_b = make_clip("NestedB", 1.0f, false, d_b);
+
+        auto make_single_ctrl = [](AnimationClip* clip) {
+            anim::StateMachine sm;
+            sm.states.push_back(state("Play", 0));
+            anim::Layer layer;
+            layer.state_machine = 0;
+            layer.default_weight = 1.0f;
+            return make_ctrl({clip}, {}, {std::move(sm)}, {std::move(layer)});
+        };
+        RuntimeAnimatorController* ctrl_a = make_single_ctrl(clip_a);
+        RuntimeAnimatorController* ctrl_b = make_single_ctrl(clip_b);
+        anim_a->controller = ctrl_a;
+        anim_b->controller = ctrl_b;
+
+        nested_after = 0;
+        anim::set_event_observer_for_test([](GameObject*, const anim::Event& e) {
+            if (e.function == "step_other" && nested_target) anim::update_one(nested_target, 0.5f);
+            if (e.function == "after_nested") nested_after++;
+        });
+        anim::update_one(anim_a, 0.5f);
+        anim::set_event_observer_for_test(on_event);
+        expect(near(tr_a->local_position.x, 5.0f) && near(tr_b->local_position.x, 10.0f) && nested_after == 1,
+               "pooled EvalScratch supports re-entrant Animator evaluation from an AnimationEvent");
+
+        nested_target = nullptr;
+        delete ctrl_b;
+        delete ctrl_a;
+        delete clip_b;
+        delete clip_a;
+        delete anim_b;
+        delete tr_b;
+        delete go_b;
+        delete anim_a;
+        delete tr_a;
+        delete go_a;
+    }
+
     delete move;
     delete a;
     delete ctrl;

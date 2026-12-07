@@ -183,19 +183,30 @@ struct AnimatorRuntime {
     std::vector<int32_t> renderers;                                // culling
     uint32_t stamp = 0;
 
-    // Reusable per-frame scratch buffers (safe because `evaluating` prevents re-entry on this runtime).
-    std::vector<uint8_t> scratch_stepped;
-    LayerMotions scratch_motions;
-    std::vector<Leaf> scratch_leaves;
-    std::vector<float> scratch_values;
-    std::vector<float> scratch_ref_values;
-    std::vector<PendingEvent> scratch_events;
-    std::vector<int32_t> scratch_touched;
-    std::vector<int32_t> scratch_applied_scripts;
-
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
 };
+
+// Shared per-evaluation scratch buffers pooled across all Animators so each AnimatorRuntime does not retain
+// 8 scratch vectors for its lifetime. Re-entrant evaluations (a script callback stepping another Animator)
+// pop a second buffer from the pool or allocate one on demand.
+struct EvalScratch {
+    std::vector<uint8_t> stepped;
+    LayerMotions motions;
+    std::vector<Leaf> leaves;
+    std::vector<float> values;
+    std::vector<float> ref_values;
+    std::vector<PendingEvent> events;
+    std::vector<int32_t> touched;
+    std::vector<int32_t> applied_scripts;
+};
+
+constexpr size_t kMaxPooledEvalScratch = 4;
+
+std::vector<std::unique_ptr<EvalScratch>>& eval_scratch_pool() {
+    static auto* pool = new std::vector<std::unique_ptr<EvalScratch>>();
+    return *pool;
+}
 
 // What a PlayableDirector's AnimationTracks drive on an Animator: the bindings of their clips (an AnimatorRuntime
 // without a controller) and the pose the director set for this frame.
@@ -1482,7 +1493,7 @@ AnimatorRuntime* runtime(Animator* a) {
 
 // ---- evaluation ----
 
-void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) {
+void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, std::vector<Leaf>& leaves) {
     out.list.clear();
     out.state_weight[0] = 1, out.state_weight[1] = 0;
     out.state_wd[0] = out.state_wd[1] = true;
@@ -1491,7 +1502,6 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) 
     const MachineRuntime* m = machine_rt(rt, layer);
     if (!sm || !m) return;
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
-    std::vector<Leaf>& leaves = rt.scratch_leaves;
     // A state's clips. Weight 0 (a transition's first step, a state left this step) still fires their events.
     auto add = [&](const Playing& p, float sw, uint8_t which) {
         const State* st = state_at(*sm, p.state);
@@ -1761,14 +1771,26 @@ inline bool slot_may_run_scripts(Kind kind) {
     return kind == Kind::Active || kind == Kind::BehaviourEnabled || kind == Kind::Registered;
 }
 
-// Marks a runtime as evaluating for the scope: scripts evaluate() calls can't start another evaluation of it.
+// Marks a runtime as evaluating for the scope and borrows a shared EvalScratch from the pool.
 // Clears scratch vectors holding ClipData shared_ptrs on exit so clips are never retained past the step.
 struct EvaluatingScope {
     AnimatorRuntime* rt;
-    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) { rt->evaluating = true; }
+    std::unique_ptr<EvalScratch> scratch;
+    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) {
+        rt->evaluating = true;
+        auto& pool = eval_scratch_pool();
+        if (!pool.empty()) {
+            scratch = std::move(pool.back());
+            pool.pop_back();
+        } else {
+            scratch = std::make_unique<EvalScratch>();
+        }
+    }
     ~EvaluatingScope() {
-        rt->scratch_motions.list.clear();
-        rt->scratch_events.clear();
+        scratch->motions.list.clear();
+        scratch->events.clear();
+        auto& pool = eval_scratch_pool();
+        if (pool.size() < kMaxPooledEvalScratch) pool.push_back(std::move(scratch));
         rt->evaluating = false;
     }
 };
@@ -1801,7 +1823,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
 
     const size_t nlayers = rt->data->layers.size();
-    std::vector<uint8_t>& stepped = rt->scratch_stepped;
+    std::vector<uint8_t>& stepped = scope.scratch->stepped;
     stepped.assign(rt->machines.size(), 0);
     for (size_t l = 0; l < nlayers; l++) {
         const uint32_t m = rt->data->layers[l].state_machine;
@@ -1815,17 +1837,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
     const uint32_t out_stamp = ++rt->stamp;
-    LayerMotions& motions = rt->scratch_motions;
-    std::vector<float>& values = rt->scratch_values;
-    std::vector<float>& ref_values = rt->scratch_ref_values;
-    std::vector<PendingEvent>& events = rt->scratch_events;
+    LayerMotions& motions = scope.scratch->motions;
+    std::vector<float>& values = scope.scratch->values;
+    std::vector<float>& ref_values = scope.scratch->ref_values;
+    std::vector<PendingEvent>& events = scope.scratch->events;
     events.clear();
-    std::vector<int32_t>& touched = rt->scratch_touched;
+    std::vector<int32_t>& touched = scope.scratch->touched;
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
     for (size_t l = 0; l < nlayers; l++) {
         const float lw = rt->layer_weights[l];
-        gather(a, *rt, int32_t(l), motions);
+        gather(a, *rt, int32_t(l), motions, scope.scratch->leaves);
         if (l == 0) base_wd = motions.wd_weight;
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
         const uint32_t layer_stamp = ++rt->stamp;
@@ -1992,7 +2014,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     // The scene. Properties no layer animated get what the base layer's states leave them (rest_value).
     if (write) {
-        std::vector<int32_t>& applied_scripts = rt->scratch_applied_scripts;
+        std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
         applied_scripts.clear();
         for (size_t si = 0; si < rt->slots.size(); si++) {
             Slot& s = rt->slots[si];
@@ -2267,8 +2289,8 @@ void apply_timeline(Animator* a) {
     }
 
     const uint32_t out_stamp = ++rt.stamp;
-    std::vector<float>& values = rt.scratch_values;
-    std::vector<int32_t>& touched = rt.scratch_touched;
+    std::vector<float>& values = scope.scratch->values;
+    std::vector<int32_t>& touched = scope.scratch->touched;
     for (const std::vector<TimelineSample>& layer : tl->layers) {
         const uint32_t layer_stamp = ++rt.stamp;
         touched.clear();
@@ -2444,7 +2466,7 @@ void apply_timeline(Animator* a) {
     }
 
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
-    std::vector<int32_t>& applied_scripts = rt.scratch_applied_scripts;
+    std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
     applied_scripts.clear();
     for (size_t si = 0; si < rt.slots.size(); si++) {
         Slot& s = rt.slots[si];

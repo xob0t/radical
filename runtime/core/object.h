@@ -679,9 +679,9 @@ private:
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
     ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool on_main) noexcept;
     std::vector<Object*> objects_;
-#ifndef NDEBUG
+    // Always present so sizeof(ObjectSnapshot) cannot differ across TUs with mismatched NDEBUG;
+    // populated and checked only under !NDEBUG in object.cpp.
     std::thread::id owner_{};
-#endif
     bool active_ = false;
     bool on_main_ = false;
 };
