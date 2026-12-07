@@ -6,8 +6,12 @@
 #include <string>
 #include <vector>
 
+#include <lz4.h>
+
 #include "render/dxbc_scan.h"
 #include "render/shader.h"
+#include "serialize/typetree.h"
+#include "serialize/value.h"
 
 using namespace radical::render;
 
@@ -218,6 +222,226 @@ int main() {
         std::vector<uint8_t> no_rdef(blob.begin(), blob.begin() + 36);
         std::memcpy(&no_rdef[28], "\0\0\0\0", 4);
         expect(!dxbc_constants(no_rdef.data(), no_rdef.size(), ks), "RDEF: none in a program without the chunk");
+    }
+
+    // 5. Compiled Shader FieldTable fast path & layout-drift fallbacks (#296 follow-up).
+    {
+        namespace ser = radical::serialize;
+        struct TreeOpts {
+            bool kw_flags_int32 = false;
+            bool blob_u32 = false;
+            bool has_player_subprograms = true;
+        };
+        auto build_nested_shader_tree = [](const TreeOpts& opts) {
+            ser::TypeTree t;
+            auto n = [&](uint8_t lvl, const char* type, const char* name, int32_t sz = -1, uint32_t flag = 0) {
+                t.add_node(lvl, type, name, sz, flag, 1, 0);
+            };
+            auto vec_u32 = [&](uint8_t lvl, const char* name) {
+                n(lvl, "vector", name);
+                n(lvl + 1, "Array", "Array");
+                n(lvl + 2, "int", "size", 4);
+                n(lvl + 2, "unsigned int", "data", 4);
+            };
+            auto vec_vec_u32 = [&](uint8_t lvl, const char* name) {
+                n(lvl, "vector", name);
+                n(lvl + 1, "Array", "Array");
+                n(lvl + 2, "int", "size", 4);
+                vec_u32(lvl + 2, "data");
+            };
+            auto stage = [&](uint8_t lvl, const char* name) {
+                n(lvl, "SerializedProgram", name);
+                if (opts.has_player_subprograms) {
+                    n(lvl + 1, "vector", "m_PlayerSubPrograms");
+                    n(lvl + 2, "Array", "Array");
+                    n(lvl + 3, "int", "size", 4);
+                    n(lvl + 3, "vector", "data");
+                    n(lvl + 4, "Array", "Array");
+                    n(lvl + 5, "int", "size", 4);
+                    n(lvl + 5, "SerializedPlayerSubProgram", "data");
+                    n(lvl + 6, "UInt32", "m_BlobIndex", 4);
+                    n(lvl + 6, "vector", "m_KeywordIndices");
+                    n(lvl + 7, "Array", "Array", -1, ser::kAlignFlag);
+                    n(lvl + 8, "int", "size", 4);
+                    n(lvl + 8, "UInt16", "data", 2);
+                    n(lvl + 6, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
+                }
+            };
+            n(0, "Shader", "Base");
+            n(1, "SerializedShader", "m_ParsedForm");
+            n(2, "string", "m_Name");
+            n(3, "Array", "Array", -1, ser::kAlignFlag);
+            n(4, "int", "size", 4);
+            n(4, "char", "data", 1);
+            n(2, "string", "m_FallbackName");
+            n(3, "Array", "Array", -1, ser::kAlignFlag);
+            n(4, "int", "size", 4);
+            n(4, "char", "data", 1);
+            n(2, "vector", "m_SubShaders");
+            n(3, "Array", "Array");
+            n(4, "int", "size", 4);
+            n(4, "SerializedSubShader", "data");
+            n(5, "vector", "m_Passes");
+            n(6, "Array", "Array");
+            n(7, "int", "size", 4);
+            n(7, "SerializedPass", "data");
+            n(8, "int", "m_Type", 4);
+            n(8, "SerializedShaderState", "m_State");
+            n(9, "string", "m_Name");
+            n(10, "Array", "Array", -1, ser::kAlignFlag);
+            n(11, "int", "size", 4);
+            n(11, "char", "data", 1);
+            stage(8, "progVertex");
+            stage(8, "progFragment");
+            n(5, "int", "m_LOD", 4);
+            n(2, "vector", "m_KeywordNames");
+            n(3, "Array", "Array");
+            n(4, "int", "size", 4);
+            n(4, "string", "data");
+            n(5, "Array", "Array", -1, ser::kAlignFlag);
+            n(6, "int", "size", 4);
+            n(6, "char", "data", 1);
+            n(2, "vector", "m_KeywordFlags");
+            n(3, "Array", "Array", -1, ser::kAlignFlag);
+            n(4, "int", "size", 4);
+            n(4, opts.kw_flags_int32 ? "SInt32" : "UInt8", "data", opts.kw_flags_int32 ? 4 : 1);
+            vec_u32(1, "platforms");
+            vec_vec_u32(1, "offsets");
+            vec_vec_u32(1, "compressedLengths");
+            vec_vec_u32(1, "decompressedLengths");
+            n(1, "vector", "compressedBlob");
+            n(2, "Array", "Array", -1, ser::kAlignFlag);
+            n(3, "int", "size", 4);
+            n(3, opts.blob_u32 ? "unsigned int" : "UInt8", "data", opts.blob_u32 ? 4 : 1);
+            t.finish();
+            return t;
+        };
+
+        auto serialize_shader = [&](const TreeOpts& opts) {
+            std::vector<uint8_t> out;
+            auto put32 = [&](uint32_t v) {
+                uint8_t b[4];
+                std::memcpy(b, &v, 4);
+                out.insert(out.end(), b, b + 4);
+            };
+            auto put16 = [&](uint16_t v) {
+                uint8_t b[2];
+                std::memcpy(b, &v, 2);
+                out.insert(out.end(), b, b + 2);
+            };
+            auto align4 = [&]() {
+                while (out.size() & 3u) out.push_back(0);
+            };
+            auto put_str = [&](const char* s) {
+                uint32_t len = uint32_t(std::strlen(s));
+                put32(len);
+                out.insert(out.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len);
+                align4();
+            };
+            // Minimal decompressed segment 0: 1 entry pointing to offset 16, len 4, segment 0 (4-byte dummy payload).
+            std::vector<uint8_t> seg0(20, 0);
+            uint32_t entry_count = 1, entry_off = 16, entry_len = 4, entry_seg = 0;
+            std::memcpy(&seg0[0], &entry_count, 4);
+            std::memcpy(&seg0[4], &entry_off, 4);
+            std::memcpy(&seg0[8], &entry_len, 4);
+            std::memcpy(&seg0[12], &entry_seg, 4);
+            seg0[16] = 'D'; seg0[17] = 'X'; seg0[18] = 'B'; seg0[19] = 'C';
+            std::vector<uint8_t> lz4_buf(size_t(LZ4_compressBound(int(seg0.size()))));
+            int clen = LZ4_compress_default(reinterpret_cast<const char*>(seg0.data()),
+                                            reinterpret_cast<char*>(lz4_buf.data()), int(seg0.size()), int(lz4_buf.size()));
+            lz4_buf.resize(size_t(clen > 0 ? clen : 0));
+
+            put_str("Custom/MiniTest");   // m_Name
+            put_str("Hidden/Fallback");   // m_FallbackName
+            put32(1);                     // m_SubShaders.size
+            put32(1);                     // m_Passes.size
+            put32(0);                     // m_Type = normal
+            put_str("ForwardPass");       // m_State.m_Name
+            if (opts.has_player_subprograms) {
+                // progVertex: 1 tier, 1 subprogram (blob_index=0, keywords=[0], DX11VertexSM40=15)
+                put32(1); put32(1); put32(0); put32(1); put16(0); align4(); out.push_back(15); align4();
+                // progFragment: 1 tier, 1 subprogram (blob_index=0, keywords=[1], DX11PixelSM40=17)
+                put32(1); put32(1); put32(0); put32(1); put16(1); align4(); out.push_back(17); align4();
+            }
+            put32(200);                   // m_LOD
+            put32(2);                     // m_KeywordNames.size
+            put_str("KW_GLOBAL");
+            put_str("KW_LOCAL");
+            put32(2);                     // m_KeywordFlags.size
+            if (opts.kw_flags_int32) {
+                put32(0); put32(1);
+            } else {
+                out.push_back(0); out.push_back(1); align4();
+            }
+            put32(1); put32(4);           // platforms = [4 (D3D11)]
+            put32(1); put32(1); put32(0); // offsets = [[0]]
+            put32(1); put32(1); put32(uint32_t(lz4_buf.size()));  // compressedLengths
+            put32(1); put32(1); put32(uint32_t(seg0.size()));     // decompressedLengths
+            if (opts.blob_u32) {
+                // Non-byte-like compressedBlob (vector<uint32>)
+                put32(1); put32(0x12345678u);
+            } else {
+                put32(uint32_t(lz4_buf.size()));
+                out.insert(out.end(), lz4_buf.begin(), lz4_buf.end());
+                align4();
+            }
+            return out;
+        };
+
+        // 5a. Standard Unity 2021+ nested tree uses compiled FieldTable and matches Value walker.
+        {
+            TreeOpts opts;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            std::vector<uint8_t> bytes = serialize_shader(opts);
+            expect(shader_uses_field_table(tree), "Shader FieldTable: accepts standard nested tree");
+            auto fast = load_shader_bytes(tree, bytes.data(), bytes.size());
+            ser::ByteReader vr(bytes.data(), bytes.size());
+            ser::Value val;
+            expect(ser::walk(tree, vr, val).ok, "Shader FieldTable: Value walker reads nested tree");
+            auto slow = load_shader_value(tree, val);
+            const bool meta_eq = fast && slow && fast->ok && slow->ok && fast->name == "Custom/MiniTest" &&
+                                 fast->name == slow->name && fast->fallback == slow->fallback &&
+                                 fast->keyword_names == slow->keyword_names &&
+                                 fast->keyword_flags == slow->keyword_flags &&
+                                 fast->keyword_flags == std::vector<uint8_t>({0, 1});
+            const bool pass_eq =
+                meta_eq && fast->subshaders.size() == 1 && slow->subshaders.size() == 1 &&
+                fast->subshaders[0].lod == 200 && fast->subshaders[0].passes.size() == 1 &&
+                slow->subshaders[0].passes.size() == 1 &&
+                fast->subshaders[0].passes[0].name == "ForwardPass" &&
+                fast->subshaders[0].passes[0].vs.variants.size() == 1 &&
+                slow->subshaders[0].passes[0].vs.variants.size() == 1 &&
+                fast->subshaders[0].passes[0].ps.variants.size() == 1 &&
+                slow->subshaders[0].passes[0].ps.variants.size() == 1 &&
+                fast->subshaders[0].passes[0].vs.variants[0].keywords == std::vector<uint16_t>({0}) &&
+                fast->subshaders[0].passes[0].ps.variants[0].keywords == std::vector<uint16_t>({1});
+            expect(pass_eq, "Shader FieldTable: nested tree (1 pass, 1 VS + 1 PS subprogram) matches Value walker");
+        }
+        // 5b. Drifted m_KeywordFlags (vector<SInt32>) falls back to Value walker and preserves keyword_flags.
+        {
+            TreeOpts opts;
+            opts.kw_flags_int32 = true;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            std::vector<uint8_t> bytes = serialize_shader(opts);
+            expect(!shader_uses_field_table(tree), "Shader FieldTable: rejects vector<SInt32> m_KeywordFlags");
+            auto loaded = load_shader_bytes(tree, bytes.data(), bytes.size());
+            expect(loaded && loaded->ok && loaded->keyword_flags == std::vector<uint8_t>({0, 1}),
+                   "Shader FieldTable: vector<SInt32> m_KeywordFlags falls back and preserves keyword_flags");
+        }
+        // 5c. Non-byte-like compressedBlob falls back to Value walker.
+        {
+            TreeOpts opts;
+            opts.blob_u32 = true;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            expect(!shader_uses_field_table(tree), "Shader FieldTable: rejects non-byte-like compressedBlob");
+        }
+        // 5d. Missing m_PlayerSubPrograms falls back to Value walker.
+        {
+            TreeOpts opts;
+            opts.has_player_subprograms = false;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            expect(!shader_uses_field_table(tree), "Shader FieldTable: rejects tree without m_PlayerSubPrograms");
+        }
     }
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
