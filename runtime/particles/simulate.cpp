@@ -1169,13 +1169,33 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         g_pending_scratch.swap(g_pending);
         for (ParticleSystem* ps : g_pending_scratch) {
             ps->pending = false;
-            ps->pending_unreconciled = false;
+            if (ps->pending_unreconciled) {
+                ps->pending_unreconciled = false;
+                g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
+            }
         }
-        g_pending_unreconciled.store(0, std::memory_order_release);
     }
-    for (ParticleSystem* ps : g_pending_scratch)
-        if (simulated(ps)) reconcile(ps);
+    std::vector<ParticleSystem*> defer_unattached;
+    for (ParticleSystem* ps : g_pending_scratch) {
+        if (simulated(ps)) {
+            reconcile(ps);
+        } else if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->game_object) {
+            // Made on a worker/loading thread before attachment: keep pending until attached or retired.
+            defer_unattached.push_back(ps);
+        }
+    }
     g_pending_scratch.clear();
+    if (!defer_unattached.empty()) {
+        std::lock_guard<std::mutex> lock(g_pending_mutex);
+        for (ParticleSystem* ps : defer_unattached) {
+            if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->pending) {
+                g_pending.push_back(ps);
+                ps->pending = true;
+                ps->pending_unreconciled = true;
+                g_pending_unreconciled.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
     if (g_active.empty() && g_stop_actions.empty()) return;  // a game without live particles pays nothing more
 
     // A copy: a step can't change the list (stop actions wait), but reconcile() can drop the system it checks.

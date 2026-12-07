@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1388,6 +1389,105 @@ void test_set_active_director_and_sub_emitter_edge_cases() {
                "activating sub-emitter child after destroying root PS emits nothing on its own");
 
         player::destroy_immediate(root2);
+        flush_graveyard();
+    }
+
+    // 4. Director reconciliation order: inactive earlier sibling must be cleared BEFORE a later active sibling's
+    //    Play On Awake Timeline activates it (so the earlier sibling restarts from initial_time, matching main).
+    {
+        GameObject* root = make_go("TimelineOrderRoot", nullptr, false);
+        GameObject* first_child = make_go("InactiveFirst", root->transform(), false);
+        GameObject* second_child = make_go("ActiveSecond", root->transform(), true);
+
+        auto* first = new PlayableDirector();
+        first_child->add_component(first);
+        first->enabled = true;
+        first->initial_state = 1;
+        first->initial_time = 1.0;
+        player::director_play(first);
+        first->time = 10.0;
+
+        auto* second = new PlayableDirector();
+        second_child->add_component(second);
+        second->enabled = true;
+        second->initial_state = 1;
+        second->tracks_parsed = true;
+        auto& track = second->activation_tracks.emplace_back();
+        track.target_id = first_child->instance_id;
+        track.clips.push_back({0.0, 5.0});
+
+        player::set_active(root, true);
+        expect(first_child->active_in_hierarchy(), "later sibling Play On Awake Timeline activates earlier sibling");
+        expect_near(float(first->time), 1.0f, 1e-4f,
+                    "earlier inactive sibling director cleared before later sibling activates it (restarts at initial_time)");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+
+    // 5. Toggling activeSelf under an inactive ancestor must NOT reconcile ParticleSystems early.
+    {
+        GameObject* root = make_go("InactiveAncestorRoot", nullptr, false);
+        auto* parent_ps = new particles::ParticleSystem();
+        root->add_component(parent_ps);
+        GameObject* child = make_go("InactiveChildToggle", root->transform(), false);
+        auto* child_ps = new particles::ParticleSystem();
+        child_ps->edit().main.play_on_awake = true;
+        child_ps->edit().emission.rate_over_time = particles::MinMaxCurve{100.0f};
+        child->add_component(child_ps);
+        auto& sub = parent_ps->edit().sub_emitters.ensure();
+        sub.enabled = true;
+        sub.emitters.push_back({child_ps->instance_id, 0, 0, 1.0f});
+
+        player::set_active(child, true);
+        expect(!child_ps->reconciled,
+               "changing activeSelf under an inactive ancestor leaves particle reconciliation pending");
+        player::destroy_immediate(parent_ps);
+        player::set_active(root, true);
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect(!child_ps->sub_emitter && child_ps->particle_count() > 0,
+               "child emits independently when parent PS is destroyed before hierarchy activation");
+
+        player::destroy_immediate(root);
+        flush_graveyard();
+    }
+
+    // 6. Worker-thread ParticleSystem constructed before attachment stays pending across particles::update()
+    //    and decrements cleanly on destroy/graveyard flush.
+    {
+        particles::update(0.1f, 0.1f, 0.05f);
+        particles::ParticleSystem* ps = nullptr;
+        std::thread loader([&] { ps = new particles::ParticleSystem(); });
+        loader.join();
+        expect(particles::has_unreconciled(), "worker construction increments pending count");
+        player::destroy_immediate(ps);
+        expect(!particles::has_unreconciled(), "destroying pending worker system decrements count");
+        flush_graveyard();
+        expect(!particles::has_unreconciled(), "graveyard flush does not decrement twice");
+
+        GameObject* root = make_go("LateAttachRoot", nullptr, false);
+        auto* parent_ps = new particles::ParticleSystem();
+        root->add_component(parent_ps);
+        GameObject* child = make_go("LateAttachChild", root->transform(), false);
+        particles::ParticleSystem* child_ps = nullptr;
+        std::thread loader2([&] { child_ps = new particles::ParticleSystem(); });
+        loader2.join();
+        particles::update(0.1f, 0.1f, 0.05f);
+        expect(!child_ps->reconciled && particles::has_unreconciled(),
+               "update leaves unattached worker ParticleSystem pending for late attachment");
+        child->add_component(child_ps);
+        auto& sub = parent_ps->edit().sub_emitters.ensure();
+        sub.enabled = true;
+        sub.emitters.push_back({child_ps->instance_id, 0, 0, 1.0f});
+
+        player::set_active(root, true);
+        expect(child_ps->reconciled && child_ps->sub_emitter,
+               "late-attached worker ParticleSystem under inactive branch is classified on parent activation");
+        player::destroy_immediate(parent_ps);
+        player::set_active(child, true);
+        expect(child_ps->sub_emitter, "late-attached sub-emitter retains classification after parent PS destroyed");
+
+        player::destroy_immediate(root);
         flush_graveyard();
     }
 }
