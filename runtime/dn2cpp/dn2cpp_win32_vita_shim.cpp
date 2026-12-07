@@ -261,6 +261,10 @@ bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, i
         out.push_back(std::move(de));
     }
     sceIoDclose(dfd);
+    // Recover or clean any interrupted `.radical-replace*` parking files in this directory
+    // (0 syscalls when no `.radical-replace*` entry is present).
+    VitaFs fs;
+    ws::recover_replace_dir(fs, path, out);
     return true;
 #else
     (void)path;
@@ -591,6 +595,11 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     if (acc & kFileAppendData) flags |= SCE_O_APPEND;
 
     int fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+    if (fd < 0 && sce_errno(fd) == kSceEnoent &&
+        (creation_disp == 3 /* OPEN_EXISTING */ || creation_disp == 5 /* TRUNCATE_EXISTING */) &&
+        ws::recover_replace_path(fs, path)) {
+        fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+    }
     if (fd < 0) {
         uint32_t err = lookup_error(fs, path, fd);
         if (err == kErrAlreadyExists) err = kErrFileExists;  // CREATE_NEW on an existing file
@@ -948,6 +957,10 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
 #ifdef __vita__
     SceIoStat st{};
     int rc = sceIoGetstat(path.c_str(), &st);
+    if (rc < 0 && sce_errno(rc) == kSceEnoent) {
+        VitaFs fs;
+        if (ws::recover_replace_path(fs, path)) rc = sceIoGetstat(path.c_str(), &st);
+    }
     if (rc < 0) {
         VitaFs fs;
         set_win_err(lookup_error(fs, path, rc));
@@ -1280,6 +1293,52 @@ uint32_t BCryptDecrypt(intptr_t key, void* input, int32_t input_len, intptr_t pa
     (void)result_len;
     (void)flags;
     return kStatusNotSupported;
+}
+
+// Startup sweep for a save directory tree: recovers missing targets from interrupted
+// `.radical-replace*` parking files and removes stale leftovers. Returns total files recovered
+// or cleaned.
+size_t radical_win32_recover_replace_tree(const char* root) {
+    if (!root || !*root) return 0;
+#ifdef __vita__
+    size_t total = 0;
+    struct Frame {
+        std::string dir;
+        int depth;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0});
+    constexpr int kMaxDepth = 8;
+    VitaFs fs;
+    while (!stack.empty()) {
+        Frame cur = std::move(stack.back());
+        stack.pop_back();
+        std::vector<DirEntry> entries;
+        SceUID dfd = sceIoDopen(cur.dir.c_str());
+        if (dfd < 0) continue;
+        SceIoDirent ent{};
+        while (true) {
+            std::memset(&ent, 0, sizeof(ent));
+            if (sceIoDread(dfd, &ent) <= 0) break;
+            DirEntry de;
+            de.name = ent.d_name;
+            if (de.name == "." || de.name == "..") continue;
+            de.is_dir = SCE_S_ISDIR(ent.d_stat.st_mode) != 0;
+            entries.push_back(std::move(de));
+        }
+        sceIoDclose(dfd);
+        RecoverStats rs = ws::recover_replace_dir(fs, cur.dir, entries);
+        total += rs.restored + rs.removed;
+        if (cur.depth < kMaxDepth) {
+            for (const DirEntry& de : entries) {
+                if (de.is_dir) stack.push_back({join_dir_entry(cur.dir, de.name), cur.depth + 1});
+            }
+        }
+    }
+    return total;
+#else
+    return 0;
+#endif
 }
 
 }  // extern "C"

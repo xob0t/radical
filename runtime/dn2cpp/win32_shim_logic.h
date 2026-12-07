@@ -5,10 +5,13 @@
 // MIT License.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace radical::win32shim {
@@ -392,13 +395,217 @@ uint32_t lookup_error(Fs& fs, const std::string& path, int rc) {
     return kErrFileNotFound;
 }
 
+// Empirically verified on PS Vita's ux0: (FAT/exFAT) that sceIoRename fails with EEXIST
+// (0x80010011) instead of overwriting an existing destination. Other Vita mount points
+// (uma0:, imc0:, savedata0:, host0:, etc.) are not assumed to share this guarantee, so the
+// 1-syscall optimistic rename fast path in move_file() is restricted to ux0: paths.
+inline bool is_ux0_path(const std::string& path) {
+    return path.size() >= 4 && equal_ci(path.substr(0, 4), "ux0:");
+}
+
+constexpr const char* kReplaceAsideSuffix = ".radical-replace";
+
+inline std::string ascii_lower_str(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(ascii_lower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+inline std::string join_dir_entry(const std::string& dir, const std::string& name) {
+    if (dir.empty()) return name;
+    if (dir.back() == '/' || dir.back() == ':') return dir + name;
+    return dir + "/" + name;
+}
+
+// Recognizes parking files created by rename_aside():
+//   `<base>.radical-replace`        (rank 0)
+//   `<base>.radical-replace<N>`     (rank N, 1..999999)
+//   `<base>.radical-replace-last`   (rank 1000000)
+// Matched case-insensitively on the basename component only; rejects an empty `<base>`.
+inline bool parse_replace_aside(const std::string& name, std::string& base_out, int* rank_out = nullptr) {
+    const size_t sep = name.find_last_of("/:");
+    const size_t start = (sep == std::string::npos) ? 0 : sep + 1;
+    const size_t suf_len = std::strlen(kReplaceAsideSuffix);
+    if (name.size() <= start + suf_len) return false;
+    for (size_t pos = name.size() - suf_len; pos > start; --pos) {
+        bool match = true;
+        for (size_t j = 0; j < suf_len; ++j) {
+            if (ascii_lower(static_cast<unsigned char>(name[pos + j])) !=
+                static_cast<unsigned char>(kReplaceAsideSuffix[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        const size_t tail = pos + suf_len;
+        if (tail == name.size()) {
+            base_out = name.substr(0, pos);
+            if (rank_out) *rank_out = 0;
+            return true;
+        }
+        const std::string rest = name.substr(tail);
+        if (equal_ci(rest, "-last")) {
+            base_out = name.substr(0, pos);
+            if (rank_out) *rank_out = 1000000;
+            return true;
+        }
+        int rank = 0;
+        bool all_digits = !rest.empty();
+        for (char c : rest) {
+            if (c < '0' || c > '9') {
+                all_digits = false;
+                break;
+            }
+            if (rank < 999999) rank = rank * 10 + (c - '0');
+        }
+        if (all_digits) {
+            base_out = name.substr(0, pos);
+            if (rank_out) *rank_out = rank;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fast single-path recovery for a missing file lookup (ENOENT): if an interrupted replace left
+// `<path>.radical-replace` behind, renames it back to `<path>` and returns true.
+// Restricted on non-ux0: paths to check that `<path>` is still missing before renaming.
+template <class Fs>
+bool recover_replace_path(Fs& fs, const std::string& path) {
+    if (path.empty()) return false;
+    std::string dummy;
+    if (parse_replace_aside(path, dummy)) return false;
+    if (!is_ux0_path(path)) {
+        bool is_dir = false;
+        if (fs.stat(path, &is_dir) >= 0) return false;
+    }
+    return fs.rename(path + kReplaceAsideSuffix, path) >= 0;
+}
+
+struct RecoverStats {
+    size_t restored = 0;  // missing targets restored from a .radical-replace* parking file
+    size_t removed = 0;   // stale .radical-replace* leftovers deleted
+};
+
+// Recovers or cleans all `.radical-replace*` leftovers in `dir` given its directory listing
+// `entries` (updated in-place so recovered targets appear under their real name and deleted
+// leftovers disappear). Does zero syscalls when no `.radical-replace*` file is present.
+template <class Fs>
+RecoverStats recover_replace_dir(Fs& fs, const std::string& dir, std::vector<DirEntry>& entries) {
+    RecoverStats stats;
+    struct AsideItem {
+        size_t idx;
+        std::string base;
+        int rank;
+    };
+    bool any_aside = false;
+    for (const DirEntry& de : entries) {
+        std::string base;
+        if (!de.is_dir && parse_replace_aside(de.name, base)) {
+            any_aside = true;
+            break;
+        }
+    }
+    if (!any_aside) return stats;
+
+    std::unordered_set<std::string> existing;
+    existing.reserve(entries.size());
+    std::map<std::string, std::vector<AsideItem>> groups;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const DirEntry& de = entries[i];
+        std::string base;
+        int rank = 0;
+        if (!de.is_dir && parse_replace_aside(de.name, base, &rank)) {
+            groups[ascii_lower_str(base)].push_back(AsideItem{i, std::move(base), rank});
+        } else {
+            existing.insert(ascii_lower_str(de.name));
+        }
+    }
+
+    std::vector<uint8_t> drop(entries.size(), 0);
+    for (auto& kv : groups) {
+        const std::string& lower_base = kv.first;
+        std::vector<AsideItem>& group = kv.second;
+        // Highest rank first: rename_aside() tries "", "1", "2", ..., "-last" in order, so a
+        // higher-ranked leftover is the most recently parked target.
+        std::sort(group.begin(), group.end(), [](const AsideItem& a, const AsideItem& b) { return a.rank > b.rank; });
+
+        bool target_exists = existing.count(lower_base) != 0;
+        const size_t prev_restored = stats.restored;
+        if (!target_exists) {
+            for (size_t j = 0; j < group.size(); ++j) {
+                const size_t idx = group[j].idx;
+                const std::string target_path = join_dir_entry(dir, group[j].base);
+                if (!is_ux0_path(target_path)) {
+                    bool is_dir = false;
+                    if (fs.stat(target_path, &is_dir) >= 0) {
+                        target_exists = true;
+                        break;
+                    }
+                }
+                int rc = fs.rename(join_dir_entry(dir, entries[idx].name), target_path);
+                if (rc >= 0) {
+                    entries[idx].name = group[j].base;
+                    stats.restored++;
+                    target_exists = true;
+                    for (size_t k = 0; k < group.size(); ++k) {
+                        if (k == j) continue;
+                        const size_t kidx = group[k].idx;
+                        int rrc = fs.remove(join_dir_entry(dir, entries[kidx].name));
+                        if (rrc >= 0 || sce_errno(rrc) == kSceEnoent) {
+                            drop[kidx] = 1;
+                            if (rrc >= 0) stats.removed++;
+                        }
+                    }
+                    break;
+                }
+                if (sce_errno(rc) == kSceEexist) {
+                    target_exists = true;
+                    break;
+                }
+                if (sce_errno(rc) == kSceEnoent) {
+                    drop[idx] = 1;
+                    continue;
+                }
+                // Unexpected failure (e.g. EACCES / EROFS): preserve remaining leftovers.
+                break;
+            }
+        }
+        if (target_exists && stats.restored == prev_restored) {
+            for (const AsideItem& item : group) {
+                if (drop[item.idx]) continue;
+                int rrc = fs.remove(join_dir_entry(dir, entries[item.idx].name));
+                if (rrc >= 0 || sce_errno(rrc) == kSceEnoent) {
+                    drop[item.idx] = 1;
+                    if (rrc >= 0) stats.removed++;
+                }
+            }
+        }
+    }
+
+    size_t write = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!drop[i]) {
+            if (write != i) entries[write] = std::move(entries[i]);
+            ++write;
+        }
+    }
+    entries.resize(write);
+    return stats;
+}
+
 // Parks `path` under a free sibling name while it is replaced. Optimistically renames to
 // `path + ".radical-replace"` without a speculative stat, falling back to numbered suffixes
 // only on EEXIST (e.g. a leftover parking file from an interrupted replace).
 template <class Fs>
 int rename_aside(Fs& fs, const std::string& path, std::string& aside_out) {
+    const bool safe_optimistic = is_ux0_path(path);
     for (int i = 0; i < 1000; ++i) {
-        std::string cand = path + ".radical-replace" + (i ? std::to_string(i) : std::string());
+        std::string cand = path + kReplaceAsideSuffix + (i ? std::to_string(i) : std::string());
+        if (!safe_optimistic) {
+            bool is_dir = false;
+            if (fs.stat(cand, &is_dir) >= 0) continue;
+        }
         int rc = fs.rename(path, cand);
         if (rc >= 0) {
             aside_out = std::move(cand);
@@ -406,7 +613,7 @@ int rename_aside(Fs& fs, const std::string& path, std::string& aside_out) {
         }
         if (sce_errno(rc) != kSceEexist) return rc;
     }
-    std::string last = path + ".radical-replace-last";
+    std::string last = path + kReplaceAsideSuffix + "-last";
     int rc = fs.rename(path, last);
     if (rc >= 0) aside_out = std::move(last);
     return rc;
@@ -426,22 +633,40 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
         rc = fs.rename(src, dst);  // case-only rename
         return rc < 0 ? sce_err_to_win32(rc) : kErrSuccess;
     }
-    // Fast path: sceIoRename refuses to overwrite an existing destination (EEXIST), so a direct
-    // rename handles non-overwriting moves in 1 syscall instead of stat(src)+stat(dst)+rename.
-    int rc = fs.rename(src, dst);
-    if (rc >= 0) return kErrSuccess;
 
     bool src_dir = false;
-    int src_rc = fs.stat(src, &src_dir);
-    if (src_rc < 0) return lookup_error(fs, src, src_rc);
-    if (sce_errno(rc) != kSceEexist) return lookup_error(fs, dst, rc);
-
-    if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
     bool dst_dir = false;
-    int drc = fs.stat(dst, &dst_dir);
-    if (drc >= 0 && (dst_dir || src_dir)) return kErrAccessDenied;
+    if (is_ux0_path(src) && is_ux0_path(dst)) {
+        // Fast path (confirmed empirically on Vita ux0: only): sceIoRename fails with EEXIST
+        // instead of overwriting an existing destination, so a direct rename handles
+        // non-overwriting moves in 1 syscall instead of stat(src)+stat(dst)+rename.
+        int rc = fs.rename(src, dst);
+        if (rc >= 0) return kErrSuccess;
+
+        int src_rc = fs.stat(src, &src_dir);
+        if (src_rc < 0) return lookup_error(fs, src, src_rc);
+        if (sce_errno(rc) != kSceEexist) return lookup_error(fs, dst, rc);
+
+        if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
+        int drc = fs.stat(dst, &dst_dir);
+        if (drc >= 0 && (dst_dir || src_dir)) return kErrAccessDenied;
+    } else {
+        // Non-ux0: mount points are not assumed to refuse overwriting on rename; stat both ends
+        // first so MOVEFILE_REPLACE_EXISTING=0 and directory checks cannot be bypassed.
+        int src_rc = fs.stat(src, &src_dir);
+        if (src_rc < 0) return lookup_error(fs, src, src_rc);
+        int drc = fs.stat(dst, &dst_dir);
+        if (drc < 0) {
+            if (sce_errno(drc) != kSceEnoent) return sce_err_to_win32(drc);
+            int rc = fs.rename(src, dst);
+            return rc < 0 ? lookup_error(fs, dst, rc) : kErrSuccess;
+        }
+        if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
+        if (dst_dir || src_dir) return kErrAccessDenied;
+    }
+
     std::string aside;
-    rc = rename_aside(fs, dst, aside);
+    int rc = rename_aside(fs, dst, aside);
     if (rc < 0) return sce_err_to_win32(rc);
     rc = fs.rename(src, dst);
     if (rc < 0) {
