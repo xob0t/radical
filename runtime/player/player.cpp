@@ -2757,6 +2757,25 @@ void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
     }
 }
 
+void reset_inactive_directors_in_subtree(GameObject* root) {
+    static ClassCache<PlayableDirector> director_cache{ClassID::PlayableDirector};
+    const auto dirs = director_cache.get();
+    if (!dirs || dirs->empty()) return;
+    Transform* root_t = root ? root->transform() : nullptr;
+    if (!root_t) return;
+    for (PlayableDirector* pd : *dirs) {
+        if (!pd || pd->destroying || !pd->game_object) continue;
+        if (pd->play_state == 0 && !pd->graph_active && !pd->started_initial) continue;
+        Transform* dt = pd->game_object->transform();
+        if (!dt) continue;
+        if ((dt == root_t || dt->is_child_of(root_t)) && !active_in_hierarchy(pd->game_object)) {
+            pd->play_state = 0;
+            pd->graph_active = false;
+            pd->started_initial = false;
+        }
+    }
+}
+
 }  // namespace
 
 void set_active(GameObject* go, bool active) {
@@ -2770,6 +2789,7 @@ void set_active(GameObject* go, bool active) {
     if (Transform* t = go->transform(); t && t->parent && t->parent->game_object &&
         !active_in_hierarchy(t->parent->game_object)) {
         go->set_active_self(active);
+        reset_inactive_directors_in_subtree(go);
         return;
     }
     std::vector<GameObject*> tree;
@@ -2833,8 +2853,34 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     auto* rt = dynamic_cast<RectTransform*>(t);
     const Rect rect_before = rt ? rt->rect() : Rect{0, 0, 0, 0};
     t->set_parent(new_parent, world_position_stays);
-    if (activity_may_change)
+    if (activity_may_change) {
         dispatch_hierarchy_activity_change(tree_ids, mb_was_active, has_particles, has_directors);
+    } else {
+        // Even when activeInHierarchy did not change (e.g. fresh Instantiate then SetParent onto an
+        // active parent), unreconciled ParticleSystems must reconcile here so Play On Awake draws
+        // seeds from next_auto_seed() in the same order as main.
+        if (particles::has_unreconciled()) {
+            std::vector<GameObject*> tree;
+            collect_hierarchy(go, tree);
+            bool subtree_has_ps = false;
+            for (GameObject* g : tree) {
+                for (Component* c : g->components) {
+                    if (c->class_id == ClassID::ParticleSystem) {
+                        subtree_has_ps = true;
+                        break;
+                    }
+                }
+                if (subtree_has_ps) break;
+            }
+            if (subtree_has_ps) {
+                std::vector<int32_t> ps_tree_ids;
+                ps_tree_ids.reserve(tree.size());
+                for (GameObject* g : tree) ps_tree_ids.push_back(g->instance_id);
+                particles::hierarchy_activity_changed(ps_tree_ids);
+            }
+        }
+        reset_inactive_directors_in_subtree(go);
+    }
     // A new parent can change a stretched RectTransform's size: OnRectTransformDimensionsChange, as from a setter.
     if (rt && !rt->is_destroyed()) render::rect_transform_resized(rt, rect_before);
     // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.

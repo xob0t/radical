@@ -41,8 +41,17 @@ CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
     std::lock_guard<std::mutex> lock(pool.mtx);
     std::string_view sv(s, n);
     if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
-        it->second->refs.fetch_add(1, std::memory_order_relaxed);
-        return it->second;
+        Entry* cur = it->second;
+        // Increment only while refs > 0; an entry at 0 is dying and owned by its releasing thread,
+        // so it must never be revived (otherwise two threads could race to free the same entry).
+        uint32_t c = cur->refs.load(std::memory_order_relaxed);
+        while (c > 0) {
+            if (cur->refs.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return cur;
+        }
+        // cur is dying (refs == 0): detach it from the table and insert a fresh Entry below.
+        // Its releasing thread still owns freeing cur and will see the table no longer points to cur.
+        pool.by_text.erase(it);
     }
     const size_t bytes = offsetof(Entry, data) + n + 1;
     auto* e = static_cast<Entry*>(std::malloc(bytes));
@@ -69,12 +78,16 @@ CompactName::Entry* CompactName::intern_retain(Entry* e) {
 void CompactName::intern_release(Entry* e) {
     if (!e) return;
     if (e->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
-    NameInternPool& pool = name_pool();
-    std::lock_guard<std::mutex> lock(pool.mtx);
-    if (e->refs.load(std::memory_order_acquire) == 0) {
-        pool.by_text.erase(std::string_view(e->data, e->len));
-        std::free(e);
+    // Exactly one thread observes the 1 -> 0 transition and owns freeing `e`.
+    {
+        NameInternPool& pool = name_pool();
+        std::lock_guard<std::mutex> lock(pool.mtx);
+        if (auto it = pool.by_text.find(std::string_view(e->data, e->len));
+            it != pool.by_text.end() && it->second == e) {
+            pool.by_text.erase(it);
+        }
     }
+    std::free(e);
 }
 
 namespace {

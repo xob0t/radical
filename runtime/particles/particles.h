@@ -490,6 +490,8 @@ std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children);
 void reconcile(ParticleSystem* ps);
 // SetActive / SetParent changed activeInHierarchy for the GameObjects of `tree_ids` (player.cpp).
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids);
+// True when at least one ParticleSystem has been created but not yet reconciled.
+bool has_unreconciled();
 
 void play(ParticleSystem* ps);
 // ParticleSystemStopBehavior: 0 StopEmittingAndClear, 1 StopEmitting.

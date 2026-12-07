@@ -243,6 +243,43 @@ int main() {
         expect(!graph_valid(&graph) && !root_valid(&root), "Resume doesn't bring the stopped graph back");
     }
 
+    // 7. A PlayableDirector inside an inactive hierarchy still resets play_state when set_active or set_parent
+    //    runs on its inactive subtree (early-out paths preserve main's director reset).
+    {
+        auto* root = new GameObject();
+        auto* root_t = new Transform();
+        root->add_component(root_t);
+        root->set_active_self(false);
+
+        auto* child = new GameObject();
+        auto* child_t = new Transform();
+        child->add_component(child_t);
+        child->set_active_self(false);
+        child_t->set_parent(root_t, false);
+
+        auto* pd = new PlayableDirector();
+        pd->play_state = 1;
+        pd->graph_active = true;
+        pd->started_initial = true;
+        child->add_component(pd);
+
+        player::set_active(child, true);  // root is inactive -> activeInHierarchy stays false
+        expect(pd->play_state == 0 && !pd->graph_active && !pd->started_initial,
+               "set_active early-out under inactive ancestor resets PlayableDirector state");
+
+        auto* other_inactive = new GameObject();
+        auto* other_t = new Transform();
+        other_inactive->add_component(other_t);
+        other_inactive->set_active_self(false);
+        pd->play_state = 1;
+        pd->graph_active = true;
+        pd->started_initial = true;
+
+        player::set_parent(child_t, other_t, false);  // inactive parent -> inactive parent
+        expect(pd->play_state == 0 && !pd->graph_active && !pd->started_initial,
+               "set_parent early-out between inactive parents resets PlayableDirector state");
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;
