@@ -67,6 +67,14 @@ int main() {
     check("win64 3", win64_returns_in_memory(3), true);
     check("win64 16", win64_returns_in_memory(16), true);
 
+    // System V AMD64: registers up to 16 bytes, memory above 16 bytes.
+    check("sysv 4", sysv_x64_returns_in_memory(4), false);
+    check("sysv 8", sysv_x64_returns_in_memory(8), false);
+    check("sysv 12 (Vector3)", sysv_x64_returns_in_memory(12), false);
+    check("sysv 16 (Color/Rect/Quaternion)", sysv_x64_returns_in_memory(16), false);
+    check("sysv 24 (Bounds)", sysv_x64_returns_in_memory(24), true);
+    check("sysv 64 (Matrix4x4)", sysv_x64_returns_in_memory(64), true);
+
     // The thunk tables: binding fails beyond them.
     check("8192 of 8192 fit", !thunks_fit(8192, 8192), false);
     check("8193 of 8192 don't", !thunks_fit(8193, 8192), true);

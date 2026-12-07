@@ -4297,3 +4297,160 @@ index ff096f1..20518ac 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+diff --git a/third_party/bdwgc-upstream/alloc.c b/third_party/bdwgc-upstream/alloc.c
+index 9627c79..61cb889 100644
+--- a/third_party/bdwgc-upstream/alloc.c
++++ b/third_party/bdwgc-upstream/alloc.c
+@@ -268,7 +268,7 @@ GC_API GC_stop_func GC_CALL GC_get_stop_func(void)
+     if ((*GC_default_stop_func)())
+       return(1);
+ 
+-    if ((count++ & 3) != 0) return(0);
++    if (GC_time_limit > 4 && (count++ & 3) != 0) return(0);
+     GET_TIME(current_time);
+     time_diff = MS_TIME_DIFF(current_time,GC_start_time);
+     nsec_diff = NS_FRAC_TIME_DIFF(current_time, GC_start_time);
+diff --git a/third_party/bdwgc-upstream/mark.c b/third_party/bdwgc-upstream/mark.c
+index 50e6cfd..ccbb53d 100644
+--- a/third_party/bdwgc-upstream/mark.c
++++ b/third_party/bdwgc-upstream/mark.c
+@@ -1878,27 +1878,123 @@ STATIC struct hblk * GC_push_next_marked(struct hblk *h)
+ }
+ 
+ #ifndef GC_DISABLE_INCREMENTAL
++# if !defined(CHECKSUMS) && (LOG_PHT_ENTRIES >= LOG_BOTTOM_SZ) \
++     && (BOTTOM_SZ >= CPP_WORDSZ)
++#   define RADICAL_GC_NEXT_DIRTY_BLOCK 1
++    /* Fast bitmap scan over GC_grungy_pages for MANUAL_VDB: instead of      */
++    /* walking every hblkhdr in the heap (O(heap_pages)), scan the dirty-bit */
++    /* words for each active bottom_index (O(heap_pages/wordsz + dirty)).    */
++    STATIC struct hblk * GC_next_dirty_block(struct hblk *h, hdr **hhdr_out)
++    {
++      bottom_index *bi;
++      word j;
++
++      GC_ASSERT(I_HOLD_LOCK());
++      if (NULL == h) {
++        bi = GC_all_bottom_indices;
++        j = 0;
++      } else {
++        GET_BI(h, bi);
++        if (bi == GC_all_nils) {
++          word hi = (word)h >> (LOG_BOTTOM_SZ + LOG_HBLKSIZE);
++
++          bi = GC_all_bottom_indices;
++          while (bi != 0 && bi -> key < hi) bi = bi -> asc_link;
++          j = 0;
++        } else {
++          j = ((word)h >> LOG_HBLKSIZE) & (BOTTOM_SZ - 1);
++        }
++      }
++
++      while (bi != 0) {
++        word base_idx = (bi -> key << LOG_BOTTOM_SZ) & (PHT_ENTRIES - 1);
++        word word_off = divWORDSZ(base_idx);
++        word wi = divWORDSZ(j);
++        word bit_skip = modWORDSZ(j);
++
++        for (; wi < (BOTTOM_SZ >> LOGWL); wi++) {
++          word w = GC_grungy_pages[word_off + wi];
++
++          if (bit_skip != 0) {
++            w &= (~(word)0) << bit_skip;
++            bit_skip = 0;
++          }
++          while (w != 0) {
++            unsigned bit;
++            word page_j;
++            hdr *hhdr;
++            struct hblk *p;
++
++#           if defined(__GNUC__) || defined(__clang__)
++              bit = (sizeof(word) > sizeof(unsigned))
++                      ? (unsigned)__builtin_ctzll((unsigned long long)w)
++                      : (unsigned)__builtin_ctz((unsigned)w);
++#           else
++              {
++                word tmp = w & (0 - w);
++                bit = 0;
++                while ((tmp >>= 1) != 0) bit++;
++              }
++#           endif
++            w &= w - 1;
++            page_j = (wi << LOGWL) + bit;
++            hhdr = bi -> index[page_j];
++            if (NULL == hhdr) continue;
++            p = (struct hblk *)(((bi -> key << LOG_BOTTOM_SZ) + page_j)
++                                << LOG_HBLKSIZE);
++            if (IS_FORWARDING_ADDR_OR_NIL(hhdr)) {
++              while (IS_FORWARDING_ADDR_OR_NIL(hhdr)) {
++                if (NULL == hhdr) break;
++                p -= (word)hhdr;
++                hhdr = HDR(p);
++              }
++              if (NULL == hhdr || HBLK_IS_FREE(hhdr)) continue;
++              if ((word)p < (word)h) continue;
++            } else if (HBLK_IS_FREE(hhdr)) {
++              continue;
++            }
++            *hhdr_out = hhdr;
++            return p;
++          }
++        }
++        bi = bi -> asc_link;
++        j = 0;
++      }
++      return NULL;
++    }
++# endif
++
+   /* Identical to above, but mark only from dirty pages.        */
+   STATIC struct hblk * GC_push_next_marked_dirty(struct hblk *h)
+   {
+-    hdr * hhdr = HDR(h);
++    hdr * hhdr;
+ 
+     if (!GC_incremental) ABORT("Dirty bits not set up");
+-    for (;;) {
+-        if (EXPECT(IS_FORWARDING_ADDR_OR_NIL(hhdr)
+-                   || HBLK_IS_FREE(hhdr), FALSE)) {
+-          h = GC_next_block(h, FALSE);
+-          if (NULL == h) return NULL;
+-          hhdr = GC_find_header((ptr_t)h);
+-        } else {
+-#         ifdef LINT2
+-            if (NULL == h) ABORT("Bad HDR() definition");
+-#         endif
+-        }
+-        if (GC_block_was_dirty(h, hhdr))
+-          break;
+-        h += OBJ_SZ_TO_BLOCKS(hhdr -> hb_sz);
+-        hhdr = HDR(h);
++#   if !defined(CHECKSUMS) && (LOG_PHT_ENTRIES >= LOG_BOTTOM_SZ) \
++       && (BOTTOM_SZ >= CPP_WORDSZ)
++      if (EXPECT(GC_manual_vdb, TRUE)) {
++        h = GC_next_dirty_block(h, &hhdr);
++        if (NULL == h) return NULL;
++      } else
++#   endif
++    {
++      hhdr = HDR(h);
++      for (;;) {
++          if (EXPECT(IS_FORWARDING_ADDR_OR_NIL(hhdr)
++                     || HBLK_IS_FREE(hhdr), FALSE)) {
++            h = GC_next_block(h, FALSE);
++            if (NULL == h) return NULL;
++            hhdr = GC_find_header((ptr_t)h);
++          } else {
++#           ifdef LINT2
++              if (NULL == h) ABORT("Bad HDR() definition");
++#           endif
++          }
++          if (GC_block_was_dirty(h, hhdr))
++            break;
++          h += OBJ_SZ_TO_BLOCKS(hhdr -> hb_sz);
++          hhdr = HDR(h);
++      }
+     }
+ #   ifdef ENABLE_DISCLAIM
+       if ((hhdr -> hb_flags & MARK_UNCONDITIONALLY) != 0) {

@@ -25,4 +25,6 @@ bool aapcs_vfp_returns_in_memory(int32_t size, const std::vector<Leaf>& leaves) 
 
 bool win64_returns_in_memory(int32_t size) { return !(size == 1 || size == 2 || size == 4 || size == 8); }
 
+bool sysv_x64_returns_in_memory(int32_t size) { return size > 16; }
+
 }  // namespace radical::icalls::abi

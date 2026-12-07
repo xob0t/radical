@@ -182,6 +182,10 @@ int32_t hidden_return_size(const Il2CppType* ret, const std::string& name) {
         return 0;
     }
     return abi::aapcs_vfp_returns_in_memory(size, leaves) ? size : 0;
+#elif defined(_WIN32)
+    return abi::win64_returns_in_memory(size) ? size : 0;
+#elif defined(__x86_64__)
+    return abi::sysv_x64_returns_in_memory(size) ? size : 0;
 #else
     return abi::win64_returns_in_memory(size) ? size : 0;
 #endif

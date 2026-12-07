@@ -465,9 +465,9 @@ Mesh::SubMesh* Mesh::sub(int i) {
 
 const Mesh::SubMesh* Mesh::sub(int i) const { return const_cast<Mesh*>(this)->sub(i); }
 
-serialize::ObjectHandle Mesh::source() const { return extra_ ? extra_->source : serialize::ObjectHandle(); }
+serialize::ObjectRef Mesh::source() const { return extra_ ? extra_->source : serialize::ObjectRef(); }
 
-void Mesh::set_source(serialize::ObjectHandle h) { extra().source = h; }
+void Mesh::set_source(serialize::ObjectRef r) { extra().source = r; }
 
 void Mesh::freeze_submesh_bounds() {
     if (!submesh_count_ || (extra_ && !extra_->submesh_bounds.empty())) return;
@@ -1038,7 +1038,7 @@ bool read_serialized_mesh(ser::ObjectHandle h, const std::string& name, Serializ
 Object* load_mesh(serialize::ObjectHandle h) {
     auto* m = new Mesh();
     m->name = assets::db().object_name(h);
-    m->set_source(h);
+    m->set_source(serialize::ObjectRef::from(h));
     m->managed_class = render_classes().mesh;
     SerializedMesh s;
     std::string why;

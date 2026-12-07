@@ -188,8 +188,14 @@ Shader* find_shader(const std::string& name) {
         idx.indexed_files.clear();
         idx.by_name.clear();
     }
+    auto is_level_file = [](const std::string& fname) {
+        if (fname.size() <= 5 || fname.compare(0, 5, "level") != 0) return false;
+        for (size_t i = 5; i < fname.size(); ++i)
+            if (fname[i] < '0' || fname[i] > '9') return false;
+        return true;
+    };
     auto index_file = [&](serialize::SerializedFile* f) {
-        if (!f || !idx.indexed_files.insert(f).second) return;
+        if (!f || is_level_file(f->name()) || !idx.indexed_files.insert(f).second) return;
         for (const serialize::ObjectInfo& info : f->objects()) {
             if (f->object_class_id(info) != 48) continue;
             serialize::ObjectHandle h{f, &info};

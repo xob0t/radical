@@ -25,4 +25,8 @@ SystemLanguage from_windows_langid(uint16_t langid);
 // The Vita's SCE_SYSTEM_PARAM_ID_LANG (SceSystemParamLang, 0 Japanese to 19 Turkish). Unknown out of range.
 SystemLanguage from_vita_lang(int32_t lang);
 
+// A POSIX locale name (LC_ALL / LC_MESSAGES / LANG, e.g. "en_US.UTF-8", "zh_TW", "ja_JP.UTF-8").
+// "C" and "POSIX" map to English; unrecognized or empty strings map to Unknown.
+SystemLanguage from_posix_locale(const char* locale);
+
 }  // namespace radical::language

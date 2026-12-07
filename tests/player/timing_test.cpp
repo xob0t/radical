@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "test_env.h"
 #include "player/player.h"
 #include "player/timing.h"
 
@@ -27,7 +28,7 @@ bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_FIXED_DT", "1");
+    radical::test::set_env("RADICAL_FIXED_DT", "1");
     state.fixed_delta_time = 0.016f;  // the project's Fixed Timestep when no game is open
     state.time_scale = 1;
     player::timing::init();

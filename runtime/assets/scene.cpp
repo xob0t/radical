@@ -67,9 +67,15 @@ void flush_deferred_active() {
     }
     for (GameObject* go : unique_batch) {
         if (go->is_destroyed()) continue;
+        bool ancestor_in_batch = false;
         Transform* t = go->transform();
-        GameObject* parent_go = (t && t->parent) ? t->parent->game_object : nullptr;
-        if (!parent_go || !in_batch.count(parent_go)) go->refresh_active_in_hierarchy(true);
+        for (Transform* p = t ? t->parent : nullptr; p; p = p->parent) {
+            if (p->game_object && in_batch.count(p->game_object)) {
+                ancestor_in_batch = true;
+                break;
+            }
+        }
+        if (!ancestor_in_batch) go->refresh_active_in_hierarchy(true);
     }
 }
 
@@ -424,46 +430,70 @@ bool load_scene(int index, LoadedScene& out) {
         RERROR("scene", "%s not found", out.file.c_str());
         return false;
     }
-    // Every object of the file, in file order: Unity creates the whole scene before any message.
-    // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
-    // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
-    // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
-    // holding the larger arena in steady state.
-    ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
-    SceneLoadScope load_scope(f);
+    std::string table_err;
+    if (!f->ensure_object_table(&table_err)) {
+        RERROR("scene", "%s: failed to reload object table: %s", out.file.c_str(), table_err.c_str());
+        return false;
+    }
+    static std::unordered_map<const ser::SerializedFile*, int> active_loads;
+    active_loads[f]++;
+    struct ActiveLoadGuard {
+        ser::SerializedFile* file;
+        ~ActiveLoadGuard() {
+            auto it = active_loads.find(file);
+            if (it != active_loads.end() && --it->second <= 0) {
+                active_loads.erase(it);
+                // Reclaim the level file's object index once the outermost load_scene() finishes.
+                // Scene objects are scoped to SceneLoadScope (already torn down) so no ObjectHandle
+                // into this level file persists past here; revisiting the scene reloads the table.
+                db().release_object_table(file);
+            }
+        }
+    } active_guard{f};
+    size_t scene_object_count = 0;
     {
-        ser::SerializedFile* prev_file = g_loading_scene_file;
-        g_loading_scene_file = f;
-        struct SceneFileGuard {
-            ser::SerializedFile* prev;
-            ~SceneFileGuard() { g_loading_scene_file = prev; }
-        } file_guard{prev_file};
+        // Every object of the file, in file order: Unity creates the whole scene before any message.
+        // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
+        // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
+        // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
+        // holding the larger arena in steady state.
+        ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
+        SceneLoadScope load_scope(f);
+        {
+            ser::SerializedFile* prev_file = g_loading_scene_file;
+            g_loading_scene_file = f;
+            struct SceneFileGuard {
+                ser::SerializedFile* prev;
+                ~SceneFileGuard() { g_loading_scene_file = prev; }
+            } file_guard{prev_file};
+            for (const ser::ObjectInfo& o : f->objects()) {
+                Object* obj = load(ser::ObjectHandle{f, &o});
+                if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+            }
+        }
+        // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
+        refresh_loaded_scene_active(out.game_objects);
+        // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
+        // (a Placeholder) only gets its game_object when that GameObject loads.
+        std::unordered_set<Object*> seen_standalone;
         for (const ser::ObjectInfo& o : f->objects()) {
             Object* obj = load(ser::ObjectHandle{f, &o});
-            if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+            if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
+            if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
+                if (f->object_class_id(o) == u::MonoBehaviour::kClassId)
+                    if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
+            } else if (seen_standalone.insert(obj).second) {
+                // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene
+                // (MonoBehaviours without a GameObject): candidates for reclaiming at the scene's unload.
+                out.standalone_objects.push_back(obj);
+            }
         }
-    }
-    // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
-    refresh_loaded_scene_active(out.game_objects);
-    // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
-    // (a Placeholder) only gets its game_object when that GameObject loads.
-    std::unordered_set<Object*> seen_standalone;
-    for (const ser::ObjectInfo& o : f->objects()) {
-        Object* obj = load(ser::ObjectHandle{f, &o});
-        if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
-        if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
-            if (f->object_class_id(o) == u::MonoBehaviour::kClassId)
-                if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
-        } else if (seen_standalone.insert(obj).second) {
-            // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene
-            // (MonoBehaviours without a GameObject): candidates for reclaiming at the scene's unload.
-            out.standalone_objects.push_back(obj);
-        }
+        scene_object_count = f->objects().size();
     }
     std::stable_sort(out.scripts.begin(), out.scripts.end(),
                      [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->execution_order < b->execution_order; });
     RLOG("scene", "%s (%s): %zu objects, %zu GameObjects, %zu scripts", out.file.c_str(), out.path.c_str(),
-         f->objects().size(), out.game_objects.size(), out.scripts.size());
+         scene_object_count, out.game_objects.size(), out.scripts.size());
     if (log_scene_dump_enabled()) {
         for (GameObject* go : out.game_objects) {
             std::string comps;

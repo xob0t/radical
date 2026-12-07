@@ -155,13 +155,13 @@ uint64_t Tilemap::key(const Vector3Int& p) {
 }
 
 const Tilemap::Tile* Tilemap::find(const Vector3Int& p) const {
-    auto it = index.find(key(p));
-    return it == index.end() ? nullptr : &tiles[it->second];
+    const uint32_t idx = index.find(key(p));
+    return idx == kNone ? nullptr : &tiles[idx];
 }
 
 Tilemap::Tile* Tilemap::find(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    return it == index.end() ? nullptr : &tiles[it->second];
+    const uint32_t idx = index.find(key(p));
+    return idx == kNone ? nullptr : &tiles[idx];
 }
 
 void Tilemap::touch_cell(const Vector3Int& p) {
@@ -183,27 +183,28 @@ void Tilemap::touch_all() {
 }
 
 Tilemap::Tile& Tilemap::cell(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    if (it != index.end()) return tiles[it->second];
+    const uint64_t k = key(p);
+    const uint32_t idx = index.find(k);
+    if (idx != kNone) return tiles[idx];
     Tile t;
     t.pos = p;
     t.sprite = kNone;
     t.matrix = add_matrix(Matrix4::identity());
     t.color = add_color({1, 1, 1, 1});
-    index.emplace(key(p), uint32_t(tiles.size()));
+    index.insert_or_assign(k, uint32_t(tiles.size()));
     tiles.push_back(t);
     touch_cell(p);
     return tiles.back();
 }
 
 void Tilemap::remove(const Vector3Int& p) {
-    auto it = index.find(key(p));
-    if (it == index.end()) return;
-    const uint32_t i = it->second;
-    index.erase(it);
+    const uint64_t k = key(p);
+    const uint32_t i = index.find(k);
+    if (i == kNone) return;
+    index.erase(k);
     if (i + 1 != tiles.size()) {
         tiles[i] = tiles.back();
-        index[key(tiles[i].pos)] = i;
+        index.insert_or_assign(key(tiles[i].pos), i);
     }
     tiles.pop_back();
     touch_cell(p);
@@ -657,9 +658,9 @@ inline const Tilemap::Tile* resolve_anim_tile(const Tilemap& tm, Cache::AnimSlot
         const Tilemap::Tile& t = tm.tiles[s.tile_idx];
         if (t.pos.x == s.pos.x && t.pos.y == s.pos.y && t.pos.z == s.pos.z) return &t;
     }
-    auto it = tm.index.find(Tilemap::key(s.pos));
-    if (it == tm.index.end()) return nullptr;
-    s.tile_idx = it->second;
+    const uint32_t idx = tm.index.find(Tilemap::key(s.pos));
+    if (idx == Tilemap::kNone) return nullptr;
+    s.tile_idx = idx;
     return &tm.tiles[s.tile_idx];
 }
 
@@ -698,9 +699,9 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
     bool all_white = true;
 
     for (uint32_t k = 0; k < ch.cells.size(); k++) {
-        auto it = tm.index.find(Tilemap::key(ch.cells[k]));
-        if (it == tm.index.end()) continue;
-        const Tilemap::Tile& t = tm.tiles[it->second];
+        const uint32_t tile_idx = tm.index.find(Tilemap::key(ch.cells[k]));
+        if (tile_idx == Tilemap::kNone) continue;
+        const Tilemap::Tile& t = tm.tiles[tile_idx];
         const int32_t af = (t.anim != Tilemap::kNone) ? tm.current_frame(t) : -1;
         Sprite* sp = (af >= 0) ? tm.anims[t.anim].sprites[size_t(af)]
                                : (t.sprite < tm.sprites.size() ? tm.sprites[t.sprite] : nullptr);
@@ -708,7 +709,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
             if (t.anim != Tilemap::kNone) {
                 Cache::AnimSlot slot;
                 slot.pos = t.pos;
-                slot.tile_idx = it->second;
+                slot.tile_idx = tile_idx;
                 slot.frame = af;
                 slot.patchable = false;
                 ch.anim_slots.push_back(slot);
@@ -720,7 +721,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         else if (t.pos.z != first_z) same_z = false;
 
         Resolved r;
-        r.tile_idx = it->second;
+        r.tile_idx = tile_idx;
         r.tile = &t;
         r.sprite = sp;
         r.tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
@@ -1361,11 +1362,11 @@ void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
             tilemap_visible_cells(r, cells);
             out.reserve(out.size() + cells.size());
             for (const Vector3Int& p : cells) {
-                auto it = tm->index.find(Tilemap::key(p));
-                if (it == tm->index.end()) continue;
+                const uint32_t tile_idx = tm->index.find(Tilemap::key(p));
+                if (tile_idx == Tilemap::kNone) continue;
                 TilemapItem item;
                 item.renderer = r;
-                item.tile = it->second;
+                item.tile = tile_idx;
                 item.world_pos = world.point(cell_center(c.geometry, c.anchor, p));
                 item.queue = q;
                 out.push_back(item);
@@ -1655,21 +1656,26 @@ Object* load_tilemap(ser::ObjectHandle h) {
     };
     tm->sprites.reserve(d.sprites.size());
     for (const PPtrRef& r : d.sprites) tm->sprites.push_back(dynamic_cast<Sprite*>(load_ref(r)));
+    tm->assets.reserve(d.assets.size());
     for (const PPtrRef& r : d.assets) {
         Object* o = load_ref(r);
         tm->assets.push_back(o ? o->instance_id : 0);
     }
+    tm->objects_to_instantiate.reserve(d.objects.size());
     for (const PPtrRef& r : d.objects) {
         Object* o = load_ref(r);
         tm->objects_to_instantiate.push_back(o ? o->instance_id : 0);
     }
+    tm->matrices.reserve(std::max<size_t>(1, d.matrices.size()));
     for (const MatrixRef& r : d.matrices) tm->matrices.push_back(r.m);
+    tm->colors.reserve(std::max<size_t>(1, d.colors.size()));
     for (const ColorRef& r : d.colors) tm->colors.push_back({r.c.r, r.c.g, r.c.b, r.c.a});
     if (tm->matrices.empty()) tm->matrices.push_back(Matrix4::identity());
     if (tm->colors.empty()) tm->colors.push_back({1, 1, 1, 1});
 
     auto idx_or_none = [](uint32_t i, size_t n) { return (i == 0xffffu || i == 0xffffffffu || i >= n) ? Tilemap::kNone : i; };
     tm->tiles.reserve(d.tiles.size());
+    tm->index.reserve(d.tiles.size());
     for (const TileRaw& r : d.tiles) {
         Tilemap::Tile t;
         t.pos = {r.pos.x, r.pos.y, r.pos.z};
@@ -1679,7 +1685,7 @@ Object* load_tilemap(ser::ObjectHandle h) {
         t.asset = idx_or_none(r.tile_index, tm->assets.size());
         t.object_to_instantiate = idx_or_none(r.object_index, tm->objects_to_instantiate.size());
         t.flags = r.flags;
-        tm->index[Tilemap::key(t.pos)] = uint32_t(tm->tiles.size());
+        tm->index.insert_or_assign(Tilemap::key(t.pos), uint32_t(tm->tiles.size()));
         tm->tiles.push_back(t);
     }
     // Animated cells: identical animations share one entry (a tilemap of one AnimatedTile has one).

@@ -11,6 +11,7 @@
 #include <cstdlib>
 
 #include "core/object.h"
+#include "test_env.h"
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -48,7 +49,7 @@ Vector3 to_screen(const Camera* c, const Vector3& p) {
 }  // namespace
 
 int main() {
-    _putenv_s("RADICAL_WINDOW", "hidden");  // nothing here should make a device; if something did, no window shows
+    radical::test::set_env("RADICAL_WINDOW", "hidden");  // nothing here should make a device; if something did, no window shows
     player::state.screen_width = 1920;
     player::state.screen_height = 1080;
 
