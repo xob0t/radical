@@ -194,29 +194,135 @@ def run_self_tests() -> None:
             raise AssertionError(f"self-test failed for {path!r}: expected_err={expect_err}, got={errs}")
 
 
+DN2CPP_VITA_EXCLUDED = {
+    "runtime/core/intrinsics/dn2cpp_http2_stream.cpp",
+}
+
+
+def check_dn2cpp_patch_text(text: str, label: str = "tools/dn2cpp-radical/dn2cpp-radical.patch") -> list[str]:
+    """Parse a dn2cpp unified diff per file, scan added Vita-active lines for broken timed waits,
+    and verify the Vita CondVar conversions structurally."""
+    sections: dict[str, tuple[list[tuple[bool, str]], list[str]]] = {}
+    cur_file: str | None = None
+    in_hunk = False
+    for raw in text.splitlines():
+        m = re.match(r"^diff --git a/(.+?) b/(.+)$", raw)
+        if m:
+            cur_file = m.group(2)
+            sections.setdefault(cur_file, ([], []))
+            in_hunk = False
+            continue
+        if cur_file is None:
+            continue
+        if raw.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        post_lines, removed_lines = sections[cur_file]
+        if raw.startswith("+") and not raw.startswith("+++"):
+            post_lines.append((True, raw[1:]))
+        elif raw.startswith(" "):
+            post_lines.append((False, raw[1:]))
+        elif raw.startswith("-") and not raw.startswith("---"):
+            removed_lines.append(raw[1:])
+
+    errors: list[str] = []
+
+    # 1. Scan added lines inside Vita-active preprocessor branches of Vita-compiled dn2cpp files.
+    for path, (post_lines, _) in sections.items():
+        if not path.startswith("runtime/core/") or "/platform/posix/" in path or path in DN2CPP_VITA_EXCLUDED:
+            continue
+        reconstructed = "\n".join(line for _, line in post_lines) + "\n"
+        cleaned = strip_comments_and_strings(reconstructed)
+        vita_lines = vita_active_per_line(cleaned)
+        for idx, ((is_added, _), cline, is_vita) in enumerate(zip(post_lines, cleaned.splitlines(), vita_lines), start=1):
+            if not is_added or not is_vita:
+                continue
+            if STD_CV_RE.search(cline):
+                errors.append(f"{label} ({path}): added std::condition_variable in Vita-active hunk: {cline.strip()}")
+            for pat, desc in FORBIDDEN_PATTERNS:
+                if pat.search(cline):
+                    errors.append(f"{label} ({path}): added forbidden {desc} in Vita-active hunk: {cline.strip()}")
+
+    # 2. Structurally verify required Vita CV conversions across the patched dn2cpp files.
+    def added_text(path: str) -> str:
+        post_lines, _ = sections.get(path, ([], []))
+        return "\n".join(line for is_add, line in post_lines if is_add)
+
+    def removed_text(path: str) -> str:
+        _, rem_lines = sections.get(path, ([], []))
+        return "\n".join(rem_lines)
+
+    wc_added = added_text("runtime/core/dn2cpp_wait_condition.h")
+    if not re.search(r"\busing\s+Dn2CppBaseCondVar\s*=\s*radical::platform::CondVar\s*;", wc_added):
+        errors.append(f"{label}: dn2cpp_wait_condition.h missing Dn2CppBaseCondVar = radical::platform::CondVar")
+    if not re.search(r"\bclass\s+Dn2CppWaitCondition\s*:\s*public\s+Dn2CppBaseCondVar\b", wc_added):
+        errors.append(f"{label}: dn2cpp_wait_condition.h missing Dn2CppWaitCondition : public Dn2CppBaseCondVar")
+
+    tasks_added = added_text("runtime/core/dn2cpp_tasks.cpp")
+    for cv_name in ("g_entry_cv", "g_cts_timer_cv", "g_pool_cv"):
+        if not re.search(rf"\bDn2CppBaseCondVar\s*&\s*{cv_name}\b", tasks_added):
+            errors.append(f"{label}: dn2cpp_tasks.cpp missing Dn2CppBaseCondVar conversion for {cv_name}")
+
+    thr_removed = removed_text("runtime/core/dn2cpp_threading.cpp")
+    if not re.search(r"\bstd::this_thread::sleep_until\s*\(", thr_removed):
+        errors.append(f"{label}: dn2cpp_threading.cpp missing removal of std::this_thread::sleep_until")
+
+    return errors
+
+
 def check_dn2cpp_patch(root: Path) -> list[str]:
-    """Verify tools/dn2cpp-radical/dn2cpp-radical.patch routes dn2cpp's Vita CVs onto CondVar."""
     patch_path = root / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
     if not patch_path.exists():
         return []
-    text = patch_path.read_text(encoding="utf-8", errors="replace")
-    required_snippets = [
-        ("dn2cpp_wait_condition.h Vita CondVar alias", '+using Dn2CppBaseCondVar = radical::platform::CondVar;'),
-        ("dn2cpp_wait_condition.h base class", '+class Dn2CppWaitCondition : public Dn2CppBaseCondVar'),
-        ("dn2cpp_tasks.cpp g_entry_cv", '+static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
-        ("dn2cpp_tasks.cpp g_cts_timer_cv", '+static Dn2CppBaseCondVar& g_cts_timer_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
-        ("dn2cpp_tasks.cpp g_pool_cv", '+static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
-        ("dn2cpp_threading.cpp sleep_until removal", '-        std::this_thread::sleep_until('),
-    ]
-    errors: list[str] = []
-    for label, snippet in required_snippets:
-        if snippet not in text:
-            errors.append(f"tools/dn2cpp-radical/dn2cpp-radical.patch: missing {label} ({snippet!r})")
-    return errors
+    return check_dn2cpp_patch_text(patch_path.read_text(encoding="utf-8", errors="replace"))
+
+
+def run_patch_self_tests() -> None:
+    good_patch = "\n".join([
+        "diff --git a/runtime/core/dn2cpp_wait_condition.h b/runtime/core/dn2cpp_wait_condition.h",
+        "@@ -1,2 +1,8 @@",
+        "+#ifdef __vita__",
+        "+#include \"core/cond_var.h\"",
+        "+using Dn2CppBaseCondVar = radical::platform::CondVar;",
+        "+#else",
+        "+using Dn2CppBaseCondVar = std::condition_variable;",
+        "+#endif",
+        "+class Dn2CppWaitCondition : public Dn2CppBaseCondVar",
+        "diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp",
+        "@@ -1,3 +1,3 @@",
+        "+static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();",
+        "+static Dn2CppBaseCondVar& g_cts_timer_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();",
+        "+static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();",
+        "diff --git a/runtime/core/dn2cpp_threading.cpp b/runtime/core/dn2cpp_threading.cpp",
+        "@@ -1,2 +1,2 @@",
+        "-        std::this_thread::sleep_until(next);",
+        "+        std::this_thread::sleep_for(rem);",
+    ])
+    if errs := check_dn2cpp_patch_text(good_patch, "self-test-good"):
+        raise AssertionError(f"patch self-test failed on valid patch: {errs}")
+
+    bad_cv_patch = good_patch + "\n" + "\n".join([
+        "diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp",
+        "@@ -10,1 +10,2 @@",
+        "+static std::condition_variable g_leaked_cv;",
+    ])
+    if not check_dn2cpp_patch_text(bad_cv_patch, "self-test-bad-cv"):
+        raise AssertionError("patch self-test failed to catch added std::condition_variable in Vita hunk")
+
+    bad_sleep_patch = good_patch + "\n" + "\n".join([
+        "diff --git a/runtime/core/dn2cpp_threading.cpp b/runtime/core/dn2cpp_threading.cpp",
+        "@@ -20,1 +20,2 @@",
+        "+std::this_thread::sleep_until(deadline);",
+    ])
+    if not check_dn2cpp_patch_text(bad_sleep_patch, "self-test-bad-sleep"):
+        raise AssertionError("patch self-test failed to catch added sleep_until in Vita hunk")
 
 
 def main(argv: list[str]) -> int:
     run_self_tests()
+    run_patch_self_tests()
     root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[2]
     scan_dirs = [root / "runtime", root / "hosts" / "vita"]
 
