@@ -1,8 +1,10 @@
 #include "core/job_system.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "test_assert.h"
@@ -46,6 +48,10 @@ int main() {
                 if (!jobs::in_worker_job()) not_in_job.store(true, std::memory_order_relaxed);
                 if (lane >= jobs::lane_count()) bad_lane.store(true, std::memory_order_relaxed);
                 lane_mask.fetch_or(1u << lane, std::memory_order_relaxed);
+                if (lane == 0 && lane_mask.load(std::memory_order_relaxed) <= 1u) {
+                    // Let freshly spawned worker threads get scheduled on busy hosts before lane 0 finishes all chunks.
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
                 for (uint32_t i = b; i < e; i++) {
                     hits[i]++;
                     vals[i] = (i ^ uint32_t(iter)) * 2654435761u;
