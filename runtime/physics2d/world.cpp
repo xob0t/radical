@@ -1210,7 +1210,90 @@ void log_summary() {
          triggers);
 }
 
+// Debug-only per-step hash of active pairs and observable event stream (RADICAL_PHYSICS2D_EVENT_HASH=1|2, off by default).
+int event_hash_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("RADICAL_PHYSICS2D_EVENT_HASH");
+        if (!v || !*v || *v == '0') return 0;
+        return *v == '2' ? 2 : 1;
+    }();
+    return mode;
+}
+
+uint64_t g_hash_steps = 0;
+uint64_t g_cum_pairs_hash = 14695981039346656037ULL;
+uint64_t g_cum_events_hash = 14695981039346656037ULL;
+uint64_t g_total_hashed_events = 0;
+
+inline uint64_t fnv1a_u32(uint64_t h, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        h ^= (v >> (i * 8)) & 0xffu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
+    h = fnv1a_u32(h, uint32_t(v & 0xffffffffu));
+    return fnv1a_u32(h, uint32_t(v >> 32));
+}
+
+bool trigger_stay_has_receiver(const Event& e) {
+    if (g_sink) return true;
+    auto side_has = [](int32_t col_id, int32_t body_id) {
+        if (Collider2D* c = live_collider(col_id)) {
+            if (player::has_physics_message(c->game_object, "OnTriggerStay2D")) return true;
+        }
+        if (body_id) {
+            if (Object* o = find_object(body_id); o && o->class_id == ClassID::Rigidbody2D) {
+                if (player::has_physics_message(static_cast<Rigidbody2D*>(o)->game_object, "OnTriggerStay2D"))
+                    return true;
+            }
+        }
+        return false;
+    };
+    return side_has(e.collider_a, e.body_a) || side_has(e.collider_b, e.body_b);
+}
+
+void record_event_hash() {
+    const int mode = event_hash_mode();
+    if (!mode) return;
+    g_hash_steps++;
+    uint64_t ph = 14695981039346656037ULL;
+    std::vector<uint64_t> pkeys;
+    pkeys.reserve(g_pairs.size());
+    for (const auto& kv : g_pairs) pkeys.push_back(kv.first);
+    std::sort(pkeys.begin(), pkeys.end());
+    for (uint64_t k : pkeys) {
+        const Pair& p = g_pairs.at(k);
+        ph = fnv1a_u32(ph, uint32_t(p.a));
+        ph = fnv1a_u32(ph, uint32_t(p.b));
+        ph = fnv1a_u32(ph, uint32_t(p.trigger ? 1u : 0u));
+        ph = fnv1a_u32(ph, p.epoch_a);
+        ph = fnv1a_u32(ph, p.epoch_b);
+    }
+    uint64_t eh = 14695981039346656037ULL;
+    uint32_t cnt = 0;
+    for (const Event& e : g_events) {
+        if (e.kind == EventKind::TriggerStay && !trigger_stay_has_receiver(e)) continue;
+        eh = fnv1a_u32(eh, uint32_t(e.kind));
+        eh = fnv1a_u32(eh, uint32_t(e.collider_a));
+        eh = fnv1a_u32(eh, uint32_t(e.collider_b));
+        cnt++;
+    }
+    g_cum_pairs_hash = fnv1a_u64(g_cum_pairs_hash, ph);
+    g_cum_events_hash = fnv1a_u64(g_cum_events_hash, eh);
+    g_total_hashed_events += cnt;
+    if (mode >= 2 || cnt > 0) {
+        RLOG("physics2d-hash", "step=%llu pairs=%016llx events=%016llx n=%u",
+             static_cast<unsigned long long>(g_hash_steps),
+             static_cast<unsigned long long>(ph),
+             static_cast<unsigned long long>(eh), cnt);
+    }
+}
+
 void dispatch() {
+    record_event_hash();
     log_events();
     log_summary();
     EventSink sink = g_sink ? g_sink : g_default_sink;
@@ -1525,7 +1608,20 @@ void touching_colliders(const Collider2D* c, std::vector<int32_t>& out) {
     }
 }
 
+void log_event_hash_summary() {
+    if (!event_hash_mode()) return;
+    RLOG("physics2d-hash", "final: steps=%llu pairs=%016llx events=%016llx total_events=%llu",
+         static_cast<unsigned long long>(g_hash_steps),
+         static_cast<unsigned long long>(g_cum_pairs_hash),
+         static_cast<unsigned long long>(g_cum_events_hash),
+         static_cast<unsigned long long>(g_total_hashed_events));
+}
+
 void reset_for_test() {
+    g_hash_steps = 0;
+    g_cum_pairs_hash = 14695981039346656037ULL;
+    g_cum_events_hash = 14695981039346656037ULL;
+    g_total_hashed_events = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
         c->host = nullptr;

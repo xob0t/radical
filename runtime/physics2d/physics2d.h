@@ -358,6 +358,8 @@ Component* clone_component(const Component* src);
 
 // TEST-ONLY: drops the world and every setting (tests/physics2d/physics2d_test.cpp).
 void reset_for_test();
+// Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
+void log_event_hash_summary();
 
 }  // namespace radical::physics2d
 
