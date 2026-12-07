@@ -80,6 +80,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -100,6 +101,7 @@
 #include "core/profile.h"
 #include "core/trophy.h"
 #include "gfx/gxm/gxm.h"
+#include "gfx/gxm/gxm_memory.h"
 #include "player/bench.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -1049,6 +1051,62 @@ bool open_texture_pack() {
     return true;
 }
 
+// Pre-allocates shared GXM CDRAM and (opt-in) LPDDR heap blocks once at startup so mid-gameplay
+// shared allocations (< 8 MiB CDRAM / < 2 MiB LPDDR) don't stall for 25-55 ms on
+// sceKernelAllocMemBlock + sceGxmMapMemory. Requests at or above half a block use dedicated
+// kernel blocks and bypass the shared heap. Respects kernel headroom and env overrides (0 disables).
+// LPDDR defaults to 0 (opt-in via RADICAL_VITA_GXM_PREWARM_LPDDR_MIB) because GXM LPDDR shares the
+// kernel user partition with Boehm GC, and empty GXM blocks are only reclaimed on a GXM allocation
+// failure, not when Boehm GC grows its heap.
+void prewarm_gxm_heaps() {
+    constexpr size_t kCdramBlock = size_t(16) << 20;
+    constexpr size_t kLpddrBlock = size_t(4) << 20;
+    constexpr size_t kDefaultCdramMib = 48;
+    constexpr size_t kDefaultLpddrMib = 0;
+    constexpr size_t kKeepCdramFree = size_t(32) << 20;
+    constexpr size_t kKeepUserFree = size_t(64) << 20;
+
+    auto read_mib = [](const char* name, size_t fallback, size_t cap) -> size_t {
+        const char* e = std::getenv(name);
+        if (!e || !*e) return fallback;
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (errno == ERANGE) {
+            RWARN("host", "%s=%s out of range (overflow); using default %zu MiB", name, e, fallback);
+            return fallback;
+        }
+        if (end == e || *end != '\0' || v < 0) {
+            RWARN("host", "%s=%s invalid; using default %zu MiB", name, e, fallback);
+            return fallback;
+        }
+        return std::min(size_t(v), cap);
+    };
+
+    const size_t want_cdram = read_mib("RADICAL_VITA_GXM_PREWARM_CDRAM_MIB", kDefaultCdramMib, 96) << 20;
+    const size_t want_lpddr = read_mib("RADICAL_VITA_GXM_PREWARM_LPDDR_MIB", kDefaultLpddrMib, 64) << 20;
+    const gfx::gxm::MemoryStats before = gfx::gxm::memory_stats();
+    const gfx::gxm::FreeMemory fm = gfx::gxm::free_memory();
+
+    const size_t cdram_target =
+        gfx::gxm::prewarm_target(want_cdram, before.cdram.reserved, fm.kernel_cdram, kKeepCdramFree, kCdramBlock);
+    if (cdram_target > before.cdram.reserved) {
+        const double tw = platform::now();
+        const size_t reserved = gfx::gxm::prewarm_cdram(cdram_target);
+        RLOG("host", "GXM CDRAM prewarmed %.1f -> %.1f MiB in %.0f ms", mib(double(before.cdram.reserved)),
+             mib(double(reserved)), (platform::now() - tw) * 1000);
+    }
+
+    const size_t lpddr_target =
+        gfx::gxm::prewarm_target(want_lpddr, before.lpddr.reserved, fm.kernel_user, kKeepUserFree, kLpddrBlock);
+    if (lpddr_target > before.lpddr.reserved) {
+        const double tw = platform::now();
+        const size_t reserved = gfx::gxm::prewarm_lpddr(lpddr_target);
+        RLOG("host", "GXM LPDDR prewarmed %.1f -> %.1f MiB in %.0f ms", mib(double(before.lpddr.reserved)),
+             mib(double(reserved)), (platform::now() - tw) * 1000);
+    }
+}
+
 _Unwind_Reason_Code print_frame(struct _Unwind_Context* context, void* arg) {
     int* n = static_cast<int*>(arg);
     uint32_t pc = 0;
@@ -1412,6 +1470,7 @@ int run_game() {
 
         // Native PS Vita trophies (SceNpTrophy + SceNpTrophySetupDialog): needs GXM and CommonDialog up first.
         if (gfx::device()) {
+            prewarm_gxm_heaps();
             std::string comm_id = g_config.trophy_comm_id;
             if (comm_id.empty() && g_config.title_id.size() == 9) comm_id = g_config.title_id + "_00";
             if (!comm_id.empty()) trophy::init(comm_id.c_str());
