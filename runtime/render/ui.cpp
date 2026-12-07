@@ -156,28 +156,40 @@ void invoke_dn2cpp_void_delegate(Il2CppObject* del) {
     else reinterpret_cast<void (*)()>(method)();
 }
 
-void invoke_canvas_static_event(const char* method_name, const char* field_name) {
+void invoke_canvas_static_event(int slot, const char* method_name, const char* field_name, const char* phase_name) {
     Il2CppClass* cls = render_classes().canvas;
     if (!cls) return;
+    struct CachedEvent {
+        Il2CppClass* cls = nullptr;
+        const MethodInfo* method = nullptr;
+        FieldInfo* field = nullptr;
+        bool resolved = false;
+    };
+    static CachedEvent cache[2];
+    CachedEvent& ce = cache[slot & 1];
+    if (!ce.resolved || ce.cls != cls) {
+        ce.cls = cls;
+        ce.method = il2cpp::il2cpp_class_get_method_from_name(cls, method_name, 0);
+        ce.field = (!ce.method && il2cpp::il2cpp_array_data_ptr != nullptr)
+                       ? il2cpp::il2cpp_class_get_field_from_name(cls, field_name)
+                       : nullptr;
+        ce.resolved = true;
+    }
+    if (!ce.method && !ce.field) return;
     std::string prev_phase = icalls::current_phase();
-    std::string what = std::string("Canvas.") + method_name;
-    icalls::set_phase(what);
-    if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(cls, method_name, 0)) {
-        managed::invoke(m, nullptr, nullptr, what.c_str());
+    icalls::set_phase(phase_name);
+    if (ce.method) {
+        managed::invoke(ce.method, nullptr, nullptr, phase_name);
         icalls::set_phase(prev_phase);
         return;
     }
-    if (il2cpp::il2cpp_array_data_ptr != nullptr) {
-        if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(cls, field_name)) {
-            Il2CppObject* del = nullptr;
-            il2cpp::il2cpp_field_static_get_value(f, &del);
-            if (del) {
-                try {
-                    invoke_dn2cpp_void_delegate(del);
-                } catch (...) {
-                    RERROR("ui", "exception while invoking Canvas.%s", field_name);
-                }
-            }
+    Il2CppObject* del = nullptr;
+    il2cpp::il2cpp_field_static_get_value(ce.field, &del);
+    if (del) {
+        try {
+            invoke_dn2cpp_void_delegate(del);
+        } catch (...) {
+            RERROR("ui", "exception while invoking Canvas.%s", field_name);
         }
     }
     icalls::set_phase(prev_phase);
@@ -290,61 +302,242 @@ inline Matrix4 compose_local_affine(const Matrix4& m, const Transform* c) {
     return mul_affine_ui(m, Matrix4::trs(p, q, s));
 }
 
-void write_multiplied_colors(const CanvasMesh::Channel* col_ch, int32_t vc, const Color& tint, float eff_a,
-                             float* out) {
-    if (!col_ch || col_ch->dim < 3 || col_ch->data.empty()) {
-        for (int32_t i = 0; i < vc; i++) {
-            out[0] = tint.r;
-            out[1] = tint.g;
-            out[2] = tint.b;
-            out[3] = eff_a;
-            out += 4;
-        }
-        return;
+struct CanvasExtraLayout {
+    uint8_t ch = 0;
+    gfx::AttribFormat format = gfx::AttribFormat::Float32;
+    uint8_t dim = 0;
+    uint32_t raw_stride = 0;
+    uint32_t gpu_stride = 0;
+    uint32_t offset = 0;
+};
+
+struct CanvasInterleavedLayout {
+    uint32_t vertex_stride = 28;  // pos (12) + color (16) + extras (each 4-byte aligned)
+    int attrib_count = 2;
+    gfx::VertexAttrib attribs[Mesh::kChannels]{};
+    int extra_count = 0;
+    CanvasExtraLayout extras[Mesh::kChannels]{};
+};
+
+CanvasInterleavedLayout build_canvas_layout(const CanvasMesh::Channel* const* ex_chs, const uint32_t* ex_strides,
+                                            int ex_n) {
+    CanvasInterleavedLayout lay;
+    lay.attribs[0] = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    lay.attribs[1] = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 12};
+    lay.attrib_count = 2;
+    lay.extra_count = ex_n;
+    uint32_t off = 28;
+    for (int i = 0; i < ex_n; ++i) {
+        const CanvasMesh::Channel* c = ex_chs[i];
+        uint8_t idx = 0;
+        const gfx::Semantic sem = mesh_channel_semantic(c->ch, idx);
+        const uint32_t gstride = (ex_strides[i] + 3u) & ~3u;
+        lay.extras[i] = {uint8_t(c->ch), c->format, c->dim, ex_strides[i], gstride, off};
+        lay.attribs[lay.attrib_count++] = {sem, idx, c->format, c->dim, 0, uint16_t(off)};
+        off += gstride;
     }
-    if (col_ch->format == gfx::AttribFormat::UNorm8 && col_ch->dim == 4 && size_t(vc) * 4 <= col_ch->data.size()) {
+    lay.vertex_stride = off;
+    return lay;
+}
+
+inline bool is_identity_matrix(const Matrix4& m) {
+    const float* a = m.m;
+    return a[0] == 1.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f &&
+           a[4] == 0.0f && a[5] == 1.0f && a[6] == 0.0f && a[7] == 0.0f &&
+           a[8] == 0.0f && a[9] == 0.0f && a[10] == 1.0f && a[11] == 0.0f &&
+           a[12] == 0.0f && a[13] == 0.0f && a[14] == 0.0f && a[15] == 1.0f;
+}
+
+void pack_canvas_interleaved(const CanvasMesh& mesh, const CanvasMesh::Channel* pos_ch, int32_t vc,
+                             const Matrix4& to_canvas, const Color& tint, float eff_a,
+                             const CanvasInterleavedLayout& lay, const CanvasMesh::Channel* const* ex_chs,
+                             uint8_t* dst_base) {
+    const uint32_t vstride = lay.vertex_stride;
+    const size_t pos_elem = size_t(pos_ch->dim) * 4;
+    const bool has_z = pos_ch->dim >= 3;
+    const CanvasMesh::Channel* col_ch = mesh.find_channel(3);
+    const bool unorm8_col =
+        col_ch && col_ch->format == gfx::AttribFormat::UNorm8 && col_ch->dim == 4 && size_t(vc) * 4 <= col_ch->data.size();
+    const bool f32_col =
+        col_ch && col_ch->format == gfx::AttribFormat::Float32 && col_ch->dim == 4 && size_t(vc) * 16 <= col_ch->data.size();
+    const bool no_col = !col_ch || col_ch->dim < 3 || col_ch->data.empty();
+
+    const uint8_t* psrc = pos_ch->data.data();
+    const bool identity = is_identity_matrix(to_canvas);
+    const float m0 = to_canvas.m[0], m1 = to_canvas.m[1], m2 = to_canvas.m[2];
+    const float m4 = to_canvas.m[4], m5 = to_canvas.m[5], m6 = to_canvas.m[6];
+    const float m8 = to_canvas.m[8], m9 = to_canvas.m[9], m10 = to_canvas.m[10];
+    const float m12 = to_canvas.m[12], m13 = to_canvas.m[13], m14 = to_canvas.m[14];
+
+    // Fast specialized 1-pass packer for the dominant UI layout: pos(f32x3) + color(UNorm8x4) + single 8-byte UV0.
+    if (unorm8_col && lay.extra_count == 1 && lay.extras[0].raw_stride == 8 && lay.extras[0].gpu_stride == 8 &&
+        vstride == 36) {
         const float sr = tint.r * (1.0f / 255.0f);
         const float sg = tint.g * (1.0f / 255.0f);
         const float sb = tint.b * (1.0f / 255.0f);
         const float sa = eff_a * (1.0f / 255.0f);
-        const uint8_t* p = col_ch->data.data();
-        for (int32_t i = 0; i < vc; i++, p += 4, out += 4) {
-            out[0] = float(p[0]) * sr;
-            out[1] = float(p[1]) * sg;
-            out[2] = float(p[2]) * sb;
-            out[3] = float(p[3]) * sa;
+        const uint8_t* csrc = col_ch->data.data();
+        const uint8_t* usrc = ex_chs[0]->data.data();
+        uint8_t* out = dst_base;
+        for (int32_t i = 0; i < vc; ++i, psrc += pos_elem, csrc += 4, usrc += 8, out += 36) {
+            const auto* fp = reinterpret_cast<const float*>(psrc);
+            auto* fo = reinterpret_cast<float*>(out);
+            const float px = fp[0], py = fp[1], pz = has_z ? fp[2] : 0.0f;
+            if (identity) {
+                fo[0] = px;
+                fo[1] = py;
+                fo[2] = pz;
+            } else {
+                fo[0] = m0 * px + m4 * py + m8 * pz + m12;
+                fo[1] = m1 * px + m5 * py + m9 * pz + m13;
+                fo[2] = m2 * px + m6 * py + m10 * pz + m14;
+            }
+            fo[3] = float(csrc[0]) * sr;
+            fo[4] = float(csrc[1]) * sg;
+            fo[5] = float(csrc[2]) * sb;
+            fo[6] = float(csrc[3]) * sa;
+            std::memcpy(out + 28, usrc, 8);
         }
         return;
     }
-    if (col_ch->format == gfx::AttribFormat::Float32 && col_ch->dim == 4 && size_t(vc) * 16 <= col_ch->data.size()) {
-        const auto* p = reinterpret_cast<const float*>(col_ch->data.data());
-        for (int32_t i = 0; i < vc; i++, p += 4, out += 4) {
-            out[0] = p[0] * tint.r;
-            out[1] = p[1] * tint.g;
-            out[2] = p[2] * tint.b;
-            out[3] = p[3] * eff_a;
+
+    // General interleaved packer for arbitrary channel combinations.
+    const float sr = tint.r * (1.0f / 255.0f);
+    const float sg = tint.g * (1.0f / 255.0f);
+    const float sb = tint.b * (1.0f / 255.0f);
+    const float sa = eff_a * (1.0f / 255.0f);
+    const uint8_t* csrc_u8 = unorm8_col ? col_ch->data.data() : nullptr;
+    const float* csrc_f32 = f32_col ? reinterpret_cast<const float*>(col_ch->data.data()) : nullptr;
+    uint8_t* out = dst_base;
+    for (int32_t i = 0; i < vc; ++i, psrc += pos_elem, out += vstride) {
+        const auto* fp = reinterpret_cast<const float*>(psrc);
+        auto* fo = reinterpret_cast<float*>(out);
+        const float px = fp[0], py = fp[1], pz = has_z ? fp[2] : 0.0f;
+        if (identity) {
+            fo[0] = px;
+            fo[1] = py;
+            fo[2] = pz;
+        } else {
+            fo[0] = m0 * px + m4 * py + m8 * pz + m12;
+            fo[1] = m1 * px + m5 * py + m9 * pz + m13;
+            fo[2] = m2 * px + m6 * py + m10 * pz + m14;
         }
-        return;
+        if (unorm8_col) {
+            fo[3] = float(csrc_u8[0]) * sr;
+            fo[4] = float(csrc_u8[1]) * sg;
+            fo[5] = float(csrc_u8[2]) * sb;
+            fo[6] = float(csrc_u8[3]) * sa;
+            csrc_u8 += 4;
+        } else if (f32_col) {
+            fo[3] = csrc_f32[0] * tint.r;
+            fo[4] = csrc_f32[1] * tint.g;
+            fo[5] = csrc_f32[2] * tint.b;
+            fo[6] = csrc_f32[3] * eff_a;
+            csrc_f32 += 4;
+        } else if (no_col) {
+            fo[3] = tint.r;
+            fo[4] = tint.g;
+            fo[5] = tint.b;
+            fo[6] = eff_a;
+        } else {
+            float c[4];
+            read_color(col_ch, i, c);
+            fo[3] = c[0] * tint.r;
+            fo[4] = c[1] * tint.g;
+            fo[5] = c[2] * tint.b;
+            fo[6] = c[3] * eff_a;
+        }
     }
-    for (int32_t i = 0; i < vc; i++, out += 4) {
-        float c[4];
-        read_color(col_ch, i, c);
-        out[0] = c[0] * tint.r;
-        out[1] = c[1] * tint.g;
-        out[2] = c[2] * tint.b;
-        out[3] = c[3] * eff_a;
+    for (int e = 0; e < lay.extra_count; ++e) {
+        const CanvasExtraLayout& el = lay.extras[e];
+        const uint8_t* src = ex_chs[e]->data.data();
+        uint8_t* dst = dst_base + el.offset;
+        const uint32_t raw = el.raw_stride;
+        const uint32_t pad = el.gpu_stride - raw;
+        if (pad == 0) {
+            for (int32_t i = 0; i < vc; ++i, src += raw, dst += vstride) std::memcpy(dst, src, raw);
+        } else {
+            for (int32_t i = 0; i < vc; ++i, src += raw, dst += vstride) {
+                std::memcpy(dst, src, raw);
+                std::memset(dst + raw, 0, pad);
+            }
+        }
     }
 }
 
-struct CanvasBatchExtra {
-    uint8_t ch = 0;
-    gfx::AttribFormat format = gfx::AttribFormat::Float32;
-    uint8_t dim = 0;
-    uint32_t stride = 0;
-    std::vector<uint8_t> bytes;
-};
+// Pre-seeded PropertySheet helper for plain UI draws (no alpha texture, no secondary textures):
+// avoids clearing and re-inserting 5-6 properties on every CanvasRenderer flush.
+PropertySheet* prepare_ui_override_sheet(Texture* main_tex, Texture* alpha_tex,
+                                         const std::vector<CanvasRenderer::SecondaryTexture>* secondary,
+                                         bool has_clip, const Rect& clip_rect, const Vector2& clip_soft,
+                                         bool is_alpha8, bool& used_main_tex_sheet) {
+    const UIPropIds& up = ui_props();
+    const bool has_alpha = alpha_tex && !alpha_tex->is_destroyed();
+    const bool has_sec = secondary && !secondary->empty();
+    const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
+    const float rect4[4] = {clip_rect.x, clip_rect.y, clip_rect.x + clip_rect.width, clip_rect.y + clip_rect.height};
+    const float add[4] = {is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, 0.0f};
+
+    if (!has_alpha && !has_sec) {
+        if (main_tex && !main_tex->is_destroyed()) {
+            static PropertySheet sheet_with_tex;
+            static bool ready_with_tex = false;
+            if (!ready_with_tex) {
+                ready_with_tex = true;
+                sheet_with_tex.set_texture(up.main_tex, nullptr);
+                sheet_with_tex.set_vector(up.clip_rect, huge);
+                sheet_with_tex.set_float(up.ui_soft_x, 0.0f);
+                sheet_with_tex.set_float(up.ui_soft_y, 0.0f);
+                sheet_with_tex.set_vector(up.tex_sample_add, add);
+            }
+            sheet_with_tex.set_texture(up.main_tex, main_tex);
+            sheet_with_tex.set_vector(up.clip_rect, has_clip ? rect4 : huge);
+            sheet_with_tex.set_float(up.ui_soft_x, has_clip ? clip_soft.x : 0.0f);
+            sheet_with_tex.set_float(up.ui_soft_y, has_clip ? clip_soft.y : 0.0f);
+            sheet_with_tex.set_vector(up.tex_sample_add, add);
+            used_main_tex_sheet = true;
+            return &sheet_with_tex;
+        }
+        static PropertySheet sheet_no_tex;
+        static bool ready_no_tex = false;
+        if (!ready_no_tex) {
+            ready_no_tex = true;
+            sheet_no_tex.set_vector(up.clip_rect, huge);
+            sheet_no_tex.set_float(up.ui_soft_x, 0.0f);
+            sheet_no_tex.set_float(up.ui_soft_y, 0.0f);
+            sheet_no_tex.set_vector(up.tex_sample_add, add);
+        }
+        sheet_no_tex.set_vector(up.clip_rect, has_clip ? rect4 : huge);
+        sheet_no_tex.set_float(up.ui_soft_x, has_clip ? clip_soft.x : 0.0f);
+        sheet_no_tex.set_float(up.ui_soft_y, has_clip ? clip_soft.y : 0.0f);
+        sheet_no_tex.set_vector(up.tex_sample_add, add);
+        used_main_tex_sheet = false;
+        return &sheet_no_tex;
+    }
+
+    static PropertySheet general;
+    general.clear();
+    if (main_tex && !main_tex->is_destroyed()) general.set_texture(up.main_tex, main_tex);
+    if (has_alpha) general.set_texture(up.alpha_tex, alpha_tex);
+    if (secondary) {
+        for (const auto& st : *secondary)
+            if (st.texture && !st.texture->is_destroyed()) general.set_texture(property_id(st.name), st.texture);
+    }
+    general.set_vector(up.clip_rect, has_clip ? rect4 : huge);
+    general.set_float(up.ui_soft_x, has_clip ? clip_soft.x : 0.0f);
+    general.set_float(up.ui_soft_y, has_clip ? clip_soft.y : 0.0f);
+    general.set_vector(up.tex_sample_add, add);
+    used_main_tex_sheet = false;
+    return &general;
+}
 
 struct CanvasBatch {
+    struct PendingSingle {
+        CanvasRenderer* cr = nullptr;
+        Matrix4 to_canvas = Matrix4::identity();
+        float eff_a = 1.0f;
+    };
+
     Material* mat = nullptr;
     Texture* main_tex = nullptr;
     Texture* alpha_tex = nullptr;
@@ -352,10 +545,9 @@ struct CanvasBatch {
     Rect clip_rect{};
     Vector2 clip_softness{};
     bool is_alpha8 = false;
-    std::vector<float> pos;
-    std::vector<float> col;
-    std::vector<CanvasBatchExtra> extras;
-    size_t extra_count = 0;
+    CanvasInterleavedLayout layout;
+    PendingSingle pending;
+    std::vector<uint8_t> verts;
     std::vector<uint16_t> indices;
     uint32_t vertex_count = 0;
     uint32_t item_count = 0;
@@ -364,72 +556,220 @@ struct CanvasBatch {
         mat = nullptr;
         main_tex = nullptr;
         alpha_tex = nullptr;
-        pos.clear();
-        col.clear();
-        for (size_t i = 0; i < extra_count; i++) extras[i].bytes.clear();
-        extra_count = 0;
+        pending.cr = nullptr;
+        verts.clear();
         indices.clear();
         vertex_count = 0;
         item_count = 0;
     }
 };
 
+void append_cr_to_interleaved_batch(CanvasBatch& batch, const CanvasRenderer* cr, const Matrix4& to_canvas,
+                                    float eff_a, uint32_t base_v) {
+    const CanvasRenderer::Data* d = cr->data();
+    const CanvasMesh::Channel* pos_ch = d->mesh_data.find_channel(0);
+    const int32_t vc = d->mesh_data.vertex_count;
+    const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
+    int ex_n = 0;
+    for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
+        if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n >= batch.layout.extra_count) continue;
+        const uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
+        if (size_t(vc) * stride > c.data.size()) continue;
+        ex_chs[ex_n++] = &c;
+    }
+    const size_t voff = batch.verts.size();
+    batch.verts.resize(voff + size_t(vc) * batch.layout.vertex_stride);
+    pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, batch.layout, ex_chs,
+                            batch.verts.data() + voff);
+
+    const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+    const size_t idx_off = batch.indices.size();
+    const size_t ic = sm.index_count;
+    batch.indices.resize(idx_off + ic);
+    const auto* isrc = reinterpret_cast<const uint16_t*>(sm.data.data());
+    uint16_t* idst = batch.indices.data() + idx_off;
+    if (base_v == 0) {
+        std::memcpy(idst, isrc, ic * 2);
+    } else {
+        const uint16_t bv = uint16_t(base_v);
+        for (size_t i = 0; i < ic; i++) idst[i] = uint16_t(isrc[i] + bv);
+    }
+}
+
+bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRenderer::Data* d,
+                                       const Matrix4& to_canvas, const Matrix4& canvas_to_world, float eff_a,
+                                       Material* mat, const PropertySheet* overrides,
+                                       const std::vector<std::string>* extra_kw, const CanvasInterleavedLayout& lay,
+                                       const CanvasMesh::Channel* pos_ch, const CanvasMesh::Channel* const* ex_chs) {
+    gfx::Device* dev = device();
+    if (!dev) return false;
+    const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+    const int32_t vc = d->mesh_data.vertex_count;
+    CanvasRenderer::Data::GpuCache& gc = d->gpu_cache;
+    if (gc.dev != dev) gc.release_all();
+    gc.dev = dev;
+
+    // 1. Static IB in geometry_pool (cached per mesh_version, reused even while transform/alpha animate).
+    gfx::Buffer* ib_buf = nullptr;
+    uint32_t ib_off = 0;
+    if (gc.ib.valid() && gc.ib_mesh_version == d->mesh_version) {
+        ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+        ib_off = gc.ib.offset;
+    } else if (!gc.ib_attempted || gc.ib_mesh_version != d->mesh_version) {
+        if (gc.ib.valid()) {
+            geometry::release(gfx::BufferKind::Index, gc.ib, gc.ib_bytes);
+            gc.ib = {};
+            gc.ib_bytes = 0;
+        }
+        gc.ib_mesh_version = d->mesh_version;
+        gc.ib_attempted = true;
+        const size_t ib_bytes = size_t(sm.index_count) * (sm.index32 ? 4u : 2u);
+        if (ib_bytes > 0 && sm.data.size() >= ib_bytes &&
+            geometry::alloc(gfx::BufferKind::Index, sm.data.data(), ib_bytes, gc.ib)) {
+            gc.ib_bytes = uint32_t(ib_bytes);
+            gc.ib_count = sm.index_count;
+            gc.ib_index32 = sm.index32;
+            ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
+            ib_off = gc.ib.offset;
+        }
+    }
+    if (!ib_buf) {
+        const size_t ib_bytes = size_t(sm.index_count) * (sm.index32 ? 4u : 2u);
+        if (!upload_transient_bytes(gfx::BufferKind::Index, sm.data.data(), ib_bytes, ib_buf, ib_off)) return false;
+    }
+
+    // 2. Static VB in geometry_pool (promoted after 2 consecutive draws with identical mesh_version/to_canvas/color/eff_a).
+    const bool vb_hit = gc.vb.valid() && gc.vb_mesh_version == d->mesh_version && gc.vb_vertex_count == uint32_t(vc) &&
+                        gc.vb_stride == lay.vertex_stride &&
+                        std::memcmp(gc.vb_to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
+                        std::memcmp(&gc.vb_color, &cr->color, sizeof(Color)) == 0 &&
+                        std::memcmp(&gc.vb_eff_a, &eff_a, sizeof(float)) == 0;
+
+    gfx::Buffer* vb_buf = nullptr;
+    uint32_t vb_off = 0;
+    const gfx::VertexAttrib* attr_ptr = lay.attribs;
+    int attr_count = lay.attrib_count;
+    if (vb_hit) {
+        vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
+        vb_off = gc.vb.offset;
+        attr_ptr = gc.vb_attribs;
+        attr_count = gc.vb_attrib_count;
+    }
+
+    if (!vb_buf) {
+        const size_t vbytes = size_t(vc) * lay.vertex_stride;
+        static std::vector<uint8_t> scratch_vb;
+        scratch_vb.resize(vbytes);
+        pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, lay, ex_chs, scratch_vb.data());
+
+        const bool stable = gc.last_valid && gc.last_mesh_version == d->mesh_version &&
+                            std::memcmp(gc.last_to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
+                            std::memcmp(&gc.last_color, &cr->color, sizeof(Color)) == 0 &&
+                            std::memcmp(&gc.last_eff_a, &eff_a, sizeof(float)) == 0;
+        if (stable) {
+            gc.release_vb();
+            if (geometry::alloc(gfx::BufferKind::Vertex, scratch_vb.data(), vbytes, gc.vb)) {
+                gc.vb_mesh_version = d->mesh_version;
+                gc.vb_to_canvas = to_canvas;
+                gc.vb_color = cr->color;
+                gc.vb_eff_a = eff_a;
+                gc.vb_bytes = uint32_t(vbytes);
+                gc.vb_stride = lay.vertex_stride;
+                gc.vb_vertex_count = uint32_t(vc);
+                gc.vb_attrib_count = lay.attrib_count;
+                std::memcpy(gc.vb_attribs, lay.attribs, size_t(lay.attrib_count) * sizeof(gfx::VertexAttrib));
+                vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
+                vb_off = gc.vb.offset;
+                attr_ptr = gc.vb_attribs;
+                attr_count = gc.vb_attrib_count;
+            }
+        } else {
+            if (gc.vb.valid()) gc.release_vb();
+            gc.last_mesh_version = d->mesh_version;
+            gc.last_to_canvas = to_canvas;
+            gc.last_color = cr->color;
+            gc.last_eff_a = eff_a;
+            gc.last_valid = true;
+        }
+        if (!vb_buf) {
+            if (!upload_transient_bytes(gfx::BufferKind::Vertex, scratch_vb.data(), vbytes, vb_buf, vb_off))
+                return false;
+        }
+    }
+
+    gfx::DrawCall call;
+    call.streams[0] = {vb_buf, lay.vertex_stride, vb_off};
+    call.stream_count = 1;
+    call.attribs = attr_ptr;
+    call.attrib_count = attr_count;
+    call.index_buffer = ib_buf;
+    call.index32 = sm.index32;
+    call.first_index = ib_off / (sm.index32 ? 4u : 2u);
+    call.index_count = sm.index_count;
+    call.topology = gfx::Topology::Triangles;
+    return submit_draw_call(mat, overrides, extra_kw, canvas_to_world, false, call);
+}
+
 void flush_canvas_batch(CanvasBatch& batch, const Matrix4& canvas_to_world) {
-    if (batch.vertex_count == 0 || batch.indices.empty() || !batch.mat || batch.mat->is_destroyed()) {
+    if (batch.item_count == 0 || !batch.mat || batch.mat->is_destroyed()) {
         batch.clear_data();
         return;
     }
-    const UIPropIds& up = ui_props();
-    static PropertySheet overrides;
-    overrides.clear();
-    if (batch.main_tex && !batch.main_tex->is_destroyed()) overrides.set_texture(up.main_tex, batch.main_tex);
-    if (batch.alpha_tex && !batch.alpha_tex->is_destroyed()) overrides.set_texture(up.alpha_tex, batch.alpha_tex);
-
     static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
-    const std::vector<std::string>* extra_kw = nullptr;
-    if (batch.has_rect_clipping) {
-        const float rect4[4] = {batch.clip_rect.x, batch.clip_rect.y, batch.clip_rect.x + batch.clip_rect.width,
-                                batch.clip_rect.y + batch.clip_rect.height};
-        overrides.set_vector(up.clip_rect, rect4);
-        overrides.set_float(up.ui_soft_x, batch.clip_softness.x);
-        overrides.set_float(up.ui_soft_y, batch.clip_softness.y);
-        extra_kw = &kClipRectKeyword;
-    } else {
-        const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
-        overrides.set_vector(up.clip_rect, huge);
-        overrides.set_float(up.ui_soft_x, 0.0f);
-        overrides.set_float(up.ui_soft_y, 0.0f);
-    }
-    const float add[4] = {batch.is_alpha8 ? 1.0f : 0.0f, batch.is_alpha8 ? 1.0f : 0.0f,
-                          batch.is_alpha8 ? 1.0f : 0.0f, 0.0f};
-    overrides.set_vector(up.tex_sample_add, add);
+    const std::vector<std::string>* extra_kw = batch.has_rect_clipping ? &kClipRectKeyword : nullptr;
+    bool used_main_sheet = false;
+    PropertySheet* overrides =
+        prepare_ui_override_sheet(batch.main_tex, batch.alpha_tex, nullptr, batch.has_rect_clipping, batch.clip_rect,
+                                  batch.clip_softness, batch.is_alpha8, used_main_sheet);
 
-    TransientStream streams[Mesh::kChannels];
-    int sc = 0;
-    streams[sc++] = {{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0}, batch.pos.data(), 12,
-                     batch.vertex_count};
-    streams[sc++] = {{gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 0}, batch.col.data(), 16,
-                     batch.vertex_count};
-    for (size_t i = 0; i < batch.extra_count && sc < Mesh::kChannels; i++) {
-        const CanvasBatchExtra& ex = batch.extras[i];
-        uint8_t idx = 0;
-        gfx::Semantic sem = mesh_channel_semantic(ex.ch, idx);
-        streams[sc++] = {{sem, idx, ex.format, ex.dim, 0, 0}, ex.bytes.data(), ex.stride, batch.vertex_count};
+    if (batch.pending.cr != nullptr) {
+        const CanvasRenderer* cr = batch.pending.cr;
+        const CanvasRenderer::Data* d = cr->data();
+        if (d && !d->mesh_data.empty()) {
+            const CanvasMesh::Channel* pos_ch = d->mesh_data.find_channel(0);
+            const int32_t vc = d->mesh_data.vertex_count;
+            const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
+            int ex_n = 0;
+            for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
+                if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n >= batch.layout.extra_count) continue;
+                const uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
+                if (size_t(vc) * stride > c.data.size()) continue;
+                ex_chs[ex_n++] = &c;
+            }
+            if (pos_ch) {
+                draw_single_canvas_submesh_cached(cr, d, batch.pending.to_canvas, canvas_to_world, batch.pending.eff_a,
+                                                  batch.mat, overrides, extra_kw, batch.layout, pos_ch, ex_chs);
+            }
+        }
+        if (used_main_sheet) overrides->set_texture(ui_props().main_tex, nullptr);
+        batch.clear_data();
+        return;
     }
 
-    TransientDraw td;
-    td.material = batch.mat;
-    td.override_props = &overrides;
-    td.extra_keywords = extra_kw;
-    td.world = canvas_to_world;
-    td.streams = streams;
-    td.stream_count = sc;
-    td.indices = batch.indices.data();
-    td.index_count = uint32_t(batch.indices.size());
-    td.index32 = false;
-    td.topology = gfx::Topology::Triangles;
-    td.camera_pass_only = false;
-    submit_transient_draw(td);
+    if (batch.vertex_count == 0 || batch.indices.empty()) {
+        if (used_main_sheet) overrides->set_texture(ui_props().main_tex, nullptr);
+        batch.clear_data();
+        return;
+    }
+
+    gfx::Buffer* vb = nullptr;
+    gfx::Buffer* ib = nullptr;
+    uint32_t vb_off = 0, ib_off = 0;
+    if (upload_transient_bytes(gfx::BufferKind::Vertex, batch.verts.data(), batch.verts.size(), vb, vb_off) &&
+        upload_transient_bytes(gfx::BufferKind::Index, batch.indices.data(), batch.indices.size() * 2, ib, ib_off)) {
+        gfx::DrawCall call;
+        call.streams[0] = {vb, batch.layout.vertex_stride, vb_off};
+        call.stream_count = 1;
+        call.attribs = batch.layout.attribs;
+        call.attrib_count = batch.layout.attrib_count;
+        call.index_buffer = ib;
+        call.index32 = false;
+        call.first_index = ib_off / 2;
+        call.index_count = uint32_t(batch.indices.size());
+        call.topology = gfx::Topology::Triangles;
+        submit_draw_call(batch.mat, overrides, extra_kw, canvas_to_world, false, call);
+    }
+    if (used_main_sheet) overrides->set_texture(ui_props().main_tex, nullptr);
     if (batch.item_count > 1) {
         render_counters().batches++;
         render_counters().batched_draws += batch.item_count;
@@ -496,16 +836,16 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
             bool same = batch->vertex_count > 0 && batch->vertex_count + uint32_t(vc) <= 65535 &&
                         batch->mat == mat && batch->main_tex == bound_main && batch->alpha_tex == bound_alpha &&
                         batch->has_rect_clipping == cr->has_rect_clipping && batch->is_alpha8 == is_alpha8 &&
-                        int(batch->extra_count) == ex_n;
+                        batch->layout.extra_count == ex_n;
             if (same && cr->has_rect_clipping) {
                 same = std::memcmp(&batch->clip_rect, &d->clip_rect, sizeof(Rect)) == 0 &&
                        std::memcmp(&batch->clip_softness, &d->clipping_softness, sizeof(Vector2)) == 0;
             }
             if (same) {
                 for (int i = 0; i < ex_n; i++) {
-                    if (batch->extras[size_t(i)].ch != ex_chs[i]->ch ||
-                        batch->extras[size_t(i)].format != ex_chs[i]->format ||
-                        batch->extras[size_t(i)].dim != ex_chs[i]->dim) {
+                    if (batch->layout.extras[i].ch != ex_chs[i]->ch ||
+                        batch->layout.extras[i].format != ex_chs[i]->format ||
+                        batch->layout.extras[i].dim != ex_chs[i]->dim) {
                         same = false;
                         break;
                     }
@@ -520,54 +860,20 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
                 batch->clip_rect = d->clip_rect;
                 batch->clip_softness = d->clipping_softness;
                 batch->is_alpha8 = is_alpha8;
-                if (batch->extras.size() < size_t(ex_n)) batch->extras.resize(size_t(ex_n));
-                batch->extra_count = size_t(ex_n);
-                for (int i = 0; i < ex_n; i++) {
-                    batch->extras[size_t(i)].ch = ex_chs[i]->ch;
-                    batch->extras[size_t(i)].format = ex_chs[i]->format;
-                    batch->extras[size_t(i)].dim = ex_chs[i]->dim;
-                    batch->extras[size_t(i)].stride = ex_strides[i];
-                    batch->extras[size_t(i)].bytes.clear();
-                }
+                batch->layout = build_canvas_layout(ex_chs, ex_strides, ex_n);
+                batch->pending = {cr, to_canvas, eff_a};
+                batch->vertex_count = uint32_t(vc);
+                batch->item_count = 1;
+                return true;
             }
 
-            const uint32_t base_v = batch->vertex_count;
-            const size_t pos_off = batch->pos.size();
-            batch->pos.resize(pos_off + size_t(vc) * 3);
-            float* pout = batch->pos.data() + pos_off;
-            const uint8_t* psrc = pos_ch->data.data();
-            const bool has_z = pos_ch->dim >= 3;
-            for (int32_t i = 0; i < vc; i++, psrc += pos_elem, pout += 3) {
-                const auto* fp = reinterpret_cast<const float*>(psrc);
-                const Vector3 cp = to_canvas.point(Vector3{fp[0], fp[1], has_z ? fp[2] : 0.0f});
-                pout[0] = cp.x;
-                pout[1] = cp.y;
-                pout[2] = cp.z;
+            // Transitioning from 1 pending item to a merged 2+ item batch: materialize the 1st item first.
+            if (batch->pending.cr != nullptr) {
+                append_cr_to_interleaved_batch(*batch, batch->pending.cr, batch->pending.to_canvas,
+                                               batch->pending.eff_a, 0);
+                batch->pending.cr = nullptr;
             }
-
-            const size_t col_off = batch->col.size();
-            batch->col.resize(col_off + size_t(vc) * 4);
-            write_multiplied_colors(d->mesh_data.find_channel(3), vc, cr->color, eff_a, batch->col.data() + col_off);
-
-            for (int i = 0; i < ex_n; i++) {
-                auto& dst = batch->extras[size_t(i)].bytes;
-                const size_t nbytes = size_t(vc) * ex_strides[i];
-                const size_t off = dst.size();
-                dst.resize(off + nbytes);
-                std::memcpy(dst.data() + off, ex_chs[i]->data.data(), nbytes);
-            }
-
-            const size_t idx_off = batch->indices.size();
-            const size_t ic = sm.index_count;
-            batch->indices.resize(idx_off + ic);
-            const auto* isrc = reinterpret_cast<const uint16_t*>(sm.data.data());
-            uint16_t* idst = batch->indices.data() + idx_off;
-            if (base_v == 0) {
-                std::memcpy(idst, isrc, ic * 2);
-            } else {
-                const uint16_t bv = uint16_t(base_v);
-                for (size_t i = 0; i < ic; i++) idst[i] = uint16_t(isrc[i] + bv);
-            }
+            append_cr_to_interleaved_batch(*batch, cr, to_canvas, eff_a, batch->vertex_count);
             batch->vertex_count += uint32_t(vc);
             batch->item_count++;
             return true;
@@ -576,67 +882,26 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
 
     if (batch && batch->vertex_count > 0) flush_canvas_batch(*batch, canvas_to_world);
 
-    // Transform positions into root Canvas local space so _ClipRect and TMP scale match Unity.
-    static std::vector<float> xform_pos;
-    static std::vector<float> mul_col;
-    xform_pos.resize(size_t(vc) * 3);
-    mul_col.resize(size_t(vc) * 4);
-
-    const uint8_t* psrc = pos_ch->data.data();
-    const bool has_z = pos_ch->dim >= 3;
-    for (int32_t i = 0; i < vc; i++, psrc += pos_elem) {
-        const auto* src = reinterpret_cast<const float*>(psrc);
-        Vector3 cp = to_canvas.point(Vector3{src[0], src[1], has_z ? src[2] : 0.0f});
-        xform_pos[size_t(i) * 3 + 0] = cp.x;
-        xform_pos[size_t(i) * 3 + 1] = cp.y;
-        xform_pos[size_t(i) * 3 + 2] = cp.z;
-    }
-
-    write_multiplied_colors(d->mesh_data.find_channel(3), vc, cr->color, eff_a, mul_col.data());
-
-    TransientStream streams[Mesh::kChannels];
-    int sc = 0;
-    streams[sc++] = {{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0}, xform_pos.data(), 12,
-                     uint32_t(vc)};
-    streams[sc++] = {{gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 0}, mul_col.data(), 16, uint32_t(vc)};
+    // Gather valid extra channels for single-stream interleaved upload (eliminates multi-stream vstage copy).
+    const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
+    uint32_t ex_strides[Mesh::kChannels]{};
+    int ex_n = 0;
     for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
-        if (c.ch == 0 || c.ch == 3 || c.data.empty() || sc >= Mesh::kChannels) continue;
-        uint8_t idx = 0;
-        gfx::Semantic sem = mesh_channel_semantic(c.ch, idx);
-        uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
+        if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n + 2 >= Mesh::kChannels) continue;
+        const uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
         if (size_t(vc) * stride > c.data.size()) continue;
-        streams[sc++] = {{sem, idx, c.format, c.dim, 0, 0}, c.data.data(), stride, uint32_t(vc)};
+        ex_chs[ex_n] = &c;
+        ex_strides[ex_n] = stride;
+        ex_n++;
     }
+    const CanvasInterleavedLayout lay = build_canvas_layout(ex_chs, ex_strides, ex_n);
 
-    // Scratch reused across draws (submit_transient_draw consumes it synchronously).
-    static PropertySheet overrides;
-    overrides.clear();
-    if (bound_main) overrides.set_texture(up.main_tex, bound_main);
-    if (bound_alpha) overrides.set_texture(up.alpha_tex, bound_alpha);
-    for (const auto& st : d->secondary_textures)
-        if (st.texture && !st.texture->is_destroyed()) overrides.set_texture(property_id(st.name), st.texture);
-
-    if (cr->has_rect_clipping) {
-        const float rect4[4] = {d->clip_rect.x, d->clip_rect.y, d->clip_rect.x + d->clip_rect.width,
-                                d->clip_rect.y + d->clip_rect.height};
-        overrides.set_vector(up.clip_rect, rect4);
-        overrides.set_float(up.ui_soft_x, d->clipping_softness.x);
-        overrides.set_float(up.ui_soft_y, d->clipping_softness.y);
-    } else {
-        const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
-        overrides.set_vector(up.clip_rect, huge);
-        overrides.set_float(up.ui_soft_x, 0.0f);
-        overrides.set_float(up.ui_soft_y, 0.0f);
-    }
-
-    bool drew = false;
-    for (size_t s = 0; s < d->mesh_data.submeshes.size(); s++) {
-        const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[s];
-        if (sm.index_count == 0 || sm.data.empty()) continue;
-        Material* mat = mats[std::min(s, mats.size() - 1)];
-        if (!mat || mat->is_destroyed()) continue;
-
-        // Alpha8 font textures (legacy UI.Text) use _TextureSampleAdd = (1,1,1,0) in UI/Default.
+    // Single-submesh triangle draws without secondary textures (e.g. non-batchable shaders, UI.Mask push/pop)
+    // can also use the cached static GPU geometry path.
+    if (d->mesh_data.submeshes.size() == 1 && d->mesh_data.submeshes[0].topology == 0 &&
+        d->mesh_data.submeshes[0].index_count > 0 && !d->mesh_data.submeshes[0].data.empty()) {
+        Material* mat = mats[0];
+        if (!mat || mat->is_destroyed()) return false;
         Texture* eff_tex = bound_main;
         if (!eff_tex) {
             if (const PropValue* pv = mat->props.find(up.main_tex))
@@ -645,27 +910,68 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         bool is_alpha8 = false;
         if (eff_tex && eff_tex->class_id == ClassID::Texture2D)
             is_alpha8 = (static_cast<Texture2D*>(eff_tex)->texture_format == fmt::tex::Alpha8);
-        const float add[4] = {is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, is_alpha8 ? 1.0f : 0.0f, 0.0f};
-        overrides.set_vector(up.tex_sample_add, add);
+        bool used_main_sheet = false;
+        PropertySheet* overrides =
+            prepare_ui_override_sheet(bound_main, bound_alpha, &d->secondary_textures, cr->has_rect_clipping,
+                                      d->clip_rect, d->clipping_softness, is_alpha8, used_main_sheet);
+        const bool drew = draw_single_canvas_submesh_cached(cr, d, to_canvas, canvas_to_world, eff_a, mat, overrides,
+                                                            extra_kw, lay, pos_ch, ex_chs);
+        if (used_main_sheet) overrides->set_texture(up.main_tex, nullptr);
+        return drew;
+    }
 
-        TransientDraw td;
-        td.material = mat;
-        td.override_props = &overrides;
-        td.extra_keywords = extra_kw;
-        td.world = canvas_to_world;
-        td.streams = streams;
-        td.stream_count = sc;
-        td.indices = sm.data.data();
-        td.index_count = sm.index_count;
-        td.index32 = sm.index32;
-        switch (sm.topology) {
-            case 3: td.topology = gfx::Topology::Lines; break;
-            case 4: td.topology = gfx::Topology::LineStrip; break;
-            case 5: td.topology = gfx::Topology::Points; break;
-            default: td.topology = gfx::Topology::Triangles; break;
+    static std::vector<uint8_t> single_vb;
+    single_vb.resize(size_t(vc) * lay.vertex_stride);
+    pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, lay, ex_chs, single_vb.data());
+
+    gfx::Buffer* vb_buf = nullptr;
+    uint32_t vb_off = 0;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, single_vb.data(), single_vb.size(), vb_buf, vb_off))
+        return false;
+
+    bool drew = false;
+    for (size_t s = 0; s < d->mesh_data.submeshes.size(); s++) {
+        const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[s];
+        if (sm.index_count == 0 || sm.data.empty()) continue;
+        Material* mat = mats[std::min(s, mats.size() - 1)];
+        if (!mat || mat->is_destroyed()) continue;
+
+        Texture* eff_tex = bound_main;
+        if (!eff_tex) {
+            if (const PropValue* pv = mat->props.find(up.main_tex))
+                if (Texture* t = pv->texture(); t && !t->is_destroyed()) eff_tex = t;
         }
-        td.camera_pass_only = false;  // UI/Default and TMP passes have no LightMode tag or use pass 0
-        drew |= submit_transient_draw(td);
+        bool is_alpha8 = false;
+        if (eff_tex && eff_tex->class_id == ClassID::Texture2D)
+            is_alpha8 = (static_cast<Texture2D*>(eff_tex)->texture_format == fmt::tex::Alpha8);
+        bool used_main_sheet = false;
+        PropertySheet* overrides =
+            prepare_ui_override_sheet(bound_main, bound_alpha, &d->secondary_textures, cr->has_rect_clipping,
+                                      d->clip_rect, d->clipping_softness, is_alpha8, used_main_sheet);
+
+        const size_t elem = sm.index32 ? 4u : 2u;
+        gfx::Buffer* ib_buf = nullptr;
+        uint32_t ib_off = 0;
+        if (upload_transient_bytes(gfx::BufferKind::Index, sm.data.data(), size_t(sm.index_count) * elem, ib_buf,
+                                   ib_off)) {
+            gfx::DrawCall call;
+            call.streams[0] = {vb_buf, lay.vertex_stride, vb_off};
+            call.stream_count = 1;
+            call.attribs = lay.attribs;
+            call.attrib_count = lay.attrib_count;
+            call.index_buffer = ib_buf;
+            call.index32 = sm.index32;
+            call.first_index = uint32_t(ib_off / elem);
+            call.index_count = sm.index_count;
+            switch (sm.topology) {
+                case 3: call.topology = gfx::Topology::Lines; break;
+                case 4: call.topology = gfx::Topology::LineStrip; break;
+                case 5: call.topology = gfx::Topology::Points; break;
+                default: call.topology = gfx::Topology::Triangles; break;
+            }
+            drew |= submit_draw_call(mat, overrides, extra_kw, canvas_to_world, false, call);
+        }
+        if (used_main_sheet) overrides->set_texture(up.main_tex, nullptr);
     }
     return drew;
 }
@@ -967,7 +1273,15 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
     if (!rt) return;
 
     const float sf = scale_factor > 1e-5f ? scale_factor : 1.0f;
-    Rect pr = pixel_rect();
+    Camera* cam = (render_mode == 1) ? live_world_camera() : nullptr;
+    Rect pr;
+    if (cam) {
+        pr = camera_pixel_rect(cam);
+    } else {
+        int bw = player::state.screen_width, bh = player::state.screen_height;
+        if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(bw, bh);
+        pr = {0.0f, 0.0f, float(bw), float(bh)};
+    }
     if (pr.width <= 0.0f || pr.height <= 0.0f) return;
     const float w = pr.width / sf;
     const float h = pr.height / sf;
@@ -977,7 +1291,6 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
     rt->pivot = {0.5f, 0.5f};
     rt->size_delta = {w, h};
 
-    Camera* cam = (render_mode == 1) ? live_world_camera() : nullptr;
     if (cam) {
         float frustum_h = cam->orthographic
                               ? (2.0f * cam->orthographic_size)
@@ -1049,6 +1362,34 @@ void CanvasRenderer::on_retire() {
     Component::on_retire();
 }
 
+void CanvasRenderer::Data::GpuCache::release_vb() {
+    if (vb.valid()) {
+        geometry::release(gfx::BufferKind::Vertex, vb, vb_bytes);
+        vb = {};
+    }
+    vb_bytes = 0;
+    vb_mesh_version = 0;
+    vb_stride = 0;
+    vb_vertex_count = 0;
+    vb_attrib_count = 0;
+}
+
+void CanvasRenderer::Data::GpuCache::release_all() {
+    release_vb();
+    if (ib.valid()) {
+        geometry::release(gfx::BufferKind::Index, ib, ib_bytes);
+        ib = {};
+    }
+    ib_bytes = 0;
+    ib_count = 0;
+    ib_mesh_version = 0;
+    ib_attempted = false;
+    last_valid = false;
+    dev = nullptr;
+}
+
+CanvasRenderer::Data::~Data() { gpu_cache.release_all(); }
+
 CanvasRenderer::~CanvasRenderer() {
     begin_destroy();
     if (!retired_) clear();
@@ -1060,12 +1401,16 @@ void CanvasRenderer::set_mesh(Mesh* m) {
         if (data_) {
             data_->source_mesh = nullptr;
             data_->mesh_data.clear();
+            ++data_->mesh_version;
+            data_->gpu_cache.release_all();
         }
         return;
     }
     Data& d = ensure_data();
     d.source_mesh = live;
     d.mesh_data.clear();
+    ++d.mesh_version;
+    d.gpu_cache.release_all();
     if (d.source_mesh->vertex_count() <= 0 || d.source_mesh->submesh_count() <= 0) return;
 
     d.mesh_data.vertex_count = d.source_mesh->vertex_count();
@@ -1117,6 +1462,8 @@ void CanvasRenderer::clear() {
         } else {
             data_->source_mesh = nullptr;
             data_->mesh_data.clear();
+            ++data_->mesh_version;
+            data_->gpu_cache.release_all();
             data_->materials.clear();
             data_->pop_materials.clear();
             data_->texture = nullptr;
@@ -1180,7 +1527,8 @@ void prepare_canvases() {
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 2. CanvasScaler.Handle runs on preWillRenderCanvases and sets scaleFactor.
-    invoke_canvas_static_event("SendPreWillRenderCanvases", "preWillRenderCanvases");
+    invoke_canvas_static_event(0, "SendPreWillRenderCanvases", "preWillRenderCanvases",
+                               "Canvas.SendPreWillRenderCanvases");
 
     // 3. Re-drive root Canvas RectTransforms with the new scaleFactor before Layout/Graphic rebuild!
     all = cached_canvases();
@@ -1188,7 +1536,7 @@ void prepare_canvases() {
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 4. CanvasUpdateRegistry.PerformUpdate rebuilds layouts, UI.Image/RawImage, and TextMeshProUGUI!
-    invoke_canvas_static_event("SendWillRenderCanvases", "willRenderCanvases");
+    invoke_canvas_static_event(1, "SendWillRenderCanvases", "willRenderCanvases", "Canvas.SendWillRenderCanvases");
 
     // 5. Final refresh in case a callback changed camera/scaleFactor.
     all = cached_canvases();

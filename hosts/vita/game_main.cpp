@@ -117,6 +117,8 @@
 
 using namespace radical;
 
+extern "C" size_t radical_win32_recover_replace_tree(const char* root) __attribute__((weak));
+
 // il2cpp_static.cpp: the IL2CPP API, linked.
 void* radical_il2cpp_static_resolve(const char* name, void*);
 
@@ -1374,6 +1376,11 @@ int run_game() {
     }
     platform::make_dir(persistent);
     platform::make_dir(persistent + "/temp");
+    if (radical_win32_recover_replace_tree) {
+        if (const size_t n = radical_win32_recover_replace_tree(persistent.c_str()); n > 0) {
+            RLOG("host", "recovered/cleaned %zu interrupted save-replace leftover(s) under %s", n, persistent.c_str());
+        }
+    }
     // Device paths ("ux0:..."), as Unity's Vita player gives them; the runtime's PS Vita PAL opens them as they are
     // (runtime/dn2cpp/dn2cpp_pal_vita.cpp).
     player::state.data_path = g_config.data;

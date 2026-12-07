@@ -383,7 +383,8 @@ def parse_run_logs(
         head, _ = _section(rl, "Icalls called")
         m = re.search(r"\((\d+): (\d+) implemented, (\d+) stubbed\)", head or "")
         if m:
-            result["total_icalls"] = int(m.group(1))
+            direct_bound = "implemented icalls were bound directly" in rep_text
+            result["total_icalls"] = None if direct_bound else int(m.group(1))
             result["stubbed_icalls"] = int(m.group(3))
         _, body = _section(rl, "Script messages run")
         threw = 0

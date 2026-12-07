@@ -1,9 +1,12 @@
 // Host tests for the PS Vita Win32 shim's platform-independent logic (runtime/dn2cpp/win32_shim_logic.h):
 // wildcard matching, find-path splitting, NTSTATUS mapping, FILETIME conversion, directory-info packing,
 // and MoveFileEx / ReplaceFile over a fake sceIo-like filesystem.
+#include <atomic>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "dn2cpp/win32_shim_logic.h"
@@ -43,6 +46,7 @@ struct FakeFs {
     std::map<std::string, std::string> names;  // lower-case -> stored spelling
     std::vector<std::string> fail_rename_from;  // rename from these paths fails with EACCES
     std::vector<std::string> fail_remove;
+    bool overwrite_on_rename = false;  // simulates a non-ux0: fs whose rename overwrites existing dst
     int stat_calls = 0, remove_calls = 0, rename_calls = 0;
     void reset_counts() { stat_calls = remove_calls = rename_calls = 0; }
 
@@ -94,7 +98,7 @@ struct FakeFs {
             if (key(f) == key(from)) return kEacces;
         auto it = nodes.find(key(from));
         if (it == nodes.end()) return kEnoent;
-        if (key(from) != key(to) && nodes.count(key(to))) return kEexist;
+        if (!overwrite_on_rename && key(from) != key(to) && nodes.count(key(to))) return kEexist;
         if (!parent_ok(to)) return kEnoent;
         Node n = it->second;
         nodes.erase(it);
@@ -102,6 +106,35 @@ struct FakeFs {
         nodes[key(to)] = n;
         names[key(to)] = to;
         return 0;
+    }
+    bool list_dir(const std::string& dir, std::vector<ws::DirEntry>& out) const {
+        out.clear();
+        std::string k = key(dir);
+        while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
+        const bool is_root = !k.empty() && k.back() == '/';
+        if (!is_root) {
+            auto it = nodes.find(k);
+            if (it == nodes.end() || !it->second.dir) return false;
+        }
+        std::string prefix = k;
+        if (!prefix.empty() && prefix.back() != '/' && prefix.back() != ':') prefix.push_back('/');
+        for (const auto& kv : nodes) {
+            if (kv.first.size() <= prefix.size() || kv.first.compare(0, prefix.size(), prefix) != 0) continue;
+            std::string rest = kv.first.substr(prefix.size());
+            if (rest.find('/') != std::string::npos) continue;
+            std::string orig = names.at(kv.first).substr(prefix.size());
+            ws::DirEntry de;
+            de.name = orig;
+            de.is_dir = kv.second.dir;
+            de.size = static_cast<int64_t>(kv.second.data.size());
+            out.push_back(std::move(de));
+        }
+        return true;
+    }
+    std::vector<ws::DirEntry> list_dir(const std::string& dir) const {
+        std::vector<ws::DirEntry> out;
+        list_dir(dir, out);
+        return out;
     }
     size_t count() const { return nodes.size(); }
 };
@@ -280,6 +313,308 @@ void test_move() {
         expect_eq(ws::move_file(fs, "ux0:data/c", "ux0:none/c", 0), 3u, "move into a missing dir");
         expect_eq(ws::move_file(fs, "ux0:data/d", "ux0:data/e", 0), 0u, "directory move");
     }
+    {
+        // Non-ux0: paths do not assume rename refuses to overwrite; move_file must stat first
+        // so MOVEFILE_REPLACE_EXISTING=0 never clobbers an existing destination.
+        FakeFs fs;
+        fs.overwrite_on_rename = true;
+        fs.add_dir("uma0:data");
+        fs.add_dir("uma0:data/d");
+        fs.add_file("uma0:data/a", "new");
+        fs.add_file("uma0:data/b", "old");
+        expect_eq(ws::move_file(fs, "uma0:data/a", "uma0:data/b", 0), 183u,
+                  "non-ux0 no overwrite returns ERROR_ALREADY_EXISTS even if rename overwrites");
+        expect(fs.data("uma0:data/a") == "new" && fs.data("uma0:data/b") == "old",
+               "non-ux0 no overwrite preserves both files");
+        expect_eq(ws::move_file(fs, "uma0:data/a", "uma0:data/d", ws::kMoveFileReplaceExisting), 5u,
+                  "non-ux0 dst dir returns ERROR_ACCESS_DENIED");
+        expect(fs.data("uma0:data/a") == "new", "non-ux0 dst dir keeps src");
+        expect_eq(ws::move_file(fs, "uma0:data/a", "uma0:data/b", ws::kMoveFileReplaceExisting), 0u,
+                  "non-ux0 replace succeeds");
+        expect(!fs.has("uma0:data/a") && fs.data("uma0:data/b") == "new", "non-ux0 replace result");
+    }
+}
+
+void test_recover_replace_leftovers() {
+    // 1. parse_replace_aside parsing & ranking.
+    {
+        std::string base;
+        int rank = -1;
+        expect(ws::parse_replace_aside("save.radical-replace", base, &rank) && base == "save" && rank == 0,
+               "parse plain .radical-replace");
+        expect(ws::parse_replace_aside("SAVE.RADICAL-REPLACE", base, &rank) && base == "SAVE" && rank == 0,
+               "parse case-insensitive .RADICAL-REPLACE");
+        expect(ws::parse_replace_aside("save.radical-replace1", base, &rank) && base == "save" && rank == 1,
+               "parse numbered .radical-replace1");
+        expect(ws::parse_replace_aside("save.radical-replace42", base, &rank) && base == "save" && rank == 42,
+               "parse numbered .radical-replace42");
+        expect(ws::parse_replace_aside("save.radical-replace-last", base, &rank) && base == "save" && rank == 1000000,
+               "parse .radical-replace-last");
+        expect(ws::parse_replace_aside("ux0:data/save.dat.radical-replace3", base, &rank) &&
+                   base == "ux0:data/save.dat" && rank == 3,
+               "parse full path with extension");
+        expect(!ws::parse_replace_aside(".radical-replace", base), "reject empty base");
+        expect(!ws::parse_replace_aside("ux0:data/.radical-replace", base), "reject empty basename after slash");
+        expect(!ws::parse_replace_aside("save.radical-replace.txt", base), "reject trailing extension");
+        expect(!ws::parse_replace_aside("save.radical-replace-foo", base), "reject unknown suffix");
+        expect(!ws::parse_replace_aside("save.radical-replace1a", base), "reject mixed digits/alpha");
+        expect(!ws::parse_replace_aside("ux0:data.radical-replace/save", base), "ignore directory suffix");
+    }
+
+    // 2. recover_replace_path: single-file recovery on missing lookup, including stacked ranks.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save.radical-replace", "old");
+        fs.reset_counts();
+        expect(ws::recover_replace_path(fs, "ux0:data/save"), "recover_replace_path restores missing target");
+        expect_eq(fs.rename_calls, 1, "ux0 recover_replace_path takes 1 rename");
+        expect_eq(fs.stat_calls, 0, "ux0 recover_replace_path takes 0 stats");
+        expect(fs.data("ux0:data/save") == "old" && !fs.has("ux0:data/save.radical-replace"),
+               "restored target has old contents and aside is gone");
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing"), "returns false when no aside exists");
+        expect(!ws::recover_replace_path(fs, "ux0:data/save.radical-replace"), "never recovers an aside path itself");
+    }
+    {
+        // Stacked leftovers: recover_replace_path picks the highest rank and cleans older ones.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save.radical-replace", "rank0");
+        fs.add_file("ux0:data/save.radical-replace1", "rank1");
+        fs.add_file("ux0:data/save.radical-replace2", "rank2");
+        expect(ws::recover_replace_path(fs, "ux0:data/save"), "recover_replace_path handles stacked leftovers");
+        expect(fs.data("ux0:data/save") == "rank2" && !fs.has("ux0:data/save.radical-replace") &&
+                   !fs.has("ux0:data/save.radical-replace1") && !fs.has("ux0:data/save.radical-replace2"),
+               "stacked leftovers restore highest rank and clean older ones");
+    }
+    {
+        // Only a non-zero rank leftover (no rank 0) or `-last` leftover: still recovered.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/slot1.radical-replace1", "only-rank1");
+        fs.add_file("ux0:data/slot2.radical-replace3", "older");
+        fs.add_file("ux0:data/slot2.radical-replace-last", "newest-last");
+        expect(ws::recover_replace_path(fs, "ux0:data/slot1"), "recovers rank-1-only leftover");
+        expect(fs.data("ux0:data/slot1") == "only-rank1" && !fs.has("ux0:data/slot1.radical-replace1"),
+               "rank-1-only restored cleanly");
+        expect(ws::recover_replace_path(fs, "ux0:data/slot2"), "recovers -last over numbered leftover");
+        expect(fs.data("ux0:data/slot2") == "newest-last" && !fs.has("ux0:data/slot2.radical-replace3") &&
+                   !fs.has("ux0:data/slot2.radical-replace-last"),
+               "-last restored and older numbered aside deleted");
+    }
+    {
+        // Unrelated leftover in the same directory: querying a truly missing file returns false
+        // and leaves unrelated leftovers untouched.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/other.radical-replace", "other-data");
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing.sav"),
+               "unrelated leftover does not make missing.sav report restored");
+        expect(fs.data("ux0:data/other.radical-replace") == "other-data" && !fs.has("ux0:data/missing.sav"),
+               "unrelated leftover left untouched while missing.sav remains absent");
+    }
+    {
+        // Non-ux0: recover_replace_path checks existing target so an overwriting rename cannot clobber it.
+        FakeFs fs;
+        fs.overwrite_on_rename = true;
+        fs.add_dir("uma0:data");
+        fs.add_file("uma0:data/save", "new");
+        fs.add_file("uma0:data/save.radical-replace", "old");
+        expect(!ws::recover_replace_path(fs, "uma0:data/save"), "non-ux0 does not overwrite existing target");
+        expect(fs.data("uma0:data/save") == "new" && !fs.has("uma0:data/save.radical-replace"),
+               "existing target preserved and stale aside cleaned on non-ux0");
+    }
+
+    // 3. recover_replace_dir: zero syscalls on clean dir, restore missing, clean stale, multi-leftover ranking.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/a.sav", "ok");
+        auto entries = fs.list_dir("ux0:data");
+        fs.reset_counts();
+        auto st = ws::recover_replace_dir(fs, "ux0:data", entries);
+        expect_eq(st.restored, size_t(0), "clean dir restores 0");
+        expect_eq(st.removed, size_t(0), "clean dir removes 0");
+        expect_eq(fs.stat_calls + fs.rename_calls + fs.remove_calls, 0, "clean dir issues 0 syscalls");
+    }
+    {
+        // Missing target + multiple leftovers: restores highest-ranked (newest) and deletes older ones.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save.radical-replace", "older");
+        fs.add_file("ux0:data/save.radical-replace1", "newest");
+        fs.add_file("ux0:data/keep.sav", "k");
+        fs.add_file("ux0:data/keep.sav.radical-replace", "stale");
+        auto entries = fs.list_dir("ux0:data");
+        auto st = ws::recover_replace_dir(fs, "ux0:data", entries);
+        expect_eq(st.restored, size_t(1), "restores missing save");
+        expect_eq(st.removed, size_t(2), "removes older save aside and stale keep.sav aside");
+        expect(fs.data("ux0:data/save") == "newest" && !fs.has("ux0:data/save.radical-replace") &&
+                   !fs.has("ux0:data/save.radical-replace1"),
+               "newest parked target restored and older leftover deleted");
+        expect(fs.data("ux0:data/keep.sav") == "k" && !fs.has("ux0:data/keep.sav.radical-replace"),
+               "existing target kept and stale leftover deleted");
+        expect_eq(entries.size(), size_t(2), "entries updated in-place to only the 2 live files");
+        bool saw_save = false, saw_keep = false;
+        for (const auto& de : entries) {
+            if (de.name == "save") saw_save = true;
+            if (de.name == "keep.sav") saw_keep = true;
+        }
+        expect(saw_save && saw_keep, "entries reflect restored name and hide removed leftovers");
+    }
+    {
+        // Unexpected rename error (EACCES): preserves leftover rather than deleting user data.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save.radical-replace", "precious");
+        fs.fail_rename_from.push_back("ux0:data/save.radical-replace");
+        auto entries = fs.list_dir("ux0:data");
+        auto st = ws::recover_replace_dir(fs, "ux0:data", entries);
+        expect_eq(st.restored, size_t(0), "locked aside not restored");
+        expect_eq(st.removed, size_t(0), "locked aside not deleted");
+        expect(fs.data("ux0:data/save.radical-replace") == "precious", "locked aside preserved intact");
+    }
+
+    // 4. Crash-injection sweep across every mutating syscall of MoveFileEx(REPLACE) and ReplaceFile(no bak).
+    struct Crash {};
+    struct CrashFs {
+        FakeFs inner;
+        int budget = 0;
+        int muts = 0;
+        int stat(const std::string& p, bool* d) { return inner.stat(p, d); }
+        int remove(const std::string& p) {
+            if (muts++ >= budget) throw Crash{};
+            return inner.remove(p);
+        }
+        int rename(const std::string& a, const std::string& b) {
+            if (muts++ >= budget) throw Crash{};
+            return inner.rename(a, b);
+        }
+    };
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int n = 0; n < 6; ++n) {
+            CrashFs cfs;
+            cfs.inner.add_dir("ux0:data");
+            cfs.inner.add_file("ux0:data/save", "old");
+            cfs.inner.add_file("ux0:data/repl", "new");
+            cfs.budget = n;
+            bool crashed = false;
+            try {
+                if (mode == 0)
+                    ws::move_file(cfs, "ux0:data/repl", "ux0:data/save", ws::kMoveFileReplaceExisting);
+                else
+                    ws::replace_file(cfs, "ux0:data/save", "ux0:data/repl", "");
+            } catch (const Crash&) {
+                crashed = true;
+            }
+            // Simulate restart recovery sweep on ux0:data.
+            auto entries = cfs.inner.list_dir("ux0:data");
+            ws::recover_replace_dir(cfs.inner, "ux0:data", entries);
+            expect(cfs.inner.has("ux0:data/save"), "target always exists after crash recovery");
+            const std::string val = cfs.inner.data("ux0:data/save");
+            expect(val == "old" || val == "new", "target has intact old or new contents after recovery");
+            for (const auto& de : cfs.inner.list_dir("ux0:data")) {
+                std::string dummy;
+                expect(!ws::parse_replace_aside(de.name, dummy), "no .radical-replace* leftover remains after recovery");
+            }
+            if (!crashed) break;
+        }
+    }
+
+    // 5. delete_file cleans `<path>.radical-replace*` leftovers so a deleted slot cannot resurrect.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/slot1.sav", "live");
+        fs.add_file("ux0:data/slot1.sav.radical-replace", "stale0");
+        fs.add_file("ux0:data/SLOT1.SAV.RADICAL-REPLACE1", "stale1");
+        fs.add_file("ux0:data/slot1.sav.radical-replace-last", "stale-last");
+        fs.add_file("ux0:data/slot2.sav.radical-replace", "keep-other");
+        expect_eq(ws::delete_file(fs, "ux0:data/slot1.sav"), ws::kErrSuccess, "delete_file succeeds");
+        expect(!fs.has("ux0:data/slot1.sav") && !fs.has("ux0:data/slot1.sav.radical-replace") &&
+                   !fs.has("ux0:data/SLOT1.SAV.RADICAL-REPLACE1") &&
+                   !fs.has("ux0:data/slot1.sav.radical-replace-last"),
+               "delete_file removes file and all stacked .radical-replace* asides");
+        expect(fs.has("ux0:data/slot2.sav.radical-replace"), "delete_file leaves unrelated file asides alone");
+        expect(!ws::recover_replace_path(fs, "ux0:data/slot1.sav"),
+               "deleted save slot does not resurrect on subsequent lookup");
+    }
+    {
+        // Deleting a slot whose live file was stranded under `.radical-replace1` cleans the aside too.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/slot1.sav.radical-replace1", "stranded");
+        expect_eq(ws::delete_file(fs, "ux0:data/slot1.sav"), ws::kErrSuccess,
+                  "delete_file removes stranded aside when live file is missing");
+        expect(!fs.has("ux0:data/slot1.sav.radical-replace1") && !ws::recover_replace_path(fs, "ux0:data/slot1.sav"),
+               "stranded slot stays deleted");
+        expect_eq(ws::delete_file(fs, "ux0:data/slot1.sav"), ws::kErrFileNotFound,
+                  "deleting already-absent file returns ERROR_FILE_NOT_FOUND");
+        expect_eq(ws::delete_file(fs, "ux0:missing_dir/slot1.sav"), ws::kErrPathNotFound,
+                  "deleting under missing parent returns ERROR_PATH_NOT_FOUND");
+    }
+    {
+        // Directory or failed remove must not delete asides.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_dir("ux0:data/sub");
+        fs.add_file("ux0:data/sub.radical-replace", "aside-for-dir-name");
+        expect_eq(ws::delete_file(fs, "ux0:data/sub"), ws::kErrAccessDenied, "delete_file rejects directory");
+        expect(fs.has("ux0:data/sub.radical-replace"), "directory rejection preserves unrelated aside");
+
+        fs.add_file("ux0:data/locked", "live");
+        fs.add_file("ux0:data/locked.radical-replace", "stale");
+        fs.fail_remove.push_back("ux0:data/locked");
+        expect_eq(ws::delete_file(fs, "ux0:data/locked"), ws::kErrAccessDenied, "failed remove returns error");
+        expect(fs.has("ux0:data/locked") && fs.has("ux0:data/locked.radical-replace"),
+               "failed remove preserves live file and aside");
+    }
+
+    // 6. Serializing move_file/replace_file with recovery under a single mutex prevents EEXIST
+    // collisions when another thread concurrently checks existence or enumerates the directory.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "v0");
+        std::mutex replace_mu;
+        std::atomic<bool> done{false};
+        std::atomic<int> probe_failures{0};
+
+        std::thread reader([&] {
+            while (!done.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lk(replace_mu);
+                    bool is_dir = false;
+                    if (fs.stat("ux0:data/save", &is_dir) < 0) {
+                        if (!ws::recover_replace_path(fs, "ux0:data/save")) probe_failures.fetch_add(1);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(replace_mu);
+                    std::vector<ws::DirEntry> entries;
+                    if (fs.list_dir("ux0:data", entries)) {
+                        ws::recover_replace_dir(fs, "ux0:data", entries);
+                    }
+                }
+            }
+        });
+
+        int write_failures = 0;
+        for (int i = 1; i <= 400; ++i) {
+            std::string body = "v" + std::to_string(i);
+            std::lock_guard<std::mutex> lk(replace_mu);
+            fs.add_file("ux0:data/save.tmp", body);
+            uint32_t err = (i & 1) ? ws::move_file(fs, "ux0:data/save.tmp", "ux0:data/save", ws::kMoveFileReplaceExisting)
+                                   : ws::replace_file(fs, "ux0:data/save", "ux0:data/save.tmp", "");
+            if (err != ws::kErrSuccess || fs.data("ux0:data/save") != body) write_failures++;
+        }
+        done.store(true, std::memory_order_release);
+        reader.join();
+
+        expect_eq(write_failures, 0, "serialized concurrent replaces suffer zero EEXIST or lost writes");
+        expect_eq(probe_failures.load(), 0, "concurrent reader always observes live save");
+        expect(fs.data("ux0:data/save") == "v400", "final save version intact after concurrent stress");
+    }
 }
 
 void test_replace() {
@@ -389,6 +724,7 @@ int main() {
     test_pack_dir_info();
     test_move();
     test_replace();
+    test_recover_replace_leftovers();
     if (failed) {
         std::fprintf(stderr, "%d check(s) failed\n", failed);
         return 1;

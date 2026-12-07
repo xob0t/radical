@@ -130,7 +130,7 @@ Key invariants:
 
 Because Vita homebrew has no writable executable memory by default, `stubs_arm.S` provides two fixed tables of 16,384 ARMv7 thunks (`RADICAL_ARM_THUNKS`) (`movw r12, #i; b <entry>`):
 - **Stub entry:** Counts calls atomically, logs the first call with a managed stack, and zeroes `r0`, `r1`, and `d0–d3`.
-- **Counting entry:** Saves `r0–r3` and `d0–d7`, atomically increments the call count, records first-call order, restores registers, and tail-jumps to the implementation.
+- **Counting entry:** Saves `r0–r3` and `d0–d7`, atomically increments the call count, records first-call order, restores registers, and tail-jumps to the implementation. On PS Vita, implemented icalls bypass this thunk and bind directly to their C++ implementations by default to avoid register-spill and atomic-increment overhead; set `RADICAL_ICALL_COUNT=1` (or `RADICAL_ICALL_TRACE`) to count implemented icalls in `icall-report.txt` (stubbed icalls always use the stub thunk and remain counted).
 - **Struct returns (`abi.cpp`):** Classifies >4-byte non-HFA structs via AAPCS-VFP native field layout (`-mfloat-abi=hard` enforced at compile time; tested on PC by `tests/scripting/abi_test.cpp`). Both entries include EHABI unwind directives.
 
 ### Packed relocations (`tools/vita/relpack`)

@@ -2202,7 +2202,8 @@ void Mixer::mem_worker_main() {
             done += w.second->fill(8192);
         }
         // Work queued since the scan above was notified, and the notify is kept: the wait then returns at once.
-        if (done == 0 && !quit_.load()) mem_wake_.wait_for(kWorkerIdleMs * 1e-3);
+        const int idle_ms = config_.worker_idle_ms > 0 ? config_.worker_idle_ms : kWorkerIdleMs;
+        if (done == 0 && !quit_.load()) mem_wake_.wait_for(idle_ms * 1e-3);
     }
 }
 
@@ -2322,7 +2323,11 @@ void Mixer::streamer_main() {
                 break;
             }
         }
-        if (done == 0 && !quit_.load()) streamer_wake_.wait_for(kWorkerIdleMs * 1e-3);
+        const int idle_ms = config_.worker_idle_ms > 0 ? config_.worker_idle_ms : kWorkerIdleMs;
+        if (done == 0 && !quit_.load()) {
+            if (!streamer_wake_.wait_for(idle_ms * 1e-3) && !quit_.load())
+                streamer_idle_timeouts_.fetch_add(1, std::memory_order_release);
+        }
     }
 }
 

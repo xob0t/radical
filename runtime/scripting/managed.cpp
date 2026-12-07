@@ -477,6 +477,7 @@ void retain_handle_locked(Object* native) {
 Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klass, bool only_if_unbound) {
     void* spare_handle = nullptr;
     bool chunk_alloc_failed = false;
+    bool reclassified = false;
     Il2CppObject* result = nullptr;
     for (;;) {
         bool need_chunk = false;
@@ -539,7 +540,8 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
                         g_handles_made++;
                     }
                 }
-                native->managed_class.store(klass, std::memory_order_release);
+                Il2CppClass* prev_class = native->managed_class.exchange(klass, std::memory_order_acq_rel);
+                if (prev_class && prev_class != klass) reclassified = true;
                 const bool full = held_by_handle(native);
                 if (full != was_full) full ? g_keep_full++ : g_keep_full--;
                 if (only_if_unbound) g_wrappers_made++;
@@ -567,6 +569,7 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
     }
     // Unused spare_handle was never published to any other thread, so it can be freed right away outside the lock.
     if (spare_handle) il2cpp::il2cpp_gchandle_free(spare_handle);
+    if (reclassified) note_object_reclassified(native);
     return result;
 }
 

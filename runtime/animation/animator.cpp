@@ -1,10 +1,13 @@
 // The Animator's state machines and its evaluation into the scene (animation/animation.h).
 #include <algorithm>
+#include <atomic>
+#include <cassert>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -183,19 +186,30 @@ struct AnimatorRuntime {
     std::vector<int32_t> renderers;                                // culling
     uint32_t stamp = 0;
 
-    // Reusable per-frame scratch buffers (safe because `evaluating` prevents re-entry on this runtime).
-    std::vector<uint8_t> scratch_stepped;
-    LayerMotions scratch_motions;
-    std::vector<Leaf> scratch_leaves;
-    std::vector<float> scratch_values;
-    std::vector<float> scratch_ref_values;
-    std::vector<PendingEvent> scratch_events;
-    std::vector<int32_t> scratch_touched;
-    std::vector<int32_t> scratch_applied_scripts;
-
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
 };
+
+// Shared per-evaluation scratch buffers pooled across all Animators so each AnimatorRuntime does not retain
+// 8 scratch vectors for its lifetime. Re-entrant evaluations (a script callback stepping another Animator)
+// pop a second buffer from the pool or allocate one on demand.
+struct EvalScratch {
+    std::vector<uint8_t> stepped;
+    LayerMotions motions;
+    std::vector<Leaf> leaves;
+    std::vector<float> values;
+    std::vector<float> ref_values;
+    std::vector<PendingEvent> events;
+    std::vector<int32_t> touched;
+    std::vector<int32_t> applied_scripts;
+};
+
+constexpr size_t kMaxPooledEvalScratch = 4;
+
+std::vector<std::unique_ptr<EvalScratch>>& eval_scratch_pool() {
+    static auto* pool = new std::vector<std::unique_ptr<EvalScratch>>();
+    return *pool;
+}
 
 // What a PlayableDirector's AnimationTracks drive on an Animator: the bindings of their clips (an AnimatorRuntime
 // without a controller) and the pose the director set for this frame.
@@ -1482,7 +1496,7 @@ AnimatorRuntime* runtime(Animator* a) {
 
 // ---- evaluation ----
 
-void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) {
+void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, std::vector<Leaf>& leaves) {
     out.list.clear();
     out.state_weight[0] = 1, out.state_weight[1] = 0;
     out.state_wd[0] = out.state_wd[1] = true;
@@ -1491,7 +1505,6 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) 
     const MachineRuntime* m = machine_rt(rt, layer);
     if (!sm || !m) return;
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
-    std::vector<Leaf>& leaves = rt.scratch_leaves;
     // A state's clips. Weight 0 (a transition's first step, a state left this step) still fires their events.
     auto add = [&](const Playing& p, float sw, uint8_t which) {
         const State* st = state_at(*sm, p.state);
@@ -1761,14 +1774,30 @@ inline bool slot_may_run_scripts(Kind kind) {
     return kind == Kind::Active || kind == Kind::BehaviourEnabled || kind == Kind::Registered;
 }
 
-// Marks a runtime as evaluating for the scope: scripts evaluate() calls can't start another evaluation of it.
+// Marks a runtime as evaluating for the scope and borrows a shared EvalScratch from the pool.
 // Clears scratch vectors holding ClipData shared_ptrs on exit so clips are never retained past the step.
 struct EvaluatingScope {
     AnimatorRuntime* rt;
-    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) { rt->evaluating = true; }
+    std::unique_ptr<EvalScratch> scratch;
+    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) {
+        // The scratch pool is a plain global: Animators evaluate on the main thread only. A worker that
+        // evaluated them (parked #313) would need its own pool; thread_local is emulated TLS on MinGW
+        // and vitasdk, too slow here.
+        assert(!profile::detail::g_main_set.load(std::memory_order_relaxed) || profile::on_main());
+        rt->evaluating = true;
+        auto& pool = eval_scratch_pool();
+        if (!pool.empty()) {
+            scratch = std::move(pool.back());
+            pool.pop_back();
+        } else {
+            scratch = std::make_unique<EvalScratch>();
+        }
+    }
     ~EvaluatingScope() {
-        rt->scratch_motions.list.clear();
-        rt->scratch_events.clear();
+        scratch->motions.list.clear();
+        scratch->events.clear();
+        auto& pool = eval_scratch_pool();
+        if (pool.size() < kMaxPooledEvalScratch) pool.push_back(std::move(scratch));
         rt->evaluating = false;
     }
 };
@@ -1801,7 +1830,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
 
     const size_t nlayers = rt->data->layers.size();
-    std::vector<uint8_t>& stepped = rt->scratch_stepped;
+    std::vector<uint8_t>& stepped = scope.scratch->stepped;
     stepped.assign(rt->machines.size(), 0);
     for (size_t l = 0; l < nlayers; l++) {
         const uint32_t m = rt->data->layers[l].state_machine;
@@ -1815,17 +1844,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
     const uint32_t out_stamp = ++rt->stamp;
-    LayerMotions& motions = rt->scratch_motions;
-    std::vector<float>& values = rt->scratch_values;
-    std::vector<float>& ref_values = rt->scratch_ref_values;
-    std::vector<PendingEvent>& events = rt->scratch_events;
+    LayerMotions& motions = scope.scratch->motions;
+    std::vector<float>& values = scope.scratch->values;
+    std::vector<float>& ref_values = scope.scratch->ref_values;
+    std::vector<PendingEvent>& events = scope.scratch->events;
     events.clear();
-    std::vector<int32_t>& touched = rt->scratch_touched;
+    std::vector<int32_t>& touched = scope.scratch->touched;
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
     for (size_t l = 0; l < nlayers; l++) {
         const float lw = rt->layer_weights[l];
-        gather(a, *rt, int32_t(l), motions);
+        gather(a, *rt, int32_t(l), motions, scope.scratch->leaves);
         if (l == 0) base_wd = motions.wd_weight;
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
         const uint32_t layer_stamp = ++rt->stamp;
@@ -1992,7 +2021,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     // The scene. Properties no layer animated get what the base layer's states leave them (rest_value).
     if (write) {
-        std::vector<int32_t>& applied_scripts = rt->scratch_applied_scripts;
+        std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
         applied_scripts.clear();
         for (size_t si = 0; si < rt->slots.size(); si++) {
             Slot& s = rt->slots[si];
@@ -2267,8 +2296,8 @@ void apply_timeline(Animator* a) {
     }
 
     const uint32_t out_stamp = ++rt.stamp;
-    std::vector<float>& values = rt.scratch_values;
-    std::vector<int32_t>& touched = rt.scratch_touched;
+    std::vector<float>& values = scope.scratch->values;
+    std::vector<int32_t>& touched = scope.scratch->touched;
     for (const std::vector<TimelineSample>& layer : tl->layers) {
         const uint32_t layer_stamp = ++rt.stamp;
         touched.clear();
@@ -2444,7 +2473,7 @@ void apply_timeline(Animator* a) {
     }
 
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
-    std::vector<int32_t>& applied_scripts = rt.scratch_applied_scripts;
+    std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
     applied_scripts.clear();
     for (size_t si = 0; si < rt.slots.size(); si++) {
         Slot& s = rt.slots[si];
@@ -2523,17 +2552,110 @@ void apply_timelines() {
     }
 }
 
-// Every Animator by creation, kept until one is made or destroyed (class_generation), so an update doesn't collect and
-// sort them all again. A pass holds its list for the whole loop: Animators made during it wait for the next pass, and
-// one retired during it is skipped (is_destroyed()); the graveyard keeps its memory until the frame's end, and a
-// retirement changes the generation, so no list outlives it into the next frame.
-std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
-    static ClassCache<Animator> cache(ClassID::Animator);
-    return cache.get_filtered(
-        [](const Animator* a) {
-            return a && !a->persistent_asset && (!a->game_object || !a->game_object->persistent_asset);
-        },
-        [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+// Active-Animator index maintained by GameObject/Component activity and Behaviour.enabled hooks
+// (modeled on render/sprite.cpp's ActiveSpriteTable). Keeps update_mode() O(active) instead of
+// scanning thousands of inactive pooled Animators every tick while preserving exact ascending
+// creation-order evaluation, mid-pass activation semantics, and note_inactive() timing.
+struct ActiveAnimatorTable {
+    std::mutex mutex;
+    std::vector<Animator*> entries;
+    std::shared_ptr<const std::vector<Animator*>> sorted_cache = std::make_shared<std::vector<Animator*>>();
+    std::atomic<uint64_t> version{0};
+    std::atomic<uint64_t> insert_version{0};
+    uint64_t sorted_version = 0;
+
+    static bool wants_locked(const Animator* a) {
+        if (!a || a->is_destroyed() || a->destroying || a->persistent_asset) return false;
+        if (a->game_object && a->game_object->persistent_asset) return false;
+        // Keep a previously-running Animator indexed until update_mode() runs note_inactive(a) in
+        // creation order on its matching update_mode pass (preserving write_defaults_on_disable timing).
+        if (a->runtime && a->runtime->was_active) return true;
+        return a->enabled && a->game_object && !a->game_object->is_destroyed() &&
+               !a->game_object->destroying && a->game_object->active_in_hierarchy();
+    }
+
+    void remove_locked(Animator* a) {
+        if (!a || a->active_slot < 0) return;
+        const size_t idx = size_t(a->active_slot);
+        if (idx < entries.size() && entries[idx] == a) {
+            Animator* moved = entries.back();
+            entries[idx] = moved;
+            if (moved) moved->active_slot = int32_t(idx);
+            entries.pop_back();
+            version.fetch_add(1, std::memory_order_release);
+        }
+        a->active_slot = -1;
+    }
+
+    void sync_locked(Animator* a) {
+        if (!a) return;
+        if (!wants_locked(a)) {
+            remove_locked(a);
+            return;
+        }
+        if (a->active_slot >= 0) return;
+        a->active_slot = int32_t(entries.size());
+        entries.push_back(a);
+        version.fetch_add(1, std::memory_order_release);
+        insert_version.fetch_add(1, std::memory_order_release);
+    }
+
+    void sync(Animator* a) {
+        if (!a) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        sync_locked(a);
+    }
+
+    uint64_t insert_version_relaxed() const { return insert_version.load(std::memory_order_acquire); }
+
+    std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_insert_version) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t v = version.load(std::memory_order_relaxed);
+        if (sorted_version != v) {
+            auto next = std::make_shared<std::vector<Animator*>>(entries);
+            std::sort(next->begin(), next->end(),
+                      [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+            sorted_cache = std::move(next);
+            sorted_version = v;
+        }
+        out_insert_version = insert_version.load(std::memory_order_relaxed);
+        return sorted_cache;
+    }
+
+    size_t size() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return entries.size();
+    }
+};
+
+ActiveAnimatorTable g_active_animators;
+
+void on_animator_game_object_activity_changed(GameObject* go) {
+    if (!go) return;
+    std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+    for (Component* c : go->components) {
+        if (c && c->class_id == ClassID::Animator)
+            g_active_animators.sync_locked(static_cast<Animator*>(c));
+    }
+}
+
+void on_animator_component_changed(Component* c) {
+    if (!c || c->class_id != ClassID::Animator) return;
+    std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+    g_active_animators.sync_locked(static_cast<Animator*>(c));
+}
+
+void ensure_animator_hooks() {
+    static const bool installed = []() {
+        add_game_object_activity_hook(on_animator_game_object_activity_changed);
+        add_component_attach_hook(on_animator_component_changed);
+        std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+        for (Object* o : objects_of_class_raw(ClassID::Animator)) {
+            if (o) g_active_animators.sync_locked(static_cast<Animator*>(o));
+        }
+        return true;
+    }();
+    (void)installed;
 }
 
 // The controller's first run after a director let go of its Animator (release_timeline): what only the tracks
@@ -2553,32 +2675,65 @@ void write_released_defaults(Animator* a) {
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
+    ensure_animator_hooks();
+    const uint32_t start_creation = next_object_creation();
+    uint64_t snap_insert_ver = 0;
+    std::shared_ptr<const std::vector<Animator*>> anims = g_active_animators.snapshot(snap_insert_ver);
+    if (anims->empty()) return;
     static CullingCache s_culling;
     s_culling.valid = false;
-    const std::shared_ptr<const std::vector<Animator*>> anims = animators_by_creation();
-    for (Animator* a : *anims) {
+    size_t idx = 0;
+    uint32_t last_creation = 0;
+    bool have_last = false;
+    while (idx < anims->size()) {
+        Animator* a = (*anims)[idx++];
+        if (!a || a->creation >= start_creation) break;
+        last_creation = a->creation;
+        have_last = true;
         if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
         if ((which == 1) != fixed) continue;
         if (!animator_runs(a)) {
             note_inactive(a);
-            continue;
-        }
-        AnimatorRuntime* rt = runtime(a);
-        if (!rt) continue;
-        rt->was_active = true;
-        // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
-        if (a->timeline) continue;
-        bool rt_valid = true;
-        if (a->released_timeline) {
-            write_released_defaults(a);
             s_culling.valid = false;
-            if (a->destroyed || a->destroying || !a->runtime) continue;
-            rt_valid = false;
+            g_active_animators.sync(a);
+        } else {
+            AnimatorRuntime* rt = runtime(a);
+            if (rt) {
+                rt->was_active = true;
+                // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
+                if (!a->timeline) {
+                    bool ok = true;
+                    bool rt_valid = true;
+                    if (a->released_timeline) {
+                        write_released_defaults(a);
+                        s_culling.valid = false;
+                        ok = !a->destroyed && !a->destroying && a->runtime != nullptr;
+                        rt_valid = false;
+                    }
+                    if (ok) {
+                        const bool unscaled = a->update_mode == 2;
+                        if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, rt_valid)) {
+                            s_culling.valid = false;
+                        }
+                    }
+                }
+            }
         }
-        const bool unscaled = a->update_mode == 2;
-        if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, rt_valid)) {
-            s_culling.valid = false;
+        // Only insertions (mid-pass activation/attach of another Animator) require re-snapshotting
+        // and advancing past last_creation so existing later-creation Animators activated mid-pass
+        // still evaluate on this frame in strict creation order. Removals (including bulk
+        // note_inactive evictions after SetActive(false) on a subtree) only shrink entries for the
+        // next frame, avoiding O(N^2 log N) re-copy/re-sort passes.
+        if (g_active_animators.insert_version_relaxed() != snap_insert_ver) {
+            anims = g_active_animators.snapshot(snap_insert_ver);
+            if (have_last) {
+                auto it = std::upper_bound(anims->begin(), anims->end(), last_creation,
+                                           [](uint32_t c, const Animator* x) { return c < x->creation; });
+                idx = size_t(it - anims->begin());
+            } else {
+                idx = 0;
+            }
         }
     }
 }
@@ -2588,6 +2743,17 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
 // ---- public API ----------------------------------------------------------------------------------------------
 
 void Animator_ensure_initialized(Animator* a) { runtime(a); }
+
+void behaviour_enabled_changed(Behaviour* b) {
+    if (!b || b->class_id != ClassID::Animator) return;
+    ensure_animator_hooks();
+    g_active_animators.sync(static_cast<Animator*>(b));
+}
+
+size_t active_animator_index_size() {
+    ensure_animator_hooks();
+    return g_active_animators.size();
+}
 
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
     update_mode(0, delta_time, unscaled_delta_time, time_scale);
@@ -2601,6 +2767,8 @@ void update_one(Animator* a, float delta_time) {
     if (a->timeline) return;  // a director holds it (see update_mode)
     if (AnimatorRuntime* rt = runtime(a)) {
         rt->was_active = true;
+        ensure_animator_hooks();
+        g_active_animators.sync(a);
         evaluate(a, delta_time, 1.0f, true);
     }
 }
