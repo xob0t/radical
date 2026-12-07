@@ -937,43 +937,36 @@ int main() {
         // drain_class_delta: first call full_reset, incremental add/remove/re-add, and overflow -> full_reset.
         {
             static int delta_reader = 0;
-            const ClassDeltaBatch init = drain_class_delta(ClassID::TextAsset, &delta_reader);
-            expect(init.full_reset, "drain_class_delta() first call returns full_reset=true");
-            // Drop init.snapshot before creating/destroying objects.
-        }
-        {
-            static int delta_reader = 0;
-            // Register reader tag on a fresh class id (AudioClip).
             {
-                const ClassDeltaBatch b0 = drain_class_delta(ClassID::AudioClip, &delta_reader);
-                expect(b0.full_reset, "drain_class_delta(AudioClip) first call sets full_reset");
+                const ClassDeltaBatch b0 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
+                expect(b0.full_reset, "drain_class_delta(MonoBehaviour) first call sets full_reset");
             }
-            auto* ac1 = new AudioClip();
-            auto* ac2 = new AudioClip();
-            delete ac1;
+            auto* mb1 = new MonoBehaviour();
+            auto* mb2 = new MonoBehaviour();
+            delete mb1;
             {
-                const ClassDeltaBatch b1 = drain_class_delta(ClassID::AudioClip, &delta_reader);
+                const ClassDeltaBatch b1 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
                 expect(!b1.full_reset && b1.events.size() == 3 &&
-                           b1.events[0].first == ac1 && b1.events[0].second &&
-                           b1.events[1].first == ac2 && b1.events[1].second &&
-                           b1.events[2].first == ac1 && !b1.events[2].second &&
-                           b1.generation == class_generation(ClassID::AudioClip),
+                           b1.events[0].first == mb1 && b1.events[0].second &&
+                           b1.events[1].first == mb2 && b1.events[1].second &&
+                           b1.events[2].first == mb1 && !b1.events[2].second &&
+                           b1.generation == class_generation(ClassID::MonoBehaviour),
                        "drain_class_delta() records chronological add/remove events and generation");
             }
-            // Trigger overflow (>4096 events) and verify automatic full_reset containing only live ac2.
+            // Trigger overflow (>4096 events) and verify automatic full_reset containing only live mb2.
             for (int i = 0; i < 2100; i++) {
-                auto* tmp = new AudioClip();
+                auto* tmp = new MonoBehaviour();
                 delete tmp;
             }
             {
-                const ClassDeltaBatch b2 = drain_class_delta(ClassID::AudioClip, &delta_reader);
-                bool found_ac2 = false;
+                const ClassDeltaBatch b2 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
+                bool found_mb2 = false;
                 for (const auto& [o, added] : b2.events)
-                    if (o == ac2 && added) found_ac2 = true;
-                expect(b2.full_reset && b2.events.size() == 1 && found_ac2,
+                    if (o == mb2 && added) found_mb2 = true;
+                expect(b2.full_reset && b2.events.size() == 1 && found_mb2,
                        "drain_class_delta() falls back to full_reset with live objects on overflow");
             }
-            delete ac2;
+            delete mb2;
         }
 
         // ClassCache::view() returns live objects without rebuilding on stable generation and updates on churn.
