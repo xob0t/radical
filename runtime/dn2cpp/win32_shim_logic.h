@@ -230,6 +230,15 @@ inline std::string parent_dir(const std::string& path) {
     return p.substr(0, slash);
 }
 
+// Basename of a path after the last '/' or ':', stripping trailing slashes (matches parent_dir).
+inline std::string base_name(const std::string& path) {
+    std::string p = path;
+    while (p.size() > 1 && p.back() == '/' && p[p.size() - 2] != ':') p.pop_back();
+    size_t sep = p.find_last_of("/:");
+    if (sep == std::string::npos) return p;
+    return p.substr(sep + 1);
+}
+
 // Field layout of SceDateTime (psp2common/types.h); stat times are UTC.
 struct DateTime {
     uint16_t year;
@@ -382,6 +391,7 @@ inline uint32_t pack_full_dir_info(const std::vector<DirEntry>& entries, size_t&
 //   int stat(const std::string& path, bool* is_dir);
 //   int remove(const std::string& path);
 //   int rename(const std::string& from, const std::string& to);   // fails if `to` exists
+//   bool list_dir(const std::string& dir, std::vector<DirEntry>& out);  // for recover_replace_path / delete_file
 // The Vita's filesystems are case-insensitive, so paths are compared that way.
 
 // Win32 error for a failed lookup of `path`: a missing parent is ERROR_PATH_NOT_FOUND.
@@ -467,21 +477,6 @@ inline bool parse_replace_aside(const std::string& name, std::string& base_out, 
     return false;
 }
 
-// Fast single-path recovery for a missing file lookup (ENOENT): if an interrupted replace left
-// `<path>.radical-replace` behind, renames it back to `<path>` and returns true.
-// Restricted on non-ux0: paths to check that `<path>` is still missing before renaming.
-template <class Fs>
-bool recover_replace_path(Fs& fs, const std::string& path) {
-    if (path.empty()) return false;
-    std::string dummy;
-    if (parse_replace_aside(path, dummy)) return false;
-    if (!is_ux0_path(path)) {
-        bool is_dir = false;
-        if (fs.stat(path, &is_dir) >= 0) return false;
-    }
-    return fs.rename(path + kReplaceAsideSuffix, path) >= 0;
-}
-
 struct RecoverStats {
     size_t restored = 0;  // missing targets restored from a .radical-replace* parking file
     size_t removed = 0;   // stale .radical-replace* leftovers deleted
@@ -490,6 +485,75 @@ struct RecoverStats {
 // Recovers or cleans all `.radical-replace*` leftovers in `dir` given its directory listing
 // `entries` (updated in-place so recovered targets appear under their real name and deleted
 // leftovers disappear). Does zero syscalls when no `.radical-replace*` file is present.
+template <class Fs>
+RecoverStats recover_replace_dir(Fs& fs, const std::string& dir, std::vector<DirEntry>& entries);
+
+// Single-path recovery for a missing file lookup (ENOENT): scans the parent directory for `path`
+// and its `.radical-replace*` siblings and runs recover_replace_dir() on them, picking the
+// highest-ranked leftover (e.g. `-last`, `2`, `1`, ``) when stacked leftovers exist and cleaning
+// older/stale ones without touching unrelated files. Returns true iff `path` was restored.
+template <class Fs>
+bool recover_replace_path(Fs& fs, const std::string& path) {
+    if (path.empty()) return false;
+    std::string dummy;
+    if (parse_replace_aside(path, dummy)) return false;
+    const std::string parent = parent_dir(path);
+    const std::string name = base_name(path);
+    if (parent.empty() || name.empty()) return false;
+    std::vector<DirEntry> entries;
+    if (!fs.list_dir(parent, entries)) return false;
+    std::vector<DirEntry> target_entries;
+    for (DirEntry& de : entries) {
+        std::string base;
+        if (equal_ci(de.name, name) || (!de.is_dir && parse_replace_aside(de.name, base) && equal_ci(base, name))) {
+            target_entries.push_back(std::move(de));
+        }
+    }
+    return recover_replace_dir(fs, parent, target_entries).restored > 0;
+}
+
+// Removes any `<path>.radical-replace*` leftovers in `path`'s parent directory so a deliberately
+// deleted file cannot later resurrect from a stale parking aside. Returns the count removed.
+template <class Fs>
+size_t remove_replace_asides(Fs& fs, const std::string& path) {
+    if (path.empty()) return 0;
+    std::string dummy;
+    if (parse_replace_aside(path, dummy)) return 0;
+    const std::string parent = parent_dir(path);
+    const std::string name = base_name(path);
+    if (parent.empty() || name.empty()) return 0;
+    std::vector<DirEntry> entries;
+    if (!fs.list_dir(parent, entries)) return 0;
+    size_t removed = 0;
+    for (const DirEntry& de : entries) {
+        if (de.is_dir) continue;
+        std::string base;
+        if (parse_replace_aside(de.name, base) && equal_ci(base, name)) {
+            if (fs.remove(join_dir_entry(parent, de.name)) >= 0) ++removed;
+        }
+    }
+    return removed;
+}
+
+// DeleteFileW(path). Returns a Win32 error code (0 on success). Also deletes any
+// `<path>.radical-replace*` parking leftovers so a deliberately deleted file cannot come back from
+// a stale aside on a subsequent lookup or startup sweep.
+template <class Fs>
+uint32_t delete_file(Fs& fs, const std::string& path) {
+    if (path.empty()) return kErrPathNotFound;
+    bool is_dir = false;
+    int rc = fs.stat(path, &is_dir);
+    if (rc >= 0 && is_dir) return kErrAccessDenied;
+    if (rc >= 0) {
+        rc = fs.remove(path);
+        if (rc < 0) return lookup_error(fs, path, rc);
+        remove_replace_asides(fs, path);
+        return kErrSuccess;
+    }
+    if (sce_errno(rc) == kSceEnoent && remove_replace_asides(fs, path) > 0) return kErrSuccess;
+    return lookup_error(fs, path, rc);
+}
+
 template <class Fs>
 RecoverStats recover_replace_dir(Fs& fs, const std::string& dir, std::vector<DirEntry>& entries) {
     RecoverStats stats;

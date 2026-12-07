@@ -225,23 +225,14 @@ void fill_dir_entry_times(DirEntry& de, const SceIoStat& st) {
     de.write_time = sce_datetime_to_filetime(st.st_mtime);
 }
 
-// The sceIo filesystem for ws::move_file / ws::replace_file.
-struct VitaFs {
-    int stat(const std::string& path, bool* is_dir) {
-        SceIoStat st{};
-        int rc = sceIoGetstat(path.c_str(), &st);
-        if (rc >= 0) *is_dir = SCE_S_ISDIR(st.st_mode) != 0;
-        return rc;
-    }
-    int remove(const std::string& path) { return sceIoRemove(path.c_str()); }
-    int rename(const std::string& from, const std::string& to) { return sceIoRename(from.c_str(), to.c_str()); }
-};
-#endif
+// Serializes MoveFileExW, ReplaceFileW, DeleteFileW, directory listing + leftover recovery, and
+// ENOENT recovery in CreateFileW / GetFileAttributesExW so a recovery on one thread cannot restore
+// a parked `.radical-replace*` file while another thread is mid-replace. Leaf lock: only calls
+// sceIo* while held (never acquires g_fd_table_mu, g_dir_mu, g_find_mu, or fd_pool locks).
+std::mutex g_replace_mu;
 
-// Returns false (and a Win32 or NT error) when the directory can't be opened.
-bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+bool read_dir_entries_raw(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
     out.clear();
-#ifdef __vita__
     SceUID dfd = sceIoDopen(path.c_str());
     if (dfd < 0) {
         if (sce_rc) *sce_rc = dfd;
@@ -261,6 +252,29 @@ bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, i
         out.push_back(std::move(de));
     }
     sceIoDclose(dfd);
+    return true;
+}
+
+// The sceIo filesystem for ws::move_file / ws::replace_file / ws::delete_file / recovery.
+struct VitaFs {
+    int stat(const std::string& path, bool* is_dir) {
+        SceIoStat st{};
+        int rc = sceIoGetstat(path.c_str(), &st);
+        if (rc >= 0) *is_dir = SCE_S_ISDIR(st.st_mode) != 0;
+        return rc;
+    }
+    int remove(const std::string& path) { return sceIoRemove(path.c_str()); }
+    int rename(const std::string& from, const std::string& to) { return sceIoRename(from.c_str(), to.c_str()); }
+    bool list_dir(const std::string& dir, std::vector<DirEntry>& out) { return read_dir_entries_raw(dir, out); }
+};
+#endif
+
+// Returns false (and a Win32 or NT error) when the directory can't be opened.
+bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+    out.clear();
+#ifdef __vita__
+    std::lock_guard<std::mutex> lk(g_replace_mu);
+    if (!read_dir_entries_raw(path, out, sce_rc)) return false;
     // Recover or clean any interrupted `.radical-replace*` parking files in this directory
     // (0 syscalls when no `.radical-replace*` entry is present).
     VitaFs fs;
@@ -596,9 +610,21 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
 
     int fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
     if (fd < 0 && sce_errno(fd) == kSceEnoent &&
-        (creation_disp == 3 /* OPEN_EXISTING */ || creation_disp == 5 /* TRUNCATE_EXISTING */) &&
-        ws::recover_replace_path(fs, path)) {
-        fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+        (creation_disp == 3 /* OPEN_EXISTING */ || creation_disp == 5 /* TRUNCATE_EXISTING */)) {
+        bool retry = false;
+        {
+            std::lock_guard<std::mutex> lk(g_replace_mu);
+            bool exists_dir = false;
+            if (fs.stat(path, &exists_dir) >= 0) {
+                // A concurrent move_file/replace_file finished installing `path` while we waited.
+                retry = true;
+            } else if (ws::recover_replace_path(fs, path)) {
+                retry = true;
+            }
+        }
+        if (retry) {
+            fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+        }
     }
     if (fd < 0) {
         uint32_t err = lookup_error(fs, path, fd);
@@ -751,20 +777,11 @@ int32_t DeleteFileW(void* file_name) {
         return 0;
     }
 #ifdef __vita__
+    std::lock_guard<std::mutex> lk(g_replace_mu);
     VitaFs fs;
-    bool is_dir = false;
-    int rc = fs.stat(path, &is_dir);
-    if (rc >= 0 && is_dir) {
-        set_win_err(kErrAccessDenied);
-        return 0;
-    }
-    if (rc >= 0) rc = sceIoRemove(path.c_str());
-    if (rc < 0) {
-        set_win_err(lookup_error(fs, path, rc));
-        return 0;
-    }
-    set_win_err(kErrSuccess);
-    return 1;
+    uint32_t err = ws::delete_file(fs, path);
+    set_win_err(err);
+    return err == kErrSuccess ? 1 : 0;
 #else
     set_win_err(kErrNotSupported);
     return 0;
@@ -958,8 +975,12 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
     SceIoStat st{};
     int rc = sceIoGetstat(path.c_str(), &st);
     if (rc < 0 && sce_errno(rc) == kSceEnoent) {
-        VitaFs fs;
-        if (ws::recover_replace_path(fs, path)) rc = sceIoGetstat(path.c_str(), &st);
+        std::lock_guard<std::mutex> lk(g_replace_mu);
+        rc = sceIoGetstat(path.c_str(), &st);
+        if (rc < 0 && sce_errno(rc) == kSceEnoent) {
+            VitaFs fs;
+            if (ws::recover_replace_path(fs, path)) rc = sceIoGetstat(path.c_str(), &st);
+        }
     }
     if (rc < 0) {
         VitaFs fs;
@@ -988,6 +1009,7 @@ int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
     std::string src = utf16_path_to_vita_utf8(existing_name);
     std::string dst = utf16_path_to_vita_utf8(new_name);
 #ifdef __vita__
+    std::lock_guard<std::mutex> lk(g_replace_mu);
     VitaFs fs;
     uint32_t err = ws::move_file(fs, src, dst, flags);
     set_win_err(err);
@@ -1008,6 +1030,7 @@ int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_n
     std::string repl = utf16_path_to_vita_utf8(replacement_name);
     std::string backup = utf16_path_to_vita_utf8(backup_name);
 #ifdef __vita__
+    std::lock_guard<std::mutex> lk(g_replace_mu);
     VitaFs fs;
     uint32_t err = ws::replace_file(fs, target, repl, backup);
     set_win_err(err);
@@ -1314,20 +1337,12 @@ size_t radical_win32_recover_replace_tree(const char* root) {
         Frame cur = std::move(stack.back());
         stack.pop_back();
         std::vector<DirEntry> entries;
-        SceUID dfd = sceIoDopen(cur.dir.c_str());
-        if (dfd < 0) continue;
-        SceIoDirent ent{};
-        while (true) {
-            std::memset(&ent, 0, sizeof(ent));
-            if (sceIoDread(dfd, &ent) <= 0) break;
-            DirEntry de;
-            de.name = ent.d_name;
-            if (de.name == "." || de.name == "..") continue;
-            de.is_dir = SCE_S_ISDIR(ent.d_stat.st_mode) != 0;
-            entries.push_back(std::move(de));
+        RecoverStats rs;
+        {
+            std::lock_guard<std::mutex> lk(g_replace_mu);
+            if (!read_dir_entries_raw(cur.dir, entries)) continue;
+            rs = ws::recover_replace_dir(fs, cur.dir, entries);
         }
-        sceIoDclose(dfd);
-        RecoverStats rs = ws::recover_replace_dir(fs, cur.dir, entries);
         total += rs.restored + rs.removed;
         if (cur.depth < kMaxDepth) {
             for (const DirEntry& de : entries) {
