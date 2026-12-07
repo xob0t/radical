@@ -204,6 +204,53 @@ inline bool operator!=(const std::string& a, const CompactName& b) { return std:
 inline bool operator==(const char* a, const CompactName& b) { return b == a; }
 inline bool operator!=(const char* a, const CompactName& b) { return b != a; }
 
+void bump_managed_class_epoch() noexcept;
+uint64_t managed_class_epoch() noexcept;
+
+// Atomic Il2CppClass* slot that bumps managed_class_epoch() whenever its stored class pointer changes,
+// so FindObjectsByType caches can skip scanning untyped objects when no managed_class has changed.
+struct ManagedClassSlot {
+    std::atomic<Il2CppClass*> value{nullptr};
+
+    constexpr ManagedClassSlot() noexcept = default;
+    constexpr explicit ManagedClassSlot(Il2CppClass* p) noexcept : value(p) {}
+    ManagedClassSlot(const ManagedClassSlot&) = delete;
+    ManagedClassSlot& operator=(const ManagedClassSlot&) = delete;
+
+    Il2CppClass* load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+        return value.load(order);
+    }
+    void store(Il2CppClass* desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
+        const std::memory_order ex_order =
+            (order == std::memory_order_relaxed) ? std::memory_order_release : order;
+        Il2CppClass* prev = value.exchange(desired, ex_order);
+        if (prev != desired) bump_managed_class_epoch();
+    }
+    Il2CppClass* exchange(Il2CppClass* desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
+        Il2CppClass* prev = value.exchange(desired, order);
+        if (prev != desired) bump_managed_class_epoch();
+        return prev;
+    }
+    bool compare_exchange_strong(Il2CppClass*& expected, Il2CppClass* desired,
+                                 std::memory_order order = std::memory_order_seq_cst) noexcept {
+        const bool ok = value.compare_exchange_strong(expected, desired, order);
+        if (ok && expected != desired) bump_managed_class_epoch();
+        return ok;
+    }
+    bool compare_exchange_strong(Il2CppClass*& expected, Il2CppClass* desired, std::memory_order success,
+                                 std::memory_order failure) noexcept {
+        const bool ok = value.compare_exchange_strong(expected, desired, success, failure);
+        if (ok && expected != desired) bump_managed_class_epoch();
+        return ok;
+    }
+    Il2CppClass* operator=(Il2CppClass* desired) noexcept {
+        store(desired, std::memory_order_release);
+        return desired;
+    }
+    operator Il2CppClass*() const noexcept { return value.load(std::memory_order_acquire); }
+    explicit operator bool() const noexcept { return value.load(std::memory_order_acquire) != nullptr; }
+};
+
 class Object {
 public:
     // Publishes a direct Object immediately (used when instantiating Object itself). Derived classes
@@ -221,7 +268,7 @@ public:
     CompactName name;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     // Atomic: written under managed.cpp's bind lock and read lock-free.
-    std::atomic<Il2CppClass*> managed_class{nullptr};
+    ManagedClassSlot managed_class{nullptr};
     // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
     // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
     std::atomic<void*> wrapper_handle{nullptr};
@@ -698,6 +745,7 @@ public:
 
 private:
     friend ObjectSnapshot all_objects();
+    friend ObjectSnapshot snapshot_guard();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
     friend struct ClassDeltaBatch;
@@ -713,11 +761,16 @@ private:
 
 // Scoped snapshot of all live native objects (protects object lifetime while held).
 ObjectSnapshot all_objects();
+// Lightweight zero-copy lifetime guard: prevents other threads from tearing down live Objects while held
+// without copying any class vectors.
+ObjectSnapshot snapshot_guard();
 size_t live_object_count();
 // Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
 ObjectSnapshot objects_of_class_raw(ClassID id);
 // The class ids that have live objects.
 std::vector<ClassID> live_class_ids();
+// Incremented whenever a ClassID enters or leaves the set of non-empty live classes.
+uint64_t live_classes_generation() noexcept;
 // Scoped snapshot of the live objects of these class ids, class by class (protects object lifetime while held).
 ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or

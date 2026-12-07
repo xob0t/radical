@@ -427,6 +427,35 @@ int main() {
         expect(direct_reclass_a.size() == 1 && direct_reclass_a[0] == b1,
                "note_object_reclassified() moves object immediately for queries on its new class");
 
+        // Untyped Placeholders stay fast-skipped across stable queries and promote when managed_class is later assigned;
+        // snapshot_guard(), managed_class_epoch(), and live_classes_generation() track transitions accurately.
+        {
+            const uint64_t lcg0 = live_classes_generation();
+            const uint64_t mce0 = managed_class_epoch();
+            auto* ph1 = new Placeholder();
+            auto* ph2 = new Placeholder();
+            expect(live_classes_generation() > lcg0,
+                   "live_classes_generation advances when Placeholder class becomes non-empty");
+            {
+                const ObjectSnapshot g = snapshot_guard();
+                expect(g.empty(), "snapshot_guard returns an empty zero-copy ObjectSnapshot");
+            }
+            std::vector<Object*> ph_before = bindings::find_objects_of_type_for_test(class_a);
+            expect(ph_before.size() == 1 && ph_before[0] == b1,
+                   "untyped Placeholders do not leak into concrete MonoBehaviour queries");
+            // Same-value store does not bump managed_class_epoch; distinct store does.
+            ph1->managed_class.store(nullptr, std::memory_order_release);
+            expect(managed_class_epoch() == mce0, "no-op managed_class store does not bump managed_class_epoch");
+            ph1->managed_class.store(class_a, std::memory_order_release);
+            expect(managed_class_epoch() > mce0, "changing managed_class bumps managed_class_epoch");
+            std::vector<Object*> ph_after = bindings::find_objects_of_type_for_test(class_a);
+            expect(ph_after.size() == 2 &&
+                       ((ph_after[0] == b1 && ph_after[1] == ph1) || (ph_after[0] == ph1 && ph_after[1] == b1)),
+                   "lazily typed Placeholder is promoted on unchanged class generation");
+            retire_object(ph1);
+            retire_object(ph2);
+        }
+
         managed::classes.mono_behaviour = prev_mb_cls;
         managed::classes.scriptable_object = prev_so_cls;
         il2cpp::il2cpp_class_get_flags = prev_get_flags;
