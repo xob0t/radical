@@ -171,10 +171,14 @@ bool parses(const std::vector<uint8_t>& bank, std::string* why) {
     return ok;
 }
 
-// Waits (up to 5 s) until `done`, for the worker threads.
+// Waits (up to 5 s, wall-clock steady_clock deadline) until `done`, for the worker threads.
 bool wait_for(const std::function<bool()>& done) {
-    for (int i = 0; i < 1000 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    return done();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 // Renders in real time (a block of 1024 frames at 44.1 kHz every ~23 ms) as a device would.

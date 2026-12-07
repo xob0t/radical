@@ -301,16 +301,18 @@ void first_play_review_tests() {
         rig.mixer.play(sa);
         wait_for([&] { return sa.stream && sa.stream->opened() && sa.stream->available() >= 4096; });
         rig.mixer.play(sb);  // the loader's read of b's bank waits on the card
-        wait_for([&] { return file->handles() >= 2; });
+        const bool sb_stuck = wait_for([&] { return gate->waiting.load(); });
         for (int64_t k = 0; k < 44100; k += 1024) {
             wait_for([&] { return sa.stream->available() >= 1024 || sa.stream->producer_done(); });
             rig.run(1024);
         }
         bool whole = true;
         for (int64_t f = 0; whole && f < 44000; f++) whole = rig.l(f) == clip_l(f);
-        check(whole && rig.mixer.stats().underruns.load() == 0 && rig.mixer.is_playing(sb) && file->handles() >= 2,
-              "a clip's bank read stuck on the card (%d handles): another clip of the same file plays a second "
-              "whole, 0 underruns", file->handles());
+        check(sb_stuck && whole && rig.mixer.stats().underruns.load() == 0 && rig.mixer.is_playing(sb) &&
+                  file->handles() >= 2,
+              "a clip's bank read stuck on the card (%d handles, stuck=%d): another clip of the same file plays a "
+              "second whole, 0 underruns",
+              file->handles(), int(sb_stuck));
         gate->open = true;
     }
     {
@@ -905,10 +907,13 @@ void test_loader_to_streamer_handoff() {
         // the next pass if it didn't service cached_pending_ first. Observing sc.stream->opened() while a2
         // is still held therefore proves deterministically that c opened before a2's rest top-up.
         const bool opened_before_a2 = wait_for([&] { return sc.stream && sc.stream->opened(); });
+        // Confirm streamer_ actually entered a2's held top-up afterwards so the barrier wasn't vacuous.
+        const bool a2_hit_barrier = wait_for([&] { return a2_bytes->waiting.load(); });
         a2_bytes->hold = false;
-        check(opened_before_a2,
-              "3c: loader finishing a live Play's cached clip wakes cached_pending_ before rest top-up (opened=%d)",
-              int(opened_before_a2));
+        check(opened_before_a2 && a2_hit_barrier,
+              "3c: loader finishing a live Play's cached clip wakes cached_pending_ before rest top-up (opened=%d, "
+              "a2_barrier=%d)",
+              int(opened_before_a2), int(a2_hit_barrier));
     }
 }
 
@@ -1271,7 +1276,9 @@ void test_cached_play_notification_race() {
         // Because a2_bytes->hold stays true throughout this wait, sc can only open if streamer_
         // drains cached_pending_ before entering a2's held rest top-up.
         const bool sc_opened = wait_for([&] { return sc.stream && sc.stream->opened(); });
-        fast_opens += sc_opened;
+        // Confirm streamer_ actually hit a2's held top-up afterwards so the barrier wasn't vacuous.
+        const bool a2_hit_barrier = wait_for([&] { return a2_bytes->waiting.load(); });
+        fast_opens += (sc_opened && a2_hit_barrier);
         a2_bytes->hold = false;
         wait_for([&] { return sa1.stream->available() > 16000 && sa2.stream->available() > 16000; });
         m.collect();
