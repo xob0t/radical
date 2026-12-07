@@ -405,6 +405,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(rect_dimensions SOURCES tests/render/rect_dimensions_test.cpp RUNTIME BUILD_DIR)
   # Canvas.renderMode and worldCamera of a nested canvas are its root's.
   radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
+  # Screen Space - Overlay canvas draw order: sortingOrder, then CanvasManager enable order.
+  radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).

@@ -332,8 +332,18 @@ std::atomic<size_t> g_activity_hook_count{0};
 std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_component_attach_hook_count{0};
 
+uint8_t activity_observer_bit(const Component* c) {
+    if (!c) return 0;
+    switch (c->class_id) {
+        case ClassID::SpriteRenderer: return GameObject::kObserverSpriteRenderer;
+        case ClassID::Animator: return GameObject::kObserverAnimator;
+        case ClassID::Canvas: return GameObject::kObserverCanvas;
+        default: return 0;
+    }
+}
+
 bool is_activity_observed_component(const Component* c) {
-    return c && (c->class_id == ClassID::SpriteRenderer || c->class_id == ClassID::Animator);
+    return activity_observer_bit(c) != 0;
 }
 
 void notify_activity_changed(GameObject* go) {
@@ -957,7 +967,7 @@ void notify_persistent_asset_changed(Object* o) {
 void GameObject::apply_active_in_hierarchy(bool v) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
-    if (changed && has_activity_observer_) notify_activity_changed(this);
+    if (changed && activity_observer_mask_ != 0) notify_activity_changed(this);
 }
 
 void GameObject::refresh_active_in_hierarchy(bool force_children) {
@@ -973,7 +983,7 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     }
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
-    if (changed && has_activity_observer_) notify_activity_changed(this);
+    if (changed && activity_observer_mask_ != 0) notify_activity_changed(this);
     if (!changed && !force_children) return;
     propagate_active_to_children(transform(), v, force_children);
 }
@@ -1035,7 +1045,8 @@ Transform::~Transform() {
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
-    const bool notify_obs = has_activity_observer_;
+    const bool notify_obs = activity_observer_mask_ != 0;
+    activity_observer_mask_ = 0;
     std::vector<Component*> old_comps;
     old_comps.swap(components);
     for (Component* c : old_comps) {
@@ -1147,8 +1158,8 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
     c->game_object = this;
     components.push_back(c);
-    if (is_activity_observed_component(c)) {
-        has_activity_observer_ = true;
+    if (uint8_t obs = activity_observer_bit(c)) {
+        activity_observer_mask_ |= obs;
         notify_component_attach(c);
     }
     if (refresh_active && is_transform_component(c)) {

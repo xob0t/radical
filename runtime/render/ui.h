@@ -14,7 +14,7 @@ namespace radical::render {
 
 class Canvas final : public Behaviour {
 public:
-    Canvas() : Behaviour(ClassID::Canvas, DeferRegister{}) { register_object(); }
+    Canvas();
     ~Canvas() override;
     void on_retire() override;
 
@@ -35,6 +35,10 @@ public:
     float scale_factor = 1.0f;
     float reference_pixels_per_unit = 100.0f;
     int32_t render_order = 0;
+    // Monotonic sequence assigned when active+enabled (serialized file order at scene load, then activation order
+    // at runtime); 0 while inactive. Unity leaves equal-sortingOrder overlay order undocumented, and this tie-break
+    // matches the shipped game's observed startup behaviour.
+    uint64_t enable_order = 0;
 
     // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
     float last_driven_w = -1.0f;
@@ -182,6 +186,14 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 // Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)
 // that should draw in `cam`.
 std::vector<Canvas*> canvases_for_camera(Camera* cam);
+// Tracks canvas activation order (serialized file order at scene load, then active+enabled order at runtime).
+// Unity documents equal-sortingOrder overlay order as undefined; this deterministic tie-break matches the shipped
+// game's observed startup behaviour instead of depending on recursive transform-load creation order.
+// Returns true iff `c` is currently live and active.
+bool sync_canvas_enable_order(Canvas* c);
+void reset_canvas_enable_order(Canvas* c);
+// Collects active ScreenSpaceOverlay canvases sorted in render order.
+std::vector<Canvas*> sorted_overlay_canvases();
 // Renders all active ScreenSpaceOverlay canvases onto the back buffer after cameras finish.
 void render_overlay_canvases();
 
