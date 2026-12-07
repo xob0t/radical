@@ -212,6 +212,8 @@ struct SubShader;
 // Cached single-pass shader/CB/texture/state binding for repeated static draws (e.g. CanvasDrawCache).
 // Validated against device, material/shader/keyword/property-sheet versions, target state, and texture
 // dimensions; dynamic builtins (matrices, _Time, camera params) are updated in place when needed.
+// Note: TexSlot/TexelDep store raw Texture* pointers (including textures sourced from global_properties()
+// or Material::props), so callers rely on global cache invalidation when any Texture/Material retires.
 struct CachedDrawBinding {
     struct CB {
         gfx::Stage stage = gfx::Stage::Vertex;
