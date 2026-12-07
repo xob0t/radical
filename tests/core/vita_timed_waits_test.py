@@ -182,6 +182,27 @@ def run_self_tests() -> None:
             raise AssertionError(f"self-test failed for {path!r}: expected_err={expect_err}, got={errs}")
 
 
+def check_dn2cpp_patch(root: Path) -> list[str]:
+    """Verify tools/dn2cpp-radical/dn2cpp-radical.patch routes dn2cpp's Vita CVs onto CondVar."""
+    patch_path = root / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
+    if not patch_path.exists():
+        return []
+    text = patch_path.read_text(encoding="utf-8", errors="replace")
+    required_snippets = [
+        ("dn2cpp_wait_condition.h Vita CondVar alias", '+using Dn2CppBaseCondVar = radical::platform::CondVar;'),
+        ("dn2cpp_wait_condition.h base class", '+class Dn2CppWaitCondition : public Dn2CppBaseCondVar'),
+        ("dn2cpp_tasks.cpp g_entry_cv", '+static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
+        ("dn2cpp_tasks.cpp g_cts_timer_cv", '+static Dn2CppBaseCondVar& g_cts_timer_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
+        ("dn2cpp_tasks.cpp g_pool_cv", '+static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();'),
+        ("dn2cpp_threading.cpp sleep_until removal", '-        std::this_thread::sleep_until('),
+    ]
+    errors: list[str] = []
+    for label, snippet in required_snippets:
+        if snippet not in text:
+            errors.append(f"tools/dn2cpp-radical/dn2cpp-radical.patch: missing {label} ({snippet!r})")
+    return errors
+
+
 def main(argv: list[str]) -> int:
     run_self_tests()
     root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[2]
@@ -205,6 +226,7 @@ def main(argv: list[str]) -> int:
         rel = p.relative_to(root).as_posix()
         text = p.read_text(encoding="utf-8", errors="replace")
         errors.extend(scan_source(rel, text, header_wake_vars))
+    errors.extend(check_dn2cpp_patch(root))
 
     if errors:
         print(f"FAIL: {len(errors)} Vita timed-wait violation(s) found:")
@@ -212,7 +234,7 @@ def main(argv: list[str]) -> int:
             print(f"  {e}")
         return 1
 
-    print(f"vita_timed_waits: scanned {len(all_files)} files, 0 violations (self-tests passed)")
+    print(f"vita_timed_waits: scanned {len(all_files)} files + dn2cpp patch, 0 violations (self-tests passed)")
     return 0
 
 

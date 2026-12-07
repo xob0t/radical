@@ -57,10 +57,19 @@ double thread_cpu_seconds() {
 }
 
 // Host-side fake counting semaphore matching VitaSema's contract, with optional test hooks to
-// deterministically interleave timeout vs notify_all and inspect exact token counts.
+// deterministically interleave timeout vs notify_all, verify lazy creation, test multi-slice
+// timeouts, and inspect exact token counts.
 class FakeSema {
 public:
-    bool valid() const { return true; }
+    bool valid() const { return created_.load(std::memory_order_acquire); }
+
+    bool ensure_created() {
+        if (!created_.load(std::memory_order_acquire)) {
+            created_.store(true, std::memory_order_release);
+            creates_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
 
     void signal(int n) {
         {
@@ -80,8 +89,15 @@ public:
 
     bool wait_for_us(uint32_t timeout_us) {
         if (on_enter_wait_) on_enter_wait_();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            recorded_slices_us_.push_back(timeout_us);
+        }
         bool ok = false;
-        if (force_timeout_.load(std::memory_order_acquire)) {
+        if (use_fake_clock_.load(std::memory_order_acquire)) {
+            fake_now_us_.fetch_add(timeout_us, std::memory_order_relaxed);
+            ok = false;
+        } else if (force_timeout_.load(std::memory_order_acquire)) {
             ok = false;
         } else {
             std::unique_lock<std::mutex> lk(mu_);
@@ -104,12 +120,20 @@ public:
     }
 
     uint64_t now_us() const {
+        if (use_fake_clock_.load(std::memory_order_acquire))
+            return fake_now_us_.load(std::memory_order_acquire);
         return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count());
     }
 
-    void delay_us(uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+    void delay_us(uint32_t us) {
+        if (use_fake_clock_.load(std::memory_order_acquire)) {
+            fake_now_us_.fetch_add(us, std::memory_order_relaxed);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+    }
 
     int count() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -119,18 +143,28 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return poll_hits_;
     }
+    int creates() const { return creates_.load(std::memory_order_relaxed); }
+    std::vector<uint32_t> recorded_slices_us() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return recorded_slices_us_;
+    }
 
     std::atomic<bool> force_timeout_{false};
+    std::atomic<bool> use_fake_clock_{false};
+    std::atomic<uint64_t> fake_now_us_{1000000u};
     std::function<void()> on_enter_wait_;
     std::function<void()> on_timeout_before_cleanup_;
 
 private:
+    std::atomic<bool> created_{false};
+    std::atomic<int> creates_{0};
     std::mutex mu_;
     std::condition_variable cv_;
     int count_ = 0;
     int signals_ = 0;
     int polls_ = 0;
     int poll_hits_ = 0;
+    std::vector<uint32_t> recorded_slices_us_;
 };
 
 void test_fake_sema_accounting() {
@@ -259,6 +293,88 @@ void test_fake_sema_accounting() {
                "SemaCondVar: 8-thread stress preserves exact accounting (consumed=" + std::to_string(consumed) +
                    ", waiters=" + std::to_string(cv.waiters_for_test()) +
                    ", tokens=" + std::to_string(cv.sema_for_test().count()) + ")");
+    }
+
+    // E. Lazy semaphore creation: unwaited instances never allocate a kernel semaphore even if
+    // notify_one() / notify_all() are called; first wait creates it exactly once.
+    {
+        std::mutex mu;
+        FakeCondVar cv;
+        cv.notify_one();
+        cv.notify_all();
+        const int before_wait = cv.sema_for_test().creates();
+        const bool valid_before = cv.sema_for_test().valid();
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for_ms(lk, 1);
+        cv.wait_for_ms(lk, 1);
+        expect(before_wait == 0 && !valid_before && cv.sema_for_test().creates() == 1 &&
+                   cv.sema_for_test().valid(),
+               "SemaCondVar: semaphore created lazily on first wait only");
+    }
+
+    // F. duration_to_ceil_us rounding and overflow clamping.
+    {
+        using radical::platform::detail::duration_to_ceil_us;
+        const bool ok = duration_to_ceil_us(std::chrono::nanoseconds(-5)) == 0 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(0)) == 0 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1)) == 1 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1000)) == 1 &&
+                        duration_to_ceil_us(std::chrono::nanoseconds(1001)) == 2 &&
+                        duration_to_ceil_us(std::chrono::milliseconds(50)) == 50000 &&
+                        duration_to_ceil_us(std::chrono::seconds::max()) > 0;
+        expect(ok, "duration_to_ceil_us rounds up sub-us and clamps extreme durations");
+    }
+
+    // G. Multi-slice wait_for (> kMaxSemaSliceUs) avoids 32-bit SceUInt overflow and re-checks
+    // predicate between slices (so a state change at a slice boundary is never missed).
+    {
+        std::mutex mu;
+        FakeCondVar cv;
+        cv.sema_for_test().use_fake_clock_.store(true);
+        std::unique_lock<std::mutex> lk(mu);
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(2500), [] { return false; });
+        const auto slices = cv.sema_for_test().recorded_slices_us();
+        const bool exact_slices = slices.size() == 3 &&
+                                  slices[0] == FakeCondVar::kMaxSemaSliceUs &&
+                                  slices[1] == FakeCondVar::kMaxSemaSliceUs &&
+                                  slices[2] == 500000000u;
+        expect(!ok && exact_slices && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0,
+               "SemaCondVar: 2500s wait slices into 1000s + 1000s + 500s without overflow");
+
+        // Re-check predicate between slices: becomes ready on 2nd predicate check.
+        FakeCondVar cv2;
+        cv2.sema_for_test().use_fake_clock_.store(true);
+        int checks = 0;
+        const bool woke_early = cv2.wait_for(lk, std::chrono::seconds(2500), [&] { return ++checks >= 3; });
+        expect(woke_early && cv2.sema_for_test().recorded_slices_us().size() == 1,
+               "SemaCondVar: predicate re-checked after each 1000s slice");
+    }
+
+    // H. std::chrono wait_for / wait_until overloads on SemaCondVar (past deadline, min(), future notify).
+    {
+        std::mutex mu;
+        FakeCondVar cv;
+        std::unique_lock<std::mutex> lk(mu);
+        using Clock = std::chrono::steady_clock;
+        expect(!cv.wait_until(lk, Clock::time_point::min()),
+               "SemaCondVar: wait_until(time_point::min()) returns false without underflow");
+        expect(!cv.wait_until(lk, Clock::now() - std::chrono::milliseconds(10), [] { return false; }),
+               "SemaCondVar: wait_until(past, pred) returns false immediately");
+        expect(cv.wait_for(lk, std::chrono::microseconds(500), [] { return true; }),
+               "SemaCondVar: wait_for(500us, true) returns true immediately");
+        bool ready = false;
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            {
+                std::lock_guard<std::mutex> g(mu);
+                ready = true;
+            }
+            cv.notify_one();
+        });
+        const bool got = cv.wait_until(lk, Clock::now() + std::chrono::seconds(2), [&] { return ready; });
+        t.join();
+        expect(got && cv.waiters_for_test() == 0 && cv.sema_for_test().count() == 0,
+               "SemaCondVar: wait_until wakes cleanly on notify");
     }
 }
 
