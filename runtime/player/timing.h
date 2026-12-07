@@ -24,6 +24,11 @@ namespace radical::player::timing {
 
 void init();                 // at start, after the settings are in player::state
 void begin_frame(int frame); // sets the frame's time in player::state
+// Unity's fixed-step catch-up check (TimeManager::StepFixedTime): evaluates the next step
+// against state.time using the current state.fixed_delta_time (not a timestamp pre-committed
+// with the previous step's fixedDeltaTime). Advances state.fixed_time and state.fixed_steps
+// when due and returns true; returns false when caught up.
+bool step_fixed_time();
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
 // Real seconds since the current frame started: its own work so far, before any pacing sleep.
 double frame_work_seconds();

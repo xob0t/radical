@@ -74,6 +74,66 @@ int main() {
     player::timing::begin_frame(frame++);
     expect(near(state.unscaled_delta_time, 0.016) && near(state.delta_time, 0.016), "back to timeScale 1");
 
+    // --- Fixed-step catch-up loop (timing::step_fixed_time) ---
+    auto drain_steps = [&] {
+        int n = 0;
+        while (player::timing::step_fixed_time()) {
+            n++;
+            if (n > 100) break;
+        }
+        return n;
+    };
+
+    // Frame 0 with timeScale 0 (paused in Awake): no fixed step runs at time 0.
+    state.time = 0.0;
+    state.fixed_time = 0.0;
+    state.fixed_steps = 0;
+    state.time_scale = 0.0f;
+    state.fixed_delta_time = 0.02f;
+    expect(drain_steps() == 0 && state.fixed_steps == 0, "timeScale 0 at frame 0 runs 0 fixed steps");
+
+    // Unpausing at time 0 runs the initial step at fixed_time = 0.
+    state.time_scale = 1.0f;
+    expect(drain_steps() == 1 && near(state.fixed_time, 0.0) && state.fixed_steps == 1,
+           "frame 0 runs 1 fixed step at fixed_time 0");
+
+    // Changing fixedDeltaTime from TimeManager's 0.02 to 0.016 after frame 0 takes effect immediately on frame 1.
+    state.fixed_delta_time = 0.016f;
+    state.time = 0.016;
+    expect(drain_steps() == 1 && near(state.fixed_time, 0.016),
+           "reducing fixedDeltaTime 0.02 -> 0.016 runs frame 1 at 0.016 instead of waiting for 0.02");
+
+    // Entering a slow-motion hit-stop (timeScale = 0.2, fixedDeltaTime = 0.016 * 0.2 = 0.0032, 50 fps frame = 0.02 s):
+    // game time advances 0.004 s; with current fixedDeltaTime, 1 step runs at 0.016 + 0.0032 = 0.0192 (never skipped).
+    state.time_scale = 0.2f;
+    state.fixed_delta_time = 0.016f * 0.2f;
+    state.time += 0.020 * 0.2;  // 0.020 s -> 0.004 s game time (total 0.020)
+    expect(drain_steps() == 1 && near(state.fixed_time, 0.016 + 0.016 * 0.2),
+           "entering hit-stop runs 1 fixed step at current scaled fixedDeltaTime (no skipped step)");
+
+    // Exiting the hit-stop back to timeScale = 1.0, fixedDeltaTime = 0.016 on the next 50 fps frame (+0.020 s):
+    // next due is 0.0192 + 0.016 = 0.0352 <= 0.040 -> exactly 1 step (no 2-step burst from stale 0.0032 commit).
+    state.time_scale = 1.0f;
+    state.fixed_delta_time = 0.016f;
+    state.time += 0.020;  // 0.040
+    expect(drain_steps() == 1 && near(state.fixed_time, 0.016 + 0.016 * 0.2 + 0.016),
+           "exiting hit-stop runs 1 fixed step at restored fixedDeltaTime (no post-hit-stop burst)");
+
+    // Changing fixedDeltaTime inside a FixedUpdate step takes effect on the very next loop check.
+    state.fixed_time = 1.0;
+    state.time = 1.025;
+    state.fixed_delta_time = 0.016f;
+    bool s1 = player::timing::step_fixed_time();
+    double t1 = state.fixed_time;
+    state.fixed_delta_time = 0.004f;  // changed mid-FixedUpdate
+    bool s2 = player::timing::step_fixed_time();
+    double t2 = state.fixed_time;
+    bool s3 = player::timing::step_fixed_time();
+    double t3 = state.fixed_time;
+    bool s4 = player::timing::step_fixed_time();
+    expect(s1 && near(t1, 1.016) && s2 && near(t2, 1.020) && s3 && near(t3, 1.024) && !s4,
+           "changing fixedDeltaTime inside FixedUpdate takes effect on the next loop check");
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

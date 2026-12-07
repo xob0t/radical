@@ -144,6 +144,23 @@ void begin_frame(int frame) {
 
 double frame_work_seconds() { return now() - g_frame_start; }
 
+bool step_fixed_time() {
+    if (!(state.fixed_delta_time > 0)) return false;
+    // The first fixed step runs at time 0 (when time moves); every subsequent step evaluates
+    // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
+    // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
+    // waiting on a step time pre-committed with the old fixedDeltaTime.
+    const double next = state.fixed_steps == 0
+                            ? 0.0
+                            : state.fixed_time + double(state.fixed_delta_time);
+    const bool due = next < state.time - 1e-9 ||
+                     (next <= state.time + 1e-9 && state.time_scale > 0);
+    if (!due) return false;
+    state.fixed_time = next;
+    state.fixed_steps++;
+    return true;
+}
+
 void end_frame() {
     if (g_fixed) return;
     double t = now();
