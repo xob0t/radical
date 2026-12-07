@@ -207,6 +207,56 @@ void test_canvas_renderer_and_sprite_lifecycle() {
     sheet.erase(pid);
     expect(sheet.find(pid) == nullptr, "PropertySheet::erase removes property");
 
+    // PropertySheet sorted binary-search path (>8 properties inserted out of order) and ShaderData::property_index.
+    {
+        PropertySheet big;
+        std::vector<int32_t> ids;
+        for (int i = 0; i < 32; i++) ids.push_back(property_id("_SortedProp_" + std::to_string(i)));
+        // Insert in scrambled order so both linear (<=8) and binary-search (>8) paths are exercised.
+        for (int i = 31; i >= 0; i -= 2) big.set_float(ids[size_t(i)], float(i) + 0.25f);
+        for (int i = 0; i < 32; i += 2) big.set_float(ids[size_t(i)], float(i) + 0.25f);
+        bool all_found = big.all().size() == 32;
+        for (size_t i = 1; i < big.all().size(); i++)
+            if (big.all()[i - 1].first >= big.all()[i].first) all_found = false;
+        for (int i = 0; i < 32; i++) {
+            const PropValue* v = big.find(ids[size_t(i)]);
+            if (!v || v->as_float() != float(i) + 0.25f) all_found = false;
+        }
+        expect(all_found, "PropertySheet stays sorted and finds all 32 entries via binary search");
+        expect(big.find(property_id("_SortedProp_Missing")) == nullptr,
+               "PropertySheet binary search returns null for absent property");
+        expect(big.erase(ids[15]) && big.find(ids[15]) == nullptr && big.all().size() == 31,
+               "PropertySheet::erase removes entry from sorted table");
+
+        ShaderData sd;
+        for (int i = 0; i < 20; i++) {
+            ShaderProperty sp;
+            sp.name = "_ShProp_" + std::to_string(i);
+            sp.prop = ids[size_t(19 - i)];
+            sp.def[0] = float(i);
+            sd.properties.push_back(std::move(sp));
+        }
+        // Duplicate property id later in the list: must still return the first declaration.
+        {
+            ShaderProperty dup;
+            dup.name = "_ShProp_Dup";
+            dup.prop = ids[5];
+            dup.def[0] = 999.0f;
+            sd.properties.push_back(std::move(dup));
+        }
+        // Fallback linear scan before build_property_index().
+        expect(sd.property(ids[5]) && sd.property(ids[5])->def[0] == 14.0f,
+               "ShaderData::property falls back to linear scan when unindexed");
+        sd.build_property_index();
+        bool idx_ok = true;
+        for (int i = 0; i < 20; i++) {
+            const ShaderProperty* p = sd.property(ids[size_t(19 - i)]);
+            if (!p || p->def[0] != float(i)) idx_ok = false;
+        }
+        expect(idx_ok && sd.property(ids[5])->def[0] == 14.0f && sd.property(ids[25]) == nullptr,
+               "ShaderData::property indexed lookup matches first declaration and returns null on miss");
+    }
+
     // Compact PropValue copy/move/overwrite across Matrix, Array, Texture and Float variants.
     {
         PropertySheet s1;
