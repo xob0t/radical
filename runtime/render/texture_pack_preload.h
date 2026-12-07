@@ -300,6 +300,10 @@ public:
     void set_test_delay_ms(int ms);
     // For the tests: while paused, the worker starts no read (queued pages stay queued).
     void set_test_paused(bool paused);
+    // For the tests: called on the worker just before it calls read_page for `page`, outside the lock.
+    void set_test_read_hook(void (*hook)(int page));
+    // For the tests: returns the page currently claimed by a waiting take() call (-1 if none).
+    int test_claimed() const;
     // For the tests: called on the worker just before (true) and after (false) it publishes a page it
     // read and checked, outside the lock. A test makes allocation fail in between.
     void set_test_publish_hook(void (*hook)(bool before));
@@ -378,6 +382,7 @@ private:
     uint64_t made_ = 0;
     int test_delay_ms_ = 0;
     bool test_paused_ = false;
+    void (*test_read_hook_)(int) = nullptr;
     void (*test_publish_hook_)(bool) = nullptr;
     void (*test_io_hook_)() = nullptr;
     Counters c_;
