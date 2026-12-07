@@ -1,21 +1,36 @@
-# Native Linux Host Plan
+# Native Linux x86-64 Host
 
-Radical runs Unity games on Windows (`hosts/pc`, D3D11) and PS Vita (`hosts/vita`, sceGxm). This document scopes a **native Linux x86-64 host**, headless first, so Radical can run `ctest`, frame checks (`RADICAL_RENDER_SHOT`), and full game routes natively on Linux (Colab VMs, GitHub Actions runners) and later grow into a windowed Linux / Steam Deck target.
+Radical runs Unity games on Windows (`hosts/pc`, D3D11), PS Vita (`hosts/vita`, `sceGxm`), and **native Linux x86-64** (`hosts/linux`, headless). Phases 1 (#301) and 2 (#315) have landed on `main`, enabling native Linux builds, `ctest`, and headless offscreen D3D11 rendering via DXVK-native + Vulkan (including CPU-only hosts via Mesa lavapipe). First-class Linux `GameAssembly.so` build pipeline integration and a windowed desktop / Steam Deck host are planned.
 
-## 1. Subsystem Scope and Effort
+## Building and testing on Linux
 
-Most of Radical is already portable C++17 because of the PS Vita port (`runtime/serialize/io.cpp`, `runtime/audio/bank_io.cpp`, `runtime/audio/output.cpp`, `runtime/render/texture_pack_file.cpp`, `runtime/core/log.cpp`, `runtime/core/native_thread.cpp`, `runtime/core/profile.cpp`, `runtime/core/sha256.cpp`, and `runtime/core/trophy_win32.cpp` already have POSIX or portable branches). The remaining work is concentrated in the OS glue, icall ABI thunks, host loader, and graphics backend:
+```bash
+# Headless build without GPU (null renderer, runs non-GPU ctest):
+cmake -G Ninja -B build-linux
+cmake --build build-linux
+ctest --test-dir build-linux --output-on-failure
 
-| Area | Current State | Linux Headless Equivalent | Effort |
-|---|---|---|---|
-| **Build system** (`CMakeLists.txt`, `render.cmake`, `input.cmake`) | `WIN32` / `VITA` branches only; `radical` and `ctest` gated on `WIN32` | Add Linux x86_64 (`CMAKE_SYSTEM_NAME == "Linux"` + `x86_64`) branches, `-ldl`, native `radical` + `ctest` targets, optional `-DRADICAL_DXVK_NATIVE_DIR`; reject unsupported targets at configure time | Small (0.5d) |
-| **Platform layer** (`runtime/core/platform.h`) | `platform_win32.cpp` (QPC, WaitableTimer, PSAPI, `CreateDirectoryW`, `EnumDisplaySettingsW`, `GetUserDefaultUILanguage`) | `runtime/core/platform_posix.cpp`: `clock_gettime(CLOCK_MONOTONIC)`, `nanosleep` + short spin `sleep_until`, `/proc/self/statm` & `/proc/self/status` memory stats, `mkdir`, POSIX `LC_ALL`/`LANG` -> `SystemLanguage`, default headless display mode, `target() = "pc"` | Small (0.5d) |
-| **Icall thunks & ABI** (`runtime/scripting/`) | `stubs_win64.cpp` (`VirtualAlloc`, Win64 asm, `.seh_*`), `abi::win64_returns_in_memory` | `runtime/scripting/stubs_sysv_x64.cpp` (`mmap`, SysV AMD64 asm saving `rdi,rsi,rdx,rcx,r8,r9,xmm0..7` with `.cfi_*` DWARF unwind, zeroing `rax,rdx,xmm0,xmm1` on stub return) + `abi::sysv_x64_returns_in_memory(size > 16)` | Medium (0.5–1d) |
-| **Audio** (`runtime/audio/`) | `output_wasapi.cpp` on Win32; `output.cpp` already implements `NullOutput`, `WavOutput`, and `make_device_output() -> nullptr` on non-Win32/non-Vita | Works out of the box for `RADICAL_AUDIO=null` and `RADICAL_AUDIO=wav:<path>` (Phase 3 later: PipeWire/PulseAudio or SDL audio) | Trivial (already done) |
-| **Input** (`runtime/input/`) | `window_win32.cpp` + `xinput_win32.cpp` on Win32; `input.cpp` + `script.cpp` portable | `runtime/input/input_headless.cpp`: null hardware devices + `RADICAL_INPUT_SCRIPT` support (Phase 3 later: SDL2/SDL3 keyboard/mouse/gamepad) | Trivial (0.25d) |
-| **Host & loader** (`hosts/common/host_common.cpp`, `hosts/linux/main.cpp`) | `hosts/pc/main.cpp`: `wmain`, `LoadLibraryExW`/`GetProcAddress`, Win32 CNG `BCrypt*` SHA-256, `BCryptGenRandom` IAT patch, Win32 SEH crash handler | Shared OS-neutral desktop host in `hosts/common/host_common.cpp` + thin Linux OS layer in `hosts/linux/main.cpp`: `dlopen(RTLD_NOW \| RTLD_LOCAL)` / `dlsym` / `dl_iterate_phdr`, portable `radical::Sha256`, POSIX paths/env, `sigaltstack` + `sigaction` + `backtrace()` | Medium (1d) |
-| **Renderer** (`runtime/gfx/`) | `runtime/gfx/d3d11/device_d3d11.cpp` (D3D11 + DXGI swapchain + `HWND`) | Phase 1: `runtime/gfx/null/device_null.cpp` for non-GPU builds/tests. Phase 2: compile `device_d3d11.cpp` against **DXVK-native** + **Mesa lavapipe** in offscreen headless mode (no swapchain/window) | Medium (1–1.5d) |
-| **GameAssembly** (`dn2cpp` Linux `.so`) | `tools/recovered/build.py` and `colab_build.py` already transpile on Linux; `dn2cpp_radical.h` already defines `RADICAL_DN2CPP_EXPORT` (`visibility("default")`) and `Il2CppNativeChar = char` | Compile `dn2cpp`-generated C++ + `dn2cpp_radical.cpp` + `dn2cpp_gc_pc.c` with native `g++ -shared -fPIC` into `GameAssembly.so`; verify POSIX `dlopen`/`dlsym` plugin lookup and GC roots | Medium (0.5–1d) |
+# Headless GPU build with DXVK-native (runs GPU ctest and RADICAL_RENDER_SHOT):
+cmake -G Ninja -B build-linux -DRADICAL_DXVK_NATIVE_DIR=/opt/dxvk-native
+cmake --build build-linux
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  xvfb-run -a ctest --test-dir build-linux --output-on-failure
+```
+
+## 1. Subsystem Implementation Status
+
+Most of Radical is portable C++17 shared with Windows and PS Vita. The Linux x86-64 host layers are:
+
+| Area | Status | Implementation |
+|---|---|---|
+| **Build system** (`CMakeLists.txt`, `render.cmake`, `input.cmake`) | Landed (#301, #315) | Linux x86-64 target detection (`RADICAL_LINUX_X64`), `-ldl`, native `radical` + `ctest` targets, `-DRADICAL_DXVK_NATIVE_DIR` / `pkg-config` DXVK-native discovery, `RADICAL_HAS_GPU` test gating; rejects unsupported targets at configure time |
+| **Platform layer** (`runtime/core/platform_posix.cpp`) | Landed (#301) | `clock_gettime(CLOCK_MONOTONIC)`, `nanosleep` + short spin `sleep_until`, `/proc/self/statm` & `/proc/self/status` memory stats, `mkdir`, POSIX `LC_ALL`/`LANG` -> `SystemLanguage`, default headless display mode, `target() = "pc"` |
+| **Icall thunks & ABI** (`runtime/scripting/stubs_sysv_x64.cpp`, `abi.cpp`) | Landed (#301) | `mmap` executable thunks, SysV AMD64 asm saving `rdi,rsi,rdx,rcx,r8,r9,xmm0..7` with `.cfi_*` DWARF unwind, zeroing `rax,rdx,xmm0,xmm1` on stub return, and `abi::sysv_x64_returns_in_memory(size > 16)` |
+| **Audio** (`runtime/audio/output.cpp`) | Landed | `RADICAL_AUDIO=null` and `RADICAL_AUDIO=wav:<path>` work out of the box (Phase 3 planned: PipeWire/PulseAudio or SDL desktop audio) |
+| **Input** (`runtime/input/input_headless.cpp`) | Landed (#301) | Null hardware devices with full `RADICAL_INPUT_SCRIPT` support (Phase 3 planned: desktop keyboard/mouse/gamepad) |
+| **Host & loader** (`hosts/common/host_common.cpp`, `hosts/linux/main.cpp`) | Landed (#301) | Shared OS-neutral desktop host in `hosts/common/host_common.cpp` + thin Linux OS layer in `hosts/linux/main.cpp`: `dlopen(RTLD_NOW \| RTLD_LOCAL)` / `dlsym` / `dl_iterate_phdr`, portable `radical::Sha256`, POSIX paths/env, `sigaltstack` + `sigaction` + `backtrace()` |
+| **Renderer** (`runtime/gfx/`) | Landed (#301, #315) | `runtime/gfx/null/device_null.cpp` when DXVK-native is absent; `runtime/gfx/d3d11/device_d3d11.cpp` compiled against **DXVK-native** + Vulkan / **Mesa lavapipe** in offscreen headless mode (no swapchain/window) when present |
+| **GameAssembly** (`dn2cpp` Linux `.so`) | Planned (pipeline) | `dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` (`visibility("default")`) and `Il2CppNativeChar = char`, and `dn2cpp_radical.cpp` has the `dlsym` P/Invoke path; first-class Linux `GameAssembly.so` compilation in `tools/recovered/build.py` is planned |
 
 ## 2. Renderer Design: DXVK-Native + Mesa Lavapipe
 
@@ -90,6 +105,7 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 
 ## 6. Phased Delivery
 
-1. **PR 1 (Engine + Headless Host + Non-GPU `ctest`):** `docs/linux.md`, Linux CMake configuration, `platform_posix.cpp`, `stubs_sysv_x64.cpp` + SysV ABI rules, `input_headless.cpp`, `device_null.cpp`, `hosts/linux/main.cpp`, non-GPU `ctest` passing on Linux.
-2. **PR 2 (DXVK-Native Headless Renderer + T2D Verification):** DXVK-native + lavapipe offscreen path in `device_d3d11.cpp`, GPU `ctest` on Linux, headless T2D frame capture, run-to-run determinism check, and pixel comparison against Windows D3D11. (First-class Linux `GameAssembly.so` build pipeline integration will land separately in `tools/recovered/build.py`.)
-3. **Phase 3 (Later):** Windowed SDL2/SDL3 host, real keyboard/mouse/gamepad input, desktop audio output, and Steam Deck validation.
+1. **Phase 1 — Landed (#301):** `docs/linux.md`, Linux CMake configuration, `platform_posix.cpp`, `stubs_sysv_x64.cpp` + SysV ABI rules, `input_headless.cpp`, `device_null.cpp`, shared `hosts/common/host_common.cpp` + `hosts/linux/main.cpp`, and non-GPU `ctest` passing on Linux.
+2. **Phase 2 — Landed (#315):** DXVK-native discovery (`-DRADICAL_DXVK_NATIVE_DIR` / `pkg-config`) and headless offscreen D3D11 rendering in `device_d3d11.cpp` with `RADICAL_HAS_GPU`-gated GPU `ctest`.
+3. **Linux `GameAssembly.so` pipeline (planned):** First-class Linux `GameAssembly.so` compilation in `tools/recovered/build.py` and end-to-end Linux game route verification.
+4. **Phase 3 (planned):** Windowed SDL2/SDL3 host, real keyboard/mouse/gamepad input, desktop audio output, and Steam Deck validation.
