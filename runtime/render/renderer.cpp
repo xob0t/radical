@@ -308,13 +308,25 @@ struct DrawEnv {
 };
 
 DrawEnv make_env(const Matrix4& world) {
+    static Matrix4 s_last_view, s_last_proj, s_cached_proj_gpu, s_cached_vp;
+    static bool s_last_into_texture = false, s_vp_valid = false;
+    if (!s_vp_valid || s_last_into_texture != g_target_is_texture ||
+        std::memcmp(s_last_view.m, g_gl.view.m, sizeof(s_last_view.m)) != 0 ||
+        std::memcmp(s_last_proj.m, g_gl.proj.m, sizeof(s_last_proj.m)) != 0) {
+        s_last_view = g_gl.view;
+        s_last_proj = g_gl.proj;
+        s_last_into_texture = g_target_is_texture;
+        s_cached_proj_gpu = gpu_projection(g_gl.proj, g_target_is_texture);
+        s_cached_vp = s_cached_proj_gpu * g_gl.view;
+        s_vp_valid = true;
+    }
     DrawEnv e;
     e.world = world;
     e.view = g_gl.view;
     e.proj_gl = g_gl.proj;
     e.into_texture = g_target_is_texture;
-    e.proj_gpu = gpu_projection(g_gl.proj, e.into_texture);
-    e.vp = e.proj_gpu * e.view;
+    e.proj_gpu = s_cached_proj_gpu;
+    e.vp = s_cached_vp;
     e.target_w = g_target_w;
     e.target_h = g_target_h;
     e.camera = g_current;
@@ -721,16 +733,71 @@ void grab(const ShaderPass& pass) {
     global_properties().set_texture(id, g.rt);
 }
 
+void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, const Props& p) {
+    alignas(16) uint8_t stack_cb[4096];
+    static std::vector<uint8_t> heap_cb;
+    for (const CBLayout& cb : v.cbs) {
+        if (cb.slot < 0 || cb.size <= 0) continue;
+        const size_t sz = size_t(cb.size);
+        uint8_t* dst = stack_cb;
+        if (sz <= sizeof(stack_cb)) {
+            std::memset(dst, 0, sz);
+        } else {
+            heap_cb.assign(sz, 0);
+            dst = heap_cb.data();
+        }
+        for (const CBParam& cp : cb.params) write_param(cp, e, p, dst, sz);
+        dev->set_constants(stage, cb.slot, dst, sz);
+    }
+    for (const TexBinding& tb : v.textures) {
+        if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
+            gfx::Texture* g = p.sub->gpu ? p.sub->gpu : default_for(p.shader, tb.prop);
+            dev->set_texture(stage, tb.slot, g);
+            if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, p.sub->sampler);
+            continue;
+        }
+        Texture* t = texture_of(tb.prop, p);
+        gfx::Texture* g = t ? t->gpu() : nullptr;
+        if (!g) g = default_for(p.shader, tb.prop);
+        dev->set_texture(stage, tb.slot, g);
+        if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, t ? t->sampler() : gfx::Sampler());
+    }
+    for (const InlineSampler& is : v.samplers) {
+        gfx::Sampler s;
+        uint32_t filt = is.flags & 3;
+        s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
+        s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
+        s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
+        dev->set_sampler(stage, is.slot, s);
+    }
+}
+
+void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
+                        const PairPrograms& programs, const Props& props, const DrawEnv& env, gfx::DrawCall geometry) {
+    bind_stage_direct(dev, gfx::Stage::Vertex, vs, env, props);
+    bind_stage_direct(dev, gfx::Stage::Fragment, ps, env, props);
+    geometry.vs = programs.vs;
+    geometry.ps = programs.ps;
+    geometry.state = resolve_state(pass.state, props, env.into_texture);
+    apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
+    dev->draw(geometry);
+}
+
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry) {
-    static PreparedPass pp;
     if (pass.type == 2) {
         grab(pass);
         return;
     }
-    if (!device() || !prepare_pass(sd, pass, props, keywords, env, pp)) return;
-    submit_pass(pp, geometry);
+    gfx::Device* dev = device();
+    if (!dev || pass.type != 0) return;
+    const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
+    const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
+    if (!vs || !ps) return;
+    PairPrograms programs = pair_programs(*vs, *ps);
+    if (!programs.vs || !programs.ps) return;
+    draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
 }
 
 bool pass_drawn_by_camera(const ShaderPass& p) {
@@ -2997,25 +3064,94 @@ bool draw_batching_enabled() { return batching_enabled(); }
 
 bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
 
+namespace {
+
+// Resolves (and caches on Material) the single drawable pass's variants, paired programs, and
+// batching eligibility for (mat, extra_keywords, camera_pass_only). Returns nullptr when
+// extra_keywords has >1 entries (caller falls back to uncached lookup).
+const Material::PassCache* resolve_material_pass_cache(const Material* mat, const ShaderData& sd, const SubShader* sub,
+                                                       const std::vector<std::string>* extra_keywords,
+                                                       bool camera_pass_only, bool need_batch_flags) {
+    const size_t extra_n = extra_keywords ? extra_keywords->size() : 0;
+    if (extra_n > 1) return nullptr;
+    const int slot = extra_n == 0 ? 0 : 1;
+    Material::PassCache& pc = mat->pass_cache_[slot];
+    const gfx::Device* dev = device();
+    const uint64_t ggen = global_keywords_generation();
+    const bool hit = pc.shader_id == mat->shader->instance_id && pc.sd == &sd && pc.sub == sub && pc.dev == dev &&
+                     pc.global_kw_gen == ggen && pc.mat_kw_ver == mat->keywords_version &&
+                     pc.mat_kw_count == mat->keywords.size() && pc.camera_pass_only == camera_pass_only &&
+                     (slot == 0 || pc.extra_kw == (*extra_keywords)[0]);
+    if (!hit) {
+        pc.shader_id = mat->shader->instance_id;
+        pc.sd = &sd;
+        pc.sub = sub;
+        pc.dev = dev;
+        pc.global_kw_gen = ggen;
+        pc.mat_kw_ver = mat->keywords_version;
+        pc.mat_kw_count = mat->keywords.size();
+        pc.camera_pass_only = camera_pass_only;
+        if (slot == 1) pc.extra_kw = (*extra_keywords)[0];
+        else pc.extra_kw.clear();
+        pc.valid_single_pass = false;
+        pc.single_pass_index = -1;
+        pc.vs = nullptr;
+        pc.ps = nullptr;
+        pc.programs = PairPrograms();
+        pc.batch_checked = false;
+        pc.allows_cpu_xform = false;
+        pc.allows_geom_batch = false;
+
+        int drawn = 0;
+        int only_idx = -1;
+        bool non_normal_pass = false;
+        for (size_t i = 0; i < sub->passes.size(); ++i) {
+            const ShaderPass& pass = sub->passes[i];
+            if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+            if (pass.type != 0) non_normal_pass = true;
+            only_idx = int(i);
+            ++drawn;
+        }
+        if (drawn == 1 && !non_normal_pass && only_idx >= 0) {
+            const std::vector<std::string>* kws = merge_keywords(mat->keywords, extra_keywords);
+            const ShaderPass& pass = sub->passes[size_t(only_idx)];
+            const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
+            const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
+            if (vs && ps) {
+                PairPrograms pp = pair_programs(*vs, *ps);
+                pc.valid_single_pass = true;
+                pc.single_pass_index = only_idx;
+                pc.vs = vs;
+                pc.ps = ps;
+                pc.programs = pp;
+            }
+        }
+    }
+    if (need_batch_flags && !pc.batch_checked) {
+        pc.batch_checked = true;
+        if (pc.valid_single_pass && !subshader_disables_batching(*sub) &&
+            programs_allow_batching(pc.programs.vs, pc.programs.ps)) {
+            pc.allows_geom_batch = true;
+            pc.allows_cpu_xform = programs_allow_cpu_transform(pc.vs, pc.ps);
+        } else {
+            pc.allows_geom_batch = false;
+            pc.allows_cpu_xform = false;
+        }
+    }
+    return &pc;
+}
+
+}  // namespace
+
 bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
     if (!batching_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
         !mat->shader->data)
         return false;
     const ShaderData& sd = *mat->shader->data;
     const SubShader* sub = sd.active();
-    if (!sub || subshader_disables_batching(*sub)) return false;
-    int drawn_passes = 0;
-    for (const ShaderPass& pass : sub->passes) {
-        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
-        if (pass.type != 0) return false;
-        const ProgramVariant* vs = select_variant(sd, pass.vs, mat->keywords);
-        const ProgramVariant* ps = select_variant(sd, pass.ps, mat->keywords);
-        if (!vs || !ps) return false;
-        PairPrograms pp = pair_programs(*vs, *ps);
-        if (!programs_allow_batching(pp.vs, pp.ps) || !programs_allow_cpu_transform(vs, ps)) return false;
-        ++drawn_passes;
-    }
-    return drawn_passes == 1;
+    if (!sub) return false;
+    const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, camera_pass_only, true);
+    return pc && pc->allows_cpu_xform;
 }
 
 bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords,
@@ -3025,7 +3161,12 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
         return false;
     const ShaderData& sd = *mat->shader->data;
     const SubShader* sub = sd.active();
-    if (!sub || subshader_disables_batching(*sub)) return false;
+    if (!sub) return false;
+    if (const Material::PassCache* pc =
+            resolve_material_pass_cache(mat, sd, sub, extra_keywords, camera_pass_only, true)) {
+        return pc->allows_geom_batch;
+    }
+    if (subshader_disables_batching(*sub)) return false;
     const std::vector<std::string>* kws = merge_keywords(mat->keywords, extra_keywords);
     int drawn_passes = 0;
     for (const ShaderPass& pass : sub->passes) {
@@ -3039,6 +3180,61 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
         ++drawn_passes;
     }
     return drawn_passes == 1;
+}
+
+bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
+                            gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    if (!data || !bytes) return false;
+    const size_t off = ring_write(kind, data, bytes);
+    if (off == SIZE_MAX) return false;
+    out_buf = g_ring[int(kind)].buf.get();
+    out_offset = uint32_t(off);
+    return out_buf != nullptr;
+}
+
+bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    struct Entry {
+        Color color;
+        uint32_t offset = 0;
+    };
+    constexpr int kCap = 8;
+    static Entry entries[kCap];
+    static int count = 0;
+    static int next = 0;
+    static int cached_frame = -1;
+    static const gfx::Buffer* cached_buf = nullptr;
+
+    gfx::Buffer* cur_buf = g_ring[int(gfx::BufferKind::Vertex)].buf.get();
+    if (cached_frame == g_frame && cached_buf && cached_buf == cur_buf) {
+        for (int i = 0; i < count; ++i) {
+            if (std::memcmp(&entries[i].color, &color, sizeof(Color)) == 0) {
+                out_buf = cur_buf;
+                out_offset = entries[i].offset;
+                return true;
+            }
+        }
+    } else {
+        count = 0;
+        next = 0;
+        cached_frame = g_frame;
+        cached_buf = cur_buf;
+    }
+
+    const size_t off = ring_write(gfx::BufferKind::Vertex, &color, sizeof(Color));
+    if (off == SIZE_MAX) return false;
+    cur_buf = g_ring[int(gfx::BufferKind::Vertex)].buf.get();
+    if (!cur_buf) return false;
+    if (cached_buf != cur_buf) {
+        count = 0;
+        next = 0;
+        cached_buf = cur_buf;
+    }
+    entries[next] = {color, uint32_t(off)};
+    next = (next + 1) % kCap;
+    if (count < kCap) ++count;
+    out_buf = cur_buf;
+    out_offset = uint32_t(off);
+    return true;
 }
 
 bool submit_transient_draw(const TransientDraw& draw) {
@@ -3118,15 +3314,25 @@ bool submit_transient_draw(const TransientDraw& draw) {
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call) {
-    if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+    gfx::Device* dev = device();
+    if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
         return false;
     const ShaderData& sd = *material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return false;
-    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
+    if (const Material::PassCache* pc =
+            resolve_material_pass_cache(material, sd, sub, extra_keywords, camera_pass_only, false);
+        pc && pc->valid_single_pass) {
+        if (pc->programs.vs && pc->programs.ps) {
+            draw_pass_resolved(dev, sub->passes[size_t(pc->single_pass_index)], *pc->vs, *pc->ps, pc->programs, props,
+                               env, call);
+        }
+        return true;
+    }
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     for (const ShaderPass& pass : sub->passes) {
         if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         draw_pass(sd, pass, props, *kws, env, call);
