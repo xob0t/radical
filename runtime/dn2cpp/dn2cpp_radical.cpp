@@ -680,18 +680,26 @@ inline const char* class_name_cstr(const Il2CppClass* k) {
     return (k->desc && k->desc->name) ? k->desc->name : (k->dyn ? k->dyn->name.c_str() : "");
 }
 
-// FNV-1a 64-bit hash over (ns, separator, name).
-uint64_t hash_ns_name(const char* ns, const char* name) {
-    uint64_t h = 14695981039346656037ULL;
+// FNV-1a hash over (ns, separator, name): 32-bit on 32-bit targets (e.g. PS Vita ARMv7) to avoid
+// 64-bit multiplies, 64-bit otherwise.
+size_t hash_ns_name(const char* ns, const char* name) {
+#if SIZE_MAX == UINT32_MAX
+    constexpr size_t kOffset = 2166136261u;
+    constexpr size_t kPrime = 16777619u;
+#else
+    constexpr size_t kOffset = 14695981039346656037ULL;
+    constexpr size_t kPrime = 1099511628211ULL;
+#endif
+    size_t h = kOffset;
     for (const unsigned char* p = reinterpret_cast<const unsigned char*>(ns); *p; ++p) {
         h ^= *p;
-        h *= 1099511628211ULL;
+        h *= kPrime;
     }
     h ^= 0xffu;
-    h *= 1099511628211ULL;
+    h *= kPrime;
     for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p; ++p) {
         h ^= *p;
-        h *= 1099511628211ULL;
+        h *= kPrime;
     }
     return h;
 }
@@ -710,7 +718,7 @@ void ensure_class_index(const Il2CppImage* image) {
             if (!k) continue;
             const char* kns = class_namespace_cstr(k);
             const char* knm = class_name_cstr(k);
-            size_t slot = static_cast<size_t>(hash_ns_name(kns, knm)) & mask;
+            size_t slot = hash_ns_name(kns, knm) & mask;
             bool dup = false;
             while (Il2CppClass* cur = image->class_index[slot]) {
                 if (std::strcmp(class_namespace_cstr(cur), kns) == 0 &&
@@ -1142,7 +1150,7 @@ RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_name(const Il2CppImage* ima
     if (cap == 0) return nullptr;
     const char* want_ns = ns ? ns : "";
     const size_t mask = cap - 1;
-    size_t slot = static_cast<size_t>(hash_ns_name(want_ns, name)) & mask;
+    size_t slot = hash_ns_name(want_ns, name) & mask;
     while (Il2CppClass* k = image->class_index[slot]) {
         if (std::strcmp(class_namespace_cstr(k), want_ns) == 0 &&
             std::strcmp(class_name_cstr(k), name) == 0) {
