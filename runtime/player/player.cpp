@@ -2573,6 +2573,11 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+            if (go->has_activity_observer(GameObject::kObserverUi) ||
+                (rt->parent && rt->parent->game_object &&
+                 rt->parent->game_object->has_activity_observer(GameObject::kObserverUi))) {
+                notify_ui_structure_changed();
+            }
             go->refresh_active_in_hierarchy(true);
             assets::replace_object(old, rt);
             remap_director_bindings(old->instance_id, rt->instance_id);
@@ -3148,6 +3153,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             if (pos && rot) {
                 new_root_t->parent = parent;
                 parent->children.push_back(new_root_t);
+                if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
+                    notify_ui_structure_changed();
                 new_root_t->set_position(*pos);
                 new_root_t->set_rotation(*rot);
             } else {

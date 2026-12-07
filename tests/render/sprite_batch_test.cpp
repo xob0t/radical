@@ -524,6 +524,227 @@ int main() {
             flush_graveyard();
         }
 
+        // 9. Static multi-item Canvas batch cache: 2-frame promotion, 0-write replay, and invalidation.
+        {
+            auto* ui_shader = new Shader();
+            ui_shader->data = std::make_shared<ShaderData>();
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            ui_shader->data->subshaders.push_back(std::move(sub));
+
+            auto* ui_mat = new Material();
+            ui_mat->shader = ui_shader;
+
+            auto* ui_mesh = new Mesh();
+            const Vector3 verts[4] = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+            const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+            ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            ui_mesh->set_submesh_count(1);
+            ui_mesh->set_indices(0, 0, inds, 6, false, 0);
+
+            auto* canvas_go = new GameObject();
+            auto* canvas_rt = new RectTransform();
+            canvas_go->add_component(canvas_rt);
+            canvas_rt->size_delta = {100, 100};
+            auto* canvas = new Canvas();
+            canvas_go->add_component(canvas);
+            canvas->render_mode = 0;
+
+            auto* group_go = new GameObject();
+            auto* group_rt = new RectTransform();
+            group_go->add_component(group_rt);
+            group_rt->set_parent(canvas_rt, false);
+            auto* cg = new CanvasGroup();
+            group_go->add_component(cg);
+
+            auto make_elem = [&](const Vector2& pos, bool active) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->anchored_position = pos;
+                rt->set_parent(group_rt, false);
+                auto* cr = new CanvasRenderer();
+                go->add_component(cr);
+                cr->ensure_data().materials.push_back(ui_mat);
+                cr->set_mesh(ui_mesh);
+                if (!active) go->set_active_self(false);
+                return std::pair<GameObject*, CanvasRenderer*>{go, cr};
+            };
+
+            auto [e1_go, cr1] = make_elem({0, 0}, true);
+            auto [e2_go, cr2] = make_elem({20, 0}, true);
+            auto [e3_go, cr3] = make_elem({40, 0}, false);
+
+            const size_t cv0 = geometry::stats(gfx::BufferKind::Vertex).spans;
+            const size_t ci0 = geometry::stats(gfx::BufferKind::Index).spans;
+
+            // Frame 1: builds merged 2-item batch on transient ring (0 geometry_pool spans).
+            const int dc0 = dev.draw_calls;
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(dev.draw_calls, dc0 + 1, "2 compatible CanvasRenderers merge into 1 draw call");
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                      "1st merged canvas draw allocates 0 geometry_pool VB spans");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0,
+                      "1st merged canvas draw allocates 0 geometry_pool IB spans");
+
+            // Frame 2: unchanged -> promotes merged batch VB + IB into geometry_pool.
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "2nd unchanged merged canvas draw promotes VB to geometry_pool");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0 + 1,
+                      "2nd unchanged merged canvas draw promotes IB to geometry_pool");
+
+            // Frame 3: unchanged -> 0 buffer writes, still increments batch counters.
+            const int w_hit = dev.write_buffer_calls;
+            const int dc_hit = dev.draw_calls;
+            const uint64_t b0 = render_counters().batches;
+            const uint64_t bd0 = render_counters().batched_draws;
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(dev.draw_calls, dc_hit + 1, "cached merged canvas submits 1 draw call");
+            expect_eq(dev.write_buffer_calls, w_hit, "cached merged canvas performs 0 buffer writes");
+            expect_eq(render_counters().batches, b0 + 1, "cached merged canvas increments batches counter");
+            expect_eq(render_counters().batched_draws, bd0 + 2, "cached merged canvas increments batched_draws");
+
+            // Root canvas world position change (ScreenSpaceCamera moving with camera) stays a cache hit.
+            canvas_rt->local_position = {123.0f, 45.0f, 0.0f};
+            const int w_cam = dev.write_buffer_calls;
+            draw_canvas_tree(canvas, false, ~0u);  // flip is_overlay -> rebuilds once for overlay=false
+            draw_canvas_tree(canvas, false, ~0u);  // promotes for overlay=false
+            const int w_cam2 = dev.write_buffer_calls;
+            canvas_rt->local_position = {200.0f, 80.0f, 0.0f};
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(dev.write_buffer_calls, w_cam2,
+                      "moving root canvas position (camera follow) keeps cached canvas batches with 0 writes");
+            (void)w_cam;
+
+            // Helper: verify a mutation invalidates the promoted cache (releases spans on miss) and re-promotes.
+            auto check_invalidates = [&](const char* label, auto&& mutate) {
+                mutate();
+                const int w_before = dev.write_buffer_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_before, label);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                          "invalidation releases old merged VB span before re-promotion");
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "2nd frame after mutation re-promotes merged VB span");
+            };
+
+            check_invalidates("child RectTransform move invalidates canvas cache",
+                              [&] { static_cast<RectTransform*>(e1_go->transform())->anchored_position.x += 5.0f; });
+            check_invalidates("CanvasGroup alpha change invalidates canvas cache", [&] { cg->alpha = 0.5f; });
+            check_invalidates("CanvasRenderer color change invalidates canvas cache",
+                              [&] { cr2->color = {0.25f, 0.75f, 1.0f, 1.0f}; });
+            check_invalidates("CanvasRenderer SetMesh invalidates canvas cache", [&] { cr1->set_mesh(ui_mesh); });
+            check_invalidates("RectMask2D clipping change invalidates canvas cache", [&] {
+                cr1->has_rect_clipping = true;
+                cr1->ensure_data().clip_rect = {0, 0, 50, 50};
+                cr2->has_rect_clipping = true;
+                cr2->ensure_data().clip_rect = {0, 0, 50, 50};
+                cr3->has_rect_clipping = true;
+                cr3->ensure_data().clip_rect = {0, 0, 50, 50};
+            });
+            check_invalidates("inactive child SetActive(true) invalidates canvas cache",
+                              [&] { e3_go->set_active_self(true); });
+            {
+                const uint64_t bd_before = render_counters().batched_draws;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(render_counters().batched_draws, bd_before + 3,
+                          "activated 3rd CanvasRenderer joins merged batch (3 batched draws)");
+            }
+            check_invalidates("sibling reorder invalidates canvas cache", [&] {
+                std::swap(group_rt->children[0], group_rt->children[1]);
+                notify_ui_structure_changed();
+            });
+            check_invalidates("Material keyword change invalidates canvas cache", [&] { ui_mat->touch_keywords(); });
+            check_invalidates("root RectTransform size_delta change invalidates canvas cache",
+                              [&] { canvas_rt->size_delta = {200, 100}; });
+
+            // Standalone SingleSubmesh in-place patching: mutating an isolated SingleSubmesh's
+            // mesh, color, or leaf RectTransform keeps the sibling MergedBatch promoted in geometry_pool.
+            auto* single_mat = new Material();
+            single_mat->shader = ui_shader;
+            auto [s_go, s_cr] = make_elem({60, 0}, true);
+            s_cr->ensure_data().materials[0] = single_mat;
+            s_cr->has_rect_clipping = true;
+            s_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+            draw_canvas_tree(canvas, false, ~0u);  // build (1 merged + 1 standalone single)
+            draw_canvas_tree(canvas, false, ~0u);  // promote both merged batch & single_cr GpuCache
+            const size_t spans_with_both = geometry::stats(gfx::BufferKind::Vertex).spans;
+            expect_eq(spans_with_both, cv0 + 2, "merged batch + standalone SingleSubmesh promote 2 VB spans");
+            // 1. Standalone SetMesh: drops only s_cr's VB span, keeps merged batch VB span promoted!
+            s_cr->set_mesh(ui_mesh);
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone SingleSubmesh SetMesh keeps sibling MergedBatch promoted");
+            draw_canvas_tree(canvas, false, ~0u);  // re-promotes s_cr
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                      "standalone SingleSubmesh re-promotes after SetMesh");
+            // 2. Standalone color change (non-culled): keeps merged batch promoted.
+            s_cr->color = {0.5f, 0.5f, 1.0f, 1.0f};
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone SingleSubmesh color change keeps sibling MergedBatch promoted");
+            // 3. Standalone leaf RectTransform move: keeps merged batch promoted.
+            static_cast<RectTransform*>(s_go->transform())->anchored_position.x += 10.0f;
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone leaf RectTransform move keeps sibling MergedBatch promoted");
+
+            // 4. CachedDrawBinding global property dependency tracking: unrelated global writes stay cached,
+            // while a read global property (unity_GUIZTestMode) invalidates the binding.
+            {
+                const int32_t ztest_prop = property_id("unity_GUIZTestMode");
+                const int32_t other_prop = property_id("_UnrelatedGlobalPropTest");
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = ztest_prop;
+                global_properties().set_float(ztest_prop, 8.0f);
+                CachedDrawBinding binding;
+                gfx::DrawCall dc{};
+                dc.index_count = 6;
+                PropertySheet ov;
+                submit_draw_call_cached(binding, ui_mat, &ov, nullptr, Matrix4::identity(), false, dc);
+                expect(cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "CachedDrawBinding is ready after initial populate");
+                global_properties().set_float(other_prop, 42.0f);
+                expect(cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "unrelated global_properties() write keeps CachedDrawBinding ready");
+                global_properties().set_float(ztest_prop, 4.0f);
+                expect(!cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "modifying a shader-read global property invalidates CachedDrawBinding");
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = -1;
+            }
+            retire_object(s_cr);
+            retire_object(s_go);
+            retire_object(single_mat);
+
+            // Retiring Canvas releases all geometry_pool spans cleanly.
+            retire_object(canvas);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                      "Canvas::on_retire releases merged batch VB span");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0,
+                      "Canvas::on_retire releases merged batch IB span");
+
+            retire_object(e1_go);
+            retire_object(e2_go);
+            retire_object(e3_go);
+            retire_object(group_go);
+            retire_object(canvas_go);
+            retire_object(ui_mesh);
+            retire_object(ui_mat);
+            retire_object(ui_shader);
+            flush_graveyard();
+        }
+
         set_device_for_test(nullptr);
     }
 

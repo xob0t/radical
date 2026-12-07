@@ -617,9 +617,11 @@ public:
     static constexpr uint8_t kObserverSpriteRenderer = 1u << 0;
     static constexpr uint8_t kObserverAnimator = 1u << 1;
     static constexpr uint8_t kObserverCanvas = 1u << 2;
+    static constexpr uint8_t kObserverUi = 1u << 3;
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
     bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }
+    void mark_ui_observed() { activity_observer_mask_ |= kObserverUi; }
     void apply_active_in_hierarchy(bool v);
 
 private:
@@ -637,6 +639,10 @@ using ComponentAttachHook = void (*)(Component* c);
 void add_game_object_activity_hook(GameObjectActivityHook hook);
 void add_component_attach_hook(ComponentAttachHook hook);
 void notify_persistent_asset_changed(Object* o);
+// Monotonic structural generation for uGUI Canvas batch caches: bumped whenever any UI-observed
+// GameObject changes hierarchy/active state, sibling order, or components, or a UI asset retires.
+uint64_t ui_structure_generation();
+void notify_ui_structure_changed();
 // Next Object::creation value to be assigned (monotonically increasing).
 uint32_t next_object_creation();
 
