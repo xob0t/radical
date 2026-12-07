@@ -1,7 +1,8 @@
 // Headless tests of Screen Space - Overlay canvas draw order (render/ui.h):
-// equal-sortingOrder overlay canvases draw in Unity's CanvasManager registration order
-// (serialized file order at scene load, then activation/enable order at runtime), not the
-// recursive Transform-load Object::creation order.
+// equal-sortingOrder overlay canvases draw in serialized file order at scene load and
+// activation/enable order at runtime (matching the shipped game's observed startup; Unity
+// documents equal-sortingOrder tie-breaking as undefined), rather than recursive
+// Transform-load Object::creation order.
 #include <cstdio>
 #include <vector>
 

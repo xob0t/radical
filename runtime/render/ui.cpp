@@ -205,7 +205,7 @@ bool live_active_canvas(Canvas* c) {
 }
 
 void on_canvas_activity_changed(GameObject* go) {
-    if (!go) return;
+    if (!go || !go->has_activity_observer(GameObject::kObserverCanvas)) return;
     for (Component* c : go->components) {
         if (c && c->class_id == ClassID::Canvas) sync_canvas_enable_order(static_cast<Canvas*>(c));
     }
@@ -1241,14 +1241,15 @@ void reset_canvas_enable_order(Canvas* c) {
     if (c) c->enable_order = 0;
 }
 
-void sync_canvas_enable_order(Canvas* c) {
-    if (!c) return;
+bool sync_canvas_enable_order(Canvas* c) {
+    if (!c) return false;
     if (live_active_canvas(c)) {
         if (c->enable_order == 0)
             c->enable_order = g_canvas_enable_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    } else {
-        c->enable_order = 0;
+        return true;
     }
+    c->enable_order = 0;
+    return false;
 }
 
 void Canvas::on_retire() {
@@ -1655,8 +1656,7 @@ std::vector<Canvas*> sorted_overlay_canvases() {
     if (all->empty()) return overlays;
 
     for (Canvas* c : *all) {
-        sync_canvas_enable_order(c);
-        if (!live_active_canvas(c)) continue;
+        if (!sync_canvas_enable_order(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;
         overlays.push_back(c);

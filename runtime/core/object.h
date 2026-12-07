@@ -614,14 +614,19 @@ public:
     Transform* transform() const;
     void add_component(Component* c, bool refresh_active = true);
 
-    bool has_activity_observer() const { return has_activity_observer_; }
+    static constexpr uint8_t kObserverSpriteRenderer = 1u << 0;
+    static constexpr uint8_t kObserverAnimator = 1u << 1;
+    static constexpr uint8_t kObserverCanvas = 1u << 2;
+
+    bool has_activity_observer() const { return activity_observer_mask_ != 0; }
+    bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }
     void apply_active_in_hierarchy(bool v);
 
 private:
     void unlink_game_object();
     bool active_ = true;
     bool active_in_hierarchy_ = true;
-    bool has_activity_observer_ = false;
+    uint8_t activity_observer_mask_ = 0;
 };
 
 // Hooks notified when a GameObject with an observed component (SpriteRenderer, Animator) flips

@@ -486,8 +486,9 @@ bool load_scene(int index, LoadedScene& out) {
                 if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
                     if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
                 } else if (obj->class_id == ClassID::Canvas) {
-                    // Register scene canvases in serialized file order (Unity's CanvasManager activation order),
-                    // not the recursive transform-load creation order from pass 1.
+                    // Stamp scene canvases in serialized file order rather than recursive transform-load creation
+                    // order from pass 1; Unity leaves equal-sortingOrder overlay order undocumented, and this
+                    // matches the shipped game's observed startup.
                     auto* cv = static_cast<render::Canvas*>(obj);
                     render::reset_canvas_enable_order(cv);
                     render::sync_canvas_enable_order(cv);
