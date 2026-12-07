@@ -14,6 +14,7 @@ namespace radical::serialize {
 
 namespace {
 std::atomic<size_t> g_initial_blocks{0};
+std::atomic<BlockCache*> g_shared_cache{nullptr};
 std::atomic<BlockCache::FreeHeapProbe> g_free_heap_probe{nullptr};
 std::atomic<BlockCache::AllocFn> g_alloc_for_tests{nullptr};
 
@@ -54,13 +55,30 @@ void BlockCache::set_alloc_for_tests(AllocFn fn) {
 BlockCache& BlockCache::shared() {
     // Never destroyed: SerializedFiles owned by other globals (the asset database) call forget() from
     // their destructors at exit, which may run after a function-local static here would be gone.
-    static BlockCache& cache = *new BlockCache([] {
+    static BlockCache& cache = []() -> BlockCache& {
         size_t blocks = env_count("RADICAL_IO_CACHE_BLOCKS");
         if (!blocks) blocks = g_initial_blocks.load(std::memory_order_acquire);
         if (!blocks) blocks = kDefaultBlocks;
-        return blocks;
-    }());
+        auto* c = new BlockCache(blocks);
+        g_shared_cache.store(c, std::memory_order_release);
+        return *c;
+    }();
     return cache;
+}
+
+void BlockCache::reset_frame_counters_locked() noexcept {
+    frame_misses_ = 0;
+    frame_misses_fast_.store(0, std::memory_order_relaxed);
+    frame_boost_tried_ = false;
+    frame_boost_tried_fast_.store(false, std::memory_order_release);
+    frame_boost_activity_ = false;
+    quiet_frames_ = 0;
+}
+
+void BlockCache::set_post_startup_for_tests(bool on) {
+    std::lock_guard<std::mutex> lk(m_);
+    reset_frame_counters_locked();
+    post_startup_.store(on, std::memory_order_release);
 }
 
 void BlockCache::shrink_after_startup() {
@@ -79,11 +97,13 @@ void BlockCache::shrink_after_startup() {
     }
     if (!target) return;
     BlockCache& bc = shared();
-    bc.post_startup_.store(true, std::memory_order_release);
     size_t before_cap = 0;
     bool shrunk = false;
     {
         std::lock_guard<std::mutex> lk(bc.m_);
+        // Reset start-up frame counters before marking post-startup so frame-0 misses cannot carry into frame 1.
+        bc.reset_frame_counters_locked();
+        bc.post_startup_.store(true, std::memory_order_release);
         before_cap = bc.capacity_;
         if (bc.boost_depth_ > 0) {
             if (target < bc.boost_restore_blocks_) bc.boost_restore_blocks_ = target;
@@ -132,32 +152,104 @@ void BlockCache::end_boost() {
 
 void BlockCache::boost_for_frame(size_t min_blocks) {
     if (frame_boost_tried_fast_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (frame_boost_tried_) return;
+        frame_boost_tried_ = true;
+        frame_boost_tried_fast_.store(true, std::memory_order_release);
+        if (frame_boosted_) {
+            frame_boost_activity_ = true;
+            if (capacity_ >= min_blocks) return;
+        } else if (capacity_ >= min_blocks) {
+            return;
+        }
+    }
     // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
     const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
     const size_t free_bytes = probe ? probe() : SIZE_MAX;
     std::lock_guard<std::mutex> lk(m_);
-    if (frame_boost_tried_) return;
-    frame_boost_tried_ = true;
-    frame_boost_tried_fast_.store(true, std::memory_order_release);
     if (capacity_ >= min_blocks) return;
-    frame_boosted_ = true;
+    if (frame_boosted_) {
+        // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
+        for (size_t target = min_blocks; target > capacity_; target /= 2) {
+            const size_t needed = target * (kBlock + sizeof(Slot));
+            if (free_bytes != SIZE_MAX) {
+                if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
+            }
+            if (resize_locked(target)) {
+                frame_boost_activity_ = true;
+                quiet_frames_ = 0;
+                return;
+            }
+        }
+        return;
+    }
+    const size_t before_cap = capacity_;
     begin_boost_locked(min_blocks, free_bytes);
+    if (capacity_ > before_cap) {
+        frame_boosted_ = true;
+        frame_boosted_fast_.store(true, std::memory_order_release);
+        frame_boost_activity_ = true;
+        quiet_frames_ = 0;
+        stats_.frame_boosts++;
+    } else {
+        end_boost_locked();
+    }
 }
 
 void BlockCache::end_frame() {
-    if (!frame_boost_tried_fast_.load(std::memory_order_acquire) &&
+    if (!frame_boosted_fast_.load(std::memory_order_acquire) &&
+        !frame_boost_tried_fast_.load(std::memory_order_acquire) &&
         frame_misses_fast_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lk(m_);
+    const bool busy = frame_boost_activity_ || frame_misses_ >= kFrameMissBurstThreshold;
     frame_misses_ = 0;
     frame_misses_fast_.store(0, std::memory_order_relaxed);
     frame_boost_tried_ = false;
     frame_boost_tried_fast_.store(false, std::memory_order_release);
+    frame_boost_activity_ = false;
+    if (frame_boosted_) {
+        if (busy) {
+            quiet_frames_ = 0;
+        } else if (++quiet_frames_ >= kFrameBoostQuietFrames) {
+            frame_boosted_ = false;
+            frame_boosted_fast_.store(false, std::memory_order_release);
+            quiet_frames_ = 0;
+            end_boost_locked();
+        }
+    }
+}
+
+size_t BlockCache::try_release_for_oom() noexcept {
+    std::unique_lock<std::mutex> lk(m_, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;
+    size_t freed = arena_bytes_ + (slots_ ? capacity_ * sizeof(Slot) : 0);
+    for (const ScratchBuf& b : scratch_pool_) freed += b.cap;
+    clear_scratch_pool_locked();
+    size_t new_cap = capacity_;
     if (frame_boosted_) {
         frame_boosted_ = false;
-        end_boost_locked();
+        frame_boosted_fast_.store(false, std::memory_order_release);
+        frame_boost_activity_ = false;
+        quiet_frames_ = 0;
+        if (boost_depth_ > 0) boost_depth_--;
+        if (boost_restore_blocks_ > 0 && boost_restore_blocks_ < new_cap) new_cap = boost_restore_blocks_;
+    } else if (boost_depth_ > 0 && boost_restore_blocks_ > 0 && boost_restore_blocks_ < new_cap) {
+        new_cap = boost_restore_blocks_;
     }
+    // Suppress another frame boost for the rest of this frame after an OOM drop.
+    frame_boost_tried_ = true;
+    frame_boost_tried_fast_.store(true, std::memory_order_release);
+    if (arena_ || slots_) drop_arena_locked(new_cap);
+    else capacity_ = new_cap;
+    return freed;
+}
+
+size_t BlockCache::try_release_shared_for_oom() noexcept {
+    BlockCache* bc = g_shared_cache.load(std::memory_order_acquire);
+    return bc ? bc->try_release_for_oom() : 0;
 }
 
 void BlockCache::boost_shared_for_frame(size_t min_blocks) {

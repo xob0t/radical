@@ -992,7 +992,7 @@ void frame_end(int frame, double work_seconds) {
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
             if (frame == 0) serialize::BlockCache::shrink_after_startup();
         }
-    if (frame > 0) serialize::BlockCache::end_shared_frame();
+    serialize::BlockCache::end_shared_frame();
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);

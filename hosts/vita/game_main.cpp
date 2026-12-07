@@ -1104,6 +1104,14 @@ void on_terminate() {
 // hold it, stopped by the GC), and the last periodic sample's use. If the bad_alloc then ends the process,
 // std::terminate's emergency drain writes the lines out.
 void on_new_failed() {
+    // First try releasing the serialized-file block cache (non-blocking try_lock, std::free only) so a transient
+    // boosted cache cannot push an allocation over the C heap ceiling; if anything was freed, return so operator new
+    // retries once.
+    if (const size_t freed = serialize::BlockCache::try_release_shared_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized-file block cache (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
     std::set_new_handler(nullptr);
     g_new_failed.store(true);
     char phase[256];
