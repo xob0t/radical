@@ -11,16 +11,19 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include "core/object.h"
 #include "gfx/device.h"
+#include "player/player.h"
 #include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/ui.h"
+#include "scripting/icalls.h"
 #include "test_assert.h"
 
 namespace {
@@ -93,8 +96,12 @@ private:
 struct CountingDevice final : gfx::Device {
     int write_buffer_calls = 0;
     int draw_calls = 0;
+    int fail_create_buffer_at = 0;
+    int fail_write_buffer_at = 0;
     bool fences_complete = true;
     bool recycle_large_vertex_ring = false;
+    std::vector<uint8_t> last_vs_cb0;
+    gfx::Texture* last_ps_tex[4] = {};
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
         auto t = std::make_unique<gfx::Texture>();
@@ -105,6 +112,7 @@ struct CountingDevice final : gfx::Device {
     void generate_mips(gfx::Texture*) override {}
     std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                gfx::BufferUsage usage) override {
+        if (fail_create_buffer_at > 0 && --fail_create_buffer_at == 0) return nullptr;
         const size_t aligned = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
         if (recycle_large_vertex_ring && kind == gfx::BufferKind::Vertex && aligned >= (1u << 20)) {
             auto b = std::make_unique<RecycledRingBuffer>();
@@ -134,6 +142,7 @@ struct CountingDevice final : gfx::Device {
         return true;
     }
     bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+        if (fail_write_buffer_at > 0 && --fail_write_buffer_at == 0) return false;
         if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
         ++write_buffer_calls;
         if (auto* r = dynamic_cast<RecycledRingBuffer*>(buf)) {
@@ -157,8 +166,15 @@ struct CountingDevice final : gfx::Device {
     void set_viewport(const gfx::Viewport&) override {}
     void set_scissor(const gfx::Viewport&) override {}
     void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
-    void set_constants(gfx::Stage, int, const void*, size_t) override {}
-    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+        if (stage == gfx::Stage::Vertex && slot == 0 && data && size) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            last_vs_cb0.assign(bytes, bytes + size);
+        }
+    }
+    void set_texture(gfx::Stage stage, int slot, gfx::Texture* tex) override {
+        if (stage == gfx::Stage::Fragment && slot >= 0 && slot < 4) last_ps_tex[slot] = tex;
+    }
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void draw(const gfx::DrawCall&) override { ++draw_calls; }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
@@ -173,12 +189,31 @@ bool keys_match(const SpriteBatchKey& a, const SpriteBatchKey& b) {
     return a.ok && b.ok && a.mat == b.mat && a.main_tex == b.main_tex && a.alpha_tex == b.alpha_tex;
 }
 
+Texture2D* make_1x1_rgba_texture(uint8_t r) {
+    auto* t = new Texture2D();
+    t->width = 1;
+    t->height = 1;
+    t->texture_format = 4;  // RGBA32
+    t->pixels = {r, 255, 255, 255};
+    t->dirty = true;
+    return t;
+}
+
+bool read_last_vs_world_xy(const CountingDevice& dev, float& out_x, float& out_y) {
+    if (dev.last_vs_cb0.size() < 64) return false;
+    float m[16] = {};
+    std::memcpy(m, dev.last_vs_cb0.data(), 64);
+    out_x = m[12];
+    out_y = m[13];
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    auto* tex_a = new Texture2D();
-    auto* tex_b = new Texture2D();
-    auto* alpha_a = new Texture2D();
+    auto* tex_a = make_1x1_rgba_texture(10);
+    auto* tex_b = make_1x1_rgba_texture(20);
+    auto* alpha_a = make_1x1_rgba_texture(30);
 
     auto* shader = new Shader();
     shader->data = std::make_shared<ShaderData>();
@@ -423,9 +458,43 @@ int main() {
             ProgramVariant vs;
             vs.materialized = true;
             vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            {
+                CBLayout cb0;
+                cb0.name = "UnityPerDraw";
+                cb0.slot = 0;
+                cb0.size = 64;
+                CBParam o2w;
+                o2w.prop = property_id("unity_ObjectToWorld");
+                o2w.name = "unity_ObjectToWorld";
+                o2w.offset = 0;
+                o2w.type = 0;
+                o2w.rows = 4;
+                o2w.columns = 4;
+                o2w.matrix = true;
+                o2w.row_major = false;
+                cb0.params.push_back(std::move(o2w));
+                vs.cbs.push_back(std::move(cb0));
+            }
             ProgramVariant ps;
             ps.materialized = true;
             ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            {
+                TexBinding main_tb;
+                main_tb.prop = property_id("_MainTex");
+                main_tb.name = "_MainTex";
+                main_tb.slot = 0;
+                main_tb.sampler_slot = -1;
+                main_tb.dim = 2;
+                ps.textures.push_back(std::move(main_tb));
+
+                TexBinding global_tb;
+                global_tb.prop = property_id("_GlobalTestTex");
+                global_tb.name = "_GlobalTestTex";
+                global_tb.slot = 1;
+                global_tb.sampler_slot = -1;
+                global_tb.dim = 2;
+                ps.textures.push_back(std::move(global_tb));
+            }
             pass.vs.variants.push_back(std::move(vs));
             pass.ps.variants.push_back(std::move(ps));
             sub.passes.push_back(std::move(pass));
@@ -520,6 +589,1111 @@ int main() {
             retire_object(canvas_go);
             retire_object(ui_mesh);
             retire_object(ui_mat);
+            retire_object(ui_shader);
+            flush_graveyard();
+        }
+
+        // 9. Static multi-item Canvas batch cache: 2-frame promotion, 0-write replay, and invalidation.
+        {
+            auto* ui_shader = new Shader();
+            ui_shader->data = std::make_shared<ShaderData>();
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            {
+                CBLayout cb0;
+                cb0.name = "UnityPerDraw";
+                cb0.slot = 0;
+                cb0.size = 64;
+                CBParam o2w;
+                o2w.prop = property_id("unity_ObjectToWorld");
+                o2w.name = "unity_ObjectToWorld";
+                o2w.offset = 0;
+                o2w.type = 0;
+                o2w.rows = 4;
+                o2w.columns = 4;
+                o2w.matrix = true;
+                o2w.row_major = false;
+                cb0.params.push_back(std::move(o2w));
+                vs.cbs.push_back(std::move(cb0));
+            }
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            {
+                TexBinding main_tb;
+                main_tb.prop = property_id("_MainTex");
+                main_tb.name = "_MainTex";
+                main_tb.slot = 0;
+                main_tb.sampler_slot = -1;
+                main_tb.dim = 2;
+                ps.textures.push_back(std::move(main_tb));
+
+                TexBinding global_tb;
+                global_tb.prop = property_id("_GlobalTestTex");
+                global_tb.name = "_GlobalTestTex";
+                global_tb.slot = 1;
+                global_tb.sampler_slot = -1;
+                global_tb.dim = 2;
+                ps.textures.push_back(std::move(global_tb));
+            }
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            ui_shader->data->subshaders.push_back(std::move(sub));
+
+            auto* ui_mat = new Material();
+            ui_mat->shader = ui_shader;
+
+            auto* ui_mesh = new Mesh();
+            const Vector3 verts[4] = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+            const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+            ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            ui_mesh->set_submesh_count(1);
+            ui_mesh->set_indices(0, 0, inds, 6, false, 0);
+
+            auto* canvas_go = new GameObject();
+            auto* canvas_rt = new RectTransform();
+            canvas_go->add_component(canvas_rt);
+            canvas_rt->size_delta = {100, 100};
+            auto* canvas = new Canvas();
+            canvas_go->add_component(canvas);
+            canvas->render_mode = 0;
+
+            auto* group_go = new GameObject();
+            auto* group_rt = new RectTransform();
+            group_go->add_component(group_rt);
+            group_rt->set_parent(canvas_rt, false);
+            auto* cg = new CanvasGroup();
+            group_go->add_component(cg);
+
+            auto make_elem = [&](const Vector2& pos, bool active) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->anchored_position = pos;
+                rt->set_parent(group_rt, false);
+                auto* cr = new CanvasRenderer();
+                go->add_component(cr);
+                cr->ensure_data().materials.push_back(ui_mat);
+                cr->set_mesh(ui_mesh);
+                if (!active) go->set_active_self(false);
+                return std::pair<GameObject*, CanvasRenderer*>{go, cr};
+            };
+
+            auto [e1_go, cr1] = make_elem({0, 0}, true);
+            auto [e2_go, cr2] = make_elem({20, 0}, true);
+            auto [e3_go, cr3] = make_elem({40, 0}, false);
+
+            const size_t cv0 = geometry::stats(gfx::BufferKind::Vertex).spans;
+            const size_t ci0 = geometry::stats(gfx::BufferKind::Index).spans;
+
+            // Frame 1: builds merged 2-item batch on transient ring (0 geometry_pool spans).
+            const int dc0 = dev.draw_calls;
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(dev.draw_calls, dc0 + 1, "2 compatible CanvasRenderers merge into 1 draw call");
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                      "1st merged canvas draw allocates 0 geometry_pool VB spans");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0,
+                      "1st merged canvas draw allocates 0 geometry_pool IB spans");
+
+            // Frame 2: unchanged -> promotes merged batch VB + IB into geometry_pool.
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "2nd unchanged merged canvas draw promotes VB to geometry_pool");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0 + 1,
+                      "2nd unchanged merged canvas draw promotes IB to geometry_pool");
+
+            // Frame 3: unchanged -> 0 buffer writes, still increments batch counters.
+            const int w_hit = dev.write_buffer_calls;
+            const int dc_hit = dev.draw_calls;
+            const uint64_t b0 = render_counters().batches;
+            const uint64_t bd0 = render_counters().batched_draws;
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(dev.draw_calls, dc_hit + 1, "cached merged canvas submits 1 draw call");
+            expect_eq(dev.write_buffer_calls, w_hit, "cached merged canvas performs 0 buffer writes");
+            expect_eq(render_counters().batches, b0 + 1, "cached merged canvas increments batches counter");
+            expect_eq(render_counters().batched_draws, bd0 + 2, "cached merged canvas increments batched_draws");
+
+            // Root canvas world position change (ScreenSpaceCamera moving with camera via anchored_position)
+            // stays a cache hit and updates the submitted unity_ObjectToWorld matrix constant in place.
+            canvas_rt->anchored_position = {123.0f, 45.0f};
+            draw_canvas_tree(canvas, false, ~0u);  // flip is_overlay -> rebuilds once for overlay=false
+            draw_canvas_tree(canvas, false, ~0u);  // promotes for overlay=false
+            {
+                float wx = 0.0f, wy = 0.0f;
+                expect(read_last_vs_world_xy(dev, wx, wy), "root canvas draw submits unity_ObjectToWorld CB");
+                expect_near(wx, 123.0f, 1e-4f, "submitted unity_ObjectToWorld.tx reflects initial anchored_position.x");
+                expect_near(wy, 45.0f, 1e-4f, "submitted unity_ObjectToWorld.ty reflects initial anchored_position.y");
+            }
+            const int w_cam2 = dev.write_buffer_calls;
+            canvas_rt->anchored_position = {200.0f, 80.0f};
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(dev.write_buffer_calls, w_cam2,
+                      "moving root canvas anchored_position (camera follow) keeps cached batches with 0 writes");
+            {
+                float wx = 0.0f, wy = 0.0f;
+                expect(read_last_vs_world_xy(dev, wx, wy), "replayed root move still submits unity_ObjectToWorld CB");
+                expect_near(wx, 200.0f, 1e-4f, "replayed unity_ObjectToWorld.tx updates to moved anchored_position.x");
+                expect_near(wy, 80.0f, 1e-4f, "replayed unity_ObjectToWorld.ty updates to moved anchored_position.y");
+            }
+
+            // Helper: verify a mutation invalidates the promoted cache (releases spans on miss) and re-promotes.
+            auto check_invalidates = [&](const char* label, auto&& mutate) {
+                mutate();
+                const int w_before = dev.write_buffer_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_before, label);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                          "invalidation releases old merged VB span before re-promotion");
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "2nd frame after mutation re-promotes merged VB span");
+            };
+
+            check_invalidates("child RectTransform move invalidates canvas cache",
+                              [&] { static_cast<RectTransform*>(e1_go->transform())->anchored_position.x += 5.0f; });
+            check_invalidates("CanvasGroup alpha change invalidates canvas cache", [&] { cg->alpha = 0.5f; });
+            check_invalidates("CanvasRenderer color change invalidates canvas cache",
+                              [&] { cr2->color = {0.25f, 0.75f, 1.0f, 1.0f}; });
+            check_invalidates("CanvasRenderer SetMesh invalidates canvas cache", [&] { cr1->set_mesh(ui_mesh); });
+            check_invalidates("RectMask2D clipping change invalidates canvas cache", [&] {
+                cr1->has_rect_clipping = true;
+                cr1->ensure_data().clip_rect = {0, 0, 50, 50};
+                cr2->has_rect_clipping = true;
+                cr2->ensure_data().clip_rect = {0, 0, 50, 50};
+                cr3->has_rect_clipping = true;
+                cr3->ensure_data().clip_rect = {0, 0, 50, 50};
+            });
+            check_invalidates("inactive child SetActive(true) invalidates canvas cache",
+                              [&] { e3_go->set_active_self(true); });
+            {
+                const uint64_t bd_before = render_counters().batched_draws;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(render_counters().batched_draws, bd_before + 3,
+                          "activated 3rd CanvasRenderer joins merged batch (3 batched draws)");
+            }
+            using SetSiblingIndexFn = void (*)(intptr_t, int32_t);
+            auto set_sibling_index = reinterpret_cast<SetSiblingIndexFn>(icalls::registered_for_test(
+                "UnityEngine.Transform::SetSiblingIndex_Injected(System.IntPtr,System.Int32)"));
+            expect(set_sibling_index != nullptr, "Transform.SetSiblingIndex icall is registered");
+            check_invalidates("Transform.SetSiblingIndex invalidates canvas cache", [&] {
+                set_sibling_index(reinterpret_cast<intptr_t>(e1_go->transform()), 1);
+            });
+            expect(group_rt->children[0] == e2_go->transform() && group_rt->children[1] == e1_go->transform(),
+                   "Transform.SetSiblingIndex reordered child transforms");
+            check_invalidates("Material keyword change invalidates canvas cache", [&] { ui_mat->touch_keywords(); });
+            check_invalidates("root RectTransform size_delta change invalidates canvas cache",
+                              [&] { canvas_rt->size_delta = {200, 100}; });
+
+            // Texture swap (CanvasRenderer::texture, Material::_MainTex, global texture) and Texture destroy + flush.
+            {
+                gfx::Texture* const gpu_a = tex_a->gpu();
+                gfx::Texture* const gpu_b = tex_b->gpu();
+                expect(gpu_a != nullptr && gpu_b != nullptr && gpu_a != gpu_b,
+                       "test textures have distinct non-null GPU handles");
+
+                cr1->ensure_data().texture = tex_a;
+                cr2->ensure_data().texture = tex_a;
+                cr3->ensure_data().texture = tex_a;
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "all 3 CRs with tex_a promote 1 merged VB span");
+                expect(dev.last_ps_tex[0] == gpu_a, "merged batch binds tex_a to PS slot 0");
+
+                // Children are [e2, e1, e3] after SetSiblingIndex: swapping e2 (index 0) splits into 2 draws
+                // (e2 SingleSubmesh with tex_b + [e1, e3] MergedBatch with tex_a).
+                cr2->ensure_data().texture = tex_b;
+                const int w_swap = dev.write_buffer_calls;
+                const int dc_swap = dev.draw_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_swap, "CanvasRenderer texture swap invalidates canvas cache");
+                expect_eq(dev.draw_calls, dc_swap + 2, "texture swap splits merged batch into 2 draw calls");
+
+                cr1->ensure_data().texture = nullptr;
+                cr2->ensure_data().texture = nullptr;
+                cr3->ensure_data().texture = nullptr;
+                const int32_t main_tex_id = property_id("_MainTex");
+                ui_mat->props.set_texture(main_tex_id, tex_a);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "material _MainTex setup promotes 1 merged VB span");
+                expect(dev.last_ps_tex[0] == gpu_a, "Material _MainTex binds tex_a to PS slot 0");
+                check_invalidates("Material _MainTex swap invalidates canvas cache",
+                                  [&] { ui_mat->props.set_texture(main_tex_id, tex_b); });
+                expect(dev.last_ps_tex[0] == gpu_b, "Material _MainTex swap updates PS slot 0 to tex_b");
+                ui_mat->props.set_texture(main_tex_id, nullptr);
+
+                // CanvasRenderer texture retirement + graveyard flush must rebind away from freed texture.
+                auto* doomed_tex = make_1x1_rgba_texture(40);
+                gfx::Texture* const doomed_gpu = doomed_tex->gpu();
+                expect(doomed_gpu != nullptr, "doomed_tex has a non-null GPU handle");
+                cr1->ensure_data().texture = doomed_tex;
+                cr2->ensure_data().texture = doomed_tex;
+                cr3->ensure_data().texture = doomed_tex;
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.last_ps_tex[0] == doomed_gpu, "doomed_tex binds to PS slot 0 before retirement");
+                check_invalidates("retiring a Texture + graveyard flush invalidates canvas cache", [&] {
+                    retire_object(doomed_tex);
+                    flush_graveyard();
+                });
+                expect(dev.last_ps_tex[0] != doomed_gpu,
+                       "retired CanvasRenderer texture is no longer bound to PS slot 0 after graveyard flush");
+
+                // Global texture swap and retirement + graveyard flush on PS slot 1 (_GlobalTestTex).
+                const int32_t global_tex_id = property_id("_GlobalTestTex");
+                auto* gtex_a = make_1x1_rgba_texture(50);
+                auto* gtex_b = make_1x1_rgba_texture(60);
+                gfx::Texture* const ggpu_a = gtex_a->gpu();
+                gfx::Texture* const ggpu_b = gtex_b->gpu();
+                expect(ggpu_a != nullptr && ggpu_b != nullptr && ggpu_a != ggpu_b,
+                       "global test textures have distinct non-null GPU handles");
+                global_properties().set_texture(global_tex_id, gtex_a);
+                draw_canvas_tree(canvas, false, ~0u);  // replay updates binding on global_deps change
+                expect(dev.last_ps_tex[1] == ggpu_a, "global _GlobalTestTex binds gtex_a to PS slot 1");
+
+                const int w_gswap = dev.write_buffer_calls;
+                global_properties().set_texture(global_tex_id, gtex_b);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(dev.write_buffer_calls, w_gswap,
+                          "swapping a global texture keeps promoted canvas geometry cached (0 VB/IB writes)");
+                expect(dev.last_ps_tex[1] == ggpu_b,
+                       "swapping a global texture updates bound PS slot 1 to gtex_b");
+
+                check_invalidates("retiring a global Texture + graveyard flush invalidates canvas cache", [&] {
+                    retire_object(gtex_b);
+                    flush_graveyard();
+                });
+                expect(dev.last_ps_tex[1] != ggpu_b,
+                       "retired global texture is no longer bound to PS slot 1 after graveyard flush");
+                global_properties().set_texture(global_tex_id, nullptr);
+                retire_object(gtex_a);
+                flush_graveyard();
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+            }
+
+            // Material replace and Material destroy (isolated child so e1/e2/e3 stay in 1 merged batch).
+            {
+                auto* alt_mat = new Material();
+                alt_mat->shader = ui_shader;
+                auto* alt_mat2 = new Material();
+                alt_mat2->shader = ui_shader;
+                auto [m_go, m_cr] = make_elem({80, 0}, true);
+                m_cr->ensure_data().materials[0] = alt_mat;
+                m_cr->has_rect_clipping = true;
+                m_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "merged batch + alt_mat child promote 2 VB spans");
+
+                m_cr->ensure_data().materials[0] = alt_mat2;
+                const int w_rep = dev.write_buffer_calls;
+                const int dc_rep = dev.draw_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_rep, "Material replace invalidates canvas cache");
+                expect_eq(dev.draw_calls, dc_rep + 2, "Material replace keeps 2 draw calls");
+                draw_canvas_tree(canvas, false, ~0u);  // promote both draws
+
+                retire_object(alt_mat2);
+                const int w_del = dev.write_buffer_calls;
+                const int dc_del = dev.draw_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_del, "retiring a Material invalidates canvas cache");
+                expect_eq(dev.draw_calls, dc_del + 1, "retired Material CR stops drawing (1 merged draw left)");
+
+                retire_object(m_cr);
+                retire_object(m_go);
+                retire_object(alt_mat);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "cleaning up alt_mat child restores 1 merged VB span");
+                flush_graveyard();
+            }
+
+            // Nested Canvas enabled / overrideSorting toggles.
+            {
+                auto* sub_go = new GameObject();
+                auto* sub_rt = new RectTransform();
+                sub_go->add_component(sub_rt);
+                sub_rt->set_parent(group_rt, false);
+                auto* sub_canvas = new Canvas();
+                sub_go->add_component(sub_canvas);
+                sub_canvas->enabled = true;
+                sub_canvas->override_sorting = false;
+
+                auto* sub_elem_go = new GameObject();
+                auto* sub_elem_rt = new RectTransform();
+                sub_elem_go->add_component(sub_elem_rt);
+                sub_elem_rt->set_parent(sub_rt, false);
+                auto* sub_cr = new CanvasRenderer();
+                sub_elem_go->add_component(sub_cr);
+                sub_cr->ensure_data().materials.push_back(ui_mat);
+                sub_cr->set_mesh(ui_mesh);
+                sub_cr->has_rect_clipping = true;
+                sub_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 4,
+                              "active non-overriding nested Canvas contributes child to parent batch (4 draws)");
+                }
+                check_invalidates("nested Canvas enabled=false invalidates canvas cache",
+                                  [&] { sub_canvas->enabled = false; });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 3,
+                              "disabled nested Canvas excludes its subtree (3 draws)");
+                }
+                check_invalidates("nested Canvas enabled=true invalidates canvas cache",
+                                  [&] { sub_canvas->enabled = true; });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 4,
+                              "re-enabled nested Canvas restores its subtree (4 draws)");
+                }
+                check_invalidates("nested Canvas overrideSorting=true invalidates canvas cache",
+                                  [&] { sub_canvas->override_sorting = true; });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 3,
+                              "overrideSorting nested Canvas excludes its subtree from parent (3 draws)");
+                }
+                // Drawing nested Canvas independently builds its valid cache and assigns depth 0; toggling
+                // overrideSorting off lets parent take over (depth 3); toggling back on must restore depth 0.
+                draw_canvas_tree(sub_canvas, false, ~0u);
+                expect_eq(sub_cr->relative_depth, 0, "overrideSorting=true nested Canvas assigns depth 0");
+                expect_eq(sub_cr->absolute_depth, 0, "overrideSorting=true nested Canvas assigns absolute_depth 0");
+
+                check_invalidates("nested Canvas overrideSorting=false invalidates canvas cache",
+                                  [&] { sub_canvas->override_sorting = false; });
+                expect_eq(sub_cr->relative_depth, 3,
+                          "overrideSorting=false lets parent Canvas assign depth 3 to nested child");
+                expect_eq(sub_cr->absolute_depth, 3,
+                          "overrideSorting=false lets parent Canvas assign absolute_depth 3");
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 4,
+                              "clearing overrideSorting returns nested Canvas subtree to parent (4 draws)");
+                }
+                sub_canvas->override_sorting = true;
+                draw_canvas_tree(sub_canvas, false, ~0u);
+                expect_eq(sub_cr->relative_depth, 0,
+                          "toggling overrideSorting back on restores nested child relative_depth to 0");
+                expect_eq(sub_cr->absolute_depth, 0,
+                          "toggling overrideSorting back on restores nested child absolute_depth to 0");
+                // Also verify replay restores depths even if mutated externally while cache stays valid.
+                draw_canvas_tree(sub_canvas, false, ~0u);  // promote nested cache
+                sub_cr->relative_depth = 77;
+                sub_cr->absolute_depth = 77;
+                draw_canvas_tree(sub_canvas, false, ~0u);  // replay hit
+                expect_eq(sub_cr->relative_depth, 0, "cache replay restores cached relative_depth");
+                expect_eq(sub_cr->absolute_depth, 0, "cache replay restores cached absolute_depth");
+                sub_canvas->override_sorting = false;
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                retire_object(sub_cr);
+                retire_object(sub_canvas);
+                retire_object(sub_elem_go);
+                retire_object(sub_go);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                flush_graveyard();
+            }
+
+            // Component add/remove on an observed object (including an active branch with no CR descendants).
+            {
+                CanvasGroup* added_cg = nullptr;
+                check_invalidates("adding a Component to an observed GameObject invalidates canvas cache", [&] {
+                    added_cg = new CanvasGroup();
+                    added_cg->alpha = 0.75f;
+                    e1_go->add_component(added_cg);
+                });
+                check_invalidates("removing a Component from an observed GameObject invalidates canvas cache",
+                                  [&] { retire_object(added_cg); });
+
+                auto* empty_go = new GameObject();
+                auto* empty_rt = new RectTransform();
+                empty_go->add_component(empty_rt);
+                empty_rt->set_parent(group_rt, false);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+
+                CanvasRenderer* empty_cr = nullptr;
+                check_invalidates("adding a CanvasRenderer on a pruned observed branch invalidates canvas cache", [&] {
+                    empty_cr = new CanvasRenderer();
+                    empty_go->add_component(empty_cr);
+                    empty_cr->ensure_data().materials.push_back(ui_mat);
+                    empty_cr->set_mesh(ui_mesh);
+                    empty_cr->has_rect_clipping = true;
+                    empty_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 4,
+                              "added CanvasRenderer on pruned branch joins merged batch (4 draws)");
+                }
+                check_invalidates("removing a CanvasRenderer from an observed object invalidates canvas cache",
+                                  [&] { retire_object(empty_cr); });
+                retire_object(empty_go);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                flush_graveyard();
+            }
+
+            // set_parent into and out of the canvas.
+            {
+                auto* ext_go = new GameObject();
+                auto* ext_rt = new RectTransform();
+                ext_go->add_component(ext_rt);
+                auto* ext_cr = new CanvasRenderer();
+                ext_go->add_component(ext_cr);
+                ext_cr->ensure_data().materials.push_back(ui_mat);
+                ext_cr->set_mesh(ui_mesh);
+                ext_cr->has_rect_clipping = true;
+                ext_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+
+                check_invalidates("set_parent into canvas invalidates canvas cache",
+                                  [&] { ext_rt->set_parent(group_rt, false); });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 4,
+                              "reparented child into canvas joins merged batch (4 draws)");
+                }
+                check_invalidates("set_parent out of canvas invalidates canvas cache",
+                                  [&] { ext_rt->set_parent(nullptr, false); });
+                {
+                    const uint64_t bd = render_counters().batched_draws;
+                    draw_canvas_tree(canvas, false, ~0u);
+                    expect_eq(render_counters().batched_draws, bd + 3,
+                              "reparented child out of canvas leaves merged batch (3 draws)");
+                }
+                retire_object(ext_cr);
+                retire_object(ext_go);
+                flush_graveyard();
+            }
+
+            // player::instantiate under an observed canvas node (both pos/rot direct-link and set_parent paths).
+            {
+                auto* holder_go = new GameObject();
+                auto* holder_rt = new RectTransform();
+                holder_go->add_component(holder_rt);
+                holder_rt->set_parent(group_rt, false);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+
+                auto* prefab_go = new GameObject();
+                auto* prefab_rt = new RectTransform();
+                prefab_go->add_component(prefab_rt);
+
+                GameObject* clone_pr = nullptr;
+                const Vector3 inst_pos{5.0f, 6.0f, 0.0f};
+                const Quaternion inst_rot{0.0f, 0.0f, 0.0f, 1.0f};
+                const uint64_t gen0 = ui_structure_generation();
+                check_invalidates("player::instantiate(pos, rot, parent) under canvas invalidates canvas cache", [&] {
+                    clone_pr = dynamic_cast<GameObject*>(
+                        player::instantiate(prefab_go, holder_rt, false, &inst_pos, &inst_rot));
+                });
+                expect(clone_pr != nullptr && ui_structure_generation() > gen0,
+                       "instantiate(pos, rot, parent) under observed UI parent bumps ui_structure_generation");
+
+                GameObject* clone_plain = nullptr;
+                const uint64_t gen1 = ui_structure_generation();
+                check_invalidates("player::instantiate(parent) under canvas invalidates canvas cache", [&] {
+                    clone_plain = dynamic_cast<GameObject*>(player::instantiate(prefab_go, holder_rt, false));
+                });
+                expect(clone_plain != nullptr && ui_structure_generation() > gen1,
+                       "instantiate(parent) under observed UI parent bumps ui_structure_generation");
+
+                retire_object(clone_pr);
+                retire_object(clone_plain);
+                retire_object(prefab_go);
+                retire_object(holder_go);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                flush_graveyard();
+            }
+
+            // Standalone SingleSubmesh in-place patching: mutating an isolated SingleSubmesh's
+            // mesh, color, or leaf RectTransform keeps the sibling MergedBatch promoted in geometry_pool.
+            auto* single_mat = new Material();
+            single_mat->shader = ui_shader;
+            auto [s_go, s_cr] = make_elem({60, 0}, true);
+            s_cr->ensure_data().materials[0] = single_mat;
+            s_cr->has_rect_clipping = true;
+            s_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+            draw_canvas_tree(canvas, false, ~0u);  // build (1 merged + 1 standalone single)
+            draw_canvas_tree(canvas, false, ~0u);  // promote both merged batch & single_cr GpuCache
+            const size_t spans_with_both = geometry::stats(gfx::BufferKind::Vertex).spans;
+            expect_eq(spans_with_both, cv0 + 2, "merged batch + standalone SingleSubmesh promote 2 VB spans");
+            // 1. Standalone SetMesh: drops only s_cr's VB span, keeps merged batch VB span promoted!
+            s_cr->set_mesh(ui_mesh);
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone SingleSubmesh SetMesh keeps sibling MergedBatch promoted");
+            draw_canvas_tree(canvas, false, ~0u);  // re-promotes s_cr
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                      "standalone SingleSubmesh re-promotes after SetMesh");
+            // 2. Standalone color change (non-culled): keeps merged batch promoted.
+            s_cr->color = {0.5f, 0.5f, 1.0f, 1.0f};
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone SingleSubmesh color change keeps sibling MergedBatch promoted");
+            // 3. Standalone leaf RectTransform move: keeps merged batch promoted.
+            static_cast<RectTransform*>(s_go->transform())->anchored_position.x += 10.0f;
+            draw_canvas_tree(canvas, false, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                      "standalone leaf RectTransform move keeps sibling MergedBatch promoted");
+            draw_canvas_tree(canvas, false, ~0u);  // re-promotes s_cr
+
+            // 3b. Standalone SetMesh with non-Float32 (Float16) or truncated position channel must NOT use
+            // in-place patching (which would read past the channel buffer as Float32): must invalidate and skip.
+            {
+                auto* f16_mesh = new Mesh();
+                const uint16_t f16_verts[12] = {0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0};  // 24 bytes (Float16x3 * 4)
+                f16_mesh->set_channel(0, gfx::AttribFormat::Float16, 3,
+                                      reinterpret_cast<const uint8_t*>(f16_verts), 4);
+                f16_mesh->set_submesh_count(1);
+                f16_mesh->set_indices(0, 0, inds, 6, false, 0);
+
+                s_cr->set_mesh(f16_mesh);
+                const int w_f16 = dev.write_buffer_calls;
+                const int dc_f16 = dev.draw_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect(dev.write_buffer_calls > w_f16,
+                       "standalone SetMesh with Float16 positions invalidates cache instead of in-place patch");
+                expect_eq(dev.draw_calls, dc_f16 + 1,
+                          "standalone Float16 position mesh is skipped cleanly on walk (only sibling batch draws)");
+
+                // Restore valid mesh and re-promote, then test truncated Float32 position channel.
+                s_cr->set_mesh(ui_mesh);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "restoring valid standalone mesh re-promotes both spans");
+
+                s_cr->ensure_data().mesh_data.channels[0].data.resize(12);  // < 4 * 12 bytes
+                s_cr->ensure_data().mesh_version++;
+                const int dc_trunc = dev.draw_calls;
+                draw_canvas_tree(canvas, false, ~0u);
+                expect_eq(dev.draw_calls, dc_trunc + 1,
+                          "standalone truncated Float32 position channel invalidates and skips cleanly");
+
+                s_cr->set_mesh(ui_mesh);
+                draw_canvas_tree(canvas, false, ~0u);
+                draw_canvas_tree(canvas, false, ~0u);
+                retire_object(f16_mesh);
+                flush_graveyard();
+            }
+
+            // 4. CachedDrawBinding global property dependency tracking: unrelated global writes stay cached,
+            // while a read global property (unity_GUIZTestMode) invalidates the binding.
+            {
+                const int32_t ztest_prop = property_id("unity_GUIZTestMode");
+                const int32_t other_prop = property_id("_UnrelatedGlobalPropTest");
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = ztest_prop;
+                global_properties().set_float(ztest_prop, 8.0f);
+                CachedDrawBinding binding;
+                gfx::DrawCall dc{};
+                dc.index_count = 6;
+                PropertySheet ov;
+                submit_draw_call_cached(binding, ui_mat, &ov, nullptr, Matrix4::identity(), false, dc);
+                expect(cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "CachedDrawBinding is ready after initial populate");
+                global_properties().set_float(other_prop, 42.0f);
+                expect(cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "unrelated global_properties() write keeps CachedDrawBinding ready");
+                global_properties().set_float(ztest_prop, 4.0f);
+                expect(!cached_draw_binding_ready(binding, ui_mat, nullptr, false),
+                       "modifying a shader-read global property invalidates CachedDrawBinding");
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = -1;
+            }
+            retire_object(s_cr);
+            retire_object(s_go);
+            retire_object(single_mat);
+
+            // Retiring Canvas releases all geometry_pool spans cleanly.
+            retire_object(canvas);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
+                      "Canvas::on_retire releases merged batch VB span");
+            expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0,
+                      "Canvas::on_retire releases merged batch IB span");
+
+            retire_object(cr1);
+            retire_object(cr2);
+            retire_object(cr3);
+            retire_object(e1_go);
+            retire_object(e2_go);
+            retire_object(e3_go);
+            retire_object(group_go);
+            retire_object(canvas_go);
+            retire_object(ui_mesh);
+            retire_object(ui_mat);
+            retire_object(ui_shader);
+            flush_graveyard();
+        }
+
+        // 10. Transient upload failure during CanvasDrawCache build (build_incomplete) and Mask push/pop replay.
+        {
+            auto* ui_shader = new Shader();
+            ui_shader->data = std::make_shared<ShaderData>();
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            {
+                CBLayout cb0;
+                cb0.name = "UnityPerDraw";
+                cb0.slot = 0;
+                cb0.size = 64;
+                CBParam o2w;
+                o2w.prop = property_id("unity_ObjectToWorld");
+                o2w.name = "unity_ObjectToWorld";
+                o2w.offset = 0;
+                o2w.type = 0;
+                o2w.rows = 4;
+                o2w.columns = 4;
+                o2w.matrix = true;
+                o2w.row_major = false;
+                cb0.params.push_back(std::move(o2w));
+                vs.cbs.push_back(std::move(cb0));
+            }
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            {
+                TexBinding main_tb;
+                main_tb.prop = property_id("_MainTex");
+                main_tb.name = "_MainTex";
+                main_tb.slot = 0;
+                main_tb.sampler_slot = -1;
+                main_tb.dim = 2;
+                ps.textures.push_back(std::move(main_tb));
+
+                TexBinding global_tb;
+                global_tb.prop = property_id("_GlobalTestTex");
+                global_tb.name = "_GlobalTestTex";
+                global_tb.slot = 1;
+                global_tb.sampler_slot = -1;
+                global_tb.dim = 2;
+                ps.textures.push_back(std::move(global_tb));
+            }
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            ui_shader->data->subshaders.push_back(std::move(sub));
+
+            auto* mat1 = new Material();
+            mat1->shader = ui_shader;
+            auto* mat2 = new Material();
+            mat2->shader = ui_shader;
+            auto* mask_pop_mat = new Material();
+            mask_pop_mat->shader = ui_shader;
+
+            auto* tri_mesh = new Mesh();
+            const Vector3 verts[4] = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+            const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+            tri_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            tri_mesh->set_submesh_count(1);
+            tri_mesh->set_indices(0, 0, inds, 6, false, 0);
+
+            auto* raw_mesh = new Mesh();
+            const uint32_t line_inds[2] = {0, 1};
+            raw_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            raw_mesh->set_submesh_count(1);
+            raw_mesh->set_indices(0, 3, line_inds, 2, false, 0);  // topology=Lines -> RawTransient path
+
+            auto* multi_mesh = new Mesh();
+            multi_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            multi_mesh->set_submesh_count(2);
+            multi_mesh->set_indices(0, 0, inds, 6, false, 0);
+            multi_mesh->set_indices(1, 0, inds, 6, false, 0);
+
+            auto make_canvas = []() {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->size_delta = {100, 100};
+                auto* c = new Canvas();
+                go->add_component(c);
+                c->render_mode = 0;
+                return std::tuple<GameObject*, RectTransform*, Canvas*>{go, rt, c};
+            };
+            auto add_cr = [](RectTransform* parent, Material* mat, Mesh* mesh) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->set_parent(parent, false);
+                auto* cr = new CanvasRenderer();
+                go->add_component(cr);
+                cr->ensure_data().materials.push_back(mat);
+                cr->set_mesh(mesh);
+                return std::tuple<GameObject*, RectTransform*, CanvasRenderer*>{go, rt, cr};
+            };
+
+            const size_t cv0 = geometry::stats(gfx::BufferKind::Vertex).spans;
+
+            // 10a. Partial upload failure during build (MergedBatch succeeds, trailing SingleSubmesh fails):
+            // cache must NOT be marked valid; next frame must rebuild and draw all draws.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [b1_go, b1_rt, b1_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [b2_go, b2_rt, b2_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [s1_go, s1_rt, s1_cr] = add_cr(c_rt, mat2, tri_mesh);
+                (void)b1_rt; (void)b1_cr; (void)b2_rt; (void)b2_cr; (void)s1_rt; (void)s1_cr;
+
+                // Write 1 & 2 = MergedBatch VB+IB (succeed), Write 3 = SingleSubmesh VB (fails).
+                dev.fail_write_buffer_at = 3;
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 1, "failed upload during build drops only that frame's draw");
+
+                // Next frame: incomplete cache was cleared, so it rebuilds and submits both draws.
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1 + 2, "next frame after build upload failure rebuilds and draws all");
+
+                // Frame 3 promotes both, Frame 4 replays with 0 writes and still submits both draws.
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "rebuilt canvas promotes both VB spans on following unchanged frame");
+                const int w_hit = dev.write_buffer_calls;
+                const int dc_hit = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.write_buffer_calls, w_hit, "recovered canvas replays with 0 writes");
+                expect_eq(dev.draw_calls, dc_hit + 2, "recovered canvas replays all draws");
+
+                retire_object(s1_cr);
+                retire_object(b2_cr);
+                retire_object(b1_cr);
+                retire_object(canvas);
+                retire_object(s1_go);
+                retire_object(b2_go);
+                retire_object(b1_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10b. Repeated transient upload failures on MergedBatch do NOT count toward miss_streak cooldown,
+            // including when the upload failure occurs on the 3rd miss right after 2 real invalidations.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [b1_go, b1_rt, b1_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [b2_go, b2_rt, b2_cr] = add_cr(c_rt, mat1, tri_mesh);
+                (void)b2_rt;
+
+                for (int f = 0; f < 4; ++f) {
+                    dev.fail_write_buffer_at = 1;
+                    const int dc = dev.draw_calls;
+                    draw_canvas_tree(canvas, true, ~0u);
+                    expect_eq(dev.draw_calls, dc, "failed MergedBatch VB upload submits 0 draws");
+                }
+                // Next clean frame must build immediately (no miss_streak cooldown), and frame after promotes!
+                const int dc_ok = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc_ok + 1, "first clean frame after upload failures builds and draws");
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "build_incomplete failures did not trigger miss_streak cooldown (promotes immediately)");
+
+                // 3rd-miss edge case: 2 real invalidations (miss_streak = 2), then a 3rd invalidation whose
+                // transient upload fails must NOT enter cooldown.
+                b1_rt->anchored_position.x += 1.0f;
+                draw_canvas_tree(canvas, true, ~0u);  // miss 1 -> miss_streak = 1, valid = true
+                b1_rt->anchored_position.x += 1.0f;
+                draw_canvas_tree(canvas, true, ~0u);  // miss 2 -> miss_streak = 2, valid = true
+                b1_rt->anchored_position.x += 1.0f;
+                dev.fail_write_buffer_at = 1;
+                const int dc_fail3 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);  // 3rd miss with upload failure -> must NOT enter cooldown
+                expect_eq(dev.draw_calls, dc_fail3, "3rd miss with failed upload submits 0 draws");
+
+                // Static from here: next frame must build immediately, and the frame after must promote!
+                const int dc_rec = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc_rec + 1, "frame after failed 3rd miss builds cleanly");
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                          "upload failure on 3rd miss did not enter cooldown (promotes on next unchanged frame)");
+
+                retire_object(b2_cr);
+                retire_object(b1_cr);
+                retire_object(canvas);
+                retire_object(b2_go);
+                retire_object(b1_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10c. Multi-submesh RawTransient index upload failure during build marks cache incomplete.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, multi_mesh);
+                (void)m_rt;
+                m_cr->ensure_data().materials.push_back(mat2);
+
+                // Write 1 = shared VB, Write 2 = submesh 0 IB (fails), Write 3 = submesh 1 IB (succeeds).
+                dev.fail_write_buffer_at = 2;
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 1, "multi-submesh index upload failure drops only failing submesh");
+
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1 + 2, "multi-submesh rebuilds next frame and draws both submeshes");
+
+                retire_object(m_cr);
+                retire_object(canvas);
+                retire_object(m_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10d. Mask push upload failure during build (leaves cache incomplete so next frame draws push+child+pop)
+            // and during replay on SingleSubmesh fallback (must skip pop when push fails).
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, tri_mesh);
+                m_cr->has_pop_instruction = true;
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+                auto [ch_go, ch_rt, ch_cr] = add_cr(m_rt, mat2, tri_mesh);
+                (void)ch_rt;
+
+                // Build-time Mask push failure: push fails -> child draws -> pop skipped; cache cleared.
+                dev.fail_write_buffer_at = 1;
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 1,
+                          "Mask push upload failure during build skips pop and draws only child");
+
+                // Next frame: rebuilds cleanly; fail write #1 (m_cr's geometry_pool IB alloc on same_state) so push
+                // falls back to transient upload and succeeds, leaving m_cr unpromoted to exercise replay fallback.
+                dev.fail_write_buffer_at = 1;
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1 + 3,
+                          "next frame after Mask push build failure rebuilds and draws push + child + pop");
+
+                // Replay-time SingleSubmesh Mask push failure: push fails -> child draws -> pop MUST be skipped!
+                dev.fail_write_buffer_at = 1;
+                const int dc2 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc2 + 1,
+                          "replay_canvas_cache skips Mask pop when SingleSubmesh push upload fails");
+
+                // Next replay frame succeeds normally (push + child + pop = 3 draws).
+                const int dc3 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc3 + 3, "subsequent replay draws full Mask push + child + pop");
+
+                retire_object(ch_cr);
+                retire_object(m_cr);
+                retire_object(canvas);
+                retire_object(ch_go);
+                retire_object(m_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10e2. Multi-submesh Mask replay uploads the shared vertex buffer ONCE per pass and skips the whole
+            // pass (plus pop) if that upload fails, matching the uncached walk (0 draws instead of 3).
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, multi_mesh);
+                (void)m_rt;
+                m_cr->ensure_data().materials.push_back(mat2);
+                m_cr->has_pop_instruction = true;
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+
+                // Frame 1: clean build (2 push submeshes + 2 pop submeshes = 4 draws).
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 4,
+                          "multi-submesh Mask initial build draws 2 push + 2 pop submeshes");
+
+                // Frame 2 (replay): fail write #1 (shared push VB) -> skips BOTH push submeshes AND BOTH pop submeshes!
+                dev.fail_write_buffer_at = 1;
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1,
+                          "multi-submesh Mask replay draws 0 when shared push VB upload fails (matches uncached walk)");
+
+                // Frame 3 (replay): clean replay uploads shared VB once per pass (2 VBs + 4 IBs = 6 writes, 4 draws).
+                const int w2 = dev.write_buffer_calls;
+                const int dc2 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc2 + 4, "multi-submesh Mask replay recovers all 4 draws");
+                expect_eq(dev.write_buffer_calls, w2 + 6,
+                          "multi-submesh Mask replay uploads shared VB once per pass (2 VBs + 4 IBs = 6 writes)");
+
+                // Frame 4 (replay): fail write #4 (shared pop VB after 1 push VB + 2 push IBs) -> skips BOTH pop draws.
+                dev.fail_write_buffer_at = 4;
+                const int dc3 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc3 + 2,
+                          "multi-submesh Mask replay skips entire pop pass when shared pop VB upload fails");
+
+                retire_object(m_cr);
+                retire_object(canvas);
+                retire_object(m_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10e. Replay-time RawTransient Mask push failure (ui.cpp:1353 path): must skip Mask pop.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, raw_mesh);
+                m_cr->has_pop_instruction = true;
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+                auto [ch_go, ch_rt, ch_cr] = add_cr(m_rt, mat2, tri_mesh);
+                (void)ch_rt;
+
+                // Frame 1: clean build (push + child + pop = 3 draws).
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 3, "RawTransient Mask initial build draws push + child + pop");
+
+                // Frame 2 (replay): fail write #1 (Mask push RawTransient VB upload) -> pop must be skipped!
+                dev.fail_write_buffer_at = 1;
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1 + 1,
+                          "replay_canvas_cache skips Mask pop when RawTransient push upload fails");
+
+                // Frame 3 (replay): succeeds cleanly -> push + child + pop = 3 draws.
+                const int dc2 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc2 + 3, "RawTransient Mask replay recovers on next frame");
+
+                retire_object(ch_cr);
+                retire_object(m_cr);
+                retire_object(canvas);
+                retire_object(ch_go);
+                retire_object(m_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10e2. Multi-submesh Mask replay uploads the shared vertex buffer ONCE per pass and skips the whole
+            // pass (plus pop) if that upload fails, matching the uncached walk (0 draws instead of 3).
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, multi_mesh);
+                (void)m_rt;
+                m_cr->ensure_data().materials.push_back(mat2);
+                m_cr->has_pop_instruction = true;
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+                m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
+
+                // Frame 1: clean build (2 push submeshes + 2 pop submeshes = 4 draws).
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0 + 4,
+                          "multi-submesh Mask initial build draws 2 push + 2 pop submeshes");
+
+                // Frame 2 (replay): fail write #1 (shared push VB) -> skips BOTH push submeshes AND BOTH pop submeshes!
+                dev.fail_write_buffer_at = 1;
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1,
+                          "multi-submesh Mask replay draws 0 when shared push VB upload fails (matches uncached walk)");
+
+                // Frame 3 (replay): clean replay uploads shared VB once per pass (2 VBs + 4 IBs = 6 writes, 4 draws).
+                const int w2 = dev.write_buffer_calls;
+                const int dc2 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc2 + 4, "multi-submesh Mask replay recovers all 4 draws");
+                expect_eq(dev.write_buffer_calls, w2 + 6,
+                          "multi-submesh Mask replay uploads shared VB once per pass (2 VBs + 4 IBs = 6 writes)");
+
+                // Frame 4 (replay): fail write #4 (shared pop VB after 1 push VB + 2 push IBs) -> skips BOTH pop draws.
+                dev.fail_write_buffer_at = 4;
+                const int dc3 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc3 + 2,
+                          "multi-submesh Mask replay skips entire pop pass when shared pop VB upload fails");
+
+                retire_object(m_cr);
+                retire_object(canvas);
+                retire_object(m_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 10f. create_buffer failure during transient ring overflow also marks build_incomplete.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [b1_go, b1_rt, b1_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [b2_go, b2_rt, b2_cr] = add_cr(c_rt, mat1, tri_mesh);
+                (void)b1_rt; (void)b2_rt;
+
+                // Fill the 4 MiB vertex ring to within 64 bytes while fences are incomplete so the next
+                // 224-byte MergedBatch upload must allocate a new ring via create_buffer().
+                dev.fences_complete = false;
+                std::vector<uint8_t> fill(size_t(3) << 20, 0x5Au);
+                gfx::Buffer* tmp_buf = nullptr;
+                uint32_t tmp_off = 0;
+                expect(upload_transient_bytes(gfx::BufferKind::Vertex, fill.data(), fill.size(), tmp_buf, tmp_off),
+                       "ring fill chunk succeeds");
+                const size_t used = size_t(tmp_off) + fill.size();
+                constexpr size_t kRingCap = size_t(4) << 20;
+                if (used + 64 < kRingCap) {
+                    const size_t pad = (kRingCap - used - 64) & ~size_t(15);
+                    if (pad > 0) {
+                        std::vector<uint8_t> tail(pad, 0x5Au);
+                        expect(upload_transient_bytes(gfx::BufferKind::Vertex, tail.data(), tail.size(), tmp_buf,
+                                                      tmp_off),
+                               "ring tail fill leaves < 80 bytes free");
+                    }
+                }
+
+                dev.fail_create_buffer_at = 1;
+                const int dc0 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc0, "create_buffer failure during build drops draw");
+
+                dev.fences_complete = true;
+                const int dc1 = dev.draw_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, dc1 + 1,
+                          "next frame after create_buffer build failure rebuilds and draws");
+
+                retire_object(b2_cr);
+                retire_object(b1_cr);
+                retire_object(canvas);
+                retire_object(b2_go);
+                retire_object(b1_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            retire_object(multi_mesh);
+            retire_object(raw_mesh);
+            retire_object(tri_mesh);
+            retire_object(mask_pop_mat);
+            retire_object(mat2);
+            retire_object(mat1);
             retire_object(ui_shader);
             flush_graveyard();
         }

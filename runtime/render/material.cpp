@@ -13,10 +13,15 @@
 namespace radical::render {
 
 static void detach_shader(Shader* s) {
+    bool detached = false;
     for (Object* o : objects_of_class_raw(ClassID::Material)) {
         auto* m = static_cast<Material*>(o);
-        if (m->shader == s) m->shader = nullptr;
+        if (m->shader == s) {
+            m->shader = nullptr;
+            detached = true;
+        }
     }
+    if (detached) notify_ui_structure_changed();
 }
 
 void Shader::on_retire() { detach_shader(this); }

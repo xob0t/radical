@@ -3347,6 +3347,332 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
     return true;
 }
 
+namespace {
+
+bool prop_value_equal(const PropValue& a, const PropValue& b) {
+    if (a.type() != b.type()) return false;
+    switch (a.type()) {
+        case PropValue::Type::Float:
+        case PropValue::Type::Int:
+        case PropValue::Type::Vector: {
+            float va[4], vb[4];
+            a.copy_vec4(va);
+            b.copy_vec4(vb);
+            return std::memcmp(va, vb, sizeof(va)) == 0;
+        }
+        case PropValue::Type::Texture: {
+            if (a.texture() != b.texture()) return false;
+            float sa[4], sb[4];
+            a.copy_st(sa);
+            b.copy_st(sb);
+            return std::memcmp(sa, sb, sizeof(sa)) == 0;
+        }
+        case PropValue::Type::Matrix: {
+            float ma[16], mb[16];
+            a.copy_matrix(ma);
+            b.copy_matrix(mb);
+            return std::memcmp(ma, mb, sizeof(ma)) == 0;
+        }
+        case PropValue::Type::Array: {
+            const size_t n = a.array_size();
+            if (n != b.array_size()) return false;
+            if (n == 0) return true;
+            return std::memcmp(a.array_data(), b.array_data(), n * sizeof(float)) == 0;
+        }
+    }
+    return false;
+}
+
+void record_global_dep(CachedDrawBinding& b, int32_t prop_id, const Props& props) {
+    if (prop_id < 0) return;
+    // If override_props or material->props supplies this property, global_properties() is shadowed.
+    if (props.mpb && props.mpb->find(prop_id)) return;
+    if (props.material && props.material->find(prop_id)) return;
+    for (const auto& existing : b.global_deps) {
+        if (existing.prop == prop_id) return;
+    }
+    CachedDrawBinding::GlobalDep dep;
+    dep.prop = prop_id;
+    if (const PropValue* gv = global_properties().find(prop_id)) {
+        dep.present = true;
+        dep.value = *gv;
+    } else {
+        dep.present = false;
+    }
+    b.global_deps.push_back(std::move(dep));
+}
+
+bool global_dep_matches(const CachedDrawBinding::GlobalDep& dep) {
+    const PropValue* gv = global_properties().find(dep.prop);
+    if (!dep.present) return gv == nullptr;
+    return gv != nullptr && prop_value_equal(*gv, dep.value);
+}
+
+void record_pass_state_global_deps(CachedDrawBinding& b, const PassState& s, const Props& props) {
+    auto rec = [&](const StateValue& sv) {
+        if (sv.prop >= 0) record_global_dep(b, sv.prop, props);
+    };
+    rec(s.src);
+    rec(s.dst);
+    rec(s.src_alpha);
+    rec(s.dst_alpha);
+    rec(s.op);
+    rec(s.op_alpha);
+    rec(s.col_mask);
+    rec(s.ztest);
+    rec(s.zwrite);
+    rec(s.cull);
+    rec(s.zclip);
+    rec(s.offset_factor);
+    rec(s.offset_units);
+    if (s.has_stencil) {
+        rec(s.stencil_ref);
+        rec(s.stencil_read_mask);
+        rec(s.stencil_write_mask);
+        auto rec_face = [&](const StencilOpState& face, const StencilOpState& base) {
+            rec(stencil_face_value(face.comp, base.comp, 8.0f));
+            rec(stencil_face_value(face.pass, base.pass, 0.0f));
+            rec(stencil_face_value(face.fail, base.fail, 0.0f));
+            rec(stencil_face_value(face.zfail, base.zfail, 0.0f));
+        };
+        rec_face(s.stencil_op_front, s.stencil_op);
+        rec_face(s.stencil_op_back, s.stencil_op);
+    }
+}
+
+}  // namespace
+
+bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* material,
+                               const std::vector<std::string>* extra_keywords, bool camera_pass_only) {
+    if (!b.valid || g_stencil_override != nullptr) return false;
+    gfx::Device* dev = device();
+    if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data)
+        return false;
+    const size_t extra_n = extra_keywords ? extra_keywords->size() : 0;
+    if (extra_n > 1) return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    if (b.dev != dev || b.mat != material || b.shader_id != material->shader->instance_id || b.sd != &sd ||
+        b.sub != sub || b.global_kw_gen != global_keywords_generation() || b.mat_kw_ver != material->keywords_version ||
+        b.mat_kw_count != material->keywords.size() || b.camera_pass_only != camera_pass_only ||
+        b.has_extra_kw != (extra_n == 1) || (extra_n == 1 && b.extra_kw != (*extra_keywords)[0]) ||
+        b.mat_props_ver != material->props.version() || b.into_texture != g_target_is_texture ||
+        b.reserved_stencil != g_reserved_stencil_bits) {
+        return false;
+    }
+    const uint64_t gp_ver = global_properties().version();
+    if (b.global_props_ver != gp_ver) {
+        for (const auto& gd : b.global_deps) {
+            if (!global_dep_matches(gd)) return false;
+        }
+        b.global_props_ver = gp_ver;
+    }
+    for (const auto& ts : b.textures) {
+        if (ts.tex && ts.tex->is_destroyed()) return false;
+    }
+    for (const auto& td : b.texel_deps) {
+        if (td.tex && td.tex->is_destroyed()) return false;
+        int iw = 4, ih = 4;
+        if (td.tex) td.tex->sampled_size(iw, ih);
+        if (iw != td.width || ih != td.height) return false;
+    }
+    return true;
+}
+
+bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const PropertySheet* override_props,
+                             const std::vector<std::string>* extra_keywords, const Matrix4& world,
+                             bool camera_pass_only, const gfx::DrawCall& call) {
+    gfx::Device* dev = device();
+    if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || call.index_count == 0)
+        return false;
+
+    const bool ready = cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
+    if (ready) {
+        bool need_env_update = b.always_update_env;
+        if (!need_env_update && !b.env_params.empty()) {
+            if (b.target_w != g_target_w || b.target_h != g_target_h ||
+                std::memcmp(b.world.m, world.m, sizeof(world.m)) != 0 ||
+                std::memcmp(b.view.m, g_gl.view.m, sizeof(g_gl.view.m)) != 0 ||
+                std::memcmp(b.proj.m, g_gl.proj.m, sizeof(g_gl.proj.m)) != 0) {
+                need_env_update = true;
+            } else if (b.reads_camera_params) {
+                const Camera* cam = g_current;
+                const float cn = cam ? cam->near_clip : 0.3f;
+                const float cf = cam ? cam->far_clip : 1000.0f;
+                const float co = cam ? cam->orthographic_size : 1.0f;
+                const bool cor = cam ? cam->orthographic : false;
+                if (b.camera != cam || b.cam_near != cn || b.cam_far != cf || b.cam_ortho_size != co ||
+                    b.cam_ortho != cor) {
+                    need_env_update = true;
+                }
+            }
+        }
+        if (need_env_update && !b.env_params.empty()) {
+            DrawEnv env = make_env(world);
+            for (const auto& ep : b.env_params) {
+                auto& cb = b.cbs[ep.cb_index];
+                const CBParam& cp = *ep.param;
+                if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
+                float v[16] = {};
+                if (builtin_value(cp.prop, env, v)) {
+                    pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                }
+            }
+            b.world = world;
+            b.view = g_gl.view;
+            b.proj = g_gl.proj;
+            b.target_w = g_target_w;
+            b.target_h = g_target_h;
+            b.camera = g_current;
+            b.cam_near = g_current ? g_current->near_clip : 0.3f;
+            b.cam_far = g_current ? g_current->far_clip : 1000.0f;
+            b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
+            b.cam_ortho = g_current ? g_current->orthographic : false;
+        }
+
+        for (const auto& cb : b.cbs) dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
+        for (const auto& ts : b.textures) {
+            gfx::Texture* g = ts.tex ? ts.tex->gpu() : nullptr;
+            if (!g) g = ts.default_gpu;
+            dev->set_texture(ts.stage, ts.slot, g);
+            if (ts.sampler_slot >= 0) dev->set_sampler(ts.stage, ts.sampler_slot, ts.tex ? ts.tex->sampler() : gfx::Sampler());
+        }
+        for (const auto& is : b.inline_samplers) dev->set_sampler(is.stage, is.slot, is.sampler);
+
+        gfx::DrawCall geometry = call;
+        geometry.vs = b.vs;
+        geometry.ps = b.ps;
+        geometry.state = b.state;
+        dev->draw(geometry);
+        return true;
+    }
+
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const Material::PassCache* pc =
+        resolve_material_pass_cache(material, sd, sub, extra_keywords, camera_pass_only, false);
+    if (!pc || !pc->valid_single_pass || g_stencil_override != nullptr) {
+        b.clear();
+        return submit_draw_call(material, override_props, extra_keywords, world, camera_pass_only, call);
+    }
+    if (!pc->programs.vs || !pc->programs.ps) return true;
+
+    b.clear();
+    const Props props{override_props, &material->props, &sd, nullptr};
+    const DrawEnv env = make_env(world);
+    const Builtins& bi = builtins();
+
+    auto build_stage = [&](gfx::Stage stage, const ProgramVariant& v) {
+        for (const CBLayout& cb : v.cbs) {
+            if (cb.slot < 0 || cb.size <= 0) continue;
+            const uint32_t cb_idx = uint32_t(b.cbs.size());
+            CachedDrawBinding::CB out;
+            out.stage = stage;
+            out.slot = cb.slot;
+            out.bytes.assign(size_t(cb.size), 0);
+            for (const CBParam& cp : cb.params) {
+                write_param(cp, env, props, out.bytes.data(), out.bytes.size());
+                const uint8_t kind = bi.kind_of(cp.prop);
+                if (kind != Builtins::None && kind != Builtins::WorldTransformParams &&
+                    kind != Builtins::ColorSpaceDouble) {
+                    b.env_params.push_back({cb_idx, &cp});
+                    if (kind == Builtins::Time || kind == Builtins::SinTime || kind == Builtins::CosTime ||
+                        kind == Builtins::DeltaTime || kind == Builtins::CameraPos) {
+                        b.always_update_env = true;
+                    } else if (kind == Builtins::ProjectionParams || kind == Builtins::ZBufferParams ||
+                               kind == Builtins::OrthoParams) {
+                        b.reads_camera_params = true;
+                    }
+                } else if (kind == Builtins::None) {
+                    record_global_dep(b, cp.prop, props);
+                    const Derived& d = derived(cp.prop);
+                    if (d.kind != Derived::None) {
+                        record_global_dep(b, d.base, props);
+                        if (d.kind == Derived::TexelSize) {
+                            const PropValue* base = lookup(d.base, props);
+                            Texture* bt = base ? base->texture() : nullptr;
+                            Texture* t = (bt && !bt->is_destroyed()) ? bt : nullptr;
+                            int iw = 4, ih = 4;
+                            if (t) t->sampled_size(iw, ih);
+                            b.texel_deps.push_back({t, iw, ih});
+                        }
+                    }
+                }
+            }
+            dev->set_constants(stage, out.slot, out.bytes.data(), out.bytes.size());
+            b.cbs.push_back(std::move(out));
+        }
+        for (const TexBinding& tb : v.textures) {
+            record_global_dep(b, tb.prop, props);
+            Texture* t = texture_of(tb.prop, props);
+            gfx::Texture* def_gpu = default_for(props.shader, tb.prop);
+            gfx::Texture* g = t ? t->gpu() : nullptr;
+            if (!g) g = def_gpu;
+            dev->set_texture(stage, tb.slot, g);
+            if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, t ? t->sampler() : gfx::Sampler());
+            b.textures.push_back({stage, tb.slot, tb.sampler_slot, t, def_gpu});
+        }
+        for (const InlineSampler& is : v.samplers) {
+            gfx::Sampler s;
+            uint32_t filt = is.flags & 3;
+            s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
+            s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
+            s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
+            dev->set_sampler(stage, is.slot, s);
+            b.inline_samplers.push_back({stage, is.slot, s});
+        }
+    };
+
+    build_stage(gfx::Stage::Vertex, *pc->vs);
+    build_stage(gfx::Stage::Fragment, *pc->ps);
+
+    const ShaderPass& pass = sub->passes[size_t(pc->single_pass_index)];
+    record_pass_state_global_deps(b, pass.state, props);
+    b.vs = pc->programs.vs;
+    b.ps = pc->programs.ps;
+    b.state = resolve_state(pass.state, props, env.into_texture);
+    apply_engine_stencil(b.state, g_stencil_override, g_reserved_stencil_bits);
+
+    b.dev = dev;
+    b.mat = material;
+    b.shader_id = material->shader->instance_id;
+    b.sd = &sd;
+    b.sub = sub;
+    b.global_kw_gen = global_keywords_generation();
+    b.mat_kw_ver = material->keywords_version;
+    b.mat_kw_count = material->keywords.size();
+    const size_t extra_n = extra_keywords ? extra_keywords->size() : 0;
+    b.has_extra_kw = (extra_n == 1);
+    b.extra_kw = (extra_n == 1) ? (*extra_keywords)[0] : std::string();
+    b.camera_pass_only = camera_pass_only;
+    b.mat_props_ver = material->props.version();
+    b.global_props_ver = global_properties().version();
+    b.into_texture = g_target_is_texture;
+    b.reserved_stencil = g_reserved_stencil_bits;
+    b.world = world;
+    b.view = g_gl.view;
+    b.proj = g_gl.proj;
+    b.target_w = g_target_w;
+    b.target_h = g_target_h;
+    b.camera = g_current;
+    b.cam_near = g_current ? g_current->near_clip : 0.3f;
+    b.cam_far = g_current ? g_current->far_clip : 1000.0f;
+    b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
+    b.cam_ortho = g_current ? g_current->orthographic : false;
+    b.valid = true;
+
+    gfx::DrawCall geometry = call;
+    geometry.vs = b.vs;
+    geometry.ps = b.ps;
+    geometry.state = b.state;
+    dev->draw(geometry);
+    return true;
+}
+
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords) {
     if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||

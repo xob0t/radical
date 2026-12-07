@@ -12,6 +12,8 @@
 
 namespace radical::render {
 
+struct CanvasDrawCache;
+
 class Canvas final : public Behaviour {
 public:
     Canvas();
@@ -43,6 +45,9 @@ public:
     // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
     float last_driven_w = -1.0f;
     float last_driven_h = -1.0f;
+
+    // Lazily allocated cache of built UI batches & GPU buffers for unchanged canvas subtrees.
+    mutable std::unique_ptr<CanvasDrawCache> draw_cache;
 
     Camera* live_world_camera() const;
     Canvas* root_canvas() const;

@@ -926,6 +926,8 @@ size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquir
 
 namespace {
 
+std::atomic<uint64_t> g_ui_structure_gen{1};
+
 bool is_transform_component(const Component* c) {
     return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform);
 }
@@ -964,10 +966,17 @@ void notify_persistent_asset_changed(Object* o) {
     }
 }
 
+uint64_t ui_structure_generation() { return g_ui_structure_gen.load(std::memory_order_acquire); }
+
+void notify_ui_structure_changed() { g_ui_structure_gen.fetch_add(1, std::memory_order_release); }
+
 void GameObject::apply_active_in_hierarchy(bool v) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
-    if (changed && activity_observer_mask_ != 0) notify_activity_changed(this);
+    if (changed && activity_observer_mask_ != 0) {
+        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed();
+        notify_activity_changed(this);
+    }
 }
 
 void GameObject::refresh_active_in_hierarchy(bool force_children) {
@@ -983,7 +992,10 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     }
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
-    if (changed && activity_observer_mask_ != 0) notify_activity_changed(this);
+    if (changed && activity_observer_mask_ != 0) {
+        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed();
+        notify_activity_changed(this);
+    }
     if (!changed && !force_children) return;
     propagate_active_to_children(transform(), v, force_children);
 }
@@ -1000,6 +1012,7 @@ void Component::unlink_component() {
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
+        if (old_go->has_activity_observer(GameObject::kObserverUi)) notify_ui_structure_changed();
         if (is_activity_observed_component(this)) notify_component_attach(this);
         // Transform::unlink_transform() already detached and propagated children before ~Transform() ran.
         if (is_transform_component(this)) old_go->refresh_active_in_hierarchy(false);
@@ -1014,11 +1027,15 @@ Component::~Component() {
 }
 
 void Transform::unlink_transform() {
+    const bool ui_touched =
+        (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
+        (parent && parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi));
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
     }
+    if (ui_touched) notify_ui_structure_changed();
     std::vector<Transform*> detached;
     detached.swap(children);
     for (Transform* child : detached) {
@@ -1045,8 +1062,10 @@ Transform::~Transform() {
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
-    const bool notify_obs = activity_observer_mask_ != 0;
+    const uint8_t prev_mask = activity_observer_mask_;
+    const bool notify_obs = prev_mask != 0;
     activity_observer_mask_ = 0;
+    if (prev_mask & kObserverUi) notify_ui_structure_changed();
     std::vector<Component*> old_comps;
     old_comps.swap(components);
     for (Component* c : old_comps) {
@@ -1158,6 +1177,8 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
     c->game_object = this;
     components.push_back(c);
+    if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
+        notify_ui_structure_changed();
     if (uint8_t obs = activity_observer_bit(c)) {
         activity_observer_mask_ |= obs;
         notify_component_attach(c);
@@ -1290,6 +1311,11 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         world_y = transform_vector({0.0f, 1.0f, 0.0f});
         world_z = transform_vector({0.0f, 0.0f, 1.0f});
     }
+    const bool ui_touched =
+        (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
+        (parent && parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
+        (new_parent && new_parent->game_object &&
+         new_parent->game_object->has_activity_observer(GameObject::kObserverUi));
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
@@ -1307,6 +1333,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
             propagate(propagate, this);
         }
     }
+    if (ui_touched) notify_ui_structure_changed();
     if (world_position_stays) {
         set_position(world_pos);
         set_rotation(world_rot);

@@ -204,6 +204,117 @@ bool submit_transient_draw(const TransientDraw& draw);
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call);
+
+struct CBParam;
+struct ShaderData;
+struct SubShader;
+
+// Cached single-pass shader/CB/texture/state binding for repeated static draws (e.g. CanvasDrawCache).
+// Validated against device, material/shader/keyword/property-sheet versions, target state, and texture
+// dimensions; dynamic builtins (matrices, _Time, camera params) are updated in place when needed.
+// Note: TexSlot/TexelDep store raw Texture* pointers (including textures sourced from global_properties()
+// or Material::props), so callers rely on global cache invalidation when any Texture/Material retires.
+struct CachedDrawBinding {
+    struct CB {
+        gfx::Stage stage = gfx::Stage::Vertex;
+        int slot = -1;
+        std::vector<uint8_t> bytes;
+    };
+    struct EnvParam {
+        uint32_t cb_index = 0;
+        const CBParam* param = nullptr;
+    };
+    struct TexSlot {
+        gfx::Stage stage = gfx::Stage::Fragment;
+        int slot = 0;
+        int sampler_slot = -1;
+        Texture* tex = nullptr;
+        gfx::Texture* default_gpu = nullptr;
+    };
+    struct InlineSmp {
+        gfx::Stage stage = gfx::Stage::Fragment;
+        int slot = 0;
+        gfx::Sampler sampler;
+    };
+    struct TexelDep {
+        Texture* tex = nullptr;
+        int width = 0;
+        int height = 0;
+    };
+    struct GlobalDep {
+        int32_t prop = -1;
+        bool present = false;
+        PropValue value;
+    };
+
+    const gfx::Device* dev = nullptr;
+    const Material* mat = nullptr;
+    int32_t shader_id = 0;
+    const ShaderData* sd = nullptr;
+    const SubShader* sub = nullptr;
+    uint64_t global_kw_gen = 0;
+    uint64_t mat_kw_ver = 0;
+    size_t mat_kw_count = 0;
+    std::string extra_kw;
+    bool has_extra_kw = false;
+    bool camera_pass_only = false;
+    uint64_t mat_props_ver = 0;
+    mutable uint64_t global_props_ver = 0;
+    bool into_texture = false;
+    uint8_t reserved_stencil = 0;
+    bool valid = false;
+
+    bool always_update_env = false;
+    bool reads_camera_params = false;
+    Matrix4 world = Matrix4::identity();
+    Matrix4 view = Matrix4::identity();
+    Matrix4 proj = Matrix4::identity();
+    int target_w = 0;
+    int target_h = 0;
+    const Camera* camera = nullptr;
+    float cam_near = 0.0f;
+    float cam_far = 0.0f;
+    float cam_ortho_size = 0.0f;
+    bool cam_ortho = false;
+
+    gfx::Program* vs = nullptr;
+    gfx::Program* ps = nullptr;
+    gfx::PipelineState state{};
+    std::vector<CB> cbs;
+    std::vector<EnvParam> env_params;
+    std::vector<TexSlot> textures;
+    std::vector<InlineSmp> inline_samplers;
+    std::vector<TexelDep> texel_deps;
+    std::vector<GlobalDep> global_deps;
+
+    void clear() {
+        valid = false;
+        always_update_env = false;
+        reads_camera_params = false;
+        dev = nullptr;
+        mat = nullptr;
+        sd = nullptr;
+        sub = nullptr;
+        vs = nullptr;
+        ps = nullptr;
+        cbs.clear();
+        env_params.clear();
+        textures.clear();
+        inline_samplers.clear();
+        texel_deps.clear();
+        global_deps.clear();
+    }
+};
+
+// Fast check whether `binding`'s material/global/pass/state cache is still valid (meaning the caller
+// can skip building `override_props` and pass nullptr to `submit_draw_call_cached`).
+bool cached_draw_binding_ready(const CachedDrawBinding& binding, const Material* material,
+                               const std::vector<std::string>* extra_keywords, bool camera_pass_only);
+// Submits `call` using `binding` when ready, or populates `binding` (from `override_props`) and submits.
+// Caller must pass non-null `override_props` whenever `cached_draw_binding_ready` returned false.
+bool submit_draw_call_cached(CachedDrawBinding& binding, Material* material, const PropertySheet* override_props,
+                             const std::vector<std::string>* extra_keywords, const Matrix4& world,
+                             bool camera_pass_only, const gfx::DrawCall& call);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);
