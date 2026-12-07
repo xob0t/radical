@@ -239,6 +239,7 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
              mock.patch.object(build, "check_chain", return_value="after"), \
              mock.patch.object(build, "write_record", return_value="rec"), \
              mock.patch.object(build, "_pc_cxx_compiler", return_value=("gcc", "g++", "g++|13")), \
+             mock.patch.object(build, "_compiler_target_machine", return_value="x86_64-linux-gnu"), \
              mock.patch.object(vita, "dn2cpp_digest", return_value="dig"), \
              mock.patch.object(objcache, "from_settings", return_value=None), \
              mock.patch.dict(os.environ, {"RADICAL_DN2CPP_PCH": "0"}, clear=False):
@@ -266,8 +267,54 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
         self.assertNotIn("-lbcrypt", link_cmd)
         self.assertTrue(link_cmd[link_cmd.index("-o") + 1].endswith("GameAssembly.so"))
 
+    def test_linux_dn2cpp_verifies_x86_64_compiler_before_transpile(self):
+        work = self.dir / "work-linux-target"
+        a = type("A", (), {
+            "arch": build.LINUX_ARCH, "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None, "preserve_list": [], "dn2cpp_opt": None,
+        })()
+
+        def fake_dumpmachine(output, rc=0):
+            return subprocess.CompletedProcess(["gcc", "-dumpmachine"], rc, stdout=output, stderr="")
+
+        for valid in ("x86_64-linux-gnu\n", "x86_64-pc-linux-gnu\n", "x86_64-redhat-linux\n", "x86_64-linux-musl\n"):
+            with mock.patch.object(build.subprocess, "run", return_value=fake_dumpmachine(valid)) as run_mock:
+                build._verify_linux_x64_compilers("gcc", "g++")
+            self.assertEqual(run_mock.call_args_list[0].args[0], ["gcc", "-dumpmachine"])
+            self.assertEqual(run_mock.call_args_list[1].args[0], ["g++", "-dumpmachine"])
+
+        bad_cases = [
+            ("aarch64-linux-gnu\n", "aarch64-linux-gnu\n", 0, "CC"),
+            ("i686-linux-gnu\n", "i686-linux-gnu\n", 0, "CC"),
+            ("x86_64-w64-mingw32\n", "x86_64-w64-mingw32\n", 0, "CC"),
+            ("x86_64-linux-gnux32\n", "x86_64-linux-gnux32\n", 0, "CC"),
+            ("", "", 1, "CC"),
+            ("x86_64-linux-gnu\n", "aarch64-linux-gnu\n", 0, "CXX"),
+        ]
+        for cc_out, cxx_out, rc, expect_label in bad_cases:
+            with self.subTest(cc=cc_out.strip(), cxx=cxx_out.strip(), rc=rc):
+                transpile_mock = mock.Mock(side_effect=AssertionError("dn2cpp_transpile must not run"))
+                outs = {"my-cc": cc_out, "my-cxx": cxx_out}
+
+                def fake_subproc(cmd, **kw):
+                    self.assertEqual(cmd[1], "-dumpmachine")
+                    return subprocess.CompletedProcess(cmd, rc, stdout=outs[cmd[0]], stderr="")
+
+                with mock.patch.object(build, "WORK", work), \
+                     mock.patch.object(sys, "platform", "linux"), \
+                     mock.patch.object(build, "_pc_cxx_compiler", return_value=("my-cc", "my-cxx", "id")), \
+                     mock.patch.object(build.subprocess, "run", side_effect=fake_subproc), \
+                     mock.patch.object(build, "dn2cpp_transpile", transpile_mock):
+                    p = build.Paths(a, self.pack)
+                    with self.assertRaises(SystemExit) as e:
+                        build.dn2cpp_build_pc(p, a, after="abc")
+                transpile_mock.assert_not_called()
+                msg = str(e.exception)
+                self.assertIn(expect_label, msg)
+                self.assertIn("x86_64", msg)
+
     def test_managed_cmd_posix_uses_mono(self):
-        with mock.patch.object(os, "name", "posix"), \
+        with mock.patch.object(build, "_is_windows", return_value=False), \
              mock.patch.object(build.shutil, "which", return_value="/usr/bin/mono"), \
              mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RADICAL_MONO", None)

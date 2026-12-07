@@ -10,6 +10,7 @@
 // ABI reference: dotnet/runtime src/native/libs/System.Security.Cryptography.Native/
 // pal_evp_cipher.h and pal_evp_cipher.c.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -244,9 +245,57 @@ void process_block_ecb_or_cbc(AesCtx& c, const uint8_t in[16], uint8_t out[16]) 
     }
 }
 
+void secure_zero(void* ptr, size_t len) {
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) p[i] = 0;
+}
+
+bool ranges_overlap(const uint8_t* a, size_t alen, const uint8_t* b, size_t blen) {
+    if (alen == 0 || blen == 0) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    if (a0 <= b0) return (b0 - a0) < alen;
+    return (a0 - b0) < blen;
+}
+
+struct StagedInput {
+    uint8_t stack[256]{};
+    uint8_t* heap = nullptr;
+    size_t len = 0;
+    bool used_stack = false;
+    const uint8_t* data = nullptr;
+
+    bool init(const uint8_t* in, size_t n, bool copy) {
+        data = in;
+        len = n;
+        if (!copy) return true;
+        if (n <= sizeof(stack)) {
+            std::memcpy(stack, in, n);
+            used_stack = true;
+            data = stack;
+            return true;
+        }
+        heap = static_cast<uint8_t*>(std::malloc(n));
+        if (!heap) return false;
+        std::memcpy(heap, in, n);
+        data = heap;
+        return true;
+    }
+
+    ~StagedInput() {
+        if (used_stack) secure_zero(stack, len);
+        if (heap) {
+            secure_zero(heap, len);
+            std::free(heap);
+        }
+    }
+};
+
 void reset_stream_state(AesCtx& c, const uint8_t* iv) {
-    if (iv) std::memcpy(c.orig_iv, iv, 16);
-    std::memcpy(c.iv, c.orig_iv, 16);
+    if (c.desc->mode != CipherMode::Ecb) {
+        if (iv) std::memcpy(c.orig_iv, iv, 16);
+        std::memcpy(c.iv, c.orig_iv, 16);
+    }
     c.buf_len = 0;
     c.has_hold = false;
 }
@@ -305,15 +354,14 @@ void* CryptoNative_EvpCipherCreate2(const void* type, const uint8_t* key, int32_
 
 void CryptoNative_EvpCipherDestroy(void* ctx) {
     if (!ctx) return;
-    volatile uint8_t* p = static_cast<volatile uint8_t*>(ctx);
-    for (size_t i = 0; i < sizeof(AesCtx); ++i) p[i] = 0;
+    secure_zero(ctx, sizeof(AesCtx));
     std::free(ctx);
 }
 
 int32_t CryptoNative_EvpCipherReset(void* ctx, const uint8_t* pIv, int32_t cIv) {
     auto* c = static_cast<AesCtx*>(ctx);
     if (!c || !c->desc || cIv < 0 || (cIv > 0 && !pIv)) return 0;
-    if (pIv && cIv >= 16) reset_stream_state(*c, pIv);
+    if (c->desc->mode != CipherMode::Ecb && pIv && cIv >= 16) reset_stream_state(*c, pIv);
     else reset_stream_state(*c, nullptr);
     return 1;
 }
@@ -331,12 +379,22 @@ int32_t CryptoNative_EvpCipherUpdate(void* ctx, uint8_t* out, int32_t* outl, con
     if (!c || !c->desc || !c->has_key || !outl || inl < 0 || (inl > 0 && (!in || !out))) return 0;
     if (inl == 0) return 1;
 
+    const size_t in_size = static_cast<size_t>(inl);
+    const bool is_cfb = (c->desc->mode == CipherMode::Cfb8 || c->desc->mode == CipherMode::Cfb128);
+    // Block modes can emit up to inl + 15 bytes when buffered/held bytes flush ahead of unread input.
+    const size_t max_out = is_cfb ? in_size : (in_size + 16u);
+    const bool need_stage = is_cfb ? (out != in && ranges_overlap(in, in_size, out, max_out))
+                                   : ranges_overlap(in, in_size, out, max_out);
+    StagedInput staged;
+    if (!staged.init(in, in_size, need_stage)) return 0;
+    const uint8_t* src = staged.data;
+
     int32_t written = 0;
     if (c->desc->mode == CipherMode::Cfb8) {
         for (int32_t i = 0; i < inl; ++i) {
             uint8_t ks[16];
             aes_encrypt_block(*c, c->iv, ks);
-            const uint8_t in_byte = in[i];
+            const uint8_t in_byte = src[i];
             const uint8_t out_byte = in_byte ^ ks[0];
             out[written++] = out_byte;
             std::memmove(c->iv, c->iv + 1, 15);
@@ -349,7 +407,7 @@ int32_t CryptoNative_EvpCipherUpdate(void* ctx, uint8_t* out, int32_t* outl, con
     if (c->desc->mode == CipherMode::Cfb128) {
         for (int32_t i = 0; i < inl; ++i) {
             if (c->buf_len == 0) aes_encrypt_block(*c, c->iv, c->buf);
-            const uint8_t in_byte = in[i];
+            const uint8_t in_byte = src[i];
             const uint8_t out_byte = in_byte ^ c->buf[c->buf_len];
             out[written++] = out_byte;
             c->iv[c->buf_len] = c->encrypt ? out_byte : in_byte;
@@ -359,23 +417,25 @@ int32_t CryptoNative_EvpCipherUpdate(void* ctx, uint8_t* out, int32_t* outl, con
         return 1;
     }
 
-    // ECB / CBC block modes (safe for in == out)
+    // ECB / CBC block modes (safe for in == out and arbitrary overlap via staged input).
+    // For padded decrypt, hold back only the last complete block until FinalEx or any further input arrives.
     const bool hold_final = (!c->encrypt && c->padding);
+    if (hold_final && c->has_hold) {
+        std::memcpy(out + written, c->hold, 16);
+        written += 16;
+        c->has_hold = false;
+    }
     int32_t pos = 0;
     while (pos < inl) {
         const int take = (16 - c->buf_len < inl - pos) ? (16 - c->buf_len) : (inl - pos);
-        std::memcpy(c->buf + c->buf_len, in + pos, static_cast<size_t>(take));
+        std::memcpy(c->buf + c->buf_len, src + pos, static_cast<size_t>(take));
         c->buf_len += take;
         pos += take;
         if (c->buf_len == 16) {
             c->buf_len = 0;
             uint8_t blk[16];
             process_block_ecb_or_cbc(*c, c->buf, blk);
-            if (hold_final) {
-                if (c->has_hold) {
-                    std::memcpy(out + written, c->hold, 16);
-                    written += 16;
-                }
+            if (hold_final && pos == inl) {
                 std::memcpy(c->hold, blk, 16);
                 c->has_hold = true;
             } else {

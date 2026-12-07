@@ -149,13 +149,17 @@ def fresh(p):
     return p
 
 
+def _is_windows():
+    return os.name == "nt"
+
+
 def _find_csc():
     """Returns the C# compiler for repair tools and pack replacements (.NET Framework csc.exe on Windows,
     RADICAL_CSC / Mono csc / mcs on POSIX)."""
     env = os.environ.get("RADICAL_CSC")
     if env:
         return Path(env).resolve()
-    if os.name == "nt":
+    if _is_windows():
         return CSC
     for name in ("csc", "mcs"):
         found = shutil.which(name)
@@ -166,7 +170,7 @@ def _find_csc():
 
 def _csc_debug_flag(csc_path):
     """Returns the debug info flag accepted by the C# compiler (csc.exe, Roslyn csc, or Mono mcs)."""
-    if os.name == "nt":
+    if _is_windows():
         return "-debug:pdbonly"
     if Path(csc_path).stem.lower() == "mcs":
         return "-debug+"
@@ -175,7 +179,7 @@ def _csc_debug_flag(csc_path):
 
 def _managed_cmd(exe, *args):
     """Command line to execute a .NET Framework tool (RecoveredRepairs.exe / ILDump.exe) on this OS."""
-    if os.name == "nt":
+    if _is_windows():
         return [exe, *args]
     mono = os.environ.get("RADICAL_MONO") or shutil.which("mono")
     if not mono:
@@ -1703,6 +1707,39 @@ def _compiler_version_line(exe):
         return ""
 
 
+def _compiler_target_machine(exe):
+    try:
+        r = subprocess.run([exe, "-dumpmachine"], capture_output=True, text=True, timeout=15)
+    except OSError:
+        return ""
+    if r.returncode != 0:
+        return ""
+    out = (r.stdout or r.stderr).strip()
+    return out.splitlines()[0].strip() if out else ""
+
+
+def _is_linux_x64_target(machine):
+    parts = machine.strip().lower().split("-")
+    return (
+        len(parts) >= 2
+        and parts[0] in ("x86_64", "amd64")
+        and "linux" in parts[1:]
+        and "gnux32" not in parts[1:]
+        and "x32" not in parts[1:]
+    )
+
+
+def _verify_linux_x64_compilers(cc_exe, cxx_exe):
+    for label, exe in (("CC", cc_exe), ("CXX", cxx_exe)):
+        machine = _compiler_target_machine(exe)
+        if not _is_linux_x64_target(machine):
+            got = machine or "<failed to run -dumpmachine>"
+            sys.exit(
+                f"il2cpp (dn2cpp {LINUX_ARCH}): {label} ({exe}) targets '{got}', "
+                f"expected a Linux x86_64 toolchain (x86_64-*-linux*)"
+            )
+
+
 def _pc_cxx_compiler():
     """Returns (cc, cxx, identity) for the PC C/C++ toolchain, honoring explicit CC and CXX if set."""
     cxx_raw = os.environ.get("CXX") or "g++"
@@ -1743,9 +1780,12 @@ def dn2cpp_convert_vita(p, a, after):
 def dn2cpp_build_pc(p, a, after):
     """x64 / linux-x64 + dn2cpp: transpiles linked assemblies to C++17 and compiles + links them with GCC +
     upstream MIT bdwgc into <il2cpp_out>/build/GameAssembly.<dll|so>."""
-    if p.linux and sys.platform != "linux":
-        sys.exit(f"il2cpp (dn2cpp {LINUX_ARCH}): building a native Linux GameAssembly.so requires a Linux host "
-                 f"(current host: {sys.platform})")
+    if p.linux:
+        if sys.platform != "linux":
+            sys.exit(f"il2cpp (dn2cpp {LINUX_ARCH}): building a native Linux GameAssembly.so requires a Linux host "
+                     f"(current host: {sys.platform})")
+        cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
+        _verify_linux_x64_compilers(cc_exe, cxx_exe)
     cpp, preserve_entries = dn2cpp_transpile(p, a)
     out = inside_work(p.il2cpp_out)
     cpp_dir = out / "cpp"
@@ -1763,7 +1803,8 @@ def dn2cpp_build_pc(p, a, after):
         sys.exit(f"il2cpp (dn2cpp): {e}")
     rt_build = inside_work(p.root / ("dn2cpp-rt-linux-x64" if p.linux else "dn2cpp-rt-x64"))
     stamp_path = rt_build / ".radical-rt-stamp.json"
-    cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
+    if not p.linux:
+        cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
     # bdwgc is built from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE): upstream's single-file
     # build with dn2cpp's configuration, plus the missed-barrier check (RADICAL_GC_VERIFY_BARRIERS).
     gc_source = REPO / "runtime" / "dn2cpp" / "dn2cpp_gc_pc.c"

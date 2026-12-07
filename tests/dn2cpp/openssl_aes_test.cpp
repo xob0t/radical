@@ -15,6 +15,7 @@ const void* CryptoNative_EvpAes256Ecb(void);
 const void* CryptoNative_EvpAes256Cbc(void);
 void* CryptoNative_EvpCipherCreate2(const void* type, const uint8_t* key, int32_t keyLength, const uint8_t* iv,
                                     int32_t enc);
+int32_t CryptoNative_EvpCipherSetKeyAndIV(void* ctx, const uint8_t* key, const uint8_t* iv, int32_t enc);
 void CryptoNative_EvpCipherDestroy(void* ctx);
 int32_t CryptoNative_EvpCipherReset(void* ctx, const uint8_t* pIv, int32_t cIv);
 int32_t CryptoNative_EvpCipherCtxSetPadding(void* ctx, int32_t padding);
@@ -217,6 +218,171 @@ int main() {
                   std::memcmp(buf1, buf2, 32) == 0,
               "CBC reset reproduces exact ciphertext");
         CryptoNative_EvpCipherDestroy(ctx);
+    }
+
+    // 6. ECB ignores any non-null IV pointer (init, SetKeyAndIV, Reset)
+    {
+        const uint8_t key[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+        const uint8_t pt[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+        const uint8_t ct[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+                                0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+        // Unreadable sentinel address: dereferencing it would fault immediately.
+        const auto* bogus_iv = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(1));
+        void* ctx = CryptoNative_EvpCipherCreate2(CryptoNative_EvpAes128Ecb(), key, 128, bogus_iv, 1);
+        check(ctx != nullptr && CryptoNative_EvpCipherCtxSetPadding(ctx, 0) == 1, "ECB create ignores non-null IV");
+        uint8_t out[16]{};
+        int32_t outl = 0;
+        check(CryptoNative_EvpCipherUpdate(ctx, out, &outl, pt, 16) == 1 && outl == 16 &&
+                  std::memcmp(out, ct, 16) == 0,
+              "ECB encrypt after non-null IV init");
+        check(CryptoNative_EvpCipherSetKeyAndIV(ctx, key, bogus_iv, 1) == 1, "ECB SetKeyAndIV ignores non-null IV");
+        check(CryptoNative_EvpCipherReset(ctx, bogus_iv, 16) == 1, "ECB Reset ignores non-null IV");
+        std::memset(out, 0, sizeof(out));
+        check(CryptoNative_EvpCipherUpdate(ctx, out, &outl, pt, 16) == 1 && outl == 16 &&
+                  std::memcmp(out, ct, 16) == 0,
+              "ECB encrypt after non-null IV reset");
+        CryptoNative_EvpCipherDestroy(ctx);
+    }
+
+    // 7. In-place ECB/CBC update with a pending partial block (1 byte + 31 bytes in-place, plus heap-staged >256B)
+    {
+        const uint8_t key[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                                 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+        const uint8_t iv[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+        const uint8_t pt[32] = {0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+                                0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+                                0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c,
+                                0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51};
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const void* cipher = (mode == 0) ? CryptoNative_EvpAes128Cbc() : CryptoNative_EvpAes128Ecb();
+            const uint8_t* mode_iv = (mode == 0) ? iv : nullptr;
+            const char* label = (mode == 0) ? "CBC" : "ECB";
+
+            std::vector<uint8_t> oneshot;
+            check(run_cipher(cipher, key, 128, mode_iv, true, false, pt, 32, oneshot) && oneshot.size() == 32,
+                  mode == 0 ? "CBC one-shot reference for partial in-place" : "ECB one-shot reference for partial in-place");
+
+            // Encrypt: 1-byte update, then 31-byte in-place update into the same buffer.
+            void* ctx = CryptoNative_EvpCipherCreate2(cipher, key, 128, mode_iv, 1);
+            check(ctx != nullptr && CryptoNative_EvpCipherCtxSetPadding(ctx, 0) == 1,
+                  mode == 0 ? "CBC partial in-place encrypt ctx" : "ECB partial in-place encrypt ctx");
+            uint8_t buf[32]{};
+            int32_t outl = -1;
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, pt, 1) == 1 && outl == 0,
+                  mode == 0 ? "CBC 1-byte pending encrypt" : "ECB 1-byte pending encrypt");
+            std::memcpy(buf, pt + 1, 31);
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, buf, 31) == 1 && outl == 32 &&
+                      std::memcmp(buf, oneshot.data(), 32) == 0,
+                  mode == 0 ? "CBC 31-byte in-place encrypt matches one-shot"
+                            : "ECB 31-byte in-place encrypt matches one-shot");
+            CryptoNative_EvpCipherDestroy(ctx);
+
+            // Decrypt: 1-byte update, then 31-byte in-place update into the same buffer.
+            ctx = CryptoNative_EvpCipherCreate2(cipher, key, 128, mode_iv, 0);
+            check(ctx != nullptr && CryptoNative_EvpCipherCtxSetPadding(ctx, 0) == 1,
+                  mode == 0 ? "CBC partial in-place decrypt ctx" : "ECB partial in-place decrypt ctx");
+            outl = -1;
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, oneshot.data(), 1) == 1 && outl == 0,
+                  mode == 0 ? "CBC 1-byte pending decrypt" : "ECB 1-byte pending decrypt");
+            std::memcpy(buf, oneshot.data() + 1, 31);
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, buf, 31) == 1 && outl == 32 &&
+                      std::memcmp(buf, pt, 32) == 0,
+                  mode == 0 ? "CBC 31-byte in-place decrypt matches one-shot"
+                            : "ECB 31-byte in-place decrypt matches one-shot");
+            CryptoNative_EvpCipherDestroy(ctx);
+            (void)label;
+        }
+
+        // Large (>256B stack threshold) 1-byte + 511-byte in-place CBC encrypt
+        std::vector<uint8_t> big_pt(512);
+        for (size_t i = 0; i < big_pt.size(); ++i) big_pt[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xffu);
+        std::vector<uint8_t> big_ref;
+        check(run_cipher(CryptoNative_EvpAes128Cbc(), key, 128, iv, true, false, big_pt.data(), 512, big_ref) &&
+                  big_ref.size() == 512,
+              "CBC 512B one-shot reference");
+        void* ctx = CryptoNative_EvpCipherCreate2(CryptoNative_EvpAes128Cbc(), key, 128, iv, 1);
+        check(ctx != nullptr && CryptoNative_EvpCipherCtxSetPadding(ctx, 0) == 1, "CBC 512B in-place ctx");
+        std::vector<uint8_t> big_buf(512, 0);
+        int32_t outl = -1;
+        check(CryptoNative_EvpCipherUpdate(ctx, big_buf.data(), &outl, big_pt.data(), 1) == 1 && outl == 0,
+              "CBC 512B 1-byte pending");
+        std::memcpy(big_buf.data(), big_pt.data() + 1, 511);
+        check(CryptoNative_EvpCipherUpdate(ctx, big_buf.data(), &outl, big_buf.data(), 511) == 1 && outl == 512 &&
+                  std::memcmp(big_buf.data(), big_ref.data(), 512) == 0,
+              "CBC 511B heap-staged in-place encrypt matches one-shot");
+        CryptoNative_EvpCipherDestroy(ctx);
+    }
+
+    // 8. Padded decrypt EVP semantics: hold back only the last full block, release as soon as more input arrives
+    {
+        const uint8_t key[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                                 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+        const uint8_t iv[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+        const char msg[] = "EVP padded decrypt release test";  // 31 bytes -> 32-byte padded ciphertext
+        std::vector<uint8_t> ct;
+        check(run_cipher(CryptoNative_EvpAes128Cbc(), key, 128, iv, true, true,
+                         reinterpret_cast<const uint8_t*>(msg), 31, ct) &&
+                  ct.size() == 32,
+              "CBC PKCS7 encrypt 31->32 for EVP release test");
+
+        // Case A: 17 bytes in -> 16 bytes out immediately; then 15 bytes -> 0 out; then FinalEx -> 15 bytes out
+        {
+            void* ctx = CryptoNative_EvpCipherCreate2(CryptoNative_EvpAes128Cbc(), key, 128, iv, 0);
+            check(ctx != nullptr, "CBC padded decrypt 17-byte ctx");
+            uint8_t out[48]{};
+            int32_t outl = -1;
+            check(CryptoNative_EvpCipherUpdate(ctx, out, &outl, ct.data(), 17) == 1 && outl == 16 &&
+                      std::memcmp(out, msg, 16) == 0,
+                  "CBC padded decrypt: 17 bytes in -> 16 bytes out");
+            check(CryptoNative_EvpCipherUpdate(ctx, out + 16, &outl, ct.data() + 17, 15) == 1 && outl == 0,
+                  "CBC padded decrypt: remaining 15 bytes held until FinalEx");
+            check(CryptoNative_EvpCipherFinalEx(ctx, out + 16, &outl) == 1 && outl == 15 &&
+                      std::memcmp(out, msg, 31) == 0,
+                  "CBC padded decrypt: FinalEx unpads last 15 bytes");
+            CryptoNative_EvpCipherDestroy(ctx);
+        }
+
+        // Case B: 16 bytes in -> 0 out (held); then 1 byte in -> 16 out immediately (released!); then 15 -> 0; FinalEx -> 15
+        {
+            void* ctx = CryptoNative_EvpCipherCreate2(CryptoNative_EvpAes128Cbc(), key, 128, iv, 0);
+            check(ctx != nullptr, "CBC padded decrypt 16+1 ctx");
+            uint8_t out[48]{};
+            int32_t outl = -1;
+            check(CryptoNative_EvpCipherUpdate(ctx, out, &outl, ct.data(), 16) == 1 && outl == 0,
+                  "CBC padded decrypt: first 16 bytes held");
+            check(CryptoNative_EvpCipherUpdate(ctx, out, &outl, ct.data() + 16, 1) == 1 && outl == 16 &&
+                      std::memcmp(out, msg, 16) == 0,
+                  "CBC padded decrypt: 1 more byte releases held 16-byte block");
+            check(CryptoNative_EvpCipherUpdate(ctx, out + 16, &outl, ct.data() + 17, 15) == 1 && outl == 0,
+                  "CBC padded decrypt: trailing 15 bytes held");
+            check(CryptoNative_EvpCipherFinalEx(ctx, out + 16, &outl) == 1 && outl == 15 &&
+                      std::memcmp(out, msg, 31) == 0,
+                  "CBC padded decrypt: FinalEx completes 16+1+15 split");
+            CryptoNative_EvpCipherDestroy(ctx);
+        }
+
+        // Case C: in-place release of held block (16 bytes held, then 16 bytes in-place)
+        {
+            void* ctx = CryptoNative_EvpCipherCreate2(CryptoNative_EvpAes128Cbc(), key, 128, iv, 0);
+            check(ctx != nullptr, "CBC padded decrypt in-place held ctx");
+            uint8_t buf[32]{};
+            int32_t outl = -1;
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, ct.data(), 16) == 1 && outl == 0,
+                  "CBC padded decrypt in-place: first 16 held");
+            std::memcpy(buf, ct.data() + 16, 16);
+            check(CryptoNative_EvpCipherUpdate(ctx, buf, &outl, buf, 16) == 1 && outl == 16 &&
+                      std::memcmp(buf, msg, 16) == 0,
+                  "CBC padded decrypt in-place: second 16 releases first block cleanly");
+            check(CryptoNative_EvpCipherFinalEx(ctx, buf + 16, &outl) == 1 && outl == 15 &&
+                      std::memcmp(buf, msg, 31) == 0,
+                  "CBC padded decrypt in-place: FinalEx unpads cleanly");
+            CryptoNative_EvpCipherDestroy(ctx);
+        }
     }
 
     std::printf("openssl_aes_test: %d passed, %d failed\n", g_pass, g_fail);
