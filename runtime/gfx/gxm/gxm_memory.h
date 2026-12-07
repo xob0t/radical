@@ -149,8 +149,9 @@ public:
     }
 
     // Pre-allocates shared blocks until at least `target_reserved` bytes are reserved so later
-    // suballocations avoid kernel block allocation and GPU mapping stalls mid-frame. Empty
-    // prewarmed blocks stay reclaimable via release_empty_shared(). Returns stats_.reserved.
+    // shared suballocations (< block_size / 2) avoid kernel block allocation and GPU mapping
+    // stalls mid-frame. Requests >= block_size / 2 bypass the shared heap into dedicated blocks.
+    // Empty prewarmed blocks stay reclaimable via release_empty_shared(). Returns stats_.reserved.
     size_t prewarm(size_t target_reserved) {
         while (stats_.reserved < target_reserved) {
             if (limit_ && uint64_t(stats_.reserved) + uint64_t(block_size_) > uint64_t(limit_)) break;

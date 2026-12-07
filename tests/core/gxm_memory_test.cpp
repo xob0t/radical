@@ -27,12 +27,14 @@ public:
     size_t max_bytes = 64 * 1024 * 1024;
     size_t live_bytes = 0;
     int alloc_calls = 0;
+    int own_alloc_calls = 0;
     int free_calls = 0;
     int bad_frees = 0;
     int32_t next_uid = 1;
 
-    BlockHandle alloc_block(size_t size, bool /*own*/, bool /*quiet*/) override {
+    BlockHandle alloc_block(size_t size, bool own, bool /*quiet*/) override {
         alloc_calls++;
+        if (own) own_alloc_calls++;
         if (live_bytes + size > max_bytes) return {};
         auto* mem = static_cast<uint8_t*>(std::malloc(size));
         if (!mem) return {};
@@ -179,6 +181,76 @@ void test_lpddr_prewarm_and_zero_midframe_blocks() {
     expect(heap.stats().used == 0 && be.bad_frees == 0, "LPDDR prewarmed blocks freed cleanly");
 }
 
+void test_dedicated_threshold_bypasses_prewarm() {
+    // LPDDR: 4 MiB shared blocks -> requests >= 2 MiB bypass prewarmed shared blocks into dedicated blocks.
+    {
+        constexpr size_t kBlock = 4 * 1024 * 1024;
+        constexpr size_t kGranule = 4096;
+        constexpr size_t kThreshold = kBlock / 2;  // 2 MiB
+        FakeBackend be;
+        be.max_bytes = 32 * 1024 * 1024;
+        GxmHeap heap(be, kBlock, kGranule, "LPDDR");
+
+        expect(heap.prewarm(16 * 1024 * 1024) == 16 * 1024 * 1024, "LPDDR prewarms 4x4 MiB shared blocks");
+        expect(be.alloc_calls == 4 && be.own_alloc_calls == 0, "prewarm allocates only shared blocks");
+
+        // Just below threshold: served from prewarmed shared blocks (zero new kernel blocks).
+        size_t got_small = 0;
+        expect(!heap.needs_own_block(kThreshold - 16), "LPDDR 2 MiB - 16 B uses shared heap");
+        uint8_t* p_small = heap.alloc(kThreshold - 16, 256, got_small);
+        expect(p_small != nullptr && be.alloc_calls == 4 && be.own_alloc_calls == 0,
+               "LPDDR request below 2 MiB hits prewarmed shared block");
+
+        // At threshold (2 MiB): bypasses prewarmed shared heap into a dedicated block.
+        size_t got_ded = 0;
+        expect(heap.needs_own_block(kThreshold), "LPDDR 2 MiB meets dedicated-block threshold");
+        uint8_t* p_ded = heap.alloc(kThreshold, 256, got_ded);
+        expect(p_ded != nullptr && got_ded == kThreshold, "LPDDR 2 MiB dedicated alloc succeeds");
+        expect(be.alloc_calls == 5 && be.own_alloc_calls == 1 && heap.stats().blocks == 5,
+               "LPDDR 2 MiB bypasses prewarmed shared blocks into a dedicated kernel block");
+
+        heap.free(p_ded, got_ded);
+        expect(be.free_calls == 1 && heap.stats().blocks == 4,
+               "freeing dedicated LPDDR block releases it while keeping shared prewarmed blocks");
+        heap.free(p_small, got_small);
+        expect(heap.stats().used == 0 && be.bad_frees == 0, "LPDDR threshold test frees cleanly");
+    }
+
+    // CDRAM: 16 MiB shared blocks -> requests >= 8 MiB bypass prewarmed shared blocks into dedicated blocks.
+    {
+        constexpr size_t kBlock = 16 * 1024 * 1024;
+        constexpr size_t kGranule = 256 * 1024;
+        constexpr size_t kThreshold = kBlock / 2;  // 8 MiB
+        FakeBackend be;
+        be.max_bytes = 64 * 1024 * 1024;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+        expect(heap.prewarm(48 * 1024 * 1024) == 48 * 1024 * 1024, "CDRAM prewarms 3x16 MiB shared blocks");
+        expect(be.alloc_calls == 3 && be.own_alloc_calls == 0, "CDRAM prewarm allocates only shared blocks");
+
+        // Just below threshold: served from prewarmed shared blocks.
+        size_t got_small = 0;
+        expect(!heap.needs_own_block(kThreshold - 16), "CDRAM 8 MiB - 16 B uses shared heap");
+        uint8_t* p_small = heap.alloc(kThreshold - 16, 64, got_small);
+        expect(p_small != nullptr && be.alloc_calls == 3 && be.own_alloc_calls == 0,
+               "CDRAM request below 8 MiB hits prewarmed shared block");
+
+        // At threshold (8 MiB): bypasses prewarmed shared heap into a dedicated block.
+        size_t got_ded = 0;
+        expect(heap.needs_own_block(kThreshold), "CDRAM 8 MiB meets dedicated-block threshold");
+        uint8_t* p_ded = heap.alloc(kThreshold, 64, got_ded);
+        expect(p_ded != nullptr && got_ded == kThreshold, "CDRAM 8 MiB dedicated alloc succeeds");
+        expect(be.alloc_calls == 4 && be.own_alloc_calls == 1 && heap.stats().blocks == 4,
+               "CDRAM 8 MiB bypasses prewarmed shared blocks into a dedicated kernel block");
+
+        heap.free(p_ded, got_ded);
+        expect(be.free_calls == 1 && heap.stats().blocks == 3,
+               "freeing dedicated CDRAM block releases it while keeping shared prewarmed blocks");
+        heap.free(p_small, got_small);
+        expect(heap.stats().used == 0 && be.bad_frees == 0, "CDRAM threshold test frees cleanly");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -188,6 +260,7 @@ int main() {
     test_clamp_kernel_free_bytes();
     test_prewarm_target_headroom();
     test_lpddr_prewarm_and_zero_midframe_blocks();
+    test_dedicated_threshold_bypasses_prewarm();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
