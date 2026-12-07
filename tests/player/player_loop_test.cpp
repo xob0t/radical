@@ -14,6 +14,7 @@
 
 #include "player/player_loop.h"
 #include "player/runtime_init.h"
+#include "scripting/managed.h"
 
 namespace {
 
@@ -253,6 +254,22 @@ int main() {
         expect(!radical::runtime_init::parse_for_test(R"({"root":[{"assemblyName":"A",}]})", &out),
                "malformed JSON is refused");
         expect(!radical::runtime_init::parse_for_test(R"({"root":[)", &out), "truncated JSON is refused");
+    }
+
+    // 6. managed::set_out_string and utf16_to_utf8 round-trips (empty, ASCII, multi-byte UTF-8, surrogate pairs).
+    {
+        auto roundtrip = [](std::string_view s) {
+            radical::managed::ManagedSpanWrapper span{};
+            radical::managed::set_out_string(&span, s);
+            const std::string got = radical::managed::to_utf8(&span);
+            const bool empty_sentinel = s.empty() ? (span.begin != nullptr && span.length == 0) : (span.begin != nullptr && span.length > 0);
+            if (span.length > 0) radical::managed::bindings_free(span.begin);
+            return empty_sentinel && got == s;
+        };
+        expect(roundtrip(""), "set_out_string empty string sentinel");
+        expect(roundtrip("Player_Idle_01"), "set_out_string/to_utf8 ASCII round-trip");
+        expect(roundtrip("caf\xC3\xA9-\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"), "set_out_string/to_utf8 BMP UTF-8 round-trip");
+        expect(roundtrip("hit\xF0\x9F\x94\xA5" "end"), "set_out_string/to_utf8 surrogate-pair round-trip");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");
