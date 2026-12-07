@@ -248,6 +248,9 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
 // Decodes raw serialized Shader bytes directly via compiled FieldTables when the layout uses nested platform blobs.
 std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
                                               bool big_endian = false);
+// True when a Shader TypeTree matches the Unity 2021+ nested layout handled by the compiled FieldTable fast path
+// (nested segment arrays, byte-like compressedBlob and m_KeywordFlags, and m_PlayerSubPrograms present).
+bool shader_uses_field_table(const serialize::TypeTree& tree);
 
 // Materializes and pairs the active shader variants for every live Material, then releases any transient
 // decompressed shader blob caches so uncompressed blobs are not retained in memory.
