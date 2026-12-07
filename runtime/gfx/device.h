@@ -362,6 +362,8 @@ public:
         uint32_t copies = 0;
     };
     virtual bool gpu_profiling() const { return false; }
+    // True when stage_ms[] measures submitting-thread CPU time rather than hardware GPU timestamps (e.g. sceGxm).
+    virtual bool gpu_timings_are_cpu_submit() const { return false; }
     virtual void gpu_frame_begin(int /*frame*/) {}
     virtual void gpu_stage_begin(GpuStage /*stage*/) {}
     virtual void gpu_stage_end(GpuStage /*stage*/) {}

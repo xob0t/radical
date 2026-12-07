@@ -64,8 +64,13 @@ struct Il2CppDomain {
 };
 
 struct Il2CppImage {
-    const RadicalAssemblyDesc* desc;
+    const RadicalAssemblyDesc* desc = nullptr;
     std::vector<Il2CppClass*> classes;
+    // Lazy open-addressed hash table over `classes`, keyed by (namespace, name), built on first
+    // il2cpp_class_from_name() query. `classes` is populated once in build_tables() during
+    // il2cpp_init() and never mutated afterwards.
+    mutable std::atomic<bool> class_index_ready{false};
+    mutable std::vector<Il2CppClass*> class_index;
 };
 
 struct Il2CppAssembly {
@@ -661,6 +666,60 @@ bool ti_is_subclass_of(const Dn2CppTypeInfo* sub, const Dn2CppTypeInfo* target, 
     return false;
 }
 
+inline const char* class_namespace_cstr(const Il2CppClass* k) {
+    return k->desc ? (k->desc->namespaze ? k->desc->namespaze : "") : (k->dyn ? k->dyn->ns.c_str() : "");
+}
+
+inline const char* class_name_cstr(const Il2CppClass* k) {
+    return (k->desc && k->desc->name) ? k->desc->name : (k->dyn ? k->dyn->name.c_str() : "");
+}
+
+// FNV-1a 64-bit hash over (ns, separator, name).
+uint64_t hash_ns_name(const char* ns, const char* name) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(ns); *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xffu;
+    h *= 1099511628211ULL;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void ensure_class_index(const Il2CppImage* image) {
+    if (image->class_index_ready.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    if (image->class_index_ready.load(std::memory_order_relaxed)) return;
+    const size_t n = image->classes.size();
+    if (n > 0) {
+        size_t cap = 8;
+        while (cap < n * 2) cap <<= 1;
+        image->class_index.assign(cap, nullptr);
+        const size_t mask = cap - 1;
+        for (Il2CppClass* k : image->classes) {
+            if (!k) continue;
+            const char* kns = class_namespace_cstr(k);
+            const char* knm = class_name_cstr(k);
+            size_t slot = static_cast<size_t>(hash_ns_name(kns, knm)) & mask;
+            bool dup = false;
+            while (Il2CppClass* cur = image->class_index[slot]) {
+                if (std::strcmp(class_namespace_cstr(cur), kns) == 0 &&
+                    std::strcmp(class_name_cstr(cur), knm) == 0) {
+                    dup = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (!dup) image->class_index[slot] = k;
+        }
+    }
+    image->class_index_ready.store(true, std::memory_order_release);
+}
+
 }  // namespace
 
 extern "C" {
@@ -998,11 +1057,18 @@ RADICAL_DN2CPP_EXPORT const Il2CppClass* il2cpp_image_get_class(const Il2CppImag
 
 RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_name(const Il2CppImage* image, const char* ns, const char* name) {
     if (!image || !name) return nullptr;
+    ensure_class_index(image);
+    const size_t cap = image->class_index.size();
+    if (cap == 0) return nullptr;
     const char* want_ns = ns ? ns : "";
-    for (Il2CppClass* k : image->classes) {
-        const char* kns = k->desc ? (k->desc->namespaze ? k->desc->namespaze : "") : (k->dyn ? k->dyn->ns.c_str() : "");
-        const char* knm = (k->desc && k->desc->name) ? k->desc->name : (k->dyn ? k->dyn->name.c_str() : "");
-        if (std::strcmp(kns, want_ns) == 0 && std::strcmp(knm, name) == 0) return k;
+    const size_t mask = cap - 1;
+    size_t slot = static_cast<size_t>(hash_ns_name(want_ns, name)) & mask;
+    while (Il2CppClass* k = image->class_index[slot]) {
+        if (std::strcmp(class_namespace_cstr(k), want_ns) == 0 &&
+            std::strcmp(class_name_cstr(k), name) == 0) {
+            return k;
+        }
+        slot = (slot + 1) & mask;
     }
     return nullptr;
 }

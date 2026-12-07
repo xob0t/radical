@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <gc.h>
 
@@ -457,6 +458,159 @@ int main() {
         expect(e0 && e0 == e1 && e1 == e2 && e2 == e3 && e3 == e4 && il2cpp_string_length(e0) == 0 &&
                    g_string_from_chars_calls == 0,
                "empty il2cpp_string_new* calls return shared empty literal without heap allocation");
+    }
+
+    // 7. Lazy open-addressed hash index in il2cpp_class_from_name:
+    //    unqueried images allocate nothing; static + dynamic classes, empty/null namespaces,
+    //    duplicate first-match preservation, misses, and high-cardinality lookup.
+    {
+        Il2CppImage empty_img{};
+        expect(!empty_img.class_index_ready.load() && empty_img.class_index.empty(),
+               "il2cpp_class_from_name index is lazy before first query");
+        expect(il2cpp_class_from_name(&empty_img, "UnityEngine", "Camera") == nullptr &&
+                   empty_img.class_index_ready.load() && empty_img.class_index.empty(),
+               "il2cpp_class_from_name on empty image returns null without allocating slots");
+        expect(il2cpp_class_from_name(nullptr, "UnityEngine", "Camera") == nullptr,
+               "il2cpp_class_from_name handles null image");
+
+        Il2CppImage img{};
+        RadicalClassDesc d_cam{};
+        d_cam.namespaze = "UnityEngine";
+        d_cam.name = "Camera";
+        Il2CppClass k_cam{};
+        k_cam.desc = &d_cam;
+
+        RadicalClassDesc d_root{};
+        d_root.namespaze = "";
+        d_root.name = "PlayerCore";
+        Il2CppClass k_root{};
+        k_root.desc = &d_root;
+
+        RadicalClassDesc d_dup1{};
+        d_dup1.namespaze = "Game";
+        d_dup1.name = "Dup";
+        Il2CppClass k_dup1{};
+        k_dup1.desc = &d_dup1;
+
+        RadicalClassDesc d_dup2{};
+        d_dup2.namespaze = "Game";
+        d_dup2.name = "Dup";
+        Il2CppClass k_dup2{};
+        k_dup2.desc = &d_dup2;
+
+        // Namespace boundary check: ("A.B", "C") vs ("A", "B.C") must not alias.
+        RadicalClassDesc d_ab_c{};
+        d_ab_c.namespaze = "A.B";
+        d_ab_c.name = "C";
+        Il2CppClass k_ab_c{};
+        k_ab_c.desc = &d_ab_c;
+
+        RadicalClassDesc d_a_bc{};
+        d_a_bc.namespaze = "A";
+        d_a_bc.name = "B.C";
+        Il2CppClass k_a_bc{};
+        k_a_bc.desc = &d_a_bc;
+
+        // Null desc->namespaze (treated identically to empty namespace).
+        RadicalClassDesc d_nullns{};
+        d_nullns.namespaze = nullptr;
+        d_nullns.name = "NullNsType";
+        Il2CppClass k_nullns{};
+        k_nullns.desc = &d_nullns;
+
+        // Nested type: empty namespace, simple metadata name, declaring_type set.
+        RadicalClassDesc d_nested{};
+        d_nested.namespaze = "";
+        d_nested.name = "NestedState";
+        Il2CppClass k_nested{};
+        k_nested.desc = &d_nested;
+        k_nested.declaring_type = &k_cam;
+
+        // Dynamic class (desc == nullptr, e.g. built-in System.Byte in corlib).
+        DynamicClassData dyn_byte{};
+        dyn_byte.ns = "System";
+        dyn_byte.name = "Byte";
+        Il2CppClass k_byte{};
+        k_byte.dyn = &dyn_byte;
+
+        img.classes = {&k_cam, &k_root, &k_dup1, &k_dup2, &k_ab_c, &k_a_bc, &k_nullns, &k_nested, &k_byte};
+
+        // Add 2,000 additional classes to exercise table growth and collision probing.
+        constexpr int kBulk = 2000;
+        std::vector<std::string> bulk_names(kBulk);
+        std::vector<RadicalClassDesc> bulk_descs(kBulk);
+        std::vector<Il2CppClass> bulk_classes(kBulk);
+        for (int i = 0; i < kBulk; ++i) {
+            bulk_names[i] = "BulkType_" + std::to_string(i);
+            bulk_descs[i].namespaze = (i & 1) ? "Bulk.NS" : "";
+            bulk_descs[i].name = bulk_names[i].c_str();
+            bulk_classes[i].desc = &bulk_descs[i];
+            img.classes.push_back(&bulk_classes[i]);
+        }
+
+        expect(!img.class_index_ready.load() && img.class_index.empty(),
+               "populated image stays unindexed until first il2cpp_class_from_name call");
+        expect(il2cpp_class_from_name(&img, "UnityEngine", "Camera") == &k_cam,
+               "il2cpp_class_from_name finds static class with namespace");
+        expect(img.class_index_ready.load() && img.class_index.size() >= img.classes.size() * 2,
+               "il2cpp_class_from_name builds <=50%-load power-of-two index on first query");
+        expect(il2cpp_class_from_name(&img, "", "PlayerCore") == &k_root &&
+                   il2cpp_class_from_name(&img, nullptr, "PlayerCore") == &k_root &&
+                   il2cpp_class_from_name(&img, "", "NullNsType") == &k_nullns &&
+                   il2cpp_class_from_name(&img, nullptr, "NullNsType") == &k_nullns,
+               "il2cpp_class_from_name treats null and empty namespace identically");
+        expect(il2cpp_class_from_name(&img, "", "NestedState") == &k_nested &&
+                   il2cpp_class_from_name(&img, nullptr, "NestedState") == &k_nested,
+               "il2cpp_class_from_name matches nested types identically to linear scan");
+        expect(il2cpp_class_from_name(&img, "Game", "Dup") == &k_dup1,
+               "il2cpp_class_from_name preserves first-match semantics on duplicate (ns, name)");
+        expect(il2cpp_class_from_name(&img, "A.B", "C") == &k_ab_c &&
+                   il2cpp_class_from_name(&img, "A", "B.C") == &k_a_bc,
+               "il2cpp_class_from_name keeps namespace/name separator distinct");
+        expect(il2cpp_class_from_name(&img, "System", "Byte") == &k_byte,
+               "il2cpp_class_from_name finds dynamic built-in class");
+        expect(il2cpp_class_from_name(&img, "UnityEngine", "NoSuchClass") == nullptr &&
+                   il2cpp_class_from_name(&img, "WrongNs", "Camera") == nullptr &&
+                   il2cpp_class_from_name(&img, "UnityEngine", nullptr) == nullptr,
+               "il2cpp_class_from_name returns null for missing classes and null name");
+
+        bool bulk_ok = true;
+        for (int i = 0; i < kBulk; ++i) {
+            const char* ns = (i & 1) ? "Bulk.NS" : "";
+            if (il2cpp_class_from_name(&img, ns, bulk_names[i].c_str()) != &bulk_classes[i]) {
+                bulk_ok = false;
+                break;
+            }
+        }
+        expect(bulk_ok, "il2cpp_class_from_name resolves all 2,000 bulk classes accurately");
+
+        // Concurrent first-lookup stress: 8 threads race on an unindexed image.
+        Il2CppImage race_img{};
+        race_img.classes = img.classes;
+        std::atomic<bool> start_flag{false};
+        std::atomic<int> race_errors{0};
+        std::vector<std::thread> threads;
+        threads.reserve(8);
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t]() {
+                while (!start_flag.load(std::memory_order_acquire)) {
+                }
+                for (int i = t; i < kBulk; i += 8) {
+                    const char* ns = (i & 1) ? "Bulk.NS" : "";
+                    if (il2cpp_class_from_name(&race_img, ns, bulk_names[i].c_str()) != &bulk_classes[i]) {
+                        race_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (il2cpp_class_from_name(&race_img, "Game", "Dup") != &k_dup1 ||
+                    il2cpp_class_from_name(&race_img, "UnityEngine", "NoSuchClass") != nullptr) {
+                    race_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        start_flag.store(true, std::memory_order_release);
+        for (auto& th : threads) th.join();
+        expect(race_errors.load() == 0 && race_img.class_index_ready.load(),
+               "il2cpp_class_from_name concurrent first-lookup race initializes safely");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
