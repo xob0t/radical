@@ -268,6 +268,33 @@ void log(const char* when, int top) {
     if (int(all.size()) > top)
         RLOG("profile", "  %9.1f ms self %9.1f ms total %9llu calls  (%zu more counters)", rest_self, rest_total,
              (unsigned long long)rest_calls, all.size() - size_t(top));
+    std::vector<Counter*> scripts;
+    for (Counter* c : all)
+        if (std::strncmp(c->name, "script: ", 8) == 0) scripts.push_back(c);
+    if (!scripts.empty()) {
+        std::sort(scripts.begin(), scripts.end(),
+                  [](Counter* a, Counter* b) { return a->total_ns.load() > b->total_ns.load(); });
+        const int script_top = std::min<int>(int(scripts.size()), 30);
+        RLOG("profile", "%s: %zu script counters, top %d by total time:", when, scripts.size(), script_top);
+        double s_rest_total = 0, s_rest_self = 0;
+        uint64_t s_rest_calls = 0;
+        for (size_t i = 0; i < scripts.size(); i++) {
+            const Counter* c = scripts[i];
+            const double self = double(c->self_ns.load()) * 1e-6, total = double(c->total_ns.load()) * 1e-6;
+            const uint64_t calls = c->calls.load();
+            if (int(i) < script_top) {
+                RLOG("profile", "  %9.1f ms total %9.1f ms self %9llu calls %8.1f us/call  %s", total, self,
+                     (unsigned long long)calls, calls ? total * 1000 / double(calls) : 0.0, c->name + 8);
+            } else {
+                s_rest_total += total;
+                s_rest_self += self;
+                s_rest_calls += calls;
+            }
+        }
+        if (int(scripts.size()) > script_top)
+            RLOG("profile", "  %9.1f ms total %9.1f ms self %9llu calls  (%zu more scripts)", s_rest_total, s_rest_self,
+                 (unsigned long long)s_rest_calls, scripts.size() - size_t(script_top));
+    }
 }
 
 bool write_tsv(const char* path) {

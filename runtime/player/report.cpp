@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -18,6 +19,7 @@ struct MessageSlot {
     int order = -1;  // assigned on first note_message_begin()
     int calls = 0;
     int threw = 0;
+    profile::Counter* prof_counter = nullptr;
 };
 
 namespace {
@@ -62,6 +64,15 @@ MessageSlot* message_slot(const std::string& what) {
 }
 
 const char* message_slot_name(const MessageSlot* slot) { return slot ? slot->name.c_str() : ""; }
+
+profile::Counter* message_profile_counter(MessageSlot* slot) {
+    if (!slot) return nullptr;
+    if (!slot->prof_counter) {
+        std::string key = "script: " + slot->name;
+        slot->prof_counter = profile::counter(key.c_str());
+    }
+    return slot->prof_counter;
+}
 
 void note_message_begin(MessageSlot* slot) {
     if (slot && slot->order < 0) slot->order = g_next_message_order++;

@@ -3,6 +3,10 @@
 
 #include <string>
 
+namespace radical::profile {
+struct Counter;
+}
+
 namespace radical::report {
 
 struct MessageSlot;
@@ -10,6 +14,9 @@ struct MessageSlot;
 // Pre-allocates a stable report slot for a message name (without marking it as run yet).
 MessageSlot* message_slot(const std::string& what);
 const char* message_slot_name(const MessageSlot* slot);
+// Lazily creates and caches the per-script profile counter ("script: <Class>.<Message>").
+// Only call when profile::enabled() is true so profiling-off runs allocate nothing.
+profile::Counter* message_profile_counter(MessageSlot* slot);
 void note_message_begin(MessageSlot* slot);
 void note_message(MessageSlot* slot, bool ok);
 
