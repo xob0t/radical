@@ -194,8 +194,42 @@ def run_self_tests() -> None:
             raise AssertionError(f"self-test failed for {path!r}: expected_err={expect_err}, got={errs}")
 
 
+VITA_CMAKE_PTHREAD_TARGETS = [
+    "hosts/vita/game.cmake",
+    "hosts/vita/vita.cmake",
+]
+
+
+def check_vita_cmake_pthread_text(rel_path: str, text: str) -> list[str]:
+    """Ensure Vita executable CMake files link pthread with --whole-archive so GCC emutls stays per-thread."""
+    errors: list[str] = []
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0]
+        if not re.search(r"\bpthread\b", line):
+            continue
+        if "--whole-archive" not in line:
+            errors.append(
+                f"{rel_path}:{idx}: Vita target links plain pthread without -Wl,--whole-archive "
+                f"(breaks GCC emutls per-thread CondVar semaphores): {raw.strip()}"
+            )
+    return errors
+
+
+def check_vita_cmake_pthread(root: Path) -> list[str]:
+    errors: list[str] = []
+    for rel in VITA_CMAKE_PTHREAD_TARGETS:
+        p = root / rel
+        if p.exists():
+            errors.extend(check_vita_cmake_pthread_text(rel, p.read_text(encoding="utf-8", errors="replace")))
+    return errors
+
+
 def main(argv: list[str]) -> int:
     run_self_tests()
+    if check_vita_cmake_pthread_text("test.cmake", "  -Wl,--whole-archive pthread -Wl,--no-whole-archive\n"):
+        raise AssertionError("cmake pthread self-test rejected valid whole-archive")
+    if not check_vita_cmake_pthread_text("test.cmake", "  stdc++ pthread m\n"):
+        raise AssertionError("cmake pthread self-test missed plain pthread")
     root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[2]
     scan_dirs = [root / "runtime", root / "hosts" / "vita"]
 
@@ -217,6 +251,7 @@ def main(argv: list[str]) -> int:
         rel = p.relative_to(root).as_posix()
         text = p.read_text(encoding="utf-8", errors="replace")
         errors.extend(scan_source(rel, text, header_wake_vars))
+    errors.extend(check_vita_cmake_pthread(root))
 
     if errors:
         print(f"FAIL: {len(errors)} Vita timed-wait violation(s) found:")

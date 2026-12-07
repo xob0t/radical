@@ -13,24 +13,29 @@
 // never be starved) and an atomic waiter count. Each waiting thread parks on its own cached
 // thread_local kernel semaphore (VitaThreadSema) with relative microsecond timeouts (sliced at
 // <= 1000 s to avoid 32-bit SceUInt overflow):
-//   - notify_one() / notify_all() unlink exact currently-queued waiter nodes and signal their
-//     private semaphores outside the queue lock, so a waiter arriving after notify_all() can
-//     never steal a wakeup meant for an earlier waiter (critical for shared CVs such as
-//     object.cpp's SpinRwWaitBucket / g_snapshot_cv, texture_pack_preload's io_cv_, and dn2cpp's
-//     shared task/pool CVs).
+//   - notify_one() / notify_all() detach exact currently-queued waiter nodes under queue_lock_
+//     (splicing the intrusive list with zero heap allocations, noexcept) and signal their private
+//     semaphores outside queue_lock_, so a waiter arriving after notify_all() can never steal a
+//     wakeup meant for an earlier waiter (critical for shared CVs such as object.cpp's
+//     SpinRwWaitBucket / g_snapshot_cv, texture_pack_preload's io_cv_, and dn2cpp's shared CVs).
 //   - CondVar itself holds zero kernel semaphores and zero std::mutex (on vitasdk, std::mutex
 //     lazily allocates a kernel semaphore on first lock). Unwaited notify_one()/notify_all()
 //     returns immediately on an atomic waiters_ == 0 check — safe for GC-allocated primitives
 //     whose destructors never run.
 //   - On timeout racing a concurrent notify, the waiter sees w.signaled == true and waits on its
 //     private semaphore for the notifier's guaranteed signal(), keeping the thread semaphore at
-//     0 tokens, guaranteeing the thread semaphore outlives signal(), and never dropping a
-//     notify_one().
+//     0 tokens, guaranteeing both the Waiter node and thread semaphore outlive signal(), and
+//     never dropping a notify_one().
+//   - On pthreads, ~VitaThreadSema() frees the cached semaphore via pthread TLS cleanup. Raw
+//     Vita kernel threads (NativeThread) call release_thread_cond_var() before exiting.
+//   - VitaThreadSema verifies owner_ == sceKernelGetThreadId() on every wait so an accidental
+//     plain -lpthread link (which collapses GCC emutls to process-global storage) fails loudly
+//     instead of silently sharing one semaphore across threads.
 //
 // On non-Vita targets platform::CondVar is a thin wrapper around std::condition_variable; the
 // FIFO waiter-queue state machine (detail::WaitQueueCondVar) is exposed as a template so
-// host-side unit tests verify its wakeup isolation, timeout races, and stress behavior against a
-// fake per-thread semaphore.
+// host-side unit tests verify its wakeup isolation, zero-allocation broadcast, timeout races,
+// and stress behavior against a fake per-thread semaphore.
 #pragma once
 
 #include <algorithm>
@@ -39,7 +44,6 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
@@ -65,7 +69,7 @@ inline uint64_t duration_to_ceil_us(const std::chrono::duration<Rep, Period>& re
 }
 
 // Lightweight spinlock with priority-inversion-safe sleep backoff on Vita. Holds zero kernel
-// objects and guards only short O(1) pointer manipulations (never syscalls).
+// objects and guards only short O(1) pointer manipulations (never syscalls or allocations).
 struct QueueLock {
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
 
@@ -88,7 +92,7 @@ struct QueueLock {
 
 // Intrusive FIFO condition variable where every waiting thread blocks on its own per-thread
 // semaphore `ThreadSema::current()`. Lock order: caller's mutex -> queue_lock_ (leaf lock;
-// `signal()` is always called after releasing `queue_lock_`).
+// `signal()` is always called after releasing `queue_lock_`, with zero heap allocation).
 template <class ThreadSema>
 class WaitQueueCondVar {
 public:
@@ -99,7 +103,7 @@ public:
     WaitQueueCondVar(const WaitQueueCondVar&) = delete;
     WaitQueueCondVar& operator=(const WaitQueueCondVar&) = delete;
 
-    void notify_one() {
+    void notify_one() noexcept {
         if (waiters_.load(std::memory_order_seq_cst) == 0) return;
         ThreadSema* target = nullptr;
         {
@@ -113,26 +117,31 @@ public:
         if (target) target->signal();
     }
 
-    void notify_all() {
+    void notify_all() noexcept {
         if (waiters_.load(std::memory_order_seq_cst) == 0) return;
-        constexpr size_t kInlineCap = 32;
-        ThreadSema* inline_targets[kInlineCap];
-        size_t inline_count = 0;
-        std::vector<ThreadSema*> overflow;
+        Waiter* batch = nullptr;
         {
             LockGuard guard(queue_lock_);
-            while (Waiter* w = head_) {
-                unlink_locked(w);
+            batch = head_;
+            head_ = nullptr;
+            tail_ = nullptr;
+            waiters_.store(0, std::memory_order_release);
+            // Keep w->next intact as a detached singly-linked list. Every detached waiter is
+            // proven to remain blocked in wait()/wait_for_us() (keeping both `w` and `w->sema`
+            // alive) until its own `s->signal()` executes below.
+            for (Waiter* w = batch; w; w = w->next) {
+                w->prev = nullptr;
+                w->queued = false;
                 w->signaled = true;
-                if (inline_count < kInlineCap) {
-                    inline_targets[inline_count++] = w->sema;
-                } else {
-                    overflow.push_back(w->sema);
-                }
             }
         }
-        for (size_t i = 0; i < inline_count; ++i) inline_targets[i]->signal();
-        for (ThreadSema* s : overflow) s->signal();
+        for (Waiter* w = batch; w;) {
+            Waiter* next = w->next;
+            ThreadSema* s = w->sema;
+            w->next = nullptr;
+            s->signal();
+            w = next;
+        }
     }
 
     void wait(std::unique_lock<std::mutex>& lock) {
@@ -204,8 +213,8 @@ public:
             }
             if (must_drain) {
                 // Notifier already unlinked `w` and will call `sema.signal()` outside queue_lock_.
-                // Wait for that guaranteed token so `sema` stays at 0 and outlives `signal()`, and
-                // report woken=true so a notify_one() is never lost on a timeout race.
+                // Wait for that guaranteed token so `sema` stays at 0 and both `w` and `sema`
+                // outlive `signal()`, and report woken=true so a notify_one() is never dropped.
                 sema.wait();
                 woken = true;
             }
@@ -329,16 +338,34 @@ private:
 #ifdef __vita__
 class VitaThreadSema {
 public:
-    VitaThreadSema() { sema_ = sceKernelCreateSema("radical_cv_t", 0, 0, 0x7fff, nullptr); }
-    ~VitaThreadSema() {
-        if (sema_ >= 0) sceKernelDeleteSema(sema_);
-    }
+    VitaThreadSema() = default;
+    ~VitaThreadSema() { release(); }
     VitaThreadSema(const VitaThreadSema&) = delete;
     VitaThreadSema& operator=(const VitaThreadSema&) = delete;
 
-    static VitaThreadSema& current() {
-        static thread_local VitaThreadSema tls;
-        return tls;
+    static VitaThreadSema& current() noexcept {
+        VitaThreadSema& s = slot();
+        const SceUID self = sceKernelGetThreadId();
+        // Catch broken emutls (missing -Wl,--whole-archive pthread causes GCC's weak pthread_cancel
+        // check to fall back to process-global storage, which would share one semaphore across threads).
+        if (s.owner_ != 0 && s.owner_ != self) __builtin_trap();
+        if (s.sema_ < 0) {
+            s.sema_ = sceKernelCreateSema("radical_cv_t", 0, 0, 0x7fff, nullptr);
+            if (s.sema_ >= 0) s.owner_ = self;
+        }
+        return s;
+    }
+
+    // Explicitly frees the calling thread's cached semaphore if created; safe and zero-syscall if
+    // the thread never waited, and idempotent with ~VitaThreadSema().
+    static void release_current() noexcept { slot().release(); }
+
+    void release() noexcept {
+        if (sema_ >= 0) {
+            sceKernelDeleteSema(sema_);
+            sema_ = -1;
+        }
+        owner_ = 0;
     }
 
     bool valid() const noexcept { return sema_ >= 0; }
@@ -356,19 +383,34 @@ public:
     static void delay_us(uint32_t us) noexcept { sceKernelDelayThread(SceUInt(us)); }
 
 private:
+    static VitaThreadSema& slot() noexcept {
+        static thread_local VitaThreadSema tls;
+        return tls;
+    }
+
     SceUID sema_ = -1;
+    SceUID owner_ = 0;
 };
 #endif
 
 }  // namespace detail
+
+// Frees any kernel semaphore cached in the calling thread's TLS by platform::CondVar.
+// Safe to call when the thread never waited on a CondVar and idempotent with pthread TLS cleanup.
+// Raw Vita kernel threads (NativeThread) call this before returning to the kernel.
+inline void release_thread_cond_var() noexcept {
+#ifdef __vita__
+    detail::VitaThreadSema::release_current();
+#endif
+}
 
 #ifdef __vita__
 using CondVar = detail::WaitQueueCondVar<detail::VitaThreadSema>;
 #else
 class CondVar {
 public:
-    void notify_one() { cv_.notify_one(); }
-    void notify_all() { cv_.notify_all(); }
+    void notify_one() noexcept { cv_.notify_one(); }
+    void notify_all() noexcept { cv_.notify_all(); }
     void wait(std::unique_lock<std::mutex>& lock) { cv_.wait(lock); }
 
     template <class Pred>
