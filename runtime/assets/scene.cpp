@@ -67,9 +67,15 @@ void flush_deferred_active() {
     }
     for (GameObject* go : unique_batch) {
         if (go->is_destroyed()) continue;
+        bool ancestor_in_batch = false;
         Transform* t = go->transform();
-        GameObject* parent_go = (t && t->parent) ? t->parent->game_object : nullptr;
-        if (!parent_go || !in_batch.count(parent_go)) go->refresh_active_in_hierarchy(true);
+        for (Transform* p = t ? t->parent : nullptr; p; p = p->parent) {
+            if (p->game_object && in_batch.count(p->game_object)) {
+                ancestor_in_batch = true;
+                break;
+            }
+        }
+        if (!ancestor_in_batch) go->refresh_active_in_hierarchy(true);
     }
 }
 
