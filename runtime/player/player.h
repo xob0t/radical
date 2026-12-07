@@ -41,7 +41,8 @@ struct State {
     double level_load_time = 0;  // `time` when the last Single scene load finished (Time.timeSinceLevelLoad, _Time)
     float delta_time = 0;
     float unscaled_delta_time = 0;
-    float fixed_delta_time = 0.02f;  // TimeManager default; level/project data not loaded
+    float fixed_delta_time = 0.02f;       // TimeManager default; level/project data not loaded (Time.fixedDeltaTime)
+    float fixed_step_delta_time = 0.02f;  // fixedDeltaTime snapshotted at the start of the in-flight fixed step
     float time_scale = 1;
     float maximum_delta_time = 1.0f / 3.0f;
     bool in_fixed_update = false;

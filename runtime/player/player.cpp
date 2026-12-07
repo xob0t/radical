@@ -2333,6 +2333,7 @@ void apply_settings() {
     if (!assets::is_open()) return;
     const assets::Settings& s = assets::settings();
     if (s.fixed_delta_time >= 0.0001) state.fixed_delta_time = float(s.fixed_delta_time);
+    state.fixed_step_delta_time = state.fixed_delta_time;
     state.maximum_delta_time = s.maximum_delta_time;
     state.time_scale = s.time_scale;
     state.vsync_count = s.vsync_count;
@@ -4383,10 +4384,10 @@ int run(const Options& options) {
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);
 
-        // Unity's catch-up loop: fixed steps until fixed time reaches game time (using the current
-        // fixedDeltaTime on each step check via timing::step_fixed_time). deltaTime is already
-        // capped by maximumDeltaTime, which bounds the steps per frame, and fixedDeltaTime stays
-        // >= 0.0001 (its setter), so this ends.
+        // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current
+        // fixedDeltaTime, skips frames whose sampled timeScale is 0, bounds per-frame work with
+        // maximumDeltaTime across step changes, publishes fixedTime, and snapshots fixed_step_delta_time
+        // so Time.deltaTime, animation, and Physics2D share one delta for the entire step.
         // What comes before FixedUpdate in the tree (UniTask's LastEarlyUpdate, say) sees the frame's time.
         player_loop::enter_fixed_update();
         state.in_fixed_update = true;
@@ -4396,7 +4397,7 @@ int run(const Options& options) {
         static profile::Counter* const rendering = profile::counter("player: render");
         static profile::Counter* const audio_frame = profile::counter("player: audio frame end");
         while (timing::step_fixed_time()) {
-            const float step_dt = state.fixed_delta_time;
+            const float step_dt = state.fixed_step_delta_time;
             profile::Scope timed(fixed_updates);
             player_loop::begin_fixed_step();
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);

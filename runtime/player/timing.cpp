@@ -27,6 +27,8 @@ double g_fixed_step = 0;          // deterministic mode: seconds per frame (RADI
                                   // fixedDeltaTime from the first frame on)
 double g_frame_start = 0;         // real time the current frame started
 double g_next_deadline = 0;       // targetFrameRate pacing
+float g_frame_time_scale = 1.0f;  // state.time_scale sampled at advance_frame_time
+double g_frame_fixed_elapsed = 0; // fixed-time advance already executed in the current frame
 
 // Stats for the log: real frame times over a window.
 int g_stat_frames = 0;
@@ -105,13 +107,7 @@ void begin_frame(int frame) {
     }
     const double real_dt = t - g_frame_start;
     g_frame_start = t;
-    state.frame_count = frame;
-    state.unscaled_delta_time = dt;
-    // maximumDeltaTime caps the scaled delta (Time.deltaTime), and with it how far game time and
-    // so the FixedUpdate catch-up can run in one frame. unscaledDeltaTime stays the real delta.
-    state.delta_time = std::min(dt * state.time_scale, state.maximum_delta_time);
-    state.unscaled_time += dt;
-    state.time += state.delta_time;
+    advance_frame_time(frame, dt);
 
     // A line every 300 frames: real frame rate and FixedUpdate rate.
     if (frame == 1) {
@@ -142,22 +138,48 @@ void begin_frame(int frame) {
     }
 }
 
+void advance_frame_time(int frame, float dt) {
+    state.frame_count = frame;
+    state.unscaled_delta_time = dt;
+    g_frame_time_scale = state.time_scale;
+    g_frame_fixed_elapsed = 0.0;
+    // maximumDeltaTime caps the scaled delta (Time.deltaTime), and with it how far game time and
+    // so the FixedUpdate catch-up can run in one frame. unscaledDeltaTime stays the real delta.
+    state.delta_time = std::min(dt * state.time_scale, state.maximum_delta_time);
+    state.unscaled_time += dt;
+    state.time += state.delta_time;
+}
+
 double frame_work_seconds() { return now() - g_frame_start; }
 
 bool step_fixed_time() {
     if (!(state.fixed_delta_time > 0)) return false;
+    // Paused frames skip FixedUpdate entirely, even if fixedDeltaTime was lowered with a
+    // leftover partial-step remainder from an earlier frame.
+    if (!(g_frame_time_scale > 0.0f)) return false;
+    // Bound fixed-step work per frame consistently with maximumDeltaTime across step changes.
+    // On a constant fixedDeltaTime = f schedule, the prior leftover r < f - 1e-9 and this frame's
+    // delta <= M, so before the final due step n, (n - 1) * f = g_frame_fixed_elapsed < M; allowing
+    // a step while g_frame_fixed_elapsed <= M + 1e-9 preserves constant-step schedules identically
+    // (including fixedDeltaTime > maximumDeltaTime, since step 1 starts at 0) while capping a
+    // shrunk-step catch-up burst to maximumDeltaTime + one step per frame.
+    const double max_dt = double(state.maximum_delta_time);
+    if (g_frame_fixed_elapsed > max_dt + 1e-9) return false;
     // The first fixed step runs at time 0 (when time moves); every subsequent step evaluates
     // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
     // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
     // waiting on a step time pre-committed with the old fixedDeltaTime.
-    const double next = state.fixed_steps == 0
-                            ? 0.0
-                            : state.fixed_time + double(state.fixed_delta_time);
+    const float step_dt = state.fixed_delta_time;
+    const double advance = state.fixed_steps == 0 ? 0.0 : double(step_dt);
+    const double next = state.fixed_steps == 0 ? 0.0 : state.fixed_time + advance;
     const bool due = next < state.time - 1e-9 ||
                      (next <= state.time + 1e-9 && state.time_scale > 0);
     if (!due) return false;
+    // Publish Time.fixedTime and snapshot this step's delta before FixedUpdate dispatch.
     state.fixed_time = next;
+    state.fixed_step_delta_time = step_dt;
     state.fixed_steps++;
+    g_frame_fixed_elapsed += advance;
     return true;
 }
 

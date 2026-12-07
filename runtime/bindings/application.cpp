@@ -122,7 +122,7 @@ RADICAL_ICALL("UnityEngine.QualitySettings::get_vSyncCount()", int32_t, quality_
 // --- Time --------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Time::get_deltaTime()", float, time_get_delta_time, ()) {
-    return state.in_fixed_update ? state.fixed_delta_time : state.delta_time;
+    return state.in_fixed_update ? state.fixed_step_delta_time : state.delta_time;
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_unscaledDeltaTime()", float, time_get_unscaled_delta_time, ()) {

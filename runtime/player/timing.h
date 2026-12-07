@@ -24,10 +24,17 @@ namespace radical::player::timing {
 
 void init();                 // at start, after the settings are in player::state
 void begin_frame(int frame); // sets the frame's time in player::state
-// Unity's fixed-step catch-up check (TimeManager::StepFixedTime): evaluates the next step
-// against state.time using the current state.fixed_delta_time (not a timestamp pre-committed
-// with the previous step's fixedDeltaTime). Advances state.fixed_time and state.fixed_steps
-// when due and returns true; returns false when caught up.
+// Applies one frame's unscaled delta to player::state (sampling timeScale, capping scaled
+// deltaTime at maximumDeltaTime, and resetting the per-frame fixed-step budget). Called by
+// begin_frame and directly by unit tests that drive synthetic frame deltas.
+void advance_frame_time(int frame, float unscaled_dt);
+// Fixed-step catch-up check following Unity's documented Time.fixedDeltaTime, Time.timeScale
+// and Time.maximumDeltaTime rules: evaluates the next step against state.time using the current
+// state.fixed_delta_time (rather than a timestamp pre-committed with the previous step's
+// fixedDeltaTime), skips fixed steps on frames whose sampled timeScale is 0, and bounds
+// per-frame fixed-step work consistently with state.maximum_delta_time across step changes.
+// When due, publishes state.fixed_time, snapshots state.fixed_step_delta_time for the in-flight
+// step, increments state.fixed_steps, and returns true; returns false when caught up.
 bool step_fixed_time();
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
 // Real seconds since the current frame started: its own work so far, before any pacing sleep.
