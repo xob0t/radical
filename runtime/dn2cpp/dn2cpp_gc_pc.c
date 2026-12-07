@@ -2,6 +2,9 @@
  * patch's DN2CPP_GC_SOURCE): upstream bdwgc's single-file build, with dn2cpp's own configuration (MANUAL_VDB), and the
  * missed-barrier check (gc/barrier_verify.inc, RADICAL_GC_VERIFY_BARRIERS), which needs bdwgc's internals and so
  * this translation unit. */
+#if defined(GC_THREADS) && !defined(PARALLEL_MARK)
+#define PARALLEL_MARK 1
+#endif
 #include "extra/gc.c"
 
 #include "gc/barrier_verify.inc"
