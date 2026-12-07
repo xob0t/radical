@@ -14,6 +14,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
 #include "test_assert.h"
 
 namespace radical::bindings {
@@ -342,7 +343,50 @@ int main() {
         std::vector<Object*> b_res = bindings::find_objects_of_type_for_test(class_b);
         expect(b_res.size() == 1 && b_res[0] == b1, "FindObjectsByType finds B without cross-class leakage");
 
+        // Same-batch add+destroy and lazy managed_class promotion under incremental delta tracking.
+        MonoBehaviour* transient = make_mb(class_a);
+        delete transient;
+        MonoBehaviour* lazy = new MonoBehaviour();
+        std::vector<Object*> before_bind = bindings::find_objects_of_type_for_test(class_b);
+        expect(before_bind.size() == 1 && before_bind[0] == b1,
+               "FindObjectsByType ignores transient deleted object and untyped object before class bind");
+        lazy->managed_class.store(class_b, std::memory_order_release);
+        std::vector<Object*> after_bind = bindings::find_objects_of_type_for_test(class_b);
+        expect(after_bind.size() == 2 &&
+                   ((after_bind[0] == b1 && after_bind[1] == lazy) ||
+                    (after_bind[0] == lazy && after_bind[1] == b1)),
+               "FindObjectsByType promotes lazily bound MonoBehaviour on unchanged generation");
+
+        // Interface queries still match MonoBehaviours even when managed::classes.mono_behaviour is unrelated.
+        static int tag_mb_base = 0, tag_iface = 0, tag_other = 0;
+        auto* prev_mb_cls = managed::classes.mono_behaviour;
+        auto* prev_get_flags = il2cpp::il2cpp_class_get_flags;
+        managed::classes.mono_behaviour = reinterpret_cast<Il2CppClass*>(&tag_mb_base);
+        il2cpp::il2cpp_class_get_flags = +[](const Il2CppClass* k) -> int {
+            return k == reinterpret_cast<const Il2CppClass*>(&tag_iface) ? 0x20 : 0;
+        };
+        il2cpp::il2cpp_class_is_subclass_of = +[](Il2CppClass* k, Il2CppClass* base, bool check_ifaces) -> bool {
+            if (k == base) return true;
+            if (k == reinterpret_cast<Il2CppClass*>(&tag_a) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_mb_base))
+                return true;
+            if (check_ifaces && k == reinterpret_cast<Il2CppClass*>(&tag_a) &&
+                base == reinterpret_cast<Il2CppClass*>(&tag_iface))
+                return true;
+            return false;
+        };
+        std::vector<Object*> iface_res =
+            bindings::find_objects_of_type_for_test(reinterpret_cast<Il2CppClass*>(&tag_iface));
+        expect(iface_res.size() == 1 && iface_res[0] == a3,
+               "FindObjectsByType still scans MonoBehaviours for interface queries");
+        std::vector<Object*> other_res =
+            bindings::find_objects_of_type_for_test(reinterpret_cast<Il2CppClass*>(&tag_other));
+        expect(other_res.empty(), "FindObjectsByType skips MonoBehaviours for unrelated non-interface types");
+
+        managed::classes.mono_behaviour = prev_mb_cls;
+        il2cpp::il2cpp_class_get_flags = prev_get_flags;
         il2cpp::il2cpp_class_is_subclass_of = prev_is_sub;
+        retire_object(lazy);
         retire_object(a2);
         retire_object(a3);
         retire_object(b1);

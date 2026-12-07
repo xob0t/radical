@@ -86,7 +86,7 @@ void set_width_curve(LineParameters* r, intptr_t curve) {
     if (!r) return;
     std::vector<NativeKeyframe> keys;
     if (std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(curve)) {
-        std::lock_guard<std::mutex> lock(nc->mutex);
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
         keys = nc->keys;
     }
     r->width_curve.set_keys(keys);

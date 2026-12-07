@@ -795,6 +795,78 @@ int main() {
         for (Placeholder* p : pool) delete p;
     }
 
+    // 22. Fast evaluate_animation_curve (main-thread cache, off-main destroy deferral, concurrent rw),
+    // ClassCache::view(), and Transform::position() unrotated fast path.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        profile::set_main_thread();
+        NativeKeyframe ks[2];
+        ks[0].time = 0.0f;
+        ks[0].value = 1.0f;
+        ks[0].out_tangent = 2.0f;
+        ks[1].time = 1.0f;
+        ks[1].value = 3.0f;
+        ks[1].in_tangent = 2.0f;
+        NativeAnimationCurve* c1 = create_animation_curve(ks, 2);
+        const intptr_t p1 = reinterpret_cast<intptr_t>(c1);
+        // Prime cache and verify repeated main-thread cache hits.
+        expect(approx(evaluate_animation_curve(p1, 0.5f), 2.0f) && approx(evaluate_animation_curve(p1, 0.25f), 1.5f),
+               "evaluate_animation_curve() evaluates via main-thread cache");
+        // Concurrent readers + writer + off-main destroy.
+        std::atomic<bool> stop{false};
+        std::atomic<bool> bad{false};
+        std::thread reader([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                float v = evaluate_animation_curve(p1, 0.5f);
+                if (v < 0.0f || v > 10.0f) bad.store(true, std::memory_order_relaxed);
+            }
+        });
+        for (int i = 0; i < 200; i++) {
+            float v = evaluate_animation_curve(p1, 0.5f);
+            if (!approx(v, 2.0f)) bad.store(true, std::memory_order_relaxed);
+        }
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        expect(!bad.load(), "evaluate_animation_curve() is thread-safe under concurrent readers");
+        // Off-main destroy must invalidate immediately and defer freeing to flush_graveyard().
+        std::thread destroyer([p1]() { destroy_animation_curve(p1); });
+        destroyer.join();
+        expect(approx(evaluate_animation_curve(p1, 0.5f), 0.0f) && acquire_animation_curve(p1) == nullptr,
+               "evaluate_animation_curve() invalidates immediately after off-main destroy");
+        flush_graveyard();
+
+        // ClassCache::view() returns live objects without rebuilding on stable generation and updates on churn.
+        ClassCache<Camera> cam_cache(ClassID::Camera);
+        bool rebuilt = false;
+        const size_t base_cams = cam_cache.view(&rebuilt).size();
+        auto* cam = new Camera();
+        const size_t after_add = cam_cache.view(&rebuilt).size();
+        expect(rebuilt && after_add == base_cams + 1, "ClassCache::view() rebuilds when a Camera is added");
+        const size_t stable = cam_cache.view(&rebuilt).size();
+        expect(!rebuilt && stable == after_add, "ClassCache::view() hits cache on stable generation");
+        delete cam;
+        const size_t after_del = cam_cache.view(&rebuilt).size();
+        expect(rebuilt && after_del == base_cams, "ClassCache::view() rebuilds when a Camera is destroyed");
+
+        // Transform::position() unrotated + rotated chains.
+        auto* t_root = new Transform();
+        t_root->local_position = {10.0f, 20.0f, 30.0f};
+        t_root->local_scale = {2.0f, 3.0f, 4.0f};
+        auto* t_child = new Transform();
+        t_child->local_position = {1.0f, 2.0f, 3.0f};
+        t_child->set_parent(t_root, false);
+        const Vector3 p_unrot = t_child->position();
+        expect(approx(p_unrot.x, 12.0f) && approx(p_unrot.y, 26.0f) && approx(p_unrot.z, 42.0f),
+               "Transform::position() fast unrotated path applies parent scale and translation");
+        // 90 deg around Z: (x, y) -> (-y, x)
+        t_root->local_rotation = {0.0f, 0.0f, std::sqrt(0.5f), std::sqrt(0.5f)};
+        const Vector3 p_rot = t_child->position();
+        expect(approx(p_rot.x, 4.0f) && approx(p_rot.y, 22.0f) && approx(p_rot.z, 42.0f),
+               "Transform::position() rotated parent path applies rotation accurately");
+        delete t_child;
+        delete t_root;
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

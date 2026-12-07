@@ -657,6 +657,8 @@ int32_t instance_id_offset();
 // this snapshot is released. Non-copyable and non-movable (C++17 guaranteed copy elision covers returns).
 // Destroy on the same thread that created it; keep snapshots short-lived and do not hold one across managed
 // callbacks or object destruction (a thread holding an ObjectSnapshot must not destroy Objects).
+struct ClassDeltaBatch;
+
 class ObjectSnapshot {
 public:
     ObjectSnapshot() = default;
@@ -677,6 +679,8 @@ private:
     friend ObjectSnapshot all_objects();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
+    friend struct ClassDeltaBatch;
+    friend ClassDeltaBatch drain_class_delta(ClassID id);
     ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
     std::vector<Object*> objects_;
     std::thread::id owner_{};
@@ -695,6 +699,19 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);
+// Incremental lifecycle batch for a class id (for ClassGroupCache in FindObjectsByType):
+// - On the first call (or after an overflow of >4096 queued events), `full_reset` is true and `events` holds
+//   {o, true} for every currently live object of `id`.
+// - On subsequent calls, `events` holds chronological {o, true} (registered) and {o, false} (begin_destroy)
+//   entries since the previous drain. Never dereference pointers from {o, false} entries!
+// `snapshot` keeps all live objects alive while the caller updates its index; drop it before calling managed code.
+struct ClassDeltaBatch {
+    bool full_reset = false;
+    uint64_t generation = 0;
+    std::vector<std::pair<Object*, bool>> events;
+    ObjectSnapshot snapshot;
+};
+ClassDeltaBatch drain_class_delta(ClassID id);
 // Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
 uint64_t layer_generation();
 void bump_layer_generation();
@@ -727,6 +744,15 @@ public:
         return get_impl(nullptr, &less, rebuilt);
     }
 
+    // Zero-refcount read-only view for tight main-thread queries that neither invoke managed callbacks nor
+    // create/destroy objects while iterating.
+    const std::vector<T*>& view(bool* rebuilt = nullptr) { return *view_impl(nullptr, nullptr, rebuilt); }
+
+    template <class Compare>
+    const std::vector<T*>& view(Compare&& less, bool* rebuilt = nullptr) {
+        return *view_impl(nullptr, &less, rebuilt);
+    }
+
     template <class Keep, class Compare>
     Snapshot get_filtered(Keep&& keep, Compare&& less, bool* rebuilt = nullptr) {
         return get_impl(&keep, &less, rebuilt);
@@ -736,7 +762,7 @@ public:
 
 private:
     template <class KeepPtr, class ComparePtr>
-    Snapshot get_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
+    const Snapshot& view_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
         const uint64_t gen = class_generation(id_);
         if (list_ && gen == generation_) {
             if (rebuilt) *rebuilt = false;
@@ -753,6 +779,11 @@ private:
         list_ = std::make_shared<const std::vector<T*>>(std::move(out));
         if (rebuilt) *rebuilt = true;
         return list_;
+    }
+
+    template <class KeepPtr, class ComparePtr>
+    Snapshot get_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
+        return view_impl(keep, less, rebuilt);
     }
 
     ClassID id_;
@@ -944,25 +975,61 @@ struct NativeKeyframe {
 };
 static_assert(sizeof(NativeKeyframe) == 28, "UnityEngine.Keyframe layout");
 
+// Lightweight reader-writer spinlock satisfying Lockable + SharedLockable.
+// Used by NativeAnimationCurve so uncontended Evaluate() calls take a single atomic fetch_add/fetch_sub
+// instead of a pthread/Vita lwmutex lock, while rare writers stay strictly exclusive.
+struct SpinRwMutex {
+    std::atomic<uint32_t> state{0};  // bit 0: writer active; bits 1..31: active reader count (step 2)
+
+    void lock() {
+        for (;;) {
+            uint32_t expected = 0;
+            if (state.compare_exchange_weak(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+            std::this_thread::yield();
+        }
+    }
+    bool try_lock() {
+        uint32_t expected = 0;
+        return state.compare_exchange_strong(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+    void unlock() { state.fetch_sub(1u, std::memory_order_release); }
+
+    void lock_shared() {
+        for (;;) {
+            uint32_t prev = state.fetch_add(2u, std::memory_order_acquire);
+            if ((prev & 1u) == 0u) return;
+            state.fetch_sub(2u, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    }
+    void unlock_shared() { state.fetch_sub(2u, std::memory_order_release); }
+};
+
 struct NativeAnimationCurve {
-    // Unity marks AnimationCurve bindings thread-safe; guard all reads/writes with `mutex`.
-    mutable std::mutex mutex;
+    using Mutex = SpinRwMutex;
+    // Unity marks AnimationCurve bindings thread-safe; guard writes with `mutex` (exclusive) and
+    // reads with `mutex.lock_shared()` or exclusive `mutex`.
+    mutable Mutex mutex;
     std::vector<NativeKeyframe> keys;
     int32_t pre_wrap_mode = 8;   // UnityEngine.WrapMode.ClampForever
     int32_t post_wrap_mode = 8;  // UnityEngine.WrapMode.ClampForever
     int32_t rotation_order = 4;
+    std::atomic<bool> alive{true};
 
     NativeAnimationCurve() = default;
     NativeAnimationCurve(const NativeAnimationCurve&) = delete;
     NativeAnimationCurve& operator=(const NativeAnimationCurve&) = delete;
 
     float evaluate(float time) const;
+    float evaluate_unlocked(float time) const;
     int32_t add_key(const NativeKeyframe& key);
     int32_t add_key_locked(const NativeKeyframe& key);
 };
 NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
                                              int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
 std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr);
+float evaluate_animation_curve(intptr_t ptr, float time);
 NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
 void destroy_animation_curve(intptr_t ptr);
 

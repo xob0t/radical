@@ -708,7 +708,7 @@ private:
                     std::memcpy(&ptr, cb + ptr_off, sizeof ptr);
                     if (std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(ptr)) {
                         NativeAnimationCurve* nc = held.get();
-                        std::lock_guard<std::mutex> lock(nc->mutex);
+                        std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
                         nc->keys = std::move(keys);
                         nc->pre_wrap_mode = pre_wrap;
                         nc->post_wrap_mode = post_wrap;
@@ -1051,7 +1051,7 @@ private:
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_c) + ptr_off, sizeof sp);
                     NativeAnimationCurve* dn = nullptr;
                     if (auto sn = acquire_animation_curve(sp)) {
-                        std::lock_guard<std::mutex> lock(sn->mutex);
+                        std::lock_guard<NativeAnimationCurve::Mutex> lock(sn->mutex);
                         dn = create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
                                                     sn->post_wrap_mode, sn->rotation_order);
                     } else {
