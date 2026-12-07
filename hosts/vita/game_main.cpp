@@ -1454,7 +1454,17 @@ int run_game() {
     return rc;
 }
 
-void* managed_main(void*) {
+struct ManagedMainArgs {
+    platform::WakeSignal* done;
+};
+
+void* managed_main(void* arg) {
+    struct NotifyOnExit {
+        platform::WakeSignal* done;
+        ~NotifyOnExit() {
+            if (done) done->notify();
+        }
+    } notify_exit{static_cast<ManagedMainArgs*>(arg)->done};
     void* top = stack_top_of_current_thread();
     GC_stackbottom = static_cast<char*>(top);
     __stack_base__ = top;
@@ -1498,11 +1508,13 @@ int main() {
         RWARN("host", "env %s ignored: a TEST-ONLY control, and this VPK was built without test controls "
               "(tools/recovered/build.py --vita-test-controls)", e.c_str());
 
+    platform::WakeSignal managed_done;
+    ManagedMainArgs managed_args{&managed_done};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
     pthread_t thread;
-    const int created = pthread_create(&thread, &attr, managed_main, nullptr);
+    const int created = pthread_create(&thread, &attr, managed_main, &managed_args);
     pthread_attr_destroy(&attr);
     if (created != 0) {
         RERROR("host", "pthread_create failed");
@@ -1511,6 +1523,10 @@ int main() {
         sceKernelExitProcess(1);
         return 1;
     }
+    // Block on a kernel semaphore while managed_main runs instead of sitting in pthread_join:
+    // vitasdk's pthread-embedded pthread_join uses a cancellable wait that polls every 500 us
+    // (~7-8% of a core on the console). Reap the pthread only after managed_main signals exit.
+    managed_done.wait();
     pthread_join(thread, nullptr);
     stop_resume_watch();
     trophy::shutdown();
