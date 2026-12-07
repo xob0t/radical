@@ -247,7 +247,7 @@ index e49904d..43d2040 100644
              g_inflight_exc_count--;
              return;
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index e4dd0c8..353686c 100644
+index e4dd0c8..7304ce0 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -261,7 +261,7 @@ index e4dd0c8..353686c 100644
  #endif
  #ifdef _WIN32
  // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
-@@ -47,6 +47,56 @@
+@@ -47,6 +47,57 @@
  
  #include "dn2cpp_runtime_internal.h" // cross-TU internals of the split runtime unit
  
@@ -270,6 +270,7 @@ index e4dd0c8..353686c 100644
 +
 +#ifdef __vita__
 +#include <psp2/kernel/modulemgr.h>
++#include <psp2/kernel/threadmgr.h>
 +
 +// The first byte of the eboot's data segment (the linker script's symbol).
 +extern char __data_start[];
@@ -318,7 +319,7 @@ index e4dd0c8..353686c 100644
  // Boehm GC is vendored under third_party/bdwgc and compiled into the runtime
  // (see gates/_common.sh::_cache_gc_obj). DN2CPP_USE_BOEHM_GC is defined by
  // default; build with DN2CPP_NO_GC=1 to opt out to the calloc fallback.
-@@ -507,6 +557,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+@@ -507,6 +558,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
      if (selfRoots)
          dn2cpp_gc_register_host_image_roots();
  #endif
@@ -358,7 +359,7 @@ index e4dd0c8..353686c 100644
  #ifdef __EMSCRIPTEN__
      // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
      // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
-@@ -1167,8 +1250,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
+@@ -1167,8 +1251,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
  {
      if (bytes == 0)
          return;
@@ -368,7 +369,7 @@ index e4dd0c8..353686c 100644
  }
  
  int dn2cpp_gc_kernel_write_unsafe(const void* p)
-@@ -1331,8 +1414,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1331,8 +1415,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // equivalent (note the reversed (size, alignment) argument order), paired
      // with _aligned_free/_aligned_realloc below rather than plain free/realloc
      // (mixing the two allocator families corrupts the heap on Windows).
@@ -380,7 +381,7 @@ index e4dd0c8..353686c 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1355,7 +1440,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,7 +1441,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
  // to a plain AlignedAlloc, matching realloc / .NET.
  void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignment)
  {
@@ -389,7 +390,7 @@ index e4dd0c8..353686c 100644
      // _aligned_realloc does its own copy-and-free (and behaves like
      // _aligned_malloc when ptr is null), so no manual copy is needed here —
      // unlike the portable arm below, which has no such primitive to call.
-@@ -1393,7 +1478,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
+@@ -1393,7 +1479,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
  
  void dn2cpp_native_aligned_free(void* ptr)
  {
@@ -398,7 +399,43 @@ index e4dd0c8..353686c 100644
      _aligned_free(ptr); // _aligned_free(nullptr) is a no-op too
  #else
      // macOS/Linux release aligned_alloc memory with plain free; free(nullptr) is
-@@ -1571,11 +1656,11 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1545,6 +1631,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
+     }
+ }
+ 
++#ifdef __vita__
++// Kernel-semaphore wake-up for the Vita finalizer thread: replaces the 2 ms sleep-poll loop
++// (~1.5% of a core when idle) without introducing any user-space mutex that a GC callback could
++// contend on. Binary semaphore (maxCount=1) + seq_cst waiting flag prevents lost wakeups.
++std::atomic<int> g_finalizer_sema{-1};
++std::atomic<int> g_finalizer_waiting{0};
++
++inline void dn2cpp_finalizer_wake() noexcept
++{
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (g_finalizer_waiting.load(std::memory_order_relaxed) != 0)
++    {
++        const SceUID sema = static_cast<SceUID>(g_finalizer_sema.load(std::memory_order_acquire));
++        if (sema >= 0)
++            sceKernelSignalSema(sema, 1);
++    }
++}
++#endif
++
+ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+ {
+     // Fast path: claim a ring slot only when there is room (a CAS claim, not a
+@@ -1562,6 +1667,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+             // exceeds any fixed capacity, and real .NET's f-reachable queue
+             // never drops or blocks.
+             dn2cpp_finalizer_spill_push(static_cast<Dn2CppObject*>(obj));
++#ifdef __vita__
++            dn2cpp_finalizer_wake();
++#endif
+             return;
+         }
+         // Release-store publishes obj: it pairs with the finalizer thread's
+@@ -1571,11 +1679,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
          // drained and cleared.
          if (g_finalizer_head.compare_exchange_weak(h, h + 1, std::memory_order_relaxed))
          {
@@ -409,10 +446,65 @@ index e4dd0c8..353686c 100644
              dn2cpp_gc_write_barrier(&g_finalizer_ring[h % kFinalizerRingCapacity]);
 +            g_finalizer_ring[h % kFinalizerRingCapacity].store(
 +                static_cast<Dn2CppObject*>(obj), std::memory_order_release);
++#ifdef __vita__
++            dn2cpp_finalizer_wake();
++#endif
              return;
          }
      }
-@@ -2368,6 +2453,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
+@@ -2105,7 +2216,30 @@ void dn2cpp_finalizer_thread_main()
+                 dn2cpp_scrub_stack();
+                 ranSinceIdle = false;
+             }
++#ifdef __vita__
++            const SceUID sema = static_cast<SceUID>(g_finalizer_sema.load(std::memory_order_acquire));
++            if (sema >= 0)
++            {
++                g_finalizer_waiting.store(1, std::memory_order_seq_cst);
++                // Re-check every producer condition after publishing g_finalizer_waiting=1
++                // (paired with the seq_cst fence in dn2cpp_finalizer_wake()) so no wakeup can
++                // be lost between the empty checks above and parking on the semaphore.
++                const bool has_work =
++                    slot.load(std::memory_order_acquire) != nullptr ||
++                    g_finalizer_spill_enqueued.load(std::memory_order_acquire) !=
++                        g_finalizer_spill_drained.load(std::memory_order_acquire) ||
++                    g_finalizer_stop.load(std::memory_order_acquire) != 0;
++                if (!has_work)
++                    sceKernelWaitSema(sema, 1, nullptr);
++                g_finalizer_waiting.store(0, std::memory_order_relaxed);
++            }
++            else
++            {
++                sceKernelDelayThread(2000);
++            }
++#else
+             std::this_thread::sleep_for(std::chrono::milliseconds(2));
++#endif
+             continue;
+         }
+         // Clear the slot before running the finalizer: a wrapped producer can
+@@ -2138,6 +2272,10 @@ void dn2cpp_ensure_finalizer_thread()
+     std::call_once(once, [] {
+         g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
+             GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
++#ifdef __vita__
++        const SceUID sema = sceKernelCreateSema("dn2cpp_finalizer", 0, 0, 1, nullptr);
++        g_finalizer_sema.store(static_cast<int>(sema), std::memory_order_release);
++#endif
+     });
+     // Manual-drain mode (Godot): no background thread — the ring is drained
+     // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
+@@ -2172,6 +2310,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
+             return 0;
+     }
+     g_finalizer_stop.store(1, std::memory_order_release);
++#ifdef __vita__
++    dn2cpp_finalizer_wake();
++#endif
+     while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
+     {
+         if (!infinite && std::chrono::steady_clock::now() >= deadline)
+@@ -2368,6 +2509,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
  }
  #endif
  
@@ -430,7 +522,7 @@ index e4dd0c8..353686c 100644
  void dn2cpp_gc_collect()
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -2828,8 +2924,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
+@@ -2828,8 +2980,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
      // The ephemeron read contract: the dependent is handed out only while the
      // target is still alive (a collected/nulled target yields (null, null)).
      Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
@@ -441,7 +533,7 @@ index e4dd0c8..353686c 100644
      return target;
  }
  
-@@ -3060,3 +3157,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3060,3 +3213,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
