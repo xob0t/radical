@@ -976,6 +976,7 @@ void reconcile(ParticleSystem* ps) {
     } else {
         // Deactivation stops and clears, as Unity's does.
         ps->playing = ps->emitting = ps->paused = false;
+        ps->needs_prewarm = false;
         ps->particles.clear();
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
@@ -1014,13 +1015,16 @@ void play(ParticleSystem* ps) {
     restart_cycle(ps);
     ps->playing = true;
     ps->emitting = true;
-    if (ps->cfg().main.prewarm && ps->cfg().main.looping && !ps->sub_emitter) prewarm(ps);
+    // Defer prewarm to the first update/step (matching Unity) so pooled or instantiated objects
+    // activated with Play On Awake before transform.position is set prewarm at their final position.
+    ps->needs_prewarm = ps->cfg().main.prewarm && ps->cfg().main.looping && !ps->sub_emitter;
 }
 
 void stop(ParticleSystem* ps, int32_t behavior) {
     if (!simulated(ps)) return;
     ps->emitting = false;
     ps->paused = false;
+    ps->needs_prewarm = false;
     if (behavior == 0) {
         ps->particles.clear();
         set_listed_nonempty(ps, false);
@@ -1063,6 +1067,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->playing = ps->emitting = ps->paused = false;
+        ps->needs_prewarm = false;
     }
     if (!ps->playing) {
         restart_cycle(ps);
@@ -1082,6 +1087,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
 
 void set_time(ParticleSystem* ps, float t) {
     if (!ps) return;
+    ps->needs_prewarm = false;
     const float dur = std::max(ps->cfg().main.duration, 1e-4f);
     ps->time = std::clamp(t, 0.0f, dur);
     // Bursts before the new time are done.
@@ -1126,7 +1132,14 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
 
 }  // namespace
 
-void step(ParticleSystem* ps, float dt) { step_impl(ps, dt, nullptr, nullptr); }
+void step(ParticleSystem* ps, float dt) {
+    if (ps && ps->needs_prewarm && dt > 0) {
+        ps->needs_prewarm = false;
+        if (ps->playing && ps->emitting && ps->cfg().main.prewarm && ps->cfg().main.looping && !ps->sub_emitter)
+            prewarm(ps);
+    }
+    step_impl(ps, dt, nullptr, nullptr);
+}
 
 size_t active_system_count() { return g_active.size(); }
 
@@ -1163,6 +1176,10 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         const MainModule& m = ps->cfg().main;
         const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
         if (!(d > 0)) continue;
+        if (ps->needs_prewarm) {
+            ps->needs_prewarm = false;
+            if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
+        }
         // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
         // position stepped linearly from last frame's position to this frame's across the sub-steps.
         const Transform* t = ps->game_object->transform();
