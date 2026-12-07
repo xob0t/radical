@@ -88,6 +88,12 @@ std::vector<SortedPair> g_sorted_before;
 std::vector<Event> g_dispatch_events;
 std::vector<std::pair<int, Rigidbody2D*>> g_write_order;
 
+inline profile::Counter* physics_counter(profile::Counter*& slot, const char* name) {
+    if (!profile::enabled()) return nullptr;
+    if (!slot) slot = profile::counter(name);
+    return slot;
+}
+
 uint64_t pair_key(int32_t a, int32_t b) {
     if (a > b) std::swap(a, b);
     return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
@@ -373,22 +379,23 @@ PhysicsMaterial2D* material(int32_t id) {
 
 Affine world_affine(const Transform* t) {
     if (!t) return {};
+    // Match Transform::position() and Transform::transform_vector({1,0,0}/{0,1,0}) bit-for-bit in one parent walk.
     Vector3 p = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
-    Vector3 ex = rotate(t->local_rotation, {t->local_scale.x, 0.0f, 0.0f});
-    Vector3 ey = rotate(t->local_rotation, {0.0f, t->local_scale.y, 0.0f});
+    Vector3 ex = rotate(t->local_rotation, {1.0f * t->local_scale.x, 0.0f * t->local_scale.y, 0.0f * t->local_scale.z});
+    Vector3 ey = rotate(t->local_rotation, {0.0f * t->local_scale.x, 1.0f * t->local_scale.y, 0.0f * t->local_scale.z});
     for (const Transform* cur = t->parent; cur; cur = cur->parent) {
-        const Vector3 s = cur->local_scale;
+        const Vector3& s = cur->local_scale;
         const Quaternion& r = cur->local_rotation;
+        p.x *= s.x;
+        p.y *= s.y;
+        p.z *= s.z;
+        if (r.x != 0.0f || r.y != 0.0f || r.z != 0.0f) p = rotate(r, p);
         const Vector3 lp = (cur->class_id == ClassID::Transform) ? cur->local_position : cur->effective_local_position();
-        p = {p.x * s.x, p.y * s.y, p.z * s.z};
-        ex = {ex.x * s.x, ex.y * s.y, ex.z * s.z};
-        ey = {ey.x * s.x, ey.y * s.y, ey.z * s.z};
-        if (r.x != 0.0f || r.y != 0.0f || r.z != 0.0f) {
-            p = rotate(r, p);
-            ex = rotate(r, ex);
-            ey = rotate(r, ey);
-        }
-        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
+        p.x += lp.x;
+        p.y += lp.y;
+        p.z += lp.z;
+        ex = rotate(r, {ex.x * s.x, ex.y * s.y, ex.z * s.z});
+        ey = rotate(r, {ey.x * s.x, ey.y * s.y, ey.z * s.z});
     }
     return {ex.x, ex.y, ey.x, ey.y, p.x, p.y};
 }
@@ -837,8 +844,8 @@ void rebuild_shape(Collider2D* c) {
 std::vector<int32_t> g_shape_pending;
 
 void pose_sync() {
-    static profile::Counter* const p_pose = profile::counter("physics2d: sync (pose)");
-    profile::Scope timed(p_pose);
+    static profile::Counter* p_pose = nullptr;
+    profile::Scope timed(physics_counter(p_pose, "physics2d: sync (pose)"));
     for (Rigidbody2D* rb : g_bodies) {
         if (!rb->body) continue;
         Transform* t = transform_of(rb);
@@ -886,8 +893,8 @@ void sync(bool poses) {
         ensure_world();
     }
     {
-        static profile::Counter* const p_struct = profile::counter("physics2d: sync (structural)");
-        profile::Scope timed(p_struct);
+        static profile::Counter* p_struct = nullptr;
+        profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
         structural();
         apply_pending_shapes();
     }
@@ -1104,6 +1111,7 @@ struct TriggerQuery final : b2QueryCallback {
     b2Fixture* fixture = nullptr;
     int32 child = 0;
     b2Transform self_xf;
+    bool layer_matrix_symmetric = true;
     std::unordered_map<uint64_t, Pair>* out = nullptr;
     bool ReportFixture(b2Fixture* g) override {
         Collider2D* o = detail::collider_of(g);
@@ -1114,14 +1122,20 @@ struct TriggerQuery final : b2QueryCallback {
         // Colliders on one Rigidbody2D never meet; two static colliders never do either.
         if (!self_s->own_body && self_s->host == os.host) return true;
         if (!self_s->moving && !os.moving) return true;
-        if (!may_contact_step(*self_s, os)) return true;
+        const bool ab_ok = may_contact_step(*self_s, os);
+        const bool ba_ok = os.is_trigger ? (layer_matrix_symmetric ? ab_ok : may_contact_step(os, *self_s)) : false;
+        if (!ab_ok && !ba_ok) return true;
         const uint64_t key = pair_key(self_s->id, os.id);
         if ((self_s->multi_fixture || os.multi_fixture) && out->count(key)) return true;
+        const b2Shape* self_shape = fixture->GetShape();
         const b2Shape* oshape = g->GetShape();
         const b2Transform& oxf = g->GetBody()->GetTransform();
         const int32 ochildren = oshape->GetChildCount();
         for (int32 gc = 0; gc < ochildren; gc++) {
-            if (b2TestOverlap(fixture->GetShape(), child, oshape, gc, self_xf, oxf)) {
+            // Match querying from both directions: if (A,B) misses on a grazing pair or asymmetric matrix row,
+            // test (B,A) when both colliders are triggers and B's direction allows contact.
+            if ((ab_ok && b2TestOverlap(self_shape, child, oshape, gc, self_xf, oxf)) ||
+                (ba_ok && b2TestOverlap(oshape, gc, self_shape, child, oxf, self_xf))) {
                 Pair& p = (*out)[key];
                 const bool self_first = self_s->id < os.id;
                 p.a = self_first ? self_s->id : os.id;
@@ -1140,8 +1154,17 @@ struct TriggerQuery final : b2QueryCallback {
 
 // Overlapping trigger pairs, by each trigger's AABB query and Box2D's overlap test.
 void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
-    static profile::Counter* const p_trig = profile::counter("physics2d: trigger_pairs");
-    profile::Scope timed(p_trig);
+    static profile::Counter* p_trig = nullptr;
+    profile::Scope timed(physics_counter(p_trig, "physics2d: trigger_pairs"));
+    bool symmetric = true;
+    for (int i = 0; i < 32 && symmetric; i++) {
+        for (int j = i + 1; j < 32; j++) {
+            if (((g_settings.layer_collision[i] >> j) & 1u) != ((g_settings.layer_collision[j] >> i) & 1u)) {
+                symmetric = false;
+                break;
+            }
+        }
+    }
     for (size_t si = 0; si < g_step_cols.size(); si++) {
         const StepCol& sc = g_step_cols[si];
         if (!sc.is_trigger) continue;
@@ -1156,6 +1179,7 @@ void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
                 q.fixture = f;
                 q.child = child;
                 q.self_xf = xf;
+                q.layer_matrix_symmetric = symmetric;
                 q.out = &out;
                 g_world->QueryAABB(&q, f->GetAABB(child));
             }
@@ -1165,8 +1189,8 @@ void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
 
 // Touching, enabled contacts of Box2D, grouped per collider pair.
 void find_collision_pairs(std::unordered_map<uint64_t, Pair>& out) {
-    static profile::Counter* const p_coll = profile::counter("physics2d: collision_pairs");
-    profile::Scope timed(p_coll);
+    static profile::Counter* p_coll = nullptr;
+    profile::Scope timed(physics_counter(p_coll, "physics2d: collision_pairs"));
     for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
         if (!ct->IsTouching() || !ct->IsEnabled()) continue;
         Collider2D* ca = detail::collider_of(ct->GetFixtureA());
@@ -1249,8 +1273,8 @@ bool asleep(const Collider2D* c) { return !c || !c->host || !c->host->IsAwake() 
 // Exits, then Enters, then Stays; triggers before collisions in each. A pair whose kind or epochs changed is an Exit
 // of the old contact and an Enter of the new one.
 void make_events(const std::unordered_map<uint64_t, Pair>& now) {
-    static profile::Counter* const p_ev = profile::counter("physics2d: make_events");
-    profile::Scope timed(p_ev);
+    static profile::Counter* p_ev = nullptr;
+    profile::Scope timed(physics_counter(p_ev, "physics2d: make_events"));
     g_events.clear();
     g_sorted_now.clear();
     g_sorted_now.reserve(now.size());
@@ -1329,7 +1353,7 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
             const StepCol* sa = step_col(p.step_idx_a);
             const StepCol* sb = step_col(p.step_idx_b);
             if (use_default_only && !any_early_callback) {
-                const uint8_t mask = (sa ? sa->msg_mask : 0u) | (sb ? sb->msg_mask : 0u);
+                const uint8_t mask = (!sa || !sb) ? 0xffu : uint8_t(sa->msg_mask | sb->msg_mask);
                 if (mask & enter_bit) any_early_callback = true;
             }
             Event e = p.info;
@@ -1339,7 +1363,11 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
             g_events.push_back(std::move(e));
         }
     }
-    const bool skip_unlistened_trigger_stay = use_default_only && !log_all_events() && !any_early_callback;
+    const bool may_skip_trigger_stay = use_default_only && !log_all_events();
+    // Once any earlier handler (Exit, Enter, or an earlier TriggerStay) can execute managed code in this step, it
+    // could install an OnTriggerStay2D receiver on a later continuing pair; keep all later TriggerStays so dispatch
+    // resolves them live.
+    bool any_prior_callback = any_early_callback;
     for (int pass = 0; pass < 2; pass++) {  // Stay
         const bool triggers = pass == 0;
         for (const SortedPair& sp : g_sorted_now) {
@@ -1348,9 +1376,13 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
             const StepCol* sa = step_col(p.step_idx_a);
             const StepCol* sb = step_col(p.step_idx_b);
             if (triggers) {
-                if (skip_unlistened_trigger_stay && sa && sb &&
-                    (((sa->msg_mask | sb->msg_mask) & player::kPhysicsTriggerStay2D) == 0))
-                    continue;
+                const bool has_stay =
+                    !sa || !sb || (((sa->msg_mask | sb->msg_mask) & player::kPhysicsTriggerStay2D) != 0);
+                if (!has_stay) {
+                    if (may_skip_trigger_stay && !any_prior_callback) continue;
+                } else {
+                    any_prior_callback = true;
+                }
             } else {
                 // As Unity: no collision Stay while both bodies sleep.
                 const bool a_sleep = sa ? sa->asleep : asleep(live_collider(p.a));
@@ -1440,6 +1472,10 @@ uint64_t g_hash_steps = 0;
 uint64_t g_cum_pairs_hash = 14695981039346656037ULL;
 uint64_t g_cum_events_hash = 14695981039346656037ULL;
 uint64_t g_total_hashed_events = 0;
+uint64_t g_step_delivered_hash = 14695981039346656037ULL;
+uint32_t g_step_delivered_count = 0;
+uint64_t g_cum_delivered_hash = 14695981039346656037ULL;
+uint64_t g_total_delivered_callbacks = 0;
 
 inline uint64_t fnv1a_u32(uint64_t h, uint32_t v) {
     for (int i = 0; i < 4; i++) {
@@ -1471,9 +1507,7 @@ bool trigger_stay_has_receiver(const Event& e) {
     return side_has(e.collider_a, e.body_a) || side_has(e.collider_b, e.body_b);
 }
 
-void record_event_hash() {
-    const int mode = event_hash_mode();
-    if (!mode) return;
+void record_event_hash(int mode) {
     g_hash_steps++;
     uint64_t ph = 14695981039346656037ULL;
     std::vector<uint64_t> pkeys;
@@ -1508,24 +1542,42 @@ void record_event_hash() {
     }
 }
 
+void finish_delivered_hash(int mode) {
+    g_cum_delivered_hash = fnv1a_u64(g_cum_delivered_hash, g_step_delivered_hash);
+    g_total_delivered_callbacks += g_step_delivered_count;
+    if (mode >= 2 || g_step_delivered_count > 0) {
+        RLOG("physics2d-delivered", "step=%llu hash=%016llx n=%u",
+             static_cast<unsigned long long>(g_hash_steps),
+             static_cast<unsigned long long>(g_step_delivered_hash),
+             g_step_delivered_count);
+    }
+}
+
 void dispatch() {
-    static profile::Counter* const p_disp = profile::counter("physics2d: dispatch");
-    profile::Scope timed(p_disp);
-    record_event_hash();
+    static profile::Counter* p_disp = nullptr;
+    profile::Scope timed(physics_counter(p_disp, "physics2d: dispatch"));
+    const int hash_mode = event_hash_mode();
+    if (hash_mode) {
+        record_event_hash(hash_mode);
+        g_step_delivered_hash = 14695981039346656037ULL;
+        g_step_delivered_count = 0;
+    }
     log_events();
     log_summary();
     EventSink sink = g_sink ? g_sink : g_default_sink;
-    if (!sink || g_events.empty()) return;
-    g_dispatch_events = g_events;  // a handler may query, or try to step (refused)
-    for (const Event& e : g_dispatch_events) {
-        // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
-        Collider2D* a = live_collider(e.collider_a);
-        Collider2D* b = live_collider(e.collider_b);
-        if (!a || !b) continue;
-        const bool exit = e.kind == EventKind::TriggerExit || e.kind == EventKind::CollisionExit;
-        if (!exit && (!detail::in_world(a) || !detail::in_world(b))) continue;
-        sink(e);
+    if (sink && !g_events.empty()) {
+        g_dispatch_events = g_events;  // a handler may query, or try to step (refused)
+        for (const Event& e : g_dispatch_events) {
+            // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
+            Collider2D* a = live_collider(e.collider_a);
+            Collider2D* b = live_collider(e.collider_b);
+            if (!a || !b) continue;
+            const bool exit = e.kind == EventKind::TriggerExit || e.kind == EventKind::CollisionExit;
+            if (!exit && (!detail::in_world(a) || !detail::in_world(b))) continue;
+            sink(e);
+        }
     }
+    if (hash_mode) finish_delivered_hash(hash_mode);
 }
 
 struct SavedBody {
@@ -1542,8 +1594,8 @@ void step(float dt, uint32_t layers) {
     // axes, bodies outside the simulated layers held still.
     g_saved_bodies.clear();
     {
-        static profile::Counter* const p_prep = profile::counter("physics2d: step prep/post");
-        profile::Scope timed(p_prep);
+        static profile::Counter* p_prep = nullptr;
+        profile::Scope timed(physics_counter(p_prep, "physics2d: step prep/post"));
         for (Rigidbody2D* rb : g_bodies) {
             b2Body* b = rb->body;
             if (!b || !b->IsEnabled() || b->GetType() == b2_staticBody) {
@@ -1584,13 +1636,13 @@ void step(float dt, uint32_t layers) {
         }
     }
     {
-        static profile::Counter* const p_b2 = profile::counter("physics2d: b2World::Step");
-        profile::Scope timed(p_b2);
+        static profile::Counter* p_b2 = nullptr;
+        profile::Scope timed(physics_counter(p_b2, "physics2d: b2World::Step"));
         w->Step(dt, g_settings.velocity_iterations, g_settings.position_iterations);
     }
     {
-        static profile::Counter* const p_prep = profile::counter("physics2d: step prep/post");
-        profile::Scope timed(p_prep);
+        static profile::Counter* p_prep = nullptr;
+        profile::Scope timed(physics_counter(p_prep, "physics2d: step prep/post"));
         for (const SavedBody& s : g_saved_bodies) {
             b2Body* b = s.rb->body;
             if (!b) continue;
@@ -1621,8 +1673,8 @@ void step(float dt, uint32_t layers) {
     // Moved bodies write their poses back to their Transforms, parents before children: a child body keeps its own
     // pose when its parent's body moved it.
     {
-        static profile::Counter* const p_write = profile::counter("physics2d: write_pose");
-        profile::Scope timed(p_write);
+        static profile::Counter* p_write = nullptr;
+        profile::Scope timed(physics_counter(p_write, "physics2d: write_pose"));
         g_write_order.clear();
         for (Rigidbody2D* rb : g_bodies) {
             b2Body* b = rb->body;
@@ -1676,8 +1728,8 @@ float g_step_dt = 0;
 // Interpolated bodies between their last two step poses, at `time` (Unity's Rigidbody2D.interpolation).
 void interpolate(double time) {
     if (!(g_step_dt > 0)) return;
-    static profile::Counter* const p_interp = profile::counter("physics2d: interpolate");
-    profile::Scope timed(p_interp);
+    static profile::Counter* p_interp = nullptr;
+    profile::Scope timed(physics_counter(p_interp, "physics2d: interpolate"));
     const float t = float(std::clamp((time - g_step_time) / g_step_dt, 0.0, 1.0));
     for (Rigidbody2D* rb : g_bodies) {
         if (!rb->interp_valid || !rb->body || !rb->body->IsEnabled()) continue;
@@ -1690,8 +1742,8 @@ void interpolate(double time) {
 
 void fixed_update(float dt, double fixed_time) {
     if (settings().simulation_mode != 0) return;
-    static profile::Counter* const p_fixed = profile::counter("physics2d: fixed_update");
-    profile::Scope timed(p_fixed);
+    static profile::Counter* p_fixed = nullptr;
+    profile::Scope timed(physics_counter(p_fixed, "physics2d: fixed_update"));
     if (simulate(dt, g_settings.simulation_layers)) {
         g_step_time = fixed_time;
         g_step_dt = dt;
@@ -1849,6 +1901,16 @@ void touching_colliders(const Collider2D* c, std::vector<int32_t>& out) {
     }
 }
 
+bool event_hash_enabled() { return event_hash_mode() != 0; }
+
+void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id) {
+    g_step_delivered_hash = fnv1a_u32(g_step_delivered_hash, uint32_t(kind));
+    g_step_delivered_hash = fnv1a_u32(g_step_delivered_hash, uint32_t(self_col_id));
+    g_step_delivered_hash = fnv1a_u32(g_step_delivered_hash, uint32_t(other_col_id));
+    g_step_delivered_hash = fnv1a_u32(g_step_delivered_hash, uint32_t(target_go_id));
+    g_step_delivered_count++;
+}
+
 void log_event_hash_summary() {
     if (!event_hash_mode()) return;
     RLOG("physics2d-hash", "final: steps=%llu pairs=%016llx events=%016llx total_events=%llu",
@@ -1856,6 +1918,10 @@ void log_event_hash_summary() {
          static_cast<unsigned long long>(g_cum_pairs_hash),
          static_cast<unsigned long long>(g_cum_events_hash),
          static_cast<unsigned long long>(g_total_hashed_events));
+    RLOG("physics2d-delivered", "final: steps=%llu hash=%016llx total=%llu",
+         static_cast<unsigned long long>(g_hash_steps),
+         static_cast<unsigned long long>(g_cum_delivered_hash),
+         static_cast<unsigned long long>(g_total_delivered_callbacks));
 }
 
 void reset_for_test() {
@@ -1863,6 +1929,10 @@ void reset_for_test() {
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;
     g_total_hashed_events = 0;
+    g_step_delivered_hash = 14695981039346656037ULL;
+    g_step_delivered_count = 0;
+    g_cum_delivered_hash = 14695981039346656037ULL;
+    g_total_delivered_callbacks = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
         c->host = nullptr;

@@ -361,6 +361,9 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();
+// Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).
+bool event_hash_enabled();
+void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id);
 
 }  // namespace radical::physics2d
 

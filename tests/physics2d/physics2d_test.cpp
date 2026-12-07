@@ -802,6 +802,65 @@ int main() {
         destroy(zone_a);
     }
 
+    // Review repro: Box2D's overlap threshold can depend on the argument order.
+    {
+        begin();
+        GameObject* a = make_go("large trigger", {0, 0, 0});
+        GameObject* b = make_go("small trigger", {11.061141014099121f, 0, 0});
+        Collider2D* ca = add_circle(a, 9.051568984985352f);
+        Collider2D* cb = add_circle(b, 2.009570837020874f);
+        ca->is_trigger = cb->is_trigger = true;
+        add_body(b, 1);
+        expect(set_instance_id(ca, 1000001) && set_instance_id(cb, 1000002),
+               "review: large trigger sorts before small trigger");
+        steps(1);
+        const auto* fa = ca->fixtures[0], *fb = cb->fixtures[0];
+        const auto& xa = fa->GetBody()->GetTransform();
+        const auto& xb = fb->GetBody()->GetTransform();
+        expect(!b2TestOverlap(fa->GetShape(), 0, fb->GetShape(), 0, xa, xb) &&
+                   b2TestOverlap(fb->GetShape(), 0, fa->GetShape(), 0, xb, xa),
+               "review: Box2D only reports overlap in the reverse direction");
+        expect(touching(ca, cb) && count(EventKind::TriggerEnter, ca->instance_id, cb->instance_id) == 1,
+               "review: a reverse-only overlap records contact and emits TriggerEnter");
+        destroy(b);
+        destroy(a);
+    }
+
+    // Review repro: the settings loader accepts matrix rows as supplied.
+    {
+        begin();
+        GameObject* a = make_go("layer 1", {0, 0, 0}, 1);
+        GameObject* b = make_go("layer 2", {0, 0, 0}, 2);
+        Collider2D* ca = add_box(a, {1, 1}, true);
+        Collider2D* cb = add_box(b, {1, 1}, true);
+        add_body(b, 1);
+        expect(set_instance_id(ca, 1000001) && set_instance_id(cb, 1000002),
+               "review: blocked matrix row sorts first");
+        settings().layer_collision[1] &= ~(1u << 2);
+        steps(1);
+        expect(touching(ca, cb) && count(EventKind::TriggerEnter, ca->instance_id, cb->instance_id) == 1,
+               "review: either matrix direction can allow two triggers to meet");
+        destroy(b);
+        destroy(a);
+    }
+
+    // Review repro: skipping identity rotations changes the sign bit of basis entries.
+    {
+        GameObject* parent = make_go("mirrored parent", {0, 0, 0});
+        GameObject* child = make_go("child", {0, 0, 0});
+        child->transform()->set_parent(parent->transform(), false);
+        parent->transform()->local_scale.y = -1.0f;
+        const Transform* t = child->transform();
+        const auto original_x = t->transform_vector({1, 0, 0});
+        const auto actual = world_affine(t);
+        expect(!std::signbit(original_x.y), "review: Transform::transform_vector returns positive zero");
+        expect(std::signbit(actual.a) == std::signbit(original_x.x) &&
+                   std::signbit(actual.b) == std::signbit(original_x.y),
+               "review: world_affine preserves basis sign bits");
+        destroy(child);
+        destroy(parent);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

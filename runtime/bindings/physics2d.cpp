@@ -358,14 +358,20 @@ void send_event(const Event& e) {
         const bool to_go = (player::physics_message_mask(go) & bit) != 0;
         const bool to_body = body_go && (player::physics_message_mask(body_go) & bit) != 0;
         if (!to_go && !to_body) continue;
+        const int32_t self_id = self->instance_id, other_id = other->instance_id;
         const int32_t go_id = go->instance_id, body_go_id = to_body ? body_go->instance_id : 0;
         Il2CppObject* arg = is_trigger_event(e.kind) ? managed::wrapper_of(other) : make_collision(e, side);
+        static const bool hash_on = event_hash_enabled();
         if (to_go)
-            if (Object* g = find_object(go_id); g && g->class_id == ClassID::GameObject)
+            if (Object* g = find_object(go_id); g && g->class_id == ClassID::GameObject) {
+                if (hash_on) note_delivered_callback(e.kind, self_id, other_id, go_id);
                 player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+            }
         if (body_go_id)
-            if (Object* g = find_object(body_go_id); g && g->class_id == ClassID::GameObject)
+            if (Object* g = find_object(body_go_id); g && g->class_id == ClassID::GameObject) {
+                if (hash_on) note_delivered_callback(e.kind, self_id, other_id, body_go_id);
                 player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+            }
     }
 }
 
