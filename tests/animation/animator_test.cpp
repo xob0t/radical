@@ -1572,6 +1572,119 @@ int main() {
         delete c_clip;
     }
 
+    // 18. Non-looping exitTime >= 1.0 with conditions and negative-speed reverse playback (e.g. a Default -> Enable
+    //     -> Disable -> Enable toggle whose Disable state plays the same clip at speed -1 with cycleOffset 1 and both
+    //     Enable <-> Disable transitions require hasExitTime = true, exitTime = 1.0).
+    {
+        auto fade_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = h("body");
+            b.attribute = h("m_Color.a");
+            b.type_id = 212;
+            fade_data->bindings.push_back(b);
+            add_streamed_curve(*fade_data, {{0.0f, 0.0f}, {0.2f, 1.0f}}, true);
+        }
+        AnimationClip* fade = make_clip("FadeIn", 0.2f, false, fade_data);
+
+        anim::State s_def = state("Default", 0);
+        s_def.speed = 0.0f;
+        s_def.transitions = {go_to(2, {when("Enable")})};
+
+        anim::State s_dis = state("Disable", 0);
+        s_dis.speed = -1.0f;
+        s_dis.cycle_offset = 1.0f;
+        anim::Transition dis_to_en = go_to(2, {when("Enable")});
+        dis_to_en.has_exit_time = true;
+        dis_to_en.exit_time = 1.0f;
+        s_dis.transitions = {dis_to_en};
+
+        anim::State s_en = state("Enable", 0);
+        s_en.speed = 1.0f;
+        anim::Transition en_to_dis = go_to(1, {{anim::kIfNot, h("Enable"), 0, 0}});
+        en_to_dis.has_exit_time = true;
+        en_to_dis.exit_time = 1.0f;
+        s_en.transitions = {en_to_dis};
+
+        anim::State s_rev0 = state("RevNoOffset", 0);
+        s_rev0.speed = -1.0f;
+        s_rev0.cycle_offset = 0.0f;
+
+        anim::StateMachine sm;
+        sm.states = {s_def, s_dis, s_en, s_rev0};
+        RuntimeAnimatorController* toggle_ctrl =
+            make_ctrl({fade}, {param("Enable", anim::kParamBool)}, {sm}, {anim::Layer{}});
+
+        GameObject* tr = make_go("toggle-root", nullptr);
+        GameObject* tb = make_go("body", tr->transform());
+        auto* tsr = new render::SpriteRenderer();
+        tb->add_component(tsr);
+        auto* ta = new Animator();
+        ta->controller = toggle_ctrl;
+        ta->keep_state_on_disable = true;
+        tr->add_component(ta);
+        ta->ensure_initialized();
+
+        // Default holds alpha at 0.
+        step(1, 0.05f);
+        expect(current_state(ta) == h("Default") && near(tsr->color.a, 0.0f),
+               "toggle: Default state holds alpha at 0");
+
+        // Enable = true -> enters Enable; flipping Enable = false mid-clip waits until exitTime 1.0.
+        anim::set_bool(ta, int32_t(h("Enable")), true);
+        step(1, 0.05f);  // transition Default -> Enable (offset 0)
+        expect(current_state(ta) == h("Enable"), "toggle: Enable=true transitions Default -> Enable");
+        step(2, 0.05f);  // nt = 0.5
+        expect(near(tsr->color.a, 0.5f), "toggle: Enable fades alpha to 0.5 at mid-clip");
+        anim::set_bool(ta, int32_t(h("Enable")), false);
+        step(1, 0.05f);  // nt = 0.75 < 1.0: must not leave yet
+        expect(current_state(ta) == h("Enable"), "toggle: exitTime 1.0 holds Enable until clip completes");
+        anim::set_bool(ta, int32_t(h("Enable")), true);
+        step(3, 0.05f);  // nt = 1.50 > 1.0 with Enable still true
+        expect(current_state(ta) == h("Enable") && near(tsr->color.a, 1.0f),
+               "toggle: Enable stays at alpha 1.0 past normalizedTime 1.0 while Enable is true");
+
+        // Sleep and wake with keepStateOnDisable, then set Enable = false long after nt > 1.0.
+        ta->enabled = false;
+        anim::behaviour_enabled_changed(ta);
+        step(2, 0.05f);
+        ta->enabled = true;
+        anim::behaviour_enabled_changed(ta);
+        anim::set_bool(ta, int32_t(h("Enable")), false);
+        step(1, 0.05f);  // Enable -> Disable fires even though prev > 1.0
+        expect(current_state(ta) == h("Disable"),
+               "toggle: Enable -> Disable with exitTime 1.0 fires when condition flips after normalizedTime > 1.0");
+        step(2, 0.05f);  // Disable plays backwards from cycleOffset 1.0 -> clip_nt = 0.5
+        expect(near(tsr->color.a, 0.5f), "toggle: negative-speed Disable fades alpha backwards to 0.5");
+        step(3, 0.05f);  // nt = 1.25 >= 1.0, clip_nt = -0.25 -> clamped to 0.0
+        anim::StateInfo dinfo;
+        expect(anim::state_info(ta, 0, false, &dinfo) && dinfo.normalized_time >= 1.0f && near(tsr->color.a, 0.0f),
+               "toggle: negative-speed Disable reports normalizedTime >= 1.0 and clamps alpha to 0.0");
+
+        // Enable flips back to true after Disable finished -> Disable -> Enable fires via exitTime 1.0.
+        anim::set_bool(ta, int32_t(h("Enable")), true);
+        step(1, 0.05f);
+        expect(current_state(ta) == h("Enable"),
+               "toggle: Disable -> Enable with exitTime 1.0 fires after negative-speed Disable settles");
+        step(4, 0.05f);
+        expect(near(tsr->color.a, 1.0f), "toggle: re-entering Enable fades alpha back to 1.0");
+
+        // Play("RevNoOffset", 0, 1.0f) with speed = -1, cycleOffset = 0 plays backwards from 1.0 to 0.0.
+        anim::play(ta, int32_t(h("RevNoOffset")), 0, 1.0f, false);
+        step(2, 0.05f);  // clip_time = 0.5
+        expect(near(tsr->color.a, 0.5f), "reverse Play(1.0) with speed -1 and cycleOffset 0 rewinds to 0.5");
+        step(2, 0.05f);  // clip_time = 0.0
+        expect(near(tsr->color.a, 0.0f), "reverse Play(1.0) with speed -1 and cycleOffset 0 reaches 0.0");
+
+        retire_object(ta);
+        retire_object(tsr);
+        retire_object(tb);
+        retire_object(tr);
+        flush_graveyard();
+        delete toggle_ctrl;
+        delete fade;
+    }
+
     delete move;
     delete a;
     delete ctrl;

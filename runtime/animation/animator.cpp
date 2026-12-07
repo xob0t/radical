@@ -33,10 +33,14 @@ namespace radical::anim {
 
 struct Playing {
     int32_t state = -1;
-    float time = 0;     // normalized time, unwrapped (2.5 = the middle of the third loop)
-    float prev = 0;     // time before this frame's step
-    bool fresh = true;  // entered since the last evaluation: events at `prev` itself fire too
+    float time = 0;       // monotonic state normalized time, unwrapped (for normalizedTime and exit time)
+    float prev = 0;       // time before this frame's step
+    float clip_time = 0;  // signed clip normalized time (follows negative state speed for clip sampling)
+    float clip_prev = 0;  // clip_time before this frame's step
+    bool fresh = true;    // entered since the last evaluation: events at `prev` itself fire too
 };
+
+Playing make_playing(int32_t state, float nt) { return {state, nt, nt, nt, nt, true}; }
 
 struct MachineRuntime {
     Playing cur, next;
@@ -605,11 +609,14 @@ int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume) {
     return default_state(sm);
 }
 
-// Whether the exit time `e` was reached between prev and cur. A looping state reaches an exit time below 1 at every
-// loop (k + e); otherwise (an exit time of 1 or more, or a state that doesn't loop) it is reached once, at e.
+// Whether the exit time `e` was reached. A looping state reaches an exit time below 1 at every loop (k + e); a
+// non-looping state with an exit time below 1 checks crossing e once. An exit time of 1 or more is a minimum
+// normalized time: once cur >= e it stays satisfied on subsequent steps, so a transition whose conditions become true
+// after a non-looping clip has finished (e.g. Enable -> Disable with exitTime 1.0) fires instead of being missed.
 bool exit_time_crossed(float e, float prev, float cur, bool inclusive, bool looping) {
     if (cur < prev) std::swap(prev, cur);
-    if (e >= 1.0f || !looping) return inclusive ? (prev <= e && e <= cur) : (prev < e && e <= cur);
+    if (e >= 1.0f) return cur >= e;
+    if (!looping) return inclusive ? (prev <= e && e <= cur) : (prev < e && e <= cur);
     const float k = std::floor(cur - e);
     if (k < 0) return false;
     const float at = k + e;
@@ -625,10 +632,12 @@ bool state_loops(const Animator* a, const AnimatorRuntime& rt, const StateMachin
     return loop || st->loop;
 }
 
-// Where in [prev, cur] a looping or not state reached the exit time e (exit_time_crossed() said it did).
+// Where in [prev, cur] a looping or not state reached the exit time e (exit_time_crossed() said it did). When an exit
+// time >= 1 was already passed before this step, the transition starts at cur (rest = 0).
 float exit_time_point(float e, float prev, float cur, bool looping) {
     if (cur < prev) std::swap(prev, cur);
-    if (e >= 1.0f || !looping) return e;
+    if (e >= 1.0f) return prev >= e ? cur : e;
+    if (!looping) return e;
     return std::floor(cur - e) + e;
 }
 
@@ -664,7 +673,9 @@ bool advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMa
 // The source state's step, cut at the fraction `f` (0..1) of it: what it played before the machine left it.
 Playing cut_step(const Playing& p, float f) {
     Playing c = p;
-    c.time = p.prev + (p.time - p.prev) * std::clamp(f, 0.0f, 1.0f);
+    const float t = std::clamp(f, 0.0f, 1.0f);
+    c.time = p.prev + (p.time - p.prev) * t;
+    c.clip_time = p.clip_prev + (p.clip_time - p.clip_prev) * t;
     return c;
 }
 
@@ -688,10 +699,11 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
                                          state_loops(a, rt, sm, motion_set, m.cur.state));
         rest = std::clamp((m.cur.time - at) / span, 0.0f, 1.0f);
     }
-    Playing next{dest, t.offset, t.offset, true};
+    Playing next = make_playing(dest, t.offset);
     if (rest > 0) {
         advance_playing(a, rt, sm, motion_set, next, dt * rest);
         next.prev = t.offset;  // fresh: its events from the offset on fire
+        next.clip_prev = t.offset;
     }
     if (t.duration <= 0.0f) {
         drop(m, cut_step(m.cur, 1.0f - rest));
@@ -736,19 +748,22 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
 bool advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
                      Playing& p, float dt, bool* out_loops) {
     p.prev = p.time;
+    p.clip_prev = p.clip_time;
     const State* st = state_at(sm, p.state);
     if (!st) {
         if (out_loops) *out_loops = false;
         return true;
     }
     if (st->time_param != 0xffffffffu && st->time_param != 0) {
-        p.time = param_float(rt, st->time_param);
+        p.time = p.clip_time = param_float(rt, st->time_param);
         return false;
     }
     bool clip_loop = false;
     const float len = state_length(a, rt, *st, motion_set, out_loops ? &clip_loop : nullptr);
     if (out_loops) *out_loops = clip_loop || st->loop;
-    p.time += dt * state_speed(rt, *st) / len;
+    const float speed = state_speed(rt, *st);
+    p.clip_time += dt * speed / len;
+    p.time += dt * std::fabs(speed) / len;
     return true;
 }
 
@@ -763,7 +778,7 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
     if (!m.started || m.entry_pending) {
         // The first step enters through Entry, whose conditions see the parameters scripts have set by now.
         const int32_t s = entry_state(rt, rt.data->layers[size_t(layer)].state_machine, true);
-        if (!m.started || s != m.cur.state) m.cur = {s, 0, 0, true};
+        if (!m.started || s != m.cur.state) m.cur = make_playing(s, 0);
         m.started = true;
         m.entry_pending = false;
     }
@@ -1471,7 +1486,7 @@ void init_runtime(Animator* a) {
         if (m >= d.state_machines.size() || rt->machines[m].started) continue;
         rt->machines[m].started = true;
         rt->machines[m].entry_pending = true;
-        rt->machines[m].cur = {entry_state(*rt, m, false), 0, 0, true};
+        rt->machines[m].cur = make_playing(entry_state(*rt, m, false), 0);
     }
     a->runtime = std::move(rt);
 }
@@ -1520,7 +1535,7 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
             AnimationClip* c = a->controller->resolve_clip(leaf.clip_index);
             if (!c || !c->data) return;
             if (events_only && c->data->events.empty()) return;
-            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw, p.prev, p.time, p.fresh, c->loop_time,
+            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw, p.clip_prev, p.clip_time, p.fresh, c->loop_time,
                                 c->length, offset + leaf.cycle_offset, which, events_only});
             return;
         }
@@ -1530,7 +1545,7 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
             AnimationClip* c = a->controller->resolve_clip(l.clip_index);
             if (!c || !c->data || l.weight <= 0.0f) continue;
             if (events_only && c->data->events.empty()) continue;
-            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw * l.weight, p.prev, p.time, p.fresh, c->loop_time,
+            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw * l.weight, p.clip_prev, p.clip_time, p.fresh, c->loop_time,
                                 c->length, offset + l.cycle_offset, which, events_only});
         }
     };
@@ -2835,7 +2850,7 @@ void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed
     m->next = Playing{};
     m->progress = 0;
     if (keep) return;
-    m->cur = {s, nt, nt, true};
+    m->cur = make_playing(s, nt);
 }
 
 void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, float offset, float transition_time,
@@ -2858,7 +2873,7 @@ void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, 
         if (const State* st = state_at(*sm, s)) nt /= state_length(a, *rt, *st, ms);
     const float prog = std::isfinite(transition_time) ? std::clamp(transition_time, 0.0f, 1.0f) : 0.0f;
     if (!(duration > 0.0f) || prog >= 1.0f || m->cur.state < 0) {
-        m->cur = {s, nt, nt, true};
+        m->cur = make_playing(s, nt);
         m->in_transition = false;
         m->next = Playing{};
         return;
@@ -2867,7 +2882,7 @@ void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, 
         // Unity freezes the interrupted blend; the destination so far becomes the source here.
         if (m->progress >= 0.5f) m->cur = m->next;
     }
-    m->next = {s, nt, nt, true};
+    m->next = make_playing(s, nt);
     m->in_transition = true;
     m->fixed = fixed_time;
     m->duration = duration;
