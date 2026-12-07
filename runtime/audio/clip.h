@@ -78,8 +78,10 @@ public:
     // needed (they go shortest first, and need about as much or more).
     bool read(ReadTimes* times = nullptr, const Yield& between_reads = nullptr, size_t prime_frames = 0) const;
     // For the mixer's loader: true the first time each is called (the clip is queued once for each).
-    bool claim_load() const { return !load_claimed_.exchange(true); }
-    bool claim_prime() const { return !prime_claimed_.exchange(true); }
+    bool claim_load() const { return !load_claimed_.exchange(true, std::memory_order_acq_rel); }
+    bool load_claimed() const { return load_claimed_.load(std::memory_order_acquire); }
+    bool claim_preload() const { return !preload_claimed_.exchange(true, std::memory_order_acq_rel); }
+    bool claim_prime() const { return !prime_claimed_.exchange(true, std::memory_order_acq_rel); }
     // In-progress claim for full-cache upgrade; cleared on failure or shutdown so a later play can retry.
     bool claim_upgrade() const { return !upgrade_claimed_.exchange(true, std::memory_order_acq_rel); }
     void release_upgrade_claim() const { upgrade_claimed_.store(false, std::memory_order_release); }
@@ -165,7 +167,7 @@ private:
     LoadType load_type_ = LoadType::Streaming;
     bool pre_parsed_ = false;  // true for deferred_sound(): open_bank_ yields payload slice for declared_
     Fsb5Sound declared_;       // declared format (deferred) or full parsed Fsb5Sound (deferred_sound)
-    BankOpener open_bank_;
+    mutable BankOpener open_bank_;  // cleared in read() once settled to Ready/Failed so bank handles drop promptly
     // Written once, before state_ becomes Ready (release), and read only after (acquire);
     // streaming data_ may be swapped once by upgrade_read_ahead() under data_mutex_.
     mutable Fsb5Sound sound_;  // as played (PCM16 after decompress-on-load)
@@ -179,6 +181,7 @@ private:
     mutable std::atomic<int> state_{int(State::Pending)};
     mutable std::mutex read_mutex_;
     mutable std::atomic<bool> load_claimed_{false};
+    mutable std::atomic<bool> preload_claimed_{false};
     mutable std::atomic<bool> prime_claimed_{false};
     mutable std::atomic<bool> upgrade_claimed_{false};
     mutable std::atomic<double> upgrade_retry_after_{0.0};

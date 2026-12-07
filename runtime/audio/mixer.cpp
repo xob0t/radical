@@ -659,16 +659,28 @@ void Mixer::take_worker(int& reads, int& opens, double& seconds) {
     seconds = double(worker_ns_.exchange(0)) * 1e-9;
 }
 
-void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip) {
+void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority) {
     if (!clip || clip->state() != ClipAudio::State::Pending) return;
     if (config_.frame_driven || !loader_running_) {
         clip->read();
         return;
     }
-    if (!clip->claim_load()) return;  // queued already
+    if (priority == LoadPriority::Urgent) {
+        if (!clip->claim_load()) return;  // already queued urgently
+        {
+            std::lock_guard<std::mutex> lock(load_mutex_);
+            preload_queue_.erase(std::remove(preload_queue_.begin(), preload_queue_.end(), clip),
+                                 preload_queue_.end());
+            load_queue_.push_back(clip);
+        }
+        load_wake_.notify();
+        return;
+    }
+    if (clip->load_claimed() || !clip->claim_preload()) return;  // already queued urgently or for preload
     {
         std::lock_guard<std::mutex> lock(load_mutex_);
-        load_queue_.push_back(clip);
+        if (clip->load_claimed()) return;  // promoted concurrently
+        preload_queue_.push_back(clip);
     }
     load_wake_.notify();
 }
@@ -2342,8 +2354,11 @@ void Mixer::loader_main() {
     const auto by_length = [](const Prime& a, const Prime& b) {
         return a.length != b.length ? a.length > b.length : a.order > b.order;
     };
-    // A play's read or full-cache upgrade (or the end) is waiting: it goes before any prime, and wakes the loader.
-    const auto urgent = [this] { return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty(); };
+    // A play's read, full-cache upgrade, or creation-time preload (or the end) is waiting: it goes before
+    // any streaming prime, and wakes the loader.
+    const auto urgent = [this] {
+        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !preload_queue_.empty();
+    };
     // What a prime gives way to: a stream that plays below half, a read the frame waits for in progress or ended in
     // the last kPrimeQuietMs.
     const auto busy = [this] {
@@ -2372,16 +2387,22 @@ void Mixer::loader_main() {
                 }
                 return true;
             };
-            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && prime_queue_.empty())
+            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && preload_queue_.empty() &&
+                   prime_queue_.empty())
                 wait_for_wake(-1);
             if (quit_.load()) return;
             if (!load_queue_.empty()) {
                 clip = std::move(load_queue_.front());
                 load_queue_.erase(load_queue_.begin());
+                if (clip->state() != ClipAudio::State::Pending) continue;
             } else if (!upgrade_queue_.empty()) {
                 clip = std::move(upgrade_queue_.front());
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
+            } else if (!preload_queue_.empty()) {
+                clip = std::move(preload_queue_.front());
+                preload_queue_.erase(preload_queue_.begin());
+                if (clip->state() != ClipAudio::State::Pending) continue;
             } else {
                 // A prime, once nothing more urgent waits: the gap since the last read, then for as long as the loader
                 // has something to give way to. Its waits are on load_wake_, so a play queued meanwhile wakes it and is

@@ -265,6 +265,7 @@ public:
     Mixer& operator=(const Mixer&) = delete;
 
     const MixerConfig& config() const { return config_; }
+    bool has_loader() const { return loader_running_; }
     int rate() const { return config_.rate; }
 
     // --- Main thread ------------------------------------------------------------------------
@@ -323,9 +324,12 @@ public:
     void stop_workers();
 
     // Reads a clip that isn't read yet (ClipAudio::deferred) on the loader thread, once; in frame-driven
-    // runs, now. Any thread but the mixer's. Plays do this themselves; this is for loading ahead (Unity's
-    // loadInBackground).
-    void load_clip(const std::shared_ptr<const ClipAudio>& clip);
+    // runs (or without a loader thread), now. Any thread but the mixer's.
+    // Urgent loads (Play / PlayOneShot / seek) run ahead of Background preloads (creation-time /
+    // loadInBackground); calling load_clip(clip, Urgent) promotes a clip queued at Background to the
+    // urgent queue so a play never waits behind a burst of unplayed creations.
+    enum class LoadPriority : uint8_t { Urgent, Background };
+    void load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority = LoadPriority::Urgent);
     // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
     // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
     // queued to be primed) already. Main thread.
@@ -347,7 +351,7 @@ public:
     static constexpr int kWorkerIdleMs = 4;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
-    // (tracing). Set before any play.
+    // (tracing). Set before any play, load_clip, or prime_clip.
     void set_open_hook(std::function<void(const OpenTimes&)> hook) { open_hook_ = std::move(hook); }
     // Streams opened on the main thread since the last call, and their time (OpenTimes): main thread.
     struct MainOpens {
@@ -523,8 +527,9 @@ private:
     void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
     std::mutex load_mutex_;
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
-    std::vector<std::shared_ptr<const ClipAudio>> load_queue_;
-    std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;
+    std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
+    std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
+    std::vector<std::shared_ptr<const ClipAudio>> preload_queue_;  // Low-priority creation-time / loadInBackground reads
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first
         uint64_t order;  // then in the order queued
