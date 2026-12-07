@@ -114,7 +114,7 @@ struct Slot {
 
 struct Contribution {
     const AnimationClip* clip;
-    std::shared_ptr<const ClipData> data;
+    const ClipData* data;
     float weight;
     float prev_nt, nt;  // the state's normalized times (clip time follows)
     bool fresh;
@@ -128,6 +128,29 @@ struct Contribution {
 }  // namespace radical::anim
 
 namespace radical::anim {
+
+struct Leaf {
+    uint32_t clip_index;
+    float weight;
+    float cycle_offset;
+};
+
+struct LayerMotions {
+    std::vector<Contribution> list;
+    // The weights of the layer's current (0) and next (1) states, and whether each writes defaults.
+    float state_weight[2] = {1, 0};
+    bool state_wd[2] = {true, true};
+    // The part of the layer's weight whose state writes defaults: what properties no state of the layer animates
+    // get of their default.
+    float wd_weight = 1;
+};
+
+struct PendingEvent {
+    int32_t go_id;
+    std::shared_ptr<const ClipData> data;
+    size_t index;
+    int32_t clip_id;
+};
 
 struct AnimatorRuntime {
     std::shared_ptr<const ControllerData> data;
@@ -159,6 +182,16 @@ struct AnimatorRuntime {
     std::unordered_map<uint32_t, int32_t> paths;                   // path hash -> Transform instance id
     std::vector<int32_t> renderers;                                // culling
     uint32_t stamp = 0;
+
+    // Reusable per-frame scratch buffers (safe because `evaluating` prevents re-entry on this runtime).
+    std::vector<uint8_t> scratch_stepped;
+    LayerMotions scratch_motions;
+    std::vector<Leaf> scratch_leaves;
+    std::vector<float> scratch_values;
+    std::vector<float> scratch_ref_values;
+    std::vector<PendingEvent> scratch_events;
+    std::vector<int32_t> scratch_touched;
+    std::vector<int32_t> scratch_applied_scripts;
 
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
@@ -232,6 +265,15 @@ bool class_matches(int32_t have, int32_t want) {
 }
 
 const AnimatorRuntime* rt_of(const Animator* a) { return a ? a->runtime.get() : nullptr; }
+
+const ControllerData* data_ptr_of(const RuntimeAnimatorController* c) {
+    for (int depth = 0; c && depth < 8; depth++) {
+        if (c->data) return c->data.get();
+        c = c->base_controller && object_from_ptr(reinterpret_cast<intptr_t>(c->base_controller)) ? c->base_controller
+                                                                                                    : nullptr;
+    }
+    return nullptr;
+}
 
 std::shared_ptr<const ControllerData> data_of(const RuntimeAnimatorController* c) {
     for (int depth = 0; c && depth < 8; depth++) {
@@ -320,12 +362,6 @@ MachineRuntime* machine_rt(AnimatorRuntime& rt, int32_t layer) {
 const State* state_at(const StateMachine& sm, int32_t i) {
     return i >= 0 && size_t(i) < sm.states.size() ? &sm.states[size_t(i)] : nullptr;
 }
-
-struct Leaf {
-    uint32_t clip_index;
-    float weight;
-    float cycle_offset;
-};
 
 void blend_weights_1d(const AnimatorRuntime& rt, const BlendNode& n, std::vector<float>& w) {
     const size_t k = n.children.size();
@@ -478,8 +514,18 @@ void state_leaves(const AnimatorRuntime& rt, const State& st, uint32_t motion_se
 // length 0 (one pose) count as 1 s, so normalized time still runs.
 float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st, uint32_t motion_set,
                    bool* loop = nullptr) {
+    const BlendTree* t = st.tree(motion_set);
+    if (!t || t->nodes.empty()) {
+        if (loop) *loop = false;
+        return 1.0f;
+    }
+    if (t->nodes[0].children.empty()) {
+        AnimationClip* c = a->controller ? a->controller->resolve_clip(t->nodes[0].clip_index) : nullptr;
+        if (loop) *loop = c ? c->loop_time : false;
+        return (c && c->length > 1e-6f) ? c->length : 1.0f;
+    }
     std::vector<Leaf> leaves;
-    state_leaves(rt, st, motion_set, leaves);
+    collect_leaves(rt, *t, 0, 1.0f, 0, leaves);
     float len = 0, wsum = 0;
     bool any_loop = false;
     for (const Leaf& l : leaves) {
@@ -598,8 +644,8 @@ void drop(MachineRuntime& m, const Playing& p) {
     if (p.state >= 0) m.dropped.push_back(p);
 }
 
-void advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
-                     Playing& p, float dt);
+bool advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
+                     Playing& p, float dt, bool* out_loops = nullptr);
 
 // The source state's step, cut at the fraction `f` (0..1) of it: what it played before the machine left it.
 Playing cut_step(const Playing& p, float f) {
@@ -673,17 +719,23 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
     m.user_name = t.user_name_hash;
 }
 
-void advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
-                     Playing& p, float dt) {
+bool advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
+                     Playing& p, float dt, bool* out_loops) {
     p.prev = p.time;
     const State* st = state_at(sm, p.state);
-    if (!st) return;
+    if (!st) {
+        if (out_loops) *out_loops = false;
+        return true;
+    }
     if (st->time_param != 0xffffffffu && st->time_param != 0) {
         p.time = param_float(rt, st->time_param);
-        return;
+        return false;
     }
-    const float len = state_length(a, rt, *st, motion_set);
+    bool clip_loop = false;
+    const float len = state_length(a, rt, *st, motion_set, out_loops ? &clip_loop : nullptr);
+    if (out_loops) *out_loops = clip_loop || st->loop;
     p.time += dt * state_speed(rt, *st) / len;
+    return true;
 }
 
 void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
@@ -703,10 +755,14 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
     }
     if (m.cur.state < 0) return;
 
-    advance_playing(a, rt, sm, motion_set, m.cur, dt);
+    bool cur_loops = false;
+    if (!advance_playing(a, rt, sm, motion_set, m.cur, dt, &cur_loops))
+        cur_loops = state_loops(a, rt, sm, motion_set, m.cur.state);
     const float progress_before = m.progress;
+    bool next_loops = false;
+    bool next_loops_known = false;
     if (m.in_transition) {
-        advance_playing(a, rt, sm, motion_set, m.next, dt);
+        next_loops_known = advance_playing(a, rt, sm, motion_set, m.next, dt, &next_loops);
         if (m.fixed) {
             m.elapsed += std::fabs(dt);
             m.progress = m.duration > 0 ? m.elapsed / m.duration : 1.0f;
@@ -714,7 +770,6 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
             m.progress += m.duration > 0 ? std::fabs(m.cur.time - m.cur.prev) / m.duration : 1.0f;
         }
     }
-    const bool cur_loops = state_loops(a, rt, sm, motion_set, m.cur.state);
 
     if (!m.in_transition) {
         const State* st = state_at(sm, m.cur.state);
@@ -742,7 +797,7 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
         case kInterruptDestinationThenSource: queue[nq++] = kNext, queue[nq++] = kCurrent; break;
         default: break;
     }
-    const bool next_loops = state_loops(a, rt, sm, motion_set, m.next.state);
+    if (!next_loops_known) next_loops = state_loops(a, rt, sm, motion_set, m.next.state);
     bool parsed = false;
     for (int qi = 0; qi < nq && !parsed; qi++) {
         const Source src = queue[qi];
@@ -998,67 +1053,69 @@ bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
     return false;
 }
 
-bool same(const float* a, const float* b, int n) {
-    for (int i = 0; i < n; i++)
-        if (a[i] != b[i]) return false;
-    return true;
-}
-
 // Writes a slot's value to the scene when it differs. True when something changed.
 bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
-    float cur[4];
-    int32_t cur_obj;
-    read_slot(s, o, cur, &cur_obj);
     switch (s.kind) {
         case Kind::Position: {
-            if (same(cur, v, 3)) return false;
-            static_cast<Transform*>(o)->set_local_position({v[0], v[1], v[2]});
+            auto* t = static_cast<Transform*>(o);
+            const Vector3 p = t->effective_local_position();
+            if (p.x == v[0] && p.y == v[1] && p.z == v[2]) return false;
+            t->set_local_position({v[0], v[1], v[2]});
             return true;
         }
         case Kind::Rotation: {
-            if (same(cur, v, 4)) return false;
-            static_cast<Transform*>(o)->local_rotation = {v[0], v[1], v[2], v[3]};
+            auto* t = static_cast<Transform*>(o);
+            const Quaternion& q = t->local_rotation;
+            if (q.x == v[0] && q.y == v[1] && q.z == v[2] && q.w == v[3]) return false;
+            t->local_rotation = {v[0], v[1], v[2], v[3]};
             return true;
         }
         case Kind::Scale: {
-            if (same(cur, v, 3)) return false;
-            static_cast<Transform*>(o)->local_scale = {v[0], v[1], v[2]};
+            auto* t = static_cast<Transform*>(o);
+            const Vector3& sc = t->local_scale;
+            if (sc.x == v[0] && sc.y == v[1] && sc.z == v[2]) return false;
+            t->local_scale = {v[0], v[1], v[2]};
             return true;
         }
         case Kind::Active: {
+            auto* go = static_cast<GameObject*>(o);
             const bool on = v[0] > 0.5f;
-            if ((cur[0] > 0.5f) == on) return false;
-            player::set_active(static_cast<GameObject*>(o), on);
+            if (go->active_self() == on) return false;
+            player::set_active(go, on);
             return true;
         }
         case Kind::BehaviourEnabled: {
+            auto* b = static_cast<Behaviour*>(o);
             const bool on = v[0] > 0.5f;
-            if ((cur[0] > 0.5f) == on) return false;
-            player::set_behaviour_enabled(static_cast<Behaviour*>(o), on);
+            if (b->enabled == on) return false;
+            player::set_behaviour_enabled(b, on);
             return true;
         }
         case Kind::RendererEnabled: {
+            auto* r = static_cast<render::Renderer*>(o);
             const bool on = v[0] > 0.5f;
-            if ((cur[0] > 0.5f) == on) return false;
-            static_cast<render::Renderer*>(o)->enabled = on;
+            if (r->enabled == on) return false;
+            r->enabled = on;
             return true;
         }
         case Kind::Registered: {
-            if (cur[0] == v[0]) return false;
-            s.prop->set(static_cast<Component*>(o), v[0]);
+            auto* c = static_cast<Component*>(o);
+            if (s.prop->get(c) == v[0]) return false;
+            s.prop->set(c, v[0]);
             return true;
         }
         case Kind::Material: {
-            if (cur[0] == v[0]) return false;
             auto* r = static_cast<render::Renderer*>(o);
+            const render::PropertySheet* pb = r->property_block_if_any();
+            const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
+            if (!pv)
+                if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
+            const float cur = pv ? pv->vec_component(s.comp < 0 ? 0 : s.comp) : 0.0f;
+            if (cur == v[0]) return false;
             if (s.comp < 0) {
                 r->edit_property_block().set_float(s.prop_id, v[0]);
             } else {
                 float vec[4] = {0, 0, 0, 0};
-                const render::PropertySheet* pb = r->property_block_if_any();
-                const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
-                if (!pv)
-                    if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
                 if (pv) pv->copy_vec4(vec);
                 vec[s.comp] = v[0];
                 r->edit_property_block().set_vector(s.prop_id, vec);
@@ -1066,43 +1123,105 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             return true;
         }
         case Kind::Sprite: {
+            auto* sr = static_cast<render::SpriteRenderer*>(o);
+            const int32_t cur_obj = sr->sprite && !sr->sprite->destroyed ? sr->sprite->instance_id : 0;
             if (cur_obj == obj) return false;
             Object* n = obj ? find_object(obj) : nullptr;
-            static_cast<render::SpriteRenderer*>(o)->sprite = dynamic_cast<render::Sprite*>(n);
+            sr->sprite = (n && n->class_id == ClassID::Sprite) ? static_cast<render::Sprite*>(n) : nullptr;
             return true;
         }
         case Kind::MaterialRef: {
+            auto* r = static_cast<render::Renderer*>(o);
+            render::Material* m = r->shared_material(s.index);
+            const int32_t cur_obj = m && !m->destroyed ? m->instance_id : 0;
             if (cur_obj == obj) return false;
             Object* n = obj ? find_object(obj) : nullptr;
-            static_cast<render::Renderer*>(o)->set_shared_material(s.index, dynamic_cast<render::Material*>(n));
+            r->set_shared_material(s.index, (n && n->class_id == ClassID::Material) ? static_cast<render::Material*>(n)
+                                                                                    : nullptr);
             return true;
         }
         case Kind::ManagedValue: {
-            bool equal;
-            if (s.vtype == VType::F32 || s.vtype == VType::F64) equal = cur[0] == v[0];
-            else if (s.vtype == VType::Bool) equal = (cur[0] > 0.5f) == (v[0] > 0.5f);
-            else equal = std::lround(cur[0]) == std::lround(v[0]);
-            if (equal) return false;
             Il2CppObject* w = managed::bound_wrapper(o);
             if (!w) return false;
             uint8_t* p = reinterpret_cast<uint8_t*>(w) + s.offset;
             switch (s.vtype) {
-                case VType::F32: { float x = v[0]; std::memcpy(p, &x, 4); break; }
-                case VType::F64: { double x = v[0]; std::memcpy(p, &x, 8); break; }
-                case VType::I32: { int32_t x = int32_t(std::lround(v[0])); std::memcpy(p, &x, 4); break; }
-                case VType::U32: { uint32_t x = uint32_t(std::lround(v[0])); std::memcpy(p, &x, 4); break; }
-                case VType::I16: { int16_t x = int16_t(std::lround(v[0])); std::memcpy(p, &x, 2); break; }
-                case VType::U16: { uint16_t x = uint16_t(std::lround(v[0])); std::memcpy(p, &x, 2); break; }
-                case VType::I8: *p = uint8_t(int8_t(std::lround(v[0]))); break;
-                case VType::U8: *p = uint8_t(std::lround(v[0])); break;
-                case VType::Bool: *p = v[0] > 0.5f ? 1 : 0; break;
+                case VType::F32: {
+                    float cur;
+                    std::memcpy(&cur, p, 4);
+                    if (cur == v[0]) return false;
+                    float x = v[0];
+                    std::memcpy(p, &x, 4);
+                    return true;
+                }
+                case VType::F64: {
+                    double cur;
+                    std::memcpy(&cur, p, 8);
+                    if (float(cur) == v[0]) return false;
+                    double x = v[0];
+                    std::memcpy(p, &x, 8);
+                    return true;
+                }
+                case VType::I32: {
+                    int32_t cur;
+                    std::memcpy(&cur, p, 4);
+                    const int32_t x = int32_t(std::lround(v[0]));
+                    if (cur == x) return false;
+                    std::memcpy(p, &x, 4);
+                    return true;
+                }
+                case VType::U32: {
+                    uint32_t cur;
+                    std::memcpy(&cur, p, 4);
+                    const uint32_t x = uint32_t(std::lround(v[0]));
+                    if (cur == x) return false;
+                    std::memcpy(p, &x, 4);
+                    return true;
+                }
+                case VType::I16: {
+                    int16_t cur;
+                    std::memcpy(&cur, p, 2);
+                    const int16_t x = int16_t(std::lround(v[0]));
+                    if (cur == x) return false;
+                    std::memcpy(p, &x, 2);
+                    return true;
+                }
+                case VType::U16: {
+                    uint16_t cur;
+                    std::memcpy(&cur, p, 2);
+                    const uint16_t x = uint16_t(std::lround(v[0]));
+                    if (cur == x) return false;
+                    std::memcpy(p, &x, 2);
+                    return true;
+                }
+                case VType::I8: {
+                    const uint8_t x = uint8_t(int8_t(std::lround(v[0])));
+                    if (*p == x) return false;
+                    *p = x;
+                    return true;
+                }
+                case VType::U8: {
+                    const uint8_t x = uint8_t(std::lround(v[0]));
+                    if (*p == x) return false;
+                    *p = x;
+                    return true;
+                }
+                case VType::Bool: {
+                    const uint8_t x = v[0] > 0.5f ? 1 : 0;
+                    if ((*p != 0) == (x != 0)) return false;
+                    *p = x;
+                    return true;
+                }
             }
-            return true;
+            return false;
         }
         case Kind::ManagedObject: {
-            if (cur_obj == obj) return false;
             Il2CppObject* w = managed::bound_wrapper(o);
             if (!w) return false;
+            Il2CppObject* cur_ref =
+                *reinterpret_cast<Il2CppObject* const*>(reinterpret_cast<const uint8_t*>(w) + s.offset);
+            Object* cur_n = cur_ref ? object_from_ptr(managed::cached_ptr(cur_ref)) : nullptr;
+            const int32_t cur_obj = cur_n ? cur_n->instance_id : 0;
+            if (cur_obj == obj) return false;
             Object* n = obj ? find_object(obj) : nullptr;
             Il2CppObject* ref = n ? managed::wrapper_of(n) : nullptr;
             if (ref && !assignable(s, ref, o)) return false;
@@ -1350,7 +1469,7 @@ AnimatorRuntime* runtime(Animator* a) {
         return nullptr;
     }
     AnimatorRuntime* rt = a->runtime.get();
-    if (rt && (rt->controller_id != a->controller->instance_id || rt->data != data_of(a->controller))) {
+    if (rt && (rt->controller_id != a->controller->instance_id || rt->data.get() != data_ptr_of(a->controller))) {
         a->runtime.reset();
         rt = nullptr;
     }
@@ -1363,16 +1482,6 @@ AnimatorRuntime* runtime(Animator* a) {
 
 // ---- evaluation ----
 
-struct LayerMotions {
-    std::vector<Contribution> list;
-    // The weights of the layer's current (0) and next (1) states, and whether each writes defaults.
-    float state_weight[2] = {1, 0};
-    bool state_wd[2] = {true, true};
-    // The part of the layer's weight whose state writes defaults: what properties no state of the layer animates
-    // get of their default.
-    float wd_weight = 1;
-};
-
 void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) {
     out.list.clear();
     out.state_weight[0] = 1, out.state_weight[1] = 0;
@@ -1382,21 +1491,33 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) 
     const MachineRuntime* m = machine_rt(rt, layer);
     if (!sm || !m) return;
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
-    std::vector<Leaf> leaves;
+    std::vector<Leaf>& leaves = rt.scratch_leaves;
     // A state's clips. Weight 0 (a transition's first step, a state left this step) still fires their events.
     auto add = [&](const Playing& p, float sw, uint8_t which) {
         const State* st = state_at(*sm, p.state);
         if (!st) return;
-        state_leaves(rt, *st, motion_set, leaves);
+        const BlendTree* tree = st->tree(motion_set);
+        if (!tree || tree->nodes.empty()) return;
         float offset = st->cycle_offset;
         if (st->cycle_offset_param != 0xffffffffu && st->cycle_offset_param != 0)
             offset = param_float(rt, st->cycle_offset_param);
         const bool events_only = sw <= 0.0f;
+        if (tree->nodes[0].children.empty()) {
+            const BlendNode& leaf = tree->nodes[0];
+            AnimationClip* c = a->controller->resolve_clip(leaf.clip_index);
+            if (!c || !c->data) return;
+            if (events_only && c->data->events.empty()) return;
+            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw, p.prev, p.time, p.fresh, c->loop_time,
+                                c->length, offset + leaf.cycle_offset, which, events_only});
+            return;
+        }
+        leaves.clear();
+        collect_leaves(rt, *tree, 0, 1.0f, 0, leaves);
         for (const Leaf& l : leaves) {
             AnimationClip* c = a->controller->resolve_clip(l.clip_index);
             if (!c || !c->data || l.weight <= 0.0f) continue;
             if (events_only && c->data->events.empty()) continue;
-            out.list.push_back({c, c->data, events_only ? 0.0f : sw * l.weight, p.prev, p.time, p.fresh, c->loop_time,
+            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw * l.weight, p.prev, p.time, p.fresh, c->loop_time,
                                 c->length, offset + l.cycle_offset, which, events_only});
         }
     };
@@ -1439,13 +1560,6 @@ Vector3 root_at(const Contribution& c, uint32_t first_curve, float nt) {
     return {(e.x - s.x) * cycles + p.x, (e.y - s.y) * cycles + p.y, (e.z - s.z) * cycles + p.z};
 }
 
-struct PendingEvent {
-    int32_t go_id;
-    std::shared_ptr<const ClipData> data;
-    size_t index;
-    int32_t clip_id;
-};
-
 void collect_events(const Animator* a, const Contribution& c, std::vector<PendingEvent>& out) {
     const ClipData& d = *c.data;
     if (d.events.empty() || c.length <= 0.0f) return;
@@ -1458,7 +1572,7 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
         if (hi == lo && !inclusive) return;
         for (size_t i = 0; i < d.events.size(); i++) {
             const float e = d.events[i].time / c.length;
-            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.data, i, c.clip->instance_id});
+            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
         }
         return;
     }
@@ -1467,7 +1581,7 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     for (float k = k0; k <= k1 && k <= k0 + 4; k += 1.0f) {
         for (size_t i = 0; i < d.events.size(); i++) {
             const float e = k + d.events[i].time / c.length;
-            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.data, i, c.clip->instance_id});
+            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
         }
     }
 }
@@ -1518,14 +1632,23 @@ void normalize_quat(float* q) {
         q[0] = q[1] = q[2] = 0, q[3] = 1;
 }
 
+struct CullingCache {
+    bool valid = false;
+    uint64_t cam_gen = ~uint64_t(0);
+    std::vector<Camera*> cams;
+};
+
 bool renderer_visible(Object* o, const std::vector<Camera*>& cams) {
     auto* r = static_cast<render::Renderer*>(o);
     if (!r->enabled || !r->game_object || !player::active_in_hierarchy(r->game_object)) return false;
     Vector3 c, e;
     r->compute_world_bounds(c, e);
+    const uint32_t layer_bit = 1u << (r->game_object->layer & 31);
     for (Camera* cam : cams) {
-        if (!cam->enabled || !cam->game_object || !player::active_in_hierarchy(cam->game_object)) continue;
-        if (!(cam->culling_mask & (1u << (r->game_object->layer & 31)))) continue;
+        if (!cam || cam->destroyed || cam->destroying || !cam->enabled || !cam->game_object ||
+            !player::active_in_hierarchy(cam->game_object))
+            continue;
+        if (!(cam->culling_mask & layer_bit)) continue;
         if (!cam->orthographic) return true;
         Transform* ct = cam->game_object->transform();
         if (!ct) return true;
@@ -1534,17 +1657,33 @@ bool renderer_visible(Object* o, const std::vector<Camera*>& cams) {
                                  ? float(player::state.screen_width) * cam->rect.width /
                                        (float(player::state.screen_height) * cam->rect.height)
                                  : 1.0f;
-        const float hh = cam->orthographic_size, hw = hh * aspect;
+        const float hh = cam->orthographic_size;
+        const float hw = hh * aspect;
         if (std::fabs(c.x - cp.x) <= hw + e.x && std::fabs(c.y - cp.y) <= hh + e.y) return true;
     }
     return false;
 }
 
-bool animator_visible(const AnimatorRuntime& rt) {
-    const std::vector<Camera*> cams = player::cameras();
+bool animator_visible(const AnimatorRuntime& rt, CullingCache* cache) {
+    if (rt.renderers.empty()) return false;
+    std::vector<Camera*> local_cams;
+    const std::vector<Camera*>* cams = nullptr;
+    if (cache) {
+        const uint64_t gen = class_generation(ClassID::Camera);
+        if (!cache->valid || cache->cam_gen != gen) {
+            cache->cams = player::cameras();
+            cache->cam_gen = gen;
+            cache->valid = true;
+        }
+        cams = &cache->cams;
+    } else {
+        local_cams = player::cameras();
+        cams = &local_cams;
+    }
+    if (cams->empty()) return false;
     for (int32_t id : rt.renderers) {
         Object* o = find_object(id);
-        if (o && !o->destroying && renderer_visible(o, cams)) return true;
+        if (o && !o->destroying && renderer_visible(o, *cams)) return true;
     }
     return false;
 }
@@ -1584,14 +1723,14 @@ void set_hold(Slot& s, const float* v, int32_t obj) {
 // defaults, the value it holds apart from this Animator for the rest (a state without write defaults leaves it
 // alone). That held value is the scene's, except where the scene still shows this Animator's own last write:
 // then it is the value held before (Slot::hold), never the Animator's previous result.
-void rest_value(Slot& s, float wd, float v[4], int32_t* obj) {
+void rest_value(Slot& s, float wd, float v[4], int32_t* obj, Object* pre_target = nullptr) {
     if (wd >= 1.0f) {
         std::memcpy(v, s.def, sizeof s.def);
         *obj = s.def_obj;
         set_hold(s, s.def, s.def_obj);
         return;
     }
-    if (Object* o = slot_target(s)) {
+    if (Object* o = pre_target ? pre_target : slot_target(s)) {
         float cur[4];
         int32_t cur_obj;
         read_slot(s, o, cur, &cur_obj);
@@ -1618,39 +1757,52 @@ void rest_value(Slot& s, float wd, float v[4], int32_t* obj) {
     if (s.kind == Kind::Rotation) normalize_quat(v);
 }
 
+inline bool slot_may_run_scripts(Kind kind) {
+    return kind == Kind::Active || kind == Kind::BehaviourEnabled || kind == Kind::Registered;
+}
+
 // Marks a runtime as evaluating for the scope: scripts evaluate() calls can't start another evaluation of it.
+// Clears scratch vectors holding ClipData shared_ptrs on exit so clips are never retained past the step.
 struct EvaluatingScope {
     AnimatorRuntime* rt;
     explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) { rt->evaluating = true; }
-    ~EvaluatingScope() { rt->evaluating = false; }
+    ~EvaluatingScope() {
+        rt->scratch_motions.list.clear();
+        rt->scratch_events.clear();
+        rt->evaluating = false;
+    }
 };
 
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
+// Returns true if any managed script or registered property setter may have executed (so callers invalidate caches).
 //
 // Lifetime: scripts run from here (OnEnable and OnDisable through the writes, OnDidApplyAnimationProperties,
 // OnAnimatorMove, events) may destroy the Animator, replace its controller or runtime, or call into it again.
 // `hold` keeps the runtime alive for the whole step, slots are walked by index, and after every managed call the
 // step goes on only while the Animator is alive (find_object: a destroyed one is retired, its memory kept until the
 // frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
-void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
-    if (!runtime(a)) return;
+bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCache* culling = nullptr,
+              bool runtime_validated = false) {
+    if (!runtime_validated && !runtime(a)) return false;
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
-    if (rt->evaluating) return;
+    if (!rt || rt->evaluating) return false;
     EvaluatingScope scope(rt);
+    bool ran_scripts = false;
     const int32_t id = a->instance_id;
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     if (!rt->bound) bind(a, *rt);
 
     bool write = true;
-    if (a->culling_mode != 0 && !animator_visible(*rt)) {
-        if (a->culling_mode == 2) return;  // CullCompletely: nothing moves
-        write = false;                     // CullUpdateTransforms: the state machines run, nothing is written
+    if (a->culling_mode != 0 && !animator_visible(*rt, culling)) {
+        if (a->culling_mode == 2) return false;  // CullCompletely: nothing moves
+        write = false;                           // CullUpdateTransforms: the state machines run, nothing is written
     }
 
     const size_t nlayers = rt->data->layers.size();
-    std::vector<uint8_t> stepped(rt->machines.size(), 0);
+    std::vector<uint8_t>& stepped = rt->scratch_stepped;
+    stepped.assign(rt->machines.size(), 0);
     for (size_t l = 0; l < nlayers; l++) {
         const uint32_t m = rt->data->layers[l].state_machine;
         if (m >= stepped.size() || stepped[m]) continue;
@@ -1663,9 +1815,12 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
     const uint32_t out_stamp = ++rt->stamp;
-    LayerMotions motions;
-    std::vector<float> values, ref_values;
-    std::vector<PendingEvent> events;
+    LayerMotions& motions = rt->scratch_motions;
+    std::vector<float>& values = rt->scratch_values;
+    std::vector<float>& ref_values = rt->scratch_ref_values;
+    std::vector<PendingEvent>& events = rt->scratch_events;
+    events.clear();
+    std::vector<int32_t>& touched = rt->scratch_touched;
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
     for (size_t l = 0; l < nlayers; l++) {
@@ -1674,7 +1829,7 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
         if (l == 0) base_wd = motions.wd_weight;
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
         const uint32_t layer_stamp = ++rt->stamp;
-        std::vector<int32_t> touched;
+        touched.clear();
         for (const Contribution& c : motions.list) {
             if (a->fire_events && composes) collect_events(a, c, events);
             if (c.events_only || !composes) continue;
@@ -1837,7 +1992,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
 
     // The scene. Properties no layer animated get what the base layer's states leave them (rest_value).
     if (write) {
-        std::vector<int32_t> applied_scripts;
+        std::vector<int32_t>& applied_scripts = rt->scratch_applied_scripts;
+        applied_scripts.clear();
         for (size_t si = 0; si < rt->slots.size(); si++) {
             Slot& s = rt->slots[si];
             if (s.kind == Kind::Root) continue;
@@ -1851,7 +2007,7 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 std::memcpy(v, s.out, sizeof v);
                 obj = s.out_obj;
             } else {
-                rest_value(s, base_wd, v, &obj);
+                rest_value(s, base_wd, v, &obj, o);
             }
             std::memcpy(s.wrote, v, sizeof s.wrote);
             s.wrote_obj = obj;
@@ -1859,19 +2015,31 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             const Kind kind = s.kind;
             const int32_t target = s.target;
             const bool changed = write_slot(s, o, v, obj);
-            if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject)) applied_scripts.push_back(target);
-            // A write may run scripts (OnEnable, OnDisable): the Animator may be gone.
-            if (!still_ours()) return;
+            if (changed) {
+                if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
+                // Only Active/BehaviourEnabled/Registered writes can run scripts (OnEnable, OnDisable).
+                if (slot_may_run_scripts(kind)) {
+                    ran_scripts = true;
+                    if (!still_ours()) return true;
+                }
+            }
         }
         // Scripts whose fields were animated hear OnDidApplyAnimationProperties (uGUI's Graphic redraws).
-        std::sort(applied_scripts.begin(), applied_scripts.end());
-        applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
-        for (int32_t sid : applied_scripts) {
-            Object* o = find_object(sid);
-            Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
-            const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
-            if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
-            if (!still_ours()) return;
+        if (!applied_scripts.empty()) {
+            if (applied_scripts.size() > 1) {
+                std::sort(applied_scripts.begin(), applied_scripts.end());
+                applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
+            }
+            for (int32_t sid : applied_scripts) {
+                Object* o = find_object(sid);
+                Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
+                const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
+                if (m) {
+                    ran_scripts = true;
+                    managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
+                    if (!still_ours()) return true;
+                }
+            }
         }
     }
 
@@ -1882,12 +2050,16 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             for (Component* c : a->game_object->components)
                 if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
             for (int32_t sid : scripts) {
-                auto* mb = dynamic_cast<MonoBehaviour*>(find_object(sid));
+                Object* obj = find_object(sid);
+                auto* mb = (obj && obj->class_id == ClassID::MonoBehaviour) ? static_cast<MonoBehaviour*>(obj) : nullptr;
                 if (!mb || !mb->enabled || !mb->managed_class.load()) continue;
                 const MethodInfo* m = cached_method(mb->managed_class.load(), "OnAnimatorMove");
                 Il2CppObject* w = m ? managed::bound_wrapper(mb) : nullptr;
-                if (w) managed::invoke(m, w, nullptr, "OnAnimatorMove");
-                if (!still_ours()) return;
+                if (w) {
+                    ran_scripts = true;
+                    managed::invoke(m, w, nullptr, "OnAnimatorMove");
+                    if (!still_ours()) return true;
+                }
             }
         } else if (a->apply_root_motion) {
             if (Transform* t = a->game_object->transform()) {
@@ -1904,13 +2076,22 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     }
 
     // Animation events, after the pose is written. Each receiver is looked up again: a handler may destroy the next.
-    for (const PendingEvent& pe : events) {
-        auto* go = dynamic_cast<GameObject*>(find_object(pe.go_id));
-        if (!go || go->destroying) break;
-        const Event& e = pe.data->events[pe.index];
-        if (g_event_observer) g_event_observer(go, e);
-        send_event(go, *pe.data, e, dynamic_cast<AnimationClip*>(find_object(pe.clip_id)));
+    if (!events.empty()) {
+        ran_scripts = true;
+        for (const PendingEvent& pe : events) {
+            Object* go_obj = find_object(pe.go_id);
+            auto* go = (go_obj && go_obj->class_id == ClassID::GameObject) ? static_cast<GameObject*>(go_obj) : nullptr;
+            if (!go || go->destroying) break;
+            const Event& e = pe.data->events[pe.index];
+            if (g_event_observer) g_event_observer(go, e);
+            Object* clip_obj = find_object(pe.clip_id);
+            auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
+                             ? static_cast<AnimationClip*>(clip_obj)
+                             : nullptr;
+            send_event(go, *pe.data, e, clip);
+        }
     }
+    return ran_scripts;
 }
 
 // ---- animation events: SendMessage to the GameObject's scripts ----
@@ -2086,12 +2267,16 @@ void apply_timeline(Animator* a) {
     }
 
     const uint32_t out_stamp = ++rt.stamp;
-    std::vector<float> values;
+    std::vector<float>& values = rt.scratch_values;
+    std::vector<int32_t>& touched = rt.scratch_touched;
     for (const std::vector<TimelineSample>& layer : tl->layers) {
         const uint32_t layer_stamp = ++rt.stamp;
-        std::vector<int32_t> touched;
+        touched.clear();
         for (const TimelineSample& smp : layer) {
-            auto* clip = dynamic_cast<AnimationClip*>(find_object(smp.clip_id));
+            Object* clip_obj = find_object(smp.clip_id);
+            auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
+                             ? static_cast<AnimationClip*>(clip_obj)
+                             : nullptr;
             if (!clip || clip->destroying || !clip->data || smp.weight <= 0.0f) continue;
             auto cs = rt.clip_slots.find(clip->instance_id);
             if (cs == rt.clip_slots.end()) {
@@ -2259,7 +2444,8 @@ void apply_timeline(Animator* a) {
     }
 
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
-    std::vector<int32_t> applied_scripts;
+    std::vector<int32_t>& applied_scripts = rt.scratch_applied_scripts;
+    applied_scripts.clear();
     for (size_t si = 0; si < rt.slots.size(); si++) {
         Slot& s = rt.slots[si];
         if (s.kind == Kind::Root) continue;
@@ -2272,17 +2458,25 @@ void apply_timeline(Animator* a) {
         const Kind kind = s.kind;
         const int32_t target = s.target;
         const bool changed = write_slot(s, o, v, obj);
-        if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject)) applied_scripts.push_back(target);
-        if (!still_ours()) return;
+        if (changed) {
+            if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
+            if (slot_may_run_scripts(kind) && !still_ours()) return;
+        }
     }
-    std::sort(applied_scripts.begin(), applied_scripts.end());
-    applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
-    for (int32_t sid : applied_scripts) {
-        Object* o = find_object(sid);
-        Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
-        const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
-        if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
-        if (!still_ours()) return;
+    if (!applied_scripts.empty()) {
+        if (applied_scripts.size() > 1) {
+            std::sort(applied_scripts.begin(), applied_scripts.end());
+            applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
+        }
+        for (int32_t sid : applied_scripts) {
+            Object* o = find_object(sid);
+            Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
+            const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
+            if (m) {
+                managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
+                if (!still_ours()) return;
+            }
+        }
     }
 }
 
@@ -2350,14 +2544,17 @@ void write_released_defaults(Animator* a) {
     const int32_t id = a->instance_id;
     for (const Slot& s : hold->rt.slots) {
         if (s.kind == Kind::Root) continue;
-        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
-        if (find_object(id) != a) return;
+        if (Object* o = slot_target(s)) {
+            if (write_slot(s, o, s.def, s.def_obj) && slot_may_run_scripts(s.kind) && find_object(id) != a) return;
+        }
     }
 }
 
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
+    static CullingCache s_culling;
+    s_culling.valid = false;
     const std::shared_ptr<const std::vector<Animator*>> anims = animators_by_creation();
     for (Animator* a : *anims) {
         if (a->destroyed || a->destroying) continue;
@@ -2372,12 +2569,17 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         rt->was_active = true;
         // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
         if (a->timeline) continue;
+        bool rt_valid = true;
         if (a->released_timeline) {
             write_released_defaults(a);
+            s_culling.valid = false;
             if (a->destroyed || a->destroying || !a->runtime) continue;
+            rt_valid = false;
         }
         const bool unscaled = a->update_mode == 2;
-        evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled);
+        if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, rt_valid)) {
+            s_culling.valid = false;
+        }
     }
 }
 
@@ -2540,8 +2742,11 @@ void write_defaults(Animator* a) {
     for (size_t i = 0; i < rt->slots.size(); i++) {
         const Slot& s = rt->slots[i];
         if (s.kind == Kind::Root) continue;
-        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
-        if (find_object(id) != a || a->runtime.get() != rt) return;
+        if (Object* o = slot_target(s)) {
+            if (write_slot(s, o, s.def, s.def_obj) && slot_may_run_scripts(s.kind) &&
+                (find_object(id) != a || a->runtime.get() != rt))
+                return;
+        }
     }
 }
 

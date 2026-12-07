@@ -263,6 +263,7 @@ bool g_set = false;  // SetPlayerLoop has been called: g_active/g_pending, not t
 
 // The frame's walk over g_active.
 bool g_has_delegates = false;
+std::vector<size_t> g_delegate_indices;  // sorted indices in g_active with non-null delegate
 int g_anchor_pos[size_t(Native::Count)];
 size_t g_cursor = 0;
 std::string g_where;
@@ -480,14 +481,20 @@ void set_system_phase(const std::string& what) {
 
 void run_range(size_t from, size_t to) {
     to = std::min(to, g_active.size());
-    if (from >= to) return;
+    if (from >= to || g_delegate_indices.empty()) return;
+    // Fast skip: most ranges between native anchors contain no managed delegates.
+    size_t di = 0;
+    const size_t dn = g_delegate_indices.size();
+    while (di < dn && g_delegate_indices[di] < from) di++;
+    if (di >= dn || g_delegate_indices[di] >= to) return;
     static profile::Counter* const counter = profile::counter("player: PlayerLoop systems");
     profile::Scope timed(counter);
     char saved[256];
     bool phase_set = false;
-    for (size_t i = from; i < to; i++) {
+    for (; di < dn; di++) {
+        const size_t i = g_delegate_indices[di];
+        if (i >= to) break;
         Node& n = g_active[i];
-        if (!n.delegate) continue;
         if (g_test_run) {
             n.calls++;
             g_test_run(i);
@@ -516,7 +523,10 @@ void begin_frame(const std::string& where) {
         g_active = std::move(g_pending);
         g_pending.clear();
         g_has_pending = false;
-        g_has_delegates = std::any_of(g_active.begin(), g_active.end(), [](const Node& n) { return n.delegate; });
+        g_delegate_indices.clear();
+        for (size_t i = 0; i < g_active.size(); i++)
+            if (g_active[i].delegate) g_delegate_indices.push_back(i);
+        g_has_delegates = !g_delegate_indices.empty();
         locate_anchors();
     }
     g_cursor = 1;  // past the root

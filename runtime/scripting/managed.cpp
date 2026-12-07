@@ -220,9 +220,15 @@ std::string method_full_name(const MethodInfo* method) {
 
 std::string utf16_to_utf8(const Il2CppChar* s, int32_t len) {
     std::string out;
-    if (!s) return out;
-    out.reserve(len);
-    for (int32_t i = 0; i < len; i++) {
+    if (!s || len <= 0) return out;
+    int32_t ascii = 0;
+    while (ascii < len && s[ascii] < 0x80) ascii++;
+    out.resize(size_t(ascii));
+    char* dst = out.data();
+    for (int32_t i = 0; i < ascii; i++) dst[i] = char(s[i]);
+    if (ascii == len) return out;
+    out.reserve(size_t(len) + size_t(len - ascii));
+    for (int32_t i = ascii; i < len; i++) {
         uint32_t c = s[i];
         if (c >= 0xd800 && c < 0xdc00 && i + 1 < len && s[i + 1] >= 0xdc00 && s[i + 1] < 0xe000) {
             c = 0x10000 + ((c - 0xd800) << 10) + (s[i + 1] - 0xdc00);
@@ -249,6 +255,8 @@ std::string utf16_to_utf8(const Il2CppChar* s, int32_t len) {
 
 std::u16string utf8_to_utf16(std::string_view s) {
     std::u16string out;
+    if (s.empty()) return out;
+    out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
         uint32_t c = (unsigned char)s[i];
         int extra = c < 0x80 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
@@ -280,17 +288,36 @@ void* bindings_malloc(size_t size) { return std::malloc(size ? size : 1); }
 void bindings_free(void* p) { std::free(p); }
 
 void set_out_string(ManagedSpanWrapper* out, std::string_view utf8) {
-    std::u16string w = utf8_to_utf16(utf8);
-    if (w.empty()) {
+    if (utf8.empty()) {
         // OutStringMarshaller: length 0 with a non-null begin means "", and is not freed.
         out->begin = reinterpret_cast<void*>(uintptr_t(1));
         out->length = 0;
         return;
     }
-    void* p = bindings_malloc(w.size() * sizeof(char16_t));
-    std::memcpy(p, w.data(), w.size() * sizeof(char16_t));
-    out->begin = p;
-    out->length = static_cast<int32_t>(w.size());
+    // Every UTF-8 byte decodes to at most one UTF-16 code unit (1->1 ASCII, 2->1, 3->1, 4->2),
+    // so writing directly into a single bindings_malloc buffer skips the temporary std::u16string.
+    const size_t len = utf8.size();
+    const auto* src = reinterpret_cast<const unsigned char*>(utf8.data());
+    auto* dst = static_cast<char16_t*>(bindings_malloc(len * sizeof(char16_t)));
+    size_t n = 0;
+    size_t i = 0;
+    while (i < len && src[i] < 0x80) dst[n++] = char16_t(src[i++]);
+    while (i < len) {
+        uint32_t c = src[i];
+        int extra = c < 0x80 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (extra) c &= (0x3f >> extra);
+        i++;
+        for (int k = 0; k < extra && i < len; k++, i++) c = (c << 6) | (src[i] & 0x3f);
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            dst[n++] = char16_t(0xd800 + (c >> 10));
+            dst[n++] = char16_t(0xdc00 + (c & 0x3ff));
+        } else {
+            dst[n++] = char16_t(c);
+        }
+    }
+    out->begin = dst;
+    out->length = static_cast<int32_t>(n);
 }
 
 intptr_t cached_ptr(Il2CppObject* obj) {
