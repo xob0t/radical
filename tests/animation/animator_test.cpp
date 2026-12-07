@@ -16,6 +16,7 @@
 //   (Evaluate), a track in a gap leaving the tracks before it, a destroyed director's pose released;
 // - Timeline clip timing: extrapolation and its weights, the held last frame, infinite clips, authored mix curves.
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -1493,6 +1494,72 @@ int main() {
         flush_graveyard();
         expect(anim::active_animator_index_size() == base_idx,
                "active index: retiring active/detached Animators leaves index count unchanged");
+
+        // 7. Prefab-asset (persistent_asset) Animator stepped via update_one never enters the active index
+        // and never gets note_inactive defaults written onto the asset during anim::update().
+        {
+            GameObject* prefab_go = make_go("prefab_anim_go", nullptr);
+            prefab_go->persistent_asset = true;
+            auto* prefab_a = new Animator();
+            prefab_a->persistent_asset = true;
+            prefab_a->controller = c_ctrl;
+            prefab_a->write_defaults_on_disable = true;
+            prefab_go->add_component(prefab_a);
+            anim::update_one(prefab_a, 0.1f);
+            expect(anim::active_animator_index_size() == base_idx,
+                   "active index: persistent_asset Animator stepped via update_one stays out of active index");
+            prefab_go->set_active_self(false);
+            step(1, 0.1f);
+            expect(near(prefab_go->transform()->local_position.x, 7.0f),
+                   "active index: persistent_asset Animator does not get note_inactive write-defaults");
+            retire_object(prefab_a);
+            retire_object(prefab_go);
+            flush_graveyard();
+        }
+
+        // 8. Bulk deactivation stress test: SetActive(false) on a root holding N running Animators
+        // must drain note_inactive in O(N) without quadratic re-copy/re-sort per Animator.
+        for (int bulk_n : {500, 1000, 2000}) {
+            GameObject* bulk_root = make_go("bulk_root", nullptr);
+            std::vector<GameObject*> bulk_gos;
+            std::vector<Animator*> bulk_anims;
+            bulk_gos.reserve(size_t(bulk_n));
+            bulk_anims.reserve(size_t(bulk_n));
+            for (int i = 0; i < bulk_n; ++i) {
+                GameObject* g = make_go("bulk_child", bulk_root->transform());
+                auto* ba = new Animator();
+                ba->controller = c_ctrl;
+                ba->write_defaults_on_disable = true;
+                g->add_component(ba);
+                bulk_gos.push_back(g);
+                bulk_anims.push_back(ba);
+            }
+            step(1, 0.1f);  // mark all N running (was_active = true)
+            expect(anim::active_animator_index_size() == base_idx + size_t(bulk_n),
+                   "bulk deactivation: all running Animators indexed");
+
+            bulk_root->set_active_self(false);
+            const auto t0 = std::chrono::steady_clock::now();
+            step(1, 0.1f);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double bulk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::printf("bulk deactivation stress (N=%d): %.3f ms\n", bulk_n, bulk_ms);
+            expect(anim::active_animator_index_size() == base_idx,
+                   "bulk deactivation: all Animators evicted after single note_inactive pass");
+            expect(near(bulk_gos.front()->transform()->local_position.x, 0.0f) &&
+                       near(bulk_gos.back()->transform()->local_position.x, 0.0f),
+                   "bulk deactivation: write_defaults_on_disable restored defaults across bulk subtree");
+            // Quadratic regression was ~20 ms on PC for N=2000; linear pass stays well under 10 ms.
+            expect(bulk_ms < 10.0, "bulk deactivation: drain stays O(N) (< 10 ms)");
+
+            for (Animator* ba : bulk_anims) retire_object(ba);
+            for (GameObject* g : bulk_gos) retire_object(g);
+            retire_object(bulk_root);
+            flush_graveyard();
+            expect(anim::active_animator_index_size() == base_idx,
+                   "bulk deactivation: cleanup leaves active index unchanged");
+        }
+
         delete drv_early_ctrl;
         delete drv_early_clip;
         delete late_ctrl;

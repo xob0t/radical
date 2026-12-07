@@ -2561,16 +2561,17 @@ struct ActiveAnimatorTable {
     std::vector<Animator*> entries;
     std::shared_ptr<const std::vector<Animator*>> sorted_cache = std::make_shared<std::vector<Animator*>>();
     std::atomic<uint64_t> version{0};
+    std::atomic<uint64_t> insert_version{0};
     uint64_t sorted_version = 0;
 
     static bool wants_locked(const Animator* a) {
-        if (!a || a->is_destroyed() || a->destroying) return false;
+        if (!a || a->is_destroyed() || a->destroying || a->persistent_asset) return false;
+        if (a->game_object && a->game_object->persistent_asset) return false;
         // Keep a previously-running Animator indexed until update_mode() runs note_inactive(a) in
         // creation order on its matching update_mode pass (preserving write_defaults_on_disable timing).
         if (a->runtime && a->runtime->was_active) return true;
-        return !a->persistent_asset && a->enabled && a->game_object &&
-               !a->game_object->is_destroyed() && !a->game_object->destroying &&
-               !a->game_object->persistent_asset && a->game_object->active_in_hierarchy();
+        return a->enabled && a->game_object && !a->game_object->is_destroyed() &&
+               !a->game_object->destroying && a->game_object->active_in_hierarchy();
     }
 
     void remove_locked(Animator* a) {
@@ -2596,6 +2597,7 @@ struct ActiveAnimatorTable {
         a->active_slot = int32_t(entries.size());
         entries.push_back(a);
         version.fetch_add(1, std::memory_order_release);
+        insert_version.fetch_add(1, std::memory_order_release);
     }
 
     void sync(Animator* a) {
@@ -2604,9 +2606,9 @@ struct ActiveAnimatorTable {
         sync_locked(a);
     }
 
-    uint64_t version_relaxed() const { return version.load(std::memory_order_acquire); }
+    uint64_t insert_version_relaxed() const { return insert_version.load(std::memory_order_acquire); }
 
-    std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_version) {
+    std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_insert_version) {
         std::lock_guard<std::mutex> lock(mutex);
         const uint64_t v = version.load(std::memory_order_relaxed);
         if (sorted_version != v) {
@@ -2616,7 +2618,7 @@ struct ActiveAnimatorTable {
             sorted_cache = std::move(next);
             sorted_version = v;
         }
-        out_version = v;
+        out_insert_version = insert_version.load(std::memory_order_relaxed);
         return sorted_cache;
     }
 
@@ -2656,8 +2658,6 @@ void ensure_animator_hooks() {
     (void)installed;
 }
 
-const bool g_animator_hooks_init = (ensure_animator_hooks(), true);
-
 // The controller's first run after a director let go of its Animator (release_timeline): what only the tracks
 // animated goes back to its value from before they bound, then the controller writes its own output.
 void write_released_defaults(Animator* a) {
@@ -2677,8 +2677,8 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     profile::Scope timed(counter);
     ensure_animator_hooks();
     const uint32_t start_creation = next_object_creation();
-    uint64_t snap_ver = 0;
-    std::shared_ptr<const std::vector<Animator*>> anims = g_active_animators.snapshot(snap_ver);
+    uint64_t snap_insert_ver = 0;
+    std::shared_ptr<const std::vector<Animator*>> anims = g_active_animators.snapshot(snap_insert_ver);
     if (anims->empty()) return;
     static CullingCache s_culling;
     s_culling.valid = false;
@@ -2720,11 +2720,13 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                 }
             }
         }
-        // If callbacks, SetActive, or note_inactive mutated active membership during this step, refresh
-        // the sorted snapshot and advance past last_creation so existing later-creation Animators activated
-        // mid-pass still evaluate on this frame in strict creation order.
-        if (g_active_animators.version_relaxed() != snap_ver) {
-            anims = g_active_animators.snapshot(snap_ver);
+        // Only insertions (mid-pass activation/attach of another Animator) require re-snapshotting
+        // and advancing past last_creation so existing later-creation Animators activated mid-pass
+        // still evaluate on this frame in strict creation order. Removals (including bulk
+        // note_inactive evictions after SetActive(false) on a subtree) only shrink entries for the
+        // next frame, avoiding O(N^2 log N) re-copy/re-sort passes.
+        if (g_active_animators.insert_version_relaxed() != snap_insert_ver) {
+            anims = g_active_animators.snapshot(snap_insert_ver);
             if (have_last) {
                 auto it = std::upper_bound(anims->begin(), anims->end(), last_creation,
                                            [](uint32_t c, const Animator* x) { return c < x->creation; });
@@ -2765,6 +2767,7 @@ void update_one(Animator* a, float delta_time) {
     if (a->timeline) return;  // a director holds it (see update_mode)
     if (AnimatorRuntime* rt = runtime(a)) {
         rt->was_active = true;
+        ensure_animator_hooks();
         g_active_animators.sync(a);
         evaluate(a, delta_time, 1.0f, true);
     }

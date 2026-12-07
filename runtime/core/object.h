@@ -631,8 +631,6 @@ using GameObjectActivityHook = void (*)(GameObject* go);
 using ComponentAttachHook = void (*)(Component* c);
 void add_game_object_activity_hook(GameObjectActivityHook hook);
 void add_component_attach_hook(ComponentAttachHook hook);
-void set_game_object_activity_hook(GameObjectActivityHook hook);
-void set_component_attach_hook(ComponentAttachHook hook);
 void notify_persistent_asset_changed(Object* o);
 // Next Object::creation value to be assigned (monotonically increasing).
 uint32_t next_object_creation();

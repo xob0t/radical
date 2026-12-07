@@ -705,6 +705,10 @@ void add_game_object_activity_hook(GameObjectActivityHook hook) {
     if (n < kMaxActivityHooks) {
         g_activity_hooks[n].store(hook, std::memory_order_relaxed);
         g_activity_hook_count.store(n + 1, std::memory_order_release);
+    } else {
+        assert(false && "GameObject activity hook table full");
+        RWARN_ONCE("object", "GameObject activity hook table full (limit %zu); ignoring extra registration",
+                   kMaxActivityHooks);
     }
 }
 
@@ -718,11 +722,12 @@ void add_component_attach_hook(ComponentAttachHook hook) {
     if (n < kMaxActivityHooks) {
         g_component_attach_hooks[n].store(hook, std::memory_order_relaxed);
         g_component_attach_hook_count.store(n + 1, std::memory_order_release);
+    } else {
+        assert(false && "Component attach hook table full");
+        RWARN_ONCE("object", "Component attach hook table full (limit %zu); ignoring extra registration",
+                   kMaxActivityHooks);
     }
 }
-
-void set_game_object_activity_hook(GameObjectActivityHook hook) { add_game_object_activity_hook(hook); }
-void set_component_attach_hook(ComponentAttachHook hook) { add_component_attach_hook(hook); }
 
 void set_allow_destroy_under_snapshot_for_test(bool allow) {
     g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
