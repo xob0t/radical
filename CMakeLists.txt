@@ -224,7 +224,25 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # build it (runtime/dn2cpp/dn2cpp_gc_pc.c). Needs a dn2cpp checkout for bdwgc (work/dn2cpp by default).
   set(RADICAL_TEST_DN2CPP_ROOT "${CMAKE_SOURCE_DIR}/work/dn2cpp" CACHE PATH "dn2cpp checkout for the GC tests")
   if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream/extra/gc.c")
+    find_package(Python3 COMPONENTS Interpreter)
     set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
+    if(Python3_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch"
+        "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/stage_bdwgc.py")
+      set(_staged_bdwgc_root "${CMAKE_BINARY_DIR}/test-bdwgc")
+      execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/stage_bdwgc.py"
+          --dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}"
+          --patch "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch"
+          --out "${_staged_bdwgc_root}"
+        RESULT_VARIABLE _stage_bdwgc_rc)
+      if(_stage_bdwgc_rc EQUAL 0 AND EXISTS "${_staged_bdwgc_root}/third_party/bdwgc-upstream/extra/gc.c")
+        set(_bdwgc "${_staged_bdwgc_root}/third_party/bdwgc-upstream")
+      else()
+        message(WARNING "stage_bdwgc.py failed (${_stage_bdwgc_rc}); using ${RADICAL_TEST_DN2CPP_ROOT} as-is")
+      endif()
+    endif()
     radical_add_test(gc_verify
       SOURCES tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c
       NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
