@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +25,7 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 import build  # noqa: E402
 import pack as packs  # noqa: E402
+import vita  # noqa: E402
 from helpers import CSC, csc, fresh  # noqa: E402
 
 
@@ -284,10 +287,47 @@ class RadicalBackendRooting(unittest.TestCase):
     UnityEngine.UI MonoBehaviours, ISerializationCallbackReceiver, StateMachineBehaviour,
     PlayableBehaviour/PlayableAsset, [RuntimeInitializeOnLoadMethod], and --preserve-list."""
 
+    _staged_dn2cpp = None
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._staged_dn2cpp is not None:
+            shutil.rmtree(cls._staged_dn2cpp, ignore_errors=True)
+            cls._staged_dn2cpp = None
+        super().tearDownClass()
+
     def _find_dn2cpp_and_dotnet(self):
         a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
         p = build.Paths(a, None)
-        return p.dn2cpp, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
+        dn2cpp_root = p.dn2cpp
+        if dn2cpp_root and os.environ.get("RADICAL_DN2CPP_UNPINNED") != "1":
+            try:
+                vita.dn2cpp_source(dn2cpp_root, allow_unpinned=False)
+            except vita.Failed:
+                # work/dn2cpp is stale or unpatched relative to this branch's dn2cpp-radical.patch.
+                # Stage a clean temporary checkout at DN2CPP_BASE + DN2CPP_PATCH so the tests always
+                # exercise the current branch's patch without mutating the shared checkout.
+                if self.__class__._staged_dn2cpp is None:
+                    tmp = Path(tempfile.mkdtemp(prefix="radical-dn2cpp-test-"))
+                    try:
+                        subprocess.run(
+                            ["git", "clone", "--quiet", "--no-checkout", str(dn2cpp_root), str(tmp)],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                        subprocess.run(
+                            ["git", "-C", str(tmp), "checkout", "--quiet", vita.DN2CPP_BASE],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                        subprocess.run(
+                            ["git", "-C", str(tmp), "apply", str(vita.DN2CPP_PATCH)],
+                            check=True, capture_output=True, text=True, timeout=60,
+                        )
+                    except (OSError, subprocess.CalledProcessError):
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        raise
+                    self.__class__._staged_dn2cpp = tmp
+                dn2cpp_root = self.__class__._staged_dn2cpp
+        return dn2cpp_root, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
 
     def test_multi_assembly_and_unity_callback_rooting(self):
         if not CSC.is_file():
