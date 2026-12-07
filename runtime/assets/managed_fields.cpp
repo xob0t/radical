@@ -1012,7 +1012,11 @@ private:
     Il2CppObject* construct(Il2CppClass* k, const ClassPlan& plan) {
         Il2CppObject* obj = il2cpp::il2cpp_object_new(k);
         if (!obj) return nullptr;
-        if (plan.default_ctor) managed::invoke(plan.default_ctor, obj, nullptr, plan.ctor_what.c_str());
+        if (plan.default_ctor) {
+            std::string fp = format_path();
+            std::string w = fp.empty() ? (label_.format() + " .ctor") : (label_.format() + "." + fp + " .ctor");
+            managed::invoke(plan.default_ctor, obj, nullptr, w.c_str());
+        }
         return obj;
     }
 
