@@ -624,6 +624,11 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
              (sound_.channels != declared_.channels || sound_.rate != declared_.rate))
         AUDIO_LOG(Warn, "AudioClip '%s': bank says %d ch %d Hz, clip says %d ch %d Hz", name_.c_str(), sound_.channels,
                   sound_.rate, declared_.channels, declared_.rate);
+    // Settling to Ready or Failed: open_bank_ will never be called again. Drop both the temporary
+    // bank slice and the deferred opener before publishing state_ so non-streaming clips release
+    // any captured SharedFile bank handle immediately once loaded.
+    bank.reset();
+    open_bank_ = nullptr;
     state_.store(int(ok ? State::Ready : State::Failed), std::memory_order_release);
     return ok;
 }

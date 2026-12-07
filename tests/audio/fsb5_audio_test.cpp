@@ -1024,6 +1024,322 @@ void test_prime_heap_reserve() {
     ClipAudio::set_c_heap_probe(nullptr);
 }
 
+// Non-streaming CreateFsb5Clip() uses ClipAudio::deferred_sound(CompressedInMemory):
+// real-time Mixer loads the subsound payload on loader_ (zero main-thread reads), while
+// frame-driven Mixer reads synchronously on play() so output stays deterministic.
+void test_deferred_in_memory_sound() {
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 256;
+    SoundSpec spec;
+    spec.rate_index = 9;  // 48000 Hz
+    spec.ch_index = 0;    // mono
+    spec.samples = 2048;
+    spec.payload.resize(size_t(spec.samples) * 2);
+    for (int i = 0; i < spec.samples; i++) {
+        const int16_t v = 16384;  // +0.5
+        std::memcpy(&spec.payload[size_t(i) * 2], &v, 2);
+    }
+    const std::vector<uint8_t> bank_bytes = build_fsb5(Codec::PCM16, {spec});
+    Fsb5Bank parsed;
+    Fsb5Location loc;
+    std::string err;
+    auto whole = std::make_shared<MemoryBytes>(bank_bytes);
+    check(parse_fsb5_bank(*whole, parsed, &err, &loc) && parsed.sounds.size() == 1,
+          "deferred in-memory: parsed synthetic FSB5 bank");
+    const Fsb5Sound& s = parsed.sounds[0];
+    const auto payload = std::make_shared<std::vector<uint8_t>>(
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset),
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset + s.data_size));
+
+    // 1. Real-time mixer: Pending at construction, loaded asynchronously by loader_ and opened on MemWorker.
+    // Once loaded, the deferred opener is dropped immediately so non-streaming clips do not keep bank handles open.
+    {
+        std::atomic<int> opens{0};
+        auto handle_token = std::make_shared<int>(42);
+        std::weak_ptr<int> weak_token = handle_token;
+        auto clip = ClipAudio::deferred_sound(
+            "sfx#0", s, LoadType::CompressedInMemory,
+            [payload, &opens, token = std::move(handle_token)](std::string*, double*) -> std::shared_ptr<Bytes> {
+                (void)token;
+                opens.fetch_add(1, std::memory_order_relaxed);
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        check(clip->state() == ClipAudio::State::Pending && opens.load() == 0 && !weak_token.expired(),
+              "deferred in-memory (realtime): Pending with zero reads and opener retained at creation");
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        m.load_clip(clip, Mixer::LoadPriority::Background);
+
+        Source src;
+        m.set_clip(src, clip);
+        m.play(src);
+
+        std::vector<float> out(kBlock * 2, 0.0f);
+        bool heard = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!heard && std::chrono::steady_clock::now() < deadline) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            for (int i = 0; i < kBlock; i++) {
+                if (out[size_t(i) * 2] > 0.4f) {
+                    heard = true;
+                    break;
+                }
+            }
+            if (!heard) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(heard && clip->ready() && opens.load() == 1,
+              "deferred in-memory (realtime): loader reads once and mixer outputs audio");
+        check(weak_token.expired(),
+              "deferred in-memory (realtime): opener (bank handle) is dropped immediately once load finishes");
+    }
+
+    // 1b. Failed deferred load also drops its opener immediately.
+    {
+        auto fail_token = std::make_shared<int>(7);
+        std::weak_ptr<int> weak_fail = fail_token;
+        auto clip = ClipAudio::deferred_sound(
+            "sfx#fail", s, LoadType::CompressedInMemory,
+            [token = std::move(fail_token)](std::string* err_out, double*) -> std::shared_ptr<Bytes> {
+                (void)token;
+                if (err_out) *err_out = "simulated read failure";
+                return nullptr;
+            });
+        check(!clip->read() && clip->state() == ClipAudio::State::Failed && weak_fail.expired(),
+              "deferred in-memory (failed): opener is dropped when load settles to Failed");
+    }
+
+    // 2. Frame-driven mixer: synchronous read on play(), audible on frame 0.
+    {
+        auto clip = ClipAudio::deferred_sound(
+            "sfx#0-fd", s, LoadType::CompressedInMemory,
+            [payload](std::string*, double*) -> std::shared_ptr<Bytes> {
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source src;
+        m.set_clip(src, clip);
+        m.play(src);
+        std::vector<float> out(kBlock * 2, 0.0f);
+        m.render(out.data(), kBlock);
+        m.collect();
+        check(clip->ready() && out[0] > 0.4f && out[1] > 0.4f,
+              "deferred in-memory (frame-driven): synchronous read renders on frame 0");
+    }
+}
+
+// Creation-time background reads run at low priority; Play() promotes a queued clip ahead of
+// earlier creation-time reads so a played clip does not wait behind a creation burst and expire silent.
+void test_preload_priority_and_play_promotion() {
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 256;
+    SoundSpec spec;
+    spec.rate_index = 9;  // 48000 Hz
+    spec.ch_index = 0;    // mono
+    spec.samples = 4096;
+    spec.payload.resize(size_t(spec.samples) * 2);
+    for (int i = 0; i < spec.samples; i++) {
+        const int16_t v = 16384;  // +0.5
+        std::memcpy(&spec.payload[size_t(i) * 2], &v, 2);
+    }
+    const std::vector<uint8_t> bank_bytes = build_fsb5(Codec::PCM16, {spec});
+    Fsb5Bank parsed;
+    Fsb5Location loc;
+    std::string err;
+    auto whole = std::make_shared<MemoryBytes>(bank_bytes);
+    check(parse_fsb5_bank(*whole, parsed, &err, &loc) && parsed.sounds.size() == 1,
+          "preload priority: parsed synthetic FSB5 bank");
+    const Fsb5Sound& s = parsed.sounds[0];
+    const auto payload = std::make_shared<std::vector<uint8_t>>(
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset),
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset + s.data_size));
+
+    MixerConfig cfg;
+    cfg.rate = kRate;
+    cfg.block = kBlock;
+    cfg.frame_driven = false;
+    Mixer m(cfg);
+
+    std::mutex order_mutex;
+    std::vector<std::string> order;
+    auto record = [&](const char* tag) {
+        std::lock_guard<std::mutex> lock(order_mutex);
+        order.emplace_back(tag);
+    };
+
+    // Hold loader_ inside the first background read while we queue a burst of background clips
+    // and then Play() the last one (plus a brand-new clip).
+    std::atomic<bool> blocker_entered{false};
+    std::atomic<bool> release_blocker{false};
+    auto make_clip = [&](const char* tag, bool block_on_gate, std::atomic<bool>* slow_gate = nullptr) {
+        return ClipAudio::deferred_sound(
+            tag, s, LoadType::CompressedInMemory,
+            [payload, tag, block_on_gate, slow_gate, &blocker_entered, &release_blocker,
+             &record](std::string*, double*) -> std::shared_ptr<Bytes> {
+                record(tag);
+                if (block_on_gate) {
+                    blocker_entered.store(true, std::memory_order_release);
+                    while (!release_blocker.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (slow_gate) {
+                    while (!slow_gate->load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+    };
+
+    std::atomic<bool> release_slow_bg{false};
+    auto blocker = make_clip("blocker", true);
+    auto bg0 = make_clip("bg0", false, &release_slow_bg);
+    auto bg1 = make_clip("bg1", false, &release_slow_bg);
+    auto promoted = make_clip("promoted", false);
+    auto urgent_new = make_clip("urgent_new", false);
+
+    m.load_clip(blocker, Mixer::LoadPriority::Background);
+    const auto gate_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!blocker_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < gate_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(blocker_entered.load(std::memory_order_acquire), "preload priority: loader entered blocker clip");
+
+    // Queue creation-time background reads: bg0, bg1 (both slow), then promoted.
+    m.load_clip(bg0, Mixer::LoadPriority::Background);
+    m.load_clip(bg1, Mixer::LoadPriority::Background);
+    m.load_clip(promoted, Mixer::LoadPriority::Background);
+
+    // Play() promoted (must jump ahead of bg0/bg1) and urgent_new (must also jump ahead of bg0/bg1).
+    // Give promoted a scheduled end window: if it waited behind bg0/bg1 (still gated!), it would expire silent.
+    Source src_promoted;
+    m.set_clip(src_promoted, promoted);
+    m.play(src_promoted);
+    m.set_scheduled_end(src_promoted, m.dsp_time() + 0.5);
+
+    Source src_new;
+    m.set_clip(src_new, urgent_new);
+    m.play(src_new);
+
+    // Release only the initial blocker; bg0/bg1 remain gated to prove promoted and urgent_new run BEFORE them!
+    release_blocker.store(true, std::memory_order_release);
+
+    std::vector<float> out(kBlock * 2, 0.0f);
+    bool heard_both = false;
+    const auto play_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!heard_both && std::chrono::steady_clock::now() < play_deadline) {
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), kBlock);
+        m.collect();
+        if (promoted->ready() && urgent_new->ready()) {
+            for (int i = 0; i < kBlock; i++) {
+                if (out[size_t(i) * 2] > 0.7f) {  // both +0.5 voices audible before bg0/bg1 even unblock
+                    heard_both = true;
+                    break;
+                }
+            }
+        }
+        if (!heard_both) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(heard_both, "preload priority: promoted & urgent plays sound while slow background creations are still blocked");
+
+    // Now unblock bg0/bg1 and wait for all reads to finish.
+    release_slow_bg.store(true, std::memory_order_release);
+    const auto bg_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!bg0->ready() || !bg1->ready()) && std::chrono::steady_clock::now() < bg_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    m.stop_workers();
+    std::lock_guard<std::mutex> lock(order_mutex);
+    const bool exact_order = order.size() == 5 && order[0] == "blocker" && order[1] == "promoted" &&
+                             order[2] == "urgent_new" && order[3] == "bg0" && order[4] == "bg1";
+    check(exact_order, "preload priority: read order is [blocker, promoted, urgent_new, bg0, bg1]");
+
+    // Weak preload queue: releasing a queued background clip drops it immediately while loader_ is busy
+    // (never opening its bank), whereas an active play keeps strong ownership until decoded and sounded.
+    {
+        Mixer m2(cfg);
+        std::atomic<bool> blk_in{false};
+        std::atomic<bool> blk_go{false};
+        auto blk = ClipAudio::deferred_sound(
+            "blk2", s, LoadType::CompressedInMemory,
+            [payload, &blk_in, &blk_go](std::string*, double*) -> std::shared_ptr<Bytes> {
+                blk_in.store(true, std::memory_order_release);
+                while (!blk_go.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        m2.load_clip(blk, Mixer::LoadPriority::Background);
+        const auto d0 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!blk_in.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < d0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(blk_in.load(std::memory_order_acquire), "weak preload: loader blocked on first clip");
+
+        std::atomic<int> dropped_opens{0};
+        auto drop_tok = std::make_shared<int>(99);
+        std::weak_ptr<int> weak_tok = drop_tok;
+        std::weak_ptr<const ClipAudio> weak_dropped;
+        {
+            auto dropped = ClipAudio::deferred_sound(
+                "dropped_bg", s, LoadType::CompressedInMemory,
+                [payload, &dropped_opens, tok = std::move(drop_tok)](std::string*, double*) -> std::shared_ptr<Bytes> {
+                    (void)tok;
+                    dropped_opens.fetch_add(1, std::memory_order_relaxed);
+                    return std::make_shared<MemoryBytes>(*payload);
+                });
+            weak_dropped = dropped;
+            m2.load_clip(dropped, Mixer::LoadPriority::Background);
+            check(!weak_dropped.expired() && !weak_tok.expired(),
+                  "weak preload: clip and handle token alive while caller holds reference");
+        }
+        check(weak_dropped.expired() && weak_tok.expired(),
+              "weak preload: dropping caller ref releases queued clip and opener immediately while loader is busy");
+
+        // Active play keeps strong ownership even after caller drops its local shared_ptr.
+        std::weak_ptr<const ClipAudio> weak_played;
+        Source src_live;
+        {
+            auto played = ClipAudio::deferred_sound(
+                "played_live", s, LoadType::CompressedInMemory,
+                [payload](std::string*, double*) -> std::shared_ptr<Bytes> {
+                    return std::make_shared<MemoryBytes>(*payload);
+                });
+            weak_played = played;
+            m2.load_clip(played, Mixer::LoadPriority::Background);
+            m2.set_clip(src_live, played);
+            m2.play(src_live);
+        }
+        check(!weak_played.expired(), "weak preload: active play retains strong ownership");
+
+        blk_go.store(true, std::memory_order_release);
+        std::vector<float> out2(kBlock * 2, 0.0f);
+        bool heard_live = false;
+        const auto d1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!heard_live && std::chrono::steady_clock::now() < d1) {
+            std::fill(out2.begin(), out2.end(), 0.0f);
+            m2.render(out2.data(), kBlock);
+            m2.collect();
+            for (int i = 0; i < kBlock; i++) {
+                if (out2[size_t(i) * 2] > 0.4f) {
+                    heard_live = true;
+                    break;
+                }
+            }
+            if (!heard_live) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        m2.stop_workers();
+        check(heard_live && dropped_opens.load() == 0,
+              "weak preload: active play sounds and expired preload clip is skipped without opening");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1032,6 +1348,8 @@ int main() {
     test_bank_path_sandboxing();
     test_mixer_pitch_and_scheduled_end();
     test_prime_heap_reserve();
+    test_deferred_in_memory_sound();
+    test_preload_priority_and_play_promotion();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

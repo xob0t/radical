@@ -99,6 +99,29 @@ struct CachedFsb5Bank {
     Fsb5Bank bank;
 };
 
+struct Fsb5BankPathKey {
+    std::string raw_path;
+    std::string streaming_dir;
+    std::string data_dir;
+    bool operator==(const Fsb5BankPathKey& o) const {
+        return raw_path == o.raw_path && streaming_dir == o.streaming_dir && data_dir == o.data_dir;
+    }
+};
+
+struct Fsb5BankPathKeyHash {
+    size_t operator()(const Fsb5BankPathKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.raw_path);
+        h ^= std::hash<std::string>{}(k.streaming_dir) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.data_dir) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedFsb5BankPath {
+    std::string canonical_path;
+    std::shared_ptr<const CachedFsb5Bank> bank;
+};
+
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
 std::unordered_set<AudioSourceComponent*> g_sources;  // live AudioSourceComponents; main thread
@@ -106,6 +129,7 @@ uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
 std::unordered_map<std::string, std::shared_ptr<const CachedFsb5Bank>> g_fsb5_banks;  // under g_fsb5_banks_mutex
+std::unordered_map<Fsb5BankPathKey, CachedFsb5BankPath, Fsb5BankPathKeyHash> g_fsb5_bank_paths;  // under g_fsb5_banks_mutex
 std::mutex g_fsb5_banks_mutex;
 std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lines
 std::mutex g_trace_mutex;
@@ -128,6 +152,12 @@ bool priming() {
         return !(v && *v == '0');
     }();
     return on;
+}
+
+// RADICAL_AUDIO_ASYNC_FSB5=0 restores synchronous main-thread reads for non-streaming CreateFsb5Clip() (comparisons).
+bool async_fsb5_enabled() {
+    const char* v = std::getenv("RADICAL_AUDIO_ASYNC_FSB5");
+    return !(v && *v == '0');
 }
 
 FrameFigures g_frame;  // since the last take_frame; main thread
@@ -156,6 +186,62 @@ const char* load_type_name(LoadType t) {
     return "?";
 }
 
+struct OutputConfig {
+    std::string kind;
+    std::string wav_path;
+    bool frame_driven = false;
+};
+
+OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings) {
+    OutputConfig out;
+    std::string spec = env("RADICAL_AUDIO");
+    if (spec.empty()) {
+        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
+        // RADICAL_AUDIO, a window other than the normal one means null.
+        const std::string window = env("RADICAL_WINDOW");
+        spec = window.empty() || window == "normal" ? "device" : "null";
+        if (log_warnings && spec == "null")
+            RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window.c_str());
+    }
+    std::string kind = spec;
+    if (spec.compare(0, 4, "wav:") == 0) {
+        kind = "wav";
+        out.wav_path = spec.substr(4);
+    }
+    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
+        if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
+        kind = "null";
+    }
+    if (am.disable_audio) {
+        if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
+        kind = "null";
+    }
+    const std::string clock = env("RADICAL_AUDIO_CLOCK");
+    out.frame_driven = clock == "frames" || (clock.empty() && kind == "wav");
+    if (out.frame_driven && (kind == "device" || kind == "device-silent")) {
+        if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
+        out.frame_driven = false;
+    }
+    out.kind = std::move(kind);
+    return out;
+}
+
+std::atomic<bool> g_fail_output_thread_for_tests{false};
+
+// Policy for non-streaming CreateFsb5Clip() payload reads, matching Unity AudioClip's deferred path (#40/#42):
+// - Pre-start clips (before start() has confirmed a running loader) always load synchronously via
+//   ClipAudio::from_sound() so they never stay Pending if start() falls back to frame-driven or fails
+//   to start its output, streamer, or loader thread.
+// - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, or a mixer that fell back to
+//   frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load synchronously.
+// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, or RADICAL_AUDIO=null
+//   with default clock, including under RADICAL_FIXED_DT) defer only the subsound payload read to loader_.
+bool use_async_fsb5() {
+    if (!async_fsb5_enabled()) return false;
+    return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
+}
+
 void start() {
     g.tried = true;
     const double t_start = platform::now();
@@ -164,34 +250,10 @@ void start() {
         ~Timed() { g_frame.start_seconds += platform::now() - t0; }
     } timed{t_start};
     const AudioManagerData am = read_audio_manager();
-    std::string spec = env("RADICAL_AUDIO");
-    if (spec.empty()) {
-        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
-        // RADICAL_AUDIO, a window other than the normal one means null.
-        const std::string window = env("RADICAL_WINDOW");
-        spec = window.empty() || window == "normal" ? "device" : "null";
-        if (spec == "null") RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window.c_str());
-    }
-    std::string wav_path;
-    std::string kind = spec;
-    if (spec.compare(0, 4, "wav:") == 0) {
-        kind = "wav";
-        wav_path = spec.substr(4);
-    }
-    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
-        RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
-        kind = "null";
-    }
-    if (am.disable_audio) {
-        RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
-        kind = "null";
-    }
-    const std::string clock = env("RADICAL_AUDIO_CLOCK");
-    g.frame_driven = clock == "frames" || (clock.empty() && kind == "wav");
-    if (g.frame_driven && (kind == "device" || kind == "device-silent")) {
-        RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
-        g.frame_driven = false;
-    }
+    const OutputConfig out_cfg = resolve_output_config(am, true);
+    const std::string& kind = out_cfg.kind;
+    const std::string& wav_path = out_cfg.wav_path;
+    g.frame_driven = out_cfg.frame_driven;
     g.mode = kind;
 
     MixerConfig cfg;
@@ -239,8 +301,10 @@ void start() {
         std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();
         std::shared_future<Mixer*> mixer_future = mixer_promise.get_future().share();
         const int preferred = cfg.rate;
-        const bool started = g.thread.start("radical_audio_out", [make, preferred, kind, rate_promise = std::move(rate_promise),
-                                                                   mixer_future]() mutable {
+        const bool started =
+            !g_fail_output_thread_for_tests.load(std::memory_order_acquire) &&
+            g.thread.start("radical_audio_out", [make, preferred, kind, rate_promise = std::move(rate_promise),
+                                                 mixer_future]() mutable {
             std::unique_ptr<Output> out = make();
             int rate = preferred;
             bool fallback = false;
@@ -268,21 +332,10 @@ void start() {
         mixer_promise.set_value(g.mixer.get());
     }
     g.started_at = platform::now();
-    if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
-    // loadInBackground clips loaded before the engine: the loader reads them now (frame-driven: read here).
-    for (const auto& c : g_background_loads) g.mixer->load_clip(c);
-    g_background_loads.clear();
-    // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
-    // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
-    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
-    // either: shutdown sums the primes up.)
-    if (!g.frame_driven && priming() && !g_background_primes.empty()) {
-        g_prime_backlog = std::move(g_background_primes);
-        std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
-                         [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
-    }
-    g_background_primes.clear();
     g.buf.resize(4096 * 2);
+    if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
+    // Install the trace hook before submitting any background loads or primes so loader_/streamer_
+    // never race on Mixer::open_hook_.
     if (trace())
         g.mixer->set_open_hook([](const OpenTimes& o) {
             // The worker threads' lines name the frame the main thread was in, about. They are kept for
@@ -317,6 +370,20 @@ void start() {
             std::lock_guard<std::mutex> lock(g_trace_mutex);
             g_trace_lines.emplace_back(line);
         });
+    // loadInBackground clips loaded before the engine: queued at low priority so
+    // any Play() promotes its clip ahead of them (frame-driven: read here synchronously).
+    for (const auto& c : g_background_loads) g.mixer->load_clip(c, Mixer::LoadPriority::Background);
+    g_background_loads.clear();
+    // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
+    // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
+    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
+    // either: shutdown sums the primes up.)
+    if (!g.frame_driven && priming() && !g_background_primes.empty()) {
+        g_prime_backlog = std::move(g_background_primes);
+        std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
+                         [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
+    }
+    g_background_primes.clear();
     RLOG("audio", "engine: output %s, %s clock, %d Hz stereo, DSP block %d, %d real / %d virtual voices%s%s; started in "
          "%.1f ms", g.mode.c_str(), g.frame_driven ? "frame-driven" : "real-time", cfg.rate, cfg.block, cfg.real_voices,
          cfg.virtual_voices, g.mode == "wav" ? ", file " : "", g.mode == "wav" ? wav_path.c_str() : "",
@@ -384,10 +451,24 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
     return file;
 }
 
+// Bank path resolution `(raw_path, streaming_dir, data_dir) -> (canonical_path, CachedFsb5Bank)` is
+// cached after the first sandboxed open until clear_fsb5_bank_cache() is called (game bank files do not
+// change on disk during a run; callers replacing bank files or roots must call clear_fsb5_bank_cache()).
 std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& raw_path,
                                                             const std::string& streaming_dir,
                                                             const std::string& data_dir, std::string& matched_path,
                                                             std::string* error) {
+    const Fsb5BankPathKey path_key{raw_path, streaming_dir, data_dir};
+    const bool cache_path = async_fsb5_enabled();
+    if (cache_path) {
+        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        auto pit = g_fsb5_bank_paths.find(path_key);
+        if (pit != g_fsb5_bank_paths.end()) {
+            matched_path = pit->second.canonical_path;
+            return pit->second.bank;
+        }
+    }
+
     // Resolve and verify containment on the opened OS handle in strict precedence order
     // (StreamingAssets before data_dir) so an earlier absolute-path hit in data_dir can never
     // shadow a StreamingAssets bank and symlinks/junctions outside the roots are always blocked.
@@ -398,7 +479,10 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     {
         std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
         auto it = g_fsb5_banks.find(opened.cache_key);
-        if (it != g_fsb5_banks.end()) return it->second;
+        if (it != g_fsb5_banks.end()) {
+            if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
+            return it->second;
+        }
     }
 
     auto cached = std::make_shared<CachedFsb5Bank>();
@@ -408,6 +492,7 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
 
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
     auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
+    if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
     return it->second;
 }
 
@@ -611,7 +696,7 @@ void clip_loaded(AudioClip* clip) {
     }
     std::shared_ptr<const ClipAudio> audio = clip_audio(clip);
     if (!audio || audio->state() != ClipAudio::State::Pending) return;
-    if (g.mixer) g.mixer->load_clip(audio);
+    if (g.mixer) g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
     else if (!g.tried) g_background_loads.push_back(audio);
 }
 
@@ -627,8 +712,15 @@ void clip_gone(AudioClip* clip) {
     g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    if (auto it = g_clips.find(clip); it != g_clips.end()) {
+        if (!g_background_loads.empty() && it->second) {
+            g_background_loads.erase(
+                std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
+                g_background_loads.end());
+        }
+        g_clips.erase(it);
+    }
     g_owned_fsb5_clips.erase(clip);
-    g_clips.erase(clip);
 }
 
 AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream) {
@@ -666,10 +758,24 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
         return nullptr;
     }
 
+    constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
+    if (!stream && payload_size > kMaxInMemorySoundBytes) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): non-streaming subsound exceeds in-memory size limit", matched.c_str(),
+              subsound_index);
+        return nullptr;
+    }
+
     const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
     const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
+    // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
+    // loader), frame-driven capture (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames), startup-failure
+    // fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
+    // header, bounds, and size validation above stays synchronous in all modes; only the payload read
+    // is deferred once a real-time loader is running.
+    const bool async_payload = !stream && use_async_fsb5();
+    const bool deferred = stream || async_payload;
     std::shared_ptr<const ClipAudio> audio;
-    if (stream) {
+    if (deferred) {
         std::shared_ptr<SharedFile> file = bank->file;
         audio = ClipAudio::deferred_sound(
             clip_name, s, load_type,
@@ -710,10 +816,14 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
                                                                                       : 0;
     clip->compression_format = s.codec == Codec::Vorbis ? 1 : 0;
     clip->preload_audio_data = false;
-    clip->load_in_background = false;
+    clip->load_in_background = async_payload;
     clip->set_samples(s.samples);
     g_owned_fsb5_clips.insert(clip);
-    g_clips[clip] = std::move(audio);
+    g_clips[clip] = audio;
+    if (async_payload) {
+        // use_async_fsb5() guarantees g.mixer is live with a confirmed loader thread.
+        g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
+    }
     return clip;
 }
 
@@ -726,6 +836,7 @@ void release_fsb5_clip(AudioClip* clip) {
 void clear_fsb5_bank_cache() {
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
     g_fsb5_banks.clear();
+    g_fsb5_bank_paths.clear();
 }
 
 void end_frame(double dt) {
@@ -822,6 +933,10 @@ void log_starts(const Mixer& m) {
 }
 
 }  // namespace
+
+void set_fail_output_thread_start_for_tests(bool fail) {
+    g_fail_output_thread_for_tests.store(fail, std::memory_order_release);
+}
 
 void shutdown() {
     if (g.mixer) {
