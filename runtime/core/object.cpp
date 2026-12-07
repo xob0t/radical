@@ -358,6 +358,40 @@ std::atomic<uint64_t>& generation_of(ClassID id) {
     return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
 }
 
+// Per-class chronological lifecycle delta log for FindObjectsByType (typically 0..2 tracked classes:
+// MonoBehaviour and Placeholder). Protected by g_objects_mutex.
+constexpr size_t kMaxClassDeltaEvents = 4096;
+struct ClassDeltaState {
+    int32_t class_id = 0;
+    bool overflow = false;
+    const void* reader_tag = nullptr;
+    std::vector<std::pair<Object*, bool>> events;
+};
+std::vector<ClassDeltaState> g_class_deltas;
+
+void record_class_delta_locked(ClassID id, Object* o, bool added) noexcept {
+    if (g_class_deltas.empty()) return;
+    const int32_t cid = int32_t(id);
+    for (ClassDeltaState& d : g_class_deltas) {
+        if (d.class_id != cid) continue;
+        if (d.overflow) return;
+        if (d.events.size() >= kMaxClassDeltaEvents) {
+            d.overflow = true;
+            d.events.clear();
+            return;
+        }
+        try {
+            d.events.emplace_back(o, added);
+        } catch (...) {
+            d.overflow = true;
+            d.events.clear();
+        }
+        return;
+    }
+}
+
+void drain_anim_curve_graveyard();
+
 bool persistent_id_index(int32_t id, size_t& idx) {
     if (id <= 0 || (id & 1) != 0) return false;
     idx = size_t(id >> 1) - 1;
@@ -639,6 +673,7 @@ void Object::register_object() {
     creation = g_next_creation++;
     class_index = uint32_t(cv.size());
     cv.push_back(this);
+    record_class_delta_locked(class_id, this, true);
     generation_of(class_id).fetch_add(1, std::memory_order_release);
     g_live_count++;
     registered_.store(true, std::memory_order_release);
@@ -707,6 +742,7 @@ void Object::begin_destroy() {
             last->class_index = idx;
             c.pop_back();
         }
+        record_class_delta_locked(class_id, this, false);
         generation_of(class_id).fetch_add(1, std::memory_order_release);
         // Defer member teardown and wrapper release while any other thread holds an ObjectSnapshot.
         // Normal destroyers (t_snapshot_depth == 0) wait until every snapshot on every other thread finishes.
@@ -818,6 +854,7 @@ void set_graveyard_flush_hook(GraveyardFlushHook hook) {
 }
 
 void flush_graveyard() {
+    drain_anim_curve_graveyard();
     if (g_graveyard_count.load(std::memory_order_acquire) == 0) return;
     if (GraveyardFlushHook hook = g_graveyard_flush_hook.load(std::memory_order_acquire)) hook();
     for (;;) {
@@ -1065,15 +1102,23 @@ void GameObject::add_component(Component* c, bool refresh_active) {
 
 static Vector3 transform_point_from(const Transform* start, Vector3 p) {
     for (const Transform* t = start; t; t = t->parent) {
-        p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
-        p = rotate(t->local_rotation, p);
-        const Vector3 lp = t->effective_local_position();
-        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
+        p.x *= t->local_scale.x;
+        p.y *= t->local_scale.y;
+        p.z *= t->local_scale.z;
+        const Quaternion& q = t->local_rotation;
+        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) p = rotate(q, p);
+        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+        p.x += lp.x;
+        p.y += lp.y;
+        p.z += lp.z;
     }
     return p;
 }
 
-Vector3 Transform::position() const { return transform_point_from(parent, effective_local_position()); }
+Vector3 Transform::position() const {
+    const Vector3 lp = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    return parent ? transform_point_from(parent, lp) : lp;
+}
 
 static Quaternion quat_normalize(const Quaternion& q) {
     const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -1368,6 +1413,63 @@ HeapBytes object_table_bytes() { return object_table_memory().total(); }
 
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
+ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
+    bool full_reset = false;
+    uint64_t generation = 0;
+    std::vector<std::pair<Object*, bool>> events;
+    const bool on_main = profile::on_main();
+    {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        const int32_t cid = int32_t(id);
+        ClassDeltaState* found = nullptr;
+        for (ClassDeltaState& d : g_class_deltas) {
+            if (d.class_id == cid) {
+                found = &d;
+                break;
+            }
+        }
+        if (found && reader_tag) {
+            assert((!found->reader_tag || found->reader_tag == reader_tag) &&
+                   "drain_class_delta supports only one reader per ClassID");
+            found->reader_tag = reader_tag;
+        }
+        if (!found || found->overflow) {
+            if (!found) {
+                g_class_deltas.push_back(ClassDeltaState{cid, false, reader_tag, {}});
+                found = &g_class_deltas.back();
+            } else {
+                found->overflow = false;
+                found->events.clear();
+            }
+            full_reset = true;
+            if (auto it = g_classes.find(cid); it != g_classes.end()) {
+                events.reserve(it->second.size());
+                for (Object* o : it->second) events.emplace_back(o, true);
+            }
+        } else {
+            full_reset = false;
+            events.swap(found->events);
+        }
+        generation = generation_of(id).load(std::memory_order_acquire);
+        g_active_snapshots++;
+        current_snapshot_depth(on_main)++;
+    }
+    std::vector<Object*> snap_empty;
+    return ClassDeltaBatch{full_reset, generation, std::move(events),
+                           ObjectSnapshot(std::move(snap_empty), true, on_main)};
+}
+
+void note_object_reclassified(Object* o) noexcept {
+    if (!o) return;
+    const ClassID cid = o->class_id;
+    if (cid != ClassID::MonoBehaviour && cid != ClassID::Placeholder) return;
+    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    if (!o->registered_.load(std::memory_order_acquire) || o->is_destroyed()) return;
+    record_class_delta_locked(cid, o, false);
+    record_class_delta_locked(cid, o, true);
+    generation_of(cid).fetch_add(1, std::memory_order_release);
+}
+
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
     const bool main = profile::on_main();
@@ -1479,8 +1581,117 @@ namespace {
 std::mutex g_native_types_mutex;
 std::unordered_set<NativeRectOffset*> g_rect_offsets;
 std::unordered_map<NativeAnimationCurve*, std::shared_ptr<NativeAnimationCurve>> g_anim_curves;
+// Bumped whenever a curve is destroyed so the main-thread direct-mapped cache never returns a stale pointer.
+std::atomic<uint64_t> g_anim_curve_destroy_gen{1};
+// Off-main destroy_animation_curve() calls defer freeing the shared_ptr here until the main thread runs
+// flush_graveyard(), guaranteeing that main-thread cached pointers remain valid memory for the duration of
+// evaluate_animation_curve().
+std::vector<std::shared_ptr<NativeAnimationCurve>> g_anim_curve_graveyard;
+std::atomic<size_t> g_anim_curve_graveyard_count{0};
+
+struct AnimCurveCacheEntry {
+    intptr_t ptr = 0;
+    NativeAnimationCurve* curve = nullptr;
+    uint64_t gen = 0;
+};
+constexpr size_t kAnimCurveCacheSize = 64;
+constexpr size_t kAnimCurveCacheMask = kAnimCurveCacheSize - 1;
+AnimCurveCacheEntry g_main_anim_curve_cache[kAnimCurveCacheSize];
+
+inline size_t anim_curve_cache_slot(intptr_t ptr) {
+    const uintptr_t p = static_cast<uintptr_t>(ptr);
+    return ((p >> 5) ^ (p >> 11)) & kAnimCurveCacheMask;
+}
+
+void drain_anim_curve_graveyard() {
+    if (g_anim_curve_graveyard_count.load(std::memory_order_acquire) == 0) return;
+    std::vector<std::shared_ptr<NativeAnimationCurve>> doomed;
+    {
+        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        doomed.swap(g_anim_curve_graveyard);
+        g_anim_curve_graveyard_count.store(0, std::memory_order_release);
+    }
+    // Release shared_ptrs outside g_native_types_mutex.
+}
+
+struct SpinRwWaitBucket {
+    std::mutex mu;
+    std::condition_variable cv;
+};
+constexpr size_t kSpinRwBuckets = 16;
+struct SpinRwWaitTable {
+    SpinRwWaitBucket buckets[kSpinRwBuckets];
+};
+SpinRwWaitBucket& spin_rw_bucket(const void* addr) noexcept {
+    static auto* table = new SpinRwWaitTable();
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    return table->buckets[((p >> 4) ^ (p >> 10)) & (kSpinRwBuckets - 1)];
+}
+constexpr int kSpinRwSpinLimit = 64;
 
 }  // namespace
+
+void SpinRwMutex::wake_waiters() noexcept {
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::lock_guard<std::mutex> lk(b.mu);
+    state.fetch_and(~kWaiters, std::memory_order_acq_rel);
+    b.cv.notify_all();
+}
+
+void SpinRwMutex::lock_slow() noexcept {
+    for (int i = 0; i < kSpinRwSpinLimit; ++i) {
+        uint32_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kWaiters) == 0u) {
+            if (state.compare_exchange_weak(cur, cur | kWriter, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+        }
+    }
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::unique_lock<std::mutex> lk(b.mu);
+    for (;;) {
+        uint32_t cur = state.load(std::memory_order_acquire);
+        if ((cur & ~kWaiters) == 0u) {
+            if (state.compare_exchange_weak(cur, cur | kWriter, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+            continue;
+        }
+        if ((cur & kWaiters) == 0u) {
+            cur = state.fetch_or(kWaiters, std::memory_order_acq_rel) | kWaiters;
+            if ((cur & ~kWaiters) == 0u) continue;
+        }
+        b.cv.wait(lk);
+    }
+}
+
+void SpinRwMutex::lock_shared_slow() noexcept {
+    const uint32_t undo_prev = state.fetch_sub(kReaderUnit, std::memory_order_release);
+    if ((undo_prev & ~kWriter) == (kReaderUnit | kWaiters)) wake_waiters();
+
+    for (int i = 0; i < kSpinRwSpinLimit; ++i) {
+        uint32_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & kWriter) == 0u) {
+            if (state.compare_exchange_weak(cur, cur + kReaderUnit, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return;
+        }
+    }
+    SpinRwWaitBucket& b = spin_rw_bucket(this);
+    std::unique_lock<std::mutex> lk(b.mu);
+    for (;;) {
+        uint32_t cur = state.load(std::memory_order_acquire);
+        if ((cur & kWriter) == 0u) {
+            if (state.compare_exchange_weak(cur, cur + kReaderUnit, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return;
+            continue;
+        }
+        if ((cur & kWaiters) == 0u) {
+            cur = state.fetch_or(kWaiters, std::memory_order_acq_rel) | kWaiters;
+            if ((cur & kWriter) == 0u) continue;
+        }
+        b.cv.wait(lk);
+    }
+}
 
 NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
     auto* ro = new NativeRectOffset{left, right, top, bottom};
@@ -1507,7 +1718,13 @@ void destroy_rect_offset(intptr_t ptr) {
 }
 
 float NativeAnimationCurve::evaluate(float time) const {
-    std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock_shared();
+    const float result = evaluate_unlocked(time);
+    mutex.unlock_shared();
+    return result;
+}
+
+float NativeAnimationCurve::evaluate_unlocked(float time) const {
     if (keys.empty()) return 0.0f;
     if (keys.size() == 1) return keys[0].value;
     const float t0 = keys.front().time;
@@ -1609,7 +1826,7 @@ int32_t NativeAnimationCurve::add_key_locked(const NativeKeyframe& key) {
 }
 
 int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<Mutex> lock(mutex);
     return add_key_locked(key);
 }
 
@@ -1638,6 +1855,30 @@ std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr) {
     return it == g_anim_curves.end() ? nullptr : it->second;
 }
 
+float evaluate_animation_curve(intptr_t ptr, float time) {
+    if (!ptr) return 0.0f;
+    if (profile::on_main()) {
+        const uint64_t gen = g_anim_curve_destroy_gen.load(std::memory_order_acquire);
+        AnimCurveCacheEntry& e = g_main_anim_curve_cache[anim_curve_cache_slot(ptr)];
+        if (e.ptr == ptr && e.gen == gen) {
+            NativeAnimationCurve* c = e.curve;
+            if (!c->alive.load(std::memory_order_acquire)) return 0.0f;
+            return c->evaluate(time);
+        }
+        std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(ptr);
+        if (!held) return 0.0f;
+        const uint64_t post_gen = g_anim_curve_destroy_gen.load(std::memory_order_acquire);
+        if (post_gen == gen && held->alive.load(std::memory_order_acquire)) {
+            e.ptr = ptr;
+            e.curve = held.get();
+            e.gen = post_gen;
+        }
+        return held->evaluate(time);
+    }
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(ptr);
+    return c ? c->evaluate(time) : 0.0f;
+}
+
 NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
@@ -1649,14 +1890,22 @@ void destroy_animation_curve(intptr_t ptr) {
     if (!ptr) return;
     auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
     std::shared_ptr<NativeAnimationCurve> doomed;
+    const bool on_main = profile::on_main();
     {
         std::lock_guard<std::mutex> lock(g_native_types_mutex);
         auto it = g_anim_curves.find(curve);
         if (it == g_anim_curves.end()) return;
         doomed = std::move(it->second);
         g_anim_curves.erase(it);
+        doomed->alive.store(false, std::memory_order_release);
+        g_anim_curve_destroy_gen.fetch_add(1, std::memory_order_release);
+        if (!on_main) {
+            g_anim_curve_graveyard.push_back(std::move(doomed));
+            g_anim_curve_graveyard_count.store(g_anim_curve_graveyard.size(), std::memory_order_release);
+            return;
+        }
     }
-    // Release outside g_native_types_mutex.
+    // Release outside g_native_types_mutex (safe on main thread: main thread is not inside evaluate_animation_curve).
 }
 
 }  // namespace radical

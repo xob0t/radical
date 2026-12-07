@@ -1425,7 +1425,7 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
                 return nullptr;
             std::shared_ptr<NativeAnimationCurve> native = acquire_animation_curve(ptr);
             if (!native) return nullptr;
-            std::lock_guard<std::mutex> lock(native->mutex);
+            std::lock_guard<NativeAnimationCurve::Mutex> lock(native->mutex);
             return native->keys.size() >= 2 ? native : nullptr;
         };
         c.mix_in_curve = authored("m_MixInCurve");
