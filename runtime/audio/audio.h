@@ -79,9 +79,10 @@ size_t primes_waiting();
 // `bank_path` (sandboxed to the game's StreamingAssets / data directories). Parses and caches the
 // bank's FSB5 header table and resolved `(bank_path, streaming_dir, data_dir)` lookup once until
 // clear_fsb5_bank_cache() is called; each clip reads or streams only its own subsound slice.
-// In real-time wall-clock runs (unless RADICAL_AUDIO_ASYNC_FSB5=0), non-streaming clips defer only
-// the payload read to the background loader at low priority (promoted on Play()); frame-driven runs
-// (such as RADICAL_AUDIO=wav:...) always read synchronously, including clips created before start().
+// Once the audio engine has started with a confirmed real-time loader thread (and unless
+// RADICAL_AUDIO_ASYNC_FSB5=0), non-streaming clips defer only the payload read to the background
+// loader at low priority (promoted on Play()); pre-start clips, frame-driven runs (such as
+// RADICAL_AUDIO=wav:...), and startup-failure fallbacks always read synchronously via from_sound().
 // Main thread only. Returns null on invalid path, parse error, or out-of-range index.
 AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream);
 // Releases a runtime AudioClip created by create_fsb5_clip(), clearing its managed wrapper and
@@ -97,6 +98,8 @@ void clear_fsb5_bank_cache();
 void end_frame(double unscaled_delta_time);
 // Stops the output thread and closes the WAV file. Logs the mixer's counters.
 void shutdown();
+// Tests: force the real-time output thread startup to fail in start().
+void set_fail_output_thread_start_for_tests(bool fail);
 
 struct MemoryStats {
     size_t clips_ready = 0;

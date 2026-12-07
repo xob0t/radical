@@ -227,17 +227,19 @@ OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings
     return out;
 }
 
+std::atomic<bool> g_fail_output_thread_for_tests{false};
+
 // Policy for non-streaming CreateFsb5Clip() payload reads, matching Unity AudioClip's deferred path (#40/#42):
+// - Pre-start clips (before start() has confirmed a running loader) always load synchronously via
+//   ClipAudio::from_sound() so they never stay Pending if start() falls back to frame-driven or fails
+//   to start its output, streamer, or loader thread.
 // - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, or a mixer that fell back to
-//   frame-driven) and RADICAL_AUDIO_ASYNC_FSB5=0 always use synchronous ClipAudio::from_sound(), including
-//   clips created before start().
-// - Wall-clock real-time runs (device, device-silent, or RADICAL_AUDIO=null with default clock, including
-//   under RADICAL_FIXED_DT) defer only the subsound payload read to the background loader thread.
+//   frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load synchronously.
+// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, or RADICAL_AUDIO=null
+//   with default clock, including under RADICAL_FIXED_DT) defer only the subsound payload read to loader_.
 bool use_async_fsb5() {
     if (!async_fsb5_enabled()) return false;
-    if (g.tried)
-        return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
-    return !resolve_output_config(read_audio_manager(), false).frame_driven;
+    return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
 }
 
 void start() {
@@ -299,8 +301,10 @@ void start() {
         std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();
         std::shared_future<Mixer*> mixer_future = mixer_promise.get_future().share();
         const int preferred = cfg.rate;
-        const bool started = g.thread.start("radical_audio_out", [make, preferred, kind, rate_promise = std::move(rate_promise),
-                                                                   mixer_future]() mutable {
+        const bool started =
+            !g_fail_output_thread_for_tests.load(std::memory_order_acquire) &&
+            g.thread.start("radical_audio_out", [make, preferred, kind, rate_promise = std::move(rate_promise),
+                                                 mixer_future]() mutable {
             std::unique_ptr<Output> out = make();
             int rate = preferred;
             bool fallback = false;
@@ -366,7 +370,7 @@ void start() {
             std::lock_guard<std::mutex> lock(g_trace_mutex);
             g_trace_lines.emplace_back(line);
         });
-    // loadInBackground and pre-start FSB5 clips loaded before the engine: queued at low priority so
+    // loadInBackground clips loaded before the engine: queued at low priority so
     // any Play() promotes its clip ahead of them (frame-driven: read here synchronously).
     for (const auto& c : g_background_loads) g.mixer->load_clip(c, Mixer::LoadPriority::Background);
     g_background_loads.clear();
@@ -763,10 +767,11 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
 
     const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
     const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
-    // Decide sync vs async before creating the clip (including pre-start clips): frame-driven capture
-    // (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames) and RADICAL_AUDIO_ASYNC_FSB5=0 always use
-    // synchronous ClipAudio::from_sound(). Bank open/header/bounds/size validation above stays synchronous
-    // in all modes; only the payload read is deferred.
+    // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
+    // loader), frame-driven capture (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames), startup-failure
+    // fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
+    // header, bounds, and size validation above stays synchronous in all modes; only the payload read
+    // is deferred once a real-time loader is running.
     const bool async_payload = !stream && use_async_fsb5();
     const bool deferred = stream || async_payload;
     std::shared_ptr<const ClipAudio> audio;
@@ -816,8 +821,8 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     g_owned_fsb5_clips.insert(clip);
     g_clips[clip] = audio;
     if (async_payload) {
-        if (g.mixer) g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
-        else if (!g.tried) g_background_loads.push_back(std::move(audio));
+        // use_async_fsb5() guarantees g.mixer is live with a confirmed loader thread.
+        g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
     }
     return clip;
 }
@@ -928,6 +933,10 @@ void log_starts(const Mixer& m) {
 }
 
 }  // namespace
+
+void set_fail_output_thread_start_for_tests(bool fail) {
+    g_fail_output_thread_for_tests.store(fail, std::memory_order_release);
+}
 
 void shutdown() {
     if (g.mixer) {

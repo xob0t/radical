@@ -407,6 +407,8 @@ public:
         has_mem_worker_open_hook_.store(bool(mem_worker_open_hook_), std::memory_order_release);
     }
     void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
+    // Tests: force streamer_ or loader_ thread startup to fail in Mixer constructors.
+    static void set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader);
     bool cached_pending_for_test() const { return cached_pending_.load(std::memory_order_acquire); }
     uint64_t streamer_idle_timeouts() const { return streamer_idle_timeouts_.load(std::memory_order_acquire); }
 
@@ -529,7 +531,7 @@ private:
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
-    std::vector<std::shared_ptr<const ClipAudio>> preload_queue_;  // Low-priority creation-time / loadInBackground reads
+    std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first
         uint64_t order;  // then in the order queued

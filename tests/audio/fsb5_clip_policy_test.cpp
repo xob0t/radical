@@ -1,5 +1,8 @@
-// Direct tests of audio::create_fsb5_clip() load policies (sync vs async, pre-start and post-start),
-// synchronous failure contract, RADICAL_AUDIO_TRACE=1 startup ordering, and bank handle release.
+// Direct tests of audio::create_fsb5_clip() load policies (pre-start synchronous, post-start async,
+// frame-driven WAV, loader/streamer/output-thread startup failure fallbacks), synchronous failure
+// contract, RADICAL_AUDIO_TRACE=1 startup ordering, and immediate bank handle release (including
+// releasing a clip while still queued behind a busy loader).
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -109,20 +112,23 @@ struct TempDir {
 
 void run_default_mode() {
     // Enable RADICAL_AUDIO_TRACE before any audio:: call so trace() caches true and exercises
-    // hook installation before pre-start g_background_loads submission.
+    // hook installation before worker submissions.
     test::set_env("RADICAL_AUDIO_TRACE", "1");
 
     TempDir tmp("async");
     const fs::path sa = tmp.path / "StreamingAssets";
     const fs::path bank_file = sa / "sfx.bank";
+    const fs::path release_bank_file = sa / "sfx_release.bank";
     const fs::path bad_file = sa / "corrupt.bank";
     check(write_bytes(bank_file, build_pcm16_fsb5(3, 2048)), "wrote valid test bank");
+    check(write_bytes(release_bank_file, build_pcm16_fsb5(1, 2048)), "wrote release-while-queued test bank");
     check(write_bytes(bad_file, {'N', 'O', 'P', 'E', 1, 2, 3, 4}), "wrote corrupt test bank");
 
     player::state.streaming_assets_path = sa.string();
     player::state.data_path = tmp.path.string();
 
-    // 1. Pre-start WAV capture policy must choose synchronous from_sound().
+    // 1. Pre-start clips always load synchronously via from_sound() regardless of env (wav, clock=frames,
+    //    ASYNC_FSB5=0, or wall-clock null) because the loader thread is not confirmed until start().
     {
         const fs::path wav_file = tmp.path / "prestart.wav";
         test::set_env("RADICAL_AUDIO", ("wav:" + wav_file.string()).c_str());
@@ -138,8 +144,6 @@ void run_default_mode() {
         }
         audio::clear_fsb5_bank_cache();
     }
-
-    // 2. Pre-start RADICAL_AUDIO_CLOCK=frames with null output must choose synchronous from_sound().
     {
         test::set_env("RADICAL_AUDIO", "null");
         test::set_env("RADICAL_AUDIO_CLOCK", "frames");
@@ -154,81 +158,124 @@ void run_default_mode() {
         }
         audio::clear_fsb5_bank_cache();
     }
-
-    // 3. Pre-start RADICAL_AUDIO_ASYNC_FSB5=0 must choose synchronous from_sound() even on wall-clock null.
-    {
-        test::set_env("RADICAL_AUDIO", "null");
-        test::set_env("RADICAL_AUDIO_CLOCK", "");
-        test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "0");
-        AudioClip* c = audio::create_fsb5_clip("sfx.bank", 0, false);
-        check(c != nullptr, "pre-start ASYNC_FSB5=0 policy: create_fsb5_clip succeeds");
-        if (c) {
-            auto ca = audio::clip_audio(c);
-            check(!c->load_in_background && ca && ca->ready(),
-                  "pre-start ASYNC_FSB5=0 policy: non-streaming clip loads synchronously");
-            audio::release_fsb5_clip(c);
-        }
-        audio::clear_fsb5_bank_cache();
-    }
-
-    // 4. Pre-start wall-clock null (same policy as Unity AudioClip under RADICAL_FIXED_DT):
-    //    defers payload read, preserves synchronous null failures, and loads cleanly on start() with TRACE=1.
     {
         test::set_env("RADICAL_AUDIO", "null");
         test::set_env("RADICAL_AUDIO_CLOCK", "");
         test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "1");
         check(audio::create_fsb5_clip("missing.bank", 0, false) == nullptr,
-              "async policy: missing bank fails synchronously with nullptr");
+              "failure contract: missing bank fails synchronously with nullptr");
         check(audio::create_fsb5_clip("corrupt.bank", 0, false) == nullptr,
-              "async policy: invalid bank header fails synchronously with nullptr");
+              "failure contract: invalid bank header fails synchronously with nullptr");
         check(audio::create_fsb5_clip("sfx.bank", 99, false) == nullptr,
-              "async policy: out-of-range subsound fails synchronously with nullptr");
+              "failure contract: out-of-range subsound fails synchronously with nullptr");
         check(audio::create_fsb5_clip("sfx.bank", -1, false) == nullptr,
-              "async policy: negative subsound fails synchronously with nullptr");
+              "failure contract: negative subsound fails synchronously with nullptr");
 
         AudioClip* pre = audio::create_fsb5_clip("sfx.bank", 0, false);
-        check(pre != nullptr, "pre-start async policy: create_fsb5_clip succeeds");
-        std::shared_ptr<const audio::ClipAudio> pre_ca = pre ? audio::clip_audio(pre) : nullptr;
-        check(pre && pre->load_in_background && pre_ca && pre_ca->state() == audio::ClipAudio::State::Pending,
-              "pre-start async policy: clip is Pending before mixer starts");
+        check(pre != nullptr, "pre-start wall-clock null: create_fsb5_clip succeeds");
+        if (pre) {
+            auto pre_ca = audio::clip_audio(pre);
+            check(!pre->load_in_background && pre_ca && pre_ca->ready(),
+                  "pre-start wall-clock null: loads synchronously before start() confirms loader");
+            audio::release_fsb5_clip(pre);
+        }
+        audio::clear_fsb5_bank_cache();
+    }
 
-        // Starting the mixer installs open_hook_ BEFORE submitting g_background_loads and loads `pre`.
-        audio::Mixer* m = audio::mixer();
-        check(m != nullptr && !m->config().frame_driven, "real-time wall-clock null mixer started");
-        check(wait_ready(pre_ca), "pre-start async clip loaded on background loader after mixer start (TRACE=1)");
-        (void)audio::take_frame();  // flushes worker trace lines cleanly
+    // 2. Start wall-clock null mixer (confirms live loader thread) and verify post-start async policy.
+    test::set_env("RADICAL_AUDIO", "null");
+    test::set_env("RADICAL_AUDIO_CLOCK", "");
+    test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "1");
+    audio::Mixer* m = audio::mixer();
+    check(m != nullptr && !m->config().frame_driven && m->has_loader(),
+          "real-time wall-clock null mixer started with loader thread");
 
-        // 5. Post-start async creation + bank handle release on load completion.
-        AudioClip* post = audio::create_fsb5_clip("sfx.bank", 1, false);
-        check(post != nullptr, "post-start async policy: create_fsb5_clip succeeds");
-        std::shared_ptr<const audio::ClipAudio> post_ca = post ? audio::clip_audio(post) : nullptr;
-        check(post && post->load_in_background && wait_ready(post_ca),
-              "post-start async clip loads asynchronously to Ready");
+    // 3. Releasing a clip while still queued behind a busy loader must immediately drop its
+    //    preload entry and bank handle so clear_fsb5_bank_cache() + file deletion succeeds on Windows.
+    {
+        const std::vector<uint8_t> blk_bank = build_pcm16_fsb5(1, 256);
+        audio::Fsb5Bank parsed;
+        audio::Fsb5Location loc;
+        std::string perr;
+        auto whole = std::make_shared<audio::MemoryBytes>(blk_bank);
+        check(audio::parse_fsb5_bank(*whole, parsed, &perr, &loc) && parsed.sounds.size() == 1,
+              "release-while-queued: parsed blocker FSB5");
+        const audio::Fsb5Sound& bs = parsed.sounds[0];
+        auto blk_payload = std::make_shared<std::vector<uint8_t>>(
+            blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset),
+            blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset + bs.data_size));
 
-        // 6. Post-start RADICAL_AUDIO_ASYNC_FSB5=0 switches back to synchronous from_sound().
-        test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "0");
-        AudioClip* sync_post = audio::create_fsb5_clip("sfx.bank", 2, false);
-        check(sync_post != nullptr, "post-start ASYNC_FSB5=0: create_fsb5_clip succeeds");
-        if (sync_post) {
-            auto sync_ca = audio::clip_audio(sync_post);
-            check(!sync_post->load_in_background && sync_ca && sync_ca->ready(),
-                  "post-start ASYNC_FSB5=0: loads synchronously via from_sound()");
+        std::atomic<bool> blk_entered{false};
+        std::atomic<bool> blk_release{false};
+        auto blocker = audio::ClipAudio::deferred_sound(
+            "loader_blocker", bs, audio::LoadType::CompressedInMemory,
+            [blk_payload, &blk_entered, &blk_release](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
+                blk_entered.store(true, std::memory_order_release);
+                while (!blk_release.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return std::make_shared<audio::MemoryBytes>(*blk_payload);
+            });
+        m->load_clip(blocker, audio::Mixer::LoadPriority::Background);
+        const auto d0 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!blk_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < d0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(blk_entered.load(std::memory_order_acquire), "release-while-queued: loader busy on blocker");
+
+        AudioClip* queued = audio::create_fsb5_clip("sfx_release.bank", 0, false);
+        check(queued != nullptr && queued->load_in_background,
+              "release-while-queued: post-start clip created as deferred background load");
+        std::weak_ptr<const audio::ClipAudio> weak_queued;
+        if (queued) {
+            auto ca = audio::clip_audio(queued);
+            check(ca && ca->state() == audio::ClipAudio::State::Pending,
+                  "release-while-queued: clip is Pending behind busy loader");
+            weak_queued = ca;
         }
 
-        // 7. After clear_fsb5_bank_cache(), loaded non-streaming clips retain zero bank file handles,
-        //    so removing the bank file succeeds even on Windows (where bank handles lack FILE_SHARE_DELETE)
-        //    while the loaded clips remain alive.
+        // Release clip + clear bank cache while loader is STILL blocked on `blocker`.
+        if (queued) audio::release_fsb5_clip(queued);
         audio::clear_fsb5_bank_cache();
-        std::error_code ec;
-        const bool removed = fs::remove(bank_file, ec);
-        check(removed && !ec,
-              "bank handle release: removing bank file succeeds after clear_fsb5_bank_cache() while clips stay alive");
 
-        if (pre) audio::release_fsb5_clip(pre);
-        if (post) audio::release_fsb5_clip(post);
-        if (sync_post) audio::release_fsb5_clip(sync_post);
-        audio::shutdown();
+        std::error_code ec;
+        const bool removed_while_busy = fs::remove(release_bank_file, ec);
+        check(weak_queued.expired(),
+              "release-while-queued: ClipAudio expired immediately while loader is still busy");
+        check(removed_while_busy && !ec,
+              "release-while-queued: bank file deleted immediately while loader is still busy");
+
+        blk_release.store(true, std::memory_order_release);
+        check(wait_ready(blocker), "release-while-queued: blocker finished after release");
+        (void)audio::take_frame();
     }
+
+    // 4. Post-start async creation + bank handle release on load completion.
+    AudioClip* post = audio::create_fsb5_clip("sfx.bank", 1, false);
+    check(post != nullptr, "post-start async policy: create_fsb5_clip succeeds");
+    std::shared_ptr<const audio::ClipAudio> post_ca = post ? audio::clip_audio(post) : nullptr;
+    check(post && post->load_in_background && wait_ready(post_ca),
+          "post-start async clip loads asynchronously to Ready (TRACE=1)");
+    (void)audio::take_frame();
+
+    // 5. Post-start RADICAL_AUDIO_ASYNC_FSB5=0 switches back to synchronous from_sound().
+    test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "0");
+    AudioClip* sync_post = audio::create_fsb5_clip("sfx.bank", 2, false);
+    check(sync_post != nullptr, "post-start ASYNC_FSB5=0: create_fsb5_clip succeeds");
+    if (sync_post) {
+        auto sync_ca = audio::clip_audio(sync_post);
+        check(!sync_post->load_in_background && sync_ca && sync_ca->ready(),
+              "post-start ASYNC_FSB5=0: loads synchronously via from_sound()");
+    }
+
+    // 6. After clear_fsb5_bank_cache(), loaded non-streaming clips retain zero bank file handles.
+    audio::clear_fsb5_bank_cache();
+    std::error_code ec;
+    const bool removed = fs::remove(bank_file, ec);
+    check(removed && !ec,
+          "bank handle release: removing bank file succeeds after clear_fsb5_bank_cache() while clips stay alive");
+
+    if (post) audio::release_fsb5_clip(post);
+    if (sync_post) audio::release_fsb5_clip(sync_post);
+    audio::shutdown();
 }
 
 void run_frame_driven_mode() {
@@ -244,7 +291,6 @@ void run_frame_driven_mode() {
     test::set_env("RADICAL_AUDIO_CLOCK", "");
     test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "1");
 
-    // Pre-start clip in WAV mode must load synchronously.
     AudioClip* pre = audio::create_fsb5_clip("sfx.bank", 0, false);
     check(pre != nullptr, "frame-driven pre-start: create_fsb5_clip succeeds");
     if (pre) {
@@ -256,7 +302,6 @@ void run_frame_driven_mode() {
     audio::Mixer* m = audio::mixer();
     check(m != nullptr && m->config().frame_driven, "frame-driven WAV mixer started");
 
-    // Post-start clip in WAV mode must also load synchronously.
     AudioClip* post = audio::create_fsb5_clip("sfx.bank", 1, false);
     check(post != nullptr, "frame-driven post-start: create_fsb5_clip succeeds");
     if (post) {
@@ -280,11 +325,71 @@ void run_frame_driven_mode() {
     check(!ec && wav_size > 44, "frame-driven: WAV capture wrote audio frames");
 }
 
+void run_start_failure_mode(const char* mode) {
+    TempDir tmp(mode);
+    const fs::path sa = tmp.path / "StreamingAssets";
+    const fs::path bank_file = sa / "sfx.bank";
+    check(write_bytes(bank_file, build_pcm16_fsb5(2, 2048)), "start-failure: wrote test bank");
+
+    player::state.streaming_assets_path = sa.string();
+    player::state.data_path = tmp.path.string();
+    test::set_env("RADICAL_AUDIO", "null");
+    test::set_env("RADICAL_AUDIO_CLOCK", "");
+    test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "1");
+
+    const bool fail_loader = std::strcmp(mode, "fail-loader") == 0;
+    const bool fail_streamer = std::strcmp(mode, "fail-streamer") == 0;
+    const bool fail_output = std::strcmp(mode, "fail-output") == 0;
+    audio::Mixer::set_fail_worker_starts_for_tests(fail_streamer, fail_loader);
+    audio::set_fail_output_thread_start_for_tests(fail_output);
+
+    // Pre-start clip must load synchronously via from_sound() (never left Pending).
+    AudioClip* pre = audio::create_fsb5_clip("sfx.bank", 0, false);
+    check(pre != nullptr, "start-failure pre-start: create_fsb5_clip succeeds");
+    if (pre) {
+        auto ca = audio::clip_audio(pre);
+        check(!pre->load_in_background && ca && ca->ready(),
+              "start-failure pre-start: clip is Ready synchronously before start()");
+    }
+
+    audio::Mixer* m = audio::mixer();
+    if (fail_output) {
+        check(m == nullptr, "fail-output: audio::mixer() returns nullptr when output thread fails");
+    } else if (fail_streamer) {
+        check(m != nullptr && m->config().frame_driven && !m->has_loader(),
+              "fail-streamer: mixer fell back to frame-driven with no loader");
+    } else if (fail_loader) {
+        check(m != nullptr && !m->config().frame_driven && !m->has_loader(),
+              "fail-loader: real-time mixer started without loader thread");
+    }
+
+    // Post-start clip after any startup failure must also load synchronously via from_sound().
+    AudioClip* post = audio::create_fsb5_clip("sfx.bank", 1, false);
+    check(post != nullptr, "start-failure post-start: create_fsb5_clip succeeds");
+    if (post) {
+        auto ca = audio::clip_audio(post);
+        check(!post->load_in_background && ca && ca->ready(),
+              "start-failure post-start: clip loads synchronously via from_sound()");
+    }
+
+    if (pre) audio::release_fsb5_clip(pre);
+    if (post) audio::release_fsb5_clip(post);
+    audio::Mixer::set_fail_worker_starts_for_tests(false, false);
+    audio::set_fail_output_thread_start_for_tests(false);
+    audio::shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "frame-driven") == 0) run_frame_driven_mode();
-    else run_default_mode();
+    if (argc > 1 && std::strcmp(argv[1], "frame-driven") == 0) {
+        run_frame_driven_mode();
+    } else if (argc > 1 && (std::strcmp(argv[1], "fail-loader") == 0 || std::strcmp(argv[1], "fail-streamer") == 0 ||
+                            std::strcmp(argv[1], "fail-output") == 0)) {
+        run_start_failure_mode(argv[1]);
+    } else {
+        run_default_mode();
+    }
 
     std::printf("fsb5_clip_policy_test: %s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);

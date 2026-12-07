@@ -1261,6 +1261,83 @@ void test_preload_priority_and_play_promotion() {
     const bool exact_order = order.size() == 5 && order[0] == "blocker" && order[1] == "promoted" &&
                              order[2] == "urgent_new" && order[3] == "bg0" && order[4] == "bg1";
     check(exact_order, "preload priority: read order is [blocker, promoted, urgent_new, bg0, bg1]");
+
+    // Weak preload queue: releasing a queued background clip drops it immediately while loader_ is busy
+    // (never opening its bank), whereas an active play keeps strong ownership until decoded and sounded.
+    {
+        Mixer m2(cfg);
+        std::atomic<bool> blk_in{false};
+        std::atomic<bool> blk_go{false};
+        auto blk = ClipAudio::deferred_sound(
+            "blk2", s, LoadType::CompressedInMemory,
+            [payload, &blk_in, &blk_go](std::string*, double*) -> std::shared_ptr<Bytes> {
+                blk_in.store(true, std::memory_order_release);
+                while (!blk_go.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        m2.load_clip(blk, Mixer::LoadPriority::Background);
+        const auto d0 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!blk_in.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < d0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(blk_in.load(std::memory_order_acquire), "weak preload: loader blocked on first clip");
+
+        std::atomic<int> dropped_opens{0};
+        auto drop_tok = std::make_shared<int>(99);
+        std::weak_ptr<int> weak_tok = drop_tok;
+        std::weak_ptr<const ClipAudio> weak_dropped;
+        {
+            auto dropped = ClipAudio::deferred_sound(
+                "dropped_bg", s, LoadType::CompressedInMemory,
+                [payload, &dropped_opens, tok = std::move(drop_tok)](std::string*, double*) -> std::shared_ptr<Bytes> {
+                    (void)tok;
+                    dropped_opens.fetch_add(1, std::memory_order_relaxed);
+                    return std::make_shared<MemoryBytes>(*payload);
+                });
+            weak_dropped = dropped;
+            m2.load_clip(dropped, Mixer::LoadPriority::Background);
+            check(!weak_dropped.expired() && !weak_tok.expired(),
+                  "weak preload: clip and handle token alive while caller holds reference");
+        }
+        check(weak_dropped.expired() && weak_tok.expired(),
+              "weak preload: dropping caller ref releases queued clip and opener immediately while loader is busy");
+
+        // Active play keeps strong ownership even after caller drops its local shared_ptr.
+        std::weak_ptr<const ClipAudio> weak_played;
+        Source src_live;
+        {
+            auto played = ClipAudio::deferred_sound(
+                "played_live", s, LoadType::CompressedInMemory,
+                [payload](std::string*, double*) -> std::shared_ptr<Bytes> {
+                    return std::make_shared<MemoryBytes>(*payload);
+                });
+            weak_played = played;
+            m2.load_clip(played, Mixer::LoadPriority::Background);
+            m2.set_clip(src_live, played);
+            m2.play(src_live);
+        }
+        check(!weak_played.expired(), "weak preload: active play retains strong ownership");
+
+        blk_go.store(true, std::memory_order_release);
+        std::vector<float> out2(kBlock * 2, 0.0f);
+        bool heard_live = false;
+        const auto d1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!heard_live && std::chrono::steady_clock::now() < d1) {
+            std::fill(out2.begin(), out2.end(), 0.0f);
+            m2.render(out2.data(), kBlock);
+            m2.collect();
+            for (int i = 0; i < kBlock; i++) {
+                if (out2[size_t(i) * 2] > 0.4f) {
+                    heard_live = true;
+                    break;
+                }
+            }
+            if (!heard_live) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        m2.stop_workers();
+        check(heard_live && dropped_opens.load() == 0,
+              "weak preload: active play sounds and expired preload clip is skipped without opening");
+    }
 }
 
 }  // namespace

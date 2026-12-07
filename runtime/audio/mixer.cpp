@@ -239,7 +239,16 @@ inline float combine_voice_gain(float volume, float scale, float listener_max) {
     if (v <= kMaxGain && s <= kMaxGain) return v * s;
     return float(prod);
 }
+
+std::atomic<bool> g_fail_streamer_start_for_tests{false};
+std::atomic<bool> g_fail_loader_start_for_tests{false};
+
 }  // namespace
+
+void Mixer::set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader) {
+    g_fail_streamer_start_for_tests.store(fail_streamer, std::memory_order_release);
+    g_fail_loader_start_for_tests.store(fail_loader, std::memory_order_release);
+}
 
 struct Mixer::Voice {
     std::shared_ptr<SourceShared> src;
@@ -518,8 +527,9 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     buses_ = std::make_unique<Bus[]>(kMaxBuses);
     limiter_release_coeff_ = config_.rate > 0 ? std::exp(-1.0f / (0.100f * float(config_.rate))) : 0.0f;
     if (!config_.frame_driven &&
-        !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
-                         platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High)) {
+        (g_fail_streamer_start_for_tests.load(std::memory_order_acquire) ||
+         !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High))) {
         // No thread for the streamer: render() fills the streams itself, as in a frame-driven run.
         RWARN("audio", "no streamer thread: streams are decoded by the mixer as it renders");
         config_.frame_driven = true;
@@ -527,8 +537,10 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     if (!config_.frame_driven) {
         // Normal priority so urgent first-play reads aren't starved on Vita; background primes still
         // yield politely via kPrimeGapMs and busy().
-        loader_running_ = loader_.start("radical_audio_load", [this] { loader_main(); },
-                                        platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Normal);
+        loader_running_ =
+            !g_fail_loader_start_for_tests.load(std::memory_order_acquire) &&
+            loader_.start("radical_audio_load", [this] { loader_main(); },
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Normal);
         if (!loader_running_) RWARN("audio", "no loader thread: the streamer reads clips itself");
     }
 }
@@ -669,8 +681,13 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority
         if (!clip->claim_load()) return;  // already queued urgently
         {
             std::lock_guard<std::mutex> lock(load_mutex_);
-            preload_queue_.erase(std::remove(preload_queue_.begin(), preload_queue_.end(), clip),
-                                 preload_queue_.end());
+            preload_queue_.erase(
+                std::remove_if(preload_queue_.begin(), preload_queue_.end(),
+                               [&clip](const std::weak_ptr<const ClipAudio>& w) {
+                                   auto sp = w.lock();
+                                   return !sp || sp == clip;
+                               }),
+                preload_queue_.end());
             load_queue_.push_back(clip);
         }
         load_wake_.notify();
@@ -680,7 +697,7 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority
     {
         std::lock_guard<std::mutex> lock(load_mutex_);
         if (clip->load_claimed()) return;  // promoted concurrently
-        preload_queue_.push_back(clip);
+        preload_queue_.emplace_back(clip);
     }
     load_wake_.notify();
 }
@@ -2400,9 +2417,9 @@ void Mixer::loader_main() {
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
             } else if (!preload_queue_.empty()) {
-                clip = std::move(preload_queue_.front());
+                clip = preload_queue_.front().lock();
                 preload_queue_.erase(preload_queue_.begin());
-                if (clip->state() != ClipAudio::State::Pending) continue;
+                if (!clip || clip->state() != ClipAudio::State::Pending) continue;
             } else {
                 // A prime, once nothing more urgent waits: the gap since the last read, then for as long as the loader
                 // has something to give way to. Its waits are on load_wake_, so a play queued meanwhile wakes it and is
