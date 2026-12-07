@@ -77,6 +77,7 @@ constexpr uint32_t kMoveFileReplaceExisting = 0x1u;
 
 // POSIX errno values carried in the low 16 bits of SCE_ERROR_ERRNO_* (0x8001xxxx).
 constexpr int kSceEnoent = 2;
+constexpr int kSceEexist = 17;
 
 inline int sce_errno(int rc) { return static_cast<int>(static_cast<uint32_t>(rc) & 0xFFFFu); }
 
@@ -391,15 +392,24 @@ uint32_t lookup_error(Fs& fs, const std::string& path, int rc) {
     return kErrFileNotFound;
 }
 
-// A free sibling name for parking `path` while it is replaced.
+// Parks `path` under a free sibling name while it is replaced. Optimistically renames to
+// `path + ".radical-replace"` without a speculative stat, falling back to numbered suffixes
+// only on EEXIST (e.g. a leftover parking file from an interrupted replace).
 template <class Fs>
-std::string aside_name(Fs& fs, const std::string& path) {
+int rename_aside(Fs& fs, const std::string& path, std::string& aside_out) {
     for (int i = 0; i < 1000; ++i) {
         std::string cand = path + ".radical-replace" + (i ? std::to_string(i) : std::string());
-        bool is_dir = false;
-        if (fs.stat(cand, &is_dir) < 0) return cand;
+        int rc = fs.rename(path, cand);
+        if (rc >= 0) {
+            aside_out = std::move(cand);
+            return 0;
+        }
+        if (sce_errno(rc) != kSceEexist) return rc;
     }
-    return path + ".radical-replace-last";
+    std::string last = path + ".radical-replace-last";
+    int rc = fs.rename(path, last);
+    if (rc >= 0) aside_out = std::move(last);
+    return rc;
 }
 
 // MoveFileExW(src, dst, flags). Returns a Win32 error code (0 on success). An existing `dst`
@@ -408,32 +418,37 @@ std::string aside_name(Fs& fs, const std::string& path) {
 template <class Fs>
 uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint32_t flags) {
     if (src.empty() || dst.empty()) return kErrInvalidParam;
-    bool src_dir = false;
-    int rc = fs.stat(src, &src_dir);
-    if (rc < 0) return lookup_error(fs, src, rc);
     if (equal_ci(src, dst)) {
+        bool src_dir = false;
+        int rc = fs.stat(src, &src_dir);
+        if (rc < 0) return lookup_error(fs, src, rc);
         if (src == dst) return kErrSuccess;
         rc = fs.rename(src, dst);  // case-only rename
         return rc < 0 ? sce_err_to_win32(rc) : kErrSuccess;
     }
+    // Fast path: sceIoRename refuses to overwrite an existing destination (EEXIST), so a direct
+    // rename handles non-overwriting moves in 1 syscall instead of stat(src)+stat(dst)+rename.
+    int rc = fs.rename(src, dst);
+    if (rc >= 0) return kErrSuccess;
+
+    bool src_dir = false;
+    int src_rc = fs.stat(src, &src_dir);
+    if (src_rc < 0) return lookup_error(fs, src, src_rc);
+    if (sce_errno(rc) != kSceEexist) return lookup_error(fs, dst, rc);
+
+    if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
     bool dst_dir = false;
     int drc = fs.stat(dst, &dst_dir);
-    if (drc >= 0) {
-        if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
-        if (dst_dir || src_dir) return kErrAccessDenied;
-        std::string aside = aside_name(fs, dst);
-        rc = fs.rename(dst, aside);
-        if (rc < 0) return sce_err_to_win32(rc);
-        rc = fs.rename(src, dst);
-        if (rc < 0) {
-            fs.rename(aside, dst);
-            return sce_err_to_win32(rc);
-        }
-        fs.remove(aside);
-        return kErrSuccess;
-    }
+    if (drc >= 0 && (dst_dir || src_dir)) return kErrAccessDenied;
+    std::string aside;
+    rc = rename_aside(fs, dst, aside);
+    if (rc < 0) return sce_err_to_win32(rc);
     rc = fs.rename(src, dst);
-    if (rc < 0) return lookup_error(fs, dst, rc);
+    if (rc < 0) {
+        fs.rename(aside, dst);
+        return sce_err_to_win32(rc);
+    }
+    fs.remove(aside);
     return kErrSuccess;
 }
 
@@ -441,6 +456,8 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
 // Win32's guarantees: ERROR_UNABLE_TO_REMOVE_REPLACED leaves both files untouched,
 // ERROR_UNABLE_TO_MOVE_REPLACEMENT restores `target` under its own name, and
 // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves it under the backup (or parking) name.
+// Note: Vita's ux0: sceIoRename rejects overwriting an existing file with EEXIST (0x80010011),
+// so parking `target` before moving `repl` into place is required for crash safety.
 template <class Fs>
 uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl, const std::string& backup) {
     if (target.empty() || repl.empty()) return kErrInvalidParam;
@@ -456,15 +473,14 @@ uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl
     std::string aside;
     if (!backup.empty()) {
         if (equal_ci(backup, target) || equal_ci(backup, repl)) return kErrUnableToRemoveReplaced;
-        bool backup_dir = false;
-        if (fs.stat(backup, &backup_dir) >= 0) {
-            if (backup_dir || fs.remove(backup) < 0) return kErrUnableToRemoveReplaced;
-        }
+        // Remove any prior backup directly (ENOENT is fine; a directory or locked file fails).
+        int rrc = fs.remove(backup);
+        if (rrc < 0 && sce_errno(rrc) != kSceEnoent) return kErrUnableToRemoveReplaced;
+        if (fs.rename(target, backup) < 0) return kErrUnableToRemoveReplaced;
         aside = backup;
     } else {
-        aside = aside_name(fs, target);
+        if (rename_aside(fs, target, aside) < 0) return kErrUnableToRemoveReplaced;
     }
-    if (fs.rename(target, aside) < 0) return kErrUnableToRemoveReplaced;
     if (fs.rename(repl, target) < 0) {
         if (fs.rename(aside, target) >= 0) return kErrUnableToMoveReplacement;
         return kErrUnableToMoveReplacement2;

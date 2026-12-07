@@ -43,6 +43,8 @@ struct FakeFs {
     std::map<std::string, std::string> names;  // lower-case -> stored spelling
     std::vector<std::string> fail_rename_from;  // rename from these paths fails with EACCES
     std::vector<std::string> fail_remove;
+    int stat_calls = 0, remove_calls = 0, rename_calls = 0;
+    void reset_counts() { stat_calls = remove_calls = rename_calls = 0; }
 
     static std::string key(const std::string& p) {
         std::string k = p;
@@ -64,6 +66,7 @@ struct FakeFs {
     }
 
     int stat(const std::string& p, bool* is_dir) {
+        ++stat_calls;
         std::string parent = ws::parent_dir(p);
         if (!parent.empty() && parent.back() == '/' && p == parent) {
             *is_dir = true;
@@ -75,6 +78,7 @@ struct FakeFs {
         return 0;
     }
     int remove(const std::string& p) {
+        ++remove_calls;
         for (auto& f : fail_remove)
             if (key(f) == key(p)) return kEacces;
         auto it = nodes.find(key(p));
@@ -85,6 +89,7 @@ struct FakeFs {
         return 0;
     }
     int rename(const std::string& from, const std::string& to) {
+        ++rename_calls;
         for (auto& f : fail_rename_from)
             if (key(f) == key(from)) return kEacces;
         auto it = nodes.find(key(from));
@@ -268,7 +273,10 @@ void test_move() {
         fs.add_file("ux0:data/a", "new");
         expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/d", ws::kMoveFileReplaceExisting), 5u, "dst is a dir");
         expect(fs.data("ux0:data/a") == "new", "dst is a dir keeps src");
+        fs.reset_counts();
         expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/c", 0), 0u, "plain move");
+        expect_eq(fs.stat_calls, 0, "plain move skips stat calls");
+        expect_eq(fs.rename_calls, 1, "plain move is a single rename");
         expect_eq(ws::move_file(fs, "ux0:data/c", "ux0:none/c", 0), 3u, "move into a missing dir");
         expect_eq(ws::move_file(fs, "ux0:data/d", "ux0:data/e", 0), 0u, "directory move");
     }
@@ -300,9 +308,37 @@ void test_replace() {
         fs.add_dir("ux0:data");
         fs.add_file("ux0:data/save", "old");
         fs.add_file("ux0:data/repl", "new");
+        fs.reset_counts();
         expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", ""), 0u, "no backup");
         expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl"), "no backup result");
         expect_eq(fs.count(), size_t(2), "no backup leaves no parking file");
+        expect_eq(fs.stat_calls, 2, "no backup skips speculative aside stat");
+        expect_eq(fs.rename_calls, 2, "no backup uses two renames");
+        expect_eq(fs.remove_calls, 1, "no backup removes parked file");
+    }
+    {
+        // Stale parking file from an interrupted replace: falls back to numbered suffix without clobbering it.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.add_file("ux0:data/save.radical-replace", "stale");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", ""), 0u, "stale aside collision");
+        expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl") &&
+                   fs.data("ux0:data/save.radical-replace") == "stale",
+               "stale aside preserved, replacement installed");
+    }
+    {
+        // Backup path is a directory: remove fails cleanly and leaves target/repl untouched.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_dir("ux0:data/bakdir");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "ux0:data/bakdir"),
+                  ws::kErrUnableToRemoveReplaced, "backup is directory");
+        expect(fs.data("ux0:data/save") == "old" && fs.data("ux0:data/repl") == "new",
+               "backup is directory leaves both files untouched");
     }
     {
         // Moving the replacement fails: the target is restored under its own name.
