@@ -427,6 +427,7 @@ public:
     Rand rng;
     uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
     bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
+    bool needs_prewarm = false;  // deferred from play() to the first update() so pooled objects can move first
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
     bool stop_pending = false;   // stopAction to run when the last particle dies
