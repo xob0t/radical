@@ -752,9 +752,10 @@ void test_primed_sfx_upgrade_during_fill() {
     const bool partial = primed_ok && !bclip->fully_cached() && bclip->needs_play_upgrade();
 
     // Arm the tail barrier for the streamer's fill of the old stream BEFORE starting playback.
-    // Note: mixer.play(s) also queues an async upgrade on loader_, so we check that the clip becomes
-    // fully_cached() while the old stream's streamer fill is parked inside the barrier loop, and verify
-    // that mixer.render() on this thread NEVER touches BarrierBytes.
+    // Claim the upgrade first so loader_ cannot beat streamer_ into the tail barrier on fast
+    // schedulers; once streamer_ is parked inside the barrier loop, perform the upgrade directly
+    // and verify that mixer.render() on this thread NEVER touches BarrierBytes.
+    const bool claimed = bclip->claim_upgrade();
     bbytes->block_tail.store(true, std::memory_order_release);
     MixerConfig cfg;
     cfg.rate = 44100;
@@ -766,11 +767,11 @@ void test_primed_sfx_upgrade_during_fill() {
     mixer.play(s);
     // Wait until the streamer's fill of the old stream hits the tail read barrier.
     wait_for([&] { return bbytes->tail_blocked.load(std::memory_order_acquire); });
-    // Unblock future tail reads (the streamer is already parked inside the barrier loop) so loader_'s
-    // async upgrade completes while the old stream is still stalled mid-fill.
+    // Unblock future tail reads (the streamer is already parked inside the barrier loop) and
+    // upgrade the clip while the old stream is still stalled mid-fill.
     bbytes->block_tail.store(false, std::memory_order_release);
-    wait_for([&] { return bclip->fully_cached(); });
-    const bool up_ok = bclip->fully_cached() && bclip->mixer_decodable();
+    const bool up_call = claimed && bclip->upgrade_read_ahead();
+    const bool up_ok = up_call && bclip->fully_cached() && bclip->mixer_decodable();
     // Reset mixer_reads right before calling mixer.render() on this thread.
     bbytes->mixer_reads.store(0, std::memory_order_release);
     // Render many blocks on the mixer thread while the old stream is still stalled in the streamer!

@@ -5,6 +5,11 @@
 #if defined(GC_THREADS) && !defined(PARALLEL_MARK)
 #define PARALLEL_MARK 1
 #endif
+#if defined(_WIN32) && !defined(WINXP_USE_PERF_COUNTER)
+/* Use QueryPerformanceCounter (sub-microsecond) instead of GetTickCount (~15.6 ms ticks) so tight incremental
+ * world-stop limits (2-3 ms) are enforced accurately on Windows. */
+# define WINXP_USE_PERF_COUNTER 1
+#endif
 #include "extra/gc.c"
 
 #include "gc/barrier_verify.inc"
@@ -14,4 +19,14 @@
 GC_API size_t GC_CALL radical_gc_root_bytes(void)
 {
     return (size_t)GC_root_size;
+}
+
+/* Exposed for gc_verify_test to confirm the fast dirty-page bitmap scan patch is compiled in. */
+GC_API int GC_CALL radical_gc_has_fast_dirty_scan(void)
+{
+#ifdef RADICAL_GC_NEXT_DIRTY_BLOCK
+    return 1;
+#else
+    return 0;
+#endif
 }

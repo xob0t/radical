@@ -106,6 +106,7 @@ public:
     bool hdr_targets() const override { return hdr_targets_; }
 
     bool gpu_profiling() const override { return gpu_profiling_; }
+    bool gpu_timings_are_cpu_submit() const override { return gpu_timings_are_cpu_submit_; }
     void gpu_frame_begin(int frame) override;
     void gpu_stage_begin(GpuStage stage) override;
     void gpu_stage_end(GpuStage stage) override;
@@ -162,6 +163,7 @@ private:
     int max_texture_side_ = 16384;
     bool hdr_targets_ = false;
     bool gpu_profiling_ = false;
+    bool gpu_timings_are_cpu_submit_ = false;
 
     // Main-thread shadow state for instant queries and constant-buffer deduplication.
     ProxyTexture* cur_color_ = nullptr;

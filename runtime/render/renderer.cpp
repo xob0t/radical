@@ -1560,7 +1560,14 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
 
 // --- device ----------------------------------------------------------------------------------
 
+namespace {
+gfx::Device* g_test_device = nullptr;
+}
+
+void set_device_for_test(gfx::Device* dev) { g_test_device = dev; }
+
 gfx::Device* device() {
+    if (g_test_device) return g_test_device;
     static bool sized = false;
     if (!sized) {
         sized = true;
@@ -2066,7 +2073,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
-    prepare_canvases();
+    {
+        static profile::Counter* const c_prep_canv = profile::counter("render: prepare_canvases");
+        profile::Scope sc(c_prep_canv);
+        prepare_canvases();
+    }
     std::vector<Camera*> cams;
     cams.reserve(cameras.size());
     for (Camera* c : cameras)
@@ -2264,7 +2275,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             int cf = cam->clear_flags;
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
-            draw_items(cam, items);
+            if (!items.empty()) {
+                static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
+                profile::Scope sc(c_draw_items);
+                draw_items(cam, items);
+            }
             render_camera_scene_components(cam, particle_bounds_stamp);
             if (!scene) drew_to_backbuffer = true;
         }
@@ -2314,6 +2329,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                     final_out = screen_accum;
                 }
             }
+            static profile::Counter* const c_img_fx = profile::counter("render: image_effects");
+            profile::Scope sc_fx(c_img_fx);
             RenderTexture* in = src;
             for (int i = 0; i < effects; i++) {
                 if (!in || in->is_destroyed()) break;
@@ -2364,6 +2381,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     g_active = saved_active;
     bind_device_target(g_active);
     if (dev) {
+        static profile::Counter* const c_overlay = profile::counter("render: overlay_canvases");
+        profile::Scope sc_ov(c_overlay);
         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
         render_overlay_canvases();
     }
@@ -2371,7 +2390,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     if (dev && dev->gpu_profiling()) dev->gpu_frame_end();
     capture_render_shots(cams);
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
-    if (dev) dev->present(player::present_interval());
+    if (dev) {
+        static profile::Counter* const c_present = profile::counter("render: present");
+        profile::Scope sc_pres(c_present);
+        dev->present(player::present_interval());
+    }
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
     // Items for no particular camera live for the frame.
@@ -2955,6 +2978,8 @@ const std::vector<std::string>* merge_keywords(const std::vector<std::string>& m
     return &merged;
 }
 
+bool draw_batching_enabled() { return batching_enabled(); }
+
 bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
 
 bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
@@ -3071,11 +3096,24 @@ bool submit_transient_draw(const TransientDraw& draw) {
         call.first_index = uint32_t(ioff / elem);
     }
 
-    const std::vector<std::string>* kws = merge_keywords(draw.material->keywords, draw.extra_keywords);
-    Props props{draw.override_props, &draw.material->props, &sd, nullptr};
-    DrawEnv env = make_env(draw.world);
+    return submit_draw_call(draw.material, draw.override_props, draw.extra_keywords, draw.world, draw.camera_pass_only,
+                            call);
+}
+
+bool submit_draw_call(Material* material, const PropertySheet* override_props,
+                      const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
+                      const gfx::DrawCall& call) {
+    if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || call.index_count == 0)
+        return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+    Props props{override_props, &material->props, &sd, nullptr};
+    DrawEnv env = make_env(world);
     for (const ShaderPass& pass : sub->passes) {
-        if (draw.camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         draw_pass(sd, pass, props, *kws, env, call);
     }
     return true;
