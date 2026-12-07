@@ -288,6 +288,10 @@ class PackLoad(unittest.TestCase):
             with self.subTest(name=bad_name):
                 self.refused(lambda d: d.update(vita=dict(good, env={bad_name: "1"})),
                              "not a valid environment variable name")
+        for forbidden_tp in ("RADICAL_TEXTURE_PACK", "RADICAL_TEXTURE_PACK_SHA256"):
+            with self.subTest(forbidden_tp=forbidden_tp):
+                self.refused(lambda d: d.update(vita=dict(good, env={forbidden_tp: "ux0:radical-data/demo/m.bin"})),
+                             "vita.texture_pack")
         for bad_val in (16, True, None, ["16"], {"a": "b"}):
             with self.subTest(val=bad_val):
                 self.refused(lambda d: d.update(vita=dict(good, env={"RADICAL_X": bad_val})),
@@ -300,6 +304,20 @@ class PackLoad(unittest.TestCase):
             with self.subTest(trail=bad_val):
                 self.refused(lambda d: d.update(vita=dict(good, env={"RADICAL_X": bad_val})),
                              "must not have trailing whitespace")
+        # Lone UTF-16 surrogates (e.g. \uD800 in JSON) must raise PackError naming the variable, not UnicodeEncodeError.
+        with self.assertRaises(packs.PackError) as e:
+            packs.validate_vita_env({"RADICAL_SURROGATE": "\ud800"})
+        self.assertIn("vita.env.RADICAL_SURROGATE", str(e.exception))
+        self.assertIn("UTF-8", str(e.exception))
+        d_sur = self.write(FULL, "vita-env-surrogate")
+        data_sur = copy.deepcopy(FULL)
+        data_sur["vita"] = dict(good, env={"RADICAL_SURROGATE": "PLACEHOLDER"})
+        raw_sur = json.dumps(data_sur).replace('"PLACEHOLDER"', r'"\uD800"')
+        (d_sur / "game-pack.json").write_text(raw_sur, encoding="utf-8")
+        with self.assertRaises(packs.PackError) as e:
+            packs.load(d_sur, self.env)
+        self.assertIn("vita.env.RADICAL_SURROGATE", str(e.exception))
+        self.assertIn("UTF-8", str(e.exception))
         too_long = "x" * (packs.VITA_CONFIG_LINE_MAX_BYTES - len("env A=") + 1)
         self.refused(lambda d: d.update(vita=dict(good, env={"A": too_long})), "line limit")
         # Multi-byte UTF-8 exceeding byte limit even when char count is smaller.

@@ -45,6 +45,9 @@ VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-
 # hosts/vita/game_main.cpp reads radical-game.txt with a 1024-byte fgets buffer and trims trailing space/tab.
 VITA_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 VITA_CONFIG_LINE_MAX_BYTES = 1022  # `env NAME=VALUE` plus '\n' and NUL fits in game_main.cpp's char line[1024]
+# Texture-pack manifest selection/pinning belongs in vita.texture_pack: tools/vita-console/run.py pins the SHA-256 of
+# vita.texture_pack unless --env overrides it, so overriding RADICAL_TEXTURE_PACK* in vita.env conflicts with run.py.
+VITA_ENV_FORBIDDEN_TEXTURE_PACK = frozenset(("RADICAL_TEXTURE_PACK", "RADICAL_TEXTURE_PACK_SHA256"))
 # Where a pack's files go on the Vita: inside ux0:radical-data (docs/game-pack.md, "vita"). Radical's VPKs are safe,
 # since the kernel gives VM threads, which the GC needs, only to a safe eboot, and a safe eboot sees ux0:app, the
 # system's folders and the other devices' roots as missing (0x80010002; docs/vita-gc.md, "What a safe eboot can
@@ -299,9 +302,10 @@ def _mono_data_folder(managed_dir, where):
 def validate_vita_env(raw, where="vita.env"):
     """Validates a vita.env table (NAME -> string value) and returns a new dict sorted by name.
 
-    Names must match [A-Z_][A-Z0-9_]* (RADICAL_* or any game-declared prefix). Values must be single-line strings
-    with no control/line-break characters, no trailing spaces/tabs (trimmed by game_main.cpp's read_config), and
-    short enough that `env NAME=VALUE\\n` fits in game_main.cpp's 1024-byte line buffer.
+    Names must match [A-Z_][A-Z0-9_]* (RADICAL_* or any game-declared prefix), excluding RADICAL_TEXTURE_PACK and
+    RADICAL_TEXTURE_PACK_SHA256 (use vita.texture_pack instead). Values must be valid UTF-8 single-line strings with
+    no control/line-break characters, no trailing spaces/tabs (trimmed by game_main.cpp's read_config), and short
+    enough that `env NAME=VALUE\\n` fits in game_main.cpp's 1024-byte line buffer.
     """
     if not isinstance(raw, dict):
         raise PackError(f"{where}: expected an object mapping variable names to string values")
@@ -309,6 +313,11 @@ def validate_vita_env(raw, where="vita.env"):
     for k, val in raw.items():
         if not isinstance(k, str) or not VITA_ENV_NAME.fullmatch(k):
             raise PackError(f"{where}: {k!r} is not a valid environment variable name ([A-Z_][A-Z0-9_]*)")
+        if k in VITA_ENV_FORBIDDEN_TEXTURE_PACK:
+            raise PackError(
+                f"{where}.{k}: set vita.texture_pack instead of {k} in vita.env "
+                "(tools/vita-console/run.py pins the texture-pack manifest SHA-256 from vita.texture_pack)"
+            )
         if not isinstance(val, str):
             raise PackError(f"{where}.{k}: expected a string value")
         if any(ord(c) < 32 or ord(c) == 0x7F or c in "\u0085\u2028\u2029" for c in val):
@@ -316,13 +325,24 @@ def validate_vita_env(raw, where="vita.env"):
         if val != val.rstrip(" \t"):
             raise PackError(f"{where}.{k}: value must not have trailing whitespace (trimmed by radical-game.txt)")
         line = f"env {k}={val}"
-        if len(line.encode("utf-8")) > VITA_CONFIG_LINE_MAX_BYTES:
+        try:
+            encoded = line.encode("utf-8")
+        except UnicodeEncodeError:
+            raise PackError(f"{where}.{k}: value is not valid UTF-8") from None
+        if len(encoded) > VITA_CONFIG_LINE_MAX_BYTES:
             raise PackError(
                 f"{where}.{k}: `env {k}=...` exceeds {VITA_CONFIG_LINE_MAX_BYTES} UTF-8 bytes "
                 "(radical-game.txt line limit)"
             )
         out[k] = val
     return dict(sorted(out.items()))
+
+
+def vita_env_lines(env, where="vita.env"):
+    """Validated `env NAME=VALUE` lines in sorted name order, for radical-game.txt."""
+    if not env:
+        return []
+    return [f"env {k}={val}" for k, val in validate_vita_env(env, where=where).items()]
 
 
 def cg_program_files(manifest, where="vita.cg_programs"):

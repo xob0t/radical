@@ -57,7 +57,7 @@ class WebBuilderEngineTests(unittest.TestCase):
 
     def _make_synthetic_pack_and_vpk(self, title_id='TEST00001', sfo_title_id=None, build_name='Build 1',
                                      backend='il2cpp', include_il2cpp_data=None, vpk_backend_override=None,
-                                     cg=False, cg_in_vpk=True):
+                                     cg=False, cg_in_vpk=True, vita_env=None):
         pack_dir = self.tmp / 'pack'
         pack_dir.mkdir(exist_ok=True)
         gp = {
@@ -84,6 +84,8 @@ class WebBuilderEngineTests(unittest.TestCase):
             (pack_dir / 'cg' / 'a.vert.cg').write_bytes(b'void main() {}\n')
             (pack_dir / 'cg' / 'a.frag.cg').write_bytes(b'float4 main() : COLOR { return 1; }\n')
             gp['vita']['cg_programs'] = 'cg/cg-programs.txt'
+        if vita_env is not None:
+            gp['vita']['env'] = vita_env
         (pack_dir / 'game-pack.json').write_text(json.dumps(gp), encoding='utf-8')
         loaded = pack_mod.load(str(pack_dir))
 
@@ -239,6 +241,25 @@ class WebBuilderEngineTests(unittest.TestCase):
         paths = sorted(e['path'] for e in manifest['files'] if e['path'].startswith('cg/'))
         self.assertEqual(paths, ['cg/a.frag.cg', 'cg/a.vert.cg', 'cg/cg-programs.txt'])
         self.assertEqual((out_base / 'cg' / 'a.vert.cg').read_bytes(), b'void main() {}\n')
+
+    def test_export_web_base_carries_vita_env_sorted(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp',
+            vita_env={
+                'Z_GAME_FLAG': '1',
+                'RADICAL_VITA_GXM_PREWARM_LPDDR_MIB': '16',
+            },
+        )
+        out_base = self.tmp / 'out-env' / 'base'
+        export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), out_base, require_current_radical=False,
+        )
+        cfg = (out_base / 'radical-game.txt').read_text(encoding='utf-8')
+        env_lines = [line for line in cfg.splitlines() if line.startswith('env ')]
+        self.assertEqual(env_lines, [
+            'env RADICAL_VITA_GXM_PREWARM_LPDDR_MIB=16',
+            'env Z_GAME_FLAG=1',
+        ])
 
     def test_export_web_base_refuses_vpk_without_cg(self):
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True, cg_in_vpk=False)

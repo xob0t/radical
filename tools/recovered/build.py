@@ -2145,7 +2145,6 @@ def stage_il2cpp(p, a):
 def vita_config(p, has_shader_cache=False):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
-    env_items = packs.validate_vita_env(v.env) if v.env else {}
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
             f"title_id {v.title_id}\ntitle {v.title}\n"
             + (f"short_title {v.short_title}\n" if v.short_title else "")
@@ -2153,7 +2152,7 @@ def vita_config(p, has_shader_cache=False):
             + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
             + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else "")
             + ("shader_cache app0:shader-cache.bin\n" if has_shader_cache else "")
-            + "".join(f"env {k}={val}\n" for k, val in env_items.items()))
+            + "".join(f"{line}\n" for line in packs.vita_env_lines(v.env)))
 
 
 def stage_package_vita(p, a, after):
