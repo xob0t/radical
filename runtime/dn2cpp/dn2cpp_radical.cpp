@@ -33,8 +33,6 @@
 #include <windows.h>
 #elif defined(__vita__)
 #include <psp2/kernel/threadmgr.h>
-#else
-#include <pthread.h>
 #endif
 
 // The GC's mode: Boehm's incremental mode (dn2cpp's generated code and runtime barrier every reference store into the
@@ -140,26 +138,31 @@ Il2CppDomain g_domain{"RadicalDn2Cpp"};
 const RadicalModuleRegistration* g_reg = nullptr;
 bool g_initialized = false;
 
+#if defined(__vita__)
+std::atomic<bool> g_main_thread_ready{false};
+uintptr_t g_main_stack_lo = 0;
+uintptr_t g_main_stack_size = 0;
+#endif
+
 }  // namespace
 
 struct Il2CppThread {
     bool attached = false;
     bool owns_gc_registration = false;
-    bool gc_registered = false;
+    bool is_init_thread = false;
 
     void ensure_registered() {
 #if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_THREADS)
-        if (gc_registered) return;
+        // Cache only bridge-owned registrations. If an external owner registered this thread with
+        // Boehm GC, keep querying GC_thread_is_registered() so we re-register if that owner later
+        // unregisters while the OS thread continues running.
+        if (owns_gc_registration) return;
         if (GC_is_init_called()) {
-            if (GC_thread_is_registered()) {
-                gc_registered = true;
-                return;
-            }
+            if (GC_thread_is_registered()) return;
             struct GC_stack_base sb;
             if (GC_get_stack_base(&sb) == GC_SUCCESS) {
                 if (GC_register_my_thread(&sb) == GC_SUCCESS) {
                     owns_gc_registration = true;
-                    gc_registered = true;
                 }
             }
         }
@@ -167,6 +170,15 @@ struct Il2CppThread {
     }
 
     void detach() {
+        if (is_init_thread) {
+            is_init_thread = false;
+#if defined(__vita__)
+            // Tie the Vita stack-range marker to the owning thread's lifetime (both explicit
+            // il2cpp_thread_detach and implicit thread-exit TLS teardown) so a later thread
+            // reusing this stack address cannot inherit the main-thread fast path.
+            g_main_thread_ready.store(false, std::memory_order_release);
+#endif
+        }
         if (attached || owns_gc_registration) {
             // Reset generated scalar thread_local [ThreadStatic] slots first so reattaching on the same
             // OS thread observes default(T) rather than stale values from the previous attachment.
@@ -184,7 +196,6 @@ struct Il2CppThread {
 #endif
             owns_gc_registration = false;
         }
-        gc_registered = false;
         attached = false;
     }
 
@@ -192,6 +203,8 @@ struct Il2CppThread {
 };
 
 namespace {
+
+thread_local Il2CppThread g_tls_thread{};
 
 std::vector<Il2CppAssembly*> g_assemblies;
 std::vector<Il2CppImage*> g_images;
@@ -213,28 +226,17 @@ std::unordered_map<std::string_view, Il2CppClass*> g_dyn_name_to_class;
 std::unordered_map<const RadicalTypeDesc*, Il2CppType*> g_dyn_td_to_type;
 
 std::atomic<bool> g_tables_ready{false};
-std::atomic<bool> g_main_thread_ready{false};
-#if defined(_WIN32)
-DWORD g_main_tid = 0;
-#elif defined(__vita__)
-uintptr_t g_main_stack_lo = 0;
-uintptr_t g_main_stack_size = 0;
-#else
-pthread_t g_main_pthread{};
-#endif
 
 inline bool is_main_thread() {
+#if defined(__vita__)
     if (!g_main_thread_ready.load(std::memory_order_acquire)) return false;
-#if defined(_WIN32)
-    return ::GetCurrentThreadId() == g_main_tid;
-#elif defined(__vita__)
     if (g_main_stack_size != 0) {
         char anchor;
         return (reinterpret_cast<uintptr_t>(&anchor) - g_main_stack_lo) < g_main_stack_size;
     }
     return false;
 #else
-    return pthread_equal(pthread_self(), g_main_pthread) != 0;
+    return g_tls_thread.is_init_thread;
 #endif
 }
 
@@ -316,8 +318,6 @@ int64_t g_stop_limit_cap_ns = 2000000;  // cap default world-stop limit to 2 ms 
 #else
 int64_t g_stop_limit_cap_ns = 0;        // uncapped on PC (follow frame slice)
 #endif
-thread_local Il2CppThread g_tls_thread{};
-
 inline void ensure_current_thread_registered() {
     if (is_main_thread()) return;
     g_tls_thread.ensure_registered();
@@ -1030,6 +1030,11 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
     if (domain_name && *domain_name) g_domain.name = domain_name;
     if (!g_initialized) {
         g_initialized = true;
+#if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_THREADS)
+        const bool gc_was_init = GC_is_init_called() != 0;
+#else
+        const bool gc_was_init = false;
+#endif
         dn2cpp_radical_bootstrap_generated();
         dn2cpp_gc_set_incremental_default(RADICAL_DN2CPP_GC_INCREMENTAL);
         // RADICAL_GC_INCREMENTAL=0/1 overrides the build's mode (the console's run settings take RADICAL_ names only).
@@ -1040,29 +1045,32 @@ RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
         build_tables();
         g_tls_thread.attached = true;
         g_tls_thread.ensure_registered();
-#if defined(_WIN32)
-        g_main_tid = ::GetCurrentThreadId();
-        g_main_thread_ready.store(true, std::memory_order_release);
-#elif defined(__vita__)
-        g_main_stack_lo = 0;
-        g_main_stack_size = 0;
-        SceKernelThreadInfo info{};
-        info.size = sizeof(info);
-        if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0 && info.stack && info.stackSize > 0) {
-            char anchor;
-            const uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
-            const uintptr_t lo = reinterpret_cast<uintptr_t>(info.stack);
-            const uintptr_t sz = static_cast<uintptr_t>(info.stackSize);
-            if ((sp - lo) < sz) {
-                g_main_stack_lo = lo;
-                g_main_stack_size = sz;
-                g_main_thread_ready.store(true, std::memory_order_release);
+        // Only enable the main-thread GC-check bypass when this thread's GC registration belongs to
+        // this runtime (primordial GC_INIT thread or bridge-owned registration), never for a borrowed
+        // external registration.
+        const bool can_bypass_gc_check = !gc_was_init || g_tls_thread.owns_gc_registration;
+        if (can_bypass_gc_check) {
+#if defined(__vita__)
+            g_main_stack_lo = 0;
+            g_main_stack_size = 0;
+            SceKernelThreadInfo info{};
+            info.size = sizeof(info);
+            if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0 && info.stack && info.stackSize > 0) {
+                char anchor;
+                const uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(info.stack);
+                const uintptr_t sz = static_cast<uintptr_t>(info.stackSize);
+                if ((sp - lo) < sz) {
+                    g_main_stack_lo = lo;
+                    g_main_stack_size = sz;
+                    g_tls_thread.is_init_thread = true;
+                    g_main_thread_ready.store(true, std::memory_order_release);
+                }
             }
-        }
 #else
-        g_main_pthread = pthread_self();
-        g_main_thread_ready.store(true, std::memory_order_release);
+            g_tls_thread.is_init_thread = true;
 #endif
+        }
     }
     return 1;
 }
@@ -2001,7 +2009,6 @@ RADICAL_DN2CPP_EXPORT Il2CppThread* il2cpp_thread_attach(Il2CppDomain* domain) {
 
 RADICAL_DN2CPP_EXPORT void il2cpp_thread_detach(Il2CppThread* thread) {
     if (!thread || thread == &g_tls_thread) {
-        if (is_main_thread()) g_main_thread_ready.store(false, std::memory_order_release);
         g_tls_thread.detach();
     }
 }
