@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 
 #include "assets/assets.h"
@@ -11,13 +12,15 @@
 #include "core/unity_math.h"
 #include "player/player.h"
 #include "render/renderer.h"
-#include "serialize/value.h"
+#include "serialize/asset_db.h"
+#include "serialize/classes.h"
 
 namespace radical::render {
 
 namespace {
 
 namespace ser = serialize;
+namespace u = serialize::unity;
 using unity_math::add;
 using unity_math::cross;
 using unity_math::length;
@@ -25,118 +28,299 @@ using unity_math::normalized;
 using unity_math::scale;
 using unity_math::sub;
 
-// --- loading ----------------------------------------------------------------------------------------------------
+// --- loading (compiled FieldTables) -----------------------------------------------------------------------------
 
-struct Reader {
-    const ser::TypeTree& tree;
-    const ser::Value* at(const ser::Value* v, const char* name) const { return v ? v->field(tree, name) : nullptr; }
-    static double num(const ser::Value* v, double def) {
-        if (!v) return def;
-        switch (v->kind) {
-            case ser::Value::Kind::Bool: return v->b ? 1 : 0;
-            case ser::Value::Kind::Int: return double(v->i);
-            case ser::Value::Kind::UInt: return double(v->u);
-            case ser::Value::Kind::Float: return v->f;
-            default: return def;
-        }
+#define SER_FLD(T, path, kind, m) RADICAL_SER_FIELD_OPT(T, path, kind, m)
+#define SER_STRUCT(T, path, m, sub) RADICAL_SER_STRUCT_OPT(T, path, m, sub)
+#define SER_ARRAY(T, path, m, ops) RADICAL_SER_ARRAY_OPT(T, path, m, ops)
+#define SER_TABLE(var, name, fields) \
+    const ser::FieldTable var = {name, fields, static_cast<uint32_t>(sizeof(fields) / sizeof(fields[0]))}
+
+const ser::Field kPPtrElemFields[] = {{"", ser::FieldKind::Struct, 0, &u::PPtr::kFields}};
+const ser::FieldTable kPPtrElemTable = {"PPtr", kPPtrElemFields, 1};
+const ser::ArrayOps kPPtrVecOps = {&kPPtrElemTable, ser::vec_resize<std::vector<u::PPtr>>,
+                                   ser::vec_at<std::vector<u::PPtr>>};
+
+const ser::Field kVec3ElemFields[] = {{"", ser::FieldKind::Struct, 0, &u::Vector3::kFields}};
+const ser::FieldTable kVec3ElemTable = {"Vector3f", kVec3ElemFields, 1};
+const ser::ArrayOps kVec3VecOps = {&kVec3ElemTable, ser::vec_resize<std::vector<u::Vector3>>,
+                                   ser::vec_at<std::vector<u::Vector3>>};
+
+struct ColorData {
+    float r = 0, g = 0, b = 0, a = 0;
+    uint64_t rgba = ~uint64_t(0);
+};
+const ser::Field kColorDataFields[] = {
+    SER_FLD(ColorData, "r", F32, r),
+    SER_FLD(ColorData, "g", F32, g),
+    SER_FLD(ColorData, "b", F32, b),
+    SER_FLD(ColorData, "a", F32, a),
+    SER_FLD(ColorData, "rgba", U64, rgba),
+};
+SER_TABLE(kColorDataTable, "ColorRGBA", kColorDataFields);
+
+Color to_color(const ColorData& d) {
+    if (d.rgba != ~uint64_t(0)) {
+        const uint32_t c = uint32_t(d.rgba);
+        return {float(c & 255) / 255.0f, float((c >> 8) & 255) / 255.0f, float((c >> 16) & 255) / 255.0f,
+                float(c >> 24) / 255.0f};
     }
-    float f32(const ser::Value* v, const char* name, float def) const { return float(num(at(v, name), def)); }
-    int32_t i32(const ser::Value* v, const char* name, int32_t def) const { return int32_t(num(at(v, name), def)); }
-    bool flag(const ser::Value* v, const char* name, bool def) const { return num(at(v, name), def ? 1 : 0) != 0; }
-    Color color(const ser::Value* o) const {
-        return {f32(o, "r", 0), f32(o, "g", 0), f32(o, "b", 0), f32(o, "a", 0)};
-    }
-    void curve(const ser::Value* v, particles::Curve& out) const {
-        const ser::Value* keys = at(v, "m_Curve");
-        if (!keys || keys->kind != ser::Value::Kind::Array) return;
+    return {d.r, d.g, d.b, d.a};
+}
+
+struct KeyframeData {
+    float time = 0, value = 0, in_slope = 0, out_slope = 0;
+    int32_t weighted_mode = 0;
+    float in_weight = 1.0f / 3, out_weight = 1.0f / 3;
+};
+const ser::Field kKeyframeFields[] = {
+    SER_FLD(KeyframeData, "time", F32, time),
+    SER_FLD(KeyframeData, "value", F32, value),
+    SER_FLD(KeyframeData, "inSlope", F32, in_slope),
+    SER_FLD(KeyframeData, "outSlope", F32, out_slope),
+    SER_FLD(KeyframeData, "weightedMode", I32, weighted_mode),
+    SER_FLD(KeyframeData, "inWeight", F32, in_weight),
+    SER_FLD(KeyframeData, "outWeight", F32, out_weight),
+};
+SER_TABLE(kKeyframeTable, "Keyframe", kKeyframeFields);
+const ser::ArrayOps kKeyframeVecOps = {&kKeyframeTable, ser::vec_resize<std::vector<KeyframeData>>,
+                                       ser::vec_at<std::vector<KeyframeData>>};
+
+struct AnimCurveData {
+    std::vector<KeyframeData> keys;
+};
+const ser::Field kAnimCurveFields[] = {
+    SER_ARRAY(AnimCurveData, "m_Curve", keys, &kKeyframeVecOps),
+};
+SER_TABLE(kAnimCurveTable, "AnimationCurve", kAnimCurveFields);
+
+struct GradientData {
+    int32_t mode = -1;
+    int32_t color_count = -1;
+    int32_t alpha_count = -1;
+    ColorData key0, key1, key2, key3, key4, key5, key6, key7;
+    uint32_t ctime0 = 0, ctime1 = 0, ctime2 = 0, ctime3 = 0, ctime4 = 0, ctime5 = 0, ctime6 = 0, ctime7 = 0;
+    uint32_t atime0 = 0, atime1 = 0, atime2 = 0, atime3 = 0, atime4 = 0, atime5 = 0, atime6 = 0, atime7 = 0;
+    bool present() const { return mode >= 0 || color_count >= 0 || alpha_count >= 0; }
+};
+const ser::Field kGradientFields[] = {
+    SER_FLD(GradientData, "m_Mode", I32, mode),
+    SER_FLD(GradientData, "m_NumColorKeys", I32, color_count),
+    SER_FLD(GradientData, "m_NumAlphaKeys", I32, alpha_count),
+    SER_STRUCT(GradientData, "key0", key0, &kColorDataTable),
+    SER_STRUCT(GradientData, "key1", key1, &kColorDataTable),
+    SER_STRUCT(GradientData, "key2", key2, &kColorDataTable),
+    SER_STRUCT(GradientData, "key3", key3, &kColorDataTable),
+    SER_STRUCT(GradientData, "key4", key4, &kColorDataTable),
+    SER_STRUCT(GradientData, "key5", key5, &kColorDataTable),
+    SER_STRUCT(GradientData, "key6", key6, &kColorDataTable),
+    SER_STRUCT(GradientData, "key7", key7, &kColorDataTable),
+    SER_FLD(GradientData, "ctime0", U32, ctime0),
+    SER_FLD(GradientData, "ctime1", U32, ctime1),
+    SER_FLD(GradientData, "ctime2", U32, ctime2),
+    SER_FLD(GradientData, "ctime3", U32, ctime3),
+    SER_FLD(GradientData, "ctime4", U32, ctime4),
+    SER_FLD(GradientData, "ctime5", U32, ctime5),
+    SER_FLD(GradientData, "ctime6", U32, ctime6),
+    SER_FLD(GradientData, "ctime7", U32, ctime7),
+    SER_FLD(GradientData, "atime0", U32, atime0),
+    SER_FLD(GradientData, "atime1", U32, atime1),
+    SER_FLD(GradientData, "atime2", U32, atime2),
+    SER_FLD(GradientData, "atime3", U32, atime3),
+    SER_FLD(GradientData, "atime4", U32, atime4),
+    SER_FLD(GradientData, "atime5", U32, atime5),
+    SER_FLD(GradientData, "atime6", U32, atime6),
+    SER_FLD(GradientData, "atime7", U32, atime7),
+};
+SER_TABLE(kGradientTable, "Gradient", kGradientFields);
+
+struct LineParametersData {
+    float width_multiplier = 1.0f;
+    AnimCurveData width_curve;
+    GradientData color_gradient;
+    int32_t corner_vertices = 0;
+    int32_t cap_vertices = 0;
+    int32_t alignment = 0;
+    int32_t texture_mode = 0;
+    u::Vector2 texture_scale{1.0f, 1.0f};
+    float shadow_bias = 0.5f;
+    bool generate_lighting_data = false;
+};
+const ser::Field kLineParametersFields[] = {
+    SER_FLD(LineParametersData, "widthMultiplier", F32, width_multiplier),
+    SER_STRUCT(LineParametersData, "widthCurve", width_curve, &kAnimCurveTable),
+    SER_STRUCT(LineParametersData, "colorGradient", color_gradient, &kGradientTable),
+    SER_FLD(LineParametersData, "numCornerVertices", I32, corner_vertices),
+    SER_FLD(LineParametersData, "numCapVertices", I32, cap_vertices),
+    SER_FLD(LineParametersData, "alignment", I32, alignment),
+    SER_FLD(LineParametersData, "textureMode", I32, texture_mode),
+    SER_STRUCT(LineParametersData, "textureScale", texture_scale, &u::Vector2::kFields),
+    SER_FLD(LineParametersData, "shadowBias", F32, shadow_bias),
+    SER_FLD(LineParametersData, "generateLightingData", Bool, generate_lighting_data),
+};
+SER_TABLE(kLineParametersTable, "LineParameters", kLineParametersFields);
+
+#define LINE_RENDERER_COMMON_MEMBERS                                                                \
+    u::PPtr game_object;                                                                            \
+    bool enabled = true;                                                                            \
+    int32_t cast_shadows = 1;                                                                       \
+    bool receive_shadows = true;                                                                    \
+    uint32_t rendering_layer_mask = 1;                                                              \
+    int32_t renderer_priority = 0;                                                                  \
+    int32_t sorting_layer_id = 0;                                                                   \
+    int32_t sorting_order = 0;                                                                      \
+    int32_t mask_interaction = 0;                                                                   \
+    std::vector<u::PPtr> materials;                                                                 \
+    LineParametersData parameters;                                                                  \
+    bool apply_active_color_space = true
+
+#define LINE_RENDERER_COMMON_FIELDS(T)                                                              \
+    SER_STRUCT(T, "m_GameObject", game_object, &u::PPtr::kFields),                                  \
+    SER_FLD(T, "m_Enabled", Bool, enabled),                                                         \
+    SER_FLD(T, "m_CastShadows", I32, cast_shadows),                                                 \
+    SER_FLD(T, "m_ReceiveShadows", Bool, receive_shadows),                                          \
+    SER_FLD(T, "m_RenderingLayerMask", U32, rendering_layer_mask),                                  \
+    SER_FLD(T, "m_RendererPriority", I32, renderer_priority),                                       \
+    SER_FLD(T, "m_SortingLayerID", I32, sorting_layer_id),                                          \
+    SER_FLD(T, "m_SortingOrder", I32, sorting_order),                                               \
+    SER_FLD(T, "m_MaskInteraction", I32, mask_interaction),                                         \
+    SER_ARRAY(T, "m_Materials", materials, &kPPtrVecOps),                                           \
+    SER_STRUCT(T, "m_Parameters", parameters, &kLineParametersTable),                               \
+    SER_FLD(T, "m_ApplyActiveColorSpace", Bool, apply_active_color_space)
+
+struct LineRendererData {
+    LINE_RENDERER_COMMON_MEMBERS;
+    std::vector<u::Vector3> positions;
+    bool use_world_space = true;
+    bool loop = false;
+};
+const ser::Field kLineRendererFields[] = {
+    LINE_RENDERER_COMMON_FIELDS(LineRendererData),
+    SER_ARRAY(LineRendererData, "m_Positions", positions, &kVec3VecOps),
+    SER_FLD(LineRendererData, "m_UseWorldSpace", Bool, use_world_space),
+    SER_FLD(LineRendererData, "m_Loop", Bool, loop),
+};
+SER_TABLE(kLineRendererTable, "LineRenderer", kLineRendererFields);
+
+struct TrailRendererData {
+    LINE_RENDERER_COMMON_MEMBERS;
+    float time = 5.0f;
+    float min_vertex_distance = 0.1f;
+    bool autodestruct = false;
+    bool emitting = true;
+};
+const ser::Field kTrailRendererFields[] = {
+    LINE_RENDERER_COMMON_FIELDS(TrailRendererData),
+    SER_FLD(TrailRendererData, "m_Time", F32, time),
+    SER_FLD(TrailRendererData, "m_MinVertexDistance", F32, min_vertex_distance),
+    SER_FLD(TrailRendererData, "m_Autodestruct", Bool, autodestruct),
+    SER_FLD(TrailRendererData, "m_Emitting", Bool, emitting),
+};
+SER_TABLE(kTrailRendererTable, "TrailRenderer", kTrailRendererFields);
+
+#undef LINE_RENDERER_COMMON_FIELDS
+#undef LINE_RENDERER_COMMON_MEMBERS
+#undef SER_TABLE
+#undef SER_ARRAY
+#undef SER_STRUCT
+#undef SER_FLD
+
+void apply_parameters(const LineParametersData& prm, LineParameters& lp) {
+    lp.width_multiplier = prm.width_multiplier;
+    if (!prm.width_curve.keys.empty()) {
         std::vector<NativeKeyframe> k;
-        for (const ser::Value& kv : keys->items) {
+        k.reserve(prm.width_curve.keys.size());
+        for (const KeyframeData& kv : prm.width_curve.keys) {
             NativeKeyframe kf;
-            kf.time = f32(&kv, "time", 0);
-            kf.value = f32(&kv, "value", 0);
-            kf.in_tangent = f32(&kv, "inSlope", 0);
-            kf.out_tangent = f32(&kv, "outSlope", 0);
-            kf.weighted_mode = i32(&kv, "weightedMode", 0);
-            kf.in_weight = f32(&kv, "inWeight", 1.0f / 3);
-            kf.out_weight = f32(&kv, "outWeight", 1.0f / 3);
+            kf.time = kv.time;
+            kf.value = kv.value;
+            kf.in_tangent = kv.in_slope;
+            kf.out_tangent = kv.out_slope;
+            kf.weighted_mode = kv.weighted_mode;
+            kf.in_weight = kv.in_weight;
+            kf.out_weight = kv.out_weight;
             k.push_back(kf);
         }
-        out.set_keys(std::move(k));
+        lp.width_curve.set_keys(std::move(k));
     }
-    void gradient(const ser::Value* v, particles::Gradient& g) const {
-        if (!v) return;
-        g.mode = uint8_t(i32(v, "m_Mode", 0));
-        g.color_count = uint8_t(std::min(8, std::max(1, i32(v, "m_NumColorKeys", 2))));
-        g.alpha_count = uint8_t(std::min(8, std::max(1, i32(v, "m_NumAlphaKeys", 2))));
-        char name[16];
+    if (prm.color_gradient.present()) {
+        const GradientData& gd = prm.color_gradient;
+        particles::Gradient& g = lp.color_gradient;
+        g.mode = uint8_t(gd.mode >= 0 ? gd.mode : 0);
+        g.color_count = uint8_t(std::min(8, std::max(1, gd.color_count >= 0 ? gd.color_count : 2)));
+        g.alpha_count = uint8_t(std::min(8, std::max(1, gd.alpha_count >= 0 ? gd.alpha_count : 2)));
+        const ColorData* keys[8] = {&gd.key0, &gd.key1, &gd.key2, &gd.key3, &gd.key4, &gd.key5, &gd.key6, &gd.key7};
+        const uint32_t ctimes[8] = {gd.ctime0, gd.ctime1, gd.ctime2, gd.ctime3, gd.ctime4, gd.ctime5, gd.ctime6, gd.ctime7};
+        const uint32_t atimes[8] = {gd.atime0, gd.atime1, gd.atime2, gd.atime3, gd.atime4, gd.atime5, gd.atime6, gd.atime7};
         for (int i = 0; i < 8; i++) {
-            std::snprintf(name, sizeof name, "key%d", i);
-            const Color c = color(at(v, name));
+            const Color c = to_color(*keys[i]);
             g.colors[i] = {c.r, c.g, c.b, 1};
             g.alphas[i] = c.a;
-            std::snprintf(name, sizeof name, "ctime%d", i);
-            g.color_times[i] = float(num(at(v, name), 0)) / 65535.0f;
-            std::snprintf(name, sizeof name, "atime%d", i);
-            g.alpha_times[i] = float(num(at(v, name), 0)) / 65535.0f;
+            g.color_times[i] = float(ctimes[i]) / 65535.0f;
+            g.alpha_times[i] = float(atimes[i]) / 65535.0f;
         }
     }
-    void parameters(const ser::Value* prm, LineParameters& lp) const {
-        if (!prm) return;
-        lp.width_multiplier = f32(prm, "widthMultiplier", 1);
-        curve(at(prm, "widthCurve"), lp.width_curve);
-        gradient(at(prm, "colorGradient"), lp.color_gradient);
-        lp.corner_vertices = i32(prm, "numCornerVertices", 0);
-        lp.cap_vertices = i32(prm, "numCapVertices", 0);
-        lp.alignment = i32(prm, "alignment", 0);
-        lp.texture_mode = i32(prm, "textureMode", 0);
-        if (const ser::Value* ts = at(prm, "textureScale")) lp.texture_scale = {f32(ts, "x", 1), f32(ts, "y", 1)};
-        lp.shadow_bias = f32(prm, "shadowBias", 0.5f);
-        lp.generate_lighting_data = flag(prm, "generateLightingData", false);
-    }
-};
+    lp.corner_vertices = prm.corner_vertices;
+    lp.cap_vertices = prm.cap_vertices;
+    lp.alignment = prm.alignment;
+    lp.texture_mode = prm.texture_mode;
+    lp.texture_scale = {prm.texture_scale.x, prm.texture_scale.y};
+    lp.shadow_bias = prm.shadow_bias;
+    lp.generate_lighting_data = prm.generate_lighting_data;
+}
 
-bool walk(ser::ObjectHandle h, const char* what, ser::Value& v, const ser::TypeTree*& tree) {
-    if (ser::WalkResult wr = assets::db().walk(h, v); !wr.ok) {
-        RWARN("line", "%s (path id %lld) not loaded: %s", what, (long long)h.info->path_id, wr.error.c_str());
-        return false;
-    }
-    tree = h.file->layout(*h.info).tree;
-    return tree != nullptr;
+template <class D>
+void apply_common_renderer(Renderer* r, ser::ObjectHandle h, const D& d) {
+    r->enabled = d.enabled;
+    r->shadow_casting_mode = d.cast_shadows;
+    r->receive_shadows = d.receive_shadows;
+    r->rendering_layer_mask = d.rendering_layer_mask;
+    r->renderer_priority = d.renderer_priority;
+    r->sorting_layer_id = d.sorting_layer_id;
+    r->sorting_order = d.sorting_order;
+    r->mask_interaction = d.mask_interaction;
+    for (const u::PPtr& mp : d.materials)
+        r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
+    // Setting game_object here would make GameObject::add_component skip the renderer;
+    // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
 }
 
 Object* load_line_renderer(ser::ObjectHandle h) {
-    ser::Value v;
-    const ser::TypeTree* tree = nullptr;
-    if (!walk(h, "LineRenderer", v, tree)) return nullptr;
+    LineRendererData d;
+    if (!assets::db().load_into(h, kLineRendererTable, &d)) {
+        RWARN("line", "LineRenderer (path id %lld) not loaded", (long long)h.info->path_id);
+        return nullptr;
+    }
     auto* lr = new LineRenderer();
     lr->managed_class = assets::engine_class(int32_t(ClassID::LineRenderer));
     assets::adopt(h, lr);
-    load_renderer_fields(lr, h, v, *tree);
-    Reader r{*tree};
-    if (const ser::Value* pos = r.at(&v, "m_Positions"); pos && pos->kind == ser::Value::Kind::Array)
-        for (const ser::Value& p : pos->items) lr->positions.push_back({r.f32(&p, "x", 0), r.f32(&p, "y", 0), r.f32(&p, "z", 0)});
-    r.parameters(r.at(&v, "m_Parameters"), *lr);
-    lr->use_world_space = r.flag(&v, "m_UseWorldSpace", true);
-    lr->loop = r.flag(&v, "m_Loop", false);
-    lr->apply_active_color_space = r.flag(&v, "m_ApplyActiveColorSpace", true);
+    apply_common_renderer(lr, h, d);
+    lr->positions.reserve(d.positions.size());
+    for (const u::Vector3& p : d.positions) lr->positions.push_back({p.x, p.y, p.z});
+    apply_parameters(d.parameters, *lr);
+    lr->use_world_space = d.use_world_space;
+    lr->loop = d.loop;
+    lr->apply_active_color_space = d.apply_active_color_space;
     return lr;
 }
 
 Object* load_trail_renderer(ser::ObjectHandle h) {
-    ser::Value v;
-    const ser::TypeTree* tree = nullptr;
-    if (!walk(h, "TrailRenderer", v, tree)) return nullptr;
+    TrailRendererData d;
+    if (!assets::db().load_into(h, kTrailRendererTable, &d)) {
+        RWARN("line", "TrailRenderer (path id %lld) not loaded", (long long)h.info->path_id);
+        return nullptr;
+    }
     auto* tr = new TrailRenderer();
     tr->managed_class = assets::engine_class(int32_t(ClassID::TrailRenderer));
     assets::adopt(h, tr);
-    load_renderer_fields(tr, h, v, *tree);
-    Reader r{*tree};
-    r.parameters(r.at(&v, "m_Parameters"), *tr);
-    tr->time = r.f32(&v, "m_Time", 5);
-    tr->min_vertex_distance = r.f32(&v, "m_MinVertexDistance", 0.1f);
-    tr->autodestruct = r.flag(&v, "m_Autodestruct", false);
-    tr->emitting = r.flag(&v, "m_Emitting", true);
-    tr->apply_active_color_space = r.flag(&v, "m_ApplyActiveColorSpace", true);
+    apply_common_renderer(tr, h, d);
+    apply_parameters(d.parameters, *tr);
+    tr->time = d.time;
+    tr->min_vertex_distance = d.min_vertex_distance;
+    tr->autodestruct = d.autodestruct;
+    tr->emitting = d.emitting;
+    tr->apply_active_color_space = d.apply_active_color_space;
     return tr;
 }
 

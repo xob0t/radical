@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -161,39 +160,6 @@ static_assert(sizeof(kAnchors) / sizeof(kAnchors[0]) == size_t(Native::Count), "
 
 bool is_dn2cpp() { return il2cpp::il2cpp_array_data_ptr != nullptr; }
 
-std::map<std::string, Il2CppClass*> g_types;  // "Update" and "Update/ScriptRunBehaviourUpdate"
-bool g_types_indexed = false;
-
-// Finds the group types (UnityEngine.PlayerLoop.Update) and their nested system types, by declaring type. (dn2cpp
-// builds record declaring types since RadicalBackend reads them from metadata; older builds need a rebuild.)
-void index_types() {
-    if (g_types_indexed) return;
-    g_types_indexed = true;
-    const Il2CppImage* image = managed::find_image("UnityEngine.CoreModule.dll");
-    if (!image) return;
-    const size_t n = il2cpp::il2cpp_image_get_class_count(image);
-    for (size_t i = 0; i < n; i++) {
-        auto* k = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, i));
-        if (!k) continue;
-        const char* name = il2cpp::il2cpp_class_get_name(k);
-        if (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(k)) {
-            const char* dns = il2cpp::il2cpp_class_get_namespace(decl);
-            if (dns && std::strcmp(dns, "UnityEngine.PlayerLoop") == 0 && !il2cpp::il2cpp_class_get_declaring_type(decl))
-                g_types.emplace(std::string(il2cpp::il2cpp_class_get_name(decl)) + "/" + name, k);
-            continue;
-        }
-        const char* ns = il2cpp::il2cpp_class_get_namespace(k);
-        if (ns && std::strcmp(ns, "UnityEngine.PlayerLoop") == 0) g_types.emplace(name, k);
-    }
-    RLOG("playerloop", "UnityEngine.PlayerLoop: %zu types in UnityEngine.CoreModule", g_types.size());
-}
-
-Il2CppClass* type_class(const std::string& path) {
-    index_types();
-    auto it = g_types.find(path);
-    return it == g_types.end() ? nullptr : it->second;
-}
-
 Il2CppObject* type_object(Il2CppClass* k) {
     return k ? il2cpp::il2cpp_type_get_object(il2cpp::il2cpp_class_get_type(k)) : nullptr;
 }
@@ -223,24 +189,88 @@ struct DefaultNode {
     int32_t descendants;
 };
 
-std::vector<DefaultNode> default_tree() {
-    std::vector<DefaultNode> out;
-    out.push_back({nullptr, 0, 0, 0});  // the root
-    int row = 0;
-    for (const Group& g : kGroups) {
-        const size_t at = out.size();
-        out.push_back({type_class(g.name), 0,
-                       std::strcmp(g.name, "FixedUpdate") == 0 ? intptr_t(&g_fixed_loop_condition) : 0, 0});
-        for (size_t i = 0; i < g.count; i++, row++) {
-            const char* name = system_name(g.systems[i]);
-            Il2CppClass* k = type_class(std::string(g.name) + "/" + name);
-            if (!k && g.systems[i][0] == '?') continue;
-            out.push_back({k, intptr_t(&g_native_slots[row]), 0, 0});
-        }
-        out[at].descendants = int32_t(out.size() - at - 1);
+constexpr size_t kGroupCount = sizeof(kGroups) / sizeof(kGroups[0]);
+std::vector<DefaultNode> g_default_tree;
+Il2CppClass* g_fixed_group_class = nullptr;
+bool g_default_built = false;
+
+int group_index_of(const char* name) {
+    if (!name) return -1;
+    for (size_t g = 0; g < kGroupCount; g++)
+        if (kGroups[g].name[0] == name[0] && std::strcmp(kGroups[g].name, name) == 0) return int(g);
+    return -1;
+}
+
+// Scans UnityEngine.CoreModule once to match the group types (UnityEngine.PlayerLoop.Update) and their nested
+// system types directly into the static kGroups table, then caches the default tree. (dn2cpp builds record
+// declaring types since RadicalBackend reads them from metadata; older builds need a rebuild.)
+const std::vector<DefaultNode>& cached_default_tree() {
+    if (g_default_built) return g_default_tree;
+    g_default_built = true;
+
+    Il2CppClass* group_classes[kGroupCount] = {};
+    Il2CppClass* row_classes[row_count()] = {};
+    size_t group_row_base[kGroupCount] = {};
+    size_t base = 0;
+    for (size_t g = 0; g < kGroupCount; g++) {
+        group_row_base[g] = base;
+        base += kGroups[g].count;
     }
-    out[0].descendants = int32_t(out.size() - 1);
-    return out;
+
+    size_t found_types = 0;
+    if (const Il2CppImage* image = managed::find_image("UnityEngine.CoreModule.dll")) {
+        const size_t n = il2cpp::il2cpp_image_get_class_count(image);
+        for (size_t i = 0; i < n; i++) {
+            auto* k = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, i));
+            if (!k) continue;
+            if (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(k)) {
+                const char* dns = il2cpp::il2cpp_class_get_namespace(decl);
+                if (!dns || dns[0] != 'U' || std::strcmp(dns, "UnityEngine.PlayerLoop") != 0 ||
+                    il2cpp::il2cpp_class_get_declaring_type(decl))
+                    continue;
+                found_types++;
+                const int gi = group_index_of(il2cpp::il2cpp_class_get_name(decl));
+                if (gi < 0) continue;
+                const char* name = il2cpp::il2cpp_class_get_name(k);
+                if (!name) continue;
+                const Group& grp = kGroups[size_t(gi)];
+                const size_t rb = group_row_base[size_t(gi)];
+                for (size_t j = 0; j < grp.count; j++) {
+                    const char* sname = system_name(grp.systems[j]);
+                    if (sname[0] == name[0] && std::strcmp(sname, name) == 0) {
+                        row_classes[rb + j] = k;
+                        break;
+                    }
+                }
+                continue;
+            }
+            const char* ns = il2cpp::il2cpp_class_get_namespace(k);
+            if (!ns || ns[0] != 'U' || std::strcmp(ns, "UnityEngine.PlayerLoop") != 0) continue;
+            found_types++;
+            const int gi = group_index_of(il2cpp::il2cpp_class_get_name(k));
+            if (gi >= 0) group_classes[size_t(gi)] = k;
+        }
+        RLOG("playerloop", "UnityEngine.PlayerLoop: %zu types in UnityEngine.CoreModule", found_types);
+    }
+
+    g_default_tree.reserve(1 + kGroupCount + row_count());
+    g_default_tree.push_back({nullptr, 0, 0, 0});  // the root
+    int row = 0;
+    for (size_t gi = 0; gi < kGroupCount; gi++) {
+        const Group& g = kGroups[gi];
+        const bool is_fixed = std::strcmp(g.name, "FixedUpdate") == 0;
+        if (is_fixed) g_fixed_group_class = group_classes[gi];
+        const size_t at = g_default_tree.size();
+        g_default_tree.push_back({group_classes[gi], 0, is_fixed ? intptr_t(&g_fixed_loop_condition) : 0, 0});
+        for (size_t i = 0; i < g.count; i++, row++) {
+            Il2CppClass* k = row_classes[size_t(row)];
+            if (!k && g.systems[i][0] == '?') continue;
+            g_default_tree.push_back({k, intptr_t(&g_native_slots[row]), 0, 0});
+        }
+        g_default_tree[at].descendants = int32_t(g_default_tree.size() - at - 1);
+    }
+    g_default_tree[0].descendants = int32_t(g_default_tree.size() - 1);
+    return g_default_tree;
 }
 
 // TEST-ONLY (set_tree_for_test): called instead of a managed system's delegate, which is then not a GC handle.
@@ -308,62 +338,54 @@ std::string type_label(Il2CppObject* type) {
     return k ? managed::class_full_name(k) : std::string("?");
 }
 
-struct ArrayEntry {
-    Il2CppObject* type;
-    Il2CppObject* delegate;
-    intptr_t update_function, loop_condition;
-    int32_t descendants;
-};
-
-Il2CppArray* make_array(const std::vector<ArrayEntry>& entries) {
+template <class FillFn>
+Il2CppArray* build_array(size_t count, FillFn&& fill) {
     const Layout& l = layout();
     if (!l.ok) return nullptr;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(l.klass, entries.size());
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(l.klass, count);
     if (!arr) return nullptr;
     auto* data = static_cast<uint8_t*>(managed::array_data(arr));
     auto* holder = reinterpret_cast<Il2CppObject*>(arr);
-    for (size_t i = 0; i < entries.size(); i++) {
+    for (size_t i = 0; i < count; i++) {
         uint8_t* e = data + i * l.stride;
-        managed::store_ref(holder, e + l.type, entries[i].type);
-        managed::store_ref(holder, e + l.delegate, entries[i].delegate);
-        std::memcpy(e + l.update_function, &entries[i].update_function, sizeof(intptr_t));
-        std::memcpy(e + l.loop_condition, &entries[i].loop_condition, sizeof(intptr_t));
-        std::memcpy(e + l.num_sub_systems, &entries[i].descendants, sizeof(int32_t));
+        Il2CppObject* type = nullptr;
+        Il2CppObject* del = nullptr;
+        intptr_t update_function = 0;
+        intptr_t loop_condition = 0;
+        int32_t descendants = 0;
+        fill(i, type, del, update_function, loop_condition, descendants);
+        managed::store_ref(holder, e + l.type, type);
+        managed::store_ref(holder, e + l.delegate, del);
+        std::memcpy(e + l.update_function, &update_function, sizeof(intptr_t));
+        std::memcpy(e + l.loop_condition, &loop_condition, sizeof(intptr_t));
+        std::memcpy(e + l.num_sub_systems, &descendants, sizeof(int32_t));
     }
     return arr;
 }
 
 Il2CppArray* default_array() {
-    std::vector<DefaultNode> tree = default_tree();
-    std::vector<ArrayEntry> entries;
-    entries.reserve(tree.size());
-    for (const DefaultNode& n : tree)
-        entries.push_back({type_object(n.klass), nullptr, n.update_function, n.loop_condition, n.descendants});
-    return make_array(entries);
+    const std::vector<DefaultNode>& tree = cached_default_tree();
+    return build_array(tree.size(), [&](size_t i, Il2CppObject*& type, Il2CppObject*& del, intptr_t& update_function,
+                                        intptr_t& loop_condition, int32_t& descendants) {
+        const DefaultNode& n = tree[i];
+        type = type_object(n.klass);
+        del = nullptr;
+        update_function = n.update_function;
+        loop_condition = n.loop_condition;
+        descendants = n.descendants;
+    });
 }
 
 Il2CppArray* tree_array(const std::vector<Node>& tree) {
-    std::vector<ArrayEntry> entries;
-    entries.reserve(tree.size());
-    for (const Node& n : tree)
-        entries.push_back({n.type ? il2cpp::il2cpp_gchandle_get_target(n.type) : nullptr,
-                           n.delegate ? il2cpp::il2cpp_gchandle_get_target(n.delegate) : nullptr, n.update_function,
-                           n.loop_condition, n.descendants});
-    return make_array(entries);
-}
-
-// Labels a tree's systems: "UnityEngine.PlayerLoop.Update/ScriptRunBehaviourUpdate" for Radical's own, the type's
-// name (and its group's) for the game's.
-void label_tree(std::vector<Node>& tree) {
-    std::vector<size_t> parents;  // ancestors still open at i
-    for (size_t i = 0; i < tree.size(); i++) {
-        while (!parents.empty() && i > parents.back() + size_t(tree[parents.back()].descendants)) parents.pop_back();
-        Node& n = tree[i];
-        if (n.label.empty()) n.label = "(no type)";
-        if (parents.size() >= 2) n.label = tree[parents[1]].label + "/" + n.label;  // parents[0] is the root
-        n.what = "PlayerLoop " + n.label;
-        parents.push_back(i);
-    }
+    return build_array(tree.size(), [&](size_t i, Il2CppObject*& type, Il2CppObject*& del, intptr_t& update_function,
+                                        intptr_t& loop_condition, int32_t& descendants) {
+        const Node& n = tree[i];
+        type = n.type ? il2cpp::il2cpp_gchandle_get_target(n.type) : nullptr;
+        del = n.delegate ? il2cpp::il2cpp_gchandle_get_target(n.delegate) : nullptr;
+        update_function = n.update_function;
+        loop_condition = n.loop_condition;
+        descendants = n.descendants;
+    });
 }
 
 void log_tree_change(const std::vector<Node>& tree) {
@@ -382,7 +404,11 @@ void set_tree(Il2CppArray* arr) {
     const uint32_t n = arr ? il2cpp::il2cpp_array_length(arr) : 0;
     auto* data = static_cast<uint8_t*>(managed::array_data(arr));
     tree.resize(n);
+    std::vector<size_t> parents;  // ancestors still open at i
+    parents.reserve(8);
     for (uint32_t i = 0; i < n; i++) {
+        while (!parents.empty() && size_t(i) > parents.back() + size_t(tree[parents.back()].descendants))
+            parents.pop_back();
         const uint8_t* e = data + size_t(i) * l.stride;
         Node& node = tree[i];
         Il2CppObject* type = *reinterpret_cast<Il2CppObject* const*>(e + l.type);
@@ -392,14 +418,22 @@ void set_tree(Il2CppArray* arr) {
         std::memcpy(&node.descendants, e + l.num_sub_systems, sizeof(int32_t));
         // A malformed count would make the walk leave the array: keep every subtree inside it.
         node.descendants = std::max<int32_t>(0, std::min<int32_t>(node.descendants, int32_t(n - i - 1)));
-        node.label = type_label(type);
+        // Only top-level groups (parents.size() == 1, used as group prefixes) and systems with an update delegate
+        // ever display or record their label/what; skip type reflection and string allocations for the ~140
+        // native non-delegate leaves.
+        if (del || parents.size() == 1) {
+            node.label = type_label(type);
+            if (node.label.empty()) node.label = "(no type)";
+            if (parents.size() >= 2) node.label = tree[parents[1]].label + "/" + node.label;
+            if (del) node.what = "PlayerLoop " + node.label;
+        }
         if (type) node.type = il2cpp::il2cpp_gchandle_new(type, false);
         if (del) node.delegate = il2cpp::il2cpp_gchandle_new(del, false);
         if (del && !is_dn2cpp())
             node.invoke = il2cpp::il2cpp_class_get_method_from_name(il2cpp::il2cpp_object_get_class(del), "Invoke", 0);
         node.row = row_of_slot(node.update_function);
+        parents.push_back(i);
     }
-    label_tree(tree);
     log_tree_change(tree);
     free_tree(g_pending);
     g_pending = std::move(tree);
@@ -409,23 +443,34 @@ void set_tree(Il2CppArray* arr) {
 
 // Where Radical's anchors are in g_active (-1: removed).
 void locate_anchors() {
-    int anchor_rows[size_t(Native::Count)];
-    for (size_t a = 0; a < size_t(Native::Count); a++)
-        anchor_rows[a] = kAnchors[a].system ? row_of(kAnchors[a].group, kAnchors[a].system) : -1;
+    static int anchor_rows[size_t(Native::Count)];
+    static bool anchor_rows_init = false;
+    if (!anchor_rows_init) {
+        anchor_rows_init = true;
+        for (size_t a = 0; a < size_t(Native::Count); a++)
+            anchor_rows[a] = kAnchors[a].system ? row_of(kAnchors[a].group, kAnchors[a].system) : -1;
+    }
     for (int& p : g_anchor_pos) p = -1;
-    Il2CppClass* fixed_class = type_class("FixedUpdate");
+    (void)cached_default_tree();
+    Il2CppObject* fixed_type_obj = nullptr;
+    bool resolved_fixed_type = false;
     for (size_t i = 0; i < g_active.size(); i++) {
         const Node& n = g_active[i];
-        for (size_t a = 0; a < size_t(Native::Count); a++) {
-            if (g_anchor_pos[a] >= 0) continue;
-            if (anchor_rows[a] >= 0 && n.row == anchor_rows[a]) g_anchor_pos[a] = int(i);
+        if (n.row >= 0) {
+            for (size_t a = 0; a < size_t(Native::Count); a++) {
+                if (g_anchor_pos[a] < 0 && anchor_rows[a] == n.row) g_anchor_pos[a] = int(i);
+            }
         }
         const size_t fixed = size_t(Native::FixedUpdateGroup);
         if (g_anchor_pos[fixed] < 0) {
             bool is_fixed = n.loop_condition == intptr_t(&g_fixed_loop_condition);
-            if (!is_fixed && fixed_class && n.type) {
+            if (!is_fixed && g_fixed_group_class && n.type) {
+                if (!resolved_fixed_type) {
+                    resolved_fixed_type = true;
+                    fixed_type_obj = type_object(g_fixed_group_class);
+                }
                 Il2CppObject* t = il2cpp::il2cpp_gchandle_get_target(n.type);
-                is_fixed = t && t == type_object(fixed_class);
+                is_fixed = t && t == fixed_type_obj;
             }
             if (is_fixed) g_anchor_pos[fixed] = int(i);
         }

@@ -79,64 +79,7 @@ float read_vcomp(uint8_t fmt, const uint8_t* p) {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-int64_t val_i64(const ser::Value* v, int64_t def = 0) {
-    if (!v) return def;
-    if (v->kind == ser::Value::Kind::Int) return v->i;
-    if (v->kind == ser::Value::Kind::UInt) return int64_t(v->u);
-    if (v->kind == ser::Value::Kind::Bool) return v->b ? 1 : 0;
-    if (v->kind == ser::Value::Kind::Float) return int64_t(v->f);
-    return def;
-}
-
-uint64_t val_u64(const ser::Value* v, uint64_t def = 0) {
-    if (!v) return def;
-    if (v->kind == ser::Value::Kind::UInt) return v->u;
-    if (v->kind == ser::Value::Kind::Int) return uint64_t(v->i);
-    if (v->kind == ser::Value::Kind::Bool) return v->b ? 1u : 0u;
-    return def;
-}
-
-bool val_bool(const ser::Value* v, bool def = false) {
-    if (!v) return def;
-    if (v->kind == ser::Value::Kind::Bool) return v->b;
-    if (v->kind == ser::Value::Kind::Int) return v->i != 0;
-    if (v->kind == ser::Value::Kind::UInt) return v->u != 0;
-    return def;
-}
-
-ser::unity::PPtr val_pptr(const ser::Value* v, const ser::TypeTree& tree) {
-    ser::unity::PPtr p;
-    if (!v) return p;
-    p.file_id = int32_t(val_i64(v->field(tree, "m_FileID"), 0));
-    p.path_id = val_i64(v->field(tree, "m_PathID"), 0);
-    return p;
-}
-
 }  // namespace
-
-void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v, const ser::TypeTree& tree) {
-    r->enabled = val_bool(v.field(tree, "m_Enabled"), true);
-    r->shadow_casting_mode = int32_t(val_i64(v.field(tree, "m_CastShadows"), 1));
-    r->receive_shadows = val_bool(v.field(tree, "m_ReceiveShadows"), true);
-    r->rendering_layer_mask = uint32_t(val_u64(v.field(tree, "m_RenderingLayerMask"), 1));
-    r->renderer_priority = int32_t(val_i64(v.field(tree, "m_RendererPriority"), 0));
-    r->sorting_layer_id = int32_t(val_i64(v.field(tree, "m_SortingLayerID"), 0));
-    r->sorting_order = int32_t(val_i64(v.field(tree, "m_SortingOrder"), 0));
-    r->mask_interaction = int32_t(val_i64(v.field(tree, "m_MaskInteraction"), 0));
-
-    if (const ser::Value* mats = v.field(tree, "m_Materials")) {
-        if (mats->kind == ser::Value::Kind::Array) {
-            for (const ser::Value& item : mats->items) {
-                ser::unity::PPtr mp = val_pptr(&item, tree);
-                r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
-            }
-        }
-    }
-    // The GameObject attaches its components in m_Component order (assets/scene.cpp): loading it is enough.
-    // Setting game_object here would make GameObject::add_component skip the renderer.
-    ser::unity::PPtr gop = val_pptr(v.field(tree, "m_GameObject"), tree);
-    if (!gop.null()) assets::load(h.file, gop);
-}
 
 // --- Sprite ---------------------------------------------------------------------------------
 

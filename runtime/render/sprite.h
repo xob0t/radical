@@ -10,7 +10,6 @@
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "gfx/device.h"
-#include "serialize/value.h"
 
 namespace radical::render {
 
@@ -255,12 +254,6 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst);
 
 // Default sprite material (Sprites/Default).
 Material* default_sprite_material();
-
-// The fields every serialized Renderer has (enabled, materials, sorting layer and order, mask interaction, ...), from
-// a walked object; and their copy for Instantiate. For renderers loaded outside this file (ParticleSystemRenderer).
-void load_renderer_fields(Renderer* r, serialize::ObjectHandle h, const serialize::Value& v,
-                          const serialize::TypeTree& tree);
-void copy_renderer_fields(const Renderer* src, Renderer* dst);
 
 // Renders all active SpriteRenderers, MeshRenderers, and ScreenSpaceCamera/WorldSpace Canvases
 // visible to `cam` in Unity sorting order (sorting layer -> sorting order -> render queue -> depth).
