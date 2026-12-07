@@ -97,6 +97,13 @@ endif()
 target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
+if(RADICAL_VITA_LTO)
+  # Keep game_main.cpp (--wrap=abort) out of LTO. CMake already passes CMAKE_CXX_FLAGS_<CONFIG>
+  # to the link command, so engine LTO uses the build type's exact flags without mixing in
+  # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags.
+  target_compile_options(radical_vita_game PRIVATE -fno-lto)
+  target_link_options(radical_vita_game PRIVATE -flto=auto)
+endif()
 target_link_libraries(radical_vita_game PRIVATE
   radical_runtime
   -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group

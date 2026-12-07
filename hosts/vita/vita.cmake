@@ -50,6 +50,12 @@ target_link_options(radical_vita PRIVATE
   -Wl,--defsym,__sce_headroom=0x10000
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita.map
 )
+if(RADICAL_VITA_LTO)
+  # Keep main.cpp (--wrap=sceKernelCreateThread) out of LTO. CMake already passes
+  # CMAKE_CXX_FLAGS_<CONFIG> to the link command (so Debug stays Debug and Release stays -O3).
+  target_compile_options(radical_vita PRIVATE -fno-lto)
+  target_link_options(radical_vita PRIVATE -flto=auto)
+endif()
 
 # Safe, like the game VPK (game.cmake): a safe eboot loads ur0:data/libshacccg.suprx and reads ux0:radical-data.
 vita_create_self(eboot.bin radical_vita)

@@ -1335,14 +1335,19 @@ class VitaBuild(unittest.TestCase):
         self.assertRegex(r.stdout, r"GC_DIR=.*/runtime/dn2cpp/gc\n")
 
     def test_settings_explicit(self):
-        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False})
+        self.assertEqual(vita.settings(),
+                         {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False, "lto": True})
         self.assertEqual(vita.settings(160, "-Os", 0),
-                         {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False})
+                         {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False, "lto": True})
         self.assertEqual(vita.settings(None, None, 7)["gc_time_slice_ms"], 7)
         self.assertTrue(vita.settings(test_controls=True)["test_controls"])
+        self.assertFalse(vita.settings(lto=False)["lto"])
         for bad in (1, "yes", None):
             with self.subTest(test_controls=bad), self.assertRaises(vita.Failed):
                 vita.settings(test_controls=bad)
+        for bad in (1, "off", "ON"):
+            with self.subTest(lto=bad), self.assertRaises(vita.Failed):
+                vita.settings(lto=bad)
         for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
                               (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101),
                               (None, None, "3"), (None, None, True)):
@@ -1378,6 +1383,17 @@ class VitaBuild(unittest.TestCase):
             self.assertNotIn("UNITY_IL2CPP", docker)
             # Test controls: OFF unless asked for, and always given, so a cached ON can't carry over.
             self.assertIn("-DRADICAL_VITA_TEST_CONTROLS=OFF", docker)
+            # Engine-only LTO: ON by default, always passed explicitly, and controllable via lto=False.
+            self.assertIn("-DRADICAL_VITA_LTO=ON", docker)
+            commands.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", lto=False)
+            docker_nolto = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_VITA_LTO=OFF", docker_nolto)
+            self.assertNotIn("-DRADICAL_VITA_LTO=ON", docker_nolto)
+            commands.clear()
+            with self.assertRaisesRegex(vita.Failed, "--no-lto"):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_VITA_LTO=OFF"])
             commands.clear()
             with self.assertRaises(vita.Failed):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", test_controls=True)
@@ -1402,6 +1418,21 @@ class VitaBuild(unittest.TestCase):
             self.assertNotIn("docker rm -f radical-game-build-demo00001-dn2cpp ", docker)
             with self.assertRaisesRegex(vita.Failed, "-DNAME=value only"):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DX=1;id"])
+
+    def test_parse_effective_lto_and_build_py_flag(self):
+        """parse_effective_lto reads CMake's effective RADICAL_VITA_LTO marker and build.py exposes --vita-no-lto."""
+        bid = "bid123"
+        out = f"line1\nRADICAL_BUILD_LTO {bid} OFF\nRADICAL_BUILD_LTO other ON\nline2\n"
+        _, visible, _, _ = vita.parse_build_output(out, bid)
+        self.assertEqual(visible, ["line1", "RADICAL_BUILD_LTO other ON", "line2"])
+        self.assertFalse(vita.parse_effective_lto(out, bid, default=True))
+        self.assertTrue(vita.parse_effective_lto(f"RADICAL_BUILD_LTO {bid} ON\n", bid, default=False))
+        self.assertTrue(vita.parse_effective_lto("no marker\n", bid, default=True))
+
+        args_default = build.parser().parse_args(["--arch", "armv7", "vpk"])
+        self.assertFalse(args_default.vita_no_lto)
+        args_nolto = build.parser().parse_args(["--arch", "armv7", "--vita-no-lto", "vpk"])
+        self.assertTrue(args_nolto.vita_no_lto)
 
     def test_stale_fail_logs_cleared_and_no_misleading_hint(self):
         """vpk-failed/ is cleared at the start of each attempt, out/ stays intact on failure, and the error never
