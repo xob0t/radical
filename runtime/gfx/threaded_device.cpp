@@ -187,6 +187,7 @@ ThreadedDevice::ThreadedDevice(Device* inner) : inner_(inner) {
     max_texture_side_ = inner_->max_texture_side();
     hdr_targets_ = inner_->hdr_targets();
     gpu_profiling_ = inner_->gpu_profiling();
+    gpu_timings_are_cpu_submit_ = inner_->gpu_timings_are_cpu_submit();
     counters_snap_ = counters();
     bufs_[0].frame_id = rec_frame_id_;
     thread_running_ = thread_.start("radical_render", [this] { worker_loop(); });

@@ -225,6 +225,8 @@ struct Source {
     float volume = 1, pitch = 1, pan = 0;
     bool mute = false, loop = false, ignore_listener_pause = false;
     int priority = 128;
+    int bus_id = 0;            // 0 = direct to master; 1..Mixer::kMaxBuses-1 = routed bus
+    float bus_input_scale = 1; // unclamped non-negative scale applied before entering bus
     // Where the next Play starts, in clip frames (AudioSource.time/timeSamples while stopped).
     int64_t start_frame = 0;
     // State.
@@ -282,6 +284,26 @@ public:
     void set_listener_pause(bool paused);
     float listener_volume() const { return listener_volume_; }
     bool listener_paused() const { return listener_paused_; }
+
+    // Generic audio bus routing & dynamics (0 = direct to master; valid bus IDs: 1..kMaxBuses-1).
+    static constexpr int kMaxBuses = 64;
+    static constexpr int kMaxBusEffects = 4;
+    struct BusEffect {
+        enum class Kind : uint8_t { Compressor, Limiter } kind = Kind::Compressor;
+        float threshold_db = 0.0f;  // Compressor: [-60, 0] dB
+        float ratio = 1.0f;         // Compressor: [1, 50]
+        float attack_ms = 20.0f;    // Compressor: [0.01, 500] ms
+        float release_ms = 100.0f;  // Compressor: [10, 5000] ms; Limiter: [1, 1000] ms
+        float makeup_db = 0.0f;     // Compressor: [-30, 30] dB; Limiter: maximizer gain [0, 12] dB
+        float ceiling_db = 0.0f;    // Limiter: [-12, 0] dB
+        bool linked = true;         // stereo-linked detection
+        bool use_sidechain = false; // Compressor: detect from sidechain_bus (or silence if <= 0)
+        int sidechain_bus = 0;      // Compressor: 1..kMaxBuses-1 when use_sidechain is true
+    };
+    void set_bus(int bus_id, int parent_bus_id, float gain, float post_gain);
+    void clear_bus_effects(int bus_id, bool reset_state = true);
+    void add_bus_effect(int bus_id, const BusEffect& fx);
+    void set_source_bus(Source& s, int bus_id, float input_scale = 1.0f);
 
     // DSP clock, in output frames and seconds.
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
@@ -391,6 +413,8 @@ public:
 
 private:
     struct Voice;
+    struct BusEffectState;
+    struct Bus;
     struct Command;
     struct CommandBatch;
     void push(Command&& c);
@@ -398,6 +422,9 @@ private:
     std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop);
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
+    void process_buses(float* out, int n);
+    void rebuild_bus_order();
+    void ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf);
     void finish_voice(Voice& v);
     void retire_to_dead(Voice* v);
     float effective_audibility(const Voice& v) const;
@@ -425,6 +452,7 @@ private:
     std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
     float listener_volume_ = 1;
     bool listener_paused_ = false;
+    bool bus_allocated_[kMaxBuses] = {};
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
     std::mutex queue_mutex_;
     CommandBatch* pending_ = nullptr;        // guarded by queue_mutex_
@@ -450,6 +478,13 @@ private:
     CommandBatch* done_tail_ = nullptr;
     std::vector<float> block_buf_;
     int block_used_ = 0;  // frames of block_buf_ already handed out
+    std::unique_ptr<Bus[]> buses_;  // kMaxBuses slots, allocated once in Mixer()
+    int bus_order_[kMaxBuses] = {};
+    int bus_order_count_ = 0;
+    int configured_bus_count_ = 0;
+    bool bus_order_dirty_ = false;
+    bool bus_has_audio_[kMaxBuses] = {};
+    std::atomic<uint64_t> bus_cycle_mask_{0};
     float master_ = 1, master_target_ = 1;
     float limiter_attenuation_ = 0.0f;
     float limiter_release_coeff_ = 0.0f;

@@ -48,7 +48,7 @@ SHADER_SOURCE_FILES = (
     "runtime/render/program_source.cpp",
     "runtime/render/shader.h",
     "runtime/render/shader.cpp",
-    "hosts/pc/main.cpp",
+    "hosts/common/host_common.cpp",
 )
 
 

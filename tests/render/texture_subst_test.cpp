@@ -251,8 +251,7 @@ int main() {
     // A CPU write ends a pending lazy load, so the asset's data can't overwrite it later.
     {
         auto* t = new Texture2D();
-        t->source = serialize::ObjectHandle{reinterpret_cast<serialize::SerializedFile*>(&w),
-                                            reinterpret_cast<const serialize::ObjectInfo*>(&h)};
+        t->source = serialize::ObjectRef{reinterpret_cast<serialize::SerializedFile*>(&w), 1};
         t->set_loaded_image(1, 1, {1, 2, 3, 4});
         expect(t->source_loaded, "LoadImage ends a pending load of the asset");
         t->source_loaded = false;

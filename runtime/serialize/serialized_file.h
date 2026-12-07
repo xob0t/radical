@@ -104,6 +104,14 @@ public:
     const std::vector<ScriptRef>& scripts() const { return scripts_; }
     const std::vector<External>& externals() const { return externals_; }
 
+    // Drops the parsed object table (objects_, sorted_indices_, overflow side tables) to reclaim
+    // asset_index memory after a scene file finishes loading. File handle, types, scripts, and
+    // externals stay intact so read_range() remains valid; ensure_object_table() reloads the table
+    // from disk if the scene is loaded again.
+    void release_object_table();
+    bool ensure_object_table(std::string* error = nullptr);
+    bool object_table_released() const { return objects_released_; }
+
     const ObjectInfo* find(int64_t path_id) const;
     uint64_t object_offset(const ObjectInfo& obj) const;
     uint32_t object_size(const ObjectInfo& obj) const;
@@ -135,6 +143,7 @@ public:
 private:
     SerializedFile() = default;
     bool parse(SchemaSet* schemas, std::string* error);
+    bool parse_objects(ByteReader& r, std::string* error);
     bool parse_type(ByteReader& r, bool is_ref, SerializedType& t);
 
     std::unique_ptr<IFile> file_;
@@ -167,6 +176,9 @@ private:
     std::vector<ScriptRef> scripts_;
     std::vector<External> externals_;
     bool objects_sorted_ = true;
+    bool objects_released_ = false;
+    size_t object_table_offset_ = 0;
+    size_t object_table_bytes_ = 0;
     std::vector<uint32_t> sorted_indices_;  // populated only when objects_ is not strictly sorted by path_id
 
     const Schema* schema_ = nullptr;

@@ -347,6 +347,7 @@ public:
         d->pixels = s->pixels;
     }
     bool grabs() const override { return true; }
+    bool gpu_timings_are_cpu_submit() const override { return true; }
     bool copy_backbuffer(Texture* dst) override {
         auto* d = static_cast<FakeTexture*>(dst);
         if (!d || !d->alive_magic) {
@@ -587,6 +588,8 @@ int main() {
         inject_buffer_update_failures(0);
         expect(dev.update_buffer(b.get(), ok_data, 16), "update_buffer succeeds after injected failure");
         expect(!dev.write_buffer(b.get(), b->size, ok_data, 16), "write_buffer rejects out-of-range offset");
+        expect(dev.write_buffer(b.get(), 0, ok_data, 16), "write_buffer succeeds at offset 0 on Dynamic buffer");
+        expect(dev.gpu_timings_are_cpu_submit(), "gpu_timings_are_cpu_submit forwards inner backend flag");
     }
 
     // 7. Clean shutdown and post-shutdown resource destruction.

@@ -9,11 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/job_system.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "particles/particles.h"
 #include "player/player.h"
 #include "render/material.h"
@@ -1878,6 +1880,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     };
 
     // Kept between calls (no allocation per camera once grown); a nested call gets its own.
+    static profile::Counter* const c_cull_sort = profile::counter("render: cull_and_sort");
+    std::optional<profile::Scope> sc_cull;
+    if (profile::enabled()) sc_cull.emplace(c_cull_sort);
     static std::vector<Drawable> shared_list;
     static std::vector<Matrix4> shared_worlds;
     static TransformMatrixCache shared_tcache;
@@ -2260,6 +2265,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     } else {
         std::sort(list.begin(), list.end(), drawable_less);
     }
+    sc_cull.reset();
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
@@ -2276,82 +2282,95 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 }
             }
     if (masked) {
+        static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
+        profile::Scope sc_masks(c_masks);
         draw_sprite_masks(cam, tcache);
         if (!g_mask_ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
     }
+    static profile::Counter* const c_kind[8] = {
+        profile::counter("render: scene_sprites"),  profile::counter("render: scene_meshes"),
+        profile::counter("render: scene_canvases"), profile::counter("render: scene_particles"),
+        profile::counter("render: scene_tilemaps"), profile::counter("render: scene_shapes"),
+        profile::counter("render: scene_lines"),    profile::counter("render: scene_trails"),
+    };
     static std::vector<uint32_t> run_tiles;
     static std::vector<Vector3> batch_pos;
     static std::vector<Vector2> batch_uv;
     static std::vector<Color> batch_col;
     static std::vector<uint16_t> batch_idx;
-    for (size_t i = 0; i < list.size(); i++) {
-        const Drawable& d = list[i];
-        switch (d.kind) {
-            case Drawable::SpriteR: {
-                auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
-                if (i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
-                    const SpriteBatchKey k0 = sprite_batch_key(sr0, worlds[d.world_idx]);
-                    if (k0.ok) {
-                        const SpriteBatchKey k1 = sprite_batch_key(
-                            static_cast<SpriteRenderer*>(list[i + 1].obj), worlds[list[i + 1].world_idx]);
-                        if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex && k1.alpha_tex == k0.alpha_tex &&
-                            material_allows_cpu_transform_batching(k0.mat, true)) {
-                            batch_pos.clear();
-                            batch_uv.clear();
-                            batch_col.clear();
-                            batch_idx.clear();
-                            size_t end = i;
-                            while (end < list.size() && list[end].kind == Drawable::SpriteR) {
-                                auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
-                                if (end > i) {
-                                    const SpriteBatchKey kn = sprite_batch_key(sr, worlds[list[end].world_idx]);
-                                    if (!kn.ok || kn.mat != k0.mat || kn.main_tex != k0.main_tex ||
-                                        kn.alpha_tex != k0.alpha_tex)
+    for (size_t i = 0; i < list.size(); ) {
+        const Drawable::Kind kind = list[i].kind;
+        profile::Scope sc_kind(c_kind[int(kind)]);
+        while (i < list.size() && list[i].kind == kind) {
+            const Drawable& d = list[i];
+            switch (d.kind) {
+                case Drawable::SpriteR: {
+                    auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
+                    if (i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
+                        const SpriteBatchKey k0 = sprite_batch_key(sr0, worlds[d.world_idx]);
+                        if (k0.ok) {
+                            const SpriteBatchKey k1 = sprite_batch_key(
+                                static_cast<SpriteRenderer*>(list[i + 1].obj), worlds[list[i + 1].world_idx]);
+                            if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex && k1.alpha_tex == k0.alpha_tex &&
+                                material_allows_cpu_transform_batching(k0.mat, true)) {
+                                batch_pos.clear();
+                                batch_uv.clear();
+                                batch_col.clear();
+                                batch_idx.clear();
+                                size_t end = i;
+                                while (end < list.size() && list[end].kind == Drawable::SpriteR) {
+                                    auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
+                                    if (end > i) {
+                                        const SpriteBatchKey kn = sprite_batch_key(sr, worlds[list[end].world_idx]);
+                                        if (!kn.ok || kn.mat != k0.mat || kn.main_tex != k0.main_tex ||
+                                            kn.alpha_tex != k0.alpha_tex)
+                                            break;
+                                    }
+                                    if (!append_sprite_to_batch(sr, worlds[list[end].world_idx], batch_pos, batch_uv,
+                                                                batch_col, batch_idx))
                                         break;
+                                    ++end;
                                 }
-                                if (!append_sprite_to_batch(sr, worlds[list[end].world_idx], batch_pos, batch_uv,
-                                                            batch_col, batch_idx))
+                                if (end > i) {
+                                    submit_sprite_batch(k0, batch_pos, batch_uv, batch_col, batch_idx);
+                                    i = end - 1;
                                     break;
-                                ++end;
-                            }
-                            if (end > i) {
-                                submit_sprite_batch(k0, batch_pos, batch_uv, batch_col, batch_idx);
-                                i = end - 1;
-                                break;
+                                }
                             }
                         }
                     }
-                }
-                draw_sprite_renderer(sr0, worlds[d.world_idx]);
-                break;
-            }
-            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), worlds[d.world_idx]); break;
-            case Drawable::ShapeR:
-                draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), worlds[d.world_idx]);
-                break;
-            case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
-            case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
-            case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
-            case Drawable::ParticleR: {
-                auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
-                with_mask_test(pr, [&] { particles::draw_renderer(pr); });
-                break;
-            }
-            case Drawable::TilemapR: {
-                auto* r = static_cast<TilemapRenderer*>(d.obj);
-                if (d.sub == Tilemap::kNone) {
-                    with_mask_test(r, [&] { draw_tilemap(cam, r, nullptr, 0); });
+                    draw_sprite_renderer(sr0, worlds[d.world_idx]);
                     break;
                 }
-                // Individual mode: the tiles of one renderer that sort next to each other draw together.
-                run_tiles.clear();
-                run_tiles.push_back(d.sub);
-                while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
-                       list[i + 1].sub != Tilemap::kNone)
-                    run_tiles.push_back(list[++i].sub);
-                with_mask_test(r, [&] { draw_tilemap(cam, r, run_tiles.data(), run_tiles.size()); });
-                break;
+                case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), worlds[d.world_idx]); break;
+                case Drawable::ShapeR:
+                    draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), worlds[d.world_idx]);
+                    break;
+                case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
+                case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
+                case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
+                case Drawable::ParticleR: {
+                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
+                    with_mask_test(pr, [&] { particles::draw_renderer(pr); });
+                    break;
+                }
+                case Drawable::TilemapR: {
+                    auto* r = static_cast<TilemapRenderer*>(d.obj);
+                    if (d.sub == Tilemap::kNone) {
+                        with_mask_test(r, [&] { draw_tilemap(cam, r, nullptr, 0); });
+                        break;
+                    }
+                    // Individual mode: the tiles of one renderer that sort next to each other draw together.
+                    run_tiles.clear();
+                    run_tiles.push_back(d.sub);
+                    while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
+                           list[i + 1].sub != Tilemap::kNone)
+                        run_tiles.push_back(list[++i].sub);
+                    with_mask_test(r, [&] { draw_tilemap(cam, r, run_tiles.data(), run_tiles.size()); });
+                    break;
+                }
             }
+            i++;
         }
     }
     g_mask_ranges.clear();

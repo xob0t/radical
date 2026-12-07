@@ -33,6 +33,8 @@ Component* clone_audio_source(const Component* src_c) {
         dst->source.loop = src->source.loop;
         dst->source.ignore_listener_pause = src->source.ignore_listener_pause;
         dst->source.priority = src->source.priority;
+        dst->source.bus_id = src->source.bus_id;
+        dst->source.bus_input_scale = src->source.bus_input_scale;
         dst->source.start_frame = src->source.start_frame;
         dst->clip = src->clip;
         dst->clip_resolved = (src->clip == nullptr);
@@ -413,6 +415,66 @@ RADICAL_ICALL("Radical.Audio::ReleaseFsb5Clip(UnityEngine.AudioClip)", void, rad
 RADICAL_ICALL("Radical.Audio::ClearFsb5BankCache()", void, radical_audio_clear_fsb5_bank_cache, ()) {
     audio::MainCall timed;
     audio::clear_fsb5_bank_cache();
+}
+
+// Generic audio bus routing & dynamics icalls (busId 1..kMaxBuses-1; 0 = direct to master).
+RADICAL_ICALL("Radical.Audio::SetBus(System.Int32,System.Int32,System.Single,System.Single)", void,
+              radical_audio_set_bus, (int32_t bus_id, int32_t parent_bus_id, float gain, float post_gain)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_bus(bus_id, parent_bus_id, gain, post_gain);
+}
+
+RADICAL_ICALL("Radical.Audio::ClearBusEffects(System.Int32,System.Boolean)", void, radical_audio_clear_bus_effects,
+              (int32_t bus_id, bool reset_state)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->clear_bus_effects(bus_id, reset_state);
+}
+
+RADICAL_ICALL(
+    "Radical.Audio::AddBusCompressor(System.Int32,System.Single,System.Single,System.Single,System.Single,"
+    "System.Single,System.Boolean,System.Boolean,System.Int32)",
+    void, radical_audio_add_bus_compressor,
+    (int32_t bus_id, float threshold_db, float ratio, float attack_ms, float release_ms, float makeup_db, bool linked,
+     bool use_sidechain, int32_t sidechain_bus_id)) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    if (!m) return;
+    audio::Mixer::BusEffect fx;
+    fx.kind = audio::Mixer::BusEffect::Kind::Compressor;
+    fx.threshold_db = threshold_db;
+    fx.ratio = ratio;
+    fx.attack_ms = attack_ms;
+    fx.release_ms = release_ms;
+    fx.makeup_db = makeup_db;
+    fx.linked = linked;
+    fx.use_sidechain = use_sidechain;
+    fx.sidechain_bus = sidechain_bus_id;
+    m->add_bus_effect(bus_id, fx);
+}
+
+RADICAL_ICALL("Radical.Audio::AddBusLimiter(System.Int32,System.Single,System.Single,System.Single,System.Boolean)",
+              void, radical_audio_add_bus_limiter,
+              (int32_t bus_id, float release_ms, float ceiling_db, float maximizer_gain_db, bool linked)) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    if (!m) return;
+    audio::Mixer::BusEffect fx;
+    fx.kind = audio::Mixer::BusEffect::Kind::Limiter;
+    fx.release_ms = release_ms;
+    fx.ceiling_db = ceiling_db;
+    fx.makeup_db = maximizer_gain_db;
+    fx.linked = linked;
+    m->add_bus_effect(bus_id, fx);
+}
+
+RADICAL_ICALL("Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,System.Single)", void,
+              radical_audio_set_source_bus, (Il2CppObject* source_obj, int32_t bus_id, float input_scale)) {
+    audio::MainCall timed;
+    if (!source_obj) return;
+    auto* s = source_of(managed::cached_ptr(source_obj));
+    if (s) {
+        if (audio::Mixer* m = audio::mixer()) m->set_source_bus(s->source, bus_id, input_scale);
+    }
 }
 
 }  // namespace radical

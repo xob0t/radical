@@ -108,7 +108,7 @@ void mathf() {
     expect(near(um::linear_to_gamma(um::gamma_to_linear(0.7f)), 0.7f), "gamma round trip");
 }
 
-void random() {
+void random_tests() {
     um::RandomState a = um::random_seeded(42), b = um::random_seeded(42);
     bool same = true;
     for (int i = 0; i < 100; i++) same = same && um::random_next(a) == um::random_next(b);
@@ -220,6 +220,6 @@ int main() {
     inverse_and_look();
     interpolation();
     mathf();
-    random();
+    random_tests();
     return radical::test::summary("unity_math");
 }
