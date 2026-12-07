@@ -1024,6 +1024,98 @@ void test_prime_heap_reserve() {
     ClipAudio::set_c_heap_probe(nullptr);
 }
 
+// Non-streaming CreateFsb5Clip() uses ClipAudio::deferred_sound(CompressedInMemory):
+// real-time Mixer loads the subsound payload on loader_ (zero main-thread reads), while
+// frame-driven Mixer reads synchronously on play() so output stays deterministic.
+void test_deferred_in_memory_sound() {
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 256;
+    SoundSpec spec;
+    spec.rate_index = 9;  // 48000 Hz
+    spec.ch_index = 0;    // mono
+    spec.samples = 2048;
+    spec.payload.resize(size_t(spec.samples) * 2);
+    for (int i = 0; i < spec.samples; i++) {
+        const int16_t v = 16384;  // +0.5
+        std::memcpy(&spec.payload[size_t(i) * 2], &v, 2);
+    }
+    const std::vector<uint8_t> bank_bytes = build_fsb5(Codec::PCM16, {spec});
+    Fsb5Bank parsed;
+    Fsb5Location loc;
+    std::string err;
+    auto whole = std::make_shared<MemoryBytes>(bank_bytes);
+    check(parse_fsb5_bank(*whole, parsed, &err, &loc) && parsed.sounds.size() == 1,
+          "deferred in-memory: parsed synthetic FSB5 bank");
+    const Fsb5Sound& s = parsed.sounds[0];
+    const auto payload = std::make_shared<std::vector<uint8_t>>(
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset),
+        bank_bytes.begin() + ptrdiff_t(loc.offset + s.data_offset + s.data_size));
+
+    // 1. Real-time mixer: Pending at construction, loaded asynchronously by loader_ and opened on MemWorker.
+    {
+        std::atomic<int> opens{0};
+        auto clip = ClipAudio::deferred_sound(
+            "sfx#0", s, LoadType::CompressedInMemory,
+            [payload, &opens](std::string*, double*) -> std::shared_ptr<Bytes> {
+                opens.fetch_add(1, std::memory_order_relaxed);
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        check(clip->state() == ClipAudio::State::Pending && opens.load() == 0,
+              "deferred in-memory (realtime): Pending with zero reads at creation");
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        m.load_clip(clip);
+
+        Source src;
+        m.set_clip(src, clip);
+        m.play(src);
+
+        std::vector<float> out(kBlock * 2, 0.0f);
+        bool heard = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!heard && std::chrono::steady_clock::now() < deadline) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            for (int i = 0; i < kBlock; i++) {
+                if (out[size_t(i) * 2] > 0.4f) {
+                    heard = true;
+                    break;
+                }
+            }
+            if (!heard) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(heard && clip->ready() && opens.load() == 1,
+              "deferred in-memory (realtime): loader reads once and mixer outputs audio");
+    }
+
+    // 2. Frame-driven mixer: synchronous read on play(), audible on frame 0.
+    {
+        auto clip = ClipAudio::deferred_sound(
+            "sfx#0-fd", s, LoadType::CompressedInMemory,
+            [payload](std::string*, double*) -> std::shared_ptr<Bytes> {
+                return std::make_shared<MemoryBytes>(*payload);
+            });
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source src;
+        m.set_clip(src, clip);
+        m.play(src);
+        std::vector<float> out(kBlock * 2, 0.0f);
+        m.render(out.data(), kBlock);
+        m.collect();
+        check(clip->ready() && out[0] > 0.4f && out[1] > 0.4f,
+              "deferred in-memory (frame-driven): synchronous read renders on frame 0");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1032,6 +1124,7 @@ int main() {
     test_bank_path_sandboxing();
     test_mixer_pitch_and_scheduled_end();
     test_prime_heap_reserve();
+    test_deferred_in_memory_sound();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

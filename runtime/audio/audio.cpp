@@ -99,6 +99,29 @@ struct CachedFsb5Bank {
     Fsb5Bank bank;
 };
 
+struct Fsb5BankPathKey {
+    std::string raw_path;
+    std::string streaming_dir;
+    std::string data_dir;
+    bool operator==(const Fsb5BankPathKey& o) const {
+        return raw_path == o.raw_path && streaming_dir == o.streaming_dir && data_dir == o.data_dir;
+    }
+};
+
+struct Fsb5BankPathKeyHash {
+    size_t operator()(const Fsb5BankPathKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.raw_path);
+        h ^= std::hash<std::string>{}(k.streaming_dir) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.data_dir) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedFsb5BankPath {
+    std::string canonical_path;
+    std::shared_ptr<const CachedFsb5Bank> bank;
+};
+
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
 std::unordered_set<AudioSourceComponent*> g_sources;  // live AudioSourceComponents; main thread
@@ -106,6 +129,7 @@ uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
 std::unordered_map<std::string, std::shared_ptr<const CachedFsb5Bank>> g_fsb5_banks;  // under g_fsb5_banks_mutex
+std::unordered_map<Fsb5BankPathKey, CachedFsb5BankPath, Fsb5BankPathKeyHash> g_fsb5_bank_paths;  // under g_fsb5_banks_mutex
 std::mutex g_fsb5_banks_mutex;
 std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lines
 std::mutex g_trace_mutex;
@@ -128,6 +152,12 @@ bool priming() {
         return !(v && *v == '0');
     }();
     return on;
+}
+
+// RADICAL_AUDIO_ASYNC_FSB5=0 restores synchronous main-thread reads for non-streaming CreateFsb5Clip() (comparisons).
+bool async_fsb5_enabled() {
+    const char* v = std::getenv("RADICAL_AUDIO_ASYNC_FSB5");
+    return !(v && *v == '0');
 }
 
 FrameFigures g_frame;  // since the last take_frame; main thread
@@ -388,6 +418,16 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
                                                             const std::string& streaming_dir,
                                                             const std::string& data_dir, std::string& matched_path,
                                                             std::string* error) {
+    const Fsb5BankPathKey path_key{raw_path, streaming_dir, data_dir};
+    if (async_fsb5_enabled()) {
+        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        auto pit = g_fsb5_bank_paths.find(path_key);
+        if (pit != g_fsb5_bank_paths.end()) {
+            matched_path = pit->second.canonical_path;
+            return pit->second.bank;
+        }
+    }
+
     // Resolve and verify containment on the opened OS handle in strict precedence order
     // (StreamingAssets before data_dir) so an earlier absolute-path hit in data_dir can never
     // shadow a StreamingAssets bank and symlinks/junctions outside the roots are always blocked.
@@ -398,7 +438,10 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     {
         std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
         auto it = g_fsb5_banks.find(opened.cache_key);
-        if (it != g_fsb5_banks.end()) return it->second;
+        if (it != g_fsb5_banks.end()) {
+            g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
+            return it->second;
+        }
     }
 
     auto cached = std::make_shared<CachedFsb5Bank>();
@@ -408,6 +451,7 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
 
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
     auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
+    g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
     return it->second;
 }
 
@@ -627,8 +671,15 @@ void clip_gone(AudioClip* clip) {
     g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    if (auto it = g_clips.find(clip); it != g_clips.end()) {
+        if (!g_background_loads.empty() && it->second) {
+            g_background_loads.erase(
+                std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
+                g_background_loads.end());
+        }
+        g_clips.erase(it);
+    }
     g_owned_fsb5_clips.erase(clip);
-    g_clips.erase(clip);
 }
 
 AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream) {
@@ -666,10 +717,21 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
         return nullptr;
     }
 
+    constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
+    if (!stream && payload_size > kMaxInMemorySoundBytes) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): non-streaming subsound exceeds in-memory size limit", matched.c_str(),
+              subsound_index);
+        return nullptr;
+    }
+
     const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
     const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
+    // In real-time runs, read non-streaming subsounds on the mixer's loader thread (ClipAudio::deferred_sound)
+    // instead of blocking the main thread on disk I/O at first play. Frame-driven runs (WAV capture, tests)
+    // keep synchronous reads so output stays deterministic.
+    const bool deferred = stream || (async_fsb5_enabled() && !(g.mixer && g.frame_driven) && !(g.tried && !g.mixer));
     std::shared_ptr<const ClipAudio> audio;
-    if (stream) {
+    if (deferred) {
         std::shared_ptr<SharedFile> file = bank->file;
         audio = ClipAudio::deferred_sound(
             clip_name, s, load_type,
@@ -710,10 +772,14 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
                                                                                       : 0;
     clip->compression_format = s.codec == Codec::Vorbis ? 1 : 0;
     clip->preload_audio_data = false;
-    clip->load_in_background = false;
+    clip->load_in_background = deferred && !stream;
     clip->set_samples(s.samples);
     g_owned_fsb5_clips.insert(clip);
-    g_clips[clip] = std::move(audio);
+    g_clips[clip] = audio;
+    if (deferred && !stream) {
+        if (g.mixer) g.mixer->load_clip(audio);
+        else if (!g.tried) g_background_loads.push_back(std::move(audio));
+    }
     return clip;
 }
 
@@ -726,6 +792,7 @@ void release_fsb5_clip(AudioClip* clip) {
 void clear_fsb5_bank_cache() {
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
     g_fsb5_banks.clear();
+    g_fsb5_bank_paths.clear();
 }
 
 void end_frame(double dt) {

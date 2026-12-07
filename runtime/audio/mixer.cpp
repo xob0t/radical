@@ -661,7 +661,7 @@ void Mixer::take_worker(int& reads, int& opens, double& seconds) {
 
 void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip) {
     if (!clip || clip->state() != ClipAudio::State::Pending) return;
-    if (config_.frame_driven) {
+    if (config_.frame_driven || !loader_running_) {
         clip->read();
         return;
     }

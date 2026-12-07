@@ -10,6 +10,7 @@
 //                                         realtime otherwise)
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
+//   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
 //   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
 //                                always logged)
 //
