@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -289,10 +290,21 @@ class RadicalBackendRooting(unittest.TestCase):
 
     _staged_dn2cpp = None
 
+    @staticmethod
+    def _rmtree(path):
+        def _clear_ro(func, p, _exc):
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_ro)
+        else:
+            shutil.rmtree(path, onerror=_clear_ro)
+
     @classmethod
     def tearDownClass(cls):
         if cls._staged_dn2cpp is not None:
-            shutil.rmtree(cls._staged_dn2cpp, ignore_errors=True)
+            cls._rmtree(cls._staged_dn2cpp)
             cls._staged_dn2cpp = None
         super().tearDownClass()
 
@@ -300,7 +312,9 @@ class RadicalBackendRooting(unittest.TestCase):
         a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
         p = build.Paths(a, None)
         dn2cpp_root = p.dn2cpp
-        if dn2cpp_root and os.environ.get("RADICAL_DN2CPP_UNPINNED") != "1":
+        if not dn2cpp_root or not p.dotnet:
+            return dn2cpp_root, p.dotnet, p.dn2cpp_project, p.dn2cpp_cli
+        if os.environ.get("RADICAL_DN2CPP_UNPINNED") != "1":
             try:
                 vita.dn2cpp_source(dn2cpp_root, allow_unpinned=False)
             except vita.Failed:
@@ -308,6 +322,14 @@ class RadicalBackendRooting(unittest.TestCase):
                 # Stage a clean temporary checkout at DN2CPP_BASE + DN2CPP_PATCH so the tests always
                 # exercise the current branch's patch without mutating the shared checkout.
                 if self.__class__._staged_dn2cpp is None:
+                    has_base = subprocess.run(
+                        ["git", "-C", str(dn2cpp_root), "cat-file", "-e", f"{vita.DN2CPP_BASE}^{{commit}}"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if has_base.returncode != 0:
+                        self.skipTest(
+                            f"local dn2cpp checkout ({dn2cpp_root}) does not contain pinned base {vita.DN2CPP_BASE}"
+                        )
                     tmp = Path(tempfile.mkdtemp(prefix="radical-dn2cpp-test-"))
                     try:
                         subprocess.run(
@@ -323,7 +345,7 @@ class RadicalBackendRooting(unittest.TestCase):
                             check=True, capture_output=True, text=True, timeout=60,
                         )
                     except (OSError, subprocess.CalledProcessError):
-                        shutil.rmtree(tmp, ignore_errors=True)
+                        self._rmtree(tmp)
                         raise
                     self.__class__._staged_dn2cpp = tmp
                 dn2cpp_root = self.__class__._staged_dn2cpp
