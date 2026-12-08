@@ -98,6 +98,8 @@ public:
     // The Transform's pose at the last sync, or as the last step wrote it.
     Pose synced;
     bool has_synced = false;
+    uint64_t synced_transform_version = 0;
+    uint32_t synced_pose_seq = 0;
     // MovePosition / MoveRotation, applied by the next step.
     bool move_position = false, move_rotation = false;
     Vector2 move_target{0, 0};
@@ -167,8 +169,25 @@ public:
     size_t registry_index = SIZE_MAX;
     int32_t step_idx = -1;  // transient index into world.cpp's per-step flat collider cache
     ColliderErrorState error_state = ColliderErrorState::None;
+    uint64_t synced_transform_version = 0;
+    uint32_t synced_host_pose_seq = 0;
+    uint32_t build_seq = 0;
+    struct TriggerCache {
+        b2Body* host = nullptr;
+        float px = 0, py = 0, s = 0, c = 1;
+        uint32_t build_seq = 0;
+        uint32_t epoch = 0;
+        uint32_t include_layers = 0;
+        uint32_t exclude_layers = 0;
+        int32_t priority = 0;
+        uint8_t layer = 0;
+        bool own_body = false;
+        bool moving = false;
+        bool is_trigger = false;
+        bool valid = false;
+    } trigger_cache;
 
-    void changed() { shape_version++; }
+    void changed();
 };
 
 class PlatformEffector2D final : public Behaviour {
@@ -367,6 +386,8 @@ Component* clone_component(const Component* src);
 
 // TEST-ONLY: drops the world and every setting (tests/physics2d/physics2d_test.cpp).
 void reset_for_test();
+// TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
+void set_substep_cache_enabled_for_test(bool enabled);
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();
 // Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).

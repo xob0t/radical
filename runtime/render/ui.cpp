@@ -2483,6 +2483,15 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
     const float w = pr.width / sf;
     const float h = pr.height / sf;
 
+    const Vector2 prev_anchor_min = rt->anchor_min;
+    const Vector2 prev_anchor_max = rt->anchor_max;
+    const Vector2 prev_pivot = rt->pivot;
+    const Vector2 prev_size_delta = rt->size_delta;
+    const Vector3 prev_local_pos = rt->local_position;
+    const Vector2 prev_anchored_pos = rt->anchored_position;
+    const Quaternion prev_local_rot = rt->local_rotation;
+    const Vector3 prev_local_scale = rt->local_scale;
+
     rt->anchor_min = {0.0f, 0.0f};
     rt->anchor_max = {0.0f, 0.0f};
     rt->pivot = {0.5f, 0.5f};
@@ -2525,6 +2534,19 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
             rt->local_scale = {ps.x != 0.0f ? sf / ps.x : sf, ps.y != 0.0f ? sf / ps.y : sf,
                                ps.z != 0.0f ? sf / ps.z : sf};
         }
+    }
+
+    if (rt->anchor_min.x != prev_anchor_min.x || rt->anchor_min.y != prev_anchor_min.y ||
+        rt->anchor_max.x != prev_anchor_max.x || rt->anchor_max.y != prev_anchor_max.y ||
+        rt->pivot.x != prev_pivot.x || rt->pivot.y != prev_pivot.y ||
+        rt->size_delta.x != prev_size_delta.x || rt->size_delta.y != prev_size_delta.y ||
+        rt->local_position.x != prev_local_pos.x || rt->local_position.y != prev_local_pos.y ||
+        rt->local_position.z != prev_local_pos.z || rt->anchored_position.x != prev_anchored_pos.x ||
+        rt->anchored_position.y != prev_anchored_pos.y || rt->local_rotation.x != prev_local_rot.x ||
+        rt->local_rotation.y != prev_local_rot.y || rt->local_rotation.z != prev_local_rot.z ||
+        rt->local_rotation.w != prev_local_rot.w || rt->local_scale.x != prev_local_scale.x ||
+        rt->local_scale.y != prev_local_scale.y || rt->local_scale.z != prev_local_scale.z) {
+        rt->mark_transform_changed();
     }
 
     const bool changed = (std::fabs(w - last_driven_w) > 1e-3f || std::fabs(h - last_driven_h) > 1e-3f);

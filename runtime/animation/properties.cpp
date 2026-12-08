@@ -103,17 +103,28 @@ const bool g_registered = [] {
     PROP(225, "m_BlocksRaycasts", CG(c)->blocks_raycasts ? 1.0f : 0.0f, CG(c)->blocks_raycasts = v > 0.5f);
     PROP(225, "m_IgnoreParentGroups", CG(c)->ignore_parent_groups ? 1.0f : 0.0f, CG(c)->ignore_parent_groups = v > 0.5f);
     // RectTransform (224).
-    PROP(224, "m_AnchoredPosition.x", RT(c)->anchored_position.x, RT(c)->anchored_position.x = v);
-    PROP(224, "m_AnchoredPosition.y", RT(c)->anchored_position.y, RT(c)->anchored_position.y = v);
-    PROP(224, "m_SizeDelta.x", RT(c)->size_delta.x, RESIZE(c, RT(c)->size_delta.x = v));
-    PROP(224, "m_SizeDelta.y", RT(c)->size_delta.y, RESIZE(c, RT(c)->size_delta.y = v));
-    PROP(224, "m_AnchorMin.x", RT(c)->anchor_min.x, RESIZE(c, RT(c)->anchor_min.x = v));
-    PROP(224, "m_AnchorMin.y", RT(c)->anchor_min.y, RESIZE(c, RT(c)->anchor_min.y = v));
-    PROP(224, "m_AnchorMax.x", RT(c)->anchor_max.x, RESIZE(c, RT(c)->anchor_max.x = v));
-    PROP(224, "m_AnchorMax.y", RT(c)->anchor_max.y, RESIZE(c, RT(c)->anchor_max.y = v));
-    PROP(224, "m_Pivot.x", RT(c)->pivot.x, RT(c)->pivot.x = v);
-    PROP(224, "m_Pivot.y", RT(c)->pivot.y, RT(c)->pivot.y = v);
-    PROP(224, "m_LocalPosition.z", RT(c)->local_position.z, RT(c)->local_position.z = v);
+    PROP(224, "m_AnchoredPosition.x", RT(c)->anchored_position.x,
+         if (RT(c)->anchored_position.x != v) { RT(c)->anchored_position.x = v; RT(c)->mark_transform_changed(); });
+    PROP(224, "m_AnchoredPosition.y", RT(c)->anchored_position.y,
+         if (RT(c)->anchored_position.y != v) { RT(c)->anchored_position.y = v; RT(c)->mark_transform_changed(); });
+    PROP(224, "m_SizeDelta.x", RT(c)->size_delta.x,
+         RESIZE(c, if (RT(c)->size_delta.x != v) { RT(c)->size_delta.x = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_SizeDelta.y", RT(c)->size_delta.y,
+         RESIZE(c, if (RT(c)->size_delta.y != v) { RT(c)->size_delta.y = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_AnchorMin.x", RT(c)->anchor_min.x,
+         RESIZE(c, if (RT(c)->anchor_min.x != v) { RT(c)->anchor_min.x = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_AnchorMin.y", RT(c)->anchor_min.y,
+         RESIZE(c, if (RT(c)->anchor_min.y != v) { RT(c)->anchor_min.y = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_AnchorMax.x", RT(c)->anchor_max.x,
+         RESIZE(c, if (RT(c)->anchor_max.x != v) { RT(c)->anchor_max.x = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_AnchorMax.y", RT(c)->anchor_max.y,
+         RESIZE(c, if (RT(c)->anchor_max.y != v) { RT(c)->anchor_max.y = v; RT(c)->mark_transform_changed(); }));
+    PROP(224, "m_Pivot.x", RT(c)->pivot.x,
+         if (RT(c)->pivot.x != v) { RT(c)->pivot.x = v; RT(c)->mark_transform_changed(); });
+    PROP(224, "m_Pivot.y", RT(c)->pivot.y,
+         if (RT(c)->pivot.y != v) { RT(c)->pivot.y = v; RT(c)->mark_transform_changed(); });
+    PROP(224, "m_LocalPosition.z", RT(c)->local_position.z,
+         if (RT(c)->local_position.z != v) { RT(c)->local_position.z = v; RT(c)->mark_transform_changed(); });
     // LineRenderer (120) and TrailRenderer (96): their LineParameters (m_Parameters) and the trail's own fields.
     // Witch's meteorite clip animates the trail's width; Faye's 0_Attack4 its emitting.
 #define LR(c) static_cast<render::LineRenderer*>(c)

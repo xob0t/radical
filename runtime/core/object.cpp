@@ -1183,11 +1183,15 @@ void Transform::unlink_transform() {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
+        mark_transform_changed();
     }
     std::vector<Transform*> detached;
     detached.swap(children);
     for (Transform* child : detached) {
-        if (child && child->parent == this) child->parent = nullptr;
+        if (child && child->parent == this) {
+            child->parent = nullptr;
+            child->mark_transform_changed();
+        }
     }
     if (game_object) game_object->refresh_active_in_hierarchy(false);
     for (Transform* child : detached) {
@@ -1441,11 +1445,10 @@ Quaternion Transform::rotation() const {
 }
 
 void Transform::set_rotation(const Quaternion& world_rot) {
-    if (!parent) {
-        local_rotation = world_rot;
-        return;
-    }
-    local_rotation = quat_inverse(parent->rotation()) * world_rot;
+    const Quaternion q = parent ? (quat_inverse(parent->rotation()) * world_rot) : world_rot;
+    if (local_rotation.x == q.x && local_rotation.y == q.y && local_rotation.z == q.z && local_rotation.w == q.w) return;
+    local_rotation = q;
+    mark_transform_changed();
 }
 
 Vector3 Transform::lossy_scale() const {
@@ -1513,6 +1516,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         const Vector3 lz = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_z) : world_z);
         local_scale = {lx.x, ly.y, lz.z};
     }
+    mark_transform_changed();
     if (game_object) game_object->refresh_active_in_hierarchy(false);
 }
 
@@ -1549,9 +1553,22 @@ Vector3 RectTransform::effective_local_position() const {
 }
 
 void RectTransform::set_local_position(const Vector3& lp) {
-    local_position = lp;
     Vector2 ap = anchor_pivot_in_parent();
-    anchored_position = {lp.x - ap.x, lp.y - ap.y};
+    const Vector2 new_ap{lp.x - ap.x, lp.y - ap.y};
+    if (local_position.x == lp.x && local_position.y == lp.y && local_position.z == lp.z &&
+        anchored_position.x == new_ap.x && anchored_position.y == new_ap.y)
+        return;
+    local_position = lp;
+    anchored_position = new_ap;
+    mark_transform_changed();
+}
+
+static std::atomic<uint64_t> g_transform_change_gen{1};
+
+uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_acquire); }
+
+uint64_t bump_transform_change_generation() noexcept {
+    return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};

@@ -48,7 +48,7 @@ int count(EventKind k, int32_t a, int32_t b) {
 
 GameObject* make_go(const char* name, Vector3 pos, int32_t layer = 0) {
     GameObject* go = player::create_game_object(name);
-    go->transform()->local_position = pos;
+    go->transform()->set_local_position(pos);
     go->layer = layer;
     go->scene_handle = 1;
     return go;
@@ -334,7 +334,7 @@ int main() {
         Rigidbody2D* rb = add_body(parent, 1);
         GameObject* child = make_go("child", {0, 0, 0});
         child->transform()->set_parent(parent->transform(), false);
-        child->transform()->local_position = {2, 0, 0};
+        child->transform()->set_local_position({2, 0, 0});
         Collider2D* cc = add_box(child, {1, 1});
         steps(1);
         expect(rigidbody_of(cc) == rb, "the child's collider is attached to the parent's body");
@@ -850,6 +850,7 @@ int main() {
         GameObject* child = make_go("child", {0, 0, 0});
         child->transform()->set_parent(parent->transform(), false);
         parent->transform()->local_scale.y = -1.0f;
+        parent->transform()->mark_transform_changed();
         const Transform* t = child->transform();
         const auto original_x = t->transform_vector({1, 0, 0});
         const auto actual = world_affine(t);
@@ -1013,6 +1014,158 @@ int main() {
         destroy(bowtie_go);
         destroy(degen_go);
         destroy(thin_go);
+    }
+
+    // 19. Sub-step pose_sync + incremental trigger_pairs cache matches the uncached full scan event-for-event across
+    //     stationary multi-step bursts, moving solids vs clean triggers, static solids entering clean moving triggers,
+    //     parent transform moves/scales, shape rebuilds, simulated toggle, disable/re-enable, layer changes,
+    //     IgnoreCollision, and asymmetric layer matrices.
+    {
+        struct StepRecord {
+            int step;
+            EventKind kind;
+            int32_t a, b;
+        };
+        auto run_scenario = [&](bool cache_enabled) -> std::vector<StepRecord> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            // Asymmetric matrix row: layer 1 blocks layer 2, layer 2 allows layer 1.
+            settings().layer_collision[1] &= ~(1u << 2);
+            layer_matrix_changed();
+
+            // Clean stationary trigger (small id) overlapping a moving kinematic trigger (larger id) later.
+            GameObject* t_clean_go = make_go("t_clean", {0.0f, 0.0f, 0.0f}, 1);
+            Collider2D* t_clean = add_box(t_clean_go, {2.0f, 2.0f}, true);
+            Rigidbody2D* t_clean_rb = add_body(t_clean_go, 1);  // kinematic so static solids can overlap it
+            (void)t_clean_rb;
+
+            // Static trigger that stays stationary throughout.
+            GameObject* t_static_go = make_go("t_static", {5.0f, 0.0f, 0.0f}, 0);
+            Collider2D* t_static = add_box(t_static_go, {2.0f, 2.0f}, true);
+
+            // Dynamic/kinematic trigger that moves across t_clean and t_static.
+            GameObject* t_mover_go = make_go("t_mover", {-4.0f, 0.0f, 0.0f}, 2);
+            Collider2D* t_mover = add_box(t_mover_go, {1.5f, 1.5f}, true);
+            Rigidbody2D* t_mover_rb = add_body(t_mover_go, 1);
+
+            // Static solid (own_body) moved via Transform into clean moving trigger t_clean (Case 2b).
+            GameObject* s_own_go = make_go("s_own", {0.0f, 5.0f, 0.0f}, 0);
+            Collider2D* s_own = add_box(s_own_go, {1.0f, 1.0f}, false);
+
+            // Parent + child solid under a kinematic Rigidbody2D, testing parent transform & scale invalidation.
+            GameObject* p_go = make_go("p_go", {5.0f, 4.0f, 0.0f}, 0);
+            Rigidbody2D* p_rb = add_body(p_go, 1);
+            GameObject* ch_go = make_go("ch_go", {0.0f, 0.0f, 0.0f}, 0);
+            ch_go->transform()->set_parent(p_go->transform(), false);
+            Collider2D* ch_col = add_box(ch_go, {1.0f, 1.0f}, false);
+
+            // Fix deterministic IDs so both runs have identical pair ordering (t_clean < t_mover for asymmetric test).
+            set_instance_id(t_clean, 2000001);
+            set_instance_id(t_static, 2000002);
+            set_instance_id(t_mover, 2000003);
+            set_instance_id(s_own, 2000004);
+            set_instance_id(ch_col, 2000005);
+
+            std::vector<StepRecord> log;
+            auto do_step = [&](int s) {
+                g_seen.clear();
+                fixed_update(0.02f);
+                for (const Event& e : g_seen) log.push_back({s, e.kind, e.collider_a, e.collider_b});
+            };
+
+            // 1. Initial settle + 4 stationary hit-stop substeps (nothing moves: O(1) pose_sync + zero-query triggers).
+            do_step(1);
+            do_step(2);
+            do_step(3);
+            do_step(4);
+            do_step(5);
+
+            // 2. Move t_mover (id > t_clean) onto t_clean -> asymmetric trigger-trigger overlap.
+            t_mover_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+            do_step(6);
+            // Stationary substeps while overlapping -> clean carry-forward TriggerStay.
+            do_step(7);
+            do_step(8);
+
+            // 3. Static own-body solid moves via Transform into clean kinematic trigger t_clean (Case 2b).
+            s_own_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+            do_step(9);
+            do_step(10);
+
+            // 4. Parent moves child solid into clean static trigger t_static, then scales parent to grow child.
+            p_go->transform()->set_position({5.0f, 0.0f, 0.0f});
+            do_step(11);
+            p_go->transform()->local_scale = {2.0f, 2.0f, 1.0f};
+            p_go->transform()->mark_transform_changed();
+            do_step(12);
+
+            // 5. Toggle Rigidbody2D.simulated false -> true while overlapping.
+            p_rb->simulated = false;
+            body_changed(p_rb);
+            do_step(13);
+            p_rb->simulated = true;
+            body_changed(p_rb);
+            do_step(14);
+
+            // 6. Toggle IgnoreCollision true -> false between s_own and t_clean.
+            set_ignore_collision(s_own, t_clean, true);
+            do_step(15);
+            set_ignore_collision(s_own, t_clean, false);
+            do_step(16);
+
+            // 7. Resize collider shape out of overlap and back in.
+            t_static->size = {0.05f, 0.05f};
+            collider_changed(t_static);
+            p_go->transform()->set_position({5.0f, 2.5f, 0.0f});
+            do_step(17);
+            t_static->size = {6.0f, 6.0f};
+            collider_changed(t_static);
+            do_step(18);
+
+            // 8. Flip is_trigger false -> true on t_mover while overlapping t_clean.
+            t_mover->is_trigger = false;
+            collider_changed(t_mover);
+            do_step(19);
+            t_mover->is_trigger = true;
+            collider_changed(t_mover);
+            do_step(20);
+
+            // 9. Disable/re-enable collider + change layer so layer matrix blocks it.
+            ch_col->enabled = false;
+            behaviour_enabled_changed(ch_col);
+            do_step(21);
+            ch_col->enabled = true;
+            behaviour_enabled_changed(ch_col);
+            do_step(22);
+            s_own_go->layer = 2;
+            bump_layer_generation();
+            do_step(23);
+
+            // 10. Move t_mover away using velocity and step 5 times.
+            set_body_velocity(t_mover_rb, {150.0f, 0.0f});
+            for (int s = 24; s <= 28; s++) do_step(s);
+
+            destroy(ch_go);
+            destroy(p_go);
+            destroy(s_own_go);
+            destroy(t_mover_go);
+            destroy(t_static_go);
+            destroy(t_clean_go);
+            return log;
+        };
+
+        const std::vector<StepRecord> ref = run_scenario(false);
+        const std::vector<StepRecord> opt = run_scenario(true);
+        bool identical = ref.size() == opt.size();
+        for (size_t i = 0; identical && i < ref.size(); i++) {
+            if (ref[i].step != opt[i].step || ref[i].kind != opt[i].kind || ref[i].a != opt[i].a ||
+                ref[i].b != opt[i].b) {
+                identical = false;
+            }
+        }
+        expect(!ref.empty() && identical,
+               "substep pose_sync + incremental trigger_pairs cache matches full scan event-for-event");
     }
 
     if (g_failures) {

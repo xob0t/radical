@@ -334,6 +334,10 @@ protected:
     void unlink_component();
 };
 
+// Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
+uint64_t transform_change_generation() noexcept;
+uint64_t bump_transform_change_generation() noexcept;
+
 class Transform : public Component {
 public:
     Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
@@ -344,11 +348,21 @@ public:
     Vector3 local_scale{1, 1, 1};
     Transform* parent = nullptr;
     std::vector<Transform*> children;
+    // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents.
+    uint64_t transform_version = bump_transform_change_generation();
+    mutable uint64_t cached_world_version = 0;
+    mutable uint64_t cached_world_epoch = 0;
+
+    void mark_transform_changed() noexcept { transform_version = bump_transform_change_generation(); }
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
     void set_position(const Vector3& world_pos);
     virtual Vector3 effective_local_position() const { return local_position; }
-    virtual void set_local_position(const Vector3& lp) { local_position = lp; }
+    virtual void set_local_position(const Vector3& lp) {
+        if (local_position.x == lp.x && local_position.y == lp.y && local_position.z == lp.z) return;
+        local_position = lp;
+        mark_transform_changed();
+    }
     Quaternion rotation() const;
     void set_rotation(const Quaternion& world_rot);
     Vector3 lossy_scale() const;
