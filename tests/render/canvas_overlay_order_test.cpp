@@ -82,6 +82,28 @@ int main() {
                order[2] == bg.canvas && order[3] == front.canvas,
            "explicit sortingOrder dominates enable order");
 
+    // 5. Retiring an active overlay removes it cleanly from the active canvas table, and
+    //    inactive world-space canvases stay out of canvases_for_camera until activated.
+    retire_object(back.canvas);
+    flush_graveyard();
+    order = render::sorted_overlay_canvases();
+    expect(order.size() == 3 && order[0] == cutscene3.canvas && order[1] == bg.canvas && order[2] == front.canvas,
+           "retiring an overlay removes it from sorted_overlay_canvases");
+
+    auto* cam_go = new GameObject();
+    cam_go->add_component(new Transform());
+    auto* cam = new Camera();
+    cam_go->add_component(cam);
+    Overlay world_cv = make_overlay(false, 0);
+    world_cv.canvas->render_mode = 2;
+    expect(render::canvases_for_camera(cam).empty(), "inactive world canvas is excluded from canvases_for_camera");
+    world_cv.go->set_active_self(true);
+    std::vector<render::Canvas*> cam_canvases = render::canvases_for_camera(cam);
+    expect(cam_canvases.size() == 1 && cam_canvases[0] == world_cv.canvas,
+           "activated world canvas appears in canvases_for_camera");
+    player::set_behaviour_enabled(world_cv.canvas, false);
+    expect(render::canvases_for_camera(cam).empty(), "disabled world canvas leaves canvases_for_camera");
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

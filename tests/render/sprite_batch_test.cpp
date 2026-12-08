@@ -1106,21 +1106,21 @@ int main() {
                 GameObject* clone_pr = nullptr;
                 const Vector3 inst_pos{5.0f, 6.0f, 0.0f};
                 const Quaternion inst_rot{0.0f, 0.0f, 0.0f, 1.0f};
-                const uint64_t gen0 = ui_structure_generation();
+                const uint64_t gen0 = canvas->structure_gen;
                 check_invalidates("player::instantiate(pos, rot, parent) under canvas invalidates canvas cache", [&] {
                     clone_pr = dynamic_cast<GameObject*>(
                         player::instantiate(prefab_go, holder_rt, false, &inst_pos, &inst_rot));
                 });
-                expect(clone_pr != nullptr && ui_structure_generation() > gen0,
-                       "instantiate(pos, rot, parent) under observed UI parent bumps ui_structure_generation");
+                expect(clone_pr != nullptr && canvas->structure_gen > gen0,
+                       "instantiate(pos, rot, parent) under observed UI parent bumps owning canvas structure_gen");
 
                 GameObject* clone_plain = nullptr;
-                const uint64_t gen1 = ui_structure_generation();
+                const uint64_t gen1 = canvas->structure_gen;
                 check_invalidates("player::instantiate(parent) under canvas invalidates canvas cache", [&] {
                     clone_plain = dynamic_cast<GameObject*>(player::instantiate(prefab_go, holder_rt, false));
                 });
-                expect(clone_plain != nullptr && ui_structure_generation() > gen1,
-                       "instantiate(parent) under observed UI parent bumps ui_structure_generation");
+                expect(clone_plain != nullptr && canvas->structure_gen > gen1,
+                       "instantiate(parent) under observed UI parent bumps owning canvas structure_gen");
 
                 retire_object(clone_pr);
                 retire_object(clone_plain);
@@ -1416,12 +1416,13 @@ int main() {
                           "build_incomplete failures did not trigger miss_streak cooldown (promotes immediately)");
 
                 // 3rd-miss edge case: 2 real invalidations (miss_streak = 2), then a 3rd invalidation whose
-                // transient upload fails must NOT enter cooldown.
-                b1_rt->anchored_position.x += 1.0f;
+                // transient upload fails must NOT enter cooldown. Mutate root size_delta (not leaf b1_rt,
+                // which now updates MergedBatch in place without invalidating the canvas).
+                c_rt->size_delta.x += 1.0f;
                 draw_canvas_tree(canvas, true, ~0u);  // miss 1 -> miss_streak = 1, valid = true
-                b1_rt->anchored_position.x += 1.0f;
+                c_rt->size_delta.x += 1.0f;
                 draw_canvas_tree(canvas, true, ~0u);  // miss 2 -> miss_streak = 2, valid = true
-                b1_rt->anchored_position.x += 1.0f;
+                c_rt->size_delta.x += 1.0f;
                 dev.fail_write_buffer_at = 1;
                 const int dc_fail3 = dev.draw_calls;
                 draw_canvas_tree(canvas, true, ~0u);  // 3rd miss with upload failure -> must NOT enter cooldown
@@ -1685,6 +1686,197 @@ int main() {
                 retire_object(b2_go);
                 retire_object(b1_go);
                 retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 11a. In-place MergedBatch member updates (mesh_version, color, leaf RectTransform) do NOT
+            // invalidate sibling SingleSubmesh spans or trigger miss_streak cooldown, and re-promote once calm.
+            {
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [b1_go, b1_rt, b1_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [b2_go, b2_rt, b2_cr] = add_cr(c_rt, mat1, tri_mesh);
+                auto [s1_go, s1_rt, s1_cr] = add_cr(c_rt, mat2, tri_mesh);
+                (void)b2_rt;
+                (void)s1_rt;
+
+                // Frame 1 builds, Frame 2 promotes both the MergedBatch (b1+b2) and SingleSubmesh (s1).
+                draw_canvas_tree(canvas, true, ~0u);
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "11a: MergedBatch + sibling SingleSubmesh promote 2 VB spans");
+
+                // Mutate b1 for 5 consecutive frames (mesh, color, leaf transform): s1 stays promoted
+                // (spans stays >= cv0 + 1), canvas never enters cooldown, and only the MergedBatch uploads.
+                for (int f = 0; f < 5; ++f) {
+                    if (f % 3 == 0) {
+                        b1_cr->set_mesh(tri_mesh);
+                    } else if (f % 3 == 1) {
+                        b1_cr->color = {1.0f, 0.5f, 0.25f * float(f), 1.0f};
+                    } else {
+                        b1_rt->anchored_position.x += 2.0f;
+                    }
+                    const int w_before = dev.write_buffer_calls;
+                    const int dc_before = dev.draw_calls;
+                    draw_canvas_tree(canvas, true, ~0u);
+                    expect_eq(dev.draw_calls, dc_before + 2, "11a: in-place MergedBatch update still draws both");
+                    expect_eq(dev.write_buffer_calls, w_before + 2,
+                              "11a: only dirty MergedBatch uploads VB+IB (sibling SingleSubmesh untouched)");
+                    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
+                              "11a: sibling SingleSubmesh VB span stays promoted while MergedBatch animates");
+                }
+
+                // Once calm: next frame re-promotes the MergedBatch span, frame after replays with 0 writes.
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "11a: calm MergedBatch re-promotes immediately without cooldown");
+                const int w_calm = dev.write_buffer_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.write_buffer_calls, w_calm, "11a: re-promoted canvas replays with 0 buffer writes");
+
+                retire_object(s1_cr);
+                retire_object(b2_cr);
+                retire_object(b1_cr);
+                retire_object(canvas);
+                retire_object(s1_go);
+                retire_object(b2_go);
+                retire_object(b1_go);
+                retire_object(c_go);
+                flush_graveyard();
+            }
+
+            // 11b. Per-root-canvas structure generation isolates SetActive/component edits to the owning canvas.
+            {
+                auto [a_go, a_rt, canvas_a] = make_canvas();
+                auto [a1_go, a1_rt, a1_cr] = add_cr(a_rt, mat1, tri_mesh);
+                auto [a2_go, a2_rt, a2_cr] = add_cr(a_rt, mat1, tri_mesh);
+                (void)a1_rt;
+                (void)a2_rt;
+
+                auto [b_go, b_rt, canvas_b] = make_canvas();
+                auto [b1_go, b1_rt, b1_cr] = add_cr(b_rt, mat1, tri_mesh);
+                auto [b2_go, b2_rt, b2_cr] = add_cr(b_rt, mat1, tri_mesh);
+                (void)b1_rt;
+                (void)b2_rt;
+
+                draw_canvas_tree(canvas_a, true, ~0u);
+                draw_canvas_tree(canvas_a, true, ~0u);
+                draw_canvas_tree(canvas_b, true, ~0u);
+                draw_canvas_tree(canvas_b, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
+                          "11b: both independent canvases promote 1 VB span each");
+
+                // Toggle SetActive on a child of canvas A: only A invalidates; B replays with 0 writes!
+                a2_go->set_active_self(false);
+                const int w_b = dev.write_buffer_calls;
+                draw_canvas_tree(canvas_b, true, ~0u);
+                expect_eq(dev.write_buffer_calls, w_b,
+                          "11b: SetActive inside canvas A does not invalidate unrelated canvas B");
+                const int w_a = dev.write_buffer_calls;
+                draw_canvas_tree(canvas_a, true, ~0u);
+                expect(dev.write_buffer_calls > w_a, "11b: SetActive inside canvas A invalidates canvas A");
+
+                retire_object(b2_cr);
+                retire_object(b1_cr);
+                retire_object(canvas_b);
+                retire_object(b2_go);
+                retire_object(b1_go);
+                retire_object(b_go);
+                retire_object(a2_cr);
+                retire_object(a1_cr);
+                retire_object(canvas_a);
+                retire_object(a2_go);
+                retire_object(a1_go);
+                retire_object(a_go);
+                flush_graveyard();
+            }
+
+            // 11c. CachedDrawBinding updates _Time and _WorldSpaceCameraPos incrementally without stale values.
+            {
+                auto* dyn_shader = new Shader();
+                dyn_shader->data = std::make_shared<ShaderData>();
+                SubShader dsub;
+                ShaderPass dpass;
+                dpass.type = 0;
+                ProgramVariant dvs;
+                dvs.materialized = true;
+                dvs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                {
+                    CBLayout cb0;
+                    cb0.name = "UnityPerDraw";
+                    cb0.slot = 0;
+                    cb0.size = 96;
+                    CBParam o2w;
+                    o2w.prop = property_id("unity_ObjectToWorld");
+                    o2w.name = "unity_ObjectToWorld";
+                    o2w.offset = 0;
+                    o2w.type = 0;
+                    o2w.rows = 4;
+                    o2w.columns = 4;
+                    o2w.matrix = true;
+                    cb0.params.push_back(std::move(o2w));
+
+                    CBParam tm;
+                    tm.prop = property_id("_Time");
+                    tm.name = "_Time";
+                    tm.offset = 64;
+                    tm.type = 0;
+                    tm.rows = 4;
+                    tm.columns = 1;
+                    cb0.params.push_back(std::move(tm));
+
+                    CBParam cp;
+                    cp.prop = property_id("_WorldSpaceCameraPos");
+                    cp.name = "_WorldSpaceCameraPos";
+                    cp.offset = 80;
+                    cp.type = 0;
+                    cp.rows = 4;
+                    cp.columns = 1;
+                    cb0.params.push_back(std::move(cp));
+
+                    dvs.cbs.push_back(std::move(cb0));
+                }
+                ProgramVariant dps;
+                dps.materialized = true;
+                dps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                dpass.vs.variants.push_back(std::move(dvs));
+                dpass.ps.variants.push_back(std::move(dps));
+                dsub.passes.push_back(std::move(dpass));
+                dyn_shader->data->subshaders.push_back(std::move(dsub));
+
+                auto* dmat = new Material();
+                dmat->shader = dyn_shader;
+                auto [c_go, c_rt, canvas] = make_canvas();
+                auto [s_go, s_rt, s_cr] = add_cr(c_rt, dmat, tri_mesh);
+                (void)s_rt;
+
+                const double saved_time = player::state.time;
+                const double saved_load_time = player::state.level_load_time;
+                player::state.level_load_time = 0.0;
+                player::state.time = 2.0;
+
+                draw_canvas_tree(canvas, true, ~0u);  // build
+                draw_canvas_tree(canvas, true, ~0u);  // promote + build CachedDrawBinding
+                expect(dev.last_vs_cb0.size() >= 96, "11c: VS CB0 captured 96 bytes");
+                float t_y = 0.0f, cam_w = 0.0f;
+                std::memcpy(&t_y, dev.last_vs_cb0.data() + 68, 4);
+                std::memcpy(&cam_w, dev.last_vs_cb0.data() + 92, 4);
+                expect_near(t_y, 2.0f, 1e-4f, "11c: initial _Time.y == 2.0");
+                expect_near(cam_w, 1.0f, 1e-4f, "11c: overlay _WorldSpaceCameraPos.w == 1.0");
+
+                player::state.time = 5.5;
+                draw_canvas_tree(canvas, true, ~0u);  // cached replay updates _Time incrementally
+                std::memcpy(&t_y, dev.last_vs_cb0.data() + 68, 4);
+                expect_near(t_y, 5.5f, 1e-4f, "11c: cached replay updates _Time.y to 5.5");
+
+                player::state.time = saved_time;
+                player::state.level_load_time = saved_load_time;
+
+                retire_object(s_cr);
+                retire_object(canvas);
+                retire_object(s_go);
+                retire_object(c_go);
+                retire_object(dmat);
+                retire_object(dyn_shader);
                 flush_graveyard();
             }
 

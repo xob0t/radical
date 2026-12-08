@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 
 #include "assets/assets.h"
@@ -205,6 +206,86 @@ bool live_active_canvas(Canvas* c) {
            player::active_in_hierarchy(c->game_object);
 }
 
+// Active-Canvas index maintained by GameObject/Component activity and Behaviour.enabled hooks
+// (modeled on animator.cpp's ActiveAnimatorTable). Keeps prepare_canvases(), sorted_overlay_canvases(),
+// and canvases_for_camera() O(active canvases) instead of scanning hundreds of inactive scene/pooled canvases.
+struct ActiveCanvasTable {
+    std::mutex mutex;
+    std::vector<Canvas*> entries;
+    std::shared_ptr<const std::vector<Canvas*>> sorted_cache = std::make_shared<std::vector<Canvas*>>();
+    uint64_t version = 0;
+    uint64_t sorted_version = 0;
+
+    void remove_locked(Canvas* c) {
+        if (!c || c->active_slot < 0) return;
+        const size_t idx = size_t(c->active_slot);
+        if (idx < entries.size() && entries[idx] == c) {
+            Canvas* last = entries.back();
+            entries[idx] = last;
+            last->active_slot = int32_t(idx);
+            entries.pop_back();
+            version++;
+        }
+        c->active_slot = -1;
+    }
+
+    void sync_locked(Canvas* c, bool active) {
+        if (!c) return;
+        if (active) {
+            if (c->active_slot < 0) {
+                c->active_slot = int32_t(entries.size());
+                entries.push_back(c);
+                version++;
+            }
+        } else {
+            remove_locked(c);
+        }
+    }
+
+    void sync(Canvas* c, bool active) {
+        std::lock_guard<std::mutex> lock(mutex);
+        sync_locked(c, active);
+    }
+
+    void remove(Canvas* c) {
+        std::lock_guard<std::mutex> lock(mutex);
+        remove_locked(c);
+    }
+
+    std::shared_ptr<const std::vector<Canvas*>> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sorted_version != version) {
+            auto next = std::make_shared<std::vector<Canvas*>>(entries);
+            std::sort(next->begin(), next->end(),
+                      [](const Canvas* a, const Canvas* b) { return a->creation < b->creation; });
+            sorted_cache = std::move(next);
+            sorted_version = version;
+        }
+        return sorted_cache;
+    }
+};
+
+ActiveCanvasTable g_active_canvases;
+
+bool on_ui_structure_changed_for_go(const GameObject* go) {
+    if (!go) return false;
+    Canvas* root = nullptr;
+    const GameObject* cur = go;
+    while (cur && !cur->is_destroyed()) {
+        for (Component* c : cur->components) {
+            if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) {
+                root = static_cast<Canvas*>(c);
+                break;
+            }
+        }
+        Transform* t = cur->transform();
+        cur = (t && t->parent && !t->parent->is_destroyed()) ? t->parent->game_object : nullptr;
+    }
+    if (!root) return false;
+    root->structure_gen++;
+    return true;
+}
+
 void on_canvas_activity_changed(GameObject* go) {
     if (!go || !go->has_activity_observer(GameObject::kObserverCanvas)) return;
     for (Component* c : go->components) {
@@ -221,6 +302,10 @@ void ensure_canvas_hooks() {
     static const bool installed = []() {
         add_game_object_activity_hook(on_canvas_activity_changed);
         add_component_attach_hook(on_canvas_attached_or_unlinked);
+        set_ui_structure_hook(on_ui_structure_changed_for_go);
+        for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
+            if (o) sync_canvas_enable_order(static_cast<Canvas*>(o));
+        }
         return true;
     }();
     (void)installed;
@@ -420,6 +505,8 @@ struct CanvasDrawCache {
         size_t child_count = 0;
         int32_t leaf_parent_idx = -1;
         int32_t leaf_single_draw_idx = -1;
+        int32_t leaf_merged_draw_idx = -1;
+        int32_t leaf_merged_item_idx = -1;
     };
     struct WatchedRenderer {
         CanvasRenderer* cr = nullptr;
@@ -443,6 +530,8 @@ struct CanvasDrawCache {
         uint32_t sec_tex_count = 0;
         int32_t single_draw_idx = -1;
         bool single_vc_le_65535 = false;
+        int32_t merged_draw_idx = -1;
+        int32_t merged_item_idx = -1;
         std::vector<Material*> extra_mats;
         std::vector<Material*> pop_mats;
         std::vector<CanvasRenderer::SecondaryTexture> sec_textures;
@@ -454,8 +543,14 @@ struct CanvasDrawCache {
         uint64_t keywords_version = 0;
         size_t keywords_count = 0;
         bool check_main_tex = false;
+        uint64_t mat_props_ver = 0;
         Texture* main_tex = nullptr;
         int32_t main_tex_format = -1;
+    };
+    struct MergedItem {
+        const CanvasRenderer* cr = nullptr;
+        Matrix4 to_canvas = Matrix4::identity();
+        float eff_a = 1.0f;
     };
     struct CachedDraw {
         enum class Kind : uint8_t { SingleSubmesh, MergedBatch, RawTransient };
@@ -477,21 +572,23 @@ struct CanvasDrawCache {
         const CanvasRenderer* single_cr = nullptr;
         Matrix4 single_to_canvas = Matrix4::identity();
         float single_eff_a = 1.0f;
+        std::vector<MergedItem> merged_items;
+        bool merged_dirty = false;
+        uint32_t merged_stable_frames = 0;
         int32_t raw_vb_id = -1;
         int32_t mask_id = -1;
         bool is_mask_pop = false;
 
         CachedDrawBinding binding;
 
-        std::vector<uint8_t> cpu_verts;
-        std::vector<uint8_t> cpu_indices;
+        std::vector<uint8_t> cpu_indices;  // used only by RawTransient
         geometry::Span vb;
         geometry::Span ib;
         uint32_t vb_bytes = 0;
         uint32_t ib_bytes = 0;
         bool promote_tried = false;
 
-        void release_gpu() {
+        void release_vb_ib() {
             if (vb.valid()) {
                 geometry::release(gfx::BufferKind::Vertex, vb, vb_bytes);
                 vb = {};
@@ -503,12 +600,17 @@ struct CanvasDrawCache {
             vb_bytes = 0;
             ib_bytes = 0;
             promote_tried = false;
+        }
+
+        void release_gpu() {
+            release_vb_ib();
             binding.clear();
         }
     };
 
     const gfx::Device* dev = nullptr;
     uint64_t structure_gen = 0;
+    uint64_t root_structure_gen = 0;
     uint64_t global_kw_gen = 0;
     bool batching_on = true;
     bool is_overlay = false;
@@ -793,6 +895,7 @@ struct CanvasBatch {
     bool is_alpha8 = false;
     CanvasInterleavedLayout layout;
     PendingSingle pending;
+    std::vector<CanvasDrawCache::MergedItem> items;
     std::vector<uint8_t> verts;
     std::vector<uint16_t> indices;
     uint32_t vertex_count = 0;
@@ -803,6 +906,7 @@ struct CanvasBatch {
         main_tex = nullptr;
         alpha_tex = nullptr;
         pending.cr = nullptr;
+        items.clear();
         verts.clear();
         indices.clear();
         vertex_count = 0;
@@ -810,30 +914,31 @@ struct CanvasBatch {
     }
 };
 
-void append_cr_to_interleaved_batch(CanvasBatch& batch, const CanvasRenderer* cr, const Matrix4& to_canvas,
-                                    float eff_a, uint32_t base_v) {
+void append_cr_to_interleaved_buffers(const CanvasInterleavedLayout& layout, std::vector<uint8_t>& verts,
+                                      std::vector<uint16_t>& indices, const CanvasRenderer* cr,
+                                      const Matrix4& to_canvas, float eff_a, uint32_t base_v) {
     const CanvasRenderer::Data* d = cr->data();
     const CanvasMesh::Channel* pos_ch = d->mesh_data.find_channel(0);
     const int32_t vc = d->mesh_data.vertex_count;
     const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
     int ex_n = 0;
     for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
-        if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n >= batch.layout.extra_count) continue;
+        if (c.ch == 0 || c.ch == 3 || c.data.empty() || ex_n >= layout.extra_count) continue;
         const uint32_t stride = uint32_t(gfx::attrib_format_bytes(c.format) * size_t(c.dim));
         if (size_t(vc) * stride > c.data.size()) continue;
         ex_chs[ex_n++] = &c;
     }
-    const size_t voff = batch.verts.size();
-    batch.verts.resize(voff + size_t(vc) * batch.layout.vertex_stride);
-    pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, batch.layout, ex_chs,
-                            batch.verts.data() + voff);
+    const size_t voff = verts.size();
+    verts.resize(voff + size_t(vc) * layout.vertex_stride);
+    pack_canvas_interleaved(d->mesh_data, pos_ch, vc, to_canvas, cr->color, eff_a, layout, ex_chs,
+                            verts.data() + voff);
 
     const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
-    const size_t idx_off = batch.indices.size();
+    const size_t idx_off = indices.size();
     const size_t ic = sm.index_count;
-    batch.indices.resize(idx_off + ic);
+    indices.resize(idx_off + ic);
     const auto* isrc = reinterpret_cast<const uint16_t*>(sm.data.data());
-    uint16_t* idst = batch.indices.data() + idx_off;
+    uint16_t* idst = indices.data() + idx_off;
     if (base_v == 0) {
         std::memcpy(idst, isrc, ic * 2);
     } else {
@@ -842,12 +947,18 @@ void append_cr_to_interleaved_batch(CanvasBatch& batch, const CanvasRenderer* cr
     }
 }
 
+void append_cr_to_interleaved_batch(CanvasBatch& batch, const CanvasRenderer* cr, const Matrix4& to_canvas,
+                                    float eff_a, uint32_t base_v) {
+    append_cr_to_interleaved_buffers(batch.layout, batch.verts, batch.indices, cr, to_canvas, eff_a, base_v);
+}
+
 bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRenderer::Data* d,
                                        const Matrix4& to_canvas, const Matrix4& canvas_to_world, float eff_a,
                                        Material* mat, const PropertySheet* overrides,
                                        const std::vector<std::string>* extra_kw, const CanvasInterleavedLayout& lay,
                                        const CanvasMesh::Channel* pos_ch, const CanvasMesh::Channel* const* ex_chs,
-                                       CachedDrawBinding* binding = nullptr, bool* upload_failed = nullptr) {
+                                       CachedDrawBinding* binding = nullptr, bool* upload_failed = nullptr,
+                                       bool binding_prevalidated = false) {
     gfx::Device* dev = device();
     if (!dev) {
         if (upload_failed) *upload_failed = true;
@@ -955,7 +1066,9 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     call.first_index = ib_off / (sm.index32 ? 4u : 2u);
     call.index_count = sm.index_count;
     call.topology = gfx::Topology::Triangles;
-    if (binding) return submit_draw_call_cached(*binding, mat, overrides, extra_kw, canvas_to_world, false, call);
+    if (binding)
+        return submit_draw_call_cached(*binding, mat, overrides, extra_kw, canvas_to_world, false, call,
+                                       binding_prevalidated);
     return submit_draw_call(mat, overrides, extra_kw, canvas_to_world, false, call);
 }
 
@@ -965,6 +1078,7 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
         if (wm.mat == mat) {
             if (check_main_tex && !wm.check_main_tex) {
                 wm.check_main_tex = true;
+                wm.mat_props_ver = mat->props.version();
                 Texture* mt = nullptr;
                 if (const PropValue* pv = mat->props.find(ui_props().main_tex))
                     if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
@@ -982,6 +1096,7 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
     wm.keywords_count = mat->keywords.size();
     wm.check_main_tex = check_main_tex;
     if (check_main_tex) {
+        wm.mat_props_ver = mat->props.version();
         Texture* mt = nullptr;
         if (const PropValue* pv = mat->props.find(ui_props().main_tex))
             if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
@@ -1033,6 +1148,27 @@ inline const CanvasMesh::Channel* valid_canvas_position_channel(const CanvasMesh
     return pos_ch;
 }
 
+bool pack_merged_batch_items(const CanvasDrawCache::CachedDraw& cmd, std::vector<uint8_t>& out_verts,
+                             std::vector<uint16_t>& out_indices) {
+    out_verts.clear();
+    out_indices.clear();
+    uint32_t base_v = 0;
+    for (const auto& mi : cmd.merged_items) {
+        const CanvasRenderer* cr = mi.cr;
+        const CanvasRenderer::Data* d = (cr && !cr->is_destroyed()) ? cr->data() : nullptr;
+        if (!d || d->mesh_data.empty() || d->mesh_data.submeshes.size() != 1) return false;
+        const int32_t vc = d->mesh_data.vertex_count;
+        const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+        if (vc <= 0 || base_v + uint32_t(vc) > 65535u || sm.topology != 0 || sm.index32 || sm.index_count == 0 ||
+            sm.data.size() < size_t(sm.index_count) * 2u || !valid_canvas_position_channel(d->mesh_data)) {
+            return false;
+        }
+        append_cr_to_interleaved_buffers(cmd.layout, out_verts, out_indices, cr, mi.to_canvas, mi.eff_a, base_v);
+        base_v += uint32_t(vc);
+    }
+    return !out_verts.empty() && !out_indices.empty();
+}
+
 bool layout_matches_canvas_mesh(const CanvasMesh& mesh, const CanvasInterleavedLayout& lay) {
     const int32_t vc = mesh.vertex_count;
     int ex_n = 0;
@@ -1062,32 +1198,57 @@ bool draws_share_batch_state(const CanvasDrawCache::CachedDraw& a, const CanvasD
     return true;
 }
 
-// Links standalone SingleSubmesh draws back to their WatchedRenderer and leaf WatchedTransform
-// so in-place mesh/color/leaf-transform updates (e.g. HP bar trails, typing text, pulsing icons)
-// reuse the rest of the canvas's cached batches and draw bindings without rebuilding the tree.
-void link_standalone_single_draws(CanvasDrawCache& cache) {
+// Links standalone SingleSubmesh draws and MergedBatch constituent items back to their
+// WatchedRenderer and leaf WatchedTransform so in-place mesh/color/leaf-transform updates
+// (e.g. HP bar trails, typing text, pulsing icons) update only the affected draw without
+// rebuilding the canvas tree or entering cache cooldown.
+void link_updatable_draws(CanvasDrawCache& cache) {
+    auto cr_draw_count = [&](const CanvasRenderer* target) {
+        int count = 0;
+        for (const auto& other : cache.draws) {
+            if (other.kind == CanvasDrawCache::CachedDraw::Kind::SingleSubmesh) {
+                if (other.single_cr == target) count++;
+            } else if (other.kind == CanvasDrawCache::CachedDraw::Kind::MergedBatch) {
+                for (const auto& mi : other.merged_items) {
+                    if (mi.cr == target) count++;
+                }
+            }
+        }
+        return count;
+    };
+
     for (size_t di = 0; di < cache.draws.size(); ++di) {
         const auto& cmd = cache.draws[di];
-        if (cmd.kind != CanvasDrawCache::CachedDraw::Kind::SingleSubmesh || !cmd.single_cr) continue;
         // Skip if an adjacent draw shares batch state (e.g. >65535-vertex split) so mesh size
         // changes never miss a potential batch merge.
         if ((di > 0 && draws_share_batch_state(cache.draws[di - 1], cmd)) ||
             (di + 1 < cache.draws.size() && draws_share_batch_state(cache.draws[di + 1], cmd))) {
             continue;
         }
-        // Only link if this CR emitted exactly one draw in the canvas.
-        int count = 0;
-        for (const auto& other : cache.draws) {
-            if (other.single_cr == cmd.single_cr) count++;
-        }
-        if (count != 1) continue;
-        for (auto& wr : cache.renderers) {
-            if (wr.cr == cmd.single_cr) {
-                if (!wr.has_pop_instruction && wr.data_ptr && !wr.data_ptr->mesh_data.empty()) {
-                    wr.single_draw_idx = int32_t(di);
-                    wr.single_vc_le_65535 = (wr.data_ptr->mesh_data.vertex_count <= 65535);
+        if (cmd.kind == CanvasDrawCache::CachedDraw::Kind::SingleSubmesh && cmd.single_cr) {
+            if (cr_draw_count(cmd.single_cr) != 1) continue;
+            for (auto& wr : cache.renderers) {
+                if (wr.cr == cmd.single_cr) {
+                    if (!wr.has_pop_instruction && wr.data_ptr && !wr.data_ptr->mesh_data.empty()) {
+                        wr.single_draw_idx = int32_t(di);
+                        wr.single_vc_le_65535 = (wr.data_ptr->mesh_data.vertex_count <= 65535);
+                    }
+                    break;
                 }
-                break;
+            }
+        } else if (cmd.kind == CanvasDrawCache::CachedDraw::Kind::MergedBatch && !cmd.merged_items.empty()) {
+            for (size_t mi_idx = 0; mi_idx < cmd.merged_items.size(); ++mi_idx) {
+                const CanvasRenderer* cr = cmd.merged_items[mi_idx].cr;
+                if (!cr || cr_draw_count(cr) != 1) continue;
+                for (auto& wr : cache.renderers) {
+                    if (wr.cr == cr) {
+                        if (!wr.has_pop_instruction && wr.data_ptr && !wr.data_ptr->mesh_data.empty()) {
+                            wr.merged_draw_idx = int32_t(di);
+                            wr.merged_item_idx = int32_t(mi_idx);
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1095,9 +1256,16 @@ void link_standalone_single_draws(CanvasDrawCache& cache) {
         if (wt.child_count != 0 || wt.leaf_parent_idx < 0 || !wt.t || !wt.t->game_object) continue;
         GameObject* go = wt.t->game_object;
         for (const auto& wr : cache.renderers) {
-            if (wr.single_draw_idx >= 0 && wr.cr && wr.cr->game_object == go) {
-                wt.leaf_single_draw_idx = wr.single_draw_idx;
-                break;
+            if (wr.cr && wr.cr->game_object == go) {
+                if (wr.single_draw_idx >= 0) {
+                    wt.leaf_single_draw_idx = wr.single_draw_idx;
+                    break;
+                }
+                if (wr.merged_draw_idx >= 0) {
+                    wt.leaf_merged_draw_idx = wr.merged_draw_idx;
+                    wt.leaf_merged_item_idx = wr.merged_item_idx;
+                    break;
+                }
             }
         }
     }
@@ -1107,9 +1275,9 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
                            const Matrix4& start_to_canvas, bool start_is_rt, const Rect& start_rect,
                            size_t start_child_count, float parent_alpha) {
     if (!cache.valid || cache.dev != dev || cache.structure_gen != ui_structure_generation() ||
-        cache.global_kw_gen != global_keywords_generation() || cache.batching_on != draw_batching_enabled() ||
-        cache.is_overlay != is_overlay || cache.root_canvas != root || cache.start_is_rt != start_is_rt ||
-        cache.start_child_count != start_child_count ||
+        cache.root_structure_gen != root->structure_gen || cache.global_kw_gen != global_keywords_generation() ||
+        cache.batching_on != draw_batching_enabled() || cache.is_overlay != is_overlay || cache.root_canvas != root ||
+        cache.start_is_rt != start_is_rt || cache.start_child_count != start_child_count ||
         std::memcmp(&cache.parent_alpha, &parent_alpha, sizeof(float)) != 0 ||
         std::memcmp(cache.start_to_canvas.m, start_to_canvas.m, sizeof(start_to_canvas.m)) != 0 ||
         (start_is_rt && std::memcmp(&cache.start_rect, &start_rect, sizeof(Rect)) != 0)) {
@@ -1149,16 +1317,23 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
             }
         }
         if (changed) {
-            // Leaf standalone SingleSubmesh (parents already validated above in pre-order):
+            // Leaf standalone SingleSubmesh or MergedBatch item (parents already validated above in pre-order):
             // recompute just this leaf's node_to_canvas matrix in place.
-            if (wt.leaf_single_draw_idx < 0 || wt.leaf_parent_idx < 0) return false;
+            if (wt.leaf_parent_idx < 0 || (wt.leaf_single_draw_idx < 0 && wt.leaf_merged_draw_idx < 0)) return false;
             const auto& lp = cache.leaf_parents[size_t(wt.leaf_parent_idx)];
             bool dummy_is_rt = false;
             Rect dummy_rect{0.0f, 0.0f, 0.0f, 0.0f};
             const Vector3 child_lp =
                 child_local_pos_and_rect(t, lp.parent_is_rt, lp.parent_rect, dummy_is_rt, dummy_rect);
-            cache.draws[size_t(wt.leaf_single_draw_idx)].single_to_canvas =
+            const Matrix4 m =
                 compose_local_affine_with_pos(lp.parent_to_canvas, child_lp, t->local_rotation, t->local_scale);
+            if (wt.leaf_single_draw_idx >= 0) {
+                cache.draws[size_t(wt.leaf_single_draw_idx)].single_to_canvas = m;
+            } else {
+                auto& cmd = cache.draws[size_t(wt.leaf_merged_draw_idx)];
+                cmd.merged_items[size_t(wt.leaf_merged_item_idx)].to_canvas = m;
+                cmd.merged_dirty = true;
+            }
             wt.local_pos = t->local_position;
             wt.local_rot = t->local_rotation;
             wt.local_scale = t->local_scale;
@@ -1182,11 +1357,17 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
             return false;
         }
         if (std::memcmp(&cr->color, &wr.color, sizeof(Color)) != 0) {
-            if (wr.single_draw_idx < 0) return false;
+            if (wr.single_draw_idx < 0 && wr.merged_draw_idx < 0) return false;
             const float eff_a = wr.parent_alpha * cr->color.a;
             if (cr->cull_transparent_mesh && eff_a <= 0.001f) return false;
             wr.color = cr->color;
-            cache.draws[size_t(wr.single_draw_idx)].single_eff_a = eff_a;
+            if (wr.single_draw_idx >= 0) {
+                cache.draws[size_t(wr.single_draw_idx)].single_eff_a = eff_a;
+            } else {
+                auto& cmd = cache.draws[size_t(wr.merged_draw_idx)];
+                cmd.merged_items[size_t(wr.merged_item_idx)].eff_a = eff_a;
+                cmd.merged_dirty = true;
+            }
         }
         const CanvasRenderer::Data* d = cr->data();
         if (d != wr.data_ptr) return false;
@@ -1226,25 +1407,47 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
                 }
             }
             if (d->mesh_version != wr.mesh_version) {
-                if (wr.single_draw_idx < 0) return false;
-                auto& cmd = cache.draws[size_t(wr.single_draw_idx)];
-                if (d->mesh_data.empty() || d->mesh_data.submeshes.size() != 1) return false;
-                const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
-                const size_t elem = sm.index32 ? 4u : 2u;
-                if (sm.topology != 0 || sm.index_count == 0 || sm.data.size() < size_t(sm.index_count) * elem ||
-                    sm.index32 != cmd.index32 || (d->mesh_data.vertex_count <= 65535) != wr.single_vc_le_65535 ||
-                    !valid_canvas_position_channel(d->mesh_data) ||
-                    !layout_matches_canvas_mesh(d->mesh_data, cmd.layout)) {
+                if (wr.single_draw_idx >= 0) {
+                    auto& cmd = cache.draws[size_t(wr.single_draw_idx)];
+                    if (d->mesh_data.empty() || d->mesh_data.submeshes.size() != 1) return false;
+                    const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+                    const size_t elem = sm.index32 ? 4u : 2u;
+                    if (sm.topology != 0 || sm.index_count == 0 || sm.data.size() < size_t(sm.index_count) * elem ||
+                        sm.index32 != cmd.index32 || (d->mesh_data.vertex_count <= 65535) != wr.single_vc_le_65535 ||
+                        !valid_canvas_position_channel(d->mesh_data) ||
+                        !layout_matches_canvas_mesh(d->mesh_data, cmd.layout)) {
+                        return false;
+                    }
+                    wr.mesh_version = d->mesh_version;
+                    cmd.index_count = sm.index_count;
+                } else if (wr.merged_draw_idx >= 0) {
+                    auto& cmd = cache.draws[size_t(wr.merged_draw_idx)];
+                    if (d->mesh_data.empty() || d->mesh_data.submeshes.size() != 1) return false;
+                    const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
+                    if (sm.topology != 0 || sm.index32 || sm.index_count == 0 ||
+                        sm.data.size() < size_t(sm.index_count) * 2u || d->mesh_data.vertex_count <= 0 ||
+                        !valid_canvas_position_channel(d->mesh_data) ||
+                        !layout_matches_canvas_mesh(d->mesh_data, cmd.layout)) {
+                        return false;
+                    }
+                    uint64_t total_vc = 0;
+                    for (const auto& mi : cmd.merged_items) {
+                        const CanvasRenderer::Data* md = (mi.cr && !mi.cr->is_destroyed()) ? mi.cr->data() : nullptr;
+                        if (!md || md->mesh_data.empty() || md->mesh_data.vertex_count <= 0) return false;
+                        total_vc += uint64_t(md->mesh_data.vertex_count);
+                        if (total_vc > 65535u) return false;
+                    }
+                    wr.mesh_version = d->mesh_version;
+                    cmd.merged_dirty = true;
+                } else {
                     return false;
                 }
-                wr.mesh_version = d->mesh_version;
-                cmd.index_count = sm.index_count;
             }
         }
     }
 
     const int32_t main_tex_prop = ui_props().main_tex;
-    for (const auto& wm : cache.materials) {
+    for (auto& wm : cache.materials) {
         if (!wm.mat || wm.mat->is_destroyed() || wm.mat->shader != wm.shader ||
             wm.mat->keywords_version != wm.keywords_version || wm.mat->keywords.size() != wm.keywords_count) {
             return false;
@@ -1252,10 +1455,16 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         const ShaderData* sd = (wm.shader && !wm.shader->is_destroyed()) ? wm.shader->data.get() : nullptr;
         if (sd != wm.shader_data) return false;
         if (wm.check_main_tex) {
-            Texture* mt = nullptr;
-            if (const PropValue* pv = wm.mat->props.find(main_tex_prop))
-                if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
-            if (mt != wm.main_tex || texture_format_key(mt) != wm.main_tex_format) return false;
+            const uint64_t pver = wm.mat->props.version();
+            if (pver != wm.mat_props_ver) {
+                Texture* mt = nullptr;
+                if (const PropValue* pv = wm.mat->props.find(main_tex_prop))
+                    if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
+                if (mt != wm.main_tex || texture_format_key(mt) != wm.main_tex_format) return false;
+                wm.mat_props_ver = pver;
+            } else if (wm.main_tex && (wm.main_tex->is_destroyed() || texture_format_key(wm.main_tex) != wm.main_tex_format)) {
+                return false;
+            }
         }
     }
 
@@ -1263,7 +1472,6 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
 }
 
 void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world) {
-    const bool promote_now = (cache.stable_frames == 1);
     cache.stable_frames++;
     static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
     gfx::Device* dev = device();
@@ -1353,7 +1561,7 @@ void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world)
                     call.index_count = sm.index_count;
                     call.topology = gfx::Topology::Triangles;
                     drew = submit_draw_call_cached(cmd.binding, cmd.mat, binding_ready ? nullptr : ensure_overrides(),
-                                                   extra_kw, canvas_to_world, false, call);
+                                                   extra_kw, canvas_to_world, false, call, binding_ready);
                 } else {
                     const CanvasMesh::Channel* pos_ch = valid_canvas_position_channel(d->mesh_data);
                     const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
@@ -1368,7 +1576,8 @@ void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world)
                         drew = draw_single_canvas_submesh_cached(cr, d, cmd.single_to_canvas, canvas_to_world,
                                                                  cmd.single_eff_a, cmd.mat,
                                                                  binding_ready ? nullptr : ensure_overrides(), extra_kw,
-                                                                 cmd.layout, pos_ch, ex_chs, &cmd.binding);
+                                                                 cmd.layout, pos_ch, ex_chs, &cmd.binding, nullptr,
+                                                                 binding_ready);
                     }
                 }
             }
@@ -1384,38 +1593,47 @@ void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world)
         uint32_t vb_off = 0, ib_off = 0;
 
         if (cmd.kind == CanvasDrawCache::CachedDraw::Kind::MergedBatch) {
+            if (cmd.merged_dirty) {
+                cmd.release_vb_ib();  // keep cmd.binding intact while repacking geometry
+                cmd.merged_dirty = false;
+                cmd.merged_stable_frames = 0;
+            }
             if (cmd.vb.valid() && cmd.ib.valid()) {
                 vb_buf = geometry::buffer(gfx::BufferKind::Vertex, cmd.vb.page);
                 vb_off = cmd.vb.offset;
                 ib_buf = geometry::buffer(gfx::BufferKind::Index, cmd.ib.page);
                 ib_off = cmd.ib.offset;
             } else {
-                if (promote_now && !cmd.promote_tried && !cmd.cpu_verts.empty() && !cmd.cpu_indices.empty()) {
-                    const size_t vbytes = cmd.cpu_verts.size();
-                    const size_t ibytes = cmd.cpu_indices.size();
-                    if (geometry::alloc(gfx::BufferKind::Index, cmd.cpu_indices.data(), ibytes, cmd.ib)) {
-                        cmd.ib_bytes = uint32_t(ibytes);
-                        if (geometry::alloc(gfx::BufferKind::Vertex, cmd.cpu_verts.data(), vbytes, cmd.vb)) {
-                            cmd.vb_bytes = uint32_t(vbytes);
-                            vb_buf = geometry::buffer(gfx::BufferKind::Vertex, cmd.vb.page);
-                            vb_off = cmd.vb.offset;
-                            ib_buf = geometry::buffer(gfx::BufferKind::Index, cmd.ib.page);
-                            ib_off = cmd.ib.offset;
-                            std::vector<uint8_t>().swap(cmd.cpu_verts);
-                            std::vector<uint8_t>().swap(cmd.cpu_indices);
-                        } else {
-                            cmd.release_gpu();
+                static std::vector<uint8_t> scratch_verts;
+                static std::vector<uint16_t> scratch_indices;
+                if (pack_merged_batch_items(cmd, scratch_verts, scratch_indices)) {
+                    cmd.index_count = uint32_t(scratch_indices.size());
+                    const size_t vbytes = scratch_verts.size();
+                    const size_t ibytes = scratch_indices.size() * 2u;
+                    if (cmd.merged_stable_frames == 1 && !cmd.promote_tried) {
+                        if (geometry::alloc(gfx::BufferKind::Index, scratch_indices.data(), ibytes, cmd.ib)) {
+                            cmd.ib_bytes = uint32_t(ibytes);
+                            if (geometry::alloc(gfx::BufferKind::Vertex, scratch_verts.data(), vbytes, cmd.vb)) {
+                                cmd.vb_bytes = uint32_t(vbytes);
+                                vb_buf = geometry::buffer(gfx::BufferKind::Vertex, cmd.vb.page);
+                                vb_off = cmd.vb.offset;
+                                ib_buf = geometry::buffer(gfx::BufferKind::Index, cmd.ib.page);
+                                ib_off = cmd.ib.offset;
+                            } else {
+                                cmd.release_vb_ib();
+                            }
+                        }
+                        cmd.promote_tried = true;
+                    }
+                    if (!vb_buf) {
+                        if (!upload_transient_bytes(gfx::BufferKind::Vertex, scratch_verts.data(), vbytes, vb_buf,
+                                                    vb_off) ||
+                            !upload_transient_bytes(gfx::BufferKind::Index, scratch_indices.data(), ibytes, ib_buf,
+                                                    ib_off)) {
+                            vb_buf = nullptr;
                         }
                     }
-                    cmd.promote_tried = true;
-                }
-                if (!vb_buf && !cmd.cpu_verts.empty() && !cmd.cpu_indices.empty()) {
-                    if (!upload_transient_bytes(gfx::BufferKind::Vertex, cmd.cpu_verts.data(), cmd.cpu_verts.size(),
-                                                vb_buf, vb_off) ||
-                        !upload_transient_bytes(gfx::BufferKind::Index, cmd.cpu_indices.data(), cmd.cpu_indices.size(),
-                                                ib_buf, ib_off)) {
-                        vb_buf = nullptr;
-                    }
+                    cmd.merged_stable_frames++;
                 }
             }
         } else {
@@ -1456,7 +1674,7 @@ void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world)
             call.index_count = cmd.index_count;
             call.topology = cmd.topology;
             drew = submit_draw_call_cached(cmd.binding, cmd.mat, binding_ready ? nullptr : ensure_overrides(), extra_kw,
-                                           canvas_to_world, false, call);
+                                           canvas_to_world, false, call, binding_ready);
         }
         if (drew && !cmd.is_mask_pop && cmd.mask_id >= 0 && uint32_t(cmd.mask_id) < cache.mask_count) {
             mask_pushed[cmd.mask_id] = 1;
@@ -1569,9 +1787,8 @@ void flush_canvas_batch(CanvasBatch& batch, const Matrix4& canvas_to_world, Canv
             cmd.index32 = false;
             cmd.index_count = uint32_t(batch.indices.size());
             cmd.item_count = batch.item_count;
-            cmd.cpu_verts = batch.verts;
-            cmd.cpu_indices.resize(ib_bytes);
-            std::memcpy(cmd.cpu_indices.data(), batch.indices.data(), ib_bytes);
+            cmd.merged_items = std::move(batch.items);
+            cmd.merged_stable_frames = 1;  // frame 0 already drew this exact state; promote on next clean replay
             cache->draws.push_back(std::move(cmd));
         }
     } else {
@@ -1680,9 +1897,11 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
             if (batch->pending.cr != nullptr) {
                 append_cr_to_interleaved_batch(*batch, batch->pending.cr, batch->pending.to_canvas,
                                                batch->pending.eff_a, 0);
+                if (cache) batch->items.push_back({batch->pending.cr, batch->pending.to_canvas, batch->pending.eff_a});
                 batch->pending.cr = nullptr;
             }
             append_cr_to_interleaved_batch(*batch, cr, to_canvas, eff_a, batch->vertex_count);
+            if (cache) batch->items.push_back({cr, to_canvas, eff_a});
             batch->vertex_count += uint32_t(vc);
             batch->item_count++;
             return true;
@@ -2171,7 +2390,9 @@ void reset_canvas_enable_order(Canvas* c) {
 
 bool sync_canvas_enable_order(Canvas* c) {
     if (!c) return false;
-    if (live_active_canvas(c)) {
+    const bool active = live_active_canvas(c);
+    g_active_canvases.sync(c, active);
+    if (active) {
         if (c->enable_order == 0)
             c->enable_order = g_canvas_enable_seq.fetch_add(1, std::memory_order_relaxed) + 1;
         return true;
@@ -2182,6 +2403,7 @@ bool sync_canvas_enable_order(Canvas* c) {
 }
 
 void Canvas::on_retire() {
+    g_active_canvases.remove(this);
     draw_cache.reset();
     world_camera = nullptr;
     enable_order = 0;
@@ -2191,6 +2413,7 @@ void Canvas::on_retire() {
 
 Canvas::~Canvas() {
     begin_destroy();
+    g_active_canvases.remove(this);
     draw_cache.reset();
     if (!retired_) world_camera = nullptr;
 }
@@ -2491,22 +2714,14 @@ Material* default_canvas_text_material() { return default_canvas_material(); }
 
 // --- Per-frame canvas lifecycle & drawing --------------------------------------------------
 
-ClassCache<Canvas>::Snapshot cached_canvases() {
-    static ClassCache<Canvas> cache(ClassID::Canvas);
-    return cache.get_filtered(
-        [](const Canvas* c) {
-            return c && !c->persistent_asset && (!c->game_object || !c->game_object->persistent_asset);
-        },
-        [](const Canvas* a, const Canvas* b) { return a->creation < b->creation; });
-}
-
 void prepare_canvases() {
     flush_animated_rect_transforms();  // anything animated after the animation passes flushed theirs
-    auto all = cached_canvases();
-    if (all->empty()) return;
+    if (objects_of_class_raw(ClassID::Canvas).empty()) return;
+    ensure_canvas_hooks();
+    auto active = g_active_canvases.snapshot();
 
     // 1. Drive root Canvas RectTransforms before CanvasScaler runs so pixelRect/rect are valid.
-    for (Canvas* c : *all)
+    for (Canvas* c : *active)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 2. CanvasScaler.Handle runs on preWillRenderCanvases and sets scaleFactor.
@@ -2514,31 +2729,30 @@ void prepare_canvases() {
                                "Canvas.SendPreWillRenderCanvases");
 
     // 3. Re-drive root Canvas RectTransforms with the new scaleFactor before Layout/Graphic rebuild!
-    all = cached_canvases();
-    for (Canvas* c : *all)
+    active = g_active_canvases.snapshot();
+    for (Canvas* c : *active)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(true);
 
     // 4. CanvasUpdateRegistry.PerformUpdate rebuilds layouts, UI.Image/RawImage, and TextMeshProUGUI!
     invoke_canvas_static_event(1, "SendWillRenderCanvases", "willRenderCanvases", "Canvas.SendWillRenderCanvases");
 
     // 5. Final refresh in case a callback changed camera/scaleFactor.
-    all = cached_canvases();
-    for (Canvas* c : *all)
+    active = g_active_canvases.snapshot();
+    for (Canvas* c : *active)
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
 std::vector<Canvas*> canvases_for_camera(Camera* cam) {
     std::vector<Canvas*> out;
     if (!cam || cam->is_destroyed()) return out;
-    const auto all = cached_canvases();
-    if (all->empty()) return out;
+    ensure_canvas_hooks();
+    const auto active = g_active_canvases.snapshot();
+    if (active->empty()) return out;
     const uint32_t mask = cam->culling_mask;
-    for (Canvas* c : *all) {
-        if (!c->enabled || c->is_destroyed() || c->persistent_asset) continue;
+    for (Canvas* c : *active) {
+        if (!live_active_canvas(c)) continue;
         GameObject* go = c->game_object;
-        if (!go || go->is_destroyed() || go->persistent_asset) continue;
         if (!((mask >> (go->layer & 31)) & 1u)) continue;
-        if (!player::active_in_hierarchy(go)) continue;
         Canvas* root = c->root_canvas();
         if (!root) continue;
         if (c != root && !c->override_sorting) continue;
@@ -2615,6 +2829,7 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
                     build_cache->build_incomplete = false;
                     build_cache->dev = dev;
                     build_cache->structure_gen = ui_structure_generation();
+                    build_cache->root_structure_gen = root->structure_gen;
                     build_cache->global_kw_gen = global_keywords_generation();
                     build_cache->batching_on = draw_batching_enabled();
                     build_cache->is_overlay = is_overlay;
@@ -2655,7 +2870,7 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
             build_cache->clear();
         } else {
             if (track_miss) build_cache->miss_streak++;
-            link_standalone_single_draws(*build_cache);
+            link_updatable_draws(*build_cache);
             build_cache->valid = true;
             build_cache->stable_frames = 1;
         }
@@ -2666,11 +2881,12 @@ void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_m
 }
 
 std::vector<Canvas*> sorted_overlay_canvases() {
-    const auto all = cached_canvases();
+    ensure_canvas_hooks();
+    const auto active = g_active_canvases.snapshot();
     std::vector<Canvas*> overlays;
-    if (all->empty()) return overlays;
+    if (active->empty()) return overlays;
 
-    for (Canvas* c : *all) {
+    for (Canvas* c : *active) {
         if (!sync_canvas_enable_order(c)) continue;
         if (!c->is_root_canvas() && !c->override_sorting) continue;
         if (!canvas_is_overlay(c)) continue;
