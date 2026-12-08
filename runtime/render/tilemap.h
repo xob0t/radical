@@ -277,15 +277,20 @@ struct TilemapItem {
 // `build`, (re)builds those that need it. Returns how many chunks are in view.
 size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, int frame, bool build);
 struct TilemapCacheStats {
-    size_t chunks = 0;           // chunks with cells
-    size_t built = 0;            // chunks holding geometry
-    size_t visible = 0;          // chunks in view at the last prepare
-    uint64_t builds = 0;         // chunk geometry builds and animation updates, all time
-    uint64_t static_uploads = 0; // static VB/IB GPU creations, all time
-    uint64_t anim_uploads = 0;   // animated VB GPU uploads (write_buffer or create_buffer), all time
-    uint64_t anim_rebuilds = 0;  // animated-layer-only rebuilds (static layer untouched), all time
+    size_t chunks = 0;               // chunks with cells
+    size_t built = 0;                // chunks holding geometry
+    size_t visible = 0;              // chunks in view at the last prepare
+    uint64_t builds = 0;             // chunk geometry builds and animation updates, all time
+    uint64_t static_uploads = 0;     // static VB/IB GPU creations, all time
+    uint64_t anim_uploads = 0;       // animated VB GPU uploads (write_buffer or create_buffer), all time
+    uint64_t anim_rebuilds = 0;      // animated-layer-only rebuilds (static layer untouched), all time
+    size_t anim_snapshots = 0;       // cached animation-layer GPU snapshots across chunks
+    size_t anim_snapshot_bytes = 0;  // GPU bytes held by cached animation-layer snapshots
 };
 TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r);
+// Test controls for the animated-chunk snapshot cache (-1 = env default, 0 = off, 1 = on; budget 0 = default).
+void set_tilemap_anim_cache_for_test(int state);
+void set_tilemap_anim_cache_budget_for_test(size_t max_bytes);
 // Prebuilds all chunks of one renderer (Chunk mode) within `byte_budget` (GPU + CPU staging) and resolves/uploads all
 // tile and animation-frame textures. Renderers over budget keep lazy upload and maxFrameAge eviction.
 void prewarm_tilemap(TilemapRenderer* r, size_t byte_budget = size_t(16) << 20);

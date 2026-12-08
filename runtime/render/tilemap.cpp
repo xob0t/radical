@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,6 +44,28 @@ int32_t floor_div(int32_t a, int32_t b) {
 Color mul(const Color& a, const Color& b) { return {a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a}; }
 
 bool same_matrix(const Matrix4& a, const Matrix4& b) { return std::memcmp(a.m, b.m, sizeof a.m) == 0; }
+
+constexpr size_t kMaxSnapshotAnims = 16;
+constexpr size_t kMaxSnapshotsPerChunk = 12;
+constexpr size_t kDefaultSnapshotGpuBudget = 6 * 1024 * 1024;  // 6 MiB across all tilemap renderers
+
+int g_tilemap_anim_cache_override = -1;  // -1 = env (default on), 0 = off, 1 = on
+size_t g_tilemap_anim_cache_budget_override = 0;
+uint64_t g_snapshot_use_seq = 0;
+size_t g_snapshot_gpu_bytes = 0;
+
+bool tilemap_anim_cache_enabled() {
+    if (g_tilemap_anim_cache_override >= 0) return g_tilemap_anim_cache_override != 0;
+    static const bool enabled = []() {
+        const char* v = std::getenv("RADICAL_TILEMAP_ANIM_CACHE");
+        return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0));
+    }();
+    return enabled;
+}
+
+size_t snapshot_gpu_budget() {
+    return g_tilemap_anim_cache_budget_override ? g_tilemap_anim_cache_budget_override : kDefaultSnapshotGpuBudget;
+}
 
 }  // namespace
 
@@ -440,9 +464,25 @@ struct TilemapRenderer::Cache {
         uint32_t tile_idx = 0;
         int32_t frame = -1;
         uint32_t first_vert = 0;
-        bool patchable = false;  // true only when built from a standard quad without secondary textures
+        uint16_t unique_slot = 0xffffu;  // index into Chunk::unique_anims when !has_shifted_anim
+        bool patchable = false;          // true only when built from a standard quad without secondary textures
         Texture2D* tex = nullptr;
         Texture2D* alpha = nullptr;
+    };
+    struct ChunkAnimRef {
+        uint32_t anim_idx = Tilemap::kNone;
+        int32_t frame = -1;
+    };
+    struct AnimSnapshot {
+        std::vector<int32_t> frames;  // 1:1 with Chunk::unique_anims
+        std::vector<Run> runs;
+        std::shared_ptr<gfx::Buffer> vb;
+        std::shared_ptr<gfx::Buffer> ib;
+        uint32_t vert_count = 0;
+        bool all_white = true;
+        bool empty = true;
+        Vector3 lo{0, 0, 0}, hi{0, 0, 0};
+        uint64_t last_use_seq = 0;
     };
     struct Chunk {
         Vector3Int key;
@@ -465,20 +505,24 @@ struct TilemapRenderer::Cache {
         // Animated layer: holds animated-only tiles when split == true, or all tiles in strict cell order
         // when has_anim && !split (overlapping tiles fallback).
         std::vector<AnimSlot> anim_slots;
+        std::vector<ChunkAnimRef> unique_anims;  // deduplicated tm.anims used by this chunk
+        bool has_shifted_anim = false;           // true when any animated tile has anim_time_shift != 0
+        std::vector<AnimSnapshot> anim_snapshots;
+        int active_snapshot = -1;        // index into anim_snapshots when drawing from a cached snapshot
+        size_t snapshot_gpu_bytes = 0;   // deduplicated GPU bytes accounted in g_snapshot_gpu_bytes
         std::vector<uint8_t> anim_vb_bytes;
         std::vector<uint16_t> anim_idx;
         std::vector<Run> anim_runs;
-        std::unique_ptr<gfx::Buffer> anim_vb;
-        std::unique_ptr<gfx::Buffer> anim_ib;
+        std::shared_ptr<gfx::Buffer> anim_vb;
+        std::shared_ptr<gfx::Buffer> anim_ib;
         uint32_t anim_vert_count = 0;
         bool anim_all_white = true;
         bool anim_gpu_dirty = true;
         bool anim_ib_dirty = true;
         bool anim_empty = true;
+        bool anim_staging_empty = true;
         Vector3 anim_lo{0, 0, 0}, anim_hi{0, 0, 0};
-        // Fast O(1) check when every animated slot in the chunk shares one anim with zero time shift.
-        uint32_t uniform_anim = Tilemap::kNone;
-        int32_t uniform_frame = -1;
+        Vector3 anim_staging_lo{0, 0, 0}, anim_staging_hi{0, 0, 0};
         bool has_anim = false;
         bool split = false;                 // true when static and animated tiles are in separate VBs
         bool bucketed = false;              // true when texture bucketing or split reordered cells off strict order
@@ -494,6 +538,13 @@ struct TilemapRenderer::Cache {
         mutable bool cell_bounds_valid = false;
         int last_used = -1;                // the frame it was last in view
     };
+    ~Cache() {
+        for (Chunk& ch : chunks) {
+            g_snapshot_gpu_bytes -= ch.snapshot_gpu_bytes;
+            ch.snapshot_gpu_bytes = 0;
+            ch.anim_snapshots.clear();
+        }
+    }
     const Tilemap* tilemap = nullptr;
     uint64_t version = 0;
     // What the geometry was built with: any change rebuilds everything.
@@ -640,8 +691,168 @@ void append_tile(const Tilemap& tm, const Vector3& center, const Tilemap::Tile& 
     run.index_count += uint32_t(sp->indices.size());
 }
 
+void update_chunk_snapshot_bytes(Cache::Chunk& ch) {
+    g_snapshot_gpu_bytes -= ch.snapshot_gpu_bytes;
+    size_t total = 0;
+    for (size_t i = 0; i < ch.anim_snapshots.size(); i++) {
+        const auto& s = ch.anim_snapshots[i];
+        if (s.vb) {
+            bool dup = false;
+            for (size_t j = 0; j < i; j++)
+                if (ch.anim_snapshots[j].vb.get() == s.vb.get()) {
+                    dup = true;
+                    break;
+                }
+            if (!dup) total += s.vb->size;
+        }
+        if (s.ib) {
+            bool dup = false;
+            for (size_t j = 0; j < i; j++)
+                if (ch.anim_snapshots[j].ib.get() == s.ib.get()) {
+                    dup = true;
+                    break;
+                }
+            if (!dup) total += s.ib->size;
+        }
+    }
+    ch.snapshot_gpu_bytes = total;
+    g_snapshot_gpu_bytes += total;
+}
+
+void clear_chunk_snapshots(Cache::Chunk& ch) {
+    g_snapshot_gpu_bytes -= ch.snapshot_gpu_bytes;
+    ch.snapshot_gpu_bytes = 0;
+    ch.active_snapshot = -1;
+    std::vector<Cache::AnimSnapshot>().swap(ch.anim_snapshots);
+}
+
+void erase_chunk_snapshot(Cache::Chunk& ch, size_t idx) {
+    if (idx >= ch.anim_snapshots.size()) return;
+    ch.anim_snapshots.erase(ch.anim_snapshots.begin() + ptrdiff_t(idx));
+    if (ch.active_snapshot == int(idx)) {
+        ch.active_snapshot = -1;
+    } else if (ch.active_snapshot > int(idx)) {
+        ch.active_snapshot--;
+    }
+    update_chunk_snapshot_bytes(ch);
+}
+
+bool snapshot_eligible(const Cache::Chunk& ch) {
+    return tilemap_anim_cache_enabled() && ch.has_anim && !ch.has_shifted_anim && !ch.unique_anims.empty() &&
+           ch.unique_anims.size() <= kMaxSnapshotAnims;
+}
+
+bool evict_oldest_inactive_snapshot() {
+    Cache::Chunk* best_ch = nullptr;
+    size_t best_idx = SIZE_MAX;
+    uint64_t best_seq = UINT64_MAX;
+    for (Object* o : objects_of_class_raw(ClassID::TilemapRenderer)) {
+        auto* r = static_cast<TilemapRenderer*>(o);
+        if (!r || !r->cache) continue;
+        for (Cache::Chunk& ch : r->cache->chunks) {
+            for (size_t i = 0; i < ch.anim_snapshots.size(); i++) {
+                if (int(i) == ch.active_snapshot) continue;
+                if (ch.anim_snapshots[i].last_use_seq < best_seq) {
+                    best_seq = ch.anim_snapshots[i].last_use_seq;
+                    best_ch = &ch;
+                    best_idx = i;
+                }
+            }
+        }
+    }
+    if (!best_ch) return false;
+    erase_chunk_snapshot(*best_ch, best_idx);
+    return true;
+}
+
+size_t snapshot_additional_bytes(const Cache::Chunk& ch, const gfx::Buffer* vb, const gfx::Buffer* ib) {
+    size_t add = 0;
+    if (vb) {
+        bool shared = false;
+        for (const auto& s : ch.anim_snapshots)
+            if (s.vb.get() == vb) {
+                shared = true;
+                break;
+            }
+        if (!shared) add += vb->size;
+    }
+    if (ib) {
+        bool shared = false;
+        for (const auto& s : ch.anim_snapshots)
+            if (s.ib.get() == ib) {
+                shared = true;
+                break;
+            }
+        if (!shared) add += ib->size;
+    }
+    return add;
+}
+
+void store_active_snapshot(Cache::Chunk& ch) {
+    if (!snapshot_eligible(ch)) return;
+    if (!ch.anim_staging_empty && (!ch.anim_vb || !ch.anim_ib)) return;
+    std::vector<int32_t> frames(ch.unique_anims.size());
+    for (size_t i = 0; i < ch.unique_anims.size(); i++) frames[i] = ch.unique_anims[i].frame;
+
+    for (size_t i = 0; i < ch.anim_snapshots.size(); i++) {
+        if (ch.anim_snapshots[i].frames == frames) {
+            auto& s = ch.anim_snapshots[i];
+            s.runs = ch.anim_runs;
+            s.vb = ch.anim_staging_empty ? nullptr : ch.anim_vb;
+            s.ib = ch.anim_staging_empty ? nullptr : ch.anim_ib;
+            s.vert_count = ch.anim_vert_count;
+            s.all_white = ch.anim_all_white;
+            s.empty = ch.anim_staging_empty;
+            s.lo = ch.anim_staging_lo;
+            s.hi = ch.anim_staging_hi;
+            s.last_use_seq = ++g_snapshot_use_seq;
+            ch.active_snapshot = int(i);
+            update_chunk_snapshot_bytes(ch);
+            return;
+        }
+    }
+
+    while (ch.anim_snapshots.size() >= kMaxSnapshotsPerChunk) {
+        size_t oldest = SIZE_MAX;
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t i = 0; i < ch.anim_snapshots.size(); i++) {
+            if (int(i) == ch.active_snapshot) continue;
+            if (ch.anim_snapshots[i].last_use_seq < best_seq) {
+                best_seq = ch.anim_snapshots[i].last_use_seq;
+                oldest = i;
+            }
+        }
+        if (oldest == SIZE_MAX) break;
+        erase_chunk_snapshot(ch, oldest);
+    }
+
+    const size_t budget = snapshot_gpu_budget();
+    const gfx::Buffer* vb_ptr = ch.anim_staging_empty ? nullptr : ch.anim_vb.get();
+    const gfx::Buffer* ib_ptr = ch.anim_staging_empty ? nullptr : ch.anim_ib.get();
+    while (g_snapshot_gpu_bytes + snapshot_additional_bytes(ch, vb_ptr, ib_ptr) > budget) {
+        if (!evict_oldest_inactive_snapshot()) break;
+    }
+    if (g_snapshot_gpu_bytes + snapshot_additional_bytes(ch, vb_ptr, ib_ptr) > budget) return;
+
+    Cache::AnimSnapshot snap;
+    snap.frames = std::move(frames);
+    snap.runs = ch.anim_runs;
+    snap.vb = ch.anim_staging_empty ? nullptr : ch.anim_vb;
+    snap.ib = ch.anim_staging_empty ? nullptr : ch.anim_ib;
+    snap.vert_count = ch.anim_vert_count;
+    snap.all_white = ch.anim_all_white;
+    snap.empty = ch.anim_staging_empty;
+    snap.lo = ch.anim_staging_lo;
+    snap.hi = ch.anim_staging_hi;
+    snap.last_use_seq = ++g_snapshot_use_seq;
+    ch.anim_snapshots.push_back(std::move(snap));
+    ch.active_snapshot = int(ch.anim_snapshots.size() - 1);
+    update_chunk_snapshot_bytes(ch);
+}
+
 void free_geometry(Cache& c, Cache::Chunk& ch) {
     if (ch.built) c.built_count--;
+    clear_chunk_snapshots(ch);
     ch.built = false;
     ch.dirty = true;
     ch.static_gpu_dirty = true;
@@ -652,12 +863,12 @@ void free_geometry(Cache& c, Cache::Chunk& ch) {
     ch.anim_gpu_dirty = true;
     ch.anim_ib_dirty = true;
     ch.anim_empty = true;
+    ch.anim_staging_empty = true;
     ch.anim_vert_count = 0;
     ch.anim_vb.reset();
     ch.anim_ib.reset();
-    ch.uniform_anim = Tilemap::kNone;
-    ch.uniform_frame = -1;
     ch.has_anim = false;
+    ch.has_shifted_anim = false;
     ch.split = false;
     ch.bucketed = false;
     ch.has_static_rel = false;
@@ -666,6 +877,7 @@ void free_geometry(Cache& c, Cache::Chunk& ch) {
     ch.empty = true;
     std::vector<Vector3Int>().swap(ch.anim_cells);
     std::vector<Cache::AnimSlot>().swap(ch.anim_slots);
+    std::vector<Cache::ChunkAnimRef>().swap(ch.unique_anims);
     std::vector<uint8_t>().swap(ch.static_vb_bytes);
     std::vector<uint16_t>().swap(ch.static_idx);
     std::vector<Cache::Run>().swap(ch.static_runs);
@@ -727,6 +939,7 @@ struct ResolvedTile {
     Texture2D* alpha;
     const Sprite* sec_key;
     int32_t anim_frame;
+    uint16_t unique_slot;
     Color color;
     bool identity_mat;
     Matrix4 mat;
@@ -853,6 +1066,7 @@ bool emit_tile_layer(const Cache& c, const std::vector<ResolvedTile>& items, boo
             slot.tile_idx = r.tile_idx;
             slot.frame = r.anim_frame;
             slot.first_vert = first_vert;
+            slot.unique_slot = r.unique_slot;
             slot.patchable = is_standard_quad(sp) && sp->secondary_textures.empty();
             slot.tex = r.tex;
             slot.alpha = r.alpha;
@@ -884,24 +1098,17 @@ void combine_chunk_bounds(Cache::Chunk& ch) {
     }
 }
 
-void update_uniform_anim(const Tilemap& tm, Cache::Chunk& ch) {
-    ch.uniform_anim = Tilemap::kNone;
-    ch.uniform_frame = -1;
-    if (ch.anim_slots.empty()) return;
-    uint32_t anim_id = Tilemap::kNone;
-    int32_t frame = -1;
-    for (Cache::AnimSlot& s : ch.anim_slots) {
-        const Tilemap::Tile* t = resolve_anim_tile(tm, s);
-        if (!t || t->anim == Tilemap::kNone || t->anim_time_shift != 0.0f) return;
-        if (anim_id == Tilemap::kNone) {
-            anim_id = t->anim;
-            frame = s.frame;
-        } else if (t->anim != anim_id || s.frame != frame) {
-            return;
+uint16_t register_chunk_unique_anim(const Tilemap& tm, Cache::Chunk& ch, uint32_t anim_idx, int32_t& out_frame) {
+    for (size_t i = 0; i < ch.unique_anims.size(); i++) {
+        if (ch.unique_anims[i].anim_idx == anim_idx) {
+            out_frame = ch.unique_anims[i].frame;
+            return uint16_t(i);
         }
     }
-    ch.uniform_anim = anim_id;
-    ch.uniform_frame = frame;
+    out_frame = tm.current_frame_for_anim(anim_idx, 0.0f);
+    const uint16_t slot = uint16_t(ch.unique_anims.size());
+    ch.unique_anims.push_back({anim_idx, out_frame});
+    return slot;
 }
 
 bool cell_non_overlapping(const Cache& c, float rel_min_x, float rel_max_x, float rel_min_y, float rel_max_y) {
@@ -915,8 +1122,13 @@ bool cell_non_overlapping(const Cache& c, float rel_min_x, float rel_max_x, floa
 }
 
 void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
+    const bool prev_built = ch.built;
+    const bool prev_split = ch.split;
     ch.anim_cells.clear();
     ch.anim_slots.clear();
+    ch.unique_anims.clear();
+    ch.has_shifted_anim = false;
+    ch.active_snapshot = -1;
     ch.static_vb_bytes.clear();
     ch.static_idx.clear();
     ch.static_runs.clear();
@@ -935,8 +1147,6 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
     ch.has_static_rel = false;
     ch.static_rel_min_x = ch.static_rel_max_x = ch.static_rel_min_y = ch.static_rel_max_y = 0.0f;
     ch.rel_min_x = ch.rel_max_x = ch.rel_min_y = ch.rel_max_y = 0.0f;
-    ch.uniform_anim = Tilemap::kNone;
-    ch.uniform_frame = -1;
 
     static std::vector<ResolvedTile> resolved;
     static std::vector<ResolvedTile> static_resolved;
@@ -961,11 +1171,18 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         if (tile_idx == Tilemap::kNone) continue;
         const Tilemap::Tile& t = tm.tiles[tile_idx];
         const bool is_anim = t.anim != Tilemap::kNone;
+        int32_t af = -1;
+        uint16_t uslot = 0xffffu;
         if (is_anim) {
             has_anim = true;
             ch.anim_cells.push_back(t.pos);
+            if (t.anim_time_shift != 0.0f) {
+                ch.has_shifted_anim = true;
+                af = tm.current_frame(t);
+            } else {
+                uslot = register_chunk_unique_anim(tm, ch, t.anim, af);
+            }
         }
-        const int32_t af = is_anim ? tm.current_frame(t) : -1;
         Sprite* sp = (af >= 0) ? tm.anims[t.anim].sprites[size_t(af)]
                                : (t.sprite < tm.sprites.size() ? tm.sprites[t.sprite] : nullptr);
         if (!sp || sp->is_destroyed() || sp->positions.empty() || sp->indices.empty()) {
@@ -974,6 +1191,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
                 slot.pos = t.pos;
                 slot.tile_idx = tile_idx;
                 slot.frame = af;
+                slot.unique_slot = uslot;
                 slot.patchable = false;
                 null_anim_slots.push_back(slot);
             }
@@ -991,6 +1209,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
         r.sec_key = sp->secondary_textures.empty() ? nullptr : sp;
         r.anim_frame = af;
+        r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
 
         const bool tm_id = (t.matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t.matrix]);
@@ -1105,9 +1324,12 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         }
     }
 
+    if (prev_built && ch.split != prev_split) clear_chunk_snapshots(ch);
+    ch.anim_staging_lo = ch.anim_lo;
+    ch.anim_staging_hi = ch.anim_hi;
+    ch.anim_staging_empty = ch.anim_empty;
     combine_chunk_bounds(ch);
     ch.has_anim = has_anim;
-    update_uniform_anim(tm, ch);
     if (!ch.built) c.built_count++;
     ch.built = true;
     ch.dirty = false;
@@ -1123,6 +1345,9 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
     ch.anim_idx.clear();
     ch.anim_runs.clear();
     ch.anim_slots.clear();
+    ch.unique_anims.clear();
+    ch.has_shifted_anim = false;
+    ch.active_snapshot = -1;
     ch.anim_vert_count = 0;
     ch.anim_all_white = true;
     ch.anim_empty = true;
@@ -1142,13 +1367,21 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         if (tile_idx == Tilemap::kNone) continue;
         const Tilemap::Tile& t = tm.tiles[tile_idx];
         if (t.anim == Tilemap::kNone) continue;
-        const int32_t af = tm.current_frame(t);
+        int32_t af = -1;
+        uint16_t uslot = 0xffffu;
+        if (t.anim_time_shift != 0.0f) {
+            ch.has_shifted_anim = true;
+            af = tm.current_frame(t);
+        } else {
+            uslot = register_chunk_unique_anim(tm, ch, t.anim, af);
+        }
         Sprite* sp = (af >= 0 && t.anim < tm.anims.size()) ? tm.anims[t.anim].sprites[size_t(af)] : nullptr;
         if (!sp || sp->is_destroyed() || sp->positions.empty() || sp->indices.empty()) {
             Cache::AnimSlot slot;
             slot.pos = t.pos;
             slot.tile_idx = tile_idx;
             slot.frame = af;
+            slot.unique_slot = uslot;
             slot.patchable = false;
             null_anim_slots.push_back(slot);
             continue;
@@ -1161,6 +1394,7 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
         r.sec_key = sp->secondary_textures.empty() ? nullptr : sp;
         r.anim_frame = af;
+        r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
         const bool tm_id = (t.matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t.matrix]);
         r.identity_mat = c.orientation_identity && tm_id;
@@ -1202,8 +1436,10 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         ch.anim_ib_dirty = !same_ib;
         ch.anim_gpu_dirty = true;
     }
+    ch.anim_staging_lo = ch.anim_lo;
+    ch.anim_staging_hi = ch.anim_hi;
+    ch.anim_staging_empty = ch.anim_empty;
     combine_chunk_bounds(ch);
-    update_uniform_anim(tm, ch);
     c.builds++;
     c.anim_rebuilds++;
 }
@@ -1211,17 +1447,53 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
 enum class AnimUpdate { Unchanged, Patched, RebuildAnim, NeedsRebuild };
 
 // Checks animated tiles in a built chunk:
-// - Fast O(1) exit when all animated tiles share one animation and its frame hasn't changed.
+// - Fast O(unique_anims) exit when no cell carries a custom time shift and no animation changed frame.
+// - O(1) GPU snapshot cache hit when the chunk's animation frame tuple was already built & uploaded.
 // - Patches only the animated VB in place when frames change on compatible quads with the same texture.
 // - Rebuilds only the animated layer (RebuildAnim) on a split chunk when textures/meshes change while
 //   remaining non-overlapping, leaving the static VB/IB untouched.
 // - Falls back to NeedsRebuild only if an animated frame grows enough to overlap neighboring cells.
 AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
     if (ch.anim_slots.empty()) return AnimUpdate::Unchanged;
-    if (ch.uniform_anim != Tilemap::kNone &&
-        tm.current_frame_for_anim(ch.uniform_anim, 0.0f) == ch.uniform_frame) {
-        return AnimUpdate::Unchanged;
+
+    const bool use_fast_anim = !ch.has_shifted_anim && !ch.unique_anims.empty();
+    static std::vector<int32_t> cur_frames;
+    if (use_fast_anim) {
+        const size_t n = ch.unique_anims.size();
+        cur_frames.resize(n);
+        bool any_u_changed = false;
+        for (size_t i = 0; i < n; i++) {
+            const int32_t f = tm.current_frame_for_anim(ch.unique_anims[i].anim_idx, 0.0f);
+            cur_frames[i] = f;
+            if (f != ch.unique_anims[i].frame) any_u_changed = true;
+        }
+        if (!any_u_changed) return AnimUpdate::Unchanged;
+
+        // Check cached animated-layer GPU snapshots before touching CPU vertices or uploading buffers.
+        if (tilemap_anim_cache_enabled()) {
+            for (size_t i = 0; i < ch.anim_snapshots.size(); i++) {
+                Cache::AnimSnapshot& snap = ch.anim_snapshots[i];
+                if (snap.frames == cur_frames) {
+                    snap.last_use_seq = ++g_snapshot_use_seq;
+                    ch.active_snapshot = int(i);
+                    ch.anim_lo = snap.lo;
+                    ch.anim_hi = snap.hi;
+                    ch.anim_empty = snap.empty;
+                    combine_chunk_bounds(ch);
+                    for (size_t u = 0; u < n; u++) ch.unique_anims[u].frame = cur_frames[u];
+                    return AnimUpdate::Unchanged;
+                }
+            }
+        }
     }
+
+    const bool was_snapshot = (ch.active_snapshot >= 0);
+    ch.active_snapshot = -1;
+
+    auto slot_frame = [&](const Cache::AnimSlot& s, const Tilemap::Tile& t) -> int32_t {
+        if (use_fast_anim && s.unique_slot < cur_frames.size()) return cur_frames[s.unique_slot];
+        return tm.current_frame(t);
+    };
 
     bool any_changed = false;
     bool needs_anim_rebuild = false;
@@ -1232,7 +1504,7 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
     for (Cache::AnimSlot& s : ch.anim_slots) {
         const Tilemap::Tile* t = resolve_anim_tile(tm, s);
         if (!t || t->anim == Tilemap::kNone) return AnimUpdate::NeedsRebuild;
-        const int32_t f = tm.current_frame(*t);
+        const int32_t f = slot_frame(s, *t);
         const bool changed = (f != s.frame);
         if (changed) any_changed = true;
 
@@ -1279,17 +1551,33 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
             return AnimUpdate::NeedsRebuild;
         }
     }
-    if (!any_changed) return AnimUpdate::Unchanged;
+    if (!any_changed) {
+        if (was_snapshot) {
+            ch.anim_lo = ch.anim_staging_lo;
+            ch.anim_hi = ch.anim_staging_hi;
+            ch.anim_empty = ch.anim_staging_empty;
+            combine_chunk_bounds(ch);
+            if (use_fast_anim) {
+                for (size_t u = 0; u < ch.unique_anims.size(); u++) ch.unique_anims[u].frame = cur_frames[u];
+                if (device()) store_active_snapshot(ch);
+            }
+        }
+        return AnimUpdate::Unchanged;
+    }
     if (needs_anim_rebuild) return AnimUpdate::RebuildAnim;
 
     const size_t vstride = ch.anim_all_white ? sizeof(TileVertex) : sizeof(TileVertexCol);
     if (ch.anim_vb_bytes.size() < size_t(ch.anim_vert_count) * vstride)
         return ch.split ? AnimUpdate::RebuildAnim : AnimUpdate::NeedsRebuild;
 
+    ch.anim_lo = ch.anim_staging_lo;
+    ch.anim_hi = ch.anim_staging_hi;
+    ch.anim_empty = ch.anim_staging_empty;
+
     for (Cache::AnimSlot& s : ch.anim_slots) {
         const Tilemap::Tile* t = resolve_anim_tile(tm, s);
         if (!t) return AnimUpdate::NeedsRebuild;
-        const int32_t f = tm.current_frame(*t);
+        const int32_t f = slot_frame(s, *t);
         if (f == s.frame) continue;
         Sprite* sp = tm.anims[t->anim].sprites[size_t(f)];
         const Vector3 center = cell_center(c.geometry, c.anchor, t->pos);
@@ -1324,8 +1612,13 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
         ch.rel_min_y = rel_min_y;
         ch.rel_max_y = rel_max_y;
     }
+    ch.anim_staging_lo = ch.anim_lo;
+    ch.anim_staging_hi = ch.anim_hi;
+    ch.anim_staging_empty = ch.anim_empty;
     combine_chunk_bounds(ch);
-    update_uniform_anim(tm, ch);
+    if (use_fast_anim) {
+        for (size_t u = 0; u < ch.unique_anims.size(); u++) ch.unique_anims[u].frame = cur_frames[u];
+    }
     ch.anim_gpu_dirty = true;
     c.builds++;
     return AnimUpdate::Patched;
@@ -1480,7 +1773,7 @@ constexpr size_t kPrewarmChunkByteBudget = size_t(16) << 20;
 size_t chunk_resident_bytes(const Cache::Chunk& ch) {
     const size_t gpu_bytes = ch.static_vb_bytes.size() + ch.static_idx.size() * sizeof(uint16_t) +
                              ch.anim_vb_bytes.size() + ch.anim_idx.size() * sizeof(uint16_t);
-    return gpu_bytes * 2;  // GPU buffer + CPU staging copy
+    return gpu_bytes * 2 + ch.snapshot_gpu_bytes;  // GPU buffer + CPU staging copy + cached anim snapshots
 }
 
 // Gives back the geometry of chunks out of view for more than maxFrameAge frames, least recently used first, while
@@ -1620,33 +1913,58 @@ bool upload_chunk_gpu(Cache& c, Cache::Chunk& ch) {
         }
         if (ch.static_vb && ch.static_ib) ok = true;
     }
-    if (!ch.anim_empty) {
+    if (tilemap_anim_cache_enabled() && ch.active_snapshot >= 0) {
+        const Cache::AnimSnapshot& snap = ch.anim_snapshots[size_t(ch.active_snapshot)];
+        if (!snap.empty && snap.vb && snap.ib) ok = true;
+    } else if (!ch.anim_empty) {
         if (ch.anim_gpu_dirty || !ch.anim_vb || !ch.anim_ib) {
             if (!ch.anim_vb_bytes.empty() && !ch.anim_idx.empty()) {
-                bool uploaded = false;
-                if (!ch.anim_ib_dirty && ch.anim_vb && ch.anim_ib &&
-                    ch.anim_vb->usage == gfx::BufferUsage::Dynamic && ch.anim_vb->size >= ch.anim_vb_bytes.size()) {
-                    // Use write_buffer (persistent across frames) rather than update_buffer (single-frame transient on GXM).
-                    if (dev->write_buffer(ch.anim_vb.get(), 0, ch.anim_vb_bytes.data(), ch.anim_vb_bytes.size())) {
-                        ch.anim_gpu_dirty = false;
-                        c.anim_uploads++;
-                        uploaded = true;
-                    }
-                }
-                if (!uploaded) {
-                    ch.anim_vb = dev->create_buffer(gfx::BufferKind::Vertex, ch.anim_vb_bytes.size(),
-                                                    ch.anim_vb_bytes.data(), gfx::BufferUsage::Dynamic);
-                    if (ch.anim_ib_dirty || !ch.anim_ib) {
-                        ch.anim_ib = dev->create_buffer(gfx::BufferKind::Index, ch.anim_idx.size() * sizeof(uint16_t),
-                                                        ch.anim_idx.data(), gfx::BufferUsage::Static);
-                    }
-                    if (ch.anim_vb && ch.anim_ib) {
+                const size_t ib_bytes = ch.anim_idx.size() * sizeof(uint16_t);
+                const size_t need_bytes = ch.anim_vb_bytes.size() + ((ch.anim_ib_dirty || !ch.anim_ib) ? ib_bytes : 0);
+                if (snapshot_eligible(ch) && need_bytes <= snapshot_gpu_budget()) {
+                    std::shared_ptr<gfx::Buffer> new_vb = dev->create_buffer(
+                        gfx::BufferKind::Vertex, ch.anim_vb_bytes.size(), ch.anim_vb_bytes.data(),
+                        gfx::BufferUsage::Static);
+                    std::shared_ptr<gfx::Buffer> new_ib =
+                        (!ch.anim_ib_dirty && ch.anim_ib)
+                            ? ch.anim_ib
+                            : std::shared_ptr<gfx::Buffer>(dev->create_buffer(
+                                  gfx::BufferKind::Index, ib_bytes, ch.anim_idx.data(), gfx::BufferUsage::Static));
+                    if (new_vb && new_ib) {
+                        ch.anim_vb = std::move(new_vb);
+                        ch.anim_ib = std::move(new_ib);
                         ch.anim_gpu_dirty = false;
                         ch.anim_ib_dirty = false;
                         c.anim_uploads++;
-                    } else {
-                        ch.anim_vb.reset();
-                        ch.anim_ib.reset();
+                        store_active_snapshot(ch);
+                    }
+                } else {
+                    bool uploaded = false;
+                    if (!ch.anim_ib_dirty && ch.anim_vb && ch.anim_ib &&
+                        ch.anim_vb->usage == gfx::BufferUsage::Dynamic &&
+                        ch.anim_vb->size >= ch.anim_vb_bytes.size() && ch.anim_vb.use_count() == 1) {
+                        // Use write_buffer (persistent across frames) rather than update_buffer (single-frame transient on GXM).
+                        if (dev->write_buffer(ch.anim_vb.get(), 0, ch.anim_vb_bytes.data(), ch.anim_vb_bytes.size())) {
+                            ch.anim_gpu_dirty = false;
+                            c.anim_uploads++;
+                            uploaded = true;
+                        }
+                    }
+                    if (!uploaded) {
+                        ch.anim_vb = dev->create_buffer(gfx::BufferKind::Vertex, ch.anim_vb_bytes.size(),
+                                                        ch.anim_vb_bytes.data(), gfx::BufferUsage::Dynamic);
+                        if (ch.anim_ib_dirty || !ch.anim_ib) {
+                            ch.anim_ib = dev->create_buffer(gfx::BufferKind::Index, ib_bytes, ch.anim_idx.data(),
+                                                            gfx::BufferUsage::Static);
+                        }
+                        if (ch.anim_vb && ch.anim_ib) {
+                            ch.anim_gpu_dirty = false;
+                            ch.anim_ib_dirty = false;
+                            c.anim_uploads++;
+                        } else {
+                            ch.anim_vb.reset();
+                            ch.anim_ib.reset();
+                        }
                     }
                 }
             }
@@ -1659,8 +1977,6 @@ bool upload_chunk_gpu(Cache& c, Cache::Chunk& ch) {
 void submit_chunk_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, gfx::Buffer* vb, gfx::Buffer* ib,
                       bool all_white, const Cache::Run& run) {
     if (run.index_count == 0 || run.vertex_count == 0 || !vb || !ib) return;
-    static PropertySheet overrides;
-    fill_run_overrides(r, run, overrides);
 
     const uint32_t stride = uint32_t(all_white ? sizeof(TileVertex) : sizeof(TileVertexCol));
     gfx::VertexAttrib attribs[3];
@@ -1681,6 +1997,16 @@ void submit_chunk_run(const TilemapRenderer* r, Material* mat, const Matrix4& wo
     call.first_index = run.first_index;
     call.index_count = run.index_count;
     call.topology = gfx::Topology::Triangles;
+
+    if (tilemap_anim_cache_enabled() && !r->property_block_if_any() && !run.alpha &&
+        (!run.sprite || run.sprite->secondary_textures.empty())) {
+        Texture* main_tex = run.texture ? static_cast<Texture*>(run.texture) : static_cast<Texture*>(white_texture());
+        submit_plain_sprite_draw(mat, main_tex, world, call);
+        return;
+    }
+
+    static PropertySheet overrides;
+    fill_run_overrides(r, run, overrides);
     submit_draw_call(mat, &overrides, nullptr, world, true, call);
 }
 
@@ -1710,11 +2036,18 @@ size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, in
     Cache& c = *r->cache;
     auto prepare_chunk = [&](Cache::Chunk& ch) -> bool {
         if (!ch.built || ch.dirty) {
+            clear_chunk_snapshots(ch);
             build_chunk(c, *tm, ch);
+            if (ch.anim_empty && ch.has_anim && device()) store_active_snapshot(ch);
         } else {
             const AnimUpdate au = update_animated_chunk(c, *tm, ch);
-            if (au == AnimUpdate::RebuildAnim) rebuild_anim_layer(c, *tm, ch);
-            else if (au == AnimUpdate::NeedsRebuild) build_chunk(c, *tm, ch);
+            if (au == AnimUpdate::RebuildAnim) {
+                rebuild_anim_layer(c, *tm, ch);
+                if (ch.anim_empty && ch.has_anim && device()) store_active_snapshot(ch);
+            } else if (au == AnimUpdate::NeedsRebuild) {
+                build_chunk(c, *tm, ch);
+                if (ch.anim_empty && ch.has_anim && device()) store_active_snapshot(ch);
+            }
         }
         return !ch.empty;
     };
@@ -1758,8 +2091,15 @@ TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r) {
     s.static_uploads = r->cache->static_uploads;
     s.anim_uploads = r->cache->anim_uploads;
     s.anim_rebuilds = r->cache->anim_rebuilds;
+    for (const Cache::Chunk& ch : r->cache->chunks) {
+        s.anim_snapshots += ch.anim_snapshots.size();
+        s.anim_snapshot_bytes += ch.snapshot_gpu_bytes;
+    }
     return s;
 }
+
+void set_tilemap_anim_cache_for_test(int state) { g_tilemap_anim_cache_override = state; }
+void set_tilemap_anim_cache_budget_for_test(size_t max_bytes) { g_tilemap_anim_cache_budget_override = max_bytes; }
 
 namespace {
 
@@ -1981,13 +2321,22 @@ void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t
     const Matrix4 local_to_clip = cam && !cam->is_destroyed() ? local_to_clip_for(cam, world) : Matrix4::identity();
     tilemap_prepare_view(r, local_to_clip, frame_number(), true);
     Cache& c = *r->cache;
+    const bool use_cache = tilemap_anim_cache_enabled();
     for (uint32_t i : c.visible) {
         Cache::Chunk& ch = c.chunks[i];
         if (!upload_chunk_gpu(c, ch)) continue;
         for (const auto& run : ch.static_runs)
             submit_chunk_run(r, mat, world, ch.static_vb.get(), ch.static_ib.get(), ch.static_all_white, run);
-        for (const auto& run : ch.anim_runs)
-            submit_chunk_run(r, mat, world, ch.anim_vb.get(), ch.anim_ib.get(), ch.anim_all_white, run);
+        if (use_cache && ch.active_snapshot >= 0) {
+            const Cache::AnimSnapshot& snap = ch.anim_snapshots[size_t(ch.active_snapshot)];
+            if (!snap.empty && snap.vb && snap.ib) {
+                for (const auto& run : snap.runs)
+                    submit_chunk_run(r, mat, world, snap.vb.get(), snap.ib.get(), snap.all_white, run);
+            }
+        } else {
+            for (const auto& run : ch.anim_runs)
+                submit_chunk_run(r, mat, world, ch.anim_vb.get(), ch.anim_ib.get(), ch.anim_all_white, run);
+        }
     }
 }
 

@@ -511,6 +511,7 @@ Sprite* make_sized_quad_sprite(Texture2D* tex, float w, float h) {
 }
 
 void test_gpu_cache_and_patch_invariants() {
+    set_tilemap_anim_cache_for_test(0);  // exercise the uncached in-place write_buffer / rebuild fallback path
     TransientRingTestDevice fake;
     set_device_for_test(&fake);
 
@@ -895,6 +896,254 @@ void test_gpu_cache_and_patch_invariants() {
     retire_object(tex_b);
     flush_graveyard();
     set_device_for_test(nullptr);
+    set_tilemap_anim_cache_for_test(-1);
+}
+
+void test_anim_snapshot_cache() {
+    set_tilemap_anim_cache_for_test(1);
+    set_tilemap_anim_cache_budget_for_test(0);
+    TransientRingTestDevice fake;
+    set_device_for_test(&fake);
+
+    Material* mat = make_dummy_material(&fake);
+    auto* tex_a = new Texture2D();
+    auto* tex_b = new Texture2D();
+
+    // 1. Split chunk (10 static + 2 animated tiles switching textures): static VB uploaded once and never duplicated
+    //    in snapshots; cycling animated frames hits cached snapshots with 0 builds, 0 uploads, and 0 buffer allocs.
+    {
+        Sprite* sa = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* sb = make_sized_quad_sprite(tex_b, 0.5f, 0.5f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites.push_back(sa);
+        for (int x = 0; x < 10; x++) {
+            auto& c = tm->cell({x, 0, 0});
+            c.sprite = 0; c.color = 0; c.matrix = 0;
+        }
+        Tilemap::CellData cd;
+        cd.sprite = sa;
+        cd.animated = true;
+        cd.anim.sprites = {sa, sb};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 1, 0}, nullptr, cd);
+        tm->set_cell({1, 1, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        const size_t anim_vb = (2 * 4 * 20 + 15) & ~size_t(15);  // 160 B (anim layer only, not 10 static tiles!)
+        const size_t anim_ib = (2 * 6 * 2 + 15) & ~size_t(15);   // 32 B
+
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const uint64_t bufs_f0 = fake.buffers_created;
+        TilemapCacheStats st0 = tilemap_cache_stats(r);
+        expect(st0.static_uploads == 1 && st0.anim_uploads == 1 && st0.anim_snapshots == 1 &&
+                   st0.anim_snapshot_bytes == anim_vb + anim_ib,
+               "snapshot cache: split chunk snapshots only the 2-tile anim layer (static layer untouched)");
+
+        player::state.time = 1.0;  // texture switch tex_a -> tex_b (same IB topology -> shares anim IB)
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const uint64_t bufs_f1 = fake.buffers_created;
+        TilemapCacheStats st1 = tilemap_cache_stats(r);
+        expect(st1.static_uploads == 1 && st1.anim_rebuilds == 1 && bufs_f1 == bufs_f0 + 1 &&
+                   fake.write_buffer_calls == 0 && st1.anim_snapshots == 2 &&
+                   st1.anim_snapshot_bytes == 2 * anim_vb + anim_ib,
+               "snapshot cache: texture switch in split chunk shares anim IB and never re-uploads static layer");
+
+        // Cycle back after transient ring recycles: 0 builds, 0 uploads, 0 allocs, exact vertices.
+        for (int i = 0; i < 3; i++) fake.present(0);
+        player::state.time = 2.0;  // frame 0 (1x1)
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        TilemapCacheStats st2 = tilemap_cache_stats(r);
+        expect(fake.buffers_created == bufs_f1 && fake.write_buffer_calls == 0 && st2.builds == st1.builds &&
+                   st2.anim_uploads == st1.anim_uploads && st2.anim_rebuilds == st1.anim_rebuilds &&
+                   fake.draws.size() == 2,
+               "snapshot cache: cycling back to frame 0 is a zero-build zero-upload hit");
+
+        player::state.time = 3.0;  // frame 1 (0.5x0.5)
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        TilemapCacheStats st3 = tilemap_cache_stats(r);
+        expect(fake.buffers_created == bufs_f1 && st3.builds == st1.builds && st3.anim_uploads == st1.anim_uploads &&
+                   fake.draws.size() == 2,
+               "snapshot cache: cycling back to frame 1 is a zero-build zero-upload hit");
+        float pos1[3] = {};
+        if (fake.draws.size() == 2 && fake.draws[1].vertices.size() >= 12)
+            std::memcpy(pos1, fake.draws[1].vertices.data(), sizeof pos1);
+        expect(near(pos1[0], -0.25f) && near(pos1[1], 0.75f),
+               "snapshot cache: cached split anim frame 1 vertices are exact");
+
+        // Cell edit invalidates cached snapshots and rebuilds cleanly.
+        tm->find({0, 1, 0})->color = tm->add_color({1, 0, 0, 1});
+        tm->touch_cell({0, 1, 0});
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(tilemap_cache_stats(r).anim_snapshots == 1 && tilemap_cache_stats(r).builds == st1.builds + 1,
+               "snapshot cache: cell edit clears stale snapshots and rebuilds");
+
+        invalidate_tilemap_geometry();
+        TilemapCacheStats st_inv = tilemap_cache_stats(r);
+        expect(st_inv.anim_snapshots == 0 && st_inv.anim_snapshot_bytes == 0,
+               "snapshot cache: invalidate_tilemap_geometry clears snapshots and accounted bytes");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(sa);
+        retire_object(sb);
+        flush_graveyard();
+    }
+
+    // 2. Multi-animation chunk (2 distinct animations) caches all 4 (f0, f1) tuples and cycles with 0 builds/uploads.
+    {
+        Sprite* s0 = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* s1 = make_sized_quad_sprite(tex_a, 0.5f, 0.5f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd1;
+        cd1.sprite = s0;
+        cd1.animated = true;
+        cd1.anim.sprites = {s0, s1};
+        cd1.anim.speed = 1.0f;  // changes every 1.0 s
+        Tilemap::CellData cd2 = cd1;
+        cd2.anim.speed = 2.0f;  // changes every 0.5 s
+        tm->set_cell({0, 0, 0}, nullptr, cd1);
+        tm->set_cell({1, 0, 0}, nullptr, cd2);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        // Warm all 4 combinations: t = 0.0 (0,0), 0.5 (0,1), 1.0 (1,0), 1.5 (1,1).
+        for (double t : {0.0, 0.5, 1.0, 1.5}) {
+            player::state.time = t;
+            draw_tilemap(nullptr, r, nullptr, 0);
+        }
+        const TilemapCacheStats warm = tilemap_cache_stats(r);
+        const uint64_t bufs_warm = fake.buffers_created;
+        expect(warm.anim_snapshots == 4, "snapshot cache: multi-anim chunk caches all 4 frame combinations");
+
+        // Non-tick frames and cycling back through all 4 combinations trigger 0 builds and 0 uploads.
+        for (double t : {1.6, 2.0, 2.5, 3.0, 3.5}) {
+            player::state.time = t;
+            draw_tilemap(nullptr, r, nullptr, 0);
+        }
+        const TilemapCacheStats after = tilemap_cache_stats(r);
+        expect(after.builds == warm.builds && after.anim_uploads == warm.anim_uploads &&
+                   fake.buffers_created == bufs_warm,
+               "snapshot cache: multi-anim chunk cycles through all 4 tuples with 0 builds and 0 uploads");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(s0);
+        retire_object(s1);
+        flush_graveyard();
+    }
+
+    // 3. Non-standard mesh <-> standard quad IB cycling, tight-budget LRU eviction, and anim_time_shift fallback.
+    {
+        Sprite* strip = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        strip->positions = {{-0.5f, -0.5f, 0}, {-0.5f, 0.5f, 0}, {0.5f, -0.5f, 0}, {0.5f, 0.5f, 0}};
+        strip->indices = {0, 1, 2, 2, 1, 3};
+        strip->recompute_bounds();
+        Sprite* quad = make_sized_quad_sprite(tex_a, 0.6f, 0.6f);
+        Sprite* small = make_sized_quad_sprite(tex_b, 0.4f, 0.4f);
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd;
+        cd.sprite = strip;
+        cd.animated = true;
+        cd.anim.sprites = {strip, quad, small};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        const std::vector<uint16_t> strip_idx = {0, 1, 2, 2, 1, 3};
+        const std::vector<uint16_t> quad_idx = {0, 1, 2, 0, 2, 3};
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 1 && fake.draws[0].indices == strip_idx, "snapshot cache: frame 0 draws strip IB");
+
+        player::state.time = 1.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 1 && fake.draws[0].indices == quad_idx, "snapshot cache: frame 1 draws quad IB");
+        const uint64_t bufs_warm = fake.buffers_created;
+        const uint64_t builds_warm = tilemap_cache_stats(r).builds;
+
+        player::state.time = 3.0;  // back to strip
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.buffers_created == bufs_warm && tilemap_cache_stats(r).builds == builds_warm &&
+                   fake.draws.size() == 1 && fake.draws[0].indices == strip_idx,
+               "snapshot cache: returning to strip hits cached strip IB with 0 allocs and 0 builds");
+
+        // Tight budget: room for at most 2 snapshots (1-tile VB=80B, IB=16B -> 2*80+2*16 = 192B).
+        invalidate_tilemap_geometry();
+        const size_t tight_budget = 2 * 80 + 2 * 16;
+        set_tilemap_anim_cache_budget_for_test(tight_budget);
+        for (double t : {0.0, 1.0, 2.0}) {
+            player::state.time = t;
+            draw_tilemap(nullptr, r, nullptr, 0);
+        }
+        TilemapCacheStats st_b = tilemap_cache_stats(r);
+        expect(st_b.anim_snapshots <= 2 && st_b.anim_snapshot_bytes <= tight_budget,
+               "snapshot cache: global GPU budget evicts oldest inactive snapshots");
+
+        // Returning to evicted frame 0 (strip) still draws exact strip indices within budget.
+        player::state.time = 3.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 1 && fake.draws[0].indices == strip_idx &&
+                   tilemap_cache_stats(r).anim_snapshot_bytes <= tight_budget,
+               "snapshot cache: returning to evicted frame renders exact strip IB within budget");
+
+        // Per-cell anim_time_shift != 0 falls back cleanly without snapshotting.
+        set_tilemap_anim_cache_budget_for_test(0);
+        tm->set_animation_time(*tm->find({0, 0, 0}), 0.5);
+        player::state.time = 0.0;
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(tilemap_cache_stats(r).anim_snapshots == 0,
+               "snapshot cache: anim_time_shift != 0 falls back cleanly without caching snapshots");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(strip);
+        retire_object(quad);
+        retire_object(small);
+        flush_graveyard();
+    }
+
+    retire_object(mat->shader);
+    retire_object(mat);
+    retire_object(tex_a);
+    retire_object(tex_b);
+    flush_graveyard();
+    set_device_for_test(nullptr);
+    set_tilemap_anim_cache_budget_for_test(0);
+    set_tilemap_anim_cache_for_test(-1);
 }
 
 void test_cell_index_stress() {
@@ -944,6 +1193,7 @@ int main() {
     test_grid_changes_rebuild();
     test_individual_order();
     test_gpu_cache_and_patch_invariants();
+    test_anim_snapshot_cache();
     test_cell_index_stress();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
