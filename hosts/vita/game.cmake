@@ -19,13 +19,23 @@ option(RADICAL_VITA_EXTENDED_MEMORY "ask for the extended user memory mode in th
 # player gets, ON only through tools/recovered/build.py --vita-test-controls.
 option(RADICAL_VITA_TEST_CONTROLS "honour run.txt's TEST-ONLY controls (test builds only)" OFF)
 
+# Optional prebuilt libradical_game_code.a (compiled from this package's cpp/ with the same dn2cpp/ABI/toolchain
+# inputs) so engine-only rebuilds skip re-compiling generated*.cpp and relink directly against the cached archive.
+# Must be an absolute path accompanied by a matching <archive>.abi-stamp sidecar written when the archive was built.
+set(RADICAL_VITA_PREBUILT_GAME_CODE "" CACHE STRING
+  "optional absolute path to prebuilt libradical_game_code.a with matching .abi-stamp; skips compiling cpp/generated*.cpp")
+
 if(NOT RADICAL_AOT_BACKEND STREQUAL "dn2cpp")
   message(FATAL_ERROR "RADICAL_AOT_BACKEND=${RADICAL_AOT_BACKEND}: the PS Vita builds with dn2cpp only "
                       "(the libil2cpp track is retired)")
 endif()
 
 set(_G ${RADICAL_VITA_GAME})
-foreach(f cpp radical-game.txt)
+set(_REQ_FILES radical-game.txt)
+if(NOT RADICAL_VITA_PREBUILT_GAME_CODE)
+  list(APPEND _REQ_FILES cpp)
+endif()
+foreach(f IN LISTS _REQ_FILES)
   if(NOT EXISTS ${_G}/${f})
     message(FATAL_ERROR "RADICAL_VITA_GAME=${_G} has no ${f}")
   endif()
@@ -85,7 +95,44 @@ set(RADICAL_DN2CPP_GC_MODE_DEFINES RADICAL_DN2CPP_GC_INCREMENTAL=${_GC_INCREMENT
   RADICAL_DN2CPP_GC_TIME_SLICE_MS=${RADICAL_GC_TIME_SLICE_MS})
 
 include(${CMAKE_SOURCE_DIR}/runtime/dn2cpp/dn2cpp_vita.cmake)
-radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
+if(RADICAL_VITA_PREBUILT_GAME_CODE)
+  if(NOT IS_ABSOLUTE "${RADICAL_VITA_PREBUILT_GAME_CODE}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_GAME_CODE must be an absolute path: ${RADICAL_VITA_PREBUILT_GAME_CODE}")
+  endif()
+  set(_PREBUILT_GAME_CODE "${RADICAL_VITA_PREBUILT_GAME_CODE}")
+  if(NOT EXISTS "${_PREBUILT_GAME_CODE}" OR IS_DIRECTORY "${_PREBUILT_GAME_CODE}")
+    message(FATAL_ERROR "RADICAL_VITA_PREBUILT_GAME_CODE does not name an existing archive: ${_PREBUILT_GAME_CODE}")
+  endif()
+  set(_PREBUILT_STAMP "${_PREBUILT_GAME_CODE}.abi-stamp")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_PREBUILT_GAME_CODE}" "${_PREBUILT_STAMP}")
+  radical_dn2cpp_game_code_abi_fingerprint(_EXPECTED_GAME_CODE_ABI)
+  if(NOT EXISTS "${_PREBUILT_STAMP}" OR IS_DIRECTORY "${_PREBUILT_STAMP}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_GAME_CODE requires sidecar ABI fingerprint stamp "
+      "${_PREBUILT_STAMP} (expected abi_fingerprint_v1=${_EXPECTED_GAME_CODE_ABI}); refusing unverified archive")
+  endif()
+  file(READ "${_PREBUILT_STAMP}" _ACTUAL_STAMP_RAW)
+  string(STRIP "${_ACTUAL_STAMP_RAW}" _ACTUAL_STAMP)
+  if(NOT _ACTUAL_STAMP MATCHES "^abi_fingerprint_v1=([0-9a-f]+)$")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_GAME_CODE sidecar stamp ${_PREBUILT_STAMP} is malformed: '${_ACTUAL_STAMP}' "
+      "(expected abi_fingerprint_v1=${_EXPECTED_GAME_CODE_ABI})")
+  endif()
+  set(_ACTUAL_GAME_CODE_ABI "${CMAKE_MATCH_1}")
+  if(NOT _ACTUAL_GAME_CODE_ABI STREQUAL _EXPECTED_GAME_CODE_ABI)
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_GAME_CODE ABI fingerprint mismatch for ${_PREBUILT_GAME_CODE}:\n"
+      "  expected: ${_EXPECTED_GAME_CODE_ABI}\n"
+      "  archive:  ${_ACTUAL_GAME_CODE_ABI} (from ${_PREBUILT_STAMP})\n"
+      "Rebuild libradical_game_code.a against the current Radical/dn2cpp ABI headers, compiler, and flags.")
+  endif()
+  add_library(radical_game_code STATIC IMPORTED)
+  set_target_properties(radical_game_code PROPERTIES IMPORTED_LOCATION "${_PREBUILT_GAME_CODE}")
+  message(STATUS "Radical Vita game code: using prebuilt archive ${_PREBUILT_GAME_CODE} (ABI ${_EXPECTED_GAME_CODE_ABI})")
+else()
+  radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
+endif()
 set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
 set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
 set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
