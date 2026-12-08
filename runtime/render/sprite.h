@@ -328,7 +328,9 @@ void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptiv
                       std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<uint16_t>& idx);
 
 // CPU-transform dynamic batching helpers for consecutive plain SpriteRenderers sharing material, textures, and
-// unmasked stencil state under finite affine transforms.
+// unmasked stencil state under finite affine transforms. High-vertex sprites above kMaxSpriteBatchVertices stay on
+// the cached geometry_pool VB/IB path where zero per-frame vertex upload beats CPU transform + transient ring copies.
+inline constexpr size_t kMaxSpriteBatchVertices = 64;
 struct SpriteBatchKey {
     Material* mat = nullptr;
     Texture* main_tex = nullptr;

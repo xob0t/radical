@@ -1785,6 +1785,7 @@ SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) 
     if (sr->mask_interaction == 1 || sr->mask_interaction == 2) return k;
     const Sprite* sp = sr->sprite;
     if (!sp || sp->is_destroyed() || !sr->game_object || !sp->secondary_textures.empty()) return k;
+    if (sr->draw_mode == 0 && sp->positions.size() > kMaxSpriteBatchVertices) return k;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
     const bool ok_mat = sprite_extended_batch_enabled() ? is_cpu_affine_matrix(world) : is_cpu_exact_matrix(world);
     if (!ok_mat) return k;
@@ -1848,6 +1849,7 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
         icount = sp->indices.size();
     }
     if (vcount == 0 || icount == 0) return true;
+    if (vcount > kMaxSpriteBatchVertices) return false;
     if (out_pos.size() + vcount > 65535u) return false;
     for (size_t k = 0; k < vcount; ++k) {
         if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) return false;
@@ -1923,6 +1925,7 @@ bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4&
         icount = sp->indices.size();
     }
     if (vcount == 0 || icount == 0) return true;
+    if (vcount > kMaxSpriteBatchVertices) return false;
     if (out_verts.size() + vcount > 65535u) return false;
     for (size_t k = 0; k < vcount; ++k) {
         if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) return false;
@@ -3156,7 +3159,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                             break;
                                         ++end;
                                     }
-                                    if (end > i) {
+                                    if (end > i + 1) {
                                         submit_sprite_batch(k0, batch_verts, batch_idx);
                                         i = end - 1;
                                         break;

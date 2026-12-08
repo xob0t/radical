@@ -2717,6 +2717,57 @@ int main() {
                 expect(idx == want_idx, "12e: rotated single-axis flipX swaps triangle winding");
                 sr1->flip_x = false;
             }
+
+            // 12f. High-vertex sprites above kMaxSpriteBatchVertices stay on cached geometry_pool VB/IB.
+            {
+                auto make_poly_sprite = [&](size_t nverts) {
+                    auto* sp = new Sprite();
+                    sp->texture = tex_a;
+                    sp->positions.resize(nverts, {0.0f, 0.0f, 0.0f});
+                    sp->uvs.resize(nverts, {0.0f, 0.0f});
+                    for (size_t k = 0; k < nverts; ++k) sp->positions[k] = {float(k), 1.0f, 0.0f};
+                    sp->indices = {0, 1, 2};
+                    return sp;
+                };
+                Sprite* sp_at_cap = make_poly_sprite(kMaxSpriteBatchVertices);
+                Sprite* sp_over_cap = make_poly_sprite(kMaxSpriteBatchVertices + 1);
+                Sprite* saved_sp = sr1->sprite;
+
+                sr1->draw_mode = 0;
+                sr1->sprite = sp_at_cap;
+                expect(sprite_batch_key(sr1, id).ok, "12f: sprite at kMaxSpriteBatchVertices is batchable");
+                std::vector<Vector3> pos;
+                std::vector<Vector2> uv;
+                std::vector<Color> col;
+                std::vector<uint16_t> idx;
+                expect(append_sprite_to_batch(sr1, id, pos, uv, col, idx),
+                       "12f: append_sprite_to_batch accepts kMaxSpriteBatchVertices");
+                expect_eq(pos.size(), kMaxSpriteBatchVertices, "12f: all cap vertices appended");
+
+                sr1->sprite = sp_over_cap;
+                expect(!sprite_batch_key(sr1, id).ok,
+                       "12f: sprite above kMaxSpriteBatchVertices rejects CPU-transform batching");
+                expect(!append_sprite_to_batch(sr1, id, pos, uv, col, idx),
+                       "12f: append_sprite_to_batch rejects sprite above kMaxSpriteBatchVertices");
+                expect_eq(pos.size(), kMaxSpriteBatchVertices, "12f: rejected sprite leaves batch untouched");
+
+                // Large tiled sprite (draw_mode == 2) exceeding kMaxSpriteBatchVertices also rejects batch append.
+                sr1->sprite = sp_a1;
+                sr1->draw_mode = 2;
+                sr1->size = {20.0f, 20.0f};
+                sr1->tile_mode = 0;
+                sp_a1->rect = {0, 0, 16, 16};
+                sp_a1->pixels_per_unit = 16.0f;
+                expect(!append_sprite_to_batch(sr1, id, pos, uv, col, idx),
+                       "12f: tiled sprite expanding past kMaxSpriteBatchVertices rejects batch append");
+                expect_eq(pos.size(), kMaxSpriteBatchVertices, "12f: rejected tiled sprite leaves batch untouched");
+
+                sr1->draw_mode = 0;
+                sr1->sprite = saved_sp;
+                retire_object(sp_at_cap);
+                retire_object(sp_over_cap);
+                flush_graveyard();
+            }
         }
 
         set_device_for_test(nullptr);
