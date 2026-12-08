@@ -1810,6 +1810,15 @@ void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
     }
 }
 
+bool sprite_shape_cache_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("RADICAL_SHAPE_CACHE");
+        if (!v || !*v) return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
+    }();
+    return on;
+}
+
 // A SpriteShapeRenderer's segments (sprite.h), as Unity lays them out: segment i's vertices follow the earlier
 // segments' (its first vertex is the sum of their vertexCount) and its indices follow theirs, counted from its own
 // first vertex. Each draws only its own vertex range: the fill with material 0 and the fill texture, the others with
@@ -1820,6 +1829,104 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
     if (ss->segments.empty() || ss->positions.empty() || ss->uv0.size() < ss->positions.size()) return;
     static std::vector<Color> scratch_col;
     static PropertySheet overrides;
+
+    // Fast path for Prepare()-committed shapes: bind cached geometry_pool VB + IB directly with zero
+    // per-frame index validation, vertex staging, or transient geometry copies.
+    if (ss->prepared && sprite_shape_cache_enabled()) {
+        gfx::Buffer* vb = nullptr;
+        gfx::Buffer* ib = nullptr;
+        uint32_t vb_off = 0, ib_off = 0;
+        if (ss->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
+            if (ss->gpu_geo_.segments.empty()) return;
+            const bool has_colors = ss->gpu_geo_.has_colors;
+            const bool white_tint = !has_colors && ss->color.r == 1.0f && ss->color.g == 1.0f &&
+                                    ss->color.b == 1.0f && ss->color.a == 1.0f;
+            gfx::Buffer* col_buf = nullptr;
+            uint32_t col_off = 0;
+            bool color_ok = true;
+            if (!has_colors && !white_tint) {
+                color_ok = upload_transient_constant_color(ss->color, col_buf, col_off);
+            }
+            if (color_ok) {
+                static const gfx::VertexAttrib kWhiteAttribs[2] = {
+                    {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+                    {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+                };
+                static const gfx::VertexAttrib kTintedAttribs[3] = {
+                    {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+                    {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+                    {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 1, 0},
+                };
+                static const gfx::VertexAttrib kInterleavedColor[3] = {
+                    {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+                    {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+                    {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 20},
+                };
+                const PropertySheet* pb = ss->property_block_if_any();
+                const bool has_pb = pb && !pb->all().empty();
+                const bool masked = ss->mask_interaction == 1 || ss->mask_interaction == 2;
+                for (const SpriteShapeRenderer::CachedSegment& seg : ss->gpu_geo_.segments) {
+                    const bool fill = seg.geom_index == 0;
+                    Material* mat = ss->active_material(fill || ss->shared_material_count() < 2 ? 0 : 1);
+                    if (!mat) mat = default_sprite_material();
+                    if (!mat) continue;
+                    Texture* tex = nullptr;
+                    if (fill) {
+                        if (ss->fill_texture && !ss->fill_texture->is_destroyed()) tex = ss->fill_texture;
+                    } else if (seg.sprite_index >= 0 && size_t(seg.sprite_index) < ss->sprites.size()) {
+                        const Sprite* sp = ss->sprites[size_t(seg.sprite_index)];
+                        if (sp && !sp->is_destroyed() && sp->texture && !sp->texture->is_destroyed()) tex = sp->texture;
+                    }
+                    Texture* main_tex = tex ? tex : static_cast<Texture*>(white_texture());
+                    gfx::DrawCall call;
+                    if (has_colors) {
+                        call.streams[0] = {vb, sizeof(SpriteBatchVert), vb_off + seg.vb_byte_offset};
+                        call.stream_count = 1;
+                        call.attribs = kInterleavedColor;
+                        call.attrib_count = 3;
+                    } else if (white_tint) {
+                        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off + seg.vb_byte_offset};
+                        call.stream_count = 1;
+                        call.attribs = kWhiteAttribs;
+                        call.attrib_count = 2;
+                    } else {
+                        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off + seg.vb_byte_offset};
+                        call.streams[1] = {col_buf, 0, col_off};
+                        call.stream_count = 2;
+                        call.attribs = kTintedAttribs;
+                        call.attrib_count = 3;
+                    }
+                    call.index_buffer = ib;
+                    call.index32 = false;
+                    call.first_index = ib_off / 2 + seg.first_index;
+                    call.index_count = seg.index_count;
+                    call.topology = gfx::Topology::Triangles;
+
+                    if (!has_pb) {
+                        if (!masked) {
+                            submit_plain_sprite_draw(mat, main_tex, world, call);
+                        } else {
+                            with_mask_test(ss, [&] { submit_plain_sprite_draw(mat, main_tex, world, call); });
+                        }
+                    } else {
+                        overrides = *pb;
+                        if (!overrides.find(prop_main_tex())) overrides.set_texture(prop_main_tex(), main_tex);
+                        if (!overrides.find(prop_renderer_color())) {
+                            const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                            overrides.set_vector(prop_renderer_color(), one);
+                        }
+                        if (!overrides.find(prop_flip())) {
+                            const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                            overrides.set_vector(prop_flip(), one);
+                        }
+                        if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 0.0f);
+                        with_mask_test(ss, [&] { submit_draw_call(mat, &overrides, nullptr, world, true, call); });
+                    }
+                }
+                return;
+            }
+        }
+    }
     size_t first_index = 0, first_vertex = 0;
     for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
         const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
@@ -1980,7 +2087,184 @@ void draw_trail_renderer(TrailRenderer* tr, const Vector3& cam_forward) {
 
 }  // namespace
 
+SpriteShapeRenderer::~SpriteShapeRenderer() {
+    begin_destroy();
+    release_gpu_geometry();
+}
+
+void SpriteShapeRenderer::on_retire() {
+    release_gpu_geometry();
+    Renderer::on_retire();
+}
+
+void SpriteShapeRenderer::release_gpu_geometry() const {
+    if (gpu_geo_.vb.valid()) {
+        geometry::release(gfx::BufferKind::Vertex, gpu_geo_.vb, gpu_geo_.vb_bytes);
+        gpu_geo_.vb = {};
+    }
+    if (gpu_geo_.ib.valid()) {
+        geometry::release(gfx::BufferKind::Index, gpu_geo_.ib, gpu_geo_.ib_bytes);
+        gpu_geo_.ib = {};
+    }
+    gpu_geo_.vb_bytes = 0;
+    gpu_geo_.ib_bytes = 0;
+    gpu_geo_.dev = nullptr;
+    gpu_geo_.segments.clear();
+    gpu_geo_.baked_color = {1, 1, 1, 1};
+    gpu_geo_.has_colors = false;
+    gpu_geo_.ready = false;
+    gpu_geo_.attempted = false;
+}
+
+void SpriteShapeRenderer::invalidate_gpu_geometry() {
+    release_gpu_geometry();
+    prepared = false;
+}
+
+bool SpriteShapeRenderer::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Buffer*& ib_out,
+                                              uint32_t& ib_off) const {
+    gfx::Device* dev = device();
+    if (!dev) return false;
+    if (gpu_geo_.dev != dev) release_gpu_geometry();
+    if (gpu_geo_.ready && (!gpu_geo_.has_colors || std::memcmp(&gpu_geo_.baked_color, &color, sizeof(Color)) == 0)) {
+        if (gpu_geo_.segments.empty()) {
+            vb_out = ib_out = nullptr;
+            vb_off = ib_off = 0;
+            return true;
+        }
+        if (gpu_geo_.vb.valid() && gpu_geo_.ib.valid()) {
+            vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb.page);
+            ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib.page);
+            if (vb_out && ib_out) {
+                vb_off = gpu_geo_.vb.offset;
+                ib_off = gpu_geo_.ib.offset;
+                return true;
+            }
+        }
+        release_gpu_geometry();
+    } else if (gpu_geo_.ready) {
+        release_gpu_geometry();
+    }
+    if (gpu_geo_.attempted) return false;
+    if (segments.empty() || positions.empty() || uv0.size() < positions.size()) return false;
+
+    gpu_geo_.dev = dev;
+    gpu_geo_.attempted = true;
+
+    static std::vector<uint8_t> vb_stage;
+    static std::vector<uint16_t> ib_stage;
+    vb_stage.clear();
+    ib_stage.clear();
+    std::vector<CachedSegment> cached_segs;
+    cached_segs.reserve(segments.size());
+
+    size_t first_index = 0, first_vertex = 0;
+    for (const Segment& seg : segments) {
+        const size_t count = size_t(std::max(0, seg.index_count));
+        const size_t vcount = size_t(std::max(0, seg.vertex_count));
+        const size_t base = first_vertex, at = first_index;
+        if (!count || !vcount) {
+            if (count <= indices.size() - std::min(at, indices.size())) first_index += count;
+            else first_index = indices.size();
+            if (vcount <= positions.size() - std::min(base, positions.size())) first_vertex += vcount;
+            else first_vertex = positions.size();
+            continue;
+        }
+        if (at > indices.size() || count > indices.size() - at ||
+            base > positions.size() || vcount > positions.size() - base) {
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
+                       "indices): not drawn", game_object ? game_object->name.c_str() : "?", base, vcount, positions.size(), at, count,
+                       indices.size());
+            break;
+        }
+        first_index = at + count;
+        first_vertex = base + vcount;
+        const uint16_t* idx = indices.data() + at;
+        uint16_t top = 0;
+        for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
+        if (top >= vcount) {
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
+                       game_object ? game_object->name.c_str() : "?", unsigned(top), vcount);
+            continue;
+        }
+
+        const size_t vb_byte_off = (vb_stage.size() + 15u) & ~size_t(15u);
+        const size_t vstride = has_colors ? sizeof(SpriteBatchVert) : sizeof(SpritePosUv);
+        if (vb_byte_off > UINT32_MAX || vcount > (size_t(UINT32_MAX) - vb_byte_off) / vstride ||
+            ib_stage.size() > UINT32_MAX || count > size_t(UINT32_MAX) - ib_stage.size()) {
+            return false;
+        }
+        vb_stage.resize(vb_byte_off + vcount * vstride, 0);
+        if (!has_colors) {
+            auto* dst = reinterpret_cast<SpritePosUv*>(vb_stage.data() + vb_byte_off);
+            for (size_t i = 0; i < vcount; i++) {
+                dst[i].pos = positions[base + i];
+                dst[i].uv = uv0[base + i];
+            }
+        } else {
+            auto* dst = reinterpret_cast<SpriteBatchVert*>(vb_stage.data() + vb_byte_off);
+            const float inv255 = 1.0f / 255.0f;
+            for (size_t i = 0; i < vcount; i++) {
+                dst[i].pos = positions[base + i];
+                dst[i].uv = uv0[base + i];
+                Color c = color;
+                if (base + i < colors.size()) {
+                    const Rgba8& v = colors[base + i];
+                    c = {c.r * (v.r * inv255), c.g * (v.g * inv255), c.b * (v.b * inv255), c.a * (v.a * inv255)};
+                }
+                dst[i].col = c;
+            }
+        }
+
+        CachedSegment cs;
+        cs.vb_byte_offset = uint32_t(vb_byte_off);
+        cs.first_index = uint32_t(ib_stage.size());
+        cs.index_count = uint32_t(count);
+        cs.geom_index = seg.geom_index;
+        cs.sprite_index = seg.sprite_index;
+        cached_segs.push_back(cs);
+
+        ib_stage.insert(ib_stage.end(), idx, idx + count);
+    }
+
+    if (cached_segs.empty()) {
+        gpu_geo_.segments.clear();
+        gpu_geo_.has_colors = has_colors;
+        gpu_geo_.baked_color = color;
+        gpu_geo_.ready = true;
+        vb_out = ib_out = nullptr;
+        vb_off = ib_off = 0;
+        return true;
+    }
+
+    const size_t vb_bytes = vb_stage.size();
+    const size_t ib_bytes = ib_stage.size() * sizeof(uint16_t);
+    if (vb_bytes > UINT32_MAX || ib_bytes > UINT32_MAX) return false;
+
+    geometry::Span vb_span, ib_span;
+    if (!geometry::alloc(gfx::BufferKind::Vertex, vb_stage.data(), vb_bytes, vb_span)) return false;
+    if (!geometry::alloc(gfx::BufferKind::Index, ib_stage.data(), ib_bytes, ib_span)) {
+        geometry::release(gfx::BufferKind::Vertex, vb_span, vb_bytes);
+        return false;
+    }
+
+    gpu_geo_.vb = vb_span;
+    gpu_geo_.ib = ib_span;
+    gpu_geo_.vb_bytes = uint32_t(vb_bytes);
+    gpu_geo_.ib_bytes = uint32_t(ib_bytes);
+    gpu_geo_.segments = std::move(cached_segs);
+    gpu_geo_.has_colors = has_colors;
+    gpu_geo_.baked_color = color;
+    gpu_geo_.ready = true;
+    vb_out = geometry::buffer(gfx::BufferKind::Vertex, vb_span.page);
+    ib_out = geometry::buffer(gfx::BufferKind::Index, ib_span.page);
+    vb_off = vb_span.offset;
+    ib_off = ib_span.offset;
+    return vb_out && ib_out;
+}
+
 void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count, uint32_t channel_mask) {
+    invalidate_gpu_geometry();
     const size_t vc = size_t(std::max(0, vertex_count)), ic = size_t(std::max(0, index_count));
     indices.resize(ic);
     positions.resize(vc);

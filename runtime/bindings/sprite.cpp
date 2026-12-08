@@ -893,11 +893,16 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::Prepare_Injected(System.IntP
         for (uint32_t i = 0; i < n; i++)
             r->sprites.push_back(slots[i] ? object_cast<Sprite>(managed::cached_ptr(slots[i])) : nullptr);
     }
+    r->release_gpu_geometry();
+    r->prepared = true;
 }
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetSegmentCount_Injected(System.IntPtr,System.Int32)", void,
               sprite_shape_set_segment_count, (intptr_t self, int32_t n)) {
-    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->segments.resize(size_t(std::max(0, n)));
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) {
+        r->invalidate_gpu_geometry();
+        r->segments.resize(size_t(std::max(0, n)));
+    }
 }
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetMeshDataCount_Injected(System.IntPtr,System.Int32,System.Int32)", void,
@@ -919,17 +924,32 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.
     auto* r = object_cast<SpriteShapeRenderer>(self);
     if (!r) return;
     switch (type) {
-        case 0: channel_info(r->indices, out); break;
-        case 1: channel_info(r->segments, out); break;
+        case 0:
+            r->invalidate_gpu_geometry();
+            channel_info(r->indices, out);
+            break;
+        case 1:
+            r->invalidate_gpu_geometry();
+            channel_info(r->segments, out);
+            break;
         case 2:  // GetBounds(): one Bounds the controller writes, unified with SetLocalAABB
             *out = {r->bounds, 1, 0, int32_t(sizeof r->bounds)};
             r->has_bounds = true;
             break;
-        case 3: channel_info(r->positions, out); break;
-        case 4: channel_info(r->uv0, out); break;
+        case 3:
+            r->invalidate_gpu_geometry();
+            channel_info(r->positions, out);
+            break;
+        case 4:
+            r->invalidate_gpu_geometry();
+            channel_info(r->uv0, out);
+            break;
         case 5: channel_info(r->normals, out); break;
         case 6: channel_info(r->tangents, out); break;
-        case 7: channel_info(r->colors, out); break;
+        case 7:
+            r->invalidate_gpu_geometry();
+            channel_info(r->colors, out);
+            break;
         default: break;
     }
 }
@@ -942,11 +962,20 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetChannelInfo_Injected(Syst
     auto* r = object_cast<SpriteShapeRenderer>(self);
     if (!r) return;
     switch (channel) {
-        case 0: channel_info(r->positions, out); break;
+        case 0:
+            r->invalidate_gpu_geometry();
+            channel_info(r->positions, out);
+            break;
         case 1: channel_info(r->normals, out); break;
         case 2: channel_info(r->tangents, out); break;
-        case 3: channel_info(r->colors, out); break;
-        case 4: channel_info(r->uv0, out); break;
+        case 3:
+            r->invalidate_gpu_geometry();
+            channel_info(r->colors, out);
+            break;
+        case 4:
+            r->invalidate_gpu_geometry();
+            channel_info(r->uv0, out);
+            break;
         default: break;
     }
 }

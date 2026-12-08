@@ -188,7 +188,8 @@ public:
 class SpriteShapeRenderer final : public Renderer {
 public:
     SpriteShapeRenderer() : Renderer(ClassID::SpriteShapeRenderer, DeferRegister{}) { register_object(); }
-    ~SpriteShapeRenderer() override { begin_destroy(); }
+    ~SpriteShapeRenderer() override;
+    void on_retire() override;
 
     struct Segment {  // UnityEngine.U2D.SpriteShapeSegment
         int32_t geom_index = 0, index_count = 0, vertex_count = 0, sprite_index = -1;
@@ -213,9 +214,40 @@ public:
     bool has_bounds = false;                     // true once SetLocalAABB or GetBounds() has been called
     uint32_t shader_user_value = 0;
 
+    // Set by Prepare once the controller commits its generated mesh buffers; cleared whenever geometry
+    // channels or segments are resized or fetched for writing. Only prepared shapes upload to the static
+    // geometry pool so raw-pointer edits without Prepare stay live.
+    bool prepared = false;
+
+    // Lazily uploads validated, interleaved vertex + index geometry to the shared static geometry pool
+    // so static SpriteShapes draw without per-frame index scans, color staging, or transient ring copies.
+    struct CachedSegment {
+        uint32_t vb_byte_offset = 0;  // 16-byte aligned byte offset from gpu_geo_.vb start
+        uint32_t first_index = 0;     // uint16_t element offset from gpu_geo_.ib start
+        uint32_t index_count = 0;
+        int32_t geom_index = 0;
+        int32_t sprite_index = -1;
+    };
+    struct GpuGeometry {
+        geometry::Span vb;
+        geometry::Span ib;
+        uint32_t vb_bytes = 0;
+        uint32_t ib_bytes = 0;
+        const gfx::Device* dev = nullptr;
+        std::vector<CachedSegment> segments;
+        Color baked_color{1, 1, 1, 1};
+        bool has_colors = false;
+        bool ready = false;
+        bool attempted = false;
+    };
+    mutable GpuGeometry gpu_geo_;
+
     // SetMeshDataCount / SetMeshChannelInfo: room for the vertices and indices, the channels in `channel_mask`
     // (1 << VertexAttribute) beyond position, uv0 and the indices.
     void set_mesh_data_count(int vertex_count, int index_count, uint32_t channel_mask);
+    void invalidate_gpu_geometry();
+    void release_gpu_geometry() const;
+    bool ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Buffer*& ib_out, uint32_t& ib_off) const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
