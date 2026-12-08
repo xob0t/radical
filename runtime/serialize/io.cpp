@@ -152,12 +152,49 @@ bool MemoryFile::read(uint64_t offset, void* dst, size_t len) {
 bool ByteReader::raw(void* dst, size_t n) {
     if (failed_ || n > remaining()) {
         failed_ = true;
-        std::memset(dst, 0, n);
+        if (n) std::memset(dst, 0, n);
         pos_ = size_;
         return false;
     }
-    if (n) std::memcpy(dst, data_ + pos_, n);
-    pos_ += n;
+    if (n == 0) return true;
+    if (!stream_) {
+        std::memcpy(dst, data_ + pos_, n);
+        pos_ += n;
+        return true;
+    }
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t need = n;
+    while (need > 0) {
+        if (pos_ >= stream_->buf_start && pos_ < stream_->buf_start + stream_->buf_len) {
+            const size_t avail = (stream_->buf_start + stream_->buf_len) - pos_;
+            const size_t take = avail < need ? avail : need;
+            std::memcpy(out, stream_->buf + (pos_ - stream_->buf_start), take);
+            out += take;
+            pos_ += take;
+            need -= take;
+            continue;
+        }
+        if (stream_->buf_cap == 0 || need >= stream_->buf_cap) {
+            if (!stream_->read || !stream_->read(stream_->ctx, pos_, out, need)) {
+                failed_ = true;
+                std::memset(dst, 0, n);
+                pos_ = size_;
+                return false;
+            }
+            pos_ += need;
+            return true;
+        }
+        size_t want = size_ - pos_;
+        if (want > stream_->buf_cap) want = stream_->buf_cap;
+        if (!stream_->read || !stream_->read(stream_->ctx, pos_, stream_->buf, want)) {
+            failed_ = true;
+            std::memset(dst, 0, n);
+            pos_ = size_;
+            return false;
+        }
+        stream_->buf_start = pos_;
+        stream_->buf_len = want;
+    }
     return true;
 }
 
@@ -190,17 +227,29 @@ double ByteReader::f64() {
 bool ByteReader::cstr(std::string& out) {
     out.clear();
     if (failed_) return false;
-    const void* nul = std::memchr(data_ + pos_, 0, remaining());
-    if (!nul) { failed_ = true; pos_ = size_; return false; }
-    size_t len = static_cast<const uint8_t*>(nul) - (data_ + pos_);
-    out.assign(reinterpret_cast<const char*>(data_ + pos_), len);
-    pos_ += len + 1;
-    return true;
+    if (!stream_) {
+        const void* nul = std::memchr(data_ + pos_, 0, remaining());
+        if (!nul) { failed_ = true; pos_ = size_; return false; }
+        size_t len = static_cast<const uint8_t*>(nul) - (data_ + pos_);
+        out.assign(reinterpret_cast<const char*>(data_ + pos_), len);
+        pos_ += len + 1;
+        return true;
+    }
+    for (;;) {
+        uint8_t c = 0;
+        if (!raw(&c, 1)) { out.clear(); return false; }
+        if (c == 0) return true;
+        out.push_back(static_cast<char>(c));
+    }
 }
 
 bool ByteReader::aligned_string_view(const char*& data, uint32_t& len) {
     data = nullptr;
     len = 0;
+    if (stream_) {
+        failed_ = true;
+        return false;
+    }
     int32_t n = i32();
     if (!ok()) return false;
     if (n < 0 || static_cast<size_t>(n) > remaining()) {
@@ -216,11 +265,26 @@ bool ByteReader::aligned_string_view(const char*& data, uint32_t& len) {
 
 bool ByteReader::aligned_string(std::string& out) {
     out.clear();
-    const char* data = nullptr;
-    uint32_t len = 0;
-    if (!aligned_string_view(data, len)) return false;
-    out.assign(data, len);
-    return true;
+    if (!stream_) {
+        const char* data = nullptr;
+        uint32_t len = 0;
+        if (!aligned_string_view(data, len)) return false;
+        out.assign(data, len);
+        return true;
+    }
+    int32_t n = i32();
+    if (!ok()) return false;
+    if (n < 0 || static_cast<size_t>(n) > remaining()) {
+        failed_ = true;
+        return false;
+    }
+    out.resize(static_cast<size_t>(n));
+    if (n > 0 && !raw(&out[0], static_cast<size_t>(n))) {
+        out.clear();
+        return false;
+    }
+    align(4);
+    return ok();
 }
 
 std::string join_path(const std::string& dir, const std::string& rel) {

@@ -122,6 +122,9 @@ public:
     // The same from `skip` bytes in: the rest only (false if skip is past the end).
     bool read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out);
     bool read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip, std::vector<uint8_t>& out);
+    // Reads `len` bytes starting `skip` bytes into a stream or blob directly into `dst`.
+    bool read_stream_range(const unity::StreamRef& s, uint64_t skip, void* dst, size_t len);
+    bool read_blob_range(SerializedFile* f, const BlobRef& b, uint64_t skip, void* dst, size_t len);
 
     // The ResourceManager from globalgamemanagers.
     const unity::ResourceManager* resource_manager();

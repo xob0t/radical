@@ -311,7 +311,53 @@ bool device_format(int32_t tf, gfx::Format& f, bool& expand) {
     return true;
 }
 
+size_t expand_src_bpp(int32_t tf) {
+    switch (tf) {
+        case tex::ARGB32: return 4;
+        case tex::RGB24: return 3;
+        case tex::R16: case tex::RGB565: case tex::ARGB4444: case tex::RGBA4444: return 2;
+    }
+    return 0;
+}
+
+void expand_pixels(int32_t tf, const uint8_t* s, uint8_t* d, size_t px) {
+    for (size_t i = 0; i < px; i++, d += 4) {
+        switch (tf) {
+            case tex::ARGB32: d[0] = s[i * 4 + 1]; d[1] = s[i * 4 + 2]; d[2] = s[i * 4 + 3]; d[3] = s[i * 4]; break;
+            case tex::RGB24: d[0] = s[i * 3]; d[1] = s[i * 3 + 1]; d[2] = s[i * 3 + 2]; d[3] = 255; break;
+            case tex::Alpha8: d[0] = d[1] = d[2] = 0; d[3] = s[i]; break;
+            case tex::R16: d[0] = s[i * 2 + 1]; d[1] = d[2] = 0; d[3] = 255; break;
+            case tex::RGB565: {
+                uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
+                d[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
+                d[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
+                d[2] = uint8_t((v & 31) * 255 / 31);
+                d[3] = 255;
+                break;
+            }
+            case tex::ARGB4444: case tex::RGBA4444: {
+                uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
+                uint8_t n0 = uint8_t((v >> 12) & 15), n1 = uint8_t((v >> 8) & 15), n2 = uint8_t((v >> 4) & 15), n3 = uint8_t(v & 15);
+                if (tf == tex::ARGB4444) { d[3] = n0 * 17; d[0] = n1 * 17; d[1] = n2 * 17; d[2] = n3 * 17; }
+                else { d[0] = n0 * 17; d[1] = n1 * 17; d[2] = n2 * 17; d[3] = n3 * 17; }
+                break;
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool mip_layout(int32_t tf, gfx::Format& out_format, bool& out_expand) {
+    return device_format(tf, out_format, out_expand);
+}
+
+size_t mip_size(int32_t tf, int width, int height) {
+    gfx::Format f;
+    bool expand;
+    if (!device_format(tf, f, expand) || width <= 0 || height <= 0) return 0;
+    return src_mip_size(tf, width, height);
+}
 
 int fit_level(int width, int height, int max_side) {
     max_side = std::max(1, max_side);
@@ -375,32 +421,101 @@ bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, si
         size_t px = size_t(w) * h;
         size_t base = out.size();
         out.resize(base + px * 4);
-        uint8_t* d = out.data() + base;
-        for (size_t i = 0; i < px; i++, d += 4) {
-            switch (tf) {
-                case tex::ARGB32: d[0] = s[i * 4 + 1]; d[1] = s[i * 4 + 2]; d[2] = s[i * 4 + 3]; d[3] = s[i * 4]; break;
-                case tex::RGB24: d[0] = s[i * 3]; d[1] = s[i * 3 + 1]; d[2] = s[i * 3 + 2]; d[3] = 255; break;
-                case tex::Alpha8: d[0] = d[1] = d[2] = 0; d[3] = s[i]; break;
-                case tex::R16: d[0] = s[i * 2 + 1]; d[1] = d[2] = 0; d[3] = 255; break;
-                case tex::RGB565: {
-                    uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
-                    d[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
-                    d[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
-                    d[2] = uint8_t((v & 31) * 255 / 31);
-                    d[3] = 255;
-                    break;
-                }
-                case tex::ARGB4444: case tex::RGBA4444: {
-                    uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
-                    uint8_t n0 = uint8_t((v >> 12) & 15), n1 = uint8_t((v >> 8) & 15), n2 = uint8_t((v >> 4) & 15), n3 = uint8_t(v & 15);
-                    if (tf == tex::ARGB4444) { d[3] = n0 * 17; d[0] = n1 * 17; d[1] = n2 * 17; d[2] = n3 * 17; }
-                    else { d[0] = n0 * 17; d[1] = n1 * 17; d[2] = n2 * 17; d[3] = n3 * 17; }
-                    break;
-                }
-            }
-        }
+        expand_pixels(tf, s, out.data() + base, px);
     }
     return !out.empty();
+}
+
+bool decode_mip_stream(int32_t tf, int width, int height, uint64_t base_offset, const DataReader& read_data,
+                       std::vector<uint8_t>& out) {
+    gfx::Format f;
+    bool expand = false;
+    if (!read_data || width <= 0 || height <= 0 || !device_format(tf, f, expand)) return false;
+    const size_t n = src_mip_size(tf, width, height);
+    if (n == 0) return false;
+    if (!expand) {
+        out.resize(n);
+        return read_data(base_offset, out.data(), n);
+    }
+    const size_t bpp = expand_src_bpp(tf);
+    if (bpp == 0) return false;
+    const size_t px = size_t(width) * size_t(height);
+    out.resize(px * 4);
+    constexpr size_t kChunkPixels = 16384;  // <= 64 KiB raw scratch
+    std::vector<uint8_t> chunk(std::min(px, kChunkPixels) * bpp);
+    for (size_t done = 0; done < px;) {
+        const size_t take = std::min(kChunkPixels, px - done);
+        if (!read_data(base_offset + uint64_t(done) * bpp, chunk.data(), take * bpp)) return false;
+        expand_pixels(tf, chunk.data(), out.data() + done * 4, take);
+        done += take;
+    }
+    return true;
+}
+
+bool decode_stream(int32_t tf, int width, int height, int mips, uint64_t base_offset, uint64_t available_bytes,
+                   const DataReader& read_data, gfx::Format& out_format, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!read_data || width <= 0 || height <= 0 || mips <= 0 || available_bytes == 0) return false;
+    if (tf == 28 || tf == 29) {  // DXT1Crunched, DXT5Crunched
+        if (available_bytes > SIZE_MAX) return false;
+        std::vector<uint8_t> raw(static_cast<size_t>(available_bytes));
+        if (!read_data(base_offset, raw.data(), raw.size())) return false;
+        return crunch::decode(raw.data(), raw.size(), width, height, mips, out_format, out);
+    }
+    gfx::Format f;
+    bool expand = false;
+    if (!device_format(tf, f, expand)) return false;
+    out_format = f;
+    if (!expand) {
+        size_t total = 0;
+        for (int m = 0; m < mips; m++) {
+            const size_t n = src_mip_size(tf, std::max(1, width >> m), std::max(1, height >> m));
+            if (uint64_t(total) + n > available_bytes) break;
+            total += n;
+        }
+        if (total == 0) return false;
+        out.resize(total);
+        if (!read_data(base_offset, out.data(), total)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+    const size_t bpp = expand_src_bpp(tf);
+    if (bpp == 0) return false;
+    uint64_t src_total = 0;
+    size_t dst_total = 0;
+    int count = 0;
+    for (int m = 0; m < mips; m++) {
+        const int w = std::max(1, width >> m), h = std::max(1, height >> m);
+        const size_t n = src_mip_size(tf, w, h);
+        if (src_total + n > available_bytes) break;
+        src_total += n;
+        dst_total += size_t(w) * size_t(h) * 4;
+        count++;
+    }
+    if (count == 0) return false;
+    out.resize(dst_total);
+    constexpr size_t kChunkPixels = 16384;  // <= 64 KiB raw scratch
+    std::vector<uint8_t> chunk(std::min(dst_total / 4, kChunkPixels) * bpp);
+    uint64_t src_pos = base_offset;
+    size_t dst_pos = 0;
+    for (int m = 0; m < count; m++) {
+        const int w = std::max(1, width >> m), h = std::max(1, height >> m);
+        const size_t px = size_t(w) * size_t(h);
+        for (size_t done = 0; done < px;) {
+            const size_t take = std::min(kChunkPixels, px - done);
+            if (!read_data(src_pos, chunk.data(), take * bpp)) {
+                out.clear();
+                return false;
+            }
+            expand_pixels(tf, chunk.data(), out.data() + dst_pos, take);
+            src_pos += uint64_t(take) * bpp;
+            dst_pos += take * 4;
+            done += take;
+        }
+    }
+    return true;
 }
 
 }  // namespace radical::render::fmt

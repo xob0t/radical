@@ -1148,23 +1148,24 @@ std::map<std::string, std::string> tags_from_raw(const std::vector<TagPairRaw>& 
     return out;
 }
 
-bool read_blob_from_buffer(const uint8_t* obj_data, size_t obj_size, uint64_t obj_file_offset,
-                           const ser::BlobRef& blob_ref, const std::vector<uint32_t>& offs,
-                           const std::vector<uint32_t>& clens, const std::vector<uint32_t>& dlens, ShaderBlob& out) {
-    if (blob_ref.file_offset < obj_file_offset) return false;
-    const uint64_t blob_rel = blob_ref.file_offset - obj_file_offset;
-    if (blob_rel + blob_ref.size > obj_size) return false;
-    const uint8_t* blob_ptr = obj_data + blob_rel;
+struct BlobRangeSource {
+    bool (*read)(void* ctx, uint64_t file_offset, void* dst, size_t len) = nullptr;
+    void* ctx = nullptr;
+};
+
+bool read_blob_segments(const BlobRangeSource& src, const ser::BlobRef& blob_ref, const std::vector<uint32_t>& offs,
+                        const std::vector<uint32_t>& clens, const std::vector<uint32_t>& dlens, ShaderBlob& out) {
     const size_t segs = offs.size();
-    if (segs == 0 || clens.size() != segs || dlens.size() != segs) return false;
+    if (segs == 0 || clens.size() != segs || dlens.size() != segs || !src.read) return false;
     out.compressed.reserve(segs);
     for (size_t s = 0; s < segs; s++) {
         const uint64_t off = offs[s];
         const uint64_t cl = clens[s];
         const uint64_t dl = dlens[s];
-        if (off + cl > blob_ref.size) return false;
+        if (off > blob_ref.size || cl > blob_ref.size - off) return false;
         ShaderBlob::CompressedSeg cs;
-        cs.data.assign(blob_ptr + off, blob_ptr + off + cl);
+        cs.data.resize(size_t(cl));
+        if (cl > 0 && !src.read(src.ctx, blob_ref.file_offset + off, cs.data.data(), size_t(cl))) return false;
         cs.decompressed_len = uint32_t(dl);
         out.compressed.push_back(std::move(cs));
     }
@@ -1285,8 +1286,7 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
     }
 }
 
-std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_t obj_size, uint64_t obj_file_offset,
-                                                  ShaderRaw& raw) {
+std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_src, ShaderRaw& raw) {
     auto data = std::make_shared<ShaderData>();
     data->name = std::move(raw.name);
     data->fallback = std::move(raw.fallback);
@@ -1318,10 +1318,10 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const uint8_t* obj_data, size_
     } else if (size_t(platform_index) >= raw.offsets.size() ||
                size_t(platform_index) >= raw.compressed_lengths.size() ||
                size_t(platform_index) >= raw.decompressed_lengths.size() ||
-               !read_blob_from_buffer(obj_data, obj_size, obj_file_offset, raw.compressed_blob,
-                                      raw.offsets[size_t(platform_index)],
-                                      raw.compressed_lengths[size_t(platform_index)],
-                                      raw.decompressed_lengths[size_t(platform_index)], *blob)) {
+               !read_blob_segments(blob_src, raw.compressed_blob,
+                                   raw.offsets[size_t(platform_index)],
+                                   raw.compressed_lengths[size_t(platform_index)],
+                                   raw.decompressed_lengths[size_t(platform_index)], *blob)) {
         RWARN("shader", "%s: D3D11 blob does not decompress", data->name.c_str());
         platform_index = -1;
     }
@@ -1409,7 +1409,21 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
         if (auto prog = ser::Program::compile(tree, kShaderTable, nullptr)) {
             ser::ByteReader r(data, size, big_endian);
             ShaderRaw raw;
-            if (prog->run(r, &raw, 0)) return build_shader_from_raw(data, size, 0, raw);
+            if (prog->run(r, &raw, 0)) {
+                struct MemCtx {
+                    const uint8_t* data;
+                    size_t size;
+                } ctx{data, size};
+                BlobRangeSource src{
+                    [](void* p, uint64_t off, void* dst, size_t len) {
+                        auto* c = static_cast<MemCtx*>(p);
+                        if (off > c->size || len > c->size - off) return false;
+                        if (len) std::memcpy(dst, c->data + off, len);
+                        return true;
+                    },
+                    &ctx};
+                return build_shader_from_raw(src, raw);
+            }
         }
     }
     ser::ByteReader r(data, size, big_endian);
@@ -1422,17 +1436,17 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     if (!h) return std::make_shared<ShaderData>();
     const TypeTree* tree = h.file->layout(*h.info).tree;
     if (tree && can_use_shader_field_table(*tree)) {
-        if (const ser::Program* prog = db.program(h.file, *h.info, kShaderTable)) {
-            std::vector<uint8_t> obj_bytes;
-            if (h.file->read_object(*h.info, obj_bytes)) {
-                ser::ByteReader r(obj_bytes.data(), obj_bytes.size(), h.file->big_endian());
-                ShaderRaw raw;
-                if (prog->run(r, &raw, h.offset()))
-                    return build_shader_from_raw(obj_bytes.data(), obj_bytes.size(), h.offset(), raw);
-            }
-            RWARN("shader", "%s path id %lld: FieldTable load failed; falling back to Value walker",
-                  h.file->name().c_str(), (long long)h.info->path_id);
+        ShaderRaw raw;
+        if (db.load_into(h, kShaderTable, &raw)) {
+            BlobRangeSource src{
+                [](void* p, uint64_t off, void* dst, size_t len) {
+                    return static_cast<const serialize::SerializedFile*>(p)->read_range(off, dst, len);
+                },
+                h.file};
+            return build_shader_from_raw(src, raw);
         }
+        RWARN("shader", "%s path id %lld: FieldTable load failed; falling back to Value walker",
+              h.file->name().c_str(), (long long)h.info->path_id);
     }
     Value value;
     serialize::WalkResult wr = db.walk(h, value);

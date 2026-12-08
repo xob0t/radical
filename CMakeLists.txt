@@ -501,6 +501,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)
   # Lazy Texture2D pixel load from a scene file after load_scene() releases its object table (#289).
   radical_add_test(scene_embedded_texture SOURCES tests/serialize/scene_embedded_texture_test.cpp RUNTIME BUILD_DIR)
+  # Streaming header/field reads for large objects (>64 KiB) and mip-by-mip Texture2D upload parity.
+  radical_add_test(streaming_read SOURCES tests/serialize/streaming_read_test.cpp RUNTIME BUILD_DIR)
   # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
   radical_add_test(animator SOURCES tests/animation/animator_test.cpp RUNTIME BUILD_DIR)
   # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and

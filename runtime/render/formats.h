@@ -2,7 +2,9 @@
 // the answers a Unity 6 D3D11 player gives about them (GraphicsFormatUtility, SystemInfo).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "gfx/device.h"
@@ -72,6 +74,25 @@ bool decode(int32_t texture_format, int width, int height, int mips, std::vector
 // The bytes of mips 0 .. first-1 in a TextureFormat's serialized chain: where mip `first` starts. 0 for a format
 // whose chain can't be entered part way (crunched) or that decode() doesn't know.
 size_t mip_offset(int32_t texture_format, int width, int height, int first);
+// Serialized byte size of a single mip of size `width` x `height`, or 0 for crunched/unknown formats.
+size_t mip_size(int32_t texture_format, int width, int height);
+// Whether `texture_format` is a non-crunched format stored as sequential mips of known size.
+// Sets `out_format` to the device format (RGBA8 when `out_expand` is true) and `out_expand` to whether each pixel
+// expands to RGBA8. False for crunched and unknown formats.
+bool mip_layout(int32_t texture_format, gfx::Format& out_format, bool& out_expand);
+
+// Reads `len` bytes starting at `offset` into `dst`.
+using DataReader = std::function<bool(uint64_t offset, void* dst, size_t len)>;
+
+// Reads and decodes one sequential mip (`width` x `height`) starting at `base_offset` into `out` (reusing `out`'s
+// capacity). Expand formats stream through a small fixed chunk buffer so raw and RGBA8 copies are never held together.
+bool decode_mip_stream(int32_t texture_format, int width, int height, uint64_t base_offset,
+                       const DataReader& read_data, std::vector<uint8_t>& out);
+// Reads and decodes up to `mips` sequential mip levels (or a crunched chain) from `available_bytes` starting at
+// `base_offset`, without holding a separate full raw buffer for sequential formats.
+bool decode_stream(int32_t texture_format, int width, int height, int mips, uint64_t base_offset,
+                   uint64_t available_bytes, const DataReader& read_data, gfx::Format& out_format,
+                   std::vector<uint8_t>& out);
 // The first mip of a width x height texture whose sides both fit max_side.
 int fit_level(int width, int height, int max_side);
 

@@ -143,10 +143,11 @@ texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::
                          int* stored_w = nullptr, bool* readable_after = nullptr) {
     auto* tex = new Texture2D();
     tex->readable = a.is_readable;
-    const texture_subst::Load r = texture_subst::load(*tex, "SharedAssets0.assets", id, a, [&](std::vector<uint8_t>& out) {
+    const texture_subst::Load r = texture_subst::load(*tex, "SharedAssets0.assets", id, a, [&](uint8_t out_sha256[32]) {
         if (reads) (*reads)++;
-        out = own;
-        return !own.empty();
+        if (own.empty()) return false;
+        sha256(own.data(), own.size(), out_sha256);
+        return true;
     });
     if (stored_w) *stored_w = tex->stored_width;
     if (readable_after) *readable_after = tex->readable;
