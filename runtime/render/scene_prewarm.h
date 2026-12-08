@@ -32,7 +32,9 @@ struct ScenePrewarmStats {
 
 // Prewarms textures reachable from `scene_handle` (plus any explicit `loaded_game_objects`
 // and `extra_roots` from that scene load, including ones that moved to DontDestroyOnLoad
-// during Awake). Never crosses into other loaded scenes or unrelated DontDestroyOnLoad objects.
+// during Awake), as well as Animator clip sprite keyframes on non-UI (non-RectTransform)
+// DontDestroyOnLoad world actors. Never crosses into other loaded scenes or unrelated
+// DontDestroyOnLoad MonoBehaviour/UI graphs.
 // Disabled when RADICAL_SCENE_PREWARM=0.
 ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
                                          const std::vector<GameObject*>* loaded_game_objects = nullptr,
