@@ -4006,6 +4006,13 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* a = static_cast<Animator*>(o);
             f(a->controller);
             by_id(a->avatar_id);
+            using FnPtr = std::remove_reference_t<decltype(f)>*;
+            anim::for_each_saved_asset_id(
+                a,
+                [](int32_t id, void* ctx) {
+                    if (Object* target = find_object(id)) (*static_cast<FnPtr>(ctx))(target);
+                },
+                &f);
             break;
         }
         case ClassID::AnimatorController:
@@ -4242,7 +4249,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         for (Object* q : queued_objs) mark_alive(q);
     }
 
-    auto drain_work = [&](std::unordered_set<Object*>* need_rebind) {
+    auto drain_work = [&]() {
         auto visit_fn = [](Object* target, void* ctx) { (*static_cast<decltype(mark_alive)*>(ctx))(target); };
         while (!work.empty()) {
             Object* o = work.back();
@@ -4250,13 +4257,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             for_each_native_ref(o, mark_alive);
             if (o->class_id == ClassID::MonoBehaviour) {
                 auto* mb = static_cast<MonoBehaviour*>(o);
-                if (need_rebind && need_rebind->erase(mb)) {
-                    // Rescued serialized prefab MonoBehaviour (or ScriptableObject) whose wrapper was collected while a
-                    // surviving native holder (e.g. static GameObject ref to its prefab) kept it alive. Rebind even if
-                    // another rescued MonoBehaviour's read_managed_fields already allocated an empty shell wrapper via
-                    // assets::managed(mb): rebind_mono_behaviour populates that shell in place.
-                    assets::rebind_mono_behaviour(mb);
-                }
                 if (Il2CppObject* w = managed::bound_wrapper(mb)) {
                     if (Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire)) {
                         assets::for_each_managed_object_ref(w, k, visit_fn, &mark_alive);
@@ -4267,16 +4267,61 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     };
 
     // Pass 1: native + serialized managed reachability from all unconditional roots.
-    drain_work(nullptr);
+    drain_work();
+
+    // Conservatively keep a serialized prefab hierarchy alive (without demoting its component wrappers) whenever it
+    // has a wrapped MonoBehaviour alongside a wrapped GameObject or sibling wrapper in the same prefab tree, so
+    // rescuing the prefab from another wrapper never collects or resets a surviving component's managed state.
+    {
+        auto prefab_root_of = [](GameObject* go) -> GameObject* {
+            if (!go || !go->persistent_asset) return nullptr;
+            GameObject* cur = go;
+            for (int depth = 0; depth < 256; depth++) {
+                Transform* t = cur->transform();
+                if (!t || !t->parent || !t->parent->game_object || !t->parent->game_object->persistent_asset) break;
+                cur = t->parent->game_object;
+            }
+            return cur;
+        };
+        struct PrefabWrapInfo {
+            size_t wrapped = 0;
+            bool has_wrapped_mb = false;
+        };
+        std::unordered_map<GameObject*, PrefabWrapInfo> prefab_wraps;
+        for (Object* o : candidates) {
+            if (alive.count(o) || !managed::has_wrapper(o)) continue;
+            GameObject* go = nullptr;
+            if (o->class_id == ClassID::GameObject && o->persistent_asset) {
+                go = static_cast<GameObject*>(o);
+            } else if (o->is_component() &&
+                       !(o->class_id == ClassID::MonoBehaviour &&
+                         static_cast<const MonoBehaviour*>(o)->game_object == nullptr) &&
+                       !(o->class_id == ClassID::Placeholder && !static_cast<const Placeholder*>(o)->component)) {
+                GameObject* owner = static_cast<Component*>(o)->game_object;
+                if (owner && owner->persistent_asset) go = owner;
+            }
+            if (GameObject* proot = prefab_root_of(go)) {
+                PrefabWrapInfo& info = prefab_wraps[proot];
+                info.wrapped++;
+                if (o->class_id == ClassID::MonoBehaviour) info.has_wrapped_mb = true;
+            }
+        }
+        bool kept_any_prefab = false;
+        for (const auto& [proot, info] : prefab_wraps) {
+            if (info.has_wrapped_mb && info.wrapped >= 2) {
+                mark_alive(proot);
+                kept_any_prefab = true;
+            }
+        }
+        if (kept_any_prefab) drain_work();
+    }
 
     // Pass 2: GC weak-handle liveness probe for remaining wrapped candidates.
     std::vector<Object*> wrapped_candidates;
-    std::unordered_set<Object*> demoted_mbs;
     for (Object* o : candidates) {
         if (alive.count(o)) continue;
         if (managed::has_wrapper(o)) {
             wrapped_candidates.push_back(o);
-            if (o->class_id == ClassID::MonoBehaviour) demoted_mbs.insert(o);
         }
     }
 
@@ -4286,18 +4331,14 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         if (managed::probe_wrappers_for_unload(wrapped_candidates, survived)) {
             ran_gc = true;
             stats.gc_probed = true;
-            for (Object* s : survived) {
-                demoted_mbs.erase(s);  // wrapper survived GC intact: never re-deserialize
-                mark_alive(s);
-            }
-            // Pass 3: transitive native + managed closure from every GC survivor (plus in-place rebind of any
-            // rescued prefab MonoBehaviour whose wrapper was collected).
-            drain_work(&demoted_mbs);
+            for (Object* s : survived) mark_alive(s);
+            // Pass 3: transitive native + managed closure from every GC survivor.
+            drain_work();
         } else {
             // Managed GC weak-handle API is unavailable or GC is disabled: conservatively keep all wrapped candidates
             // and everything they reach natively/via serialized fields.
             for (Object* o : wrapped_candidates) mark_alive(o);
-            drain_work(nullptr);
+            drain_work();
         }
     }
 
@@ -4561,16 +4602,18 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
                        const std::function<void(int32_t)>& after_awake) {
     SceneOpScope scope;
     DeferActiveSceneChanged defer_active(load_mode == 0);
+    bool unloaded_single_scenes = false;
     if (load_mode == 0) {
         // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
         std::vector<int32_t> to_unload;
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
-        if (!to_unload.empty()) unload_unused_assets("LoadScene(Single)");
+        unloaded_single_scenes = !to_unload.empty();
     }
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
+        if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
         return 0;
     }
     SceneRecord rec;
@@ -4582,6 +4625,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects);
+    if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
     // Time.timeSinceLevelLoad (and the shaders' _Time) count from here after a Single load; additive loads leave it.
     if (load_mode == 0) state.level_load_time = state.time;
@@ -4622,10 +4666,17 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
 }
 
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle)) {
+    return load_scene_for_test(name, load_mode, {}, on_awake);
+}
+
+int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
+                            const std::function<void(std::vector<GameObject*>&, std::vector<Object*>&)>& populate,
+                            void (*on_awake)(int32_t handle)) {
     return run_scene_load(
         -1, name, load_mode,
         [&](assets::LoadedScene& loaded) {
             loaded.path = name;
+            if (populate) populate(loaded.game_objects, loaded.standalone_objects);
             return true;
         },
         [&](int32_t handle) {

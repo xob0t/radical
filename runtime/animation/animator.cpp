@@ -3721,6 +3721,27 @@ Vector3 velocity(Animator* a) {
     return rt ? rt->velocity : Vector3{0, 0, 0};
 }
 
+void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), void* ctx) {
+    if (!a || !visit) return;
+    auto visit_rt = [&](const AnimatorRuntime& rt) {
+        if (rt.controller_id != 0) visit(rt.controller_id, ctx);
+        for (const Slot& s : rt.slots) {
+            if (s.def_obj != 0) visit(s.def_obj, ctx);
+            if (s.hold_valid && s.hold_obj != 0) visit(s.hold_obj, ctx);
+            if (s.has_wrote && s.wrote_obj != 0) visit(s.wrote_obj, ctx);
+        }
+    };
+    auto visit_tl = [&](const TimelineRuntime& tl) {
+        visit_rt(tl.rt);
+        for (const auto& layer : tl.layers)
+            for (const TimelineSample& smp : layer)
+                if (smp.clip_id != 0) visit(smp.clip_id, ctx);
+    };
+    if (a->runtime) visit_rt(*a->runtime);
+    if (a->timeline) visit_tl(*a->timeline);
+    if (a->released_timeline) visit_tl(*a->released_timeline);
+}
+
 void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set) {
     properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {get, set};
 }

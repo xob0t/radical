@@ -31,10 +31,6 @@ void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects);
 // Erases cached scene metadata for a destroyed object (called by assets::forget_object).
 void forget_scene_metadata(const Object* o);
 
-// Restores a serialized MonoBehaviour or ScriptableObject's managed wrapper and serialized fields from disk if its
-// wrapper was collected during an UnloadUnusedAssets GC probe while a surviving native holder kept the object alive.
-bool rebind_mono_behaviour(MonoBehaviour* mb);
-
 // The script execution order of a MonoBehaviour loaded from data (0 otherwise).
 int32_t execution_order(const MonoBehaviour* mb);
 

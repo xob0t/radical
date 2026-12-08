@@ -173,6 +173,10 @@ int32_t timeline_director(const Animator* a);
 // that is destroyed lets go at the next animation update.
 void release_timeline(Animator* a, int32_t director_id);
 
+// Calls `visit(instance_id, ctx)` for every non-zero saved object/asset instance_id retained inside an Animator's
+// runtime, timeline, and released-timeline slots (def_obj, hold_obj, controller_id, timeline sample clip_id).
+void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), void* ctx);
+
 // ---- extension points ----
 
 // A float property an Animator can drive on a component class it doesn't model itself, by Unity class id and the

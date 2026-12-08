@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "animation/animation.h"
 #include "animation/data.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -278,6 +279,9 @@ std::vector<uint8_t> build_serialized_file(const std::vector<ObjSpec>& objs) {
         meta.push_back(0);
         meta.push_back(0xFF);
         meta.push_back(0xFF);
+        if (o.class_id == 114) {
+            for (int i = 0; i < 16; i++) meta.push_back(0);
+        }
         for (int i = 0; i < 16; i++) meta.push_back(0);
     }
     push_le32(meta, uint32_t(objs.size()));
@@ -359,6 +363,7 @@ void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
 
 struct MockManagedObj {
     intptr_t cached_ptr = 0;  // offset 0 matches default g_cached_ptr_offset == 0 when managed::init() isn't run
+    int sentinel = 0;         // simulates runtime-mutated C# state on a MonoBehaviour wrapper
 };
 
 struct MockHandle {
@@ -413,7 +418,7 @@ void* mock_alloc_fixed(size_t sz) {
     return p;
 }
 void mock_wbarrier(Il2CppObject*, void** slot, void* val) { *slot = val; }
-Il2CppClass* mock_obj_class(Il2CppObject*) { return reinterpret_cast<Il2CppClass*>(uintptr_t(0x1000)); }
+Il2CppClass* mock_obj_class(Il2CppObject*) { return nullptr; }
 Il2CppGCHandle mock_gchandle_new(Il2CppObject* obj, bool) {
     auto h = std::make_unique<MockHandle>();
     h->target = obj;
@@ -750,6 +755,8 @@ int main() {
                     build_serialized_file({
                         {100, 28, make_texture2d_payload("ReloadableTex", 4, 4, rgba)},
                         {200, 49, make_text_payload("ReloadableTxt", text_body)},
+                        {300, 1, {}},    // serialized prefab GameObject handle for Test 7
+                        {301, 114, {}},  // serialized prefab MonoBehaviour handle for Test 7
                     }));
 
         expect(assets::open(data_dir.string(), schema_dir.string()), "assets::open synthetic data succeeds");
@@ -874,6 +881,59 @@ int main() {
         player::unload_unused_assets("test-gc-cleanup");
         expect(dev.live_textures == 0, "clearing managed roots lets remaining Sprite and Texture2D unload");
 
+        // 7. Rescuing a wrapped serialized prefab conservatively keeps its component wrappers alive without resetting
+        //    state, while unwrapped prefabs and single-wrapped non-MonoBehaviour prefabs still unload.
+        {
+            serialize::SerializedFile* sf = assets::db().file("sharedassets0.assets");
+            auto* prefab_go = new GameObject();
+            prefab_go->name = "PooledPrefab";
+            assets::adopt(assets::db().find(sf, 300), prefab_go);
+            auto* prefab_tr = new Transform();
+            prefab_tr->persistent_asset = true;
+            prefab_go->add_component(prefab_tr);
+            auto* prefab_mb = new MonoBehaviour();
+            assets::adopt(assets::db().find(sf, 301), prefab_mb);
+            prefab_go->add_component(prefab_mb);
+            expect(bool(assets::handle_of(prefab_mb)),
+                   "prefab MonoBehaviour has a serialized handle (not an unconditional runtime-added root)");
+
+            MockManagedObj w_prefab_go{};
+            MockManagedObj w_prefab_mb{};
+            w_prefab_mb.sentinel = 4242;
+            auto* go_obj = reinterpret_cast<Il2CppObject*>(&w_prefab_go);
+            auto* mb_obj = reinterpret_cast<Il2CppObject*>(&w_prefab_mb);
+            managed::bind_wrapper(prefab_go, go_obj);
+            managed::bind_wrapper(prefab_mb, mb_obj);
+            // Hold ONLY the prefab GameObject wrapper in C# (not the component wrapper directly).
+            g_mock_gc.managed_roots.insert(go_obj);
+
+            // A single-wrapped visual-only prefab (no MonoBehaviour) with no C# root must still unload.
+            auto* dead_prefab = new GameObject();
+            dead_prefab->persistent_asset = true;
+            auto* dead_sr = new render::SpriteRenderer();
+            dead_sr->persistent_asset = true;
+            dead_prefab->add_component(dead_sr);
+            MockManagedObj w_dead_prefab{};
+            managed::bind_wrapper(dead_prefab, reinterpret_cast<Il2CppObject*>(&w_dead_prefab));
+            const int32_t dead_prefab_id = dead_prefab->instance_id;
+
+            player::unload_unused_assets("test-prefab-preserve-state");
+            expect(!prefab_go->is_destroyed() && !prefab_mb->is_destroyed(),
+                   "wrapped prefab GameObject and its MonoBehaviour survive UnloadUnusedAssets");
+            expect(managed::bound_wrapper(prefab_mb) == mb_obj && w_prefab_mb.sentinel == 4242,
+                   "prefab MonoBehaviour keeps its exact original managed wrapper and runtime state without reset");
+            expect(find_object(dead_prefab_id) == nullptr,
+                   "unrooted visual-only wrapped prefab without MonoBehaviour still unloads");
+
+            g_mock_gc.managed_roots.clear();
+            assets::forget_object(prefab_mb);
+            assets::forget_object(prefab_go);
+            retire_object(prefab_mb);
+            retire_object(prefab_tr);
+            retire_object(prefab_go);
+            flush_graveyard();
+        }
+
         il2cpp::il2cpp_gc_alloc_fixed = nullptr;
         il2cpp::il2cpp_gc_wbarrier_set_field = nullptr;
         il2cpp::il2cpp_object_get_class = nullptr;
@@ -884,6 +944,195 @@ int main() {
         il2cpp::il2cpp_gc_collect = nullptr;
         il2cpp::il2cpp_gc_is_disabled = nullptr;
         il2cpp::il2cpp_gc_is_incremental = nullptr;
+    }
+
+    // 8. Animator saved asset references (def_obj in runtime and released_timeline slots) survive UnloadUnusedAssets
+    //    even after an animation swaps the renderer's sprite away from A to B and A appears nowhere else.
+    {
+        const int32_t s_anim = player::add_empty_scene_for_test("SceneAnimSavedRefs");
+        auto* root = new GameObject();
+        root->name = "AnimRoot";
+        root->scene_handle = s_anim;
+        root->add_component(new Transform());
+        auto* sr = new render::SpriteRenderer();
+        root->add_component(sr);
+        auto* animator = new Animator();
+        root->add_component(animator);
+
+        auto* tex_a = new render::Texture2D();
+        tex_a->persistent_asset = true;
+        tex_a->reinitialize(4, 4, false, 0xff112233u);
+        auto* sprite_a = new render::Sprite();
+        sprite_a->persistent_asset = true;
+        sprite_a->texture = tex_a;
+        sr->sprite = sprite_a;
+
+        auto* tex_b = new render::Texture2D();
+        tex_b->persistent_asset = true;
+        tex_b->reinitialize(4, 4, false, 0xff445566u);
+        auto* sprite_b = new render::Sprite();
+        sprite_b->persistent_asset = true;
+        sprite_b->texture = tex_b;
+
+        // Clip that constantly sets SpriteRenderer.sprite = sprite_b (sprite_a appears nowhere in the clip).
+        auto clip_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = 0;  // root itself
+            b.attribute = 0;
+            b.type_id = 212;
+            b.custom_type = anim::kCustomSpriteRenderer;
+            b.is_pptr = true;
+            b.first_curve = 0;
+            clip_data->bindings.push_back(b);
+            clip_data->start = 0.0f;
+            clip_data->stop = 1.0f;
+            clip_data->loop_time = true;
+            clip_data->constants = {0.0f};
+            clip_data->pptrs.resize(1);
+            clip_data->pptr_ids = {sprite_b->instance_id};
+            clip_data->pptr_resolved = {1};
+        }
+        auto* clip = new AnimationClip();
+        clip->persistent_asset = true;
+        clip->name = "SwapToB";
+        clip->length = 1.0f;
+        clip->loop_time = true;
+        clip->data = clip_data;
+
+        auto ctrl_data = std::make_shared<anim::ControllerData>();
+        {
+            anim::StateMachine sm;
+            sm.default_state = 0;
+            anim::State st;
+            st.name_hash = 100;
+            st.path_hash = 100;
+            st.full_path_hash = 100;
+            st.write_defaults = true;
+            st.speed = 1.0f;
+            st.blend_tree_index = {0};
+            anim::BlendTree bt;
+            anim::BlendNode leaf;
+            leaf.clip_index = 0;
+            bt.nodes.push_back(leaf);
+            st.blend_trees.push_back(bt);
+            sm.states.push_back(st);
+            ctrl_data->state_machines.push_back(sm);
+            anim::Layer l;
+            l.default_weight = 1.0f;
+            ctrl_data->layers.push_back(l);
+        }
+        auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        ctrl->persistent_asset = true;
+        ctrl->data = ctrl_data;
+        ctrl->clips = {clip};
+        animator->controller = ctrl;
+        animator->ensure_initialized();
+
+        // Step Animator: binds def_obj = sprite_a and writes sprite_b to sr->sprite.
+        anim::update_one(animator, 0.1f);
+        expect(sr->sprite == sprite_b, "Animator swapped SpriteRenderer.sprite from A to B");
+
+        // Also exercise a released Timeline slot holding a saved sprite on a second Animator.
+        auto* tl_root = new GameObject();
+        tl_root->name = "TlRoot";
+        tl_root->scene_handle = s_anim;
+        tl_root->add_component(new Transform());
+        auto* tl_sr = new render::SpriteRenderer();
+        tl_root->add_component(tl_sr);
+        auto* tl_anim = new Animator();
+        tl_anim->controller = ctrl;
+        tl_root->add_component(tl_anim);
+        auto* tex_tl_a = new render::Texture2D();
+        tex_tl_a->persistent_asset = true;
+        auto* sprite_tl_a = new render::Sprite();
+        sprite_tl_a->persistent_asset = true;
+        sprite_tl_a->texture = tex_tl_a;
+        tl_sr->sprite = sprite_tl_a;
+
+        const int32_t fake_director_id = 123456;
+        anim::TimelineSample smp;
+        smp.clip_id = clip->instance_id;
+        smp.time = 0.0f;
+        smp.weight = 1.0f;
+        anim::set_timeline_pose(tl_anim, fake_director_id, {{smp}});
+        anim::apply_timeline_now(tl_anim);
+        expect(tl_sr->sprite == sprite_b, "Timeline swapped tl_sr->sprite from tl_a to B");
+        anim::release_timeline(tl_anim, fake_director_id);
+        expect(tl_anim->released_timeline != nullptr, "release_timeline moved TimelineRuntime to released_timeline");
+
+        const int32_t sprite_a_id = sprite_a->instance_id;
+        const int32_t tex_a_id = tex_a->instance_id;
+        const int32_t sprite_tl_a_id = sprite_tl_a->instance_id;
+        const int32_t tex_tl_a_id = tex_tl_a->instance_id;
+
+        player::unload_unused_assets("test-animator-saved-refs");
+        expect(find_object(sprite_a_id) == sprite_a && find_object(tex_a_id) == tex_a,
+               "Animator runtime Slot::def_obj keeps sprite A and its Texture2D alive");
+        expect(find_object(sprite_tl_a_id) == sprite_tl_a && find_object(tex_tl_a_id) == tex_tl_a,
+               "Animator released_timeline Slot::def_obj keeps timeline default sprite and Texture2D alive");
+
+        anim::write_defaults(animator);
+        expect(sr->sprite == sprite_a, "write_defaults restores SpriteRenderer.sprite back to surviving sprite A");
+
+        player::unload_scene_runtime(s_anim);
+        player::unload_unused_assets("test-animator-saved-refs-cleanup");
+        expect(find_object(sprite_a_id) == nullptr && find_object(sprite_tl_a_id) == nullptr,
+               "after Animator scene unloads, previously saved sprites unload cleanly");
+    }
+
+    // 9. LoadSceneMode.Single runs UnloadUnusedAssets AFTER the incoming scene is loaded and registered as roots,
+    //    so shared assets and mutable ScriptableObjects keep their exact object identity and runtime state.
+    {
+        auto* shared_tex = new render::Texture2D();
+        shared_tex->persistent_asset = true;
+        shared_tex->name = "SharedTex";
+        auto* shared_so = new MonoBehaviour();  // ScriptableObject (game_object == nullptr)
+        shared_so->persistent_asset = true;
+        shared_so->name = "RuntimeMutatedState";
+        auto* old_only_tex = new render::Texture2D();
+        old_only_tex->persistent_asset = true;
+
+        const int32_t s_old = player::add_empty_scene_for_test("SceneOld");
+        auto* old_go = new GameObject();
+        old_go->scene_handle = s_old;
+        auto* old_sr = new render::SpriteRenderer();
+        auto* old_sp = new render::Sprite();
+        old_sp->persistent_asset = true;
+        old_sp->texture = old_only_tex;
+        old_sr->sprite = old_sp;
+        old_go->add_component(old_sr);
+
+        const int32_t shared_tex_id = shared_tex->instance_id;
+        const int32_t shared_so_id = shared_so->instance_id;
+        const int32_t old_only_id = old_only_tex->instance_id;
+
+        const int32_t s_new = player::load_scene_for_test(
+            "SceneNew", /*Single=*/0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>& standalones) {
+                auto* new_go = new GameObject();
+                auto* new_sr = new render::SpriteRenderer();
+                auto* new_sp = new render::Sprite();
+                new_sp->persistent_asset = true;
+                new_sp->texture = shared_tex;
+                new_sr->sprite = new_sp;
+                new_go->add_component(new_sr);
+                gos.push_back(new_go);
+                // Incoming scene also references the shared mutable ScriptableObject.
+                standalones.push_back(shared_so);
+            });
+        expect(s_new != 0, "LoadSceneMode.Single into SceneNew succeeds");
+        expect(find_object(old_only_id) == nullptr, "old-scene-only Texture2D is unloaded on LoadSceneMode.Single");
+        expect(find_object(shared_tex_id) == shared_tex && !shared_tex->is_destroyed(),
+               "shared Texture2D referenced by incoming scene survives LoadSceneMode.Single without unloading");
+        expect(find_object(shared_so_id) == shared_so && !shared_so->is_destroyed() &&
+                   shared_so->name == "RuntimeMutatedState",
+               "shared mutable ScriptableObject keeps its exact object identity and runtime state across Single load");
+
+        player::unload_scene_runtime(s_new);
+        player::unload_unused_assets("test-single-shared-cleanup");
+        expect(find_object(shared_tex_id) == nullptr && find_object(shared_so_id) == nullptr,
+               "shared assets unload once SceneNew is unloaded");
     }
 
     render::set_device_for_test(nullptr);

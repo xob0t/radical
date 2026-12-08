@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -213,6 +214,9 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where = nullptr);
 // - the observers see activeSceneChanged as (previous, next) handle pairs, and sceneLoaded.
 int32_t add_empty_scene_for_test(const std::string& name, const std::vector<Object*>& standalone = {});
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle));
+int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
+                            const std::function<void(std::vector<GameObject*>&, std::vector<Object*>&)>& populate,
+                            void (*on_awake)(int32_t handle) = nullptr);
 using ActiveSceneChangedObserver = void (*)(int32_t prev_handle, int32_t next_handle);
 void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver observer);
 using SceneLoadedObserver = void (*)(int32_t handle);
