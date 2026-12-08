@@ -10,8 +10,56 @@ namespace radical::render {
 namespace {
 
 // Shader model 4 token formats (d3d10tokenizedprogramformat.hpp).
-enum Opcode : uint32_t { kAdd = 0, kMad = 50, kMul = 56, kCustomData = 53, kFirstDcl = 88, kLastDcl = 106 };
+enum Opcode : uint32_t {
+    kAdd = 0,
+    kBreak = 2,
+    kBreakC = 3,
+    kCall = 4,
+    kCallC = 5,
+    kCase = 6,
+    kContinue = 7,
+    kContinueC = 8,
+    kDefault = 10,
+    kElse = 18,
+    kEndIf = 21,
+    kEndLoop = 22,
+    kEndSwitch = 23,
+    kIf = 31,
+    kLoop = 48,
+    kMad = 50,
+    kCustomData = 53,
+    kMul = 56,
+    kRet = 62,
+    kRetC = 63,
+    kSwitch = 83,
+    kFirstDcl = 88,
+    kLastDcl = 106,
+};
 enum OperandType : uint32_t { kTemp = 0, kInput = 1, kImm32 = 4, kImm64 = 5, kConstantBuffer = 8 };
+
+bool is_control_flow_opcode(uint32_t op) {
+    switch (op) {
+        case kBreak:
+        case kBreakC:
+        case kCall:
+        case kCallC:
+        case kCase:
+        case kContinue:
+        case kContinueC:
+        case kDefault:
+        case kElse:
+        case kEndIf:
+        case kEndLoop:
+        case kEndSwitch:
+        case kIf:
+        case kLoop:
+        case kRetC:
+        case kSwitch:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct Operand {
     uint32_t type = 0;
@@ -115,7 +163,9 @@ const uint8_t* find_chunk(const uint8_t* dxbc, size_t size, const char* fourcc, 
 
 }  // namespace
 
-bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg) {
+namespace {
+
+bool decode_sm4_vs_instructions(const uint8_t* dxbc, size_t size, std::vector<Instr>& out) {
     uint32_t n = 0;
     const uint8_t* code = find_chunk(dxbc, size, "SHDR", n);
     if (!code) code = find_chunk(dxbc, size, "SHEX", n);
@@ -125,17 +175,7 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
     uint32_t version = words[0];
     if (((version >> 16) & 0xffff) != 1 || ((version >> 4) & 0xf) != 4) return false;  // vs_4_x only
     uint32_t len = std::min<uint32_t>(words[1], uint32_t(words.size()));
-
-    auto is_pos = [&](const Operand& o) { return o.type == kInput && o.dims >= 1 && int(o.index[0]) == pos_reg; };
-    auto is_cb = [&](const Operand& o) { return o.type == kConstantBuffer && o.dims == 2 && int(o.index[0]) == cb_slot; };
-    auto in_matrix = [&](const Operand& o) {
-        return is_cb(o) && (o.relative || (int(o.index[1]) >= cb_reg && int(o.index[1]) < cb_reg + 4));
-    };
-
-    // The instructions that read the position or the matrix, and the ones that write each temp.
-    std::vector<Instr> uses;
-    std::vector<size_t> use_at;
-    size_t at = 2, number = 0;
+    size_t at = 2;
     while (at < len) {
         uint32_t tok = words[at];
         uint32_t op = tok & 0x7ff;
@@ -154,27 +194,74 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
                 ins.ops.push_back(o);
             }
             if (!r.ok) return false;
-            bool touches = false;
-            for (size_t i = 0; i < ins.ops.size(); i++) {
-                const Operand& o = ins.ops[i];
-                if (is_cb(o) && o.relative) return false;  // could reach the matrix
-                if (i > 0 && (is_pos(o) || in_matrix(o))) touches = true;
-                if (i == 0 && (is_pos(o) || is_cb(o))) return false;  // written? not in a vertex program
-            }
-            if (touches) {
-                uses.push_back(std::move(ins));
-                use_at.push_back(number);
-            }
+            out.push_back(std::move(ins));
         }
         at += ilen;
-        number++;
     }
-    if (uses.size() != 4) return false;
+    return true;
+}
+
+uint32_t temp_read_mask(const Instr& ins, uint32_t reg) {
+    uint32_t m = 0;
+    for (size_t i = 1; i < ins.ops.size(); ++i) {
+        const Operand& o = ins.ops[i];
+        if (o.type != kTemp || o.dims < 1 || o.index[0] != reg) continue;
+        if (o.comps == 1) {
+            m |= 1u;
+        } else if (o.comps == 4) {
+            // Conservatively count every swizzled component read by the operand (when dest mask is known,
+            // only enabled destination lanes read; otherwise all 4).
+            const uint32_t dmask = (!ins.ops.empty() && ins.ops[0].comps == 4) ? ins.ops[0].mask : 0xfu;
+            for (int k = 0; k < 4; ++k) {
+                if (dmask & (1u << k)) m |= (1u << o.swz[k]);
+            }
+        } else {
+            m |= 0xfu;
+        }
+    }
+    return m;
+}
+
+uint32_t temp_write_mask(const Instr& ins, uint32_t reg) {
+    if (ins.ops.empty()) return 0;
+    const Operand& d = ins.ops[0];
+    if (d.type != kTemp || d.dims < 1 || d.index[0] != reg) return 0;
+    return d.comps == 4 ? d.mask : 1u;
+}
+
+}  // namespace
+
+bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
+                                uint8_t out_order[3]) {
+    std::vector<Instr> all;
+    if (!decode_sm4_vs_instructions(dxbc, size, all)) return false;
+
+    auto is_pos = [&](const Operand& o) { return o.type == kInput && o.dims >= 1 && int(o.index[0]) == pos_reg; };
+    auto is_cb = [&](const Operand& o) { return o.type == kConstantBuffer && o.dims == 2 && int(o.index[0]) == cb_slot; };
+    auto in_matrix = [&](const Operand& o) {
+        return is_cb(o) && (o.relative || (int(o.index[1]) >= cb_reg && int(o.index[1]) < cb_reg + 4));
+    };
+
+    // The instructions that read the position or the matrix.
+    std::vector<size_t> use_at;
+    for (size_t number = 0; number < all.size(); ++number) {
+        const Instr& ins = all[number];
+        bool touches = false;
+        for (size_t i = 0; i < ins.ops.size(); i++) {
+            const Operand& o = ins.ops[i];
+            if (is_cb(o) && o.relative) return false;  // could reach the matrix
+            if (i > 0 && (is_pos(o) || in_matrix(o))) touches = true;
+            if (i == 0 && (is_pos(o) || is_cb(o))) return false;  // written? not in a vertex program
+        }
+        if (touches) use_at.push_back(number);
+    }
+    if (use_at.size() != 4) return false;
 
     // The four instructions, in order.
-    const uint32_t mask = uses[0].ops.empty() ? 0 : uses[0].ops[0].mask;
+    const uint32_t mask = all[use_at[0]].ops.empty() ? 0 : all[use_at[0]].ops[0].mask;
     uint32_t temp = 0;
     bool seen[4] = {false, false, false, false};  // components of the position used, x y z w
+    uint8_t order[3] = {1, 0, 2};
     auto comp_of = [&](const Operand& v, int& c) {
         // A replicated component of the position, in every lane the write mask enables.
         c = -1;
@@ -195,7 +282,7 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
         return is_cb(o) && !o.relative && int(o.index[1]) == cb_reg + column && identity_lanes(o);
     };
     for (int i = 0; i < 4; i++) {
-        const Instr& ins = uses[size_t(i)];
+        const Instr& ins = all[use_at[size_t(i)]];
         if (ins.saturate || ins.ops.empty() || ins.ops[0].type != kTemp || ins.ops[0].mask != mask || ins.ops[0].modified ||
             !mask)
             return false;
@@ -209,6 +296,7 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
             int c;
             if (!is_pos(*v) || !comp_of(*v, c) || c > 2 || !matrix_column(*m, c)) return false;
             seen[c] = true;
+            order[0] = uint8_t(c);
         } else if (i < 3 || ins.opcode == kMad) {
             if (ins.opcode != kMad || ins.ops.size() != 4) return false;
             const Operand* v = is_pos(ins.ops[1]) ? &ins.ops[1] : &ins.ops[2];
@@ -220,6 +308,7 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
             if (i == 3 && c != 3) return false;
             if (acc.type != kTemp || acc.index[0] != temp || !identity_lanes(acc)) return false;
             seen[c] = true;
+            if (i < 3) order[i] = uint8_t(c);
         } else {
             if (ins.opcode != kAdd || ins.ops.size() != 3) return false;
             const Operand* t = ins.ops[1].type == kTemp ? &ins.ops[1] : &ins.ops[2];
@@ -233,7 +322,232 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
     // sum survives them.
     for (int i = 1; i < 4; i++)
         if (use_at[size_t(i)] != use_at[size_t(i) - 1] + 1) return false;
-    if (uses[3].ops[0].index[0] != temp) return false;
+    if (all[use_at[3]].ops[0].index[0] != temp) return false;
+    if (out_order) std::memcpy(out_order, order, 3);
+    return true;
+}
+
+bool canonical_object_transform_with_flip(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
+                                          int flip_cb_slot, int flip_cb_reg, int flip_comp, uint8_t out_order[3]) {
+    if (flip_cb_slot < 0 || flip_cb_reg < 0 || flip_comp < 0 || flip_comp > 2) return false;
+    std::vector<Instr> all;
+    if (!decode_sm4_vs_instructions(dxbc, size, all)) return false;
+
+    // Straight-line vertex program only (conservative: reject branches/loops/calls so forward liveness is exact).
+    for (const Instr& ins : all) {
+        if (is_control_flow_opcode(ins.opcode)) return false;
+    }
+
+    auto is_pos = [&](const Operand& o) { return o.type == kInput && o.dims >= 1 && int(o.index[0]) == pos_reg; };
+    auto is_mat_cb = [&](const Operand& o) {
+        return o.type == kConstantBuffer && o.dims == 2 && int(o.index[0]) == cb_slot;
+    };
+    auto is_flip_cb = [&](const Operand& o) {
+        return o.type == kConstantBuffer && o.dims == 2 && int(o.index[0]) == flip_cb_slot;
+    };
+    auto in_matrix = [&](const Operand& o) {
+        return is_mat_cb(o) && (o.relative || (int(o.index[1]) >= cb_reg && int(o.index[1]) < cb_reg + 4));
+    };
+
+    // Collect instructions touching unity_ObjectToWorld and instructions reading POSITION.
+    std::vector<size_t> mat_at;
+    std::vector<size_t> pos_at;
+    for (size_t idx = 0; idx < all.size(); ++idx) {
+        const Instr& ins = all[idx];
+        bool touches_mat = false;
+        bool touches_pos = false;
+        for (size_t i = 0; i < ins.ops.size(); ++i) {
+            const Operand& o = ins.ops[i];
+            if ((is_mat_cb(o) || is_flip_cb(o)) && o.relative) return false;
+            if (i == 0 && (is_pos(o) || is_mat_cb(o) || is_flip_cb(o))) return false;
+            if (i > 0 && in_matrix(o)) touches_mat = true;
+            if (i > 0 && is_pos(o)) touches_pos = true;
+        }
+        if (touches_mat) mat_at.push_back(idx);
+        if (touches_pos) pos_at.push_back(idx);
+    }
+    if (mat_at.size() != 4) return false;
+    for (int i = 1; i < 4; ++i) {
+        if (mat_at[size_t(i)] != mat_at[size_t(i) - 1] + 1) return false;
+    }
+
+    // Every POSITION read outside mat_at[0..3] must be a pre-matrix `_Flip` multiply producing
+    // flipped x and/or y lanes in temporary register(s).
+    bool have_flip[2] = {false, false};
+    uint32_t flip_dst_reg[2] = {0, 0};
+    uint8_t flip_dst_lane[2] = {0, 1};
+    size_t flip_instr_idx[2] = {0, 0};
+    for (size_t idx : pos_at) {
+        if (idx >= mat_at[0] && idx <= mat_at[3]) continue;
+        if (idx >= mat_at[0]) return false;  // POSITION read after the matrix transform
+        const Instr& ins = all[idx];
+        if (ins.opcode != kMul || ins.saturate || ins.ops.size() != 3) return false;
+        const Operand& d = ins.ops[0];
+        if (d.type != kTemp || d.dims < 1 || d.modified || d.comps != 4 || d.mask == 0)
+            return false;
+        const Operand* vp = is_pos(ins.ops[1]) ? &ins.ops[1] : (is_pos(ins.ops[2]) ? &ins.ops[2] : nullptr);
+        const Operand* fp = vp == &ins.ops[1] ? &ins.ops[2] : &ins.ops[1];
+        if (!vp || vp->modified || fp->modified) return false;
+        if (!is_flip_cb(*fp) || fp->relative || int(fp->index[1]) != flip_cb_reg) return false;
+        for (int lane = 0; lane < 4; ++lane) {
+            if (!(d.mask & (1u << lane))) continue;
+            const int pc = vp->swz[lane];
+            const int fc = fp->swz[lane];
+            if (pc != 0 && pc != 1) return false;
+            if (fc != flip_comp + pc) return false;
+            if (have_flip[pc]) return false;
+            have_flip[pc] = true;
+            flip_dst_reg[pc] = d.index[0];
+            flip_dst_lane[pc] = uint8_t(lane);
+            flip_instr_idx[pc] = idx;
+        }
+    }
+    if (!have_flip[0] || !have_flip[1]) return false;
+
+    // Verify neither flipped lane is read or clobbered between its flip `mul` and `mat_at[0]`.
+    for (int pc = 0; pc < 2; ++pc) {
+        const uint32_t lane_bit = 1u << flip_dst_lane[pc];
+        for (size_t idx = flip_instr_idx[pc] + 1; idx < mat_at[0]; ++idx) {
+            if (temp_read_mask(all[idx], flip_dst_reg[pc]) & lane_bit) return false;
+            if (temp_write_mask(all[idx], flip_dst_reg[pc]) & lane_bit) return false;
+        }
+    }
+
+    // Verify the 4 consecutive matrix instructions consume (flip_x, flip_y, v.z [, v.w]).
+    const uint32_t mask = all[mat_at[0]].ops.empty() ? 0 : all[mat_at[0]].ops[0].mask;
+    if (!mask) return false;
+    auto identity_lanes = [&](const Operand& o) {
+        if (o.modified) return false;
+        for (int k = 0; k < 4; k++)
+            if ((mask & (1u << k)) && o.swz[k] != k) return false;
+        return true;
+    };
+    auto matrix_column = [&](const Operand& o, int column) {
+        return is_mat_cb(o) && !o.relative && int(o.index[1]) == cb_reg + column && identity_lanes(o);
+    };
+    auto replicated_lane = [&](const Operand& o, int& out_lane) -> bool {
+        if (o.modified) return false;
+        out_lane = -1;
+        for (int k = 0; k < 4; k++) {
+            if (mask & (1u << k)) {
+                if (out_lane < 0) out_lane = o.swz[k];
+                else if (o.swz[k] != out_lane) return false;
+            }
+        }
+        return out_lane >= 0;
+    };
+    auto pos_comp_of = [&](const Operand& o, int& out_c) -> bool {
+        int lane = -1;
+        if (!replicated_lane(o, lane)) return false;
+        if (is_pos(o)) {
+            if (lane != 2 && lane != 3) return false;  // x,y must come from flipped temp
+            out_c = lane;
+            return true;
+        }
+        if (o.type == kTemp && o.dims >= 1) {
+            for (int pc = 0; pc < 2; ++pc) {
+                if (o.index[0] == flip_dst_reg[pc] && lane == int(flip_dst_lane[pc])) {
+                    out_c = pc;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    bool seen[4] = {false, false, false, false};
+    uint8_t order[3] = {1, 0, 2};
+    uint32_t acc_reg = 0;
+    // Track flipped lanes that have not yet been overwritten, plus any renamed intermediate accumulator temp.
+    bool flip_live[2] = {true, true};
+    bool has_dead_acc = false;
+    uint32_t dead_acc_reg = 0;
+    uint32_t dead_acc_mask = 0;
+
+    for (int i = 0; i < 4; ++i) {
+        const Instr& ins = all[mat_at[size_t(i)]];
+        if (ins.saturate || ins.ops.empty() || ins.ops[0].type != kTemp || ins.ops[0].mask != mask ||
+            ins.ops[0].modified)
+            return false;
+        const Operand& d = ins.ops[0];
+        if (i == 0) {
+            if (ins.opcode != kMul || ins.ops.size() != 3) return false;
+            int c = -1;
+            const Operand* m = nullptr;
+            if (pos_comp_of(ins.ops[1], c)) m = &ins.ops[2];
+            else if (pos_comp_of(ins.ops[2], c)) m = &ins.ops[1];
+            else return false;
+            if (c > 2 || !matrix_column(*m, c)) return false;
+            if (c < 2 && !flip_live[c]) return false;
+            seen[c] = true;
+            order[0] = uint8_t(c);
+            acc_reg = d.index[0];
+        } else if (i < 3 || ins.opcode == kMad) {
+            if (ins.opcode != kMad || ins.ops.size() != 4) return false;
+            const Operand& acc = ins.ops[3];
+            if (acc.type != kTemp || acc.index[0] != acc_reg || !identity_lanes(acc)) return false;
+            int c = -1;
+            const Operand* m = nullptr;
+            if (pos_comp_of(ins.ops[1], c)) m = &ins.ops[2];
+            else if (pos_comp_of(ins.ops[2], c)) m = &ins.ops[1];
+            else return false;
+            if (seen[c] || !matrix_column(*m, c)) return false;
+            if (i < 3 && c > 2) return false;
+            if (i == 3 && c != 3) return false;
+            if (c < 2 && !flip_live[c]) return false;
+            seen[c] = true;
+            if (i < 3) order[i] = uint8_t(c);
+            if (d.index[0] != acc_reg) {
+                if (has_dead_acc && dead_acc_reg != acc_reg) return false;
+                has_dead_acc = true;
+                dead_acc_reg = acc_reg;
+                dead_acc_mask = mask;
+                acc_reg = d.index[0];
+            }
+        } else {
+            if (ins.opcode != kAdd || ins.ops.size() != 3) return false;
+            const Operand* t = (ins.ops[1].type == kTemp && ins.ops[1].index[0] == acc_reg) ? &ins.ops[1] : &ins.ops[2];
+            const Operand* m = t == &ins.ops[1] ? &ins.ops[2] : &ins.ops[1];
+            if (t->type != kTemp || t->index[0] != acc_reg || !identity_lanes(*t) || !matrix_column(*m, 3))
+                return false;
+            if (d.index[0] != acc_reg) {
+                if (has_dead_acc && dead_acc_reg != acc_reg) return false;
+                has_dead_acc = true;
+                dead_acc_reg = acc_reg;
+                dead_acc_mask = mask;
+                acc_reg = d.index[0];
+            }
+        }
+        // Update liveness for writes performed by this matrix instruction.
+        for (int pc = 0; pc < 2; ++pc) {
+            if (d.index[0] == flip_dst_reg[pc] && (d.mask & (1u << flip_dst_lane[pc]))) {
+                flip_live[pc] = false;
+            }
+        }
+        if (has_dead_acc && d.index[0] == dead_acc_reg) {
+            dead_acc_mask &= ~d.mask;
+            if (dead_acc_mask == 0) has_dead_acc = false;
+        }
+    }
+    if (!seen[0] || !seen[1] || !seen[2]) return false;
+
+    // Verify no subsequent instruction reads any surviving flipped lane or partial accumulator sum.
+    for (size_t idx = mat_at[3] + 1; idx < all.size(); ++idx) {
+        const Instr& ins = all[idx];
+        for (int pc = 0; pc < 2; ++pc) {
+            if (!flip_live[pc]) continue;
+            const uint32_t lane_bit = 1u << flip_dst_lane[pc];
+            if (temp_read_mask(ins, flip_dst_reg[pc]) & lane_bit) return false;
+            if (temp_write_mask(ins, flip_dst_reg[pc]) & lane_bit) flip_live[pc] = false;
+        }
+        if (has_dead_acc) {
+            if (temp_read_mask(ins, dead_acc_reg) & dead_acc_mask) return false;
+            dead_acc_mask &= ~temp_write_mask(ins, dead_acc_reg);
+            if (dead_acc_mask == 0) has_dead_acc = false;
+        }
+    }
+
+    if (out_order) std::memcpy(out_order, order, 3);
     return true;
 }
 

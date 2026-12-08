@@ -94,6 +94,11 @@ struct ProgramVariant {
     // mul(unity_ObjectToWorld, float4(position, 1)), in the form render/dxbc_scan.h describes, so
     // vertices may be moved to world space before the draw (the batcher's CPU transform).
     bool canonical_object_transform = false;
+    // Same as canonical_object_transform, preceded by UnityFlipSprite(position.xy * _Flip.xy).
+    // Safe for CPU-transform batching whenever _Flip is bound to (1, 1) (e.g. plain SpriteRenderer draws).
+    bool canonical_object_transform_with_flip = false;
+    // Component evaluation order (c0, c1, c2) of the four unity_ObjectToWorld instructions (default y, x, z).
+    uint8_t canonical_transform_order[3] = {1, 0, 2};
     // SHA-256 of the game's own program bytes (DXBC), whatever the device runs: how a texture pack
     // names the passes its game port declares (render/texture_pack_manifest.h).
     uint8_t sha256[32] = {};

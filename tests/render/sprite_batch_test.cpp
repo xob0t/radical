@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "core/object.h"
 #include "gfx/device.h"
 #include "player/player.h"
+#include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -280,14 +282,27 @@ int main() {
         expect(sprite_batch_key(sr2, id).ok, "mask_interaction=0 restores batchability");
     }
 
-    // 4. Non-axis-aligned transform and non-empty MaterialPropertyBlock break batching.
+    // 4. Rotated affine transforms, perspective/non-finite rejection, extended toggle, and MaterialPropertyBlock.
     {
         Matrix4 rot = Matrix4::identity();
         rot.at(0, 0) = 0.0f;
         rot.at(0, 1) = -1.0f;
         rot.at(1, 0) = 1.0f;
         rot.at(1, 1) = 0.0f;
-        expect(!sprite_batch_key(sr2, rot).ok, "rotated matrix rejects CPU-exact sprite batching");
+        expect(sprite_batch_key(sr2, rot).ok, "rotated affine matrix accepted when extended sprite batching is on");
+
+        Matrix4 persp = Matrix4::identity();
+        persp.at(3, 0) = 0.1f;
+        expect(!sprite_batch_key(sr2, persp).ok, "perspective matrix (bottom row != 0 0 0 1) rejects sprite batching");
+
+        Matrix4 nonfin = Matrix4::identity();
+        nonfin.at(0, 1) = std::numeric_limits<float>::quiet_NaN();
+        expect(!sprite_batch_key(sr2, nonfin).ok, "non-finite off-diagonal matrix rejects sprite batching");
+
+        set_sprite_extended_batch_for_test(0);
+        expect(!sprite_batch_key(sr2, rot).ok, "rotated matrix rejected when RADICAL_SPRITE_BATCH_EXTENDED=0");
+        expect(sprite_batch_key(sr2, id).ok, "axis-aligned matrix still accepted when RADICAL_SPRITE_BATCH_EXTENDED=0");
+        set_sprite_extended_batch_for_test(-1);
 
         sr2->edit_property_block().set_float(property_id("_Custom"), 1.0f);
         expect(!sprite_batch_key(sr2, id).ok, "non-empty MaterialPropertyBlock rejects sprite batching");
@@ -2263,6 +2278,217 @@ int main() {
                 retire_object(mat);
                 retire_object(shader);
                 flush_graveyard();
+            }
+        }
+
+        // 12. Extended sprite batching: canonical_object_transform_with_flip DXBC scan, flip_is_identity gating,
+        // and rotated affine vertex transform.
+        {
+            struct DxbcAsm {
+                std::vector<uint32_t> code;
+                static uint32_t swz(int x, int y, int z, int w) { return uint32_t(x | (y << 2) | (z << 4) | (w << 6)); }
+                static std::vector<uint32_t> dst(uint32_t type, uint32_t reg, uint32_t mask = 0xf) {
+                    return {2u | (0u << 2) | (mask << 4) | (type << 12) | (1u << 20), reg};
+                }
+                static std::vector<uint32_t> src(uint32_t type, uint32_t reg, uint32_t s = 0xE4) {
+                    return {2u | (1u << 2) | (s << 4) | (type << 12) | (1u << 20), reg};
+                }
+                static std::vector<uint32_t> cb(uint32_t slot, uint32_t reg, uint32_t s = 0xE4) {
+                    return {2u | (1u << 2) | (s << 4) | (8u << 12) | (2u << 20), slot, reg};
+                }
+                void op(uint32_t opcode, std::initializer_list<std::vector<uint32_t>> operands) {
+                    std::vector<uint32_t> body;
+                    for (auto& o : operands) body.insert(body.end(), o.begin(), o.end());
+                    code.push_back(opcode | (uint32_t(body.size() + 1) << 24));
+                    code.insert(code.end(), body.begin(), body.end());
+                }
+                std::vector<uint8_t> dxbc() const {
+                    std::vector<uint32_t> shdr = {(1u << 16) | (4u << 4), uint32_t(code.size() + 3)};
+                    shdr.insert(shdr.end(), code.begin(), code.end());
+                    shdr.push_back(62u | (1u << 24));  // ret
+                    uint32_t chunk = uint32_t(shdr.size() * 4), total = 36 + 8 + chunk;
+                    std::vector<uint8_t> out(total, 0);
+                    std::memcpy(out.data(), "DXBC", 4);
+                    uint32_t hdr[4] = {1, total, 1, 36};
+                    std::memcpy(&out[20], hdr, 16);
+                    std::memcpy(&out[36], "SHDR", 4);
+                    std::memcpy(&out[40], &chunk, 4);
+                    std::memcpy(&out[44], shdr.data(), chunk);
+                    return out;
+                }
+            };
+            constexpr uint32_t kAdd = 0, kIf = 31, kEndIf = 21, kMad = 50, kMov = 54, kMul = 56;
+            const uint32_t rep_x = DxbcAsm::swz(0, 0, 0, 0);
+            const uint32_t rep_y = DxbcAsm::swz(1, 1, 1, 1);
+            const uint32_t rep_z = DxbcAsm::swz(2, 2, 2, 2);
+
+            // 12a. Standard UnityFlipSprite(IN.vertex, _Flip) + UnityObjectToClipPos (Sprites/Default pattern).
+            {
+                DxbcAsm a;
+                a.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0)),
+                            DxbcAsm::cb(0, 2, DxbcAsm::swz(0, 1, 0, 0))});
+                a.op(kMov, {DxbcAsm::dst(2, 1, 0x3), DxbcAsm::src(1, 2, DxbcAsm::swz(0, 1, 0, 0))});  // unrelated
+                a.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                a.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                a.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 1)});
+                a.op(kAdd, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 1), DxbcAsm::cb(1, 3)});
+                // Overwrite r0 later (valid reuse after flipped lanes are dead).
+                a.op(kMul, {DxbcAsm::dst(0, 0), DxbcAsm::src(1, 1), DxbcAsm::cb(0, 0)});
+                a.op(kMov, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 1)});
+                auto blob = a.dxbc();
+                uint8_t ord[3] = {9, 9, 9};
+                expect(!canonical_object_transform(blob.data(), blob.size(), 0, 1, 0),
+                       "12a: pure canonical_object_transform rejects _Flip-prefixed VS");
+                expect(canonical_object_transform_with_flip(blob.data(), blob.size(), 0, 1, 0, 0, 2, 0, ord),
+                       "12a: canonical_object_transform_with_flip accepts Sprites/Default _Flip pattern");
+                expect(ord[0] == 1 && ord[1] == 0 && ord[2] == 2, "12a: exact evaluation order (y, x, z) extracted");
+            }
+
+            // 12b. FXC accumulator temp reuse (mul r1, r0.y, m1 -> mad r0, m0, r0.x, r1 -> mad r0 -> add r0) + .zw flip.
+            {
+                DxbcAsm a;
+                a.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::cb(0, 2, DxbcAsm::swz(2, 3, 2, 2)),
+                            DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0))});
+                a.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                a.op(kMad, {DxbcAsm::dst(0, 0), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                a.op(kMad, {DxbcAsm::dst(0, 0), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 0)});
+                a.op(kAdd, {DxbcAsm::dst(0, 0), DxbcAsm::src(0, 0), DxbcAsm::cb(1, 3)});
+                a.op(kMov, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 0)});
+                auto blob = a.dxbc();
+                expect(canonical_object_transform_with_flip(blob.data(), blob.size(), 0, 1, 0, 0, 2, 2),
+                       "12b: accepts .zw _Flip packing and accumulator temp reuse (r1 -> r0)");
+            }
+
+            // 12c. Rejections: leaked flipped temp, clobbered flipped temp, swapped flip lanes, control flow.
+            {
+                // Leaked flipped r0.x read after matrix transform
+                DxbcAsm leak;
+                leak.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0)),
+                               DxbcAsm::cb(0, 2, DxbcAsm::swz(0, 1, 0, 0))});
+                leak.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                leak.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                leak.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 1)});
+                leak.op(kAdd, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 1), DxbcAsm::cb(1, 3)});
+                leak.op(kMov, {DxbcAsm::dst(2, 1), DxbcAsm::src(0, 0, rep_x)});
+                auto b_leak = leak.dxbc();
+                expect(!canonical_object_transform_with_flip(b_leak.data(), b_leak.size(), 0, 1, 0, 0, 2, 0),
+                       "12c: rejects leaked flipped temp read after matrix transform");
+
+                // Clobbered r0.y before matrix transform
+                DxbcAsm clob;
+                clob.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0)),
+                               DxbcAsm::cb(0, 2, DxbcAsm::swz(0, 1, 0, 0))});
+                clob.op(kMov, {DxbcAsm::dst(0, 0, 0x2), DxbcAsm::src(1, 2, rep_y)});
+                clob.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                clob.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                clob.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 1)});
+                clob.op(kAdd, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 1), DxbcAsm::cb(1, 3)});
+                auto b_clob = clob.dxbc();
+                expect(!canonical_object_transform_with_flip(b_clob.data(), b_clob.size(), 0, 1, 0, 0, 2, 0),
+                       "12c: rejects clobbered flipped temp between flip mul and matrix");
+
+                // Swapped flip swizzle (v.x * flip.y)
+                DxbcAsm swap_f;
+                swap_f.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0)),
+                                 DxbcAsm::cb(0, 2, DxbcAsm::swz(1, 0, 0, 0))});
+                swap_f.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                swap_f.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                swap_f.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 1)});
+                swap_f.op(kAdd, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 1), DxbcAsm::cb(1, 3)});
+                auto b_swap = swap_f.dxbc();
+                expect(!canonical_object_transform_with_flip(b_swap.data(), b_swap.size(), 0, 1, 0, 0, 2, 0),
+                       "12c: rejects mismatched _Flip component swizzle");
+
+                // Control flow present
+                DxbcAsm br;
+                br.op(kMul, {DxbcAsm::dst(0, 0, 0x3), DxbcAsm::src(1, 0, DxbcAsm::swz(0, 1, 0, 0)),
+                             DxbcAsm::cb(0, 2, DxbcAsm::swz(0, 1, 0, 0))});
+                br.op(kIf, {DxbcAsm::src(0, 2, rep_x)});
+                br.op(kEndIf, {});
+                br.op(kMul, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 0, rep_y), DxbcAsm::cb(1, 1)});
+                br.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0, rep_x), DxbcAsm::src(0, 1)});
+                br.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::cb(1, 2), DxbcAsm::src(1, 0, rep_z), DxbcAsm::src(0, 1)});
+                br.op(kAdd, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 1), DxbcAsm::cb(1, 3)});
+                auto b_br = br.dxbc();
+                expect(!canonical_object_transform_with_flip(b_br.data(), b_br.size(), 0, 1, 0, 0, 2, 0),
+                       "12c: rejects shader containing control flow");
+            }
+
+            // 12d. material_allows_cpu_transform_batching gates canonical_object_transform_with_flip on flip_is_identity.
+            {
+                auto* sh = new Shader();
+                sh->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                ShaderPass pass;
+                {
+                    ProgramVariant vs;
+                    vs.materialized = true;
+                    vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                    vs.canonical_object_transform = false;
+                    vs.canonical_object_transform_with_flip = true;
+                    vs.canonical_transform_order[0] = 0;
+                    vs.canonical_transform_order[1] = 1;
+                    vs.canonical_transform_order[2] = 2;
+                    CBLayout cb0;
+                    cb0.slot = 0;
+                    cb0.size = 64;
+                    CBParam o2w;
+                    o2w.prop = property_id("unity_ObjectToWorld");
+                    o2w.name = "unity_ObjectToWorld";
+                    o2w.matrix = true;
+                    o2w.rows = 4;
+                    o2w.columns = 4;
+                    cb0.params.push_back(o2w);
+                    vs.cbs.push_back(std::move(cb0));
+                    pass.vs.variants.push_back(std::move(vs));
+                }
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(pass));
+                sh->data->subshaders.push_back(std::move(sub));
+                auto* mat = new Material();
+                mat->shader = sh;
+                expect(!material_allows_cpu_transform_batching(mat, true, false),
+                       "12d: _Flip-only shader rejected when flip_is_identity=false (non-sprite path)");
+                uint8_t ord[3] = {9, 9, 9};
+                expect(material_allows_cpu_transform_batching(mat, true, true, ord),
+                       "12d: _Flip-only shader accepted when flip_is_identity=true (plain sprite path)");
+                expect(ord[0] == 0 && ord[1] == 1 && ord[2] == 2, "12d: cached transform order returned");
+                retire_object(mat);
+                retire_object(sh);
+                flush_graveyard();
+            }
+
+            // 12e. append_sprite_to_batch transforms rotated affine sprite vertices accurately with flipX.
+            {
+                std::vector<Vector3> pos;
+                std::vector<Vector2> uv;
+                std::vector<Color> col;
+                std::vector<uint16_t> idx;
+                // 90 deg CCW rotation + translation (10, 20, 3): (x, y) -> (-y + 10, x + 20)
+                Matrix4 rot = Matrix4::identity();
+                rot.at(0, 0) = 0.0f;
+                rot.at(0, 1) = -1.0f;
+                rot.at(0, 3) = 10.0f;
+                rot.at(1, 0) = 1.0f;
+                rot.at(1, 1) = 0.0f;
+                rot.at(1, 3) = 20.0f;
+                rot.at(2, 3) = 3.0f;
+                sr1->flip_x = true;
+                sr1->flip_y = false;
+                // sp_a1 v0 = (-1, -2, 0), flip_x -> (+1, -2, 0), rot -> (2 + 10 = 12, 1 + 20 = 21, 3)
+                expect(append_sprite_to_batch(sr1, rot, pos, uv, col, idx), "12e: rotated flipped sprite appends");
+                expect_eq(pos.size(), size_t(4), "12e: 4 vertices appended");
+                expect_near(pos[0].x, 12.0f, 1e-6f, "12e: rotated flipX v0.x == 12");
+                expect_near(pos[0].y, 21.0f, 1e-6f, "12e: rotated flipX v0.y == 21");
+                expect_near(pos[0].z, 3.0f, 1e-6f, "12e: rotated flipX v0.z == 3");
+                const std::vector<uint16_t> want_idx = {0, 2, 1, 0, 3, 2};
+                expect(idx == want_idx, "12e: rotated single-axis flipX swaps triangle winding");
+                sr1->flip_x = false;
             }
         }
 

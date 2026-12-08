@@ -719,6 +719,36 @@ bool has_any_matrix_param(const ProgramVariant& pv) {
 const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgram& p,
                                           const std::vector<std::string>& keywords, bool only_if_precompiled);
 
+void scan_canonical_object_transform(ProgramVariant& pv, const uint8_t* dxbc, uint32_t dxbc_size) {
+    static const int32_t o2w = property_id("unity_ObjectToWorld");
+    static const int32_t flip_id = property_id("_Flip");
+    int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
+    if (pos_reg < 0) return;
+    int flip_slot = -1, flip_reg = -1, flip_comp = 0;
+    for (const CBLayout& cb : pv.cbs)
+        for (const CBParam& cp : cb.params)
+            if (cp.prop == flip_id && !cp.matrix && (cp.type == 0 || cp.type == 3) && cp.rows >= 2 &&
+                cb.slot >= 0 && (cp.offset % 4) == 0 && ((cp.offset % 16) / 4) <= 2) {
+                flip_slot = cb.slot;
+                flip_reg = cp.offset / 16;
+                flip_comp = (cp.offset % 16) / 4;
+            }
+    for (const CBLayout& cb : pv.cbs)
+        for (const CBParam& cp : cb.params)
+            if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 && cb.slot >= 0) {
+                uint8_t order[3] = {1, 0, 2};
+                if (canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16, order)) {
+                    pv.canonical_object_transform = true;
+                    std::memcpy(pv.canonical_transform_order, order, 3);
+                } else if (flip_slot >= 0 &&
+                           canonical_object_transform_with_flip(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16,
+                                                                flip_slot, flip_reg, flip_comp, order)) {
+                    pv.canonical_object_transform_with_flip = true;
+                    std::memcpy(pv.canonical_transform_order, order, 3);
+                }
+            }
+}
+
 void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool only_if_precompiled) {
     if (cv.materialized) return;
     auto& pv = const_cast<ProgramVariant&>(cv);
@@ -827,16 +857,8 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
             if (gfx::Device* dev = render::device()) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
             pv.key = std::move(key);
             pv.layout = layout;
-            if (dxbc && def->stage == gfx::Stage::Vertex && pv.program) {
-                static const int32_t o2w = property_id("unity_ObjectToWorld");
-                int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
-                for (const CBLayout& cb : pv.cbs)
-                    for (const CBParam& cp : cb.params)
-                        if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 &&
-                            pos_reg >= 0 && cb.slot >= 0)
-                            pv.canonical_object_transform =
-                                canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
-            }
+            if (dxbc && def->stage == gfx::Stage::Vertex && pv.program)
+                scan_canonical_object_transform(pv, dxbc, dxbc_size);
             if (g_warmup_materialized) (*g_warmup_materialized)++;
         }
         pv.deferred.reset();
@@ -917,16 +939,8 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 if (gfx::Device* dev = render::device()) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
                 pv.key = std::move(key);
                 pv.layout = layout;
-                if (def->stage == gfx::Stage::Vertex && pv.program) {
-                    static const int32_t o2w = property_id("unity_ObjectToWorld");
-                    int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
-                    for (const CBLayout& cb : pv.cbs)
-                        for (const CBParam& cp : cb.params)
-                            if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 &&
-                                pos_reg >= 0 && cb.slot >= 0)
-                                pv.canonical_object_transform =
-                                    canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
-                }
+                if (def->stage == gfx::Stage::Vertex && pv.program)
+                    scan_canonical_object_transform(pv, dxbc, dxbc_size);
                 ok = true;
             }
         }

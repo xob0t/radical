@@ -23,7 +23,18 @@ namespace radical::render {
 // indexing into that constant buffer). The world position is then a pure function of
 // the position and the matrix, and for an axis-aligned matrix (zeros off the diagonal, bottom
 // row 0 0 0 1) each coordinate is round(round(p * s) + t) whether mad is fused or not.
-bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg);
+bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
+                                uint8_t out_order[3] = nullptr);
+
+// Same as canonical_object_transform, except the shader first scales position.xy by a 2+ component
+// float/half vector constant `_Flip` at cb<flip_cb_slot>[flip_cb_reg].<flip_comp, flip_comp+1>
+// (Unity's UnityFlipSprite(IN.vertex, _Flip) used by Sprites/Default and similar shaders) into a
+// temporary register whose flipped lanes are read only by the four unity_ObjectToWorld instructions.
+// Safe for CPU-transform batching whenever the draw binds _Flip = (1, 1) (e.g. plain SpriteRenderer
+// draws, which apply flipX/flipY on the CPU).
+bool canonical_object_transform_with_flip(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
+                                          int flip_cb_slot, int flip_cb_reg, int flip_comp,
+                                          uint8_t out_order[3] = nullptr);
 
 // The input register of a vertex program's attribute (semantic name, case-insensitive, and
 // index) from its input signature; -1 if it has none.

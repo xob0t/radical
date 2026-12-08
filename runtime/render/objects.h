@@ -336,7 +336,9 @@ public:
         bool valid_single_pass = false;
         bool batch_checked = false;
         bool allows_cpu_xform = false;
+        bool allows_sprite_cpu_xform = false;
         bool allows_geom_batch = false;
+        uint8_t cpu_xform_order[3] = {1, 0, 2};
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_sprite;
     };
