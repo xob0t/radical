@@ -898,6 +898,29 @@ int main() {
         }
         expect(all_valid, "every PolygonCollider2D fixture has m_count >= 3");
         expect(tc->fixtures.empty(), "tiny BoxCollider2D rejected by Box2D attaches no invalid fixture");
+        expect(pc->error_state == ColliderErrorState::RemovedShapes,
+               "PolygonCollider2D with dropped sliver and surviving path reports RemovedShapes");
+        expect(tc->error_state == ColliderErrorState::NoShapes,
+               "tiny BoxCollider2D rejected by Box2D reports NoShapes");
+
+        // Bounds, OverlapPoint, and Raycast see only the surviving square at [20, 22] x [20, 22], never the dropped
+        // sliver at (10, 10) or a phantom shape at the origin.
+        ContactFilter all;
+        Vector2 lo{}, hi{};
+        expect(collider_bounds(pc, lo, hi) && std::fabs(lo.x - 20.0f) < 1e-3f && std::fabs(lo.y - 20.0f) < 1e-3f &&
+                   std::fabs(hi.x - 22.0f) < 1e-3f && std::fabs(hi.y - 22.0f) < 1e-3f,
+               "bounds of sliver+square PolygonCollider2D match only the surviving square");
+        expect(!collider_bounds(tc, lo, hi), "tiny BoxCollider2D with NoShapes has empty bounds");
+
+        std::vector<Collider2D*> ov_square = overlap_point({21.0f, 21.0f}, all);
+        expect(ov_square.size() == 1 && ov_square[0] == pc, "OverlapPoint hits the surviving polygon path");
+        expect(overlap_point({10.5f, 10.002f}, all).empty(), "OverlapPoint misses the dropped sliver");
+        expect(overlap_point({0.0f, 0.0f}, all).empty(), "OverlapPoint at origin finds no phantom fixture");
+
+        std::vector<Hit> r_square = raycast({18.0f, 21.0f}, {1.0f, 0.0f}, 10.0f, all);
+        expect(r_square.size() == 1 && r_square[0].collider == pc && std::fabs(r_square[0].point.x - 20.0f) < 0.02f,
+               "Raycast hits the surviving polygon path");
+        expect(raycast({9.0f, 10.002f}, {1.0f, 0.0f}, 5.0f, all).empty(), "Raycast misses the dropped sliver");
 
         set_body_velocity(mrb, {5.0f, 0.0f});
         steps(20);
@@ -909,10 +932,87 @@ int main() {
                "mover passes cleanly through the origin without hitting a phantom fixture");
         expect(count(EventKind::CollisionEnter, mc->instance_id, pc->instance_id) == 0,
                "no phantom CollisionEnter with the sliver PolygonCollider2D");
+
+        // Error state updates on rebuild and clears on disable.
+        tc->size = {1.0f, 1.0f};
+        collider_changed(tc);
+        prepare_query();
+        expect(tc->error_state == ColliderErrorState::None && tc->fixtures.size() == 1,
+               "growing tiny BoxCollider2D back to valid size clears NoShapes");
+        pc->paths = {{{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.005f}}};
+        collider_changed(pc);
+        prepare_query();
+        expect(pc->error_state == ColliderErrorState::NoShapes && pc->fixtures.empty(),
+               "PolygonCollider2D reduced to only the sliver reports NoShapes");
+        pc->enabled = false;
+        behaviour_enabled_changed(pc);
+        prepare_query();
+        expect(pc->error_state == ColliderErrorState::None, "disabling a collider clears errorState to None");
+
         settings().gravity = {0, -9.81f};
         destroy(mover);
         destroy(tiny);
         destroy(wall);
+    }
+
+    // 18. Thin CapsuleCollider2D drops its Box2D-rejected center rectangle (keeping end caps as in main) and reports
+    //     RemovedShapes; zero-radius capsules reject all shapes and report NoShapes; a self-crossing bow-tie whose
+    //     smaller lobe collapses inside split_crossings() reports RemovedShapes.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        ContactFilter all;
+
+        GameObject* thin_go = make_go("thin_capsule", {5.0f, 0.0f, 0.0f});
+        auto* thin = new Collider2D(ClassID::CapsuleCollider2D);
+        thin->size = {0.01f, 2.0f};
+        thin->direction = 0;  // Vertical
+        thin_go->add_component(thin);
+        Rigidbody2D* thin_rb = add_body(thin_go, 0);
+        thin_rb->gravity_scale = 0.0f;
+        thin_rb->use_auto_mass = true;
+        mark_dirty();
+
+        GameObject* degen_go = make_go("degenerate_capsule", {-5.0f, 0.0f, 0.0f});
+        auto* degen = new Collider2D(ClassID::CapsuleCollider2D);
+        degen->size = {0.0f, 2.0f};
+        degen->direction = 0;
+        degen_go->add_component(degen);
+        mark_dirty();
+
+        GameObject* bowtie_go = make_go("bowtie", {0.0f, -10.0f, 0.0f});
+        auto* bowtie = new Collider2D(ClassID::PolygonCollider2D);
+        // Self-crossing at (0, 0): lobe [(-0.001,-0.001), (0,0), (-0.01,0.0025)] welds (0,0) into (-0.001,-0.001)
+        // inside split_crossings() and collapses to < 3 points; the other lobe [(0,0), (2,2), (2,-0.5)] survives.
+        bowtie->paths = {{{-0.001f, -0.001f}, {2.0f, 2.0f}, {2.0f, -0.5f}, {-0.01f, 0.0025f}}};
+        bowtie_go->add_component(bowtie);
+        mark_dirty();
+
+        steps(1);
+        expect(thin->fixtures.size() == 2, "0.01x2 thin capsule drops Box2D-rejected center box and keeps both end caps");
+        expect(thin->error_state == ColliderErrorState::RemovedShapes, "0.01x2 thin capsule reports RemovedShapes");
+        expect(thin_rb->body && std::isfinite(thin_rb->body->GetMass()) && thin_rb->body->GetMass() > 0.0f,
+               "0.01x2 dynamic thin capsule computes valid positive auto mass from caps");
+
+        std::vector<Collider2D*> top_ov = overlap_point({5.0f, 0.996f}, all);
+        expect(top_ov.size() == 1 && top_ov[0] == thin, "OverlapPoint hits the top cap of a 0.01x2 thin capsule");
+        std::vector<Collider2D*> bot_ov = overlap_point({5.0f, -0.996f}, all);
+        expect(bot_ov.size() == 1 && bot_ov[0] == thin, "OverlapPoint hits the bottom cap of a 0.01x2 thin capsule");
+        expect(overlap_point({5.0f, 0.0f}, all).empty(), "OverlapPoint misses dropped center of 0.01x2 thin capsule");
+        expect(raycast({3.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).empty(),
+               "Raycast misses dropped center of 0.01x2 thin capsule");
+
+        expect(degen->fixtures.empty(), "zero-radius capsule produces no fixtures");
+        expect(degen->error_state == ColliderErrorState::NoShapes, "zero-radius capsule reports NoShapes");
+
+        expect(bowtie->fixtures.size() == 1, "bow-tie keeps its valid lobe");
+        expect(bowtie->error_state == ColliderErrorState::RemovedShapes,
+               "bow-tie with a lobe collapsed in split_crossings reports RemovedShapes");
+
+        settings().gravity = {0, -9.81f};
+        destroy(bowtie_go);
+        destroy(degen_go);
+        destroy(thin_go);
     }
 
     if (g_failures) {
