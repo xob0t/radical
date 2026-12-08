@@ -1309,6 +1309,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             const Quaternion& q = t->local_rotation;
             if (q.x == v[0] && q.y == v[1] && q.z == v[2] && q.w == v[3]) return false;
             t->local_rotation = {v[0], v[1], v[2], v[3]};
+            t->mark_transform_changed();
             return true;
         }
         case Kind::Scale: {
@@ -1316,6 +1317,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             const Vector3& sc = t->local_scale;
             if (sc.x == v[0] && sc.y == v[1] && sc.z == v[2]) return false;
             t->local_scale = {v[0], v[1], v[2]};
+            t->mark_transform_changed();
             return true;
         }
         case Kind::Active: {

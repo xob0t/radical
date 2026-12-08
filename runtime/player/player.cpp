@@ -2701,6 +2701,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->local_position = old->local_position;
             rt->local_rotation = old->local_rotation;
             rt->local_scale = old->local_scale;
+            rt->mark_transform_changed();
             if (Transform* p = old->parent) {
                 auto it = std::find(p->children.begin(), p->children.end(), old);
                 if (it != p->children.end()) *it = rt;
@@ -3428,16 +3429,19 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     new_root_t->set_local_position(src_world_pos);
                     new_root_t->local_rotation = src_world_rot;
                     new_root_t->local_scale = src_world_scale;
+                    new_root_t->mark_transform_changed();
                 }
                 new_root_t->set_parent(parent, world_position_stays);
             }
         } else if (pos && rot) {
             new_root_t->set_local_position(*pos);
             new_root_t->local_rotation = *rot;
+            new_root_t->mark_transform_changed();
         } else if (src_has_parent) {
             new_root_t->set_local_position(src_world_pos);
             new_root_t->local_rotation = src_world_rot;
             new_root_t->local_scale = src_world_scale;
+            new_root_t->mark_transform_changed();
         }
     }
     if (!new_root_go->destroyed) new_root_go->refresh_active_in_hierarchy(true);

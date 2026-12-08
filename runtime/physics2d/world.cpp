@@ -75,8 +75,71 @@ struct StepCol {
     bool has_override = false;
     bool asleep = true;
     bool multi_fixture = false;
+    bool trigger_dirty = true;
 };
 std::vector<StepCol> g_step_cols;
+
+// Sub-step dirty-tracking caches (toggleable via RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 for A/B).
+int g_substep_cache_override = -1;  // -1: read env, 0: off, 1: on
+bool substep_cache_enabled() {
+    if (g_substep_cache_override >= 0) return g_substep_cache_override != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_PHYSICS2D_SUBSTEP_CACHE");
+        return !v || *v != '0';
+    }();
+    return on;
+}
+uint64_t g_shape_change_gen = 1;
+uint64_t g_last_pose_transform_gen = 0;
+uint64_t g_last_pose_layer_gen = 0;
+uint64_t g_last_pose_shape_gen = 0;
+uint64_t g_world_version_epoch = 0;
+bool g_pose_sync_dirty = true;
+
+bool g_trigger_cache_dirty = true;
+bool g_layer_matrix_cached = false;
+bool g_layer_matrix_symmetric = true;
+uint32_t g_cached_layer_collision[32] = {};
+size_t g_step_dirty_count = 0;
+size_t g_step_clean_trigger_count = 0;
+size_t g_step_clean_moving_trigger_count = 0;
+
+uint64_t effective_world_version(const Transform* t, uint64_t epoch) {
+    if (!t) return 0;
+    if (t->cached_world_epoch == epoch) return t->cached_world_version;
+    const Transform* small[64];
+    std::vector<const Transform*> big;
+    const Transform** chain = small;
+    size_t n = 0;
+    uint64_t acc = 0;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (cur->cached_world_epoch == epoch) {
+            acc = cur->cached_world_version;
+            break;
+        }
+        if (n == 64) {
+            big.assign(small, small + 64);
+            for (const Transform* up = cur; up; up = up->parent) {
+                if (up->cached_world_epoch == epoch) {
+                    acc = up->cached_world_version;
+                    break;
+                }
+                big.push_back(up);
+            }
+            chain = big.data();
+            n = big.size();
+            break;
+        }
+        small[n++] = cur;
+    }
+    for (size_t i = n; i-- > 0;) {
+        const Transform* node = chain[i];
+        if (node->transform_version > acc) acc = node->transform_version;
+        node->cached_world_version = acc;
+        node->cached_world_epoch = epoch;
+    }
+    return acc;
+}
 
 struct SortedPair {
     uint64_t key = 0;
@@ -334,9 +397,16 @@ void Collider2D::on_retire() {
     destroy_fixtures(this);
     step_idx = -1;
     epoch++;
+    trigger_cache.valid = false;
+    g_pose_sync_dirty = true;
     registry_remove(g_colliders, this);
     g_pending.erase(this);
     Behaviour::on_retire();
+}
+
+void Collider2D::changed() {
+    shape_version++;
+    g_shape_change_gen++;
 }
 
 PlatformEffector2D::PlatformEffector2D() : Behaviour(ClassID::PlatformEffector2D, DeferRegister{}) { register_object(); }
@@ -428,8 +498,16 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
         const Quaternion q{0, 0, std::sin(delta * 0.5f), std::cos(delta * 0.5f)};
         t->set_rotation(q * t->rotation());
     }
-    rb->synced = {p.x, p.y, wrap_angle(angle)};
+    const Pose next_synced{p.x, p.y, wrap_angle(angle)};
+    const bool synced_changed = !rb->has_synced || next_synced.x != rb->synced.x || next_synced.y != rb->synced.y ||
+                                next_synced.angle != rb->synced.angle;
+    rb->synced = next_synced;
     rb->has_synced = true;
+    if (synced_changed) {
+        rb->synced_transform_version = 0;
+        rb->synced_pose_seq++;
+        g_pose_sync_dirty = true;
+    }
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -611,6 +689,10 @@ void apply_mass(Rigidbody2D* rb) {
 void destroy_fixtures(Collider2D* c) {
     c->step_idx = -1;
     c->error_state = ColliderErrorState::None;
+    c->synced_transform_version = 0;
+    c->synced_host_pose_seq = 0;
+    c->trigger_cache.valid = false;
+    g_pose_sync_dirty = true;
     if (!c->host) {
         c->fixtures.clear();
         return;
@@ -649,6 +731,11 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
+    c->build_seq++;
+    c->synced_transform_version = 0;
+    c->synced_host_pose_seq = 0;
+    c->trigger_cache.valid = false;
+    g_pose_sync_dirty = true;
     resolve_material(c, rb);
     bool any_dropped = false;
     std::vector<Shape> shapes;
@@ -716,6 +803,9 @@ void create_body(Rigidbody2D* rb) {
     rb->body = g_world->CreateBody(&bd);
     rb->synced = p;
     rb->has_synced = true;
+    rb->synced_transform_version = 0;
+    rb->synced_pose_seq++;
+    g_pose_sync_dirty = true;
     rb->interp_valid = false;
     apply_mass(rb);
 }
@@ -734,6 +824,9 @@ void destroy_body(Rigidbody2D* rb) {
     g_world->DestroyBody(b);
     rb->body = nullptr;
     rb->has_synced = false;
+    rb->synced_transform_version = 0;
+    rb->synced_pose_seq++;
+    g_pose_sync_dirty = true;
 }
 
 bool body_wanted(const Rigidbody2D* rb) {
@@ -871,33 +964,54 @@ std::vector<int32_t> g_shape_pending;
 void pose_sync() {
     static profile::Counter* p_pose = nullptr;
     profile::Scope timed(physics_counter(p_pose, "physics2d: sync (pose)"));
+    const bool cache_on = substep_cache_enabled();
+    const uint64_t tgen = cache_on ? transform_change_generation() : 0;
+    const uint64_t lgen = cache_on ? layer_generation() : 0;
+    const uint64_t sgen = cache_on ? g_shape_change_gen : 0;
+    if (cache_on && !g_pose_sync_dirty && tgen == g_last_pose_transform_gen && lgen == g_last_pose_layer_gen &&
+        sgen == g_last_pose_shape_gen) {
+        return;
+    }
+    const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Rigidbody2D* rb : g_bodies) {
         if (!rb->body) continue;
         Transform* t = transform_of(rb);
         if (!t) continue;
+        const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
+        if (cache_on && rb->has_synced && rb->synced_transform_version == wv) continue;
         const Pose p = transform_pose(t);
         if (!rb->has_synced || pose_differs(p, rb->synced)) {
             rb->body->SetTransform({p.x, p.y}, p.angle);
             if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
             rb->synced = p;
             rb->has_synced = true;
+            rb->synced_pose_seq++;
         }
+        if (cache_on) rb->synced_transform_version = wv;
     }
     for (Collider2D* c : g_colliders) {
         if (!c->host) continue;
         Transform* t = transform_of(c);
         if (!t) continue;
+        Rigidbody2D* rb = nullptr;
+        if (!c->own_body) {
+            rb = rigidbody_of(c);
+            if (!rb) continue;
+        }
+        const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
+        const uint32_t host_seq = rb ? rb->synced_pose_seq : 0;
+        if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
+            c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
+            continue;
+        }
         const Affine w = world_affine(t);
         Pose host_pose;
-        Rigidbody2D* rb = nullptr;
         if (c->own_body) {
             host_pose = transform_pose(t);
             const b2Vec2 bp = c->host->GetPosition();
             if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()}))
                 c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
         } else {
-            rb = rigidbody_of(c);
-            if (!rb) continue;
             host_pose = rb->synced;
         }
         if (c->built_version != c->shape_version) {
@@ -909,6 +1023,16 @@ void pose_sync() {
             c->built_layer = c->game_object->layer;
             for (b2Fixture* f : c->fixtures) f->Refilter();
         }
+        if (cache_on && c->host) {
+            c->synced_transform_version = wv;
+            c->synced_host_pose_seq = host_seq;
+        }
+    }
+    if (cache_on) {
+        g_last_pose_transform_gen = tgen;
+        g_last_pose_layer_gen = lgen;
+        g_last_pose_shape_gen = sgen;
+        g_pose_sync_dirty = false;
     }
 }
 
@@ -1084,12 +1208,40 @@ inline bool may_contact_step(const StepCol& a, const StepCol& b) {
     return false;
 }
 
+void refresh_layer_matrix_cache() {
+    if (g_layer_matrix_cached &&
+        std::memcmp(g_cached_layer_collision, g_settings.layer_collision, sizeof(g_cached_layer_collision)) == 0) {
+        return;
+    }
+    std::memcpy(g_cached_layer_collision, g_settings.layer_collision, sizeof(g_cached_layer_collision));
+    bool symmetric = true;
+    for (int i = 0; i < 32 && symmetric; i++) {
+        for (int j = i + 1; j < 32; j++) {
+            if (((g_settings.layer_collision[i] >> j) & 1u) != ((g_settings.layer_collision[j] >> i) & 1u)) {
+                symmetric = false;
+                break;
+            }
+        }
+    }
+    g_layer_matrix_symmetric = symmetric;
+    g_layer_matrix_cached = true;
+    g_trigger_cache_dirty = true;
+}
+
 void build_step_cols() {
+    refresh_layer_matrix_cache();
     g_step_cols.clear();
+    g_step_dirty_count = 0;
+    g_step_clean_trigger_count = 0;
+    g_step_clean_moving_trigger_count = 0;
+    const bool cache_on = substep_cache_enabled();
     const bool check_msgs = !g_sink && g_default_sink != nullptr;
     for (Collider2D* c : g_colliders) {
         if (!c || !c->host || c->fixtures.empty() || !c->host->IsEnabled()) {
-            if (c) c->step_idx = -1;
+            if (c) {
+                c->step_idx = -1;
+                c->trigger_cache.valid = false;
+            }
             continue;
         }
         const int32_t idx = int32_t(g_step_cols.size());
@@ -1121,6 +1273,36 @@ void build_step_cols() {
         sc.asleep = !c->host->IsAwake() || bt == b2_staticBody;
         sc.multi_fixture = c->fixtures.size() > 1 ||
                            (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
+        const b2Transform& xf = sc.host->GetTransform();
+        Collider2D::TriggerCache& tc = c->trigger_cache;
+        const bool unchanged =
+            cache_on && !g_trigger_cache_dirty && tc.valid && tc.host == sc.host && tc.px == xf.p.x &&
+            tc.py == xf.p.y && tc.s == xf.q.s && tc.c == xf.q.c && tc.build_seq == c->build_seq &&
+            tc.epoch == sc.epoch && tc.include_layers == sc.include_layers && tc.exclude_layers == sc.exclude_layers &&
+            tc.priority == sc.priority && tc.layer == sc.layer && tc.own_body == sc.own_body &&
+            tc.moving == sc.moving && tc.is_trigger == sc.is_trigger;
+        sc.trigger_dirty = !unchanged;
+        tc.host = sc.host;
+        tc.px = xf.p.x;
+        tc.py = xf.p.y;
+        tc.s = xf.q.s;
+        tc.c = xf.q.c;
+        tc.build_seq = c->build_seq;
+        tc.epoch = sc.epoch;
+        tc.include_layers = sc.include_layers;
+        tc.exclude_layers = sc.exclude_layers;
+        tc.priority = sc.priority;
+        tc.layer = sc.layer;
+        tc.own_body = sc.own_body;
+        tc.moving = sc.moving;
+        tc.is_trigger = sc.is_trigger;
+        tc.valid = true;
+        if (sc.trigger_dirty) {
+            g_step_dirty_count++;
+        } else if (sc.is_trigger) {
+            g_step_clean_trigger_count++;
+            if (sc.moving) g_step_clean_moving_trigger_count++;
+        }
         g_step_cols.push_back(sc);
     }
 }
@@ -1131,6 +1313,8 @@ Vector2 velocity_of(const Collider2D* c) {
     return {v.x, v.y};
 }
 
+Collider2D* live_collider(int32_t id);
+
 struct TriggerQuery final : b2QueryCallback {
     const StepCol* self_s = nullptr;
     int32_t self_idx = -1;
@@ -1138,13 +1322,16 @@ struct TriggerQuery final : b2QueryCallback {
     int32 child = 0;
     b2Transform self_xf;
     bool layer_matrix_symmetric = true;
+    bool incremental = false;
     std::unordered_map<uint64_t, Pair>* out = nullptr;
     bool ReportFixture(b2Fixture* g) override {
         Collider2D* o = detail::collider_of(g);
         if (!o || o == self_s->col || o->step_idx < 0) return true;
         const StepCol& os = g_step_cols[o->step_idx];
-        // Visit each unordered trigger-trigger pair once (smaller id queries larger id); solid colliders never query.
-        if (os.is_trigger && self_s->id >= os.id) return true;
+        // Visit each unordered trigger-trigger pair once among querying triggers (smaller id queries larger id).
+        // In incremental mode, clean triggers do not query, so dirty triggers must still visit clean triggers
+        // regardless of id order.
+        if (os.is_trigger && (!incremental || os.trigger_dirty) && self_s->id >= os.id) return true;
         // Colliders on one Rigidbody2D never meet; two static colliders never do either.
         if (!self_s->own_body && self_s->host == os.host) return true;
         if (!self_s->moving && !os.moving) return true;
@@ -1178,36 +1365,140 @@ struct TriggerQuery final : b2QueryCallback {
     }
 };
 
-// Overlapping trigger pairs, by each trigger's AABB query and Box2D's overlap test.
-void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
-    static profile::Counter* p_trig = nullptr;
-    profile::Scope timed(physics_counter(p_trig, "physics2d: trigger_pairs"));
-    bool symmetric = true;
-    for (int i = 0; i < 32 && symmetric; i++) {
-        for (int j = i + 1; j < 32; j++) {
-            if (((g_settings.layer_collision[i] >> j) & 1u) != ((g_settings.layer_collision[j] >> i) & 1u)) {
-                symmetric = false;
+// Incremental reverse query: a dirty solid collider queries only clean triggers (dirty triggers already cover
+// dirtyTrigger-vs-dirtySolid in TriggerQuery). Tests contact and b2TestOverlap in exact (trigger, solid) order.
+struct DirtySolidTriggerQuery final : b2QueryCallback {
+    const StepCol* self_s = nullptr;
+    int32_t self_idx = -1;
+    b2Fixture* fixture = nullptr;
+    int32 child = 0;
+    b2Transform self_xf;
+    std::unordered_map<uint64_t, Pair>* out = nullptr;
+    bool ReportFixture(b2Fixture* g) override {
+        Collider2D* o = detail::collider_of(g);
+        if (!o || o == self_s->col || o->step_idx < 0) return true;
+        const StepCol& os = g_step_cols[o->step_idx];
+        if (!os.is_trigger || os.trigger_dirty) return true;
+        if (!self_s->own_body && self_s->host == os.host) return true;
+        if (!self_s->moving && !os.moving) return true;
+        if (!may_contact_step(os, *self_s)) return true;
+        const uint64_t key = pair_key(self_s->id, os.id);
+        if ((self_s->multi_fixture || os.multi_fixture) && out->count(key)) return true;
+        const b2Shape* self_shape = fixture->GetShape();
+        const b2Shape* oshape = g->GetShape();
+        const b2Transform& oxf = g->GetBody()->GetTransform();
+        const int32 ochildren = oshape->GetChildCount();
+        for (int32 gc = 0; gc < ochildren; gc++) {
+            if (b2TestOverlap(oshape, gc, self_shape, child, oxf, self_xf)) {
+                Pair& p = (*out)[key];
+                const bool self_first = self_s->id < os.id;
+                p.a = self_first ? self_s->id : os.id;
+                p.b = self_first ? os.id : self_s->id;
+                p.step_idx_a = self_first ? self_idx : o->step_idx;
+                p.step_idx_b = self_first ? o->step_idx : self_idx;
+                p.epoch_a = self_first ? self_s->epoch : os.epoch;
+                p.epoch_b = self_first ? os.epoch : self_s->epoch;
+                p.trigger = true;
                 break;
             }
         }
+        return true;
     }
+};
+
+// Overlapping trigger pairs, by each trigger's AABB query and Box2D's overlap test.
+// When incremental caching is enabled, unchanged trigger pairs are carried forward from the previous step and only
+// colliders whose pose, shape, host, or filter state changed query the broadphase.
+void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
+    static profile::Counter* p_trig = nullptr;
+    profile::Scope timed(physics_counter(p_trig, "physics2d: trigger_pairs"));
+    const bool symmetric = g_layer_matrix_symmetric;
+    const bool incremental = substep_cache_enabled() && !g_trigger_cache_dirty;
+    g_trigger_cache_dirty = false;
+
+    if (!incremental) {
+        for (size_t si = 0; si < g_step_cols.size(); si++) {
+            const StepCol& sc = g_step_cols[si];
+            if (!sc.is_trigger) continue;
+            Collider2D* c = sc.col;
+            const b2Transform& xf = sc.host->GetTransform();
+            for (b2Fixture* f : c->fixtures) {
+                const int32 nchild = f->GetShape()->GetChildCount();
+                for (int32 child = 0; child < nchild; child++) {
+                    TriggerQuery q;
+                    q.self_s = &sc;
+                    q.self_idx = int32_t(si);
+                    q.fixture = f;
+                    q.child = child;
+                    q.self_xf = xf;
+                    q.layer_matrix_symmetric = symmetric;
+                    q.incremental = false;
+                    q.out = &out;
+                    g_world->QueryAABB(&q, f->GetAABB(child));
+                }
+            }
+        }
+        return;
+    }
+
+    for (const auto& kv : g_pairs) {
+        const Pair& prev = kv.second;
+        if (!prev.trigger) continue;
+        Collider2D* ca = live_collider(prev.a);
+        Collider2D* cb = live_collider(prev.b);
+        if (!ca || !cb || ca->step_idx < 0 || cb->step_idx < 0) continue;
+        const StepCol& sa = g_step_cols[size_t(ca->step_idx)];
+        const StepCol& sb = g_step_cols[size_t(cb->step_idx)];
+        if (sa.trigger_dirty || sb.trigger_dirty) continue;
+        if (sa.epoch != prev.epoch_a || sb.epoch != prev.epoch_b) continue;
+        Pair& p = out[kv.first];
+        p.a = prev.a;
+        p.b = prev.b;
+        p.step_idx_a = ca->step_idx;
+        p.step_idx_b = cb->step_idx;
+        p.epoch_a = sa.epoch;
+        p.epoch_b = sb.epoch;
+        p.trigger = true;
+    }
+
+    if (g_step_dirty_count == 0) return;
+
     for (size_t si = 0; si < g_step_cols.size(); si++) {
         const StepCol& sc = g_step_cols[si];
-        if (!sc.is_trigger) continue;
+        if (!sc.trigger_dirty) continue;
         Collider2D* c = sc.col;
         const b2Transform& xf = sc.host->GetTransform();
-        for (b2Fixture* f : c->fixtures) {
-            const int32 nchild = f->GetShape()->GetChildCount();
-            for (int32 child = 0; child < nchild; child++) {
-                TriggerQuery q;
-                q.self_s = &sc;
-                q.self_idx = int32_t(si);
-                q.fixture = f;
-                q.child = child;
-                q.self_xf = xf;
-                q.layer_matrix_symmetric = symmetric;
-                q.out = &out;
-                g_world->QueryAABB(&q, f->GetAABB(child));
+        if (sc.is_trigger) {
+            for (b2Fixture* f : c->fixtures) {
+                const int32 nchild = f->GetShape()->GetChildCount();
+                for (int32 child = 0; child < nchild; child++) {
+                    TriggerQuery q;
+                    q.self_s = &sc;
+                    q.self_idx = int32_t(si);
+                    q.fixture = f;
+                    q.child = child;
+                    q.self_xf = xf;
+                    q.layer_matrix_symmetric = symmetric;
+                    q.incremental = true;
+                    q.out = &out;
+                    g_world->QueryAABB(&q, f->GetAABB(child));
+                }
+            }
+        } else {
+            if (g_step_clean_trigger_count == 0) continue;
+            if (!sc.moving && g_step_clean_moving_trigger_count == 0) continue;
+            for (b2Fixture* f : c->fixtures) {
+                const int32 nchild = f->GetShape()->GetChildCount();
+                for (int32 child = 0; child < nchild; child++) {
+                    DirtySolidTriggerQuery q;
+                    q.self_s = &sc;
+                    q.self_idx = int32_t(si);
+                    q.fixture = f;
+                    q.child = child;
+                    q.self_xf = xf;
+                    q.out = &out;
+                    g_world->QueryAABB(&q, f->GetAABB(child));
+                }
             }
         }
     }
@@ -1806,12 +2097,15 @@ void settings_changed() {
 }
 
 void layer_matrix_changed() {
+    g_layer_matrix_cached = false;
+    g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders)
         for (b2Fixture* f : c->fixtures) f->Refilter();
 }
 
 void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
     if (!a || !b) return;
+    g_trigger_cache_dirty = true;
     const uint64_t k = pair_key(a->instance_id, b->instance_id);
     if (ignore) g_ignored.insert(k);
     else g_ignored.erase(k);
@@ -1951,6 +2245,13 @@ void log_event_hash_summary() {
          static_cast<unsigned long long>(g_total_delivered_callbacks));
 }
 
+void set_substep_cache_enabled_for_test(bool enabled) {
+    g_substep_cache_override = enabled ? 1 : 0;
+    g_pose_sync_dirty = true;
+    g_trigger_cache_dirty = true;
+    for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
+}
+
 void reset_for_test() {
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
@@ -1960,15 +2261,32 @@ void reset_for_test() {
     g_step_delivered_count = 0;
     g_cum_delivered_hash = 14695981039346656037ULL;
     g_total_delivered_callbacks = 0;
+    g_substep_cache_override = -1;
+    g_last_pose_transform_gen = 0;
+    g_last_pose_layer_gen = 0;
+    g_last_pose_shape_gen = 0;
+    g_pose_sync_dirty = true;
+    g_trigger_cache_dirty = true;
+    g_layer_matrix_cached = false;
+    g_layer_matrix_symmetric = true;
+    g_step_dirty_count = 0;
+    g_step_clean_trigger_count = 0;
+    g_step_clean_moving_trigger_count = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
         c->host = nullptr;
         c->own_body = false;
         c->step_idx = -1;
+        c->synced_transform_version = 0;
+        c->synced_host_pose_seq = 0;
+        c->build_seq = 0;
+        c->trigger_cache = {};
     }
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
         rb->has_synced = false;
+        rb->synced_transform_version = 0;
+        rb->synced_pose_seq = 0;
     }
     delete g_world;
     g_world = nullptr;

@@ -711,7 +711,13 @@ RADICAL_ICALL("UnityEngine.Transform::get_localRotation_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.Transform::set_localRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               transform_set_local_rotation, (intptr_t self, Quaternion* value)) {
-    if (Transform* t = object_cast<Transform>(self)) t->local_rotation = *value;
+    if (Transform* t = object_cast<Transform>(self)) {
+        if (t->local_rotation.x == value->x && t->local_rotation.y == value->y && t->local_rotation.z == value->z &&
+            t->local_rotation.w == value->w)
+            return;
+        t->local_rotation = *value;
+        t->mark_transform_changed();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localScale_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
@@ -722,7 +728,11 @@ RADICAL_ICALL("UnityEngine.Transform::get_localScale_Injected(System.IntPtr,Unit
 
 RADICAL_ICALL("UnityEngine.Transform::set_localScale_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               transform_set_local_scale, (intptr_t self, Vector3* value)) {
-    if (Transform* t = object_cast<Transform>(self)) t->local_scale = *value;
+    if (Transform* t = object_cast<Transform>(self)) {
+        if (t->local_scale.x == value->x && t->local_scale.y == value->y && t->local_scale.z == value->z) return;
+        t->local_scale = *value;
+        t->mark_transform_changed();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_lossyScale_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
@@ -914,7 +924,11 @@ RADICAL_ICALL("UnityEngine.Transform::SetLocalPositionAndRotation_Injected(Syste
               void, transform_set_local_pos_rot, (intptr_t self, const Vector3* p, const Quaternion* r)) {
     if (Transform* t = object_cast<Transform>(self)) {
         if (p) t->set_local_position(*p);
-        if (r) t->local_rotation = *r;
+        if (r && (t->local_rotation.x != r->x || t->local_rotation.y != r->y || t->local_rotation.z != r->z ||
+                  t->local_rotation.w != r->w)) {
+            t->local_rotation = *r;
+            t->mark_transform_changed();
+        }
     }
 }
 
@@ -950,7 +964,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMin_Injected(System.IntPtr,U
               rect_transform_set_anchor_min, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
         const Rect before = rt->rect();
-        rt->anchor_min = *value;
+        if (rt->anchor_min.x != value->x || rt->anchor_min.y != value->y) {
+            rt->anchor_min = *value;
+            rt->mark_transform_changed();
+        }
         render::rect_transform_resized(rt, before);
     }
 }
@@ -965,7 +982,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMax_Injected(System.IntPtr,U
               rect_transform_set_anchor_max, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
         const Rect before = rt->rect();
-        rt->anchor_max = *value;
+        if (rt->anchor_max.x != value->x || rt->anchor_max.y != value->y) {
+            rt->anchor_max = *value;
+            rt->mark_transform_changed();
+        }
         render::rect_transform_resized(rt, before);
     }
 }
@@ -978,7 +998,11 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_anchoredPosition_Injected(System.I
 
 RADICAL_ICALL("UnityEngine.RectTransform::set_anchoredPosition_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_anchored_pos, (intptr_t self, Vector2* value)) {
-    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->anchored_position = *value;
+    if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        if (rt->anchored_position.x == value->x && rt->anchored_position.y == value->y) return;
+        rt->anchored_position = *value;
+        rt->mark_transform_changed();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_sizeDelta_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -991,7 +1015,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_sizeDelta_Injected(System.IntPtr,U
               rect_transform_set_size_delta, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
         const Rect before = rt->rect();
-        rt->size_delta = *value;
+        if (rt->size_delta.x != value->x || rt->size_delta.y != value->y) {
+            rt->size_delta = *value;
+            rt->mark_transform_changed();
+        }
         render::rect_transform_resized(rt, before);
     }
 }
@@ -1004,7 +1031,11 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_pivot_Injected(System.IntPtr,Unity
 
 RADICAL_ICALL("UnityEngine.RectTransform::set_pivot_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_pivot, (intptr_t self, Vector2* value)) {
-    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->pivot = *value;
+    if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        if (rt->pivot.x == value->x && rt->pivot.y == value->y) return;
+        rt->pivot = *value;
+        rt->mark_transform_changed();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(System.IntPtr)", void,
