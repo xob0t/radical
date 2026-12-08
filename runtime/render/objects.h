@@ -109,6 +109,12 @@ private:
     bool stream_upload(gfx::Device* dev);
 };
 
+struct RenderTextureDescriptor {
+    int32_t width = 0, height = 0, msaa = 1, volume = 1, mips = 1, gformat = 0, stencil = 0, depth = 0, dimension = 2,
+            shadow = 2, vr = 0, memoryless = 0;
+    uint32_t flags = 0;
+};
+
 class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
@@ -144,6 +150,7 @@ public:
 
     bool created() const { return color || depth; }
     bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
+    void apply_descriptor(const RenderTextureDescriptor& d);
     bool create();  // (re)creates the device textures if missing or the size/format changed
     bool create_on(gfx::Device* dev);
     void release();

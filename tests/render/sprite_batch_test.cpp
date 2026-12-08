@@ -3006,7 +3006,68 @@ int main() {
                 expect(!cached_draw_binding_ready(binding, mat_static, nullptr, false),
                        "13d: Texture2D::reinitialize bumps tex_state_gen and invalidates _MainTex_TexelSize binding");
 
+                // RenderTexture resized via descriptor + Release/Create must bump tex_state_gen and refresh _TexelSize.
+                auto* rt = new RenderTexture();
+                RenderTextureDescriptor desc;
+                desc.width = 64;
+                desc.height = 32;
+                desc.gformat = 8;
+                rt->apply_descriptor(desc);
+                rt->create();
+
+                auto read_ps_f = [&](size_t off) -> float {
+                    float v = 0.0f;
+                    if (dev.last_ps_cb0.size() >= off + 4) std::memcpy(&v, dev.last_ps_cb0.data() + off, 4);
+                    return v;
+                };
+
+                PropertySheet rt_ov;
+                rt_ov.set_texture(property_id("_MainTex"), rt);
+                CachedDrawBinding rt_binding;
+                submit_draw_call_cached(rt_binding, mat_static, &rt_ov, nullptr, Matrix4::identity(), false, dc);
+                expect(cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
+                       "13d: RT binding ready after initial populate");
+                expect_near(read_ps_f(0), 1.0f / 64.0f, 1e-6f, "13d: initial RT _MainTex_TexelSize.x == 1/64");
+                expect_near(read_ps_f(4), 1.0f / 32.0f, 1e-6f, "13d: initial RT _MainTex_TexelSize.y == 1/32");
+                expect_near(read_ps_f(8), 64.0f, 1e-6f, "13d: initial RT _MainTex_TexelSize.z == 64");
+                expect_near(read_ps_f(12), 32.0f, 1e-6f, "13d: initial RT _MainTex_TexelSize.w == 32");
+
+                // Applying a descriptor with unchanged dimensions must not spuriously bump texture_state_generation().
+                const uint64_t gen_same = texture_state_generation();
+                desc.flags = 4u;  // toggle srgb only
+                rt->apply_descriptor(desc);
+                expect_eq(texture_state_generation(), gen_same,
+                          "13d: same-size apply_descriptor does not bump texture_state_generation");
+                expect(cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
+                       "13d: same-size apply_descriptor keeps RT binding ready");
+
+                // Resizing width + height via descriptor followed by Release/Create must invalidate and update _TexelSize.
+                desc.width = 128;
+                desc.height = 16;
+                rt->apply_descriptor(desc);
+                rt->released = true;
+                rt->create();
+                expect(!cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
+                       "13d: resizing RT via apply_descriptor invalidates CachedDrawBinding");
+                submit_draw_call_cached(rt_binding, mat_static, &rt_ov, nullptr, Matrix4::identity(), false, dc);
+                expect_near(read_ps_f(0), 1.0f / 128.0f, 1e-6f, "13d: resized RT _MainTex_TexelSize.x == 1/128");
+                expect_near(read_ps_f(4), 1.0f / 16.0f, 1e-6f, "13d: resized RT _MainTex_TexelSize.y == 1/16");
+                expect_near(read_ps_f(8), 128.0f, 1e-6f, "13d: resized RT _MainTex_TexelSize.z == 128");
+                expect_near(read_ps_f(12), 16.0f, 1e-6f, "13d: resized RT _MainTex_TexelSize.w == 16");
+
+                // Height-only resize via descriptor must also invalidate and refresh _TexelSize.
+                desc.height = 64;
+                rt->apply_descriptor(desc);
+                rt->released = true;
+                rt->create();
+                expect(!cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
+                       "13d: height-only RT descriptor resize invalidates CachedDrawBinding");
+                submit_draw_call_cached(rt_binding, mat_static, &rt_ov, nullptr, Matrix4::identity(), false, dc);
+                expect_near(read_ps_f(4), 1.0f / 64.0f, 1e-6f, "13d: height-resized RT _MainTex_TexelSize.y == 1/64");
+                expect_near(read_ps_f(12), 64.0f, 1e-6f, "13d: height-resized RT _MainTex_TexelSize.w == 64");
+
                 ui_shader->data->subshaders[0].passes[0].state.ztest.prop = -1;
+                retire_object(rt);
                 retire_object(dyn_tex);
                 flush_graveyard();
             }
