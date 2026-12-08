@@ -6,7 +6,9 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/log.h"
@@ -240,6 +242,51 @@ double frame_end(int frame, double work_ms, int top) {
     return covered_ms;
 }
 
+Counter* counter(const char* name);
+
+namespace {
+struct ScriptCounterKey {
+    const void* class_key;
+    std::string message;
+    bool operator==(const ScriptCounterKey& o) const {
+        return class_key == o.class_key && message == o.message;
+    }
+};
+struct ScriptCounterKeyHash {
+    size_t operator()(const ScriptCounterKey& k) const noexcept {
+        size_t h1 = std::hash<const void*>{}(k.class_key);
+        size_t h2 = std::hash<std::string>{}(k.message);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+// Main-thread-only lazy cache of per-class script counters (guarded by on_main() before touch).
+std::unordered_map<ScriptCounterKey, Counter*, ScriptCounterKeyHash> g_script_counters;
+}  // namespace
+
+Counter* script_counter(const void* class_key, const char* assembly_name, const char* class_name, const char* message) {
+    if (!enabled() || !on_main() || !class_key || !class_name || !message) return nullptr;
+    ScriptCounterKey key{class_key, message};
+    auto it = g_script_counters.find(key);
+    if (it != g_script_counters.end()) return it->second;
+    std::string label = "script: ";
+    if (assembly_name && assembly_name[0]) {
+        std::string_view asm_sv(assembly_name);
+        if (asm_sv.size() > 4 && asm_sv.substr(asm_sv.size() - 4) == ".dll")
+            asm_sv.remove_suffix(4);
+        if (!asm_sv.empty()) {
+            label.push_back('[');
+            label.append(asm_sv.data(), asm_sv.size());
+            label.append("] ");
+        }
+    }
+    label.append(class_name);
+    label.push_back('.');
+    label.append(message);
+    Counter* c = counter(label.c_str());
+    g_script_counters.emplace(std::move(key), c);
+    return c;
+}
+
 void log(const char* when, int top) {
     if (!enabled() || !detail::g_main_set.load()) return;
     std::vector<Counter*> all;
@@ -268,6 +315,33 @@ void log(const char* when, int top) {
     if (int(all.size()) > top)
         RLOG("profile", "  %9.1f ms self %9.1f ms total %9llu calls  (%zu more counters)", rest_self, rest_total,
              (unsigned long long)rest_calls, all.size() - size_t(top));
+    std::vector<Counter*> scripts;
+    for (Counter* c : all)
+        if (std::strncmp(c->name, "script: ", 8) == 0) scripts.push_back(c);
+    if (!scripts.empty()) {
+        std::sort(scripts.begin(), scripts.end(),
+                  [](Counter* a, Counter* b) { return a->total_ns.load() > b->total_ns.load(); });
+        const int script_top = std::min<int>(int(scripts.size()), 30);
+        RLOG("profile", "%s: %zu script counters, top %d by total time:", when, scripts.size(), script_top);
+        double s_rest_total = 0, s_rest_self = 0;
+        uint64_t s_rest_calls = 0;
+        for (size_t i = 0; i < scripts.size(); i++) {
+            const Counter* c = scripts[i];
+            const double self = double(c->self_ns.load()) * 1e-6, total = double(c->total_ns.load()) * 1e-6;
+            const uint64_t calls = c->calls.load();
+            if (int(i) < script_top) {
+                RLOG("profile", "  %9.1f ms total %9.1f ms self %9llu calls %8.1f us/call  %s", total, self,
+                     (unsigned long long)calls, calls ? total * 1000 / double(calls) : 0.0, c->name + 8);
+            } else {
+                s_rest_total += total;
+                s_rest_self += self;
+                s_rest_calls += calls;
+            }
+        }
+        if (int(scripts.size()) > script_top)
+            RLOG("profile", "  %9.1f ms total %9.1f ms self %9llu calls  (%zu more scripts)", s_rest_total, s_rest_self,
+                 (unsigned long long)s_rest_calls, scripts.size() - size_t(script_top));
+    }
 }
 
 bool write_tsv(const char* path) {

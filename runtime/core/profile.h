@@ -68,6 +68,18 @@ inline bool main_thread_set() { return detail::g_main_set.load(std::memory_order
 // asset class's, is copied).
 Counter* counter(const char* name);
 
+// Lazily creates and caches a per-MonoBehaviour-class script counter on the main thread, keyed by
+// `(class_key, message)` so distinct classes with the same full name in different assemblies never
+// share a slot. Counter name is `"script: [<assembly>] <class_name>.<message>"` (with trailing ".dll"
+// stripped, or `"script: <class_name>.<message>"` when `assembly_name` is empty). Returns null when
+// profiling is off, when called off the main thread, or when required arguments are null.
+//
+// Scope limitation: this breakdown only instruments callbacks dispatched through the player's tick
+// loop (`FixedUpdate`, `Update`, `LateUpdate`). Direct C# calls (e.g. `B.Update()`), `SendMessage`,
+// and a coroutine's initial `MoveNext()` stay attributed to their caller rather than creating separate
+// script counters.
+Counter* script_counter(const void* class_key, const char* assembly_name, const char* class_name, const char* message);
+
 // Times the scope under `c` (nothing if `c` is null or the profile is off).
 class Scope {
 public:

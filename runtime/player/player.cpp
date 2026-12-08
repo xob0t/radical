@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <tuple>
 #include <unordered_set>
@@ -401,6 +402,37 @@ bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot*
         phase_gen = icalls::set_phase(phase);
     }
     return ok;
+}
+
+bool send_fast_profiled(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
+                        profile::Counter* prof_counter, const std::string& phase, uint64_t& phase_gen) {
+    if (!method || !mb || mb->destroyed) return true;
+    Il2CppObject* self = managed::wrapper_of(mb);
+    if (!self) return true;
+    report::note_message_begin(slot);
+    bool ok;
+    {
+        profile::Scope timed(prof_counter);
+        ok = managed::invoke(method, self, nullptr, report::message_slot_name(slot));
+    }
+    report::note_message(slot, ok);
+    if (icalls::phase_generation() != phase_gen) {
+        phase_gen = icalls::set_phase(phase);
+    }
+    return ok;
+}
+
+const char* class_assembly_name(Il2CppClass* klass) {
+    if (!klass) return "";
+    if (il2cpp::il2cpp_class_get_image && il2cpp::il2cpp_image_get_name) {
+        if (const Il2CppImage* img = il2cpp::il2cpp_class_get_image(klass)) {
+            if (const char* n = il2cpp::il2cpp_image_get_name(img); n && n[0]) return n;
+        }
+    }
+    if (il2cpp::il2cpp_class_get_assemblyname) {
+        if (const char* n = il2cpp::il2cpp_class_get_assemblyname(klass); n && n[0]) return n;
+    }
+    return "";
 }
 
 std::vector<int32_t> g_pending_starts;
@@ -1801,7 +1833,7 @@ void run_pending_starts(const std::string& where) {
         g_pending_starts.end());
 }
 
-void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
     ActiveTickList* tick = active_tick_list_for(which);
     DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
     if (!list || list->empty()) return;
@@ -1826,6 +1858,47 @@ void send_all(const MethodInfo* Messages::*which, const char* message, const std
             phase_set = true;
         }
         send_fast(mb, method, slot, phase, phase_gen);
+    }
+}
+
+void send_all_profiled(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+    static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
+    static profile::Counter* const c_update = profile::counter("player: Update dispatch");
+    static profile::Counter* const c_late = profile::counter("player: LateUpdate dispatch");
+    profile::Counter* dc = nullptr;
+    if (which == &Messages::fixed_update) dc = c_fixed;
+    else if (which == &Messages::update) dc = c_update;
+    else if (which == &Messages::late_update) dc = c_late;
+    profile::Scope dispatch_scope(dc);
+
+    ActiveTickList* tick = active_tick_list_for(which);
+    DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
+    if (!list || list->empty()) return;
+    std::string phase;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+    for (const DispatchEntry& e : *list) {
+        MonoBehaviour* mb = e.mb;
+        if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        const MethodInfo* method = e.method;
+        report::MessageSlot* slot = e.slot;
+        if (!method) {
+            if (!klass) continue;
+            method = messages_of(klass).*which;
+            if (!method) continue;
+            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
+        }
+        if (!phase_set) {
+            phase = where + " " + message;
+            phase_gen = icalls::set_phase(phase);
+            phase_set = true;
+        }
+        profile::Counter* sc =
+            klass ? profile::script_counter(klass, class_assembly_name(klass), messages_of(klass).full_name.c_str(),
+                                            message)
+                  : nullptr;
+        send_fast_profiled(mb, method, slot, sc, phase, phase_gen);
     }
 }
 
@@ -4558,6 +4631,14 @@ int run(const Options& options) {
 
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
     const bool limited = options.frames > 0;
+    const bool prof_on = profile::enabled();
+    using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
+    const SendAllFn send_all = prof_on ? &send_all_profiled : &send_all_plain;
+    profile::Counter* const c_phys2d_fixed = prof_on ? profile::counter("physics2d: fixed_update") : nullptr;
+    profile::Counter* const c_coro_fixed = prof_on ? profile::counter("player: coroutines FixedUpdate") : nullptr;
+    profile::Counter* const c_coro_upd = prof_on ? profile::counter("player: coroutines and invokes") : nullptr;
+    profile::Counter* const c_directors = prof_on ? profile::counter("player: PlayableDirectors") : nullptr;
+    profile::Counter* const c_particles = prof_on ? profile::counter("particles: update") : nullptr;
     int rc = 0;
     int last_frame = -1;
     for (int frame = 0; !limited || frame < options.frames; frame++) {
@@ -4612,9 +4693,17 @@ int run(const Options& options) {
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
-            physics2d::fixed_update(step_dt, state.fixed_time);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_phys2d_fixed) sc.emplace(c_phys2d_fixed);
+                physics2d::fixed_update(step_dt, state.fixed_time);
+            }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
-            tick_coroutines(WaitKind::FixedUpdate, where);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_coro_fixed) sc.emplace(c_coro_fixed);
+                tick_coroutines(WaitKind::FixedUpdate, where);
+            }
             player_loop::end_fixed_step();
             steps++;
         }
@@ -4627,20 +4716,32 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
-            tick_invokes(where);
-            fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
-            tick_coroutines(WaitKind::NextFrame, where);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_coro_upd) sc.emplace(c_coro_upd);
+                tick_invokes(where);
+                fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
+                tick_coroutines(WaitKind::NextFrame, where);
+            }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedTasks);
             player_loop::execute_synchronization_context_tasks();
             player_loop::run_to(player_loop::Native::DirectorUpdate);
-            update_directors(where);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_directors) sc.emplace(c_directors);
+                update_directors(where);
+            }
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
             icalls::set_phase(where + " ParticleSystem");
-            particles::update(state.delta_time, state.unscaled_delta_time,
-                              assets::settings().maximum_particle_delta_time);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_particles) sc.emplace(c_particles);
+                particles::update(state.delta_time, state.unscaled_delta_time,
+                                  assets::settings().maximum_particle_delta_time);
+            }
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
             render::update_trails();
