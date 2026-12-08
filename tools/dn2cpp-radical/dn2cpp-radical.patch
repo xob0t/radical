@@ -729,6 +729,138 @@ index e4dd0c8..7304ce0 100644
 +        w, dn2cpp_gc_collection_count());
 +    dn2cpp_diag_emit(1, line);
 +}
+diff --git a/runtime/core/dn2cpp_metadata.cpp b/runtime/core/dn2cpp_metadata.cpp
+index ed669ea..493edc9 100644
+--- a/runtime/core/dn2cpp_metadata.cpp
++++ b/runtime/core/dn2cpp_metadata.cpp
+@@ -234,8 +234,35 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
+             dn2cpp_throw_invalid_operation();
+         return metadata_index(table, stride, index);
+     }
+-    auto* record = metadata_subtract(table, 1);
+-    for (std::size_t i = 0; i < index; i++)
++    // Packed tables are variable-length; without a cursor, table[0..N-1] loops walk O(N^2) records
++    // (hundreds of thousands of hops on types with hundreds of generic method instantiations like GameObject).
++    // A small thread-local cursor cache (4 slots for nested walks) keeps sequential and repeated lookups O(1).
++    struct PackedCursor
++    {
++        const void* table = nullptr;
++        std::size_t index = 0;
++        const uint8_t* record = nullptr;
++    };
++    static thread_local PackedCursor cursors[4]{};
++    static thread_local uint8_t nextEvict = 0;
++
++    int hitSlot = -1;
++    std::size_t startIdx = 0;
++    const uint8_t* record = metadata_subtract(table, 1);
++    for (int s = 0; s < 4; s++)
++    {
++        if (cursors[s].table == table)
++        {
++            hitSlot = s;
++            if (cursors[s].index <= index)
++            {
++                startIdx = cursors[s].index;
++                record = cursors[s].record;
++            }
++            break;
++        }
++    }
++    for (std::size_t i = startIdx; i < index; i++)
+     {
+         auto* cursor = record;
+         read_unsigned(cursor);
+@@ -244,6 +271,12 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
+             dn2cpp_throw_invalid_operation();
+         record = metadata_add(record, length);
+     }
++    if (hitSlot < 0)
++    {
++        hitSlot = nextEvict;
++        nextEvict = static_cast<uint8_t>((nextEvict + 1) & 3);
++    }
++    cursors[hitSlot] = { table, index, record };
+     return metadata_add(record, 1);
+ }
+ 
+@@ -378,6 +411,63 @@ void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const vo
+     }
+ }
+ 
++void dn2cpp_metadata_method_name_vtable(const void* handle, const char*& outName, int32_t& outVtableSlot)
++{
++    outName = nullptr;
++    outVtableSlot = 0;
++    if (handle == nullptr)
++        return;
++    if ((reinterpret_cast<uintptr_t>(handle) & 1) == 0)
++    {
++        if (dn2cpp_metadata_is_method_delta(handle))
++        {
++            const auto* delta = static_cast<const Dn2CppMethodDelta*>(handle);
++            dn2cpp_metadata_method_name_vtable(delta->original.identity(), outName, outVtableSlot);
++            return;
++        }
++        const auto* m = static_cast<const Dn2CppMethodInfo*>(handle);
++        outName = m->name;
++        outVtableSlot = m->vtableSlot;
++        return;
++    }
++    const auto* record = metadata_subtract(handle, 1);
++    auto* cursor = record;
++    uint64_t block = read_unsigned(cursor);
++    uint64_t length = read_unsigned(cursor);
++    if (length < static_cast<uint64_t>(cursor - record) || (length & 1) != 0)
++        dn2cpp_throw_invalid_operation();
++    const auto* end = metadata_add(record, length);
++    const Dn2CppMetadataBlock* localBlock = nullptr;
++    if (block == UINT64_MAX)
++    {
++        uint64_t backwards = read_unsigned(cursor, end);
++        localBlock = reinterpret_cast<const Dn2CppMetadataBlock*>(metadata_subtract(record, backwards));
++    }
++    else if (block >= dn2cpp_metadata_block_count)
++        dn2cpp_throw_invalid_operation();
++    uint64_t presence = read_unsigned(cursor, end);
++    // Schema fields 0..6 of Dn2CppMethodInfo: 0=name, 1..5=declaring/ret/params/paramCount/attrs, 6=vtableSlot.
++    if ((presence & 1u) != 0)
++    {
++        uint64_t value = read_unsigned(cursor, end);
++        if (value != 0)
++        {
++            const auto& source = localBlock != nullptr ? *localBlock : dn2cpp_metadata_blocks[block];
++            const auto* slot = metadata_index(source.pointers, sizeof(void*), value - 1);
++            std::memcpy(&outName, slot, sizeof(outName));
++        }
++    }
++    if ((presence & (uint64_t(1) << 6)) == 0)
++        return;
++    for (std::size_t i = 1; i < 6; i++)
++        if ((presence & (uint64_t(1) << i)) != 0)
++            read_unsigned(cursor, end);
++    uint64_t value = read_unsigned(cursor, end);
++    if (value > UINT32_MAX)
++        dn2cpp_throw_invalid_operation();
++    outVtableSlot = static_cast<int32_t>((value >> 1) ^ (uint64_t(0) - (value & 1)));
++}
++
+ Dn2CppString* dn2cpp_metadata_string(const char* display)
+ {
+     const auto* start = reinterpret_cast<const uint8_t*>(display);
+diff --git a/runtime/core/dn2cpp_metadata.h b/runtime/core/dn2cpp_metadata.h
+index cd88523..1382329 100644
+--- a/runtime/core/dn2cpp_metadata.h
++++ b/runtime/core/dn2cpp_metadata.h
+@@ -60,6 +60,8 @@ DN2CPP_METADATA_KIND(Dn2CppEnumMember, EnumMember);
+ void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const void* handle);
+ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind, std::size_t stride, std::size_t index);
+ bool dn2cpp_metadata_is_image_method(const void* handle);
++// Fast peek of a method record's name (field 0) and vtableSlot (field 6) without decoding all 40 fields.
++void dn2cpp_metadata_method_name_vtable(const void* handle, const char*& outName, int32_t& outVtableSlot);
+ 
+ inline bool dn2cpp_metadata_is_method_delta(const void* data)
+ {
 diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp
 index cd785a9..df5f404 100644
 --- a/runtime/core/dn2cpp_tasks.cpp
@@ -1404,10 +1536,10 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 350544e..1820f0e 100644
+index 350544e..4716a16 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-@@ -1712,6 +1712,33 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
+@@ -1712,6 +1712,60 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
          || (std::strncmp(candidate, parentName, parentLen) == 0 && candidate[parentLen] == '+');
  }
  
@@ -1438,10 +1570,37 @@ index 350544e..1820f0e 100644
 +    return it == rows->end() ? nullptr : &it->second;
 +}
 +
++// The static forwarder rows of each exact name, built once. Avoids linearly scanning thousands of
++// UnityEngine/netstandard facade forwarders on every UnityEvent Type.GetType("..., UnityEngine") call.
++static const std::vector<int32_t>* dn2cpp_type_forwarders_named(
++    const Dn2CppTypeForwarder* forwarders, int32_t forwarderCount, const char* name, size_t len)
++{
++    using Rows = std::unordered_map<std::string, std::vector<int32_t>>;
++    static std::atomic<const Rows*> s_rows{nullptr};
++    const Rows* rows = s_rows.load(std::memory_order_acquire);
++    if (rows == nullptr)
++    {
++        static std::mutex& mu = dn2cpp_never_destroyed<std::mutex>();
++        std::lock_guard<std::mutex> lk(mu);
++        rows = s_rows.load(std::memory_order_acquire);
++        if (rows == nullptr)
++        {
++            auto* built = new Rows;
++            built->reserve(static_cast<size_t>(forwarderCount));
++            for (int32_t i = 0; i < forwarderCount; i++)
++                (*built)[forwarders[i].name].push_back(i);
++            s_rows.store(built, std::memory_order_release);
++            rows = built;
++        }
++    }
++    auto it = rows->find(std::string(name, len));
++    return it == rows->end() ? nullptr : &it->second;
++}
++
  static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* name, size_t len,
      int32_t ignoreCase, const char* assembly, const char* parentName,
      const char* parentAssembly, int32_t depth, bool canonicalParentsOnly)
-@@ -1722,16 +1749,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1722,16 +1776,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
      const Dn2CppTypeInfo* found = nullptr;
      int32_t firstToken = INT32_MAX;
      int32_t lastRank = -1;
@@ -1466,7 +1625,7 @@ index 350544e..1820f0e 100644
          int32_t token = row.type->reflection().metadataToken;
          if (found == nullptr || row.caseFoldRank > lastRank
              || (row.caseFoldRank == lastRank && token > 0 && token < firstToken))
-@@ -1740,6 +1768,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1740,6 +1795,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
              firstToken = token > 0 ? token : INT32_MAX;
              lastRank = row.caseFoldRank;
          }
@@ -1484,8 +1643,12 @@ index 350544e..1820f0e 100644
      }
      if (found == nullptr)
          for (const Dn2CppDynTypeReg* e = dn2cpp_type_registry_dynamic_head(); e != nullptr; e = e->next)
-@@ -1758,12 +1797,12 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
-     for (int32_t i = 0; i < forwarderCount; i++)
+@@ -1755,21 +1821,32 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+         ? nullptr : dn2cpp_type_registry[0].forwarders;
+     int32_t forwarderCount = dn2cpp_type_registry_count == 0
+         ? 0 : dn2cpp_type_registry[0].forwarderCount;
+-    for (int32_t i = 0; i < forwarderCount; i++)
++    auto considerForwarder = [&](int32_t i)
      {
          const Dn2CppTypeForwarder& row = forwarders[i];
 -        if (!dn2cpp_type_assembly_eq(row.sourceAssembly, assembly)
@@ -1495,14 +1658,45 @@ index 350544e..1820f0e 100644
 +        if (!dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0)
              || !dn2cpp_type_parent_eq(row.name, parentName, parentLen)
 -            || !dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0))
+-            continue;
 +            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner)
 +            || !dn2cpp_type_assembly_eq(row.sourceAssembly, assembly)
 +            || (parentAssembly != nullptr
 +                && !dn2cpp_type_assembly_eq(row.sourceAssembly, parentAssembly)))
-             continue;
++            return;
          if (forward == nullptr || row.caseFoldRank > forwardRank)
          {
-@@ -5778,9 +5817,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
+             forward = &row;
+             forwardRank = row.caseFoldRank;
+         }
++    };
++    if (ignoreCase == 0 && std::memchr(name, '\0', len) == nullptr && forwarders != nullptr && forwarderCount > 0)
++    {
++        if (const std::vector<int32_t>* rows = dn2cpp_type_forwarders_named(forwarders, forwarderCount, name, len))
++            for (int32_t i : *rows)
++                considerForwarder(i);
++    }
++    else
++    {
++        for (int32_t i = 0; i < forwarderCount; i++)
++            considerForwarder(i);
+     }
+     if (forward == nullptr || forwardRank <= lastRank
+         || dn2cpp_type_assembly_eq(forward->targetAssembly, assembly))
+@@ -5067,6 +5144,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
+         for (int32_t i = 0; i < reflection.methodCount; i++)
+         {
+             const auto mi = reflection.methods[i];
++            const char* peekName = nullptr;
++            int32_t peekVtable = 0;
++            dn2cpp_metadata_method_name_vtable(mi.identity(), peekName, peekVtable);
++            if (peekName != nullptr && peekVtable < 0
++                && !dn2cpp_member_name_matches(peekName, name, bindingFlags, false))
++                continue;
+             const auto row = mi.operator->();
+             if (!dn2cpp_member_matches(row->attrs, bindingFlags, inherited))
+                 continue;
+@@ -5778,9 +5861,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
          if (cell == nullptr)
              continue;
          const auto* header = reinterpret_cast<const Dn2CppInvokeCell*>(cell);
@@ -1514,7 +1708,7 @@ index 350544e..1820f0e 100644
      }
  }
  
-@@ -11662,15 +11702,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
+@@ -11662,15 +11746,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
      if (row.constructorArguments == nullptr)
          dn2cpp_throw_platform_not_supported("CustomAttributeData.ConstructorArguments: argument type metadata is unavailable");
      auto* arguments = row.constructorArguments();
@@ -1534,7 +1728,7 @@ index 350544e..1820f0e 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -11950,13 +11989,76 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
+@@ -11950,13 +12033,76 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
  // `new T[,]` of the shape, keeping the identity unique per (elem, rank).
  const Dn2CppTypeInfo* dn2cpp_find_array_ti_rank(const Dn2CppTypeInfo* elem, int32_t rank, bool nonSz)
  {
@@ -1616,7 +1810,7 @@ index 350544e..1820f0e 100644
      }
      return nullptr;
  }
-@@ -13063,8 +13165,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -13063,8 +13209,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind >= 1 && kind <= 3)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -1626,7 +1820,7 @@ index 350544e..1820f0e 100644
  }
  
  void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
-@@ -13131,8 +13233,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
+@@ -13131,8 +13277,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
      // Any other value type (struct / IntPtr / decimal / …): exact type, bitwise.
      if (v->type != elem)
          dn2cpp_throw_array_store_mismatch();
@@ -1636,7 +1830,7 @@ index 350544e..1820f0e 100644
  }
  
  // Box the element of `elem` stored at `src` (`elemSize` bytes) — the
-@@ -13375,7 +13477,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13375,7 +13521,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -1646,7 +1840,7 @@ index 350544e..1820f0e 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13473,8 +13576,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13473,8 +13620,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              Dn2CppObject* b = dn2cpp_array_box_element(
                  se, sp + static_cast<size_t>(k) * s.stride, static_cast<int32_t>(s.stride), false);
              char* slot = dp + static_cast<size_t>(k) * d.stride;
@@ -1656,7 +1850,7 @@ index 350544e..1820f0e 100644
          }
          return;
      }
-@@ -13505,6 +13608,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13505,6 +13652,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -1664,7 +1858,7 @@ index 350544e..1820f0e 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13517,7 +13621,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13517,7 +13665,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  std::memcpy(slot, v + 1, d.stride);
              }
