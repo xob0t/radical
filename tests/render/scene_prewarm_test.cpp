@@ -740,6 +740,65 @@ int main() {
         expect(tex_copy_dst->tex != nullptr, "GPU copy destination texture preserved across reclaim");
     }
 
+    // 13. Persistent DontDestroyOnLoad (-1) Animators:
+    //     - Non-UI (Transform) active and inactive DDOL Animators ARE prewarmed (without walking DDOL SpriteRenderers).
+    //     - UI (RectTransform) DDOL Animators are NOT prewarmed (avoids closed-menu/portrait CDRAM bloat).
+    {
+        auto make_anim_clip_tex = [](const char* name, int64_t path_id) {
+            auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+            auto* clip = new AnimationClip();
+            Texture2D* tex = make_tex(32, 32, name);
+            Sprite* sp = make_sprite(tex);
+            auto data = std::make_shared<anim::ClipData>();
+            data->pptrs.push_back({0, path_id});
+            data->pptr_ids.push_back(sp->instance_id);
+            data->pptr_resolved.push_back(1);
+            clip->data = data;
+            ctrl->clips.push_back(clip);
+            return std::pair<RuntimeAnimatorController*, Texture2D*>{ctrl, tex};
+        };
+
+        GameObject* go_ddol_world_act = make_go(-1, "DdolPlayerActive");
+        auto* anim_ddol_act = new Animator();
+        go_ddol_world_act->add_component(anim_ddol_act, false);
+        auto [ctrl_ddol_act, tex_ddol_act] = make_anim_clip_tex("ddol_world_active_clip", 201);
+        anim_ddol_act->controller = ctrl_ddol_act;
+        auto* sr_ddol_act = new SpriteRenderer();
+        go_ddol_world_act->add_component(sr_ddol_act, false);
+        Texture2D* tex_ddol_act_sr = make_tex(32, 32, "ddol_world_active_sr");
+        sr_ddol_act->sprite = make_sprite(tex_ddol_act_sr);
+
+        GameObject* go_ddol_world_inact = make_go(-1, "DdolPlayerInactive");
+        go_ddol_world_inact->set_active_self(false);
+        auto* anim_ddol_inact = new Animator();
+        go_ddol_world_inact->add_component(anim_ddol_inact, false);
+        auto [ctrl_ddol_inact, tex_ddol_inact] = make_anim_clip_tex("ddol_world_inactive_clip", 202);
+        anim_ddol_inact->controller = ctrl_ddol_inact;
+
+        auto* go_ddol_ui = new GameObject();
+        go_ddol_ui->name = "DdolUiMenu";
+        go_ddol_ui->scene_handle = -1;
+        go_ddol_ui->add_component(new RectTransform(), false);
+        auto* anim_ddol_ui = new Animator();
+        go_ddol_ui->add_component(anim_ddol_ui, false);
+        auto [ctrl_ddol_ui, tex_ddol_ui] = make_anim_clip_tex("ddol_ui_menu_clip", 203);
+        anim_ddol_ui->controller = ctrl_ddol_ui;
+
+        GameObject* go_s13 = make_go(13, "GameplayScene");
+        (void)go_s13;
+        const ScenePrewarmStats s13 = prewarm_scene_textures(13);
+        expect(s13.textures_uploaded == 2, "only non-UI DDOL Animator clip textures uploaded");
+        expect(tex_ddol_act->tex != nullptr, "active non-UI DDOL Animator clip keyframe IS prewarmed");
+        expect(tex_ddol_inact->tex != nullptr, "inactive non-UI DDOL Animator clip keyframe IS prewarmed");
+        expect(tex_ddol_act_sr->tex == nullptr && tex_ddol_act_sr->dirty,
+               "DDOL GameObject SpriteRenderer is NOT walked when prewarming DDOL Animator");
+        expect(tex_ddol_ui->tex == nullptr && tex_ddol_ui->dirty, "RectTransform UI DDOL Animator is NOT prewarmed");
+
+        const ScenePrewarmStats s13_again = prewarm_scene_textures(13);
+        expect(s13_again.textures_uploaded == 0 && s13_again.textures_already_ready == 2,
+               "subsequent scene prewarm sees DDOL Animator textures already ready");
+    }
+
     set_device_for_test(nullptr);
     if (g_failures) {
         std::fprintf(stderr, "scene_prewarm_test: %d failure(s)\n", g_failures);

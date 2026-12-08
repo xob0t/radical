@@ -175,17 +175,22 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         }
     };
 
+    auto is_prewarmable_inactive_component = [](ClassID id) {
+        return id == ClassID::Animator || id == ClassID::ParticleSystem ||
+               id == ClassID::ParticleSystemRenderer || id == ClassID::Tilemap ||
+               id == ClassID::TilemapRenderer;
+    };
+
     for (Object* r : roots) {
         if (is_scene_inactive_go(r)) {
             auto* go = static_cast<GameObject*>(r);
             for (Component* c : go->components) {
-                if (!c || c->is_destroyed()) continue;
-                if (c->class_id == ClassID::Animator || c->class_id == ClassID::ParticleSystem ||
-                    c->class_id == ClassID::ParticleSystemRenderer || c->class_id == ClassID::Tilemap ||
-                    c->class_id == ClassID::TilemapRenderer) {
+                if (c && !c->is_destroyed() && is_prewarmable_inactive_component(c->class_id)) {
                     enqueue_inactive_component(c);
                 }
             }
+        } else if (r && !r->is_destroyed() && r->is_component() && is_prewarmable_inactive_component(r->class_id)) {
+            enqueue_inactive_component(r);
         } else {
             enqueue(r);
         }
@@ -503,8 +508,22 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
                       (extra_roots ? extra_roots->size() : 0));
         for (Object* o : gos) {
             auto* go = static_cast<GameObject*>(o);
-            if (go && !go->is_destroyed() && !go->persistent_asset && go->scene_handle == scene_handle)
+            if (!go || go->is_destroyed() || go->persistent_asset) continue;
+            if (go->scene_handle == scene_handle) {
                 roots.push_back(go);
+            } else if (go->scene_handle == -1) {
+                // Persistent DontDestroyOnLoad world-space actors (non-UI Transform, not RectTransform)
+                // such as a persistent player character or gameplay VFX often live in DontDestroyOnLoad
+                // across scene loads and may be temporarily inactive during transitions. Prewarm only
+                // their Animator clip keyframes so attack/action animations do not stall mid-frame on
+                // first playback, while avoiding UI RectTransform hierarchies (closed menus/portraits)
+                // and MonoBehaviour prefab graphs.
+                const Transform* tr = go->transform();
+                if (tr && tr->class_id == ClassID::RectTransform) continue;
+                for (Component* c : go->components) {
+                    if (c && !c->is_destroyed() && c->class_id == ClassID::Animator) roots.push_back(c);
+                }
+            }
         }
     }
     if (loaded_game_objects) {
