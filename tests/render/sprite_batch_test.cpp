@@ -2770,6 +2770,318 @@ int main() {
             }
         }
 
+        // 13. UI canvas perf optimizations: non-leaf transform in-place propagation, targeted forget_*_in_ui,
+        // Mesh::clear(true) in-place blob reuse, CachedDrawBinding tex_state_gen + GlobalDep slot cache,
+        // and Canvas::update_rect_transform fast-skip.
+        {
+            auto* ui_shader = new Shader();
+            ui_shader->data = std::make_shared<ShaderData>();
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            {
+                TexBinding main_tb;
+                main_tb.prop = property_id("_MainTex");
+                main_tb.name = "_MainTex";
+                main_tb.slot = 0;
+                main_tb.sampler_slot = -1;
+                main_tb.dim = 2;
+                ps.textures.push_back(std::move(main_tb));
+
+                CBLayout cb0;
+                cb0.slot = 0;
+                cb0.size = 16;
+                CBParam ts;
+                ts.name = "_MainTex_TexelSize";
+                ts.prop = property_id("_MainTex_TexelSize");
+                ts.offset = 0;
+                ts.rows = 4;
+                ts.columns = 1;
+                cb0.params.push_back(std::move(ts));
+                ps.cbs.push_back(std::move(cb0));
+            }
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            ui_shader->data->subshaders.push_back(std::move(sub));
+
+            auto* mat_static = new Material();
+            mat_static->shader = ui_shader;
+            auto* mat_anim = new Material();
+            mat_anim->shader = ui_shader;
+
+            auto* mesh = new Mesh();
+            const Vector3 verts[4] = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+            const Vector2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+            const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+            mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+            mesh->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uvs), 4);
+            mesh->set_submesh_count(1);
+            mesh->set_indices(0, 0, inds, 6, false, 0);
+
+            auto* canvas_go = new GameObject();
+            auto* canvas_rt = new RectTransform();
+            canvas_go->add_component(canvas_rt);
+            canvas_rt->size_delta = {200, 200};
+            auto* canvas = new Canvas();
+            canvas_go->add_component(canvas);
+            canvas->render_mode = 0;
+
+            // Static sibling (merged batch of 2) that must stay promoted while an animated non-leaf container moves.
+            auto make_cr = [&](Transform* parent, Material* m, Vector2 pos) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->anchored_position = pos;
+                rt->set_parent(parent, false);
+                auto* cr = new CanvasRenderer();
+                go->add_component(cr);
+                cr->ensure_data().materials.push_back(m);
+                cr->set_mesh(mesh);
+                return std::pair<GameObject*, CanvasRenderer*>{go, cr};
+            };
+            auto [s1_go, s1_cr] = make_cr(canvas_rt, mat_static, {0, 0});
+            auto [s2_go, s2_cr] = make_cr(canvas_rt, mat_static, {20, 0});
+
+            // Non-leaf container with a child SingleSubmesh graphic under it.
+            auto* container_go = new GameObject();
+            auto* container_rt = new RectTransform();
+            container_go->add_component(container_rt);
+            container_rt->size_delta = {100, 40};
+            container_rt->set_parent(canvas_rt, false);
+            auto [child_go, child_cr] = make_cr(container_rt, mat_anim, {5, 5});
+
+            const size_t base_vspans = geometry::stats(gfx::BufferKind::Vertex).spans;
+            draw_canvas_tree(canvas, true, ~0u);
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 2,
+                      "13a: static merged batch + child under non-leaf container promote 2 VB spans");
+
+            // 13a. Move the non-leaf container for 5 consecutive frames: cache must patch descendant in place
+            // without invalidating the static sibling's promoted VB span or entering cooldown.
+            for (int f = 0; f < 5; ++f) {
+                container_rt->anchored_position.x += 4.0f;
+                container_rt->size_delta.x += 2.0f;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 1,
+                          "13a: moving non-leaf container keeps sibling merged batch VB span promoted");
+            }
+            // Stopping motion for 2 frames re-promotes the child's VB span cleanly.
+            draw_canvas_tree(canvas, true, ~0u);
+            expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 2,
+                      "13a: child under non-leaf container re-promotes once container stops moving");
+
+            // 13b. Targeted forget_*_in_ui: retiring unrelated Texture/Material/Mesh must NOT invalidate canvas cache.
+            {
+                auto* unrelated_tex = make_1x1_rgba_texture(99);
+                auto* unrelated_mat = new Material();
+                unrelated_mat->shader = ui_shader;
+                auto* unrelated_mesh = new Mesh();
+                unrelated_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+
+                const int w0 = dev.write_buffer_calls;
+                retire_object(unrelated_tex);
+                retire_object(unrelated_mat);
+                retire_object(unrelated_mesh);
+                flush_graveyard();
+
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 2,
+                          "13b: retiring unrelated Texture/Material/Mesh preserves promoted canvas VB spans");
+                expect_eq(dev.write_buffer_calls, w0,
+                          "13b: retiring unrelated Texture/Material/Mesh incurs 0 buffer writes on canvas replay");
+            }
+
+            // 13c. Mesh::clear(true) + set_channel + set_indices reuses uninterned blobs in place.
+            {
+                auto* dyn = new Mesh();
+                dyn->dynamic = true;
+                const Vector3 v4[4] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+                const Vector2 u4[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+                const uint32_t i6[6] = {0, 1, 2, 0, 2, 3};
+                dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v4), 4);
+                dyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u4), 4);
+                dyn->set_submesh_count(1);
+                dyn->set_indices(0, 0, i6, 6, false, 0);
+
+                const MeshBlob* p0_before = dyn->channel(0);
+                const MeshBlob* p4_before = dyn->channel(4);
+                const MeshBlob* ib_before = dyn->indices(0);
+                expect(p0_before && p4_before && ib_before, "13c: initial dynamic mesh blobs exist");
+
+                // Clear(true) keeps layout & blob capacity in place; refill with same count reuses same pointers.
+                dyn->clear(true);
+                expect_eq(dyn->vertex_count(), 0, "13c: clear(true) resets vertex_count to 0");
+                const Vector3 v4b[4] = {{2, 0, 0}, {3, 0, 0}, {3, 1, 0}, {2, 1, 0}};
+                const Vector2 u4b[4] = {{0.5f, 0}, {1, 0}, {1, 1}, {0.5f, 1}};
+                const uint32_t i6b[6] = {0, 2, 1, 0, 3, 2};
+                dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v4b), 4);
+                dyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u4b), 4);
+                dyn->set_indices(0, 0, i6b, 6, false, 0);
+                expect(dyn->channel(0) == p0_before, "13c: clear(true) + set_channel(0) reuses blob pointer");
+                expect(dyn->channel(4) == p4_before, "13c: clear(true) + set_channel(4) reuses blob pointer");
+                expect(dyn->indices(0) == ib_before, "13c: clear(true) + set_indices reuses IB blob pointer");
+                Vector3 first_v{};
+                std::memcpy(&first_v, dyn->channel(0)->data(), sizeof(Vector3));
+                expect_near(first_v.x, 2.0f, 1e-6f, "13c: reused position blob holds updated vertex data");
+
+                // Non-dynamic mesh also transitions to reusable uninterned blobs after its first clear(true) + refill.
+                auto* ndyn = new Mesh();
+                ndyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v4), 4);
+                ndyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u4), 4);
+                ndyn->set_submesh_count(1);
+                ndyn->set_indices(0, 0, i6, 6, false, 0);
+                ndyn->clear(true);
+                ndyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v4b), 4);
+                ndyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u4b), 4);
+                ndyn->set_indices(0, 0, i6b, 6, false, 0);
+                const MeshBlob* np0 = ndyn->channel(0);
+                const MeshBlob* np4 = ndyn->channel(4);
+                const MeshBlob* nib = ndyn->indices(0);
+                ndyn->clear(true);
+                ndyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v4), 4);
+                ndyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u4), 4);
+                ndyn->set_indices(0, 0, i6, 6, false, 0);
+                expect(ndyn->channel(0) == np0 && ndyn->channel(4) == np4 && ndyn->indices(0) == nib,
+                       "13c: non-dynamic mesh reuses uninterned blobs after first clear(true) transition");
+                retire_object(ndyn);
+
+                // Growing past capacity reallocates cleanly and holds all new vertices.
+                dyn->clear(true);
+                const Vector3 v8[8] = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {3, 0, 0},
+                                       {4, 0, 0}, {5, 0, 0}, {6, 0, 0}, {7, 0, 0}};
+                const Vector2 u8[8] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}};
+                const uint32_t i12[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+                dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v8), 8);
+                dyn->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(u8), 8);
+                dyn->set_indices(0, 0, i12, 12, false, 0);
+                expect_eq(dyn->vertex_count(), 8, "13c: growing past capacity updates vertex_count to 8");
+                expect_eq(dyn->indices(0)->count(), uint32_t(12), "13c: growing IB updates index count to 12");
+                Vector3 last_v{};
+                std::memcpy(&last_v, dyn->channel(0)->data() + 7 * sizeof(Vector3), sizeof(Vector3));
+                expect_near(last_v.x, 7.0f, 1e-6f, "13c: grown position blob holds 8th vertex accurately");
+
+                retire_object(dyn);
+                flush_graveyard();
+            }
+
+            // 13d. CachedDrawBinding tex_state_gen invalidates on texture resize, and GlobalDep slot cache
+            // survives global_properties() layout_version bumps.
+            {
+                const int32_t ztest_prop = property_id("unity_GUIZTestMode");
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = ztest_prop;
+                global_properties().set_float(ztest_prop, 8.0f);
+
+                auto* dyn_tex = make_1x1_rgba_texture(77);
+                PropertySheet ov;
+                ov.set_texture(property_id("_MainTex"), dyn_tex);
+                CachedDrawBinding binding;
+                gfx::DrawCall dc{};
+                dc.index_count = 6;
+                submit_draw_call_cached(binding, mat_static, &ov, nullptr, Matrix4::identity(), false, dc);
+                expect(cached_draw_binding_ready(binding, mat_static, nullptr, false),
+                       "13d: binding ready after initial populate");
+
+                // Add a brand new global property to force PropertySheet::layout_version() increment.
+                global_properties().set_float(property_id("_LayoutVersionBumpTestProp13d"), 1.0f);
+                expect(cached_draw_binding_ready(binding, mat_static, nullptr, false),
+                       "13d: unrelated global property addition keeps binding ready across layout_version bump");
+
+                // Mutate the tracked global property after the layout_version bump: must invalidate.
+                global_properties().set_float(ztest_prop, 4.0f);
+                expect(!cached_draw_binding_ready(binding, mat_static, nullptr, false),
+                       "13d: tracked global property mutation invalidates binding after layout_version bump");
+
+                // Re-populate binding, then resize dyn_tex via reinitialize: tex_state_gen must trigger re-check.
+                submit_draw_call_cached(binding, mat_static, &ov, nullptr, Matrix4::identity(), false, dc);
+                expect(cached_draw_binding_ready(binding, mat_static, nullptr, false),
+                       "13d: binding ready before texture reinitialize");
+                dyn_tex->reinitialize(8, 4, false, 0xffffffffu);
+                expect(!cached_draw_binding_ready(binding, mat_static, nullptr, false),
+                       "13d: Texture2D::reinitialize bumps tex_state_gen and invalidates _MainTex_TexelSize binding");
+
+                ui_shader->data->subshaders[0].passes[0].state.ztest.prop = -1;
+                retire_object(dyn_tex);
+                flush_graveyard();
+            }
+
+            // 13e. Canvas::update_rect_transform fast-skip detects direct size_delta edits, scale_factor,
+            // and ScreenSpaceCamera movement while making unchanged calls clean no-ops.
+            {
+                auto* u_go = new GameObject();
+                auto* u_rt = new RectTransform();
+                u_go->add_component(u_rt);
+                auto* u_cv = new Canvas();
+                u_go->add_component(u_cv);
+                u_cv->render_mode = 0;
+                u_cv->scale_factor = 1.0f;
+
+                u_cv->update_rect_transform(false);
+                const uint64_t ver1 = u_rt->transform_version;
+                const Vector2 sd1 = u_rt->size_delta;
+                u_cv->update_rect_transform(false);
+                expect_eq(u_rt->transform_version, ver1, "13e: unchanged update_rect_transform is a no-op");
+
+                // Direct field mutation without mark_transform_changed() must still be repaired.
+                u_rt->size_delta = {12.0f, 34.0f};
+                u_cv->update_rect_transform(false);
+                expect_near(u_rt->size_delta.x, sd1.x, 1e-4f, "13e: direct size_delta edit is repaired");
+                expect_near(u_rt->size_delta.y, sd1.y, 1e-4f, "13e: direct size_delta.y edit is repaired");
+
+                // Scale factor change must update size_delta & local_scale.
+                u_cv->scale_factor = 2.0f;
+                u_cv->update_rect_transform(false);
+                expect_near(u_rt->size_delta.x, sd1.x * 0.5f, 1e-3f, "13e: scale_factor=2 halves driven width");
+                expect_near(u_rt->local_scale.x, 2.0f, 1e-4f, "13e: scale_factor=2 updates local_scale");
+
+                // ScreenSpaceCamera mode: moving camera via set_position updates canvas world position.
+                auto* cam_go = new GameObject();
+                auto* cam_t = new Transform();
+                cam_go->add_component(cam_t);
+                auto* cam = new Camera();
+                cam_go->add_component(cam);
+                cam->orthographic = true;
+                cam->orthographic_size = 5.0f;
+                u_cv->render_mode = 1;
+                u_cv->world_camera = cam;
+                u_cv->plane_distance = 10.0f;
+                cam_t->set_position({1.0f, 2.0f, 0.0f});
+                u_cv->update_rect_transform(false);
+                expect_near(u_rt->position().x, 1.0f, 1e-4f, "13e: camera canvas aligns to initial camera x");
+                cam_t->set_position({7.0f, 9.0f, 0.0f});
+                u_cv->update_rect_transform(false);
+                expect_near(u_rt->position().x, 7.0f, 1e-4f, "13e: camera move invalidates fast-skip and updates x");
+                expect_near(u_rt->position().y, 9.0f, 1e-4f, "13e: camera move updates canvas y");
+
+                retire_object(cam);
+                retire_object(cam_go);
+                retire_object(u_cv);
+                retire_object(u_go);
+                flush_graveyard();
+            }
+
+            retire_object(canvas);
+            retire_object(s1_cr);
+            retire_object(s2_cr);
+            retire_object(child_cr);
+            retire_object(child_go);
+            retire_object(container_go);
+            retire_object(s1_go);
+            retire_object(s2_go);
+            retire_object(canvas_go);
+            retire_object(mesh);
+            retire_object(mat_static);
+            retire_object(mat_anim);
+            retire_object(ui_shader);
+            flush_graveyard();
+        }
+
         set_device_for_test(nullptr);
     }
 

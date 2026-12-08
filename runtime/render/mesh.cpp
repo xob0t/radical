@@ -117,11 +117,24 @@ MeshBlob* make_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void*
 
 // Private uninterned blob for runtime-mutated meshes (e.g. TextMeshPro / UGUI dynamic rebuilds):
 // skips BlobTable hashing/probing/removal and enables zero-allocation in-place overwrites.
-MeshBlob* make_uninterned_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void* data, size_t size) {
-    void* mem = ::operator new(sizeof(MeshBlob) + size);
+inline bool can_reuse_uninterned_blob(const MeshBlob* b) {
+    return b && b->refs == 1 && !(b->flags & (MeshBlob::kInterned | MeshBlob::kUploaded | MeshBlob::kNoCpuData));
+}
+
+inline size_t grow_blob_capacity(size_t need, size_t cur_cap) {
+    if (cur_cap == 0 || need <= cur_cap) return need;
+    size_t grown = cur_cap + (cur_cap >> 1);
+    if (grown < need) grown = need;
+    return (grown + 15u) & ~size_t(15u);
+}
+
+MeshBlob* make_uninterned_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void* data, size_t size,
+                               size_t cap = 0) {
+    const size_t alloc_cap = std::max(size, cap);
+    void* mem = ::operator new(sizeof(MeshBlob) + alloc_cap);
     auto* b = new (mem) MeshBlob();
     b->size = uint32_t(size);
-    b->hash = 0;
+    b->capacity = uint32_t(alloc_cap);
     b->format = format;
     b->dim = uint8_t(dim);
     b->kind = kind;
@@ -133,11 +146,12 @@ MeshBlob* make_uninterned_blob(uint8_t kind, gfx::AttribFormat format, int dim, 
 }
 
 MeshBlob* make_uninterned_blob_resized(uint8_t kind, gfx::AttribFormat format, int dim, const void* src,
-                                       size_t src_size, size_t new_size) {
-    void* mem = ::operator new(sizeof(MeshBlob) + new_size);
+                                       size_t src_size, size_t new_size, size_t cap = 0) {
+    const size_t alloc_cap = std::max(new_size, cap);
+    void* mem = ::operator new(sizeof(MeshBlob) + alloc_cap);
     auto* b = new (mem) MeshBlob();
     b->size = uint32_t(new_size);
-    b->hash = 0;
+    b->capacity = uint32_t(alloc_cap);
     b->format = format;
     b->dim = uint8_t(dim);
     b->kind = kind;
@@ -544,7 +558,48 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
     }
     // Fast path: non-empty channel update/insert without 14-channel gather/scatter.
     const bool resizing_other_channels = (ch == 0 && count > 0 && count != vertex_count_ && (channel_mask_ & ~uint16_t(1u)) != 0);
-    if (count > 0 && !resizing_other_channels) {
+    if (count > 0 && resizing_other_channels) {
+        if (!recalc) freeze_submesh_bounds();
+        ever_mutated_ = true;
+        // Resize other existing channels in place (reusing uninterned blob capacity after Clear(true) / FillMesh).
+        for (uint16_t mask = uint16_t(channel_mask_ & ~uint16_t(1u)); mask != 0; mask &= uint16_t(mask - 1u)) {
+            const int k = __builtin_ctz(mask);
+            MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(k));
+            MeshBlob* b = *slot;
+            const size_t new_size = size_t(count) * b->element_bytes();
+            if (can_reuse_uninterned_blob(b) && new_size <= b->capacity) {
+                if (new_size > b->size) std::memset(const_cast<uint8_t*>(b->data()) + b->size, 0, new_size - b->size);
+                b->size = uint32_t(new_size);
+            } else {
+                const size_t new_cap = can_reuse_uninterned_blob(b) ? grow_blob_capacity(new_size, b->capacity) : new_size;
+                *slot = make_uninterned_blob_resized(MeshBlob::Vertex, b->format, b->dim, b->data(), b->size, new_size,
+                                                     new_cap);
+                unref(b);
+            }
+        }
+        vertex_count_ = count;
+        if (submesh_count_ == 0) set_submesh_count(1);
+        const size_t bytes = size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim);
+        if (has_channel(0)) {
+            MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(0));
+            MeshBlob* cur = *slot;
+            if (can_reuse_uninterned_blob(cur) && bytes <= cur->capacity) {
+                cur->format = format;
+                cur->dim = uint8_t(dim);
+                cur->size = uint32_t(bytes);
+                if (bytes) std::memcpy(const_cast<uint8_t*>(cur->data()), data, bytes);
+            } else {
+                const size_t new_cap = can_reuse_uninterned_blob(cur) ? grow_blob_capacity(bytes, cur->capacity) : bytes;
+                *slot = make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes, new_cap);
+                unref(cur);
+            }
+            changed();
+            if (recalc) recalculate_bounds();
+            return;
+        }
+        // Channel 0 not yet present while other channels exist: fall through to general insert path (vertex_count_ == count now).
+    }
+    if (count > 0 && !(ch == 0 && count != vertex_count_ && (channel_mask_ & ~uint16_t(1u)) != 0)) {
         if (ch != 0 && count != vertex_count_) {
             static LogOnceLimit logged;
             if (log_once_take(logged, 8) < 8)
@@ -575,16 +630,18 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
                     if (submesh_count_ == 0) set_submesh_count(1);
                 }
                 ever_mutated_ = true;
-                // In-place overwrite when exclusively owned, uninterned, and not yet uploaded to GPU.
-                if (cur && cur->refs == 1 &&
-                    !(cur->flags & (MeshBlob::kInterned | MeshBlob::kUploaded | MeshBlob::kNoCpuData)) &&
-                    cur->format == format && cur->dim == dim && cur->size == bytes) {
+                // In-place overwrite when exclusively owned, uninterned, not yet uploaded to GPU, and within capacity.
+                if (can_reuse_uninterned_blob(cur) && bytes <= cur->capacity) {
+                    cur->format = format;
+                    cur->dim = uint8_t(dim);
+                    cur->size = uint32_t(bytes);
                     if (bytes) std::memcpy(const_cast<uint8_t*>(cur->data()), data, bytes);
                     changed();
                     if (ch == 0 && recalc) recalculate_bounds();
                     return;
                 }
-                MeshBlob* b = make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes);
+                const size_t new_cap = can_reuse_uninterned_blob(cur) ? grow_blob_capacity(bytes, cur->capacity) : bytes;
+                MeshBlob* b = make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes, new_cap);
                 unref(cur);
                 *slot = b;
                 changed();
@@ -734,11 +791,11 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
     const uint8_t kind = uint8_t(MeshBlob::Indices + topology);
     const gfx::AttribFormat fmt = fits16 ? gfx::AttribFormat::UInt16 : gfx::AttribFormat::UInt32;
     const size_t bytes = size_t(count) * (fits16 ? 2u : 4u);
-    uint16_t stack_v[64];
+    uint16_t stack_v[256];
     std::vector<uint16_t> heap_v;
     const void* src_bytes = idx;
     if (fits16) {
-        uint16_t* dst = count <= 64 ? stack_v : (heap_v.resize(size_t(count)), heap_v.data());
+        uint16_t* dst = count <= 256 ? stack_v : (heap_v.resize(size_t(count)), heap_v.data());
         for (int i = 0; i < count; i++) dst[i] = uint16_t(idx[i]);
         src_bytes = dst;
     }
@@ -752,9 +809,10 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
         return;
     }
     if (cur) ever_mutated_ = true;
-    if (cur && cur->refs == 1 &&
-        !(cur->flags & (MeshBlob::kInterned | MeshBlob::kUploaded | MeshBlob::kNoCpuData)) &&
-        cur->kind == kind && cur->format == fmt && cur->size == bytes) {
+    if (can_reuse_uninterned_blob(cur) && bytes <= cur->capacity) {
+        cur->kind = kind;
+        cur->format = fmt;
+        cur->size = uint32_t(bytes);
         if (bytes) std::memcpy(const_cast<uint8_t*>(cur->data()), src_bytes, bytes);
         s->topology = uint8_t(topology);
         s->base_vertex = base_vertex;
@@ -766,7 +824,8 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
         if (calc_bounds) recalculate_bounds();
         return;
     }
-    MeshBlob* b = (dynamic || ever_mutated_) ? make_uninterned_blob(kind, fmt, 1, src_bytes, bytes)
+    const size_t new_cap = can_reuse_uninterned_blob(cur) ? grow_blob_capacity(bytes, cur->capacity) : bytes;
+    MeshBlob* b = (dynamic || ever_mutated_) ? make_uninterned_blob(kind, fmt, 1, src_bytes, bytes, new_cap)
                                              : make_blob(kind, fmt, 1, src_bytes, bytes);
     unref(cur);
     s->indices = b;
@@ -933,24 +992,47 @@ void Mesh::recalculate_normals() {
 void Mesh::clear(bool keep_layout) {
     ever_mutated_ = true;
     changed();
-    MeshBlob* all[kChannels];
-    gather(all);
-    for (MeshBlob*& b : all) {
-        if (!b) continue;
-        MeshBlob* old = b;
-        // Clear(true) keeps each channel's format and dimension, with no vertices.
-        b = keep_layout ? make_uninterned_blob(MeshBlob::Vertex, old->format, old->dim, nullptr, 0) : nullptr;
-        unref(old);
+    if (keep_layout) {
+        // Keep each channel's format, dimension, and uninterned blob allocation (zeroing size in place)
+        // so Graphic.workerMesh Clear(true) + SetVertices/SetColors/SetUVs avoids heap alloc/free churn.
+        for (uint16_t mask = channel_mask_; mask != 0; mask &= uint16_t(mask - 1u)) {
+            const int ch = __builtin_ctz(mask);
+            MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(ch));
+            MeshBlob* old = *slot;
+            if (!old) continue;
+            if (can_reuse_uninterned_blob(old)) {
+                old->size = 0;
+            } else {
+                *slot = make_uninterned_blob(MeshBlob::Vertex, old->format, old->dim, nullptr, 0);
+                unref(old);
+            }
+        }
+    } else {
+        for (uint16_t mask = channel_mask_; mask != 0; mask &= uint16_t(mask - 1u)) {
+            const int ch = __builtin_ctz(mask);
+            MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(ch));
+            unref(*slot);
+            *slot = nullptr;
+        }
+        channel_mask_ = 0;
+        channels_[0] = channels_[1] = channels_[2] = nullptr;
+        if (extra_) extra_->channels.clear();
     }
-    scatter(all);
     vertex_count_ = 0;
-    // One empty submesh, as Unity leaves it: VertexHelper.FillMesh's SetTriangles(indices, 0) after an empty
-    // SetVertices is then no "submesh index out of bounds" error.
-    set_submesh_count(0);
-    set_submesh_count(1);
+    // One empty submesh, as Unity leaves it: preserve submesh 0's uninterned index blob capacity for reuse.
+    for (int i = 1; i < submesh_count_; i++) unref(sub(i)->indices);
+    if (extra_) extra_->submeshes.clear();
+    if (submesh_count_ >= 1 && can_reuse_uninterned_blob(sub0_.indices)) {
+        sub0_.indices->size = 0;
+        sub0_.topology = 0;
+        sub0_.base_vertex = 0;
+    } else {
+        unref(sub0_.indices);
+        sub0_ = SubMesh();
+    }
+    submesh_count_ = 1;
     if (extra_) {
         extra_->submesh_bounds.clear();
-        extra_->submesh_bounds.shrink_to_fit();
     }
     center = extents = {0, 0, 0};
 }
@@ -1053,11 +1135,11 @@ HeapBytes Mesh::native_bytes() const {
     for (int ch = 0; ch < kChannels; ch++)
         if (const MeshBlob* b = channel(ch))
             if (!(b->flags & MeshBlob::kInterned))
-                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(b->size)));
+                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(std::max(b->size, b->capacity))));
     for (int i = 0; i < submesh_count_; i++)
         if (const MeshBlob* b = sub(i)->indices)
             if (!(b->flags & MeshBlob::kInterned))
-                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(b->size)));
+                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(std::max(b->size, b->capacity))));
     return h;
 }
 

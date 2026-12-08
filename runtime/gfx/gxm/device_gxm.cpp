@@ -255,6 +255,7 @@ public:
     std::vector<Sampler> samplers;
     std::vector<Attribute> attributes;
     unsigned default_uniform_bytes = 0;
+    uint32_t uniform_slot_mask = 0;
 };
 
 Semantic semantic_of(SceGxmParameterSemantic s) {
@@ -627,7 +628,9 @@ private:
         alignas(16) uint8_t inline_buf[kInline];
         std::vector<uint8_t> overflow;
         size_t sz = 0;
+        uint64_t gen = 1;
         void assign(const void* src, size_t n) {
+            if (sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) return;
             sz = n;
             if (n <= kInline) {
                 if (n) std::memcpy(inline_buf, src, n);
@@ -635,11 +638,21 @@ private:
                 overflow.resize(n);
                 std::memcpy(overflow.data(), src, n);
             }
+            ++gen;
         }
         const uint8_t* data() const { return sz <= kInline ? inline_buf : overflow.data(); }
         size_t size() const { return sz; }
     };
     ConstSlot constants_[2][kSlots];
+    struct PackedUbCache {
+        static constexpr size_t kMaxBytes = 2048;
+        uint64_t prog_serial = 0;
+        uint32_t slot_mask = 0;
+        uint32_t bytes_size = 0;
+        uint64_t slot_gens[kSlots]{};
+        alignas(16) uint8_t bytes[kMaxBytes];
+    };
+    PackedUbCache ub_cache_[2]{};
     GxmTexture* textures_[2][kSlots] = {};
     Sampler samplers_[2][kSlots];
 
@@ -1662,6 +1675,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             const unsigned elements = by_element ? std::min(array, unsigned((c->bytes + 15) / 16)) : 1;
             floats = by_element ? components : std::min(floats, unsigned(c->bytes / 4));
             p->uniforms.push_back({param, c->slot, c->offset, floats, elements});
+            if (c->slot >= 0 && c->slot < kSlots) p->uniform_slot_mask |= (1u << c->slot);
         } else if (cat == SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
             GxmProgram::Sampler s{sceGxmProgramParameterGetResourceIndex(param), -1, -1};
             if (layout)
@@ -2372,7 +2386,7 @@ void GxmDevice::draw(const DrawCall& c) {
     const double t2 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_state_ += t2 - t1;
 
-    // Constants: each GXP uniform from its slot's bytes.
+    // Constants: each GXP uniform from its slot's bytes (reusing packed default UB bytes when identical).
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (!p->default_uniform_bytes) continue;
@@ -2386,27 +2400,56 @@ void GxmDevice::draw(const DrawCall& c) {
             return;
         }
         ctr.cb_uploads++;
-        std::memset(ub, 0, p->default_uniform_bytes);
-        for (const GxmProgram::Uniform& u : p->uniforms) {
-            if (u.slot < 0 || u.slot >= kSlots) continue;
-            const ConstSlot& slot = constants_[s][u.slot];
-            const size_t bsz = slot.size();
-            const uint8_t* bdata = slot.data();
-            if (u.elements == 1) {
-                const size_t at = size_t(u.offset);
-                if (at < bsz) {
-                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                    if (floats) sceGxmSetUniformDataF(ub, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
+        auto pack_uniforms = [&](void* dst) {
+            std::memset(dst, 0, p->default_uniform_bytes);
+            for (const GxmProgram::Uniform& u : p->uniforms) {
+                if (u.slot < 0 || u.slot >= kSlots) continue;
+                const ConstSlot& slot = constants_[s][u.slot];
+                const size_t bsz = slot.size();
+                const uint8_t* bdata = slot.data();
+                if (u.elements == 1) {
+                    const size_t at = size_t(u.offset);
+                    if (at < bsz) {
+                        const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                        if (floats) sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
+                    }
+                    continue;
                 }
-                continue;
+                for (unsigned e = 0; e < u.elements; e++) {
+                    const size_t at = size_t(u.offset) + size_t(e) * 16;
+                    if (at >= bsz) break;
+                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                    if (floats)
+                        sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats, reinterpret_cast<const float*>(bdata + at));
+                }
             }
-            for (unsigned e = 0; e < u.elements; e++) {
-                const size_t at = size_t(u.offset) + size_t(e) * 16;
-                if (at >= bsz) break;
-                const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                if (floats)
-                    sceGxmSetUniformDataF(ub, u.param, e * u.floats, floats, reinterpret_cast<const float*>(bdata + at));
+        };
+        if (p->default_uniform_bytes <= PackedUbCache::kMaxBytes) {
+            PackedUbCache& uc = ub_cache_[s];
+            bool hit = (uc.prog_serial == p->serial && uc.bytes_size == p->default_uniform_bytes &&
+                        uc.slot_mask == p->uniform_slot_mask);
+            if (hit) {
+                for (uint32_t m = p->uniform_slot_mask; m != 0; m &= (m - 1u)) {
+                    const int slot = __builtin_ctz(m);
+                    if (uc.slot_gens[slot] != constants_[s][slot].gen) {
+                        hit = false;
+                        break;
+                    }
+                }
             }
+            if (!hit) {
+                pack_uniforms(uc.bytes);
+                uc.prog_serial = p->serial;
+                uc.bytes_size = p->default_uniform_bytes;
+                uc.slot_mask = p->uniform_slot_mask;
+                for (uint32_t m = p->uniform_slot_mask; m != 0; m &= (m - 1u)) {
+                    const int slot = __builtin_ctz(m);
+                    uc.slot_gens[slot] = constants_[s][slot].gen;
+                }
+            }
+            std::memcpy(ub, uc.bytes, p->default_uniform_bytes);
+        } else {
+            pack_uniforms(ub);
         }
     }
     const double t3 = prof ? platform::now() : 0.0;

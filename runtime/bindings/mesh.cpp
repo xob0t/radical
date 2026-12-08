@@ -59,20 +59,24 @@ RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.In
     auto* m = object_cast<Mesh>(self);
     if (!m) return;
     const size_t n = size_t(count > 0 ? count : 0);
-    uint32_t stack_idx[64];
+    if (!indices || n == 0) {
+        m->set_indices(submesh, topology, nullptr, 0, calc_bounds, base_vertex);
+        return;
+    }
+    const uint8_t* p = static_cast<const uint8_t*>(managed::array_data(indices));
+    if (index_format == 1) {
+        // UInt32 indices are already contiguous uint32_t elements in the managed array.
+        const auto* src = reinterpret_cast<const uint32_t*>(p + size_t(start) * 4);
+        m->set_indices(submesh, topology, src, int(n), calc_bounds, base_vertex);
+        return;
+    }
+    uint32_t stack_idx[256];
     std::vector<uint32_t> heap_idx;
-    uint32_t* dst = n <= 64 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
-    if (indices && n > 0) {
-        const uint8_t* p = static_cast<const uint8_t*>(managed::array_data(indices));
-        if (index_format == 1) {
-            std::memcpy(dst, p + size_t(start) * 4, n * 4);
-        } else {
-            for (size_t i = 0; i < n; i++) {
-                uint16_t v;
-                std::memcpy(&v, p + (size_t(start) + i) * 2, 2);
-                dst[i] = v;
-            }
-        }
+    uint32_t* dst = n <= 256 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
+    for (size_t i = 0; i < n; i++) {
+        uint16_t v;
+        std::memcpy(&v, p + (size_t(start) + i) * 2, 2);
+        dst[i] = v;
     }
     m->set_indices(submesh, topology, dst, int(n), calc_bounds, base_vertex);
 }

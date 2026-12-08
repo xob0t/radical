@@ -232,8 +232,9 @@ struct SubShader;
 // Cached single-pass shader/CB/texture/state binding for repeated static draws (e.g. CanvasDrawCache).
 // Validated against device, material/shader/keyword/property-sheet versions, target state, and texture
 // dimensions; dynamic builtins (matrices, _Time, camera params) are updated in place when needed.
-// Note: TexSlot/TexelDep store raw Texture* pointers (including textures sourced from global_properties()
-// or Material::props), so callers rely on global cache invalidation when any Texture/Material retires.
+// Note: TexSlot/TexelDep/GlobalDep store raw Texture* pointers (including textures sourced from
+// global_properties() or Material::props), so callers must invalidate any binding that references a
+// retiring Texture/Material before graveyard flush (e.g. forget_texture_in_ui / forget_material_in_ui).
 struct CachedDrawBinding {
     struct CB {
         gfx::Stage stage = gfx::Stage::Vertex;
@@ -266,6 +267,8 @@ struct CachedDrawBinding {
     struct GlobalDep {
         int32_t prop = -1;
         bool present = false;
+        mutable uint32_t cached_slot = UINT32_MAX;
+        mutable uint64_t layout_ver = 0;
         PropValue value;
     };
 
@@ -282,6 +285,7 @@ struct CachedDrawBinding {
     bool camera_pass_only = false;
     uint64_t mat_props_ver = 0;
     mutable uint64_t global_props_ver = 0;
+    mutable uint64_t tex_state_gen = 0;
     bool into_texture = false;
     uint8_t reserved_stencil = 0;
     bool valid = false;
@@ -316,6 +320,7 @@ struct CachedDrawBinding {
     void clear() {
         valid = false;
         reads_camera_params = false;
+        tex_state_gen = 0;
         dev = nullptr;
         mat = nullptr;
         sd = nullptr;

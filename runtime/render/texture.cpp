@@ -1,5 +1,6 @@
 // Texture2D and RenderTexture: native objects, their device textures, loading from data.
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <unordered_set>
 
@@ -131,9 +132,17 @@ int mip_levels(int w, int h) {
 
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_texture_state_gen{1};
+}  // namespace
+
+uint64_t texture_state_generation() noexcept { return g_texture_state_gen.load(std::memory_order_acquire); }
+void bump_texture_state_generation() noexcept { g_texture_state_gen.fetch_add(1, std::memory_order_release); }
+
 // --- Texture2D ---------------------------------------------------------------------------
 
 void Texture2D::on_retire() {
+    bump_texture_state_generation();
     if (pack_source >= 0) {
         texture_pack::stand_in_gone(this);
         pack_source = -1;
@@ -166,6 +175,7 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     pixels_level = 0;
     tex.reset();
     dirty = true;
+    bump_texture_state_generation();
 }
 
 bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
@@ -197,6 +207,7 @@ void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
     tex.reset();
     dirty = true;
     readable = true;
+    bump_texture_state_generation();
 }
 
 void Texture2D::apply(bool update_mips, bool make_non_readable) {
@@ -291,6 +302,7 @@ void Texture2D::load_source_pixels(serialize::AssetDatabase& db, const serialize
     pixels_have_mips = true;
     pixels_level = skip;
     dirty = true;
+    bump_texture_state_generation();
 }
 
 void Texture2D::load_source() {
@@ -418,6 +430,7 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
             mip_count = 1;
             source_loaded = true;
             dirty = false;
+            bump_texture_state_generation();
             return true;
         }
         if (src_level != level) {
@@ -460,6 +473,7 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
     pixels_level = skip;
     source_loaded = true;
     dirty = false;
+    bump_texture_state_generation();
     return true;
 }
 
@@ -506,6 +520,7 @@ bool Texture2D::cpu_rgba8() {
     pixels.assign(want, 0);
     pixel_format = gfx::Format::RGBA8;
     pixels_level = 0;
+    bump_texture_state_generation();
     return true;
 }
 
@@ -698,6 +713,7 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
 // --- RenderTexture -----------------------------------------------------------------------
 
 void RenderTexture::on_retire() {
+    bump_texture_state_generation();
     forget_temporary(this);
     forget_texture(this);
     unbind_render_target(this);

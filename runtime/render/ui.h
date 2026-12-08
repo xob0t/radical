@@ -46,17 +46,37 @@ public:
     uint64_t structure_gen = 0;
     // Slot index in ActiveCanvasTable (-1 when not indexed).
     int32_t active_slot = -1;
+    // Slot index in the active draw-cache registry (-1 when no draw_cache is allocated).
+    int32_t cached_list_slot = -1;
 
-    // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
+    // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange,
+    // plus cached inputs for fast no-op skip across prepare_canvases()'s three passes.
     float last_driven_w = -1.0f;
     float last_driven_h = -1.0f;
+    const RectTransform* driven_rt = nullptr;
+    const Transform* driven_parent = nullptr;
+    const Camera* driven_cam = nullptr;
+    uint64_t driven_rt_ver = 0;
+    uint64_t driven_global_t_gen = 0;
+    Rect driven_pr{0.0f, 0.0f, 0.0f, 0.0f};
+    float driven_sf = -1.0f;
+    float driven_plane_distance = 0.0f;
+    float driven_cam_lens = 0.0f;
+    bool driven_cam_ortho = false;
+    bool driven_valid = false;
 
     // Lazily allocated cache of built UI batches & GPU buffers for unchanged canvas subtrees.
     mutable std::unique_ptr<CanvasDrawCache> draw_cache;
 
     Camera* live_world_camera() const;
     Canvas* root_canvas() const;
-    bool is_root_canvas() const { return root_canvas() == this; }
+    bool is_root_canvas() const {
+        if (game_object && !game_object->is_destroyed()) {
+            Transform* t = game_object->transform();
+            if (!t || !t->parent) return true;
+        }
+        return root_canvas() == this;
+    }
     Rect pixel_rect() const;
     Vector2 rendering_display_size() const;
     // What Canvas.renderMode and Canvas.worldCamera return: a nested canvas answers with its root canvas's (its own
