@@ -777,8 +777,8 @@ int main() {
 
             auto* t2 = dynamic_cast<render::Texture2D*>(assets::load(th));
             auto* x2 = dynamic_cast<TextAsset*>(assets::load(xh));
-            expect(t2 != nullptr && x2 != nullptr && t2->instance_id != t1_id && x2->instance_id != x1_id,
-                   "assets::load reloads fresh Texture2D and TextAsset cleanly after unload");
+            expect(t2 != nullptr && x2 != nullptr && t2->instance_id == t1_id && x2->instance_id == x1_id,
+                   "assets::load reloads Texture2D and TextAsset with their original persistent instance_ids");
             if (t2 && x2) {
                 auto* g2 = static_cast<MockTexture*>(t2->gpu());
                 expect(g2 != nullptr && g2->mip0 == rgba && dev.live_textures == 1,

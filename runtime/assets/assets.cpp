@@ -195,6 +195,23 @@ OriginTable g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
 
+struct PersistentIdKey {
+    const ser::SerializedFile* file = nullptr;
+    int64_t path_id = 0;
+    bool operator==(const PersistentIdKey& o) const { return file == o.file && path_id == o.path_id; }
+};
+struct PersistentIdKeyHash {
+    size_t operator()(const PersistentIdKey& k) const noexcept {
+        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(k.file)) * 0x9e3779b97f4a7c15ull;
+        x ^= uint64_t(k.path_id) * 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 30;
+        return size_t(x);
+    }
+};
+// PersistentManager-style stable ID map: remembers the positive instance_id of unloaded persistent assets keyed by
+// (file, path_id) so reloading an asset from disk gives it its exact previous instance_id back.
+std::unordered_map<PersistentIdKey, int32_t, PersistentIdKeyHash> g_retired_persistent_ids;
+
 SceneLoadState* active_scene_scope(const ser::SerializedFile* f) {
     for (SceneLoadState* s = g_scene_load; s; s = s->prev)
         if (s->file == f) return s;
@@ -320,8 +337,20 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
         g_origin.insert_or_assign(o, h);
     }
     if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
-    g_next_persistent_id += 2;
-    set_instance_id(o, g_next_persistent_id);
+    int32_t persistent_id = 0;
+    if (!scene && !g_retired_persistent_ids.empty()) {
+        auto it = g_retired_persistent_ids.find({h.file, h.info->path_id});
+        if (it != g_retired_persistent_ids.end()) {
+            const int32_t saved = it->second;
+            g_retired_persistent_ids.erase(it);
+            if (saved > 0 && find_object(saved) == nullptr) persistent_id = saved;
+        }
+    }
+    if (persistent_id == 0) {
+        g_next_persistent_id += 2;
+        persistent_id = g_next_persistent_id;
+    }
+    set_instance_id(o, persistent_id);
     // GameObject, MonoBehaviour and MonoScript factories already populated o->name before adopt(), and Unity
     // Components do not serialize m_Name (effective_name() delegates to their GameObject). Skip redundant
     // object_name() re-reads on every component / unnamed MonoBehaviour during scene loads.
@@ -557,6 +586,8 @@ void forget_object(const Object* o) {
         in_global = g_origin.erase(o, h);
     }
     if (in_global && h) {
+        if (o->persistent_asset && o->instance_id > 0)
+            g_retired_persistent_ids[{h.file, h.info->path_id}] = o->instance_id;
         g_cache.erase_if_matches(h.file, h.info->path_id, o);
     }
     for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
@@ -590,6 +621,8 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
             in_global = g_origin.erase(o, h);
         }
         if (in_global && h) {
+            if (o->persistent_asset && o->instance_id > 0)
+                g_retired_persistent_ids[{h.file, h.info->path_id}] = o->instance_id;
             g_cache.erase_if_matches(h.file, h.info->path_id, o);
         }
         for (SceneLoadState* s = g_scene_load; s; s = s->prev) {

@@ -94,8 +94,10 @@ namespace {
 
 // The object tables, protected by g_objects_mutex (icalls and stub placeholders can run on worker threads).
 // Every fresh slot n gets the run-time instance id -(n + 1), which finds g_slots[n] directly without a map
-// entry. Destroyed slots are pushed to g_free_slots and reused; objects placed in reused slots receive unique
-// negative ids from g_next_recycled_id and are indexed in g_moved alongside persistent ids from set_instance_id.
+// entry while no slots have been reused. Runtime ids are assigned from a single strictly decreasing counter
+// (g_next_runtime_id: -1, -2, -3, ...) whether a slot is fresh or reused, so creation order is preserved in
+// instance_id comparisons and reused slots never collide with stale ids or invert relative ordering across
+// g_free_slots boundaries. Objects whose id differs from -(slot + 1) are indexed in g_recycled_pages / g_moved.
 // g_live answers "is this pointer a live object" for m_CachedPtr values; g_classes lists each class's live
 // objects with O(1) swap-and-pop removal via Object::class_index.
 std::mutex g_objects_mutex;
@@ -111,11 +113,10 @@ std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
 std::atomic<uint32_t> g_next_creation{0};
-constexpr int32_t kRecycledIdBase = -0x40000000;
-int32_t g_next_recycled_id = kRecycledIdBase;
+int32_t g_next_runtime_id = -1;
 
 // Sparse 2-level paged array for monotonic dense instance IDs (positive even persistent IDs from
-// assets::finish() and negative recycled IDs from g_next_recycled_id). Empty 8 KiB pages are freed
+// assets::finish() and negative runtime IDs from g_next_runtime_id whose slot was reused). Empty 8 KiB pages are freed
 // immediately when their last occupant is destroyed, so repeated scene reloads never accumulate dead slots.
 struct PagedObjectTable {
     static constexpr size_t kPageShift = 10;
@@ -180,7 +181,7 @@ struct PagedObjectTable {
 };
 
 PagedObjectTable g_persistent_pages;  // id > 0 && (id & 1) == 0 -> idx = (id >> 1) - 1
-PagedObjectTable g_recycled_pages;    // id <= kRecycledIdBase    -> idx = kRecycledIdBase - id
+PagedObjectTable g_recycled_pages;    // negative moved runtime id -> idx = -id - 1
 std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
@@ -521,21 +522,22 @@ bool persistent_id_index(int32_t id, size_t& idx) {
 }
 
 bool recycled_id_index(int32_t id, size_t& idx) {
-    if (id > kRecycledIdBase) return false;
-    idx = size_t(int64_t(kRecycledIdBase) - int64_t(id));
+    if (id >= 0) return false;
+    idx = size_t(-int64_t(id) - 1);
     return true;
+}
+
+bool can_hold_runtime_id(size_t idx) {
+    const size_t issued = size_t(-int64_t(g_next_runtime_id));
+    return idx <= issued || g_recycled_pages.can_hold(idx);
 }
 
 // Under g_objects_mutex.
 Object* find_object_locked(int32_t instance_id) {
     if (instance_id < 0) {
-        size_t ridx = 0;
-        if (recycled_id_index(instance_id, ridx)) {
-            if (Object* o = g_recycled_pages.find(ridx)) return o;
-        } else {
-            size_t n = size_t(-int64_t(instance_id) - 1);
-            if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
-        }
+        const size_t n = size_t(-int64_t(instance_id) - 1);
+        if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
+        if (Object* o = g_recycled_pages.find(n)) return o;
     } else {
         size_t pidx = 0;
         if (persistent_id_index(instance_id, pidx)) {
@@ -555,7 +557,7 @@ void insert_moved_locked(int32_t id, Object* o) {
         g_persistent_pages.insert(idx, o);
         return;
     }
-    if (recycled_id_index(id, idx) && g_recycled_pages.can_hold(idx)) {
+    if (recycled_id_index(id, idx) && can_hold_runtime_id(idx)) {
         g_recycled_pages.insert(idx, o);
         return;
     }
@@ -744,29 +746,20 @@ void Object::register_object() {
     } rollback{this,      prev_creation,  prev_slot,     prev_class_index, prev_id,
                used_free, pushed_slot,    inserted_moved, inserted_live,   committed};
 
-    uint32_t new_slot = 0;
     int32_t new_id = 0;
+    do {
+        new_id = g_next_runtime_id--;
+    } while (find_object_locked(new_id) != nullptr);
+
+    uint32_t new_slot = 0;
     bool take_free = false;
-    bool need_moved = false;
     if (!g_free_slots.empty()) {
         new_slot = g_free_slots.back();
         take_free = true;
-        // A recycled slot gets a fresh negative id so a stale id from the previous occupant never resolves here.
-        do {
-            new_id = g_next_recycled_id--;
-        } while (find_object_locked(new_id) != nullptr);
-        need_moved = true;
     } else {
         new_slot = uint32_t(g_slots.size());
-        new_id = slot_id(new_slot);
-        // If set_instance_id previously placed another object at this id, give this one a unique recycled id.
-        if (find_object_locked(new_id) != nullptr) {
-            do {
-                new_id = g_next_recycled_id--;
-            } while (find_object_locked(new_id) != nullptr);
-            need_moved = true;
-        }
     }
+    const bool need_moved = (new_id != slot_id(new_slot));
 
     slot = new_slot;
     instance_id = new_id;

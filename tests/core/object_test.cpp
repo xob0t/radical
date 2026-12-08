@@ -399,8 +399,14 @@ int main() {
         delete first;
         auto* second = new Placeholder();
         expect(find_object(first_id) == nullptr && find_object(second->instance_id) == second &&
-                   second->instance_id != first_id,
-               "find_object() rejects destroyed instance_id even after slot reuse");
+                   second->instance_id < first_id,
+               "find_object() rejects destroyed instance_id and runtime ids stay strictly decreasing on slot reuse");
+        // Creating another object once the free list empties again must STILL stay strictly decreasing
+        // (never jumping back to a higher -(slot+1) id).
+        auto* third = new GameObject();
+        expect(third->instance_id < second->instance_id && find_object(third->instance_id) == third,
+               "runtime instance_ids remain strictly decreasing after free slots empty");
+        retire_object(third);
         delete second;
     }
 
