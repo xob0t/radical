@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -999,6 +1000,268 @@ int main() {
                "Transform::position() rotated parent path applies rotation accurately");
         delete t_child;
         delete t_root;
+    }
+
+    // 24. Main-thread set-associative object_from_ptr()/find_object() cache:
+    //     - >2000 distinct live objects stay valid with selective main-thread eviction;
+    //     - same-address reuse (non-Object memory and new placement-constructed Object) never validates stale objects;
+    //     - cross-thread destroy invalidates all ways atomically without resurrecting dead siblings on re-insert;
+    //     - set_instance_id() evicts old ids on both main and worker threads.
+    {
+        profile::set_main_thread();
+        constexpr size_t kMany = 2048;
+        std::vector<Placeholder*> objs;
+        std::vector<intptr_t> ptrs;
+        std::vector<int32_t> ids;
+        objs.reserve(kMany);
+        ptrs.reserve(kMany);
+        ids.reserve(kMany);
+        for (size_t i = 0; i < kMany; i++) {
+            auto* o = new Placeholder();
+            objs.push_back(o);
+            ptrs.push_back(reinterpret_cast<intptr_t>(o));
+            ids.push_back(o->instance_id);
+        }
+        bool warm_ok = true;
+        for (size_t i = 0; i < kMany; i++) {
+            if (object_from_ptr(ptrs[i]) != objs[i] || find_object(ids[i]) != objs[i]) {
+                warm_ok = false;
+                break;
+            }
+        }
+        expect(warm_ok, "set-associative cache resolves 2048 distinct live objects by pointer and id");
+
+        // Retire even indices (exercises graveyard + main-thread selective eviction) and verify odd survive.
+        for (size_t i = 0; i < kMany; i += 2) retire_object(objs[i]);
+        bool retired_ok = true;
+        for (size_t i = 0; i < kMany; i++) {
+            Object* by_ptr = object_from_ptr(ptrs[i]);
+            Object* by_id = find_object(ids[i]);
+            if (i % 2 == 0) {
+                if (by_ptr != nullptr || by_id != nullptr) {
+                    retired_ok = false;
+                    break;
+                }
+            } else {
+                if (by_ptr != objs[i] || by_id != objs[i]) {
+                    retired_ok = false;
+                    break;
+                }
+            }
+        }
+        expect(retired_ok, "main-thread retire_object() evicts dead entries while preserving live siblings");
+        flush_graveyard();
+        bool post_flush_ok = true;
+        for (size_t i = 0; i < kMany; i += 2) {
+            if (object_from_ptr(ptrs[i]) != nullptr || find_object(ids[i]) != nullptr) {
+                post_flush_ok = false;
+                break;
+            }
+        }
+        expect(post_flush_ok, "retired pointers/ids remain invalid after flush_graveyard()");
+
+        // Cross-thread destroy of half the remaining objects; touch survivors FIRST to advance set epochs,
+        // then confirm none of the worker-destroyed siblings are ever resurrected in any way.
+        std::vector<Placeholder*> to_kill;
+        std::vector<intptr_t> killed_ptrs;
+        std::vector<int32_t> killed_ids;
+        std::vector<Placeholder*> survivors;
+        for (size_t i = 1; i < kMany; i += 2) {
+            if (((i - 1) / 2) % 2 == 0) {
+                to_kill.push_back(objs[i]);
+                killed_ptrs.push_back(ptrs[i]);
+                killed_ids.push_back(ids[i]);
+            } else {
+                survivors.push_back(objs[i]);
+            }
+        }
+        // Re-warm every surviving and to-be-killed object in g_main_cache right before worker destroy.
+        for (Placeholder* o : to_kill) {
+            (void)object_from_ptr(reinterpret_cast<intptr_t>(o));
+            (void)find_object(o->instance_id);
+        }
+        for (Placeholder* o : survivors) {
+            (void)object_from_ptr(reinterpret_cast<intptr_t>(o));
+            (void)find_object(o->instance_id);
+        }
+        std::thread killer([&] {
+            for (Placeholder* o : to_kill) delete o;
+        });
+        killer.join();
+        bool cross_ok = true;
+        for (Placeholder* o : survivors) {
+            if (object_from_ptr(reinterpret_cast<intptr_t>(o)) != o || find_object(o->instance_id) != o) {
+                cross_ok = false;
+                break;
+            }
+        }
+        for (size_t i = 0; i < killed_ptrs.size() && cross_ok; i++) {
+            if (object_from_ptr(killed_ptrs[i]) != nullptr || find_object(killed_ids[i]) != nullptr) {
+                cross_ok = false;
+                break;
+            }
+        }
+        expect(cross_ok, "cross-thread destroy invalidates all ways without resurrecting dead siblings on re-insert");
+
+        // set_instance_id() eviction on main and worker threads.
+        bool reid_ok = true;
+        const int32_t base_test_id = 9000002;  // positive even persistent-range id
+        for (size_t i = 0; i < survivors.size() && i < 64; i++) {
+            Placeholder* o = survivors[i];
+            const int32_t old_id = o->instance_id;
+            const int32_t new_id = base_test_id + int32_t(i * 2);
+            if (!set_instance_id(o, new_id) || find_object(old_id) != nullptr || find_object(new_id) != o) {
+                reid_ok = false;
+                break;
+            }
+        }
+        if (reid_ok && !survivors.empty()) {
+            Placeholder* o = survivors[0];
+            const int32_t old_id = o->instance_id;
+            const int32_t worker_id = base_test_id + 10000;
+            (void)find_object(old_id);
+            bool set_ok = false;
+            std::thread reid_worker([&] { set_ok = set_instance_id(o, worker_id); });
+            reid_worker.join();
+            if (!set_ok || find_object(old_id) != nullptr || find_object(worker_id) != o) reid_ok = false;
+        }
+        expect(reid_ok, "set_instance_id() evicts old id from 2-way main cache on main and worker threads");
+        for (Placeholder* o : survivors) delete o;
+
+        // Deterministic same-address reuse via placement new in a reusable storage buffer.
+        alignas(Placeholder) unsigned char raw_storage[sizeof(Placeholder)];
+        auto* first = new (raw_storage) Placeholder();
+        const intptr_t same_addr = reinterpret_cast<intptr_t>(first);
+        const int32_t first_id = first->instance_id;
+        expect(object_from_ptr(same_addr) == first && find_object(first_id) == first,
+               "same-address test: initial object resolves");
+        first->~Placeholder();
+        std::memset(raw_storage, 0xA5, sizeof(raw_storage));
+        expect(object_from_ptr(same_addr) == nullptr && find_object(first_id) == nullptr,
+               "same-address reuse as non-Object bytes never validates as live");
+        auto* second = new (raw_storage) Placeholder();
+        const int32_t second_id = second->instance_id;
+        expect(reinterpret_cast<intptr_t>(second) == same_addr && second_id != first_id &&
+                   object_from_ptr(same_addr) == second && find_object(first_id) == nullptr &&
+                   find_object(second_id) == second,
+               "same-address new Object resolves under its new id while old id stays invalid");
+        second->~Placeholder();
+        expect(object_from_ptr(same_addr) == nullptr && find_object(second_id) == nullptr,
+               "same-address new Object invalidates cleanly on destroy");
+    }
+
+    // 25. Review-round hardening (#367):
+    //     - flush_graveyard() off-main defers freeing to the main thread;
+    //     - worker find_object()/object_from_ptr() bypasses epoch caching and never returns stale objects
+    //       after a concurrent main-thread destroy or ID handoff (A -> new_id, B -> old_id);
+    //     - set_instance_id() rejects retired/unregistered objects and id 0;
+    //     - set_instance_id() bad_alloc during insert leaves old_id, o->instance_id, and cache intact.
+    {
+        profile::set_main_thread();
+        flush_graveyard();
+
+        // Off-main flush_graveyard() must not free retired objects.
+        {
+            auto* doomed = new Placeholder();
+            const intptr_t doomed_ptr = reinterpret_cast<intptr_t>(doomed);
+            const int32_t doomed_id = doomed->instance_id;
+            retire_object(doomed);
+            expect(graveyard_size() == 1, "retire_object() queues object in graveyard");
+            std::thread off_main_flusher([] { flush_graveyard(); });
+            off_main_flusher.join();
+            expect(graveyard_size() == 1 && object_from_ptr(doomed_ptr) == nullptr &&
+                       find_object(doomed_id) == nullptr,
+                   "off-main flush_graveyard() defers freeing to the main thread");
+            flush_graveyard();
+            expect(graveyard_size() == 0, "main-thread flush_graveyard() drains deferred graveyard");
+        }
+
+        // Worker lookup paused while main thread destroys A (and flushes) and hands C's old ID to B.
+        {
+            auto* a = new Placeholder();
+            auto* b = new Placeholder();
+            auto* c = new Placeholder();
+            const intptr_t ptr_a = reinterpret_cast<intptr_t>(a);
+            const int32_t id_a = a->instance_id;
+            const int32_t shared_id = 9200002;
+            const int32_t new_id_c = 9200004;
+            expect(set_instance_id(c, shared_id), "initial set_instance_id(c, shared_id) succeeds");
+
+            std::atomic<int> phase{0};
+            std::atomic<bool> worker_ok{false};
+            std::thread worker([&] {
+                // Warm/verify on worker before pause.
+                const bool pre = (object_from_ptr(ptr_a) == a && find_object(id_a) == a &&
+                                  find_object(shared_id) == c);
+                phase.store(1, std::memory_order_release);
+                while (phase.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+                // Resume after main destroys A and transfers shared_id from C to B.
+                const bool post = (object_from_ptr(ptr_a) == nullptr && find_object(id_a) == nullptr &&
+                                   find_object(shared_id) == b && find_object(new_id_c) == c);
+                worker_ok.store(pre && post, std::memory_order_release);
+            });
+            while (phase.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+            retire_object(a);
+            flush_graveyard();
+            expect(set_instance_id(c, new_id_c) && set_instance_id(b, shared_id),
+                   "main thread transfers shared_id from C to B");
+            phase.store(2, std::memory_order_release);
+            worker.join();
+            expect(worker_ok.load(std::memory_order_acquire),
+                   "worker lookup after pause never returns destroyed A or stale owner C for transferred ID");
+            delete b;
+            delete c;
+        }
+
+        // set_instance_id() rejects retired/unregistered objects and id 0.
+        {
+            auto* live = new Placeholder();
+            expect(!set_instance_id(live, 0), "set_instance_id() rejects id 0");
+            const int32_t prev_id = live->instance_id;
+            retire_object(live);
+            expect(!set_instance_id(live, 9200010), "set_instance_id() rejects retired object");
+            expect(live->instance_id == prev_id && find_object(9200010) == nullptr &&
+                       object_from_ptr(reinterpret_cast<intptr_t>(live)) == nullptr,
+                   "rejected set_instance_id() on retired object leaves id and cache untouched");
+            flush_graveyard();
+        }
+
+        // set_instance_id() strong exception safety: bad_alloc in insert_moved_locked leaves old mapping intact.
+        {
+            auto* o = new Placeholder();
+            const int32_t slot_orig_id = o->instance_id;
+            (void)find_object(slot_orig_id);
+            // Odd positive ID always goes to g_moved (guaranteed allocation on fresh key).
+            const int32_t sparse_id_1 = 0x55555551;
+            const int32_t sparse_id_2 = 0x55555553;
+            bool threw_1 = false;
+            arm_alloc_failure(1);
+            try {
+                (void)set_instance_id(o, sparse_id_1);
+            } catch (const std::bad_alloc&) {
+                threw_1 = true;
+            }
+            disarm_alloc_failure();
+            expect(threw_1 && o->instance_id == slot_orig_id && find_object(slot_orig_id) == o &&
+                       find_object(sparse_id_1) == nullptr,
+                   "set_instance_id() bad_alloc from slot id preserves old id and cache");
+
+            // Now move o to sparse_id_1, warm cache, and fail moving from sparse_id_1 -> sparse_id_2.
+            expect(set_instance_id(o, sparse_id_1) && find_object(sparse_id_1) == o,
+                   "set_instance_id() succeeds once allocation is restored");
+            bool threw_2 = false;
+            arm_alloc_failure(1);
+            try {
+                (void)set_instance_id(o, sparse_id_2);
+            } catch (const std::bad_alloc&) {
+                threw_2 = true;
+            }
+            disarm_alloc_failure();
+            expect(threw_2 && o->instance_id == sparse_id_1 && find_object(sparse_id_1) == o &&
+                       find_object(sparse_id_2) == nullptr,
+                   "set_instance_id() bad_alloc from moved id preserves old moved mapping and cache");
+            delete o;
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

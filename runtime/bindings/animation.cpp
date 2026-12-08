@@ -1,9 +1,11 @@
 // Engine icalls of UnityEngine.Animator, AnimationClip, RuntimeAnimatorController and AnimatorOverrideController
 // (Unity 6000.3 names; 6000.0's are the same where both exist). The Animator itself is animation/animator.cpp.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 #include "animation/animation.h"
@@ -242,10 +244,89 @@ RADICAL_ICALL("UnityEngine.Animator::ResolveHash_Injected(System.IntPtr,System.I
 
 namespace {
 
+struct ClipInfoListLayout {
+    size_t items_off = 0;
+    size_t size_off = 0;
+    size_t version_off = 0;
+    bool valid = false;
+    bool has_version = false;
+};
+
+ClipInfoListLayout resolve_clip_info_list_layout(Il2CppClass* list_class) {
+    ClipInfoListLayout out;
+    if (!list_class) return out;
+    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
+    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
+    if (!items_f || !size_f) return out;
+    out.valid = true;
+    out.items_off = il2cpp::il2cpp_field_get_offset(items_f);
+    out.size_off = il2cpp::il2cpp_field_get_offset(size_f);
+    if (FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version")) {
+        out.has_version = true;
+        out.version_off = il2cpp::il2cpp_field_get_offset(version_f);
+    }
+    return out;
+}
+
+ClipInfoListLayout clip_info_list_layout(Il2CppClass* list_class) {
+    static std::atomic<Il2CppClass*> cached_class{nullptr};
+    static ClipInfoListLayout cached_layout;
+    static std::mutex cache_mutex;
+
+    if (list_class && cached_class.load(std::memory_order_acquire) == list_class) return cached_layout;
+
+    ClipInfoListLayout fresh = resolve_clip_info_list_layout(list_class);
+    if (list_class) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (!cached_class.load(std::memory_order_relaxed)) {
+            cached_layout = fresh;
+            cached_class.store(list_class, std::memory_order_release);
+        }
+    }
+    return fresh;
+}
+
+// Leases a per-thread scratch buffer for non-nested clip-info queries, falling back to a local
+// vector if a call ever re-enters on the same thread. Always cleared on scope exit.
+struct ClipWeightsLease {
+    std::vector<anim::ClipWeight> local;
+    std::vector<anim::ClipWeight>& vec;
+    bool leased;
+
+    ClipWeightsLease() : vec(acquire(leased, local)) { vec.clear(); }
+    ~ClipWeightsLease() {
+        vec.clear();
+        if (leased) tls_busy() = false;
+    }
+    ClipWeightsLease(const ClipWeightsLease&) = delete;
+    ClipWeightsLease& operator=(const ClipWeightsLease&) = delete;
+
+private:
+    static bool& tls_busy() {
+        static thread_local bool busy = false;
+        return busy;
+    }
+    static std::vector<anim::ClipWeight>& tls_buf() {
+        static thread_local std::vector<anim::ClipWeight> buf;
+        return buf;
+    }
+    static std::vector<anim::ClipWeight>& acquire(bool& out_leased, std::vector<anim::ClipWeight>& fallback) {
+        bool& busy = tls_busy();
+        if (!busy) {
+            busy = true;
+            out_leased = true;
+            return tls_buf();
+        }
+        out_leased = false;
+        return fallback;
+    }
+};
+
 Il2CppArray* clip_info_array(intptr_t self, int32_t layer, bool next) {
     Il2CppClass* elem = clip_info_class();
     if (!elem) return nullptr;
-    std::vector<anim::ClipWeight> cw;
+    ClipWeightsLease lease;
+    std::vector<anim::ClipWeight>& cw = lease.vec;
     anim::clip_weights(animator(self), layer, next, cw);
     Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, cw.size());
     auto* out = static_cast<ManagedClipInfo*>(managed::array_data(arr));
@@ -267,7 +348,8 @@ RADICAL_ICALL("UnityEngine.Animator::GetNextAnimatorClipInfo_Injected(System.Int
 
 RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoCount_Injected(System.IntPtr,System.Int32,System.Boolean)",
               int32_t, animator_get_clip_info_count, (intptr_t self, int32_t layer, bool current)) {
-    std::vector<anim::ClipWeight> cw;
+    ClipWeightsLease lease;
+    std::vector<anim::ClipWeight>& cw = lease.vec;
     anim::clip_weights(animator(self), layer, !current, cw);
     return int32_t(cw.size());
 }
@@ -276,31 +358,28 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoCount_Injected(System.In
 RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System.IntPtr,System.Int32,System.Boolean,System.Object)",
               void, animator_get_clip_info_internal, (intptr_t self, int32_t layer, bool current, Il2CppObject* list)) {
     if (!list) return;
-    std::vector<anim::ClipWeight> cw;
+    ClipWeightsLease lease;
+    std::vector<anim::ClipWeight>& cw = lease.vec;
     anim::clip_weights(animator(self), layer, !current, cw);
-    Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(list);
-    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-    FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version");
-    if (!items_f || !size_f) return;
+    const ClipInfoListLayout layout = clip_info_list_layout(il2cpp::il2cpp_object_get_class(list));
+    if (!layout.valid) return;
     auto* lb = reinterpret_cast<uint8_t*>(list);
-    const size_t items_off = il2cpp::il2cpp_field_get_offset(items_f);
-    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + items_off);
+    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + layout.items_off);
     if (!cw.empty() && (!arr || il2cpp::il2cpp_array_length(arr) < cw.size())) {
         Il2CppClass* elem = clip_info_class();
         if (!elem) return;
         arr = il2cpp::il2cpp_array_new(elem, std::max<size_t>(cw.size(), 4));
-        managed::store_ref(list, lb + items_off, reinterpret_cast<Il2CppObject*>(arr));
+        managed::store_ref(list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
     }
     if (!cw.empty()) {
         auto* out = static_cast<ManagedClipInfo*>(managed::array_data(arr));
         for (size_t i = 0; i < cw.size(); i++) out[i] = {cw[i].clip->instance_id, cw[i].weight};
     }
     const int32_t n = int32_t(cw.size());
-    std::memcpy(lb + il2cpp::il2cpp_field_get_offset(size_f), &n, 4);
-    if (version_f) {
+    std::memcpy(lb + layout.size_off, &n, 4);
+    if (layout.has_version) {
         int32_t v;
-        uint8_t* vp = lb + il2cpp::il2cpp_field_get_offset(version_f);
+        uint8_t* vp = lb + layout.version_off;
         std::memcpy(&v, vp, 4);
         v++;
         std::memcpy(vp, &v, 4);
