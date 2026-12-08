@@ -10,6 +10,7 @@
 
 #include "render/dxbc_scan.h"
 #include "render/shader.h"
+#include "serialize/bundle.h"
 #include "serialize/typetree.h"
 #include "serialize/value.h"
 
@@ -441,6 +442,64 @@ int main() {
             opts.has_player_subprograms = false;
             ser::TypeTree tree = build_nested_shader_tree(opts);
             expect(!shader_uses_field_table(tree), "Shader FieldTable: rejects tree without m_PlayerSubPrograms");
+        }
+        // 5e. Lazy descriptor loading (Vita path): accepts layout, avoids eager variant vector population,
+        // selects identical variants as eager path, and expands identically for probes.
+        {
+            TreeOpts opts;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            std::vector<uint8_t> bytes = serialize_shader(opts);
+            expect(shader_uses_lazy_descriptors(tree), "Shader lazy descriptors: accepts standard nested tree");
+            auto eager = load_shader_bytes(tree, bytes.data(), bytes.size());
+            auto lazy = load_shader_bytes_lazy(tree, bytes.data(), bytes.size());
+            expect(lazy && lazy->ok && lazy->active() != nullptr,
+                   "Shader lazy descriptors: loads active subshader without eager variant parsing");
+            const ShaderPass& lp = lazy->subshaders[0].passes[0];
+            expect(lp.vs.variants.empty() && lp.ps.variants.empty() && !lp.vs.empty() && !lp.ps.empty(),
+                   "Shader lazy descriptors: StageProgram::variants stays empty while !empty() is true");
+            const ProgramVariant* evs = select_variant(*eager, eager->subshaders[0].passes[0].vs, {"KW_GLOBAL"});
+            const ProgramVariant* lvs = select_variant(*lazy, lp.vs, {"KW_GLOBAL"});
+            const ProgramVariant* eps = select_variant(*eager, eager->subshaders[0].passes[0].ps, {"KW_LOCAL"});
+            const ProgramVariant* lps = select_variant(*lazy, lp.ps, {"KW_LOCAL"});
+            expect(evs && lvs && evs->keywords == lvs->keywords && evs->gpu_program_type == lvs->gpu_program_type,
+                   "Shader lazy descriptors: VS select_variant matches eager path");
+            expect(eps && lps && eps->keywords == lps->keywords && eps->gpu_program_type == lps->gpu_program_type,
+                   "Shader lazy descriptors: PS select_variant matches eager path");
+            // Repeated selection hits VariantCache and returns the exact same stable ProgramVariant pointer.
+            expect(select_variant(*lazy, lp.vs, {"KW_GLOBAL"}) == lvs,
+                   "Shader lazy descriptors: repeated select_variant returns stable pointer");
+            // expand_lazy_variants populates StageProgram::variants identically to eager path.
+            expand_lazy_variants(*lazy, lp.vs);
+            expand_lazy_variants(*lazy, lp.ps);
+            expect(lp.vs.variants.size() == eager->subshaders[0].passes[0].vs.variants.size() &&
+                       lp.ps.variants.size() == eager->subshaders[0].passes[0].ps.variants.size() &&
+                       lp.vs.variants[0].keywords == eager->subshaders[0].passes[0].vs.variants[0].keywords &&
+                       lp.ps.variants[0].keywords == eager->subshaders[0].passes[0].ps.variants[0].keywords,
+                   "Shader lazy descriptors: expand_lazy_variants matches eager variant table");
+        }
+        // 5f. Partial LZ4 block decompression matches full decompression for arbitrary prefix lengths.
+        {
+            std::vector<uint8_t> src(65536);
+            for (size_t i = 0; i < src.size(); i++) {
+                // Mix repeated runs (matches) and varying bytes (literals).
+                src[i] = uint8_t(((i / 64) % 3 == 0) ? (i & 15) : ((i * 73 + 19) & 255));
+            }
+            std::vector<uint8_t> comp(size_t(LZ4_compressBound(int(src.size()))));
+            const int clen = LZ4_compress_default(reinterpret_cast<const char*>(src.data()),
+                                                  reinterpret_cast<char*>(comp.data()), int(src.size()),
+                                                  int(comp.size()));
+            expect(clen > 0, "lz4_decompress_partial: compressed test block");
+            comp.resize(size_t(clen));
+            bool all_ok = true;
+            for (size_t target : {size_t(0), size_t(1), size_t(17), size_t(52), size_t(4095), size_t(4096),
+                                  size_t(25000), src.size()}) {
+                std::vector<uint8_t> out(target, 0xCC);
+                const long got = ser::lz4_decompress_partial(comp.data(), comp.size(), out.data(), target);
+                if (got != long(target) || (target > 0 && std::memcmp(out.data(), src.data(), target) != 0)) {
+                    all_ok = false;
+                }
+            }
+            expect(all_ok, "lz4_decompress_partial: every prefix matches full block byte-for-byte");
         }
     }
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

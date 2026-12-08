@@ -141,7 +141,8 @@ struct ProgramVariant {
 
 // Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).
 // Called automatically by select_variant() and pair_programs(); probes reading variants directly call it too.
-void ensure_variant_ready(const ProgramVariant& v);
+// When `force_dxbc` is true, DXBC digest/reflection is computed even on Vita when no matrix or texture pack needs it.
+void ensure_variant_ready(const ProgramVariant& v, bool force_dxbc = false);
 
 // The device programs, and the digests of the Cg programs GXM runs, of a vertex and a fragment variant of one pass
 // drawn together (vs_cg/ps_cg null: no Cg program). Vertex and fragment come from one Cg program, the registry's for
@@ -168,9 +169,13 @@ struct VariantCache {
 };
 
 struct StageProgram {
+    struct LazyTable;
     std::vector<ProgramVariant> variants;
     std::shared_ptr<VariantCache> cache = std::make_shared<VariantCache>();
-    bool empty() const { return variants.empty(); }
+    // When non-null (Vita lazy descriptor path and unit tests), subprogram descriptors are kept in compact
+    // raw serialized bytes and only the selected variants are materialized into ProgramVariant structs.
+    std::shared_ptr<LazyTable> lazy;
+    bool empty() const;
 };
 
 // A pass state value: a constant, or a property of the material ("[_SrcBlend]").
@@ -258,16 +263,38 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
 // Decodes raw serialized Shader bytes directly via compiled FieldTables when the layout uses nested platform blobs.
 std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
                                               bool big_endian = false);
+// Decodes raw serialized Shader bytes keeping D3D11 subprogram descriptors in raw form for lazy per-variant
+// selection (used on Vita to avoid eagerly parsing thousands of unused D3D11 subprograms, and directly testable).
+std::shared_ptr<ShaderData> load_shader_bytes_lazy(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
+                                                   bool big_endian = false);
 // True when a Shader TypeTree matches the Unity 2021+ nested layout handled by the compiled FieldTable fast path
 // (nested segment arrays, byte-like compressedBlob and m_KeywordFlags, and m_PlayerSubPrograms present).
 bool shader_uses_field_table(const serialize::TypeTree& tree);
+// True when a Shader TypeTree also matches the compact binary SerializedPlayerSubProgram layout required by
+// lazy descriptor parsing.
+bool shader_uses_lazy_descriptors(const serialize::TypeTree& tree);
 
-// Materializes and pairs the active shader variants for every live Material, then releases any transient
-// decompressed shader blob caches so uncompressed blobs are not retained in memory.
+// Runtime toggle for shader prewarm, Vita lazy D3D11 descriptors, and budgeted temporary RT pooling
+// (enabled by default; set RADICAL_SHADER_PREWARM_POSTFX=0 for single-install A/B baselines).
+bool shader_prewarm_postfx_enabled();
+
+// Registers a Shader asset handle discovered generically from scene components (e.g. PostProcessResources
+// referenced by a PostProcessLayer) so warmup_scene_shaders() can prewarm it at scene load.
+void register_discovered_shader(serialize::ObjectRef ref);
+// Notes that the current scene contains a PostProcessLayer (used to pre-allocate the pooled post-FX RT).
+void note_scene_has_postprocess_layer();
+
+// Materializes and pairs the active shader variants for every live Material (plus discovered PostProcessResources
+// and Resources-backed shaders), then releases any transient decompressed shader blob caches so uncompressed
+// blobs are not retained in memory.
 void warmup_scene_shaders();
 
 // The subprogram for a set of enabled keywords (names): the variant whose keywords are all
 // enabled and that has the most of them.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords);
+
+// Materializes every D3D11 subprogram descriptor of a lazily-loaded StageProgram into `p.variants`
+// (used by diagnostic/probe tools that enumerate every variant of a shader).
+void expand_lazy_variants(const ShaderData& s, const StageProgram& p);
 
 }  // namespace radical::render

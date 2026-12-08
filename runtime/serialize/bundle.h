@@ -70,4 +70,9 @@ private:
 // Raw LZ4 block decompression. Returns the number of bytes written, or -1 on malformed input.
 long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
 
+// Prefix LZ4 block decompression: decodes the first `target_len` bytes into `dst` and stops early,
+// avoiding inflating the remainder of a multi-megabyte block when only an early slice is needed.
+// Returns the number of bytes written (up to `target_len`), or -1 on malformed input.
+long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len);
+
 }  // namespace radical::serialize

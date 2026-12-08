@@ -12,13 +12,14 @@ namespace {
 bool is_byte_prim(Prim p) { return p == Prim::SInt8 || p == Prim::UInt8 || p == Prim::Char; }
 
 const char* kind_name(FieldKind k) {
-    static const char* names[] = {"bool", "i8",     "u8",    "i16",     "u16",    "i32",  "u32", "i64",
-                                  "u64",  "f32",    "f64",   "string",  "bytes",  "blob", "struct", "array"};
+    static const char* names[] = {"bool", "i8",     "u8",    "i16",     "u16",     "i32",  "u32",    "i64",
+                                  "u64",  "f32",    "f64",   "string",  "bytes",   "blob", "rawspan", "struct",
+                                  "array"};
     return names[static_cast<int>(k)];
 }
 
 const char* op_name(OpCode c) {
-    static const char* names[] = {"scalar", "string", "bytes", "blobref", "array",
+    static const char* names[] = {"scalar", "string", "bytes", "blobref", "rawspan", "array",
                                   "skip", "skipstring", "skipvector", "skipnode", "align"};
     return names[static_cast<int>(c)];
 }
@@ -68,6 +69,7 @@ struct Compiler {
         case FieldKind::String: return n.prim == Prim::String;
         case FieldKind::Bytes:
         case FieldKind::BlobRef: return bytes_like(c);
+        case FieldKind::RawSpan: return true;
         case FieldKind::Struct: return f.sub && n.prim == Prim::None && !n.is_vector;
         case FieldKind::Array: return f.array && n.is_vector && t.vector_element(c) != kNoNode;
         default: return prim_is_scalar(n.prim);
@@ -175,6 +177,12 @@ struct Compiler {
         case FieldKind::BlobRef:
             op.code = f.kind == FieldKind::Bytes ? OpCode::Bytes : OpCode::BlobRef;
             op.align = n.aligned() || n.prim == Prim::String || (n.is_vector && t.vector_aligned(c));
+            push(b, op);
+            return;
+        case FieldKind::RawSpan:
+            op.code = OpCode::RawSpan;
+            op.arg = c;
+            op.align = false;  // skip_node handles node alignment
             push(b, op);
             return;
         case FieldKind::Struct:
@@ -409,6 +417,14 @@ bool Program::run_block(uint32_t block, size_t limit, ByteReader& r, uint8_t* ds
             b.file_offset = object_offset + r.pos();
             b.size = static_cast<uint32_t>(n);
             r.skip(static_cast<size_t>(n));
+            break;
+        }
+        case OpCode::RawSpan: {
+            BlobRef& b = *reinterpret_cast<BlobRef*>(dst + op.offset);
+            const size_t start = r.pos();
+            if (!skip_node(*tree_, op.arg, r)) return false;
+            b.file_offset = object_offset + start;
+            b.size = static_cast<uint32_t>(r.pos() - start);
             break;
         }
         case OpCode::Array: {

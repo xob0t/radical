@@ -153,6 +153,14 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
                              uint32_t flags, int dimension, int volume_depth);
 void release_temporary(RenderTexture* rt);
 void forget_temporary(RenderTexture* rt);
+// Releases idle temporary RTs to free GPU memory under allocation pressure (returns estimated bytes freed).
+size_t reclaim_idle_temporaries(size_t bytes_needed = 0);
+// Pre-allocates the screen camera's post-process temporary RT into the idle pool at scene load.
+void prewarm_postfx_temporary_rt();
+// Current estimated color-target bytes held by idle created temporary RTs (for tests and stats).
+size_t idle_temporary_color_bytes();
+// Test-only override for the idle temporary RT color-byte budget (0 restores platform default).
+void set_temp_rt_budget_for_test(size_t bytes);
 void forget_texture_in_renderer(Texture* t);
 // Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
 void drop_destroyed_references();

@@ -54,6 +54,7 @@ namespace {
 int g_injected_texture_failures = 0;
 int g_injected_buffer_update_failures = 0;
 ReclaimHandler g_reclaim;
+ReclaimHandler g_temp_rt_reclaim;
 bool g_reclaiming = false;
 }  // namespace
 
@@ -61,10 +62,16 @@ bool g_grabs_disabled_for_test = false;
 
 void set_reclaim_handler(ReclaimHandler handler) { g_reclaim = std::move(handler); }
 
+void set_temp_rt_reclaim_handler(ReclaimHandler handler) { g_temp_rt_reclaim = std::move(handler); }
+
 size_t reclaim_memory(size_t bytes) {
-    if (!g_reclaim || g_reclaiming) return 0;
+    if (g_reclaiming) return 0;
     g_reclaiming = true;
-    const size_t got = g_reclaim(bytes);
+    size_t got = 0;
+    if (g_temp_rt_reclaim) got += g_temp_rt_reclaim(bytes);
+    if (g_reclaim && (bytes == 0 || got < bytes)) {
+        got += g_reclaim(bytes > got ? bytes - got : 0);
+    }
     g_reclaiming = false;
     return got;
 }

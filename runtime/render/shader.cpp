@@ -3,10 +3,14 @@
 #include "render/dxbc_scan.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <set>
 #include <strings.h>
+#include <unordered_set>
 
+#include "assets/assets.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
@@ -14,9 +18,14 @@
 #include "render/program_source.h"
 #include "render/properties.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "serialize/bundle.h"
 #include "serialize/program.h"
 #include "serialize/value.h"
+
+#ifdef __vita__
+#include "gfx/gxm/gxm.h"
+#endif
 
 namespace radical::render {
 
@@ -188,35 +197,101 @@ bool is_d3d11_type(int type, gfx::Stage stage) {
 
 struct ShaderBlob {
     struct CompressedSeg {
-        std::vector<uint8_t> data;
+        std::vector<uint8_t> data;  // populated in memory, or empty when read on demand from `file`
+        uint64_t file_offset = 0;   // absolute file offset when `file != nullptr`
+        uint32_t compressed_len = 0;
         uint32_t decompressed_len = 0;
     };
     struct Entry {
         int32_t offset, length, segment;
     };
-    // Only the D3D11 platform's LZ4-compressed segments are kept (typically 4-8x smaller than decompressed);
-    // at most one decompressed segment is cached during scene-load warm-up and released before the next shader.
+    // Only the D3D11 platform's LZ4-compressed segments are kept (or referenced on disk via `file`);
+    // at most one decompressed segment (or its prefix) is cached during scene-load warm-up and released
+    // before the next shader.
+    serialize::SerializedFile* file = nullptr;
     std::vector<CompressedSeg> compressed;
-    std::vector<Entry> entries;
+    mutable bool entries_loaded = false;
+    mutable bool entries_ok = false;
+    mutable std::vector<Entry> entries;
     mutable int cached_seg = -1;
     mutable std::vector<uint8_t> cached_data;
 
-    bool decompress_segment(size_t seg, std::vector<uint8_t>& out) const {
+    bool read_compressed_seg(size_t seg, std::vector<uint8_t>& tmp, const uint8_t*& ptr, size_t& len) const {
         if (seg >= compressed.size()) return false;
         const CompressedSeg& cs = compressed[seg];
-        out.resize(cs.decompressed_len);
-        long got = serialize::lz4_decompress(cs.data.data(), cs.data.size(), out.data(), cs.decompressed_len);
-        return got == long(cs.decompressed_len);
+        if (!cs.data.empty()) {
+            ptr = cs.data.data();
+            len = cs.data.size();
+            return true;
+        }
+        if (!file || cs.compressed_len == 0) return false;
+        tmp.resize(cs.compressed_len);
+        if (!file->read_range(cs.file_offset, tmp.data(), tmp.size())) return false;
+        ptr = tmp.data();
+        len = tmp.size();
+        return true;
+    }
+
+    bool decompress_segment_prefix(size_t seg, size_t target_len, std::vector<uint8_t>& out) const {
+        if (seg >= compressed.size()) return false;
+        const CompressedSeg& cs = compressed[seg];
+        const size_t want = std::min(target_len, size_t(cs.decompressed_len));
+        std::vector<uint8_t> file_tmp;
+        const uint8_t* src = nullptr;
+        size_t src_len = 0;
+        if (!read_compressed_seg(seg, file_tmp, src, src_len)) return false;
+        out.resize(want);
+        if (want == 0) return true;
+        if (want == size_t(cs.decompressed_len)) {
+            long got = serialize::lz4_decompress(src, src_len, out.data(), want);
+            return got == long(want);
+        }
+        long got = serialize::lz4_decompress_partial(src, src_len, out.data(), want);
+        return got == long(want);
+    }
+
+    bool decompress_segment(size_t seg, std::vector<uint8_t>& out) const {
+        if (seg >= compressed.size()) return false;
+        return decompress_segment_prefix(seg, compressed[seg].decompressed_len, out);
+    }
+
+    bool ensure_entries() const {
+        if (entries_loaded) return entries_ok;
+        entries_loaded = true;
+        entries_ok = false;
+        if (compressed.empty()) return false;
+        std::vector<uint8_t> seg0;
+        if (!decompress_segment(0, seg0)) return false;
+        Reader r{seg0.data(), seg0.size()};
+        int32_t count = r.i32();
+        if (count < 0 || size_t(count) > seg0.size() / 12) return false;
+        entries.reserve(size_t(count));
+        for (int32_t i = 0; i < count && r.ok; i++) {
+            Entry e;
+            e.offset = r.i32();
+            e.length = r.i32();
+            e.segment = r.i32();
+            entries.push_back(e);
+        }
+        entries_ok = r.ok;
+        return entries_ok;
     }
 
     int entry_segment(size_t i) const {
-        if (i >= entries.size()) return -1;
+        if (!ensure_entries() || i >= entries.size()) return -1;
         const int32_t s = entries[i].segment;
         return (s >= 0 && size_t(s) < compressed.size()) ? int(s) : -1;
     }
 
+    size_t entry_end(size_t i) const {
+        if (!ensure_entries() || i >= entries.size()) return 0;
+        const Entry& e = entries[i];
+        if (e.offset < 0 || e.length < 0) return 0;
+        return size_t(e.offset) + size_t(e.length);
+    }
+
     bool slice_from_segment(size_t i, const std::vector<uint8_t>& seg_buf, const uint8_t*& p, size_t& n) const {
-        if (i >= entries.size()) return false;
+        if (!ensure_entries() || i >= entries.size()) return false;
         const Entry& e = entries[i];
         if (e.offset < 0 || e.length < 0 || size_t(e.offset) + size_t(e.length) > seg_buf.size()) return false;
         p = seg_buf.data() + e.offset;
@@ -225,22 +300,32 @@ struct ShaderBlob {
     }
 
     bool entry(size_t i, bool keep_cache, std::vector<uint8_t>& scratch, const uint8_t*& p, size_t& n,
-               int& seg_out, const std::vector<uint8_t>*& buf_out) const {
+               int& seg_out, const std::vector<uint8_t>*& buf_out, bool partial = false, size_t min_prefix = 0) const {
         seg_out = entry_segment(i);
         buf_out = nullptr;
         if (seg_out < 0) return false;
         const size_t s = size_t(seg_out);
-        if (cached_seg == seg_out && !cached_data.empty()) {
+        const Entry& e = entries[i];
+        if (e.offset < 0 || e.length < 0) return false;
+        const size_t need_end = std::max(min_prefix, size_t(e.offset) + size_t(e.length));
+        if (need_end > compressed[s].decompressed_len) return false;
+        if (cached_seg == seg_out && cached_data.size() >= need_end) {
             buf_out = &cached_data;
         } else if (keep_cache) {
-            if (!decompress_segment(s, cached_data)) {
+            constexpr size_t kFullSegmentThreshold = 512 * 1024;
+            const size_t target =
+                (!partial || compressed[s].decompressed_len <= kFullSegmentThreshold)
+                    ? size_t(compressed[s].decompressed_len)
+                    : need_end;
+            if (!decompress_segment_prefix(s, target, cached_data)) {
                 release_cache();
                 return false;
             }
             cached_seg = seg_out;
             buf_out = &cached_data;
         } else {
-            if (!decompress_segment(s, scratch)) return false;
+            const size_t target = partial ? need_end : size_t(compressed[s].decompressed_len);
+            if (!decompress_segment_prefix(s, target, scratch)) return false;
             buf_out = &scratch;
         }
         return slice_from_segment(i, *buf_out, p, n);
@@ -251,6 +336,34 @@ struct ShaderBlob {
         std::vector<uint8_t>().swap(cached_data);
     }
 };
+
+struct SubProgBinaryLayout {
+    bool valid = false;
+    bool has_shader_requirements = false;
+    uint8_t gpu_type_size = 1;  // 1 or 4
+    bool gpu_type_aligned = true;
+    bool elem_aligned = false;
+    bool param_indices_u32 = true;
+};
+
+struct StageProgram::LazyTable {
+    std::vector<uint8_t> raw_subprogs;
+    std::vector<uint8_t> raw_param_indices;
+    SubProgBinaryLayout layout;
+    bool big_endian = false;
+    bool has_d3d11 = false;
+    std::shared_ptr<const ShaderBlob> blob;
+    std::shared_ptr<const StageCommonParams> common;
+    gfx::Stage stage = gfx::Stage::Vertex;
+    std::string shader;
+    int pass = 0;
+
+    mutable std::mutex lock;
+    mutable std::deque<ProgramVariant> materialized;
+    mutable std::unordered_map<uint64_t, size_t> by_slot;
+};
+
+bool StageProgram::empty() const { return variants.empty() && (!lazy || !lazy->has_d3d11); }
 
 struct StageCommonParams {
     std::vector<CBLayout> cbs;
@@ -282,25 +395,12 @@ bool read_blob(V root, int platform_index, ShaderBlob& out) {
         ShaderBlob::CompressedSeg cs;
         cs.data.assign(reinterpret_cast<const uint8_t*>(compressed.data()) + off,
                        reinterpret_cast<const uint8_t*>(compressed.data()) + off + cl);
+        cs.compressed_len = uint32_t(cl);
         cs.decompressed_len = uint32_t(dl);
         out.compressed.push_back(std::move(cs));
     }
     if (out.compressed.empty()) return false;
-    // Decompress only segment 0 into a temporary buffer to read the entry table.
-    std::vector<uint8_t> seg0;
-    if (!out.decompress_segment(0, seg0)) return false;
-    Reader r{seg0.data(), seg0.size()};
-    int32_t count = r.i32();
-    if (count < 0 || size_t(count) > seg0.size() / 12) return false;
-    out.entries.reserve(size_t(count));
-    for (int32_t i = 0; i < count && r.ok; i++) {
-        ShaderBlob::Entry e;
-        e.offset = r.i32();
-        e.length = r.i32();
-        e.segment = r.i32();
-        out.entries.push_back(e);
-    }
-    return r.ok;
+    return out.ensure_entries();
 }
 
 // The parameter entry of a variant (Unity 2021.2+): constant buffers and bindings.
@@ -563,8 +663,63 @@ bool pass_warmed_up(const ShaderPass& p) {
 
 }  // namespace
 
-// Main-thread only (device program creation and ProgramVariant::materialized are main-thread only).
-void ensure_variant_ready(const ProgramVariant& cv) {
+bool shader_prewarm_postfx_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("RADICAL_SHADER_PREWARM_POSTFX");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+namespace {
+
+struct DiscoveredShaderState {
+    const serialize::AssetDatabase* db = nullptr;
+    bool scanned_global = false;
+    bool scene_has_postprocess_layer = false;
+    std::vector<serialize::ObjectRef> pending;
+    std::unordered_set<uint64_t> seen_refs;
+    std::unordered_set<const ShaderData*> warmed_extra;
+};
+
+DiscoveredShaderState& discovered_state() {
+    static DiscoveredShaderState s;
+    return s;
+}
+
+uint64_t ref_key(const serialize::ObjectRef& r) {
+    const uintptr_t f = reinterpret_cast<uintptr_t>(r.file);
+    return (uint64_t(f) * 11400714819323198485ull) ^ uint64_t(r.path_id);
+}
+
+void reset_discovered_if_db_changed() {
+    if (!assets::is_open()) return;
+    const serialize::AssetDatabase* cur = &assets::db();
+    auto& st = discovered_state();
+    if (st.db != cur) {
+        st.db = cur;
+        st.scanned_global = false;
+        st.scene_has_postprocess_layer = false;
+        st.pending.clear();
+        st.seen_refs.clear();
+        st.warmed_extra.clear();
+    }
+}
+
+#ifdef __vita__
+bool has_any_matrix_param(const ProgramVariant& pv) {
+    for (const CBLayout& cb : pv.cbs)
+        for (const CBParam& cp : cb.params)
+            if (cp.matrix) return true;
+    return false;
+}
+#endif
+
+// Forward declaration for warmup_scene_shaders().
+const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgram& p,
+                                          const std::vector<std::string>& keywords, bool only_if_precompiled);
+
+void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool only_if_precompiled) {
     if (cv.materialized) return;
     auto& pv = const_cast<ProgramVariant&>(cv);
     std::shared_ptr<const ProgramVariant::Deferred> def = pv.deferred;
@@ -574,6 +729,124 @@ void ensure_variant_ready(const ProgramVariant& cv) {
     }
     const bool keep_cache = g_warmup_keep_blob_cache;
     if (keep_cache && g_warmup_blobs) g_warmup_blobs->push_back(def->blob);
+#ifdef __vita__
+    if (shader_prewarm_postfx_enabled()) {
+        std::vector<uint8_t> param_scratch;
+        const uint8_t* pp = nullptr;
+        size_t pn = 0;
+        int param_seg = -1;
+        const std::vector<uint8_t>* param_buf = nullptr;
+        if (def->param_blob_index >= 0) {
+            if (def->blob->entry(size_t(def->param_blob_index), keep_cache, param_scratch, pp, pn, param_seg,
+                                 param_buf, /*partial=*/true)) {
+                if (keep_cache && g_warmup_peak_cache)
+                    *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
+                read_params(pp, pn, pv);
+            } else {
+                RWARN("shader", "%s pass %d: parameter blob entry %d out of range or failed to decompress",
+                      def->shader.c_str(), def->pass, def->param_blob_index);
+            }
+        }
+        if (def->common) merge_common_params(*def->common, pv);
+        ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names};
+        gfx::ProgramLayout layout = layout_of(pv);
+        const CgProgram* cg = find_cg_program(key);
+        if (only_if_precompiled) {
+            const bool precompiled =
+                cg && gfx::gxm::has_precompiled_entry(
+                          key.stage, key.stage == gfx::Stage::Vertex ? cg->vertex : cg->fragment,
+                          cg_defines(key, layout));
+            if (!precompiled) {
+                pv.cbs.clear();
+                pv.textures.clear();
+                pv.samplers.clear();
+                return;
+            }
+        }
+        const bool need_dxbc = force_dxbc || has_any_matrix_param(pv) || texture_pack::active();
+        bool ok = true;
+        const uint8_t* dxbc = nullptr;
+        uint32_t dxbc_size = 0;
+        std::vector<uint8_t> prog_scratch;
+        if (need_dxbc) {
+            ok = false;
+            const uint8_t* p = nullptr;
+            size_t n = 0;
+            int prog_seg = -1;
+            const std::vector<uint8_t>* prog_buf = nullptr;
+            const int blob_seg = def->blob->entry_segment(size_t(def->blob_index));
+            bool got_prog = false;
+            if (blob_seg >= 0 && blob_seg == param_seg && param_buf &&
+                def->blob->slice_from_segment(size_t(def->blob_index), *param_buf, p, n)) {
+                prog_seg = blob_seg;
+                prog_buf = param_buf;
+                got_prog = true;
+            } else {
+                got_prog = def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, p, n, prog_seg,
+                                            prog_buf, /*partial=*/true);
+                if (got_prog && keep_cache && g_warmup_peak_cache)
+                    *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
+            }
+            if (!got_prog) {
+                RWARN("shader", "%s pass %d: subprogram blob entry %d out of range or failed to decompress",
+                      def->shader.c_str(), def->pass, def->blob_index);
+            } else {
+                Reader r{p, n};
+                for (int k = 0; k < 6; k++) r.i32();
+                int32_t kws = r.i32();
+                for (int32_t k = 0; k < kws && r.ok; k++) r.str();
+                int32_t code_size = r.i32();
+                if (!r.ok || code_size <= 0 || r.pos + size_t(code_size) > n) {
+                    RWARN("shader", "%s pass %d: bad subprogram entry %d", def->shader.c_str(), def->pass,
+                          def->blob_index);
+                } else {
+                    const uint8_t* code = p + r.pos;
+                    for (int32_t k = 0; k + 4 <= code_size && k < 128; k++)
+                        if (std::memcmp(code + k, "DXBC", 4) == 0) {
+                            dxbc = code + k;
+                            break;
+                        }
+                    if (!dxbc || dxbc + 28 > code + code_size) {
+                        RWARN("shader", "%s pass %d: no DXBC in subprogram entry %d", def->shader.c_str(), def->pass,
+                              def->blob_index);
+                    } else {
+                        std::memcpy(&dxbc_size, dxbc + 24, 4);
+                        if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
+                        apply_matrix_packing(dxbc, dxbc_size, pv);
+                        sha256(dxbc, dxbc_size, pv.sha256);
+                        layout = layout_of(pv);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        if (ok) {
+            pv.cg = cg;
+            pv.has_cg = pv.cg != nullptr;
+            if (pv.cg) cg_program_digest(*pv.cg, key, layout, pv.cg_sha256);
+            if (gfx::Device* dev = render::device()) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
+            pv.key = std::move(key);
+            pv.layout = layout;
+            if (dxbc && def->stage == gfx::Stage::Vertex && pv.program) {
+                static const int32_t o2w = property_id("unity_ObjectToWorld");
+                int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
+                for (const CBLayout& cb : pv.cbs)
+                    for (const CBParam& cp : cb.params)
+                        if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 &&
+                            pos_reg >= 0 && cb.slot >= 0)
+                            pv.canonical_object_transform =
+                                canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
+            }
+            if (g_warmup_materialized) (*g_warmup_materialized)++;
+        }
+        pv.deferred.reset();
+        pv.materialized = true;
+        return;
+    }
+#else
+    (void)force_dxbc;
+    (void)only_if_precompiled;
+#endif
     std::vector<uint8_t> prog_scratch;
     const uint8_t* p = nullptr;
     size_t n = 0;
@@ -663,6 +936,130 @@ void ensure_variant_ready(const ProgramVariant& cv) {
     pv.materialized = true;
 }
 
+struct GraphicsSettingsShadersRaw {
+    std::vector<serialize::unity::PPtr> always_included;
+};
+const serialize::Field kPPtrElemFields[] = {
+    RADICAL_SER_FIELD(serialize::unity::PPtr, "m_FileID", I32, file_id),
+    RADICAL_SER_FIELD(serialize::unity::PPtr, "m_PathID", I64, path_id),
+};
+const serialize::FieldTable kPPtrElemTable = {"PPtr", kPPtrElemFields, 2};
+const serialize::ArrayOps kPPtrVecOps = {&kPPtrElemTable,
+                                         serialize::vec_resize<std::vector<serialize::unity::PPtr>>,
+                                         serialize::vec_at<std::vector<serialize::unity::PPtr>>};
+const serialize::Field kGraphicsSettingsShadersFields[] = {
+    RADICAL_SER_ARRAY_OPT(GraphicsSettingsShadersRaw, "m_AlwaysIncludedShaders", always_included, &kPPtrVecOps),
+};
+const serialize::FieldTable kGraphicsSettingsShadersTable = {"GraphicsSettings", kGraphicsSettingsShadersFields, 1};
+
+void scan_global_discovered_shaders() {
+    reset_discovered_if_db_changed();
+    auto& st = discovered_state();
+    if (st.scanned_global || !assets::is_open()) return;
+    st.scanned_global = true;
+    serialize::AssetDatabase& db = assets::db();
+    serialize::SerializedFile* ggm = db.file("globalgamemanagers");
+    if (!ggm) return;
+    if (const serialize::unity::ResourceManager* rm = db.resource_manager()) {
+        for (const serialize::unity::ResourceManager::Entry& e : rm->container) {
+            serialize::ObjectHandle h = db.resolve(ggm, e.object);
+            if (h && h.class_id() == int32_t(ClassID::Shader))
+                register_discovered_shader(serialize::ObjectRef::from(h));
+        }
+    }
+    for (const serialize::ObjectInfo& o : ggm->objects()) {
+        if (ggm->object_class_id(o) != 30) continue;  // GraphicsSettings
+        GraphicsSettingsShadersRaw gs;
+        if (db.load_into(serialize::ObjectHandle{ggm, &o}, kGraphicsSettingsShadersTable, &gs)) {
+            for (const serialize::unity::PPtr& p : gs.always_included) {
+                serialize::ObjectHandle h = db.resolve(ggm, p);
+                if (h && h.class_id() == int32_t(ClassID::Shader))
+                    register_discovered_shader(serialize::ObjectRef::from(h));
+            }
+        }
+        break;
+    }
+}
+
+void warm_extra_shader(const ShaderData& sd) {
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+#ifdef __vita__
+    std::vector<const CgProgram*> progs;
+    collect_cg_programs_for_shader(sd.name, progs);
+    if (progs.empty()) return;
+    auto warm_pair = [&](const ShaderPass& pass, const std::vector<std::string>& kws) {
+        const ProgramVariant* vs = select_variant_impl(sd, pass.vs, kws, /*only_if_precompiled=*/true);
+        const ProgramVariant* ps = select_variant_impl(sd, pass.ps, kws, /*only_if_precompiled=*/true);
+        if (!vs || !ps || !vs->program || !ps->program) return;
+        const CgProgram* pair_cg =
+            pick_cg_pair_program(vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
+        if (!pair_cg) return;
+        if (pair_cg != vs->cg &&
+            !gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, pair_cg->vertex, cg_defines(vs->key, vs->layout)))
+            return;
+        if (pair_cg != ps->cg &&
+            !gfx::gxm::has_precompiled_entry(gfx::Stage::Fragment, pair_cg->fragment, cg_defines(ps->key, ps->layout)))
+            return;
+        pair_programs(*vs, *ps);
+    };
+    for (const CgProgram* cg : progs) {
+        if (!cg || cg->pass < 0 || size_t(cg->pass) >= sub->passes.size()) continue;
+        const ShaderPass& pass = sub->passes[size_t(cg->pass)];
+        if (pass.type != 0) continue;
+        if (cg->allowed_keywords.empty()) {
+            warm_pair(pass, cg->keywords);
+        } else if (cg->allowed_keywords.size() <= 3) {
+            const size_t n = cg->allowed_keywords.size();
+            const size_t combos = size_t(1) << n;
+            for (size_t mask = 0; mask < combos; mask++) {
+                std::vector<std::string> kws = cg->keywords;
+                for (size_t bit = 0; bit < n; bit++)
+                    if (mask & (size_t(1) << bit)) {
+                        const std::string& kw = cg->allowed_keywords[bit];
+                        if (std::find(kws.begin(), kws.end(), kw) == kws.end()) kws.push_back(kw);
+                    }
+                warm_pair(pass, kws);
+            }
+        } else {
+            warm_pair(pass, cg->keywords);
+            for (const std::string& kw : cg->allowed_keywords) {
+                std::vector<std::string> kws = cg->keywords;
+                if (std::find(kws.begin(), kws.end(), kw) == kws.end()) kws.push_back(kw);
+                warm_pair(pass, kws);
+            }
+        }
+    }
+#else
+    static const std::vector<std::string> kEmpty;
+    for (const ShaderPass& pass : sub->passes) {
+        if (!pass_warmed_up(pass)) continue;
+        const ProgramVariant* vs = select_variant_impl(sd, pass.vs, kEmpty, false);
+        const ProgramVariant* ps = select_variant_impl(sd, pass.ps, kEmpty, false);
+        if (vs && ps) pair_programs(*vs, *ps);
+    }
+#endif
+}
+
+}  // namespace
+
+void register_discovered_shader(serialize::ObjectRef ref) {
+    if (!ref) return;
+    reset_discovered_if_db_changed();
+    auto& st = discovered_state();
+    if (st.seen_refs.insert(ref_key(ref)).second) st.pending.push_back(ref);
+}
+
+void note_scene_has_postprocess_layer() {
+    reset_discovered_if_db_changed();
+    discovered_state().scene_has_postprocess_layer = true;
+}
+
+// Main-thread only (device program creation and ProgramVariant::materialized are main-thread only).
+void ensure_variant_ready(const ProgramVariant& cv, bool force_dxbc) {
+    ensure_variant_ready_impl(cv, force_dxbc, /*only_if_precompiled=*/false);
+}
+
 void warmup_scene_shaders() {
     if (!render::device()) return;
     const double t0 = platform::now();
@@ -688,13 +1085,16 @@ void warmup_scene_shaders() {
     g_warmup_blobs = &touched;
     g_warmup_materialized = &materialized;
     g_warmup_peak_cache = &peak_cache;
+    auto release_touched = [&]() {
+        for (const auto& b : touched)
+            if (b) b->release_cache();
+        touched.clear();
+    };
     const ShaderData* prev_sd = nullptr;
     for (Material* m : grouped) {
         const ShaderData* sd = m->shader->data.get();
         if (sd != prev_sd) {
-            for (const auto& b : touched)
-                if (b) b->release_cache();
-            touched.clear();
+            release_touched();
             prev_sd = sd;
         }
         const SubShader* sub = sd->active();
@@ -706,15 +1106,58 @@ void warmup_scene_shaders() {
             if (vs && ps) pair_programs(*vs, *ps);
         }
     }
+    release_touched();
+
+    size_t extra_shaders = 0;
+    if (shader_prewarm_postfx_enabled() && assets::is_open()) {
+        scan_global_discovered_shaders();
+        auto& st = discovered_state();
+        std::vector<serialize::ObjectRef> batch;
+        batch.swap(st.pending);
+        serialize::AssetDatabase& db = assets::db();
+        for (const serialize::ObjectRef& ref : batch) {
+            if (!ref.file) continue;
+            serialize::ObjectHandle h = db.find(ref.file, ref.path_id);
+            if (!h || h.class_id() != int32_t(ClassID::Shader)) continue;
+#ifdef __vita__
+            if (!assets::is_loaded(h)) {
+                serialize::unity::Shader peek;
+                if (!db.load(h, peek) || peek.name.empty() || !has_cg_program_for_shader(peek.name)) continue;
+            }
+#endif
+            auto* sh = dynamic_cast<Shader*>(assets::load(h));
+            if (!sh || sh->is_destroyed() || !sh->data || !sh->data->active()) continue;
+            if (!st.warmed_extra.insert(sh->data.get()).second) continue;
+            warm_extra_shader(*sh->data);
+            release_touched();
+            extra_shaders++;
+        }
+        // Also warm any already-loaded Shader objects (e.g. referenced directly by a loaded ScriptableObject)
+        // that have not yet been warmed.
+        for (Object* o : objects_of_class_raw(ClassID::Shader)) {
+            auto* sh = static_cast<Shader*>(o);
+            if (!sh || sh->is_destroyed() || !sh->data || !sh->data->active()) continue;
+            if (!st.warmed_extra.insert(sh->data.get()).second) continue;
+            warm_extra_shader(*sh->data);
+            release_touched();
+            extra_shaders++;
+        }
+    }
+
     g_warmup_keep_blob_cache = false;
     g_warmup_blobs = nullptr;
     g_warmup_materialized = nullptr;
     g_warmup_peak_cache = nullptr;
-    for (const auto& b : touched)
-        if (b) b->release_cache();
-    if (materialized > 0)
-        RLOG("shader", "warmup: %zu material(s), materialized %zu variant(s) in %.1f ms (peak cache %.2f MiB)",
-             grouped.size(), materialized, (platform::now() - t0) * 1000.0, double(peak_cache) / (1024.0 * 1024.0));
+    release_touched();
+
+    if (shader_prewarm_postfx_enabled() && discovered_state().scene_has_postprocess_layer) {
+        prewarm_postfx_temporary_rt();
+    }
+
+    if (materialized > 0 || extra_shaders > 0)
+        RLOG("shader", "warmup: %zu material(s), %zu extra shader(s), materialized %zu variant(s) in %.1f ms (peak cache %.2f MiB)",
+             grouped.size(), extra_shaders, materialized, (platform::now() - t0) * 1000.0,
+             double(peak_cache) / (1024.0 * 1024.0));
 }
 
 void ShaderData::build_property_index() {
@@ -1166,24 +1609,397 @@ bool read_blob_segments(const BlobRangeSource& src, const ser::BlobRef& blob_ref
         ShaderBlob::CompressedSeg cs;
         cs.data.resize(size_t(cl));
         if (cl > 0 && !src.read(src.ctx, blob_ref.file_offset + off, cs.data.data(), size_t(cl))) return false;
+        cs.compressed_len = uint32_t(cl);
         cs.decompressed_len = uint32_t(dl);
         out.compressed.push_back(std::move(cs));
     }
     if (out.compressed.empty()) return false;
-    std::vector<uint8_t> seg0;
-    if (!out.decompress_segment(0, seg0)) return false;
-    Reader r{seg0.data(), seg0.size()};
-    int32_t count = r.i32();
-    if (count < 0 || size_t(count) > seg0.size() / 12) return false;
-    out.entries.reserve(size_t(count));
-    for (int32_t i = 0; i < count && r.ok; i++) {
-        ShaderBlob::Entry e;
-        e.offset = r.i32();
-        e.length = r.i32();
-        e.segment = r.i32();
-        out.entries.push_back(e);
+    return out.ensure_entries();
+}
+
+// Lazy blob initialization: records compressed segment metadata without copying compressedBlob when a
+// SerializedFile is available (reading only the needed segments on demand) and defers segment-0 entry
+// table decompression until a variant of this shader is actually materialized.
+bool init_blob_lazy(const BlobRangeSource& src, ser::SerializedFile* file, const ser::BlobRef& blob_ref,
+                    const std::vector<uint32_t>& offs, const std::vector<uint32_t>& clens,
+                    const std::vector<uint32_t>& dlens, ShaderBlob& out) {
+    const size_t segs = offs.size();
+    if (segs == 0 || clens.size() != segs || dlens.size() != segs || (!file && !src.read)) return false;
+    out.file = file;
+    out.compressed.reserve(segs);
+    for (size_t s = 0; s < segs; s++) {
+        const uint64_t off = offs[s];
+        const uint64_t cl = clens[s];
+        const uint64_t dl = dlens[s];
+        if (off > blob_ref.size || cl > blob_ref.size - off) return false;
+        ShaderBlob::CompressedSeg cs;
+        cs.file_offset = blob_ref.file_offset + off;
+        cs.compressed_len = uint32_t(cl);
+        cs.decompressed_len = uint32_t(dl);
+        if (!file) {
+            cs.data.resize(size_t(cl));
+            if (cl > 0 && !src.read(src.ctx, cs.file_offset, cs.data.data(), size_t(cl))) return false;
+        }
+        out.compressed.push_back(std::move(cs));
     }
-    return r.ok;
+    return !out.compressed.empty();
+}
+
+// Lazy FieldTable for Vita (and unit tests): captures m_PlayerSubPrograms and m_ParameterBlobIndices as
+// RawSpans without allocating thousands of SubProgRaw / vector<uint16_t> descriptors at load_shader() time.
+struct StageLazyRaw {
+    ser::BlobRef player_subprograms;
+    ser::BlobRef param_blob_indices;
+    CommonParamsRaw common;
+};
+const ser::Field kStageLazyFields[] = {
+    RADICAL_SER_FIELD_OPT(StageLazyRaw, "m_PlayerSubPrograms", RawSpan, player_subprograms),
+    RADICAL_SER_FIELD_OPT(StageLazyRaw, "m_ParameterBlobIndices", RawSpan, param_blob_indices),
+    RADICAL_SER_STRUCT_OPT(StageLazyRaw, "m_CommonParameters", common, &kCommonParamsTable),
+};
+const ser::FieldTable kStageLazyTable = {"SerializedProgramLazy", kStageLazyFields, 3};
+
+struct PassLazyRaw {
+    std::vector<NameIdxRaw> name_indices;
+    int32_t type = 0;
+    PassStateRaw state;
+    StageLazyRaw prog_vertex, prog_fragment;
+    std::string use_name, texture_name;
+};
+const ser::Field kPassLazyFields[] = {
+    RADICAL_SER_ARRAY_OPT(PassLazyRaw, "m_NameIndices", name_indices, &kNameIdxVecOps),
+    RADICAL_SER_FIELD_OPT(PassLazyRaw, "m_Type", I32, type),
+    RADICAL_SER_STRUCT_OPT(PassLazyRaw, "m_State", state, &kPassStateTable),
+    RADICAL_SER_STRUCT_OPT(PassLazyRaw, "progVertex", prog_vertex, &kStageLazyTable),
+    RADICAL_SER_STRUCT_OPT(PassLazyRaw, "progFragment", prog_fragment, &kStageLazyTable),
+    RADICAL_SER_FIELD_OPT(PassLazyRaw, "m_UseName", String, use_name),
+    RADICAL_SER_FIELD_OPT(PassLazyRaw, "m_TextureName", String, texture_name),
+};
+const ser::FieldTable kPassLazyTable = {"SerializedPassLazy", kPassLazyFields,
+                                        sizeof kPassLazyFields / sizeof kPassLazyFields[0]};
+const ser::ArrayOps kPassLazyVecOps = {&kPassLazyTable, ser::vec_resize<std::vector<PassLazyRaw>>,
+                                       ser::vec_at<std::vector<PassLazyRaw>>};
+
+struct SubShaderLazyRaw {
+    std::vector<PassLazyRaw> passes;
+    std::vector<TagPairRaw> tags;
+    int32_t lod = 0;
+};
+const ser::Field kSubShaderLazyFields[] = {
+    RADICAL_SER_ARRAY_OPT(SubShaderLazyRaw, "m_Passes", passes, &kPassLazyVecOps),
+    RADICAL_SER_ARRAY_OPT(SubShaderLazyRaw, "m_Tags.tags", tags, &kTagPairVecOps),
+    RADICAL_SER_FIELD_OPT(SubShaderLazyRaw, "m_LOD", I32, lod),
+};
+const ser::FieldTable kSubShaderLazyTable = {"SerializedSubShaderLazy", kSubShaderLazyFields, 3};
+const ser::ArrayOps kSubShaderLazyVecOps = {&kSubShaderLazyTable, ser::vec_resize<std::vector<SubShaderLazyRaw>>,
+                                            ser::vec_at<std::vector<SubShaderLazyRaw>>};
+
+struct ShaderLazyRaw {
+    std::string name, fallback;
+    std::vector<PropRaw> props;
+    std::vector<SubShaderLazyRaw> subshaders;
+    std::vector<std::string> keyword_names;
+    std::vector<uint8_t> keyword_flags;
+    std::vector<uint32_t> platforms;
+    std::vector<std::vector<uint32_t>> offsets;
+    std::vector<std::vector<uint32_t>> compressed_lengths;
+    std::vector<std::vector<uint32_t>> decompressed_lengths;
+    ser::BlobRef compressed_blob;
+};
+const ser::Field kShaderLazyFields[] = {
+    RADICAL_SER_FIELD_OPT(ShaderLazyRaw, "m_ParsedForm.m_Name", String, name),
+    RADICAL_SER_FIELD_OPT(ShaderLazyRaw, "m_ParsedForm.m_FallbackName", String, fallback),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "m_ParsedForm.m_PropInfo.m_Props", props, &kPropVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "m_ParsedForm.m_SubShaders", subshaders, &kSubShaderLazyVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "m_ParsedForm.m_KeywordNames", keyword_names, &kStringVecOps),
+    RADICAL_SER_FIELD_OPT(ShaderLazyRaw, "m_ParsedForm.m_KeywordFlags", Bytes, keyword_flags),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "platforms", platforms, &kU32VecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "offsets", offsets, &kU32VecVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "compressedLengths", compressed_lengths, &kU32VecVecOps),
+    RADICAL_SER_ARRAY_OPT(ShaderLazyRaw, "decompressedLengths", decompressed_lengths, &kU32VecVecOps),
+    RADICAL_SER_FIELD_OPT(ShaderLazyRaw, "compressedBlob", BlobRef, compressed_blob),
+};
+const ser::FieldTable kShaderLazyTable = {"ShaderLazy", kShaderLazyFields,
+                                          sizeof kShaderLazyFields / sizeof kShaderLazyFields[0]};
+
+SubProgBinaryLayout detect_subprog_layout(const TypeTree& tree, uint32_t stage_node) {
+    SubProgBinaryLayout out;
+    const uint32_t psp = tree.find_child(stage_node, "m_PlayerSubPrograms");
+    if (!is_nested_vector_node(tree, psp)) return out;
+    const uint32_t tier_vec = tree.vector_element(psp);
+    const uint32_t sp_elem = tree.vector_element(tier_vec);
+    if (sp_elem == ser::kNoNode || tree.nodes[sp_elem].prim != ser::Prim::None || tree.nodes[sp_elem].is_vector)
+        return out;
+    out.elem_aligned = tree.nodes[sp_elem].aligned();
+
+    std::vector<uint32_t> kids;
+    for (uint32_t c = tree.first_child(sp_elem); c != ser::kNoNode; c = tree.next_sibling(sp_elem, c))
+        kids.push_back(c);
+    if (kids.size() != 3 && kids.size() != 4) return out;
+    size_t idx = 0;
+    {
+        const uint32_t c = kids[idx++];
+        const ser::TypeNode& n = tree.nodes[c];
+        if (std::strcmp(tree.name(c), "m_BlobIndex") != 0 ||
+            (n.prim != ser::Prim::UInt32 && n.prim != ser::Prim::SInt32))
+            return out;
+    }
+    {
+        const uint32_t c = kids[idx++];
+        const ser::TypeNode& n = tree.nodes[c];
+        if (std::strcmp(tree.name(c), "m_KeywordIndices") != 0 || !n.is_vector) return out;
+        const uint32_t ke = tree.vector_element(c);
+        if (ke == ser::kNoNode ||
+            (tree.nodes[ke].prim != ser::Prim::UInt16 && tree.nodes[ke].prim != ser::Prim::SInt16))
+            return out;
+        if (!n.aligned() && !tree.vector_aligned(c)) return out;
+    }
+    if (kids.size() == 4) {
+        const uint32_t c = kids[idx++];
+        const ser::TypeNode& n = tree.nodes[c];
+        if (std::strcmp(tree.name(c), "m_ShaderRequirements") != 0 ||
+            (n.prim != ser::Prim::SInt64 && n.prim != ser::Prim::UInt64))
+            return out;
+        out.has_shader_requirements = true;
+    }
+    {
+        const uint32_t c = kids[idx++];
+        const ser::TypeNode& n = tree.nodes[c];
+        if (std::strcmp(tree.name(c), "m_GpuProgramType") != 0) return out;
+        if (n.prim == ser::Prim::SInt8 || n.prim == ser::Prim::UInt8) {
+            out.gpu_type_size = 1;
+        } else if (n.prim == ser::Prim::SInt32 || n.prim == ser::Prim::UInt32) {
+            out.gpu_type_size = 4;
+        } else {
+            return out;
+        }
+        out.gpu_type_aligned = n.aligned();
+    }
+    const uint32_t pbi = tree.find_child(stage_node, "m_ParameterBlobIndices");
+    if (pbi != ser::kNoNode) {
+        if (!is_nested_vector_node(tree, pbi)) return out;
+        const uint32_t ptier = tree.vector_element(pbi);
+        const uint32_t pe = tree.vector_element(ptier);
+        if (pe == ser::kNoNode ||
+            (tree.nodes[pe].prim != ser::Prim::UInt32 && tree.nodes[pe].prim != ser::Prim::SInt32))
+            return out;
+    }
+    out.valid = true;
+    return out;
+}
+
+bool detect_shader_lazy_layouts(const TypeTree& tree, SubProgBinaryLayout& vs_out, SubProgBinaryLayout& ps_out) {
+    vs_out = SubProgBinaryLayout{};
+    ps_out = SubProgBinaryLayout{};
+    if (!can_use_shader_field_table(tree)) return false;
+    const uint32_t pf = tree.find_child(0, "m_ParsedForm");
+    const uint32_t subs = tree.find_child(pf, "m_SubShaders");
+    const uint32_t sub_elem = tree.vector_element(subs);
+    const uint32_t passes = tree.find_child(sub_elem, "m_Passes");
+    const uint32_t pass_elem = tree.vector_element(passes);
+    const uint32_t pv = tree.find_child(pass_elem, "progVertex");
+    const uint32_t pp = tree.find_child(pass_elem, "progFragment");
+    if (pv != ser::kNoNode) {
+        vs_out = detect_subprog_layout(tree, pv);
+        if (!vs_out.valid) return false;
+    }
+    if (pp != ser::kNoNode) {
+        ps_out = detect_subprog_layout(tree, pp);
+        if (!ps_out.valid) return false;
+    }
+    return true;
+}
+
+// Walks raw m_PlayerSubPrograms bytes and stops on the first matching D3D11 entry.
+bool lazy_raw_has_d3d11(const std::vector<uint8_t>& raw, const SubProgBinaryLayout& lay, bool big_endian,
+                        gfx::Stage stage) {
+    if (raw.empty() || !lay.valid) return false;
+    ser::ByteReader r(raw.data(), raw.size(), big_endian);
+    const int32_t tiers = r.i32();
+    if (!r.ok() || tiers < 0) return false;
+    for (int32_t t = 0; t < tiers; t++) {
+        const int32_t count = r.i32();
+        if (!r.ok() || count < 0) return false;
+        for (int32_t i = 0; i < count; i++) {
+            (void)r.u32();  // m_BlobIndex
+            const int32_t kws = r.i32();
+            if (!r.ok() || kws < 0) return false;
+            r.skip(size_t(kws) * 2);
+            r.align(4);
+            if (lay.has_shader_requirements) r.skip(8);
+            const int gpu_type = (lay.gpu_type_size == 1) ? int(r.i8()) : int(r.i32());
+            if (!r.ok()) return false;
+            if (lay.gpu_type_aligned || lay.elem_aligned) r.align(4);
+            if (is_d3d11_type(gpu_type, stage)) return true;
+        }
+        r.align(4);
+    }
+    return false;
+}
+
+int32_t lazy_lookup_param_blob_index(const std::vector<uint8_t>& raw, bool big_endian, uint32_t tier, uint32_t index) {
+    if (raw.empty()) return -1;
+    ser::ByteReader r(raw.data(), raw.size(), big_endian);
+    const int32_t tiers = r.i32();
+    if (!r.ok() || tiers < 0 || tier >= uint32_t(tiers)) return -1;
+    for (uint32_t t = 0; t <= tier; t++) {
+        const int32_t count = r.i32();
+        if (!r.ok() || count < 0) return -1;
+        if (t < tier) {
+            r.skip(size_t(count) * 4);
+            r.align(4);
+        } else {
+            if (index >= uint32_t(count)) return -1;
+            r.skip(size_t(index) * 4);
+            const int32_t val = r.i32();
+            return r.ok() ? val : -1;
+        }
+    }
+    return -1;
+}
+
+std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& common,
+                                                    const std::unordered_map<int32_t, std::string>& names);
+
+void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, bool big_endian, gfx::Stage stage,
+                     const BlobRangeSource& src, const std::shared_ptr<const ShaderBlob>& blob,
+                     const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
+                     StageProgram& out) {
+    if (!lay.valid || prog.player_subprograms.size == 0 || !src.read) return;
+    auto tbl = std::make_shared<StageProgram::LazyTable>();
+    tbl->raw_subprogs.resize(prog.player_subprograms.size);
+    if (!src.read(src.ctx, prog.player_subprograms.file_offset, tbl->raw_subprogs.data(), tbl->raw_subprogs.size()))
+        return;
+    if (prog.param_blob_indices.size > 0) {
+        tbl->raw_param_indices.resize(prog.param_blob_indices.size);
+        if (!src.read(src.ctx, prog.param_blob_indices.file_offset, tbl->raw_param_indices.data(),
+                      tbl->raw_param_indices.size())) {
+            tbl->raw_param_indices.clear();
+        }
+    }
+    tbl->layout = lay;
+    tbl->big_endian = big_endian;
+    tbl->has_d3d11 = lazy_raw_has_d3d11(tbl->raw_subprogs, lay, big_endian, stage);
+    if (!tbl->has_d3d11) return;
+    tbl->blob = blob;
+    tbl->common = parse_common_raw(prog.common, names);
+    tbl->stage = stage;
+    tbl->shader = shader;
+    tbl->pass = pass;
+    out.lazy = std::move(tbl);
+}
+
+std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& src, ser::SerializedFile* file,
+                                                       bool big_endian, const SubProgBinaryLayout& vs_lay,
+                                                       const SubProgBinaryLayout& ps_lay, ShaderLazyRaw& raw) {
+    auto data = std::make_shared<ShaderData>();
+    data->name = std::move(raw.name);
+    data->fallback = std::move(raw.fallback);
+    data->properties.reserve(raw.props.size());
+    for (PropRaw& p : raw.props) {
+        ShaderProperty sp;
+        sp.name = std::move(p.name);
+        sp.prop = property_id(sp.name);
+        sp.type = p.type;
+        sp.flags = p.flags;
+        sp.def[0] = p.def0;
+        sp.def[1] = p.def1;
+        sp.def[2] = p.def2;
+        sp.def[3] = p.def3;
+        sp.default_texture = std::move(p.def_tex_name);
+        sp.tex_dim = p.def_tex_dim;
+        data->properties.push_back(std::move(sp));
+    }
+    data->build_property_index();
+    data->keyword_names = std::move(raw.keyword_names);
+    data->keyword_flags = std::move(raw.keyword_flags);
+
+    int platform_index = -1;
+    for (size_t i = 0; i < raw.platforms.size(); i++)
+        if (raw.platforms[i] == 4) platform_index = int(i);  // ShaderCompilerPlatform D3D11
+    auto blob = std::make_shared<ShaderBlob>();
+    if (platform_index < 0) {
+        RWARN("shader", "%s: no D3D11 programs", data->name.c_str());
+    } else if (size_t(platform_index) >= raw.offsets.size() ||
+               size_t(platform_index) >= raw.compressed_lengths.size() ||
+               size_t(platform_index) >= raw.decompressed_lengths.size() ||
+               !init_blob_lazy(src, file, raw.compressed_blob, raw.offsets[size_t(platform_index)],
+                               raw.compressed_lengths[size_t(platform_index)],
+                               raw.decompressed_lengths[size_t(platform_index)], *blob)) {
+        RWARN("shader", "%s: D3D11 blob metadata invalid", data->name.c_str());
+        platform_index = -1;
+    }
+
+    auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
+    auto so_active = [&](const StencilOpState& so) {
+        return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
+    };
+
+    data->subshaders.reserve(raw.subshaders.size());
+    for (SubShaderLazyRaw& ss : raw.subshaders) {
+        SubShader sub;
+        sub.tags = tags_from_raw(ss.tags);
+        sub.lod = ss.lod;
+        sub.passes.reserve(ss.passes.size());
+        for (size_t pi = 0; pi < ss.passes.size(); pi++) {
+            PassLazyRaw& p = ss.passes[pi];
+            ShaderPass pass;
+            pass.type = p.type;
+            pass.use_name = std::move(p.use_name);
+            if (pass.type == 2) pass.grab_name = std::move(p.texture_name);
+            pass.name = std::move(p.state.name);
+            pass.tags = tags_from_raw(p.state.tags);
+            pass.state.src = state_value_raw(p.state.src);
+            pass.state.dst = state_value_raw(p.state.dst);
+            pass.state.src_alpha = state_value_raw(p.state.src_alpha);
+            pass.state.dst_alpha = state_value_raw(p.state.dst_alpha);
+            pass.state.op = state_value_raw(p.state.op);
+            pass.state.op_alpha = state_value_raw(p.state.op_alpha);
+            pass.state.col_mask = state_value_raw(p.state.col_mask);
+            pass.state.ztest = state_value_raw(p.state.ztest);
+            pass.state.zwrite = state_value_raw(p.state.zwrite);
+            pass.state.cull = state_value_raw(p.state.cull);
+            pass.state.zclip = state_value_raw(p.state.zclip);
+            pass.state.offset_factor = state_value_raw(p.state.offset_factor);
+            pass.state.offset_units = state_value_raw(p.state.offset_units);
+            pass.state.stencil_op = stencil_op_raw(p.state.stencil_op);
+            pass.state.stencil_op_front = stencil_op_raw(p.state.stencil_op_front);
+            pass.state.stencil_op_back = stencil_op_raw(p.state.stencil_op_back);
+            pass.state.stencil_ref = state_value_raw(p.state.stencil_ref);
+            pass.state.stencil_read_mask = state_value_raw(p.state.stencil_read_mask);
+            pass.state.stencil_write_mask = state_value_raw(p.state.stencil_write_mask);
+            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
+                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
+            if (platform_index >= 0 && pass.type == 0) {
+                std::unordered_map<int32_t, std::string> names;
+                names.reserve(p.name_indices.size());
+                for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
+                init_stage_lazy(p.prog_vertex, vs_lay, big_endian, gfx::Stage::Vertex, src, blob, names, data->name,
+                                int(pi), pass.vs);
+                init_stage_lazy(p.prog_fragment, ps_lay, big_endian, gfx::Stage::Fragment, src, blob, names, data->name,
+                                int(pi), pass.ps);
+            }
+            sub.passes.push_back(std::move(pass));
+        }
+        data->subshaders.push_back(std::move(sub));
+    }
+    if (const SubShader* a = data->active()) {
+        const std::string* q = find_tag(a->tags, "Queue");
+        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
+        if (q) data->render_queue = parse_queue(*q);
+        data->ok = true;
+    }
+    size_t passes = 0, raw_bytes = 0;
+    for (const SubShader& s : data->subshaders)
+        for (const ShaderPass& p : s.passes) {
+            passes++;
+            if (p.vs.lazy) raw_bytes += p.vs.lazy->raw_subprogs.size() + p.vs.lazy->raw_param_indices.size();
+            if (p.ps.lazy) raw_bytes += p.ps.lazy->raw_subprogs.size() + p.ps.lazy->raw_param_indices.size();
+        }
+    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), lazy descriptors (%.1f KiB), queue %d%s",
+         data->name.c_str(), data->subshaders.size(), passes, double(raw_bytes) / 1024.0, data->render_queue,
+         data->ok ? "" : " (nothing drawable)");
+    return data;
 }
 
 std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& common,
@@ -1402,6 +2218,39 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_sr
 
 bool shader_uses_field_table(const serialize::TypeTree& tree) { return can_use_shader_field_table(tree); }
 
+bool shader_uses_lazy_descriptors(const serialize::TypeTree& tree) {
+    SubProgBinaryLayout vs, ps;
+    return detect_shader_lazy_layouts(tree, vs, ps);
+}
+
+std::shared_ptr<ShaderData> load_shader_bytes_lazy(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
+                                                   bool big_endian) {
+    if (!data && size > 0) return std::make_shared<ShaderData>();
+    SubProgBinaryLayout vs_lay, ps_lay;
+    if (detect_shader_lazy_layouts(tree, vs_lay, ps_lay)) {
+        if (auto prog = ser::Program::compile(tree, kShaderLazyTable, nullptr)) {
+            ser::ByteReader r(data, size, big_endian);
+            ShaderLazyRaw raw;
+            if (prog->run(r, &raw, 0)) {
+                struct MemCtx {
+                    const uint8_t* data;
+                    size_t size;
+                } ctx{data, size};
+                BlobRangeSource src{
+                    [](void* p, uint64_t off, void* dst, size_t len) {
+                        auto* c = static_cast<MemCtx*>(p);
+                        if (off > c->size || len > c->size - off) return false;
+                        if (len) std::memcpy(dst, c->data + off, len);
+                        return true;
+                    },
+                    &ctx};
+                return build_shader_from_raw_lazy(src, nullptr, big_endian, vs_lay, ps_lay, raw);
+            }
+        }
+    }
+    return load_shader_bytes(tree, data, size, big_endian);
+}
+
 std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, const uint8_t* data, size_t size,
                                               bool big_endian) {
     if (!data && size > 0) return std::make_shared<ShaderData>();
@@ -1435,6 +2284,24 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
     if (!h) return std::make_shared<ShaderData>();
     const TypeTree* tree = h.file->layout(*h.info).tree;
+#ifdef __vita__
+    if (shader_prewarm_postfx_enabled() && tree) {
+        SubProgBinaryLayout vs_lay, ps_lay;
+        if (detect_shader_lazy_layouts(*tree, vs_lay, ps_lay)) {
+            ShaderLazyRaw raw;
+            if (db.load_into(h, kShaderLazyTable, &raw)) {
+                BlobRangeSource src{
+                    [](void* p, uint64_t off, void* dst, size_t len) {
+                        return static_cast<const serialize::SerializedFile*>(p)->read_range(off, dst, len);
+                    },
+                    h.file};
+                return build_shader_from_raw_lazy(src, h.file, h.file->big_endian(), vs_lay, ps_lay, raw);
+            }
+            RWARN("shader", "%s path id %lld: lazy FieldTable load failed; falling back to standard loader",
+                  h.file->name().c_str(), (long long)h.info->path_id);
+        }
+    }
+#endif
     if (tree && can_use_shader_field_table(*tree)) {
         ShaderRaw raw;
         if (db.load_into(h, kShaderTable, &raw)) {
@@ -1660,16 +2527,240 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
     return out;
 }
 
-// The variant for the enabled keywords (the material's and the global ones), as Unity picks it: the one with the most
-// enabled keywords, then the fewest keywords that aren't enabled. A variant often has a keyword nothing enables: the
-// first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which stands for "none of the set" and which no
-// material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
-// among the shader's keywords (a set's first, its default), then the first in the data.
-const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
-    if (p.variants.empty()) return nullptr;
+void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {
+    if (!cp.lazy || !cp.variants.empty()) return;
+    auto& p = const_cast<StageProgram&>(cp);
+    const StageProgram::LazyTable& tbl = *p.lazy;
+    if (!tbl.blob || !tbl.blob->ensure_entries()) {
+        p.lazy.reset();
+        return;
+    }
+    ser::ByteReader r(tbl.raw_subprogs.data(), tbl.raw_subprogs.size(), tbl.big_endian);
+    const int32_t tiers = r.i32();
+    if (!r.ok() || tiers < 0) {
+        p.lazy.reset();
+        return;
+    }
+    std::set<std::vector<uint16_t>> seen_keywords;
+    for (int32_t t = 0; t < tiers; t++) {
+        const int32_t count = r.i32();
+        if (!r.ok() || count < 0) break;
+        for (int32_t i = 0; i < count; i++) {
+            const int32_t blob_idx = int32_t(r.u32());
+            const int32_t kws = r.i32();
+            if (!r.ok() || kws < 0) break;
+            std::vector<uint16_t> kw;
+            kw.reserve(size_t(kws));
+            for (int32_t k = 0; k < kws; k++) kw.push_back(r.u16());
+            r.align(4);
+            if (tbl.layout.has_shader_requirements) r.skip(8);
+            const int gpu_type = (tbl.layout.gpu_type_size == 1) ? int(r.i8()) : int(r.i32());
+            if (!r.ok()) break;
+            if (tbl.layout.gpu_type_aligned || tbl.layout.elem_aligned) r.align(4);
+            if (!is_d3d11_type(gpu_type, tbl.stage)) continue;
+            std::sort(kw.begin(), kw.end());
+            if (!seen_keywords.insert(kw).second) continue;
+            if (blob_idx < 0 || size_t(blob_idx) >= tbl.blob->entries.size()) continue;
+            ProgramVariant pv;
+            pv.gpu_program_type = gpu_type;
+            pv.keywords = std::move(kw);
+            auto def = std::make_shared<ProgramVariant::Deferred>();
+            def->blob = tbl.blob;
+            def->common = tbl.common;
+            def->blob_index = blob_idx;
+            def->param_blob_index =
+                lazy_lookup_param_blob_index(tbl.raw_param_indices, tbl.big_endian, uint32_t(t), uint32_t(i));
+            def->stage = tbl.stage;
+            def->shader = tbl.shader;
+            def->pass = tbl.pass;
+            def->keyword_names.reserve(pv.keywords.size());
+            for (uint16_t k : pv.keywords)
+                if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);
+            pv.deferred = std::move(def);
+            pv.materialized = false;
+            p.variants.push_back(std::move(pv));
+        }
+        r.align(4);
+    }
+    if (p.cache) {
+        std::lock_guard<std::mutex> hold(p.cache->lock);
+        p.cache->chosen.clear();
+        p.cache->empty_choice.store(-2, std::memory_order_relaxed);
+        p.cache->empty_gen.store(~uint64_t(0), std::memory_order_release);
+    }
+    p.lazy.reset();
+}
+
+namespace {
+
+const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgram& p,
+                                          const std::vector<std::string>& keywords, bool only_if_precompiled) {
+    const StageProgram::LazyTable& tbl = *p.lazy;
+    if (!tbl.has_d3d11) return nullptr;
+    VariantCache* cache = p.cache.get();
+    const uint64_t generation = global_keywords_generation();
+    auto fetch_at = [&](int idx) -> const ProgramVariant* {
+        if (idx < 0) return nullptr;
+        const ProgramVariant* chosen = nullptr;
+        {
+            std::lock_guard<std::mutex> hold(tbl.lock);
+            if (size_t(idx) < tbl.materialized.size()) chosen = &tbl.materialized[size_t(idx)];
+        }
+        if (!chosen) return nullptr;
+        ensure_variant_ready_impl(*chosen, false, only_if_precompiled);
+        return chosen->materialized ? chosen : nullptr;
+    };
+    if (keywords.empty() && cache && cache->empty_gen.load(std::memory_order_acquire) == generation) {
+        const int idx = cache->empty_choice.load(std::memory_order_relaxed);
+        if (idx >= -1) return fetch_at(idx);
+    }
+    thread_local std::string key;
+    key.clear();
+    for (const std::string& k : keywords) {
+        key += k;
+        key += '\n';
+    }
+    if (cache) {
+        std::lock_guard<std::mutex> hold(cache->lock);
+        if (cache->generation != generation) {
+            cache->chosen.clear();
+            cache->generation = generation;
+            cache->empty_choice.store(-2, std::memory_order_relaxed);
+            cache->empty_gen.store(~uint64_t(0), std::memory_order_release);
+        }
+        auto it = cache->chosen.find(key);
+        if (it != cache->chosen.end()) {
+            const int chosen_idx = it->second;
+            if (keywords.empty()) {
+                cache->empty_choice.store(chosen_idx, std::memory_order_relaxed);
+                cache->empty_gen.store(generation, std::memory_order_release);
+            }
+            return fetch_at(chosen_idx);
+        }
+    }
+    const std::vector<std::string>& globals = global_keywords();
+    thread_local std::vector<uint8_t> enabled;
+    enabled.assign(s.keyword_names.size(), 0);
+    for (size_t k = 0; k < s.keyword_names.size(); k++) {
+        const std::string& name = s.keyword_names[k];
+        const bool local = k < s.keyword_flags.size() && (s.keyword_flags[k] & 1);
+        enabled[k] = std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
+                     (!local && std::find(globals.begin(), globals.end(), name) != globals.end());
+    }
+    bool found = false;
+    size_t best_on = 0, best_off = 0, best_rank = 0;
+    uint32_t best_tier = 0, best_index = 0;
+    int32_t best_blob_idx = -1;
+    int best_gpu_type = 0;
+    size_t best_kw_pos = 0;
+    int32_t best_kw_count = 0;
+
+    ser::ByteReader r(tbl.raw_subprogs.data(), tbl.raw_subprogs.size(), tbl.big_endian);
+    const int32_t tiers = r.i32();
+    if (r.ok() && tiers > 0) {
+        for (int32_t t = 0; t < tiers; t++) {
+            const int32_t count = r.i32();
+            if (!r.ok() || count < 0) break;
+            for (int32_t i = 0; i < count; i++) {
+                const int32_t blob_idx = int32_t(r.u32());
+                const int32_t kws = r.i32();
+                if (!r.ok() || kws < 0) break;
+                const size_t kw_pos = r.pos();
+                size_t on = 0, off = 0, rank = 0;
+                for (int32_t k = 0; k < kws; k++) {
+                    const uint16_t ki = r.u16();
+                    if (ki < enabled.size() && enabled[ki]) {
+                        on++;
+                    } else {
+                        off++;
+                        rank += ki;
+                    }
+                }
+                r.align(4);
+                if (tbl.layout.has_shader_requirements) r.skip(8);
+                const int gpu_type = (tbl.layout.gpu_type_size == 1) ? int(r.i8()) : int(r.i32());
+                if (!r.ok()) break;
+                if (tbl.layout.gpu_type_aligned || tbl.layout.elem_aligned) r.align(4);
+                if (!is_d3d11_type(gpu_type, tbl.stage)) continue;
+                if (!found || on > best_on ||
+                    (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
+                    found = true;
+                    best_on = on;
+                    best_off = off;
+                    best_rank = rank;
+                    best_tier = uint32_t(t);
+                    best_index = uint32_t(i);
+                    best_blob_idx = blob_idx;
+                    best_gpu_type = gpu_type;
+                    best_kw_pos = kw_pos;
+                    best_kw_count = kws;
+                }
+            }
+            r.align(4);
+        }
+    }
+
+    int chosen_idx = -1;
+    const ProgramVariant* chosen = nullptr;
+    if (found && tbl.blob) {
+        const uint64_t slot_key = (uint64_t(best_tier) << 32) | uint64_t(best_index);
+        std::lock_guard<std::mutex> hold(tbl.lock);
+        auto it = tbl.by_slot.find(slot_key);
+        if (it != tbl.by_slot.end()) {
+            chosen_idx = int(it->second);
+            chosen = &tbl.materialized[it->second];
+        } else {
+            ProgramVariant pv;
+            pv.gpu_program_type = best_gpu_type;
+            pv.keywords.reserve(size_t(best_kw_count));
+            ser::ByteReader kr(tbl.raw_subprogs.data() + best_kw_pos, size_t(best_kw_count) * 2, tbl.big_endian);
+            for (int32_t k = 0; k < best_kw_count; k++) pv.keywords.push_back(kr.u16());
+            std::sort(pv.keywords.begin(), pv.keywords.end());
+            auto def = std::make_shared<ProgramVariant::Deferred>();
+            def->blob = tbl.blob;
+            def->common = tbl.common;
+            def->blob_index = best_blob_idx;
+            def->param_blob_index =
+                lazy_lookup_param_blob_index(tbl.raw_param_indices, tbl.big_endian, best_tier, best_index);
+            def->stage = tbl.stage;
+            def->shader = tbl.shader;
+            def->pass = tbl.pass;
+            def->keyword_names.reserve(pv.keywords.size());
+            for (uint16_t k : pv.keywords)
+                if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);
+            pv.deferred = std::move(def);
+            pv.materialized = false;
+            const size_t new_idx = tbl.materialized.size();
+            tbl.materialized.push_back(std::move(pv));
+            tbl.by_slot.emplace(slot_key, new_idx);
+            chosen_idx = int(new_idx);
+            chosen = &tbl.materialized[new_idx];
+        }
+    }
+    if (cache) {
+        std::lock_guard<std::mutex> hold(cache->lock);
+        if (cache->generation == generation) {
+            cache->chosen[key] = chosen_idx;
+            if (keywords.empty()) {
+                cache->empty_choice.store(chosen_idx, std::memory_order_relaxed);
+                cache->empty_gen.store(generation, std::memory_order_release);
+            }
+        }
+    }
+    if (!chosen) return nullptr;
+    ensure_variant_ready_impl(*chosen, false, only_if_precompiled);
+    return chosen->materialized ? chosen : nullptr;
+}
+
+const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgram& p,
+                                          const std::vector<std::string>& keywords, bool only_if_precompiled) {
+    if (p.variants.empty()) {
+        if (p.lazy) return select_lazy_variant(s, p, keywords, only_if_precompiled);
+        return nullptr;
+    }
     if (p.variants.size() == 1) {
-        ensure_variant_ready(p.variants[0]);
-        return &p.variants[0];
+        ensure_variant_ready_impl(p.variants[0], false, only_if_precompiled);
+        return p.variants[0].materialized ? &p.variants[0] : nullptr;
     }
     // The cache: one choice per set of material keywords, cleared when the global keywords change.
     VariantCache* cache = p.cache.get();
@@ -1679,8 +2770,8 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
         if (idx >= -1) {
             if (idx < 0) return nullptr;
             const ProgramVariant& chosen = p.variants[size_t(idx)];
-            ensure_variant_ready(chosen);
-            return &chosen;
+            ensure_variant_ready_impl(chosen, false, only_if_precompiled);
+            return chosen.materialized ? &chosen : nullptr;
         }
     }
     thread_local std::string key;
@@ -1706,8 +2797,8 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
             }
             if (chosen_idx < 0) return nullptr;
             const ProgramVariant& chosen = p.variants[size_t(chosen_idx)];
-            ensure_variant_ready(chosen);
-            return &chosen;
+            ensure_variant_ready_impl(chosen, false, only_if_precompiled);
+            return chosen.materialized ? &chosen : nullptr;
         }
     }
     const std::vector<std::string>& globals = global_keywords();
@@ -1751,8 +2842,20 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
             }
         }
     }
-    if (best) ensure_variant_ready(*best);
-    return best;
+    if (!best) return nullptr;
+    ensure_variant_ready_impl(*best, false, only_if_precompiled);
+    return best->materialized ? best : nullptr;
+}
+
+}  // namespace
+
+// The variant for the enabled keywords (the material's and the global ones), as Unity picks it: the one with the most
+// enabled keywords, then the fewest keywords that aren't enabled. A variant often has a keyword nothing enables: the
+// first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which stands for "none of the set" and which no
+// material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
+// among the shader's keywords (a set's first, its default), then the first in the data.
+const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
+    return select_variant_impl(s, p, keywords, /*only_if_precompiled=*/false);
 }
 
 }  // namespace radical::render
