@@ -17,9 +17,11 @@
 
 #include "core/object.h"
 #include "gfx/device.h"
+#include "particles/particles.h"
 #include "player/player.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
+#include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"
 #include "render/shader.h"
@@ -105,6 +107,7 @@ struct CountingDevice final : gfx::Device {
     std::vector<uint8_t> last_vs_cb0;
     std::vector<uint8_t> last_ps_cb0;
     gfx::Texture* last_ps_tex[4] = {};
+    std::vector<gfx::Texture*> drawn_ps_tex0;
     gfx::PipelineState last_state{};
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
@@ -185,6 +188,7 @@ struct CountingDevice final : gfx::Device {
     void draw(const gfx::DrawCall& c) override {
         ++draw_calls;
         last_state = c.state;
+        drawn_ps_tex0.push_back(last_ps_tex[0]);
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
     void resize(int, int) override {}
@@ -2277,6 +2281,211 @@ int main() {
                 retire_object(t2);
                 retire_object(mat);
                 retire_object(shader);
+                flush_graveyard();
+            }
+
+            // 12. cull_and_sort: ActiveRendererTable, TransformWorldCache, SpriteRenderer::CullCache,
+            // packed sort keys, incremental prev_perm sort, ties, sorting_fudge, and out-of-range fallback.
+            {
+                auto* sh = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.ps.variants[0].textures.push_back(tex_binding("_MainTex"));
+                set_pass(*sh, std::move(pass));
+
+                Texture2D* tx0 = make_1x1_rgba_texture(1);
+                Texture2D* tx1 = make_1x1_rgba_texture(2);
+                Texture2D* tx2 = make_1x1_rgba_texture(3);
+                Texture2D* tx3 = make_1x1_rgba_texture(4);
+                Texture2D* tx4 = make_1x1_rgba_texture(5);
+                Texture2D* tx5 = make_1x1_rgba_texture(6);
+                gfx::Texture* g0 = tx0->gpu();
+                gfx::Texture* g1 = tx1->gpu();
+                gfx::Texture* g2 = tx2->gpu();
+                gfx::Texture* g3 = tx3->gpu();
+                gfx::Texture* g4 = tx4->gpu();
+                gfx::Texture* g5 = tx5->gpu();
+
+                auto make_mat = [&](int queue, Texture2D* t) {
+                    auto* m = new Material();
+                    m->shader = sh;
+                    m->render_queue = queue;
+                    m->props.set_texture(property_id("_MainTex"), t);
+                    return m;
+                };
+                Material* mat_op0 = make_mat(2000, tx0);
+                Material* mat_op1 = make_mat(2000, tx1);
+                Material* mat_tr2 = make_mat(3000, tx2);
+                Material* mat_tr3 = make_mat(3000, tx3);
+                Material* mat_tr4 = make_mat(3000, tx4);
+                Material* mat_tr5 = make_mat(3000, tx5);
+
+                auto make_named_go = [](const char* name) {
+                    auto* go = new GameObject();
+                    go->name = name;
+                    return go;
+                };
+
+                auto* cam_go = make_named_go("cull_cam");
+                auto* cam_tr = new Transform();
+                cam_tr->local_position = {0, 0, -10};
+                cam_go->add_component(cam_tr);
+                auto* cam = new Camera();
+                cam->orthographic = true;
+                cam->orthographic_size = 5.0f;
+                cam->near_clip = 0.1f;
+                cam->far_clip = 100.0f;
+                cam->culling_mask = 1u << 0;  // layer 0 only
+                cam_go->add_component(cam);
+                set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+
+                auto make_sp_obj = [&](const char* name, Sprite* sp, Material* mat, Vector3 pos, int sort_order,
+                                       Transform* parent = nullptr) {
+                    auto* go = make_named_go(name);
+                    auto* tr = new Transform();
+                    tr->local_position = pos;
+                    go->add_component(tr);
+                    if (parent) tr->set_parent(parent, false);
+                    auto* sr = make_sprite_renderer(go, sp, mat);
+                    sr->sorting_order = sort_order;
+                    return std::tuple<GameObject*, Transform*, SpriteRenderer*>{go, tr, sr};
+                };
+
+                Sprite* sp0 = make_quad_sprite(tx0); sp0->recompute_bounds();
+                Sprite* sp1 = make_quad_sprite(tx1); sp1->recompute_bounds();
+                Sprite* sp2 = make_quad_sprite(tx2); sp2->recompute_bounds();
+                Sprite* sp3 = make_quad_sprite(tx3); sp3->recompute_bounds();
+                Sprite* sp4 = make_quad_sprite(tx4); sp4->recompute_bounds();
+
+                // 12a. ActiveRendererTable tracks MeshRenderer activity and layer changes.
+                auto* mesh_go = make_named_go("cull_mesh");
+                mesh_go->set_active_self(false);
+                auto* mesh_tr = new Transform();
+                mesh_go->add_component(mesh_tr);
+                auto* mf = new MeshFilter();
+                auto* tri = new Mesh();
+                {
+                    const Vector3 p[3] = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+                    const uint32_t ix[3] = {0, 1, 2};
+                    tri->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(p), 3, true);
+                    tri->set_indices(0, 0, ix, 3, false, 0);
+                }
+                mf->shared_mesh = tri;
+                mesh_go->add_component(mf);
+                auto* mr = new MeshRenderer();
+                mr->set_shared_material(0, mat_op0);
+                mesh_go->add_component(mr);
+
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 1);
+                expect(dev.drawn_ps_tex0.empty(), "12a: inactive MeshRenderer is not drawn");
+
+                mesh_go->set_active_self(true);
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 2);
+                expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12a: activated MeshRenderer draws");
+                expect(dev.drawn_ps_tex0[0] == g0, "12a: activated MeshRenderer binds expected texture");
+
+                mesh_go->layer = 2;
+                bump_layer_generation();
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 3);
+                expect(dev.drawn_ps_tex0.empty(), "12a: layer-changed MeshRenderer excluded by camera mask");
+                mesh_go->set_active_self(false);
+
+                // 12b. TransformWorldCache + SpriteRenderer::CullCache invalidation on direct parent move & bounds edit.
+                auto* parent_go = make_named_go("cull_parent");
+                auto* parent_tr = new Transform();
+                parent_tr->local_position = {0, 0, 0};
+                parent_go->add_component(parent_tr);
+                auto [cg, ct, csr] = make_sp_obj("cull_child", sp2, mat_tr2, {0, 0, 0}, 0, parent_tr);
+
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 4);
+                expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: child sprite inside frustum draws");
+                parent_tr->local_position = {50, 0, 0};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 5);
+                expect(dev.drawn_ps_tex0.empty(), "12b: direct parent transform move invalidates cached world AABB");
+                parent_tr->local_position = {0, 0, 0};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 6);
+                expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: moving parent back draws child again");
+                csr->set_custom_bounds({80, 0, 0}, {1, 1, 1});
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 7);
+                expect(dev.drawn_ps_tex0.empty(), "12b: set_custom_bounds invalidates cached world AABB");
+                csr->reset_custom_bounds();
+                cg->set_active_self(false);
+
+                // 12c. Packed sort keys + incremental prev_perm sort + insertion sort + ties + out-of-range + fudge.
+                auto [o0g, o0t, o0r] = make_sp_obj("op_near", sp0, mat_op0, {0, 0, 1.0f}, 10);
+                auto [o1g, o1t, o1r] = make_sp_obj("op_far", sp1, mat_op1, {0, 0, 5.0f}, -10);
+                auto [t2g, t2t, t2r] = make_sp_obj("tr_far", sp2, mat_tr2, {0, 0, 4.0f}, 0);
+                auto [t3g, t3t, t3r] = make_sp_obj("tr_tie_a", sp3, mat_tr3, {0, 0, 0.0f}, 0);
+                auto [t4g, t4t, t4r] = make_sp_obj("tr_tie_b", sp4, mat_tr4, {0, 0, 0.0f}, 0);
+
+                const std::vector<gfx::Texture*> want1 = {g0, g1, g2, g3, g4};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 8);
+                expect(dev.drawn_ps_tex0 == want1, "12c: initial packed sort order (opaque ASC, transparent order/dist/tie)");
+
+                // Second identical frame exercises prev_perm 0-inversion replay.
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 9);
+                expect(dev.drawn_ps_tex0 == want1, "12c: unchanged frame prev_perm replay preserves exact draw order");
+
+                // Swap t2 after t4 via sorting_order (few inversions -> insertion sort fast path).
+                t2r->sorting_order = 5;
+                const std::vector<gfx::Texture*> want2 = {g0, g1, g3, g4, g2};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 10);
+                expect(dev.drawn_ps_tex0 == want2, "12c: nearly-sorted insertion-sort path updates draw order exactly");
+
+                // Out-of-range sorting_order (>32767 / <-32768) triggers cmp_full fallback accurately.
+                t2r->sorting_order = -50000;
+                t4r->sorting_order = 50000;
+                const std::vector<gfx::Texture*> want3 = {g0, g1, g2, g3, g4};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 11);
+                expect(dev.drawn_ps_tex0 == want3, "12c: out-of-range sorting_order falls back to exact cmp_full order");
+
+                // Particle sorting_fudge: lower sorting_fudge draws later (in front) among transparent renderers.
+                t2r->sorting_order = 0;
+                t4r->sorting_order = 0;
+                auto* ps_go = make_named_go("cull_ps");
+                auto* ps_tr = new Transform();
+                ps_tr->local_position = {0, 0, 2.0f};  // dist = 12
+                ps_go->add_component(ps_tr);
+                auto* ps_sys = new particles::ParticleSystem();
+                auto* ps_ren = new particles::ParticleSystemRenderer();
+                ps_go->add_component(ps_sys);
+                ps_go->add_component(ps_ren);
+                ps_sys->edit().main.simulation_space = 1;
+                ps_ren->set_shared_material(0, mat_tr5);
+                ps_ren->sorting_order = 0;
+                ps_ren->sorting_fudge = -5.0f;  // effective dist = 12 - 5 = 7 (< 10) -> draws after t3/t4
+                {
+                    particles::Particle p{};
+                    p.position = {0, 0, 2.0f};
+                    p.start_size = {1, 1, 1};
+                    p.start_color = 0xffffffffu;
+                    p.start_lifetime = 5.0f;
+                    p.lifetime = 4.0f;
+                    ps_sys->particles.push_back(p);
+                    particles::sync_nonempty(ps_sys);
+                }
+                const std::vector<gfx::Texture*> want4 = {g0, g1, g2, g3, g4, g5};
+                dev.drawn_ps_tex0.clear();
+                render_camera_scene_components(cam, 12);
+                expect(dev.drawn_ps_tex0 == want4, "12c: particle sorting_fudge shifts transparent draw order cleanly");
+
+                for (GameObject* g : {ps_go, o0g, o1g, t2g, t3g, t4g, cg, parent_go, mesh_go, cam_go}) {
+                    for (Component* c : g->components) retire_object(c);
+                    retire_object(g);
+                }
+                for (Object* o : std::vector<Object*>{tri, sp0, sp1, sp2, sp3, sp4, mat_op0, mat_op1, mat_tr2, mat_tr3,
+                                                      mat_tr4, mat_tr5, tx0, tx1, tx2, tx3, tx4, tx5, sh})
+                    retire_object(o);
                 flush_graveyard();
             }
         }

@@ -430,6 +430,13 @@ uint8_t activity_observer_bit(const Component* c) {
     if (!c) return 0;
     switch (c->class_id) {
         case ClassID::SpriteRenderer: return GameObject::kObserverSpriteRenderer;
+        case ClassID::MeshRenderer:
+        case ClassID::SpriteShapeRenderer:
+        case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
+        case ClassID::TilemapRenderer:
+        case ClassID::SpriteMask:
+            return GameObject::kObserverSceneRenderer;
         case ClassID::Animator: return GameObject::kObserverAnimator;
         case ClassID::Canvas: return GameObject::kObserverCanvas;
         default: return 0;

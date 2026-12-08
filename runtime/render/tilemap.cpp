@@ -1875,58 +1875,73 @@ void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& ou
         out.insert(out.end(), r->cache->chunks[ci].cells.begin(), r->cache->chunks[ci].cells.end());
 }
 
+namespace {
+
+void append_tilemap_items(Camera* cam, const Matrix4* vp_mat, TilemapRenderer* r, std::vector<TilemapItem>& out) {
+    if (!renderer_drawable(r, cam->culling_mask)) return;
+    Tilemap* tm = r->tilemap();
+    if (!tm || tm->tiles.empty()) return;
+    Material* mat = r->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    const int32_t q = mat ? mat->queue() : 3000;
+    const Matrix4 world = renderer_world(r);
+    const Matrix4 l2c = vp_mat ? ((*vp_mat) * world) : local_to_clip_for(cam, world);
+    // Culled here: only renderers (and, Individual mode, tiles) with chunks in view become items.
+    if (tilemap_prepare_view(r, l2c, frame_number(), false) == 0) return;
+    const Cache& c = *r->cache;
+    if (r->mode == 1) {
+        // Individual: the tiles of the chunks in view, emitted in sort order; the 2D sort is stable, so tiles at
+        // the same depth keep it.
+        static std::vector<Vector3Int> cells;
+        tilemap_visible_cells(r, cells);
+        out.reserve(out.size() + cells.size());
+        for (const Vector3Int& p : cells) {
+            const uint32_t tile_idx = tm->index.find(Tilemap::key(p));
+            if (tile_idx == Tilemap::kNone) continue;
+            TilemapItem item;
+            item.renderer = r;
+            item.tile = tile_idx;
+            item.world_pos = world.point(cell_center(c.geometry, c.anchor, p));
+            item.queue = q;
+            out.push_back(item);
+        }
+    } else {
+        Vector3 lo{0, 0, 0}, hi{0, 0, 0};
+        bool any = false;
+        for (uint32_t ci : c.visible) {
+            Vector3 a, b;
+            if (!chunk_bounds(c, c.chunks[ci], a, b)) continue;
+            if (!any) {
+                lo = a;
+                hi = b;
+                any = true;
+            } else {
+                lo = {std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z)};
+                hi = {std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z)};
+            }
+        }
+        TilemapItem item;
+        item.renderer = r;
+        item.world_pos = world.point({(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f});
+        item.queue = q;
+        out.push_back(item);
+    }
+}
+
+}  // namespace
+
 void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
     static ClassCache<TilemapRenderer> cache(ClassID::TilemapRenderer);
     const auto cached_renderers = cache.get();
     if (cached_renderers->empty() || !cam) return;
-    for (TilemapRenderer* r : *cached_renderers) {
-        if (!renderer_drawable(r, cam->culling_mask)) continue;
-        Tilemap* tm = r->tilemap();
-        if (!tm || tm->tiles.empty()) continue;
-        Material* mat = r->active_material(0);
-        if (!mat) mat = default_sprite_material();
-        const int32_t q = mat ? mat->queue() : 3000;
-        const Matrix4 world = renderer_world(r);
-        // Culled here: only renderers (and, Individual mode, tiles) with chunks in view become items.
-        if (tilemap_prepare_view(r, local_to_clip_for(cam, world), frame_number(), false) == 0) continue;
-        const Cache& c = *r->cache;
-        if (r->mode == 1) {
-            // Individual: the tiles of the chunks in view, emitted in sort order; the 2D sort is stable, so tiles at
-            // the same depth keep it.
-            static std::vector<Vector3Int> cells;
-            tilemap_visible_cells(r, cells);
-            out.reserve(out.size() + cells.size());
-            for (const Vector3Int& p : cells) {
-                const uint32_t tile_idx = tm->index.find(Tilemap::key(p));
-                if (tile_idx == Tilemap::kNone) continue;
-                TilemapItem item;
-                item.renderer = r;
-                item.tile = tile_idx;
-                item.world_pos = world.point(cell_center(c.geometry, c.anchor, p));
-                item.queue = q;
-                out.push_back(item);
-            }
-        } else {
-            Vector3 lo{0, 0, 0}, hi{0, 0, 0};
-            bool any = false;
-            for (uint32_t ci : c.visible) {
-                Vector3 a, b;
-                if (!chunk_bounds(c, c.chunks[ci], a, b)) continue;
-                if (!any) {
-                    lo = a;
-                    hi = b;
-                    any = true;
-                } else {
-                    lo = {std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z)};
-                    hi = {std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z)};
-                }
-            }
-            TilemapItem item;
-            item.renderer = r;
-            item.world_pos = world.point({(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f});
-            item.queue = q;
-            out.push_back(item);
-        }
+    for (TilemapRenderer* r : *cached_renderers) append_tilemap_items(cam, nullptr, r, out);
+}
+
+void collect_tilemap_items(Camera* cam, const Matrix4& vp_mat, const std::vector<Renderer*>& active_renderers,
+                           std::vector<TilemapItem>& out) {
+    if (active_renderers.empty() || !cam) return;
+    for (Renderer* base : active_renderers) {
+        append_tilemap_items(cam, &vp_mat, static_cast<TilemapRenderer*>(base), out);
     }
 }
 

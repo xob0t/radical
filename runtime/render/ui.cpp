@@ -215,6 +215,7 @@ struct ActiveCanvasTable {
     std::shared_ptr<const std::vector<Canvas*>> sorted_cache = std::make_shared<std::vector<Canvas*>>();
     uint64_t version = 0;
     uint64_t sorted_version = 0;
+    std::atomic<size_t> count{0};
 
     void remove_locked(Canvas* c) {
         if (!c || c->active_slot < 0) return;
@@ -225,6 +226,7 @@ struct ActiveCanvasTable {
             last->active_slot = int32_t(idx);
             entries.pop_back();
             version++;
+            count.store(entries.size(), std::memory_order_release);
         }
         c->active_slot = -1;
     }
@@ -236,6 +238,7 @@ struct ActiveCanvasTable {
                 c->active_slot = int32_t(entries.size());
                 entries.push_back(c);
                 version++;
+                count.store(entries.size(), std::memory_order_release);
             }
         } else {
             remove_locked(c);
@@ -2764,12 +2767,18 @@ void prepare_canvases() {
         if (live_active_canvas(c) && c->is_root_canvas()) c->update_rect_transform(false);
 }
 
-std::vector<Canvas*> canvases_for_camera(Camera* cam) {
-    std::vector<Canvas*> out;
-    if (!cam || cam->is_destroyed()) return out;
+bool has_active_canvases() {
     ensure_canvas_hooks();
+    return g_active_canvases.count.load(std::memory_order_acquire) != 0;
+}
+
+void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out) {
+    out.clear();
+    if (!cam || cam->is_destroyed()) return;
+    ensure_canvas_hooks();
+    if (g_active_canvases.count.load(std::memory_order_acquire) == 0) return;
     const auto active = g_active_canvases.snapshot();
-    if (active->empty()) return out;
+    if (active->empty()) return;
     const uint32_t mask = cam->culling_mask;
     for (Canvas* c : *active) {
         if (!live_active_canvas(c)) continue;
@@ -2785,6 +2794,11 @@ std::vector<Canvas*> canvases_for_camera(Camera* cam) {
         }
         out.push_back(c);
     }
+}
+
+std::vector<Canvas*> canvases_for_camera(Camera* cam) {
+    std::vector<Canvas*> out;
+    canvases_for_camera(cam, out);
     return out;
 }
 
