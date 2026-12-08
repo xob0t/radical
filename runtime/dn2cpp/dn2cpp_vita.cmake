@@ -103,6 +103,88 @@ if(RADICAL_VITA_LTO)
 endif()
 set_target_properties(dn2cpp_vita_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
 
+# Effective compile options for generated game code (shared with the ABI fingerprint below).
+set(RADICAL_DN2CPP_GAME_CODE_OPTIONS
+  ${RADICAL_DN2CPP_COMMON_FLAGS} -g0
+  -Wno-invalid-offsetof -Wno-unused-variable -Wno-unused-but-set-variable
+)
+if(RADICAL_VITA_LTO)
+  # Keep generated game TUs out of LTO: managed statics placed in dn2cpp_roots are ordinary stores
+  # scanned only via linker bounds by Boehm GC, which whole-program LTO can treat as write-only
+  # and eliminate. This also preserves dn2cpp's exact FP/overflow/aliasing flags.
+  list(APPEND RADICAL_DN2CPP_GAME_CODE_OPTIONS -fno-lto)
+endif()
+
+# Computes a SHA-256 fingerprint of everything that affects the binary ABI of libradical_game_code.a:
+# the Radical/dn2cpp/bdwgc headers that generated code includes, the compiler and target, and the
+# effective compile defines and flags (including -fno-lto). Every hashed header is registered in
+# CMAKE_CONFIGURE_DEPENDS so incremental builds re-run configure and catch ABI changes.
+function(radical_dn2cpp_game_code_abi_fingerprint out_var)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
+  get_directory_property(_dir_defs COMPILE_DEFINITIONS)
+  get_directory_property(_dir_opts COMPILE_OPTIONS)
+  if(RADICAL_VITA_LTO)
+    set(_vita_lto_norm "1")
+  else()
+    set(_vita_lto_norm "0")
+  endif()
+  set(_fp "radical_vita_game_code_abi_v1\n")
+  string(APPEND _fp
+    "system=${CMAKE_SYSTEM_NAME}\n"
+    "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
+    "isa=${_VITA_ISA_MODE}\n"
+    "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
+    "compiler_ver=${CMAKE_CXX_COMPILER_VERSION}\n"
+    "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
+    "build_type=${CMAKE_BUILD_TYPE}\n"
+    "cxx_flags=${CMAKE_CXX_FLAGS}\n"
+    "cxx_flags_cfg=${CMAKE_CXX_FLAGS_${_bt_upper}}\n"
+    "dir_defs=${_dir_defs}\n"
+    "dir_opts=${_dir_opts}\n"
+    "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
+    "game_code_options=${RADICAL_DN2CPP_GAME_CODE_OPTIONS}\n"
+    "vita_lto=${_vita_lto_norm}\n"
+    "cxx_standard=17\n"
+    "cxx_extensions=ON\n"
+  )
+
+  set(_abi_entries "")
+  set(_il2cpp_hdr "${CMAKE_SOURCE_DIR}/runtime/scripting/il2cpp_api.h")
+  if(EXISTS "${_il2cpp_hdr}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_il2cpp_hdr}")
+    file(SHA256 "${_il2cpp_hdr}" _sha)
+    list(APPEND _abi_entries "radical/runtime/scripting/il2cpp_api.h=${_sha}")
+  endif()
+
+  foreach(_tree_spec
+      "radical/runtime/dn2cpp|${_RAD_DN}"
+      "dn2cpp/runtime/core|${_DN_CORE}"
+      "dn2cpp/bdwgc/include|${_DN_GC}/include")
+    string(REPLACE "|" ";" _parts "${_tree_spec}")
+    list(GET _parts 0 _prefix)
+    list(GET _parts 1 _root)
+    if(EXISTS "${_root}")
+      file(GLOB_RECURSE _hdrs CONFIGURE_DEPENDS RELATIVE "${_root}"
+        "${_root}/*.h" "${_root}/*.hpp" "${_root}/*.inc")
+      list(SORT _hdrs)
+      foreach(_rel IN LISTS _hdrs)
+        set(_abs "${_root}/${_rel}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_abs}")
+        file(SHA256 "${_abs}" _sha)
+        list(APPEND _abi_entries "${_prefix}/${_rel}=${_sha}")
+      endforeach()
+    endif()
+  endforeach()
+
+  list(SORT _abi_entries)
+  foreach(_entry IN LISTS _abi_entries)
+    string(APPEND _fp "${_entry}\n")
+  endforeach()
+
+  string(SHA256 _digest "${_fp}")
+  set(${out_var} "${_digest}" PARENT_SCOPE)
+endfunction()
+
 function(radical_dn2cpp_generated target dir)
   file(GLOB _gen_srcs "${dir}/generated*.cpp")
   if(NOT _gen_srcs)
@@ -114,18 +196,36 @@ function(radical_dn2cpp_generated target dir)
   # Generated C++ is compiled without DWARF (-g0): on full-sized games (500+ TUs / 60k+ types),
   # full DWARF inflates the ELF past 2 GiB and overflows vita-elf-create's ELF32 gelf_update_ehdr.
   # Function symbols in .symtab and DWARF for the engine and dn2cpp runtime remain intact.
-  target_compile_options(${target} PRIVATE ${RADICAL_DN2CPP_COMMON_FLAGS} -g0
-    -Wno-invalid-offsetof -Wno-unused-variable -Wno-unused-but-set-variable)
-  if(RADICAL_VITA_LTO)
-    # Keep generated game TUs out of LTO: managed statics placed in dn2cpp_roots are ordinary stores
-    # scanned only via linker bounds by Boehm GC, which whole-program LTO can treat as write-only
-    # and eliminate. This also preserves dn2cpp's exact FP/overflow/aliasing flags.
-    target_compile_options(${target} PRIVATE -fno-lto)
-  endif()
+  target_compile_options(${target} PRIVATE ${RADICAL_DN2CPP_GAME_CODE_OPTIONS})
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
   if(EXISTS "${dir}/generated.h")
     target_precompile_headers(${target} PRIVATE "${dir}/generated.h")
   endif()
+  # Write a sidecar ABI fingerprint stamp beside the built archive so RADICAL_VITA_PREBUILT_GAME_CODE
+  # can reject stale archives across ABI header, compiler, or flag changes.
+  radical_dn2cpp_game_code_abi_fingerprint(_gc_abi_fp)
+  set(_gc_stamp_content "abi_fingerprint_v1=${_gc_abi_fp}\n")
+  set(_gc_expected_stamp "${CMAKE_CURRENT_BINARY_DIR}/${target}.abi-stamp.expected")
+  set(_gc_expected_old "")
+  if(EXISTS "${_gc_expected_stamp}")
+    file(READ "${_gc_expected_stamp}" _gc_expected_old)
+  endif()
+  if(NOT _gc_expected_old STREQUAL _gc_stamp_content)
+    file(WRITE "${_gc_expected_stamp}" "${_gc_stamp_content}")
+  endif()
+  set(_gc_live_stamp
+    "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}${target}${CMAKE_STATIC_LIBRARY_SUFFIX}.abi-stamp")
+  if(EXISTS "${_gc_live_stamp}")
+    file(READ "${_gc_live_stamp}" _gc_live_old)
+    if(NOT _gc_live_old STREQUAL _gc_stamp_content)
+      file(REMOVE "${_gc_live_stamp}")
+    endif()
+  endif()
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${_gc_expected_stamp}" "$<TARGET_FILE:${target}>.abi-stamp"
+    COMMENT "Writing ABI fingerprint stamp for ${target}"
+  )
 endfunction()
 
 set(RADICAL_DN2CPP_LINK_OPTIONS
