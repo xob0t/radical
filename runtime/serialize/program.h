@@ -124,6 +124,9 @@ public:
     // Runs the program at r's position, filling the struct at dst. object_offset is the file
     // offset of r's byte 0 (for BlobRef). False on a read error (dst is left partly filled).
     bool run(ByteReader& r, void* dst, uint64_t object_offset) const;
+    // Like run(), but stops after the last root op that populates a field (skipping trailing
+    // unread fields). Use when the caller does not need r positioned at the object's end.
+    bool run_fields(ByteReader& r, void* dst, uint64_t object_offset) const;
 
     size_t op_count() const;
     // Readable listing, for debugging.
@@ -137,9 +140,10 @@ public:
     }
 
 private:
-    bool run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t object_offset) const;
+    bool run_block(uint32_t block, size_t limit, ByteReader& r, uint8_t* dst, uint64_t object_offset) const;
     const TypeTree* tree_ = nullptr;
     std::vector<std::vector<Op>> blocks_;  // block 0 is the root
+    size_t active_root_ops_ = 0;           // prefix of blocks_[0] ending at the last non-skip op
     friend struct Compiler;
 };
 

@@ -265,6 +265,13 @@ std::unique_ptr<Program> Program::compile(const TypeTree& tree, const FieldTable
     Compiler c{tree, *p, context};
     c.compile_struct(0, 0, table, 0);
     if (tree.nodes[0].aligned()) c.set_align_last(0);
+    auto is_skip_op = [](OpCode code) {
+        return code == OpCode::SkipFixed || code == OpCode::SkipString || code == OpCode::SkipVector ||
+               code == OpCode::SkipNode || code == OpCode::Align;
+    };
+    size_t active = p->blocks_[0].size();
+    while (active > 0 && is_skip_op(p->blocks_[0][active - 1].code)) --active;
+    p->active_root_ops_ = active;
     return p;
 }
 
@@ -343,11 +350,17 @@ void store(uint8_t* p, FieldKind k, int64_t i, uint64_t u, double f, int src_cla
 }  // namespace
 
 bool Program::run(ByteReader& r, void* dst, uint64_t object_offset) const {
-    return run_block(0, r, static_cast<uint8_t*>(dst), object_offset);
+    return run_block(0, blocks_[0].size(), r, static_cast<uint8_t*>(dst), object_offset);
 }
 
-bool Program::run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t object_offset) const {
-    for (const Op& op : blocks_[block]) {
+bool Program::run_fields(ByteReader& r, void* dst, uint64_t object_offset) const {
+    return run_block(0, active_root_ops_, r, static_cast<uint8_t*>(dst), object_offset);
+}
+
+bool Program::run_block(uint32_t block, size_t limit, ByteReader& r, uint8_t* dst, uint64_t object_offset) const {
+    const std::vector<Op>& ops = blocks_[block];
+    for (size_t oi = 0; oi < limit; ++oi) {
+        const Op& op = ops[oi];
         switch (op.code) {
         case OpCode::Scalar: {
             int64_t i = 0;
@@ -382,8 +395,11 @@ bool Program::run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t ob
             std::vector<uint8_t>& v = *reinterpret_cast<std::vector<uint8_t>*>(dst + op.offset);
             int32_t n = r.i32();
             if (!r.ok() || n < 0 || static_cast<size_t>(n) > r.remaining()) return false;
-            v.assign(r.cursor(), r.cursor() + n);
-            r.skip(static_cast<size_t>(n));
+            v.resize(static_cast<size_t>(n));
+            if (n > 0 && !r.bytes(v.data(), static_cast<size_t>(n))) {
+                v.clear();
+                return false;
+            }
             break;
         }
         case OpCode::BlobRef: {
@@ -401,7 +417,8 @@ bool Program::run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t ob
             void* vec = dst + op.offset;
             op.array->resize(vec, static_cast<size_t>(n));
             for (int32_t k = 0; k < n; ++k)
-                if (!run_block(op.arg, r, static_cast<uint8_t*>(op.array->at(vec, static_cast<size_t>(k))), object_offset))
+                if (!run_block(op.arg, blocks_[op.arg].size(), r,
+                               static_cast<uint8_t*>(op.array->at(vec, static_cast<size_t>(k))), object_offset))
                     return false;
             break;
         }

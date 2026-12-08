@@ -957,6 +957,7 @@ namespace ser = serialize;
 #define MESH_OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
 
 struct MeshRead {
+    std::string name;
     int32_t compression = 0;
     int32_t vertex_count = 0;
     std::vector<SerializedMesh::Channel> channels;
@@ -990,6 +991,7 @@ const ser::ArrayOps kMeshSubMeshVec = {&kMeshSubMeshTable, ser::vec_resize<std::
                                        ser::vec_at<std::vector<SerializedMesh::SubMesh>>};
 
 const ser::Field kMeshFields[] = {
+    {"m_Name", ser::FieldKind::String, MESH_OFF(MeshRead, name), nullptr, nullptr, true},
     {"m_MeshCompression", ser::FieldKind::I32, MESH_OFF(MeshRead, compression), nullptr, nullptr, true},
     {"m_VertexData.m_VertexCount", ser::FieldKind::I32, MESH_OFF(MeshRead, vertex_count)},
     {"m_VertexData.m_Channels", ser::FieldKind::Array, MESH_OFF(MeshRead, channels), nullptr, &kMeshChannelVec},
@@ -1008,12 +1010,13 @@ const ser::Field kMeshFields[] = {
 };
 const ser::FieldTable kMeshTable = {"Mesh", kMeshFields, sizeof kMeshFields / sizeof kMeshFields[0]};
 
-bool read_serialized_mesh(ser::ObjectHandle h, const std::string& name, SerializedMesh& s) {
+bool read_serialized_mesh(ser::ObjectHandle h, std::string& name, SerializedMesh& s) {
     MeshRead d;
     if (!assets::db().load_into(h, kMeshTable, &d)) {
         RWARN("mesh", "mesh asset '%s' couldn't be read", name.c_str());
         return false;
     }
+    name = std::move(d.name);
     if (d.compression != 0) {
         RWARN("mesh", "mesh asset '%s' is compressed (m_MeshCompression %d): loaded without geometry", name.c_str(),
               int(d.compression));
@@ -1037,12 +1040,14 @@ bool read_serialized_mesh(ser::ObjectHandle h, const std::string& name, Serializ
 
 Object* load_mesh(serialize::ObjectHandle h) {
     auto* m = new Mesh();
-    m->name = assets::db().object_name(h);
     m->set_source(serialize::ObjectRef::from(h));
     m->managed_class = render_classes().mesh;
     SerializedMesh s;
+    std::string name;
     std::string why;
-    if (read_serialized_mesh(h, m->name, s) && !decode_serialized_mesh(s, m, &why))
+    const bool ok = read_serialized_mesh(h, name, s);
+    m->name = std::move(name);
+    if (ok && !decode_serialized_mesh(s, m, &why))
         RWARN("mesh", "mesh asset '%s' loaded without geometry: %s", m->name.c_str(), why.c_str());
     return m;
 }

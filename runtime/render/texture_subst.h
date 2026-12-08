@@ -50,18 +50,19 @@ enum class Load {
                 // fail their checks
 };
 
-// Reads the asset's own texel bytes (its stream range or inline image data); false if it can't.
-using SourceReader = std::function<bool(std::vector<uint8_t>&)>;
+// Computes the SHA-256 of the asset's own texel bytes (its stream range or inline image data) without buffering
+// them all at once; false if they can't be read.
+using SourceHasher = std::function<bool(uint8_t out_sha256[32])>;
 
-// For Texture2D::load_source: the stored texels of the asset (file, path_id), already read as `asset`, into `tex`: its
-// pixels, format, mips and stored size. The asset must be the one the pack was made from (name, size, format, mips,
-// and its stream range or inline size; in data bound to the pack, inline data may be 0 bytes, which the stager cut) and not readable (its pixels are the game's to read and write) unless the pack
-// marks it approved readable, which it must then be (approved_readable()). With data that
-// isn't bound to the pack, read_source's bytes must have the manifest's SHA-256 of the asset's texels. The stored
-// bytes' SHA-256 is checked and LZ4 decodes to exactly the texels' bytes. Loaded also clears `tex.readable`; Failed
-// leaves `tex` as it was.
+// For Texture2D::load_source / stream_upload: the stored texels of the asset (file, path_id), already read as `asset`,
+// into `tex`: its pixels, format, mips and stored size. The asset must be the one the pack was made from (name, size,
+// format, mips, and its stream range or inline size; in data bound to the pack, inline data may be 0 bytes, which the
+// stager cut) and not readable (its pixels are the game's to read and write) unless the pack marks it approved
+// readable, which it must then be (approved_readable()). With data that isn't bound to the pack, hash_source's digest
+// must match the manifest's SHA-256 of the asset's texels. The stored bytes' SHA-256 is checked and LZ4 decodes to
+// exactly the texels' bytes. Loaded also clears `tex.readable`; Failed leaves `tex` as it was.
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
-          const SourceReader& read_source);
+          const SourceHasher& hash_source);
 
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();

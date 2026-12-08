@@ -204,7 +204,7 @@ bool stored_size(const std::string& file, int64_t path_id, int& width, int& heig
 }
 
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
-          const SourceReader& read_source) {
+          const SourceHasher& hash_source) {
     if (!g) return Load::NotListed;
     const long i = g->manifest.find(file, path_id);
     if (i < 0) {
@@ -224,13 +224,11 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     if (differs.empty() && !g->bound) {
         // Data the pack isn't bound to (a full install): the asset's own texels must be the ones it was made from.
         const double c0 = platform::now();
-        std::vector<uint8_t> own;
         uint8_t d[32];
-        if (!read_source || !read_source(own)) {
+        if (!hash_source || !hash_source(d)) {
             differs = "its own texels can't be read to check";
-        } else {
-            sha256(own.data(), own.size(), d);
-            if (std::memcmp(d, t.source_sha256, 32) != 0) differs = "its texels' SHA-256 " + hex(d, 32);
+        } else if (std::memcmp(d, t.source_sha256, 32) != 0) {
+            differs = "its texels' SHA-256 " + hex(d, 32);
         }
         g->checked++;
         g->check_ms += (platform::now() - c0) * 1000;

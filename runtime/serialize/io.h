@@ -63,12 +63,26 @@ private:
 // Alignment is relative to the start of the range.
 class ByteReader {
 public:
+    // Buffered streaming source for reading a large serialized object's fields without buffering
+    // the entire object into one contiguous vector. `buf` is a caller-owned scratch window.
+    struct Stream {
+        bool (*read)(void* ctx, uint64_t offset, void* dst, size_t len) = nullptr;
+        void* ctx = nullptr;
+        uint8_t* buf = nullptr;
+        size_t buf_cap = 0;
+        size_t buf_start = 0;
+        size_t buf_len = 0;
+    };
+
     ByteReader() = default;
     ByteReader(const uint8_t* data, size_t size, bool big_endian = false)
         : data_(data), size_(size), big_(big_endian) {}
+    ByteReader(Stream* stream, size_t size, bool big_endian = false)
+        : size_(size), big_(big_endian), stream_(stream) {}
 
     bool ok() const { return !failed_; }
     void fail() { failed_ = true; }
+    bool is_stream() const { return stream_ != nullptr; }
     size_t pos() const { return pos_; }
     size_t size() const { return size_; }
     size_t remaining() const { return pos_ <= size_ ? size_ - pos_ : 0; }
@@ -121,6 +135,7 @@ private:
     size_t pos_ = 0;
     bool big_ = false;
     bool failed_ = false;
+    Stream* stream_ = nullptr;
 };
 
 // Joins a directory and a relative path with '/'.

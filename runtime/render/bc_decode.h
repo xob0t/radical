@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "gfx/device.h"
@@ -14,6 +15,9 @@ namespace radical::render::bc {
 // Whether decode() takes the format: BC1, BC3, BC4, BC5, BC7.
 bool decodable(gfx::Format f);
 
+// Reads `len` bytes starting at `offset` (relative to the start of the mip's block data) into `dst`.
+using BlockReader = std::function<bool(uint64_t offset, void* dst, size_t len)>;
+
 // One mip level of `width` x `height` texels, `size` bytes of 4x4 blocks in rows, into RGBA8 texels (rows top first,
 // as the blocks are). BC4 gives (r, 0, 0, 255) and BC5 (r, g, 0, 255), as D3D samples them. With `shift` > 0 the
 // result is downscaled on the way, a box filter, to max(1, width >> shift) x max(1, height >> shift): only that much
@@ -21,5 +25,10 @@ bool decodable(gfx::Format f);
 // for another format or too few bytes.
 bool decode(gfx::Format f, int width, int height, const uint8_t* blocks, size_t size, std::vector<uint8_t>& out,
             int shift = 0);
+
+// Same as decode(), reading one row of 4x4 blocks at a time through `read_blocks` so the compressed blocks are never
+// buffered in memory alongside the decoded RGBA8 output.
+bool decode_stream(gfx::Format f, int width, int height, size_t size, const BlockReader& read_blocks,
+                   std::vector<uint8_t>& out, int shift = 0);
 
 }  // namespace radical::render::bc

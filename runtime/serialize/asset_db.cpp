@@ -160,16 +160,45 @@ bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out
     if (!h) return false;
     const Program* p = program(h.file, *h.info, table);
     if (!p) return false;
-    struct ScratchTrim {
-        std::vector<uint8_t>& buf;
-        ~ScratchTrim() {
-            constexpr size_t kMaxRetain = 64 * 1024;
-            if (buf.capacity() > kMaxRetain) std::vector<uint8_t>().swap(buf);
+    constexpr uint32_t kStreamThreshold = 64 * 1024;
+    const uint32_t obj_size = h.size();
+    if (obj_size > kStreamThreshold) {
+        // Stream large objects (e.g. inline Texture2D, Font, Mesh, AnimationClip, Shader) through a
+        // small stack window so BlobRef/skipped payloads are never copied into a contiguous scratch vector.
+        struct StreamCtx {
+            SerializedFile* file;
+            uint64_t base;
+        } ctx{h.file, h.offset()};
+        uint8_t window[4096];
+        ByteReader::Stream st;
+        st.read = [](void* cp, uint64_t off, void* dst, size_t len) {
+            auto* c = static_cast<StreamCtx*>(cp);
+            return c->file->read_range(c->base + off, dst, len);
+        };
+        st.ctx = &ctx;
+        st.buf = window;
+        st.buf_cap = sizeof window;
+        ByteReader r(&st, obj_size, h.file->big_endian());
+        const bool ok = remainder ? p->run(r, out, h.offset()) : p->run_fields(r, out, h.offset());
+        if (!ok) {
+            RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
+                  static_cast<long long>(h.info->path_id), table.name);
+            return false;
         }
-    } trim{scratch_};
+        if (remainder) {
+            const size_t rem = r.remaining();
+            remainder->resize(rem);
+            if (rem > 0 && !r.bytes(remainder->data(), rem)) {
+                remainder->clear();
+                return false;
+            }
+        }
+        return true;
+    }
     if (!h.file->read_object(*h.info, scratch_)) return false;
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
-    if (!p->run(r, out, h.offset())) {
+    const bool ok = remainder ? p->run(r, out, h.offset()) : p->run_fields(r, out, h.offset());
+    if (!ok) {
         RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
               static_cast<long long>(h.info->path_id), table.name);
         return false;
@@ -196,17 +225,32 @@ std::string AssetDatabase::object_name(ObjectHandle h) {
     const TypeLayout& l = h.file->layout(*h.info);
     if (!l.tree || l.tree->find_child(0, "m_Name") == kNoNode) return std::string();
     const Program* p = program(h.file, *h.info, kNameOnly, true);
-    struct ScratchTrim {
-        std::vector<uint8_t>& buf;
-        ~ScratchTrim() {
-            constexpr size_t kMaxRetain = 64 * 1024;
-            if (buf.capacity() > kMaxRetain) std::vector<uint8_t>().swap(buf);
-        }
-    } trim{scratch_};
-    if (!p || !h.file->read_object(*h.info, scratch_)) return std::string();
+    if (!p) return std::string();
+    constexpr uint32_t kNameStreamThreshold = 4 * 1024;
+    const uint32_t obj_size = h.size();
+    if (obj_size > kNameStreamThreshold) {
+        struct StreamCtx {
+            SerializedFile* file;
+            uint64_t base;
+        } ctx{h.file, h.offset()};
+        uint8_t window[512];
+        ByteReader::Stream st;
+        st.read = [](void* cp, uint64_t off, void* dst, size_t len) {
+            auto* c = static_cast<StreamCtx*>(cp);
+            return c->file->read_range(c->base + off, dst, len);
+        };
+        st.ctx = &ctx;
+        st.buf = window;
+        st.buf_cap = sizeof window;
+        ByteReader r(&st, obj_size, h.file->big_endian());
+        std::string name;
+        if (!p->run_fields(r, &name, h.offset())) return std::string();
+        return name;
+    }
+    if (!h.file->read_object(*h.info, scratch_)) return std::string();
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
     std::string name;
-    if (!p->run(r, &name, h.offset())) return std::string();
+    if (!p->run_fields(r, &name, h.offset())) return std::string();
     return name;
 }
 
@@ -241,6 +285,19 @@ bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip
     if (skip > b.size) return false;
     out.resize(size_t(b.size - skip));
     return f && f->read_range(b.file_offset + skip, out.data(), out.size());
+}
+
+bool AssetDatabase::read_stream_range(const unity::StreamRef& s, uint64_t skip, void* dst, size_t len) {
+    if (s.empty() || skip > s.size || len > s.size - skip) return false;
+    if (len == 0) return true;
+    IFile* f = stream_file(s.path);
+    return f && f->read(s.offset + skip, dst, len);
+}
+
+bool AssetDatabase::read_blob_range(SerializedFile* f, const BlobRef& b, uint64_t skip, void* dst, size_t len) {
+    if (!f || skip > b.size || len > b.size - skip) return false;
+    if (len == 0) return true;
+    return f->read_range(b.file_offset + skip, dst, len);
 }
 
 const unity::ResourceManager* AssetDatabase::resource_manager() {

@@ -96,6 +96,10 @@ public:
     void apply(bool update_mips, bool make_non_readable);
     void load_source();
     void sampled_size(int& w, int& h) const override;
+
+private:
+    void load_source_pixels(serialize::AssetDatabase& db, const serialize::unity::Texture2D& t);
+    bool stream_upload(gfx::Device* dev);
 };
 
 class RenderTexture final : public Texture {

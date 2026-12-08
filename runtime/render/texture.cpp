@@ -5,6 +5,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/sha256.h"
 #include "player/player.h"
 #include "render/bc_decode.h"
 #include "render/formats.h"
@@ -227,25 +228,31 @@ struct ScopedObjectTable {
     }
 };
 
+// Computes the SHA-256 of a texture asset's own texel bytes in fixed-size chunks without
+// buffering the whole texture in memory (used by unbound texture-substitution verification).
+bool hash_texture_source(serialize::AssetDatabase& db, serialize::SerializedFile* file,
+                         const serialize::unity::Texture2D& t, uint8_t out_sha256[32]) {
+    const bool streamed = !t.stream_data.empty();
+    const uint64_t total = streamed ? t.stream_data.size : uint64_t(t.image_data.size);
+    if (total == 0) return false;
+    constexpr uint64_t kChunk = 64 * 1024;
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(total, kChunk)));
+    Sha256 h;
+    for (uint64_t pos = 0; pos < total;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), total - pos));
+        const bool ok = streamed ? db.read_stream_range(t.stream_data, pos, buf.data(), n)
+                                 : db.read_blob_range(file, t.image_data, pos, buf.data(), n);
+        if (!ok) return false;
+        h.update(buf.data(), n);
+        pos += n;
+    }
+    h.finish(out_sha256);
+    return true;
+}
+
 }  // namespace
 
-void Texture2D::load_source() {
-    if (source_loaded || !source) return;
-    source_loaded = true;
-    serialize::AssetDatabase& db = assets::db();
-    ScopedObjectTable table(db, source.file);
-    serialize::ObjectHandle h = db.find(source.file, source.path_id);
-    serialize::unity::Texture2D t;
-    if (!db.load(h, t)) return;
-    // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
-    // falls through to the asset's own data. The reader is for the check of its own texels, on data the pack isn't
-    // bound to.
-    auto own = [&](std::vector<uint8_t>& out) {
-        return !t.stream_data.empty() ? db.read_stream(t.stream_data, out)
-                                      : t.image_data.size && db.read_blob(source.file, t.image_data, out);
-    };
-    if (texture_subst::load(*this, source.file->name(), source.path_id, t, own) == texture_subst::Load::Loaded)
-        return;
+void Texture2D::load_source_pixels(serialize::AssetDatabase& db, const serialize::unity::Texture2D& t) {
     // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
     // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
     const int mips = std::max(1, t.mip_count);
@@ -256,18 +263,20 @@ void Texture2D::load_source() {
         skip_bytes = skip ? fmt::mip_offset(t.texture_format, t.width, t.height, skip) : 0;
         if (!skip_bytes) skip = 0;  // a chain that can't be entered part way (crunched) is read whole
     }
-    std::vector<uint8_t> raw;
-    bool ok = false;
-    if (!t.stream_data.empty()) ok = db.read_stream(t.stream_data, skip_bytes, raw);
-    else if (t.image_data.size) ok = db.read_blob(source.file, t.image_data, skip_bytes, raw);
-    if (!ok) {
+    const bool streamed = !t.stream_data.empty();
+    const uint64_t total_avail = streamed ? t.stream_data.size : uint64_t(t.image_data.size);
+    if (total_avail == 0 || skip_bytes >= total_avail) {
         RWARN("texture", "%s: no pixel data", name.c_str());
         return;
     }
+    auto read_data = [&](uint64_t off, void* dst, size_t len) {
+        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+                        : db.read_blob_range(source.file, t.image_data, off, dst, len);
+    };
     gfx::Format f;
     std::vector<uint8_t> out;
-    if (!fmt::decode(t.texture_format, std::max(1, t.width >> skip), std::max(1, t.height >> skip), mips - skip,
-                     std::move(raw), f, out)) {
+    if (!fmt::decode_stream(t.texture_format, std::max(1, t.width >> skip), std::max(1, t.height >> skip),
+                            mips - skip, skip_bytes, total_avail - skip_bytes, read_data, f, out)) {
         RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t.texture_format);
         reinitialize(t.width, t.height, false, 0xffff00ffu);
         return;
@@ -280,6 +289,161 @@ void Texture2D::load_source() {
     pixels_have_mips = true;
     pixels_level = skip;
     dirty = true;
+}
+
+void Texture2D::load_source() {
+    if (source_loaded || !source) return;
+    source_loaded = true;
+    serialize::AssetDatabase& db = assets::db();
+    ScopedObjectTable table(db, source.file);
+    serialize::ObjectHandle h = db.find(source.file, source.path_id);
+    serialize::unity::Texture2D t;
+    if (!db.load(h, t)) return;
+    // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
+    // falls through to the asset's own data. The hasher checks its own texels in fixed-size chunks on unbound data.
+    auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
+    if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded)
+        return;
+    load_source_pixels(db, t);
+}
+
+bool Texture2D::stream_upload(gfx::Device* dev) {
+    // Direct non-readable upload from source stream/blob straight into the GPU texture mip by mip
+    // (or via row-by-row BC decode), avoiding buffering the full mip chain or compressed blocks in CPU RAM.
+    serialize::AssetDatabase& db = assets::db();
+    ScopedObjectTable table(db, source.file);
+    serialize::ObjectHandle h = db.find(source.file, source.path_id);
+    serialize::unity::Texture2D t;
+    if (!db.load(h, t)) {
+        source_loaded = true;
+        dirty = false;
+        return true;
+    }
+    auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
+    if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded) {
+        source_loaded = true;
+        dirty = true;
+        return false;  // caller uploads the substituted texels through upload_stored(dev)
+    }
+    gfx::Format pixel_fmt = gfx::Format::Unknown;
+    bool expand = false;
+    if (!fmt::mip_layout(t.texture_format, pixel_fmt, expand)) {
+        source_loaded = true;
+        load_source_pixels(db, t);
+        return false;  // crunched or unknown format: finish through the regular gpu() path
+    }
+    const bool streamed = !t.stream_data.empty();
+    const uint64_t total_avail = streamed ? t.stream_data.size : uint64_t(t.image_data.size);
+    const int mips = std::max(1, t.mip_count);
+    const int max_side = std::max(1, dev->max_texture_side());
+    const int fit = fmt::fit_level(t.width, t.height, max_side);
+    const int skip = std::min(fit, mips - 1);
+    const uint64_t skip_bytes = skip ? fmt::mip_offset(t.texture_format, t.width, t.height, skip) : 0;
+    if (total_avail == 0 || skip_bytes >= total_avail) {
+        RWARN("texture", "%s: no pixel data", name.c_str());
+        source_loaded = true;
+        dirty = false;
+        return true;
+    }
+    auto side = [](int s, int l) { return std::max(1, s >> l); };
+    uint64_t scan = skip_bytes;
+    int held = 0;
+    for (int m = skip; m < mips; m++) {
+        const size_t n = fmt::mip_size(t.texture_format, side(t.width, m), side(t.height, m));
+        if (n == 0 || scan + n > total_avail) break;
+        scan += n;
+        held++;
+    }
+    if (held == 0) {
+        RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t.texture_format);
+        reinitialize(t.width, t.height, false, 0xffff00ffu);
+        return false;
+    }
+    auto read_data = [&](uint64_t off, void* dst, size_t len) {
+        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+                        : db.read_blob_range(source.file, t.image_data, off, dst, len);
+    };
+    const int level = std::max(skip, fit);
+    const int src_level = skip;
+    gfx::TextureDesc d;
+    d.width = side(t.width, level);
+    d.height = side(t.height, level);
+    d.format = pixel_fmt;
+    if (src_level != level || !dev->texture_supported(d)) {
+        if (bc::decodable(pixel_fmt)) {
+            const int sw = side(t.width, src_level), sh = side(t.height, src_level);
+            const size_t src_bytes = fmt::mip_size(t.texture_format, sw, sh);
+            d.format = gfx::Format::RGBA8;
+            d.mips = 1;
+            if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
+                tex->desc.mips != d.mips)
+                tex = dev->create_texture(d, nullptr);
+            if (!tex) {
+                upload_failed_frame = player::state.frame_count;
+                return true;  // source_loaded stays false so a later frame retries
+            }
+            std::vector<uint8_t> decoded;
+            auto read_blocks = [&](uint64_t off, void* dst, size_t len) {
+                return read_data(skip_bytes + off, dst, len);
+            };
+            if (!bc::decode_stream(pixel_fmt, sw, sh, src_bytes, read_blocks, decoded, level - src_level)) {
+                tex.reset();
+                RERROR("texture", "%s: %dx%d format %d failed to decode", name.c_str(), t.width, t.height,
+                       int(pixel_fmt));
+                source_loaded = true;
+                dirty = false;
+                return true;
+            }
+            if (skip)
+                RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(),
+                     t.width, t.height, skip, sw, sh);
+            RLOG("texture", "%s: %dx%d format %d drawn as %dx%d RGBA8, decoded on the CPU (%s)", name.c_str(), width,
+                 height, int(pixel_fmt), d.width, d.height,
+                 level ? "over the device's size limit" : "the device can't sample it");
+            dev->update_texture(tex.get(), 0, decoded.data());
+            pixel_format = gfx::Format::RGBA8;
+            pixels_have_mips = false;
+            pixels_level = level;
+            mip_count = 1;
+            source_loaded = true;
+            dirty = false;
+            return true;
+        }
+        if (src_level != level) {
+            RERROR("texture", "%s: %dx%d is over the device's %d limit and has no mip that fits", name.c_str(), width,
+                   height, max_side);
+            source_loaded = true;
+            dirty = false;
+            return true;
+        }
+    }
+    d.mips = std::max(1, held);
+    if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
+        tex->desc.mips != d.mips)
+        tex = dev->create_texture(d, nullptr);
+    if (!tex) {
+        upload_failed_frame = player::state.frame_count;
+        return true;  // source_loaded stays false so a later frame retries without having read pixels
+    }
+    if (skip)
+        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t.width,
+             t.height, skip, side(t.width, skip), side(t.height, skip));
+    // Only read the mips the device actually keeps (e.g. sceGxm clamps tex->desc.mips to 1).
+    const int upload_levels = std::min(d.mips, std::max(1, tex->desc.mips));
+    std::vector<uint8_t> mip_buf;
+    uint64_t mip_off = skip_bytes;
+    for (int m = 0; m < upload_levels; m++) {
+        const int mw = side(t.width, level + m), mh = side(t.height, level + m);
+        if (!fmt::decode_mip_stream(t.texture_format, mw, mh, mip_off, read_data, mip_buf)) break;
+        dev->update_texture(tex.get(), m, mip_buf.data());
+        mip_off += fmt::mip_size(t.texture_format, mw, mh);
+    }
+    pixel_format = pixel_fmt;
+    pixels_have_mips = true;
+    pixels_level = skip;
+    source_loaded = true;
+    dirty = false;
+    return true;
 }
 
 bool Texture2D::is_readable() {
@@ -356,7 +520,14 @@ void Texture2D::sampled_size(int& w, int& h) const {
 
 gfx::Texture* Texture2D::gpu() {
     if (pack_source >= 0) texture_pack::materialize(this);
-    if (source && !source_loaded) load_source();
+    if (source && !source_loaded) {
+        if (gfx::Device* dev = device(); dev && !readable) {
+            if (upload_failed_frame == player::state.frame_count) return tex.get();
+            if (stream_upload(dev)) return tex.get();
+        } else {
+            load_source();
+        }
+    }
     if (!dirty) return tex.get();
     // `dirty` stays set until the pixels are on the device: with no device, or no memory for the
     // texture now, a use in a later frame tries again.
