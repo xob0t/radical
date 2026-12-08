@@ -861,6 +861,60 @@ int main() {
         destroy(parent);
     }
 
+    // 17. Sliver polygons that pass geom::convex_hull (weld = 0.5*b2_linearSlop) but fail Box2D's stricter
+    //     b2PolygonShape::Set (4*b2_linearSlop weld / 2*b2_linearSlop collinearity) must be dropped instead of
+    //     attaching an uninitialized m_count == 0 fixture.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        GameObject* wall = make_go("sliver_wall", {0, 0, 0});
+        auto* pc = new Collider2D(ClassID::PolygonCollider2D);
+        // Sliver triangle at (10, 10): area 0.0025 >> b2_linearSlop^2, edge >= 0.5, but height 0.005 < 2*b2_linearSlop
+        // so b2PolygonShape::Set() rejects it. Second path is a valid 2x2 square at (20, 20).
+        pc->paths = {
+            {{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.005f}},
+            {{20.0f, 20.0f}, {22.0f, 20.0f}, {22.0f, 22.0f}, {20.0f, 22.0f}},
+        };
+        wall->add_component(pc);
+        mark_dirty();
+
+        // A tiny BoxCollider2D whose width < 4*b2_linearSlop also fails b2PolygonShape::Set().
+        GameObject* tiny = make_go("tiny_box", {0, 0, 0});
+        Collider2D* tc = add_box(tiny, {0.01f, 1.0f});
+
+        // A dynamic circle moving straight through the origin, where uninitialized m_count == 0 fixtures used to
+        // land with garbage AABBs and normals.
+        GameObject* mover = make_go("mover", {-1.0f, 0.0f, 0.0f});
+        Collider2D* mc = add_circle(mover, 0.25f);
+        Rigidbody2D* mrb = add_body(mover);
+        mrb->gravity_scale = 0.0f;
+        steps(1);
+
+        expect(pc->fixtures.size() == 1, "PolygonCollider2D drops the Box2D-rejected sliver and keeps the valid path");
+        bool all_valid = !pc->fixtures.empty();
+        for (b2Fixture* f : pc->fixtures) {
+            const auto* poly = static_cast<const b2PolygonShape*>(f->GetShape());
+            if (!poly || poly->m_count < 3) all_valid = false;
+        }
+        expect(all_valid, "every PolygonCollider2D fixture has m_count >= 3");
+        expect(tc->fixtures.empty(), "tiny BoxCollider2D rejected by Box2D attaches no invalid fixture");
+
+        set_body_velocity(mrb, {5.0f, 0.0f});
+        steps(20);
+        const Vector3 p = mover->transform()->position();
+        const Vector2 v = body_velocity(mrb);
+        expect(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(v.x) && std::isfinite(v.y),
+               "mover crossing origin keeps finite position and velocity");
+        expect(std::fabs(p.x - 1.0f) < 0.05f && std::fabs(p.y) < 0.05f,
+               "mover passes cleanly through the origin without hitting a phantom fixture");
+        expect(count(EventKind::CollisionEnter, mc->instance_id, pc->instance_id) == 0,
+               "no phantom CollisionEnter with the sliver PolygonCollider2D");
+        settings().gravity = {0, -9.81f};
+        destroy(mover);
+        destroy(tiny);
+        destroy(wall);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

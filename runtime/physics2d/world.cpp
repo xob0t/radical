@@ -472,15 +472,19 @@ struct Shape {
 void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) {
     const float weld = 0.5f * b2_linearSlop;
     const float min_area = b2_linearSlop * b2_linearSlop;
-    auto polygon = [&](const geom::Path& pts, float extra_radius) {
+    auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
         geom::Path hull = geom::convex_hull(pts, weld);
-        if (hull.size() < 3 || geom::signed_area(hull) < min_area || hull.size() > size_t(b2_maxPolygonVertices)) return;
+        if (hull.size() < 3 || geom::signed_area(hull) < min_area || hull.size() > size_t(b2_maxPolygonVertices))
+            return false;
         b2Vec2 v[b2_maxPolygonVertices];
         for (size_t i = 0; i < hull.size(); i++) v[i] = {hull[i].x, hull[i].y};
         auto s = std::make_unique<b2PolygonShape>();
-        s->Set(v, int32(hull.size()));
+        // Box2D's b2ComputeHull welds at 4*b2_linearSlop and drops nearly-collinear points within 2*b2_linearSlop;
+        // when it rejects a sliver, Set() returns false and leaves m_count == 0 with uninitialized m_vertices/m_normals.
+        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return false;
         s->m_radius = b2_polygonRadius + std::max(0.0f, extra_radius);
         out.push_back({std::move(s), 1.0f});
+        return true;
     };
     auto circle = [&](Vector2 center, float r, float density = 1.0f) {
         if (!(r > 0) || !std::isfinite(center.x) || !std::isfinite(center.y)) return;
@@ -541,7 +545,7 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             }
             geom::DecomposeStats st;
             for (const geom::Path& piece : geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st))
-                polygon(piece, -1);
+                if (!polygon(piece, -1)) st.dropped++;
             if (st.dropped || st.forced_ears || st.self_crossings) {
                 static LogOnceLimit logged;
                 if (log_once_take(logged, 32) < 32)
@@ -987,7 +991,8 @@ public:
             PlatformEffector2D* e = effector_of(plat);
             if (!e) continue;
             if (e->use_collider_mask && !((e->collider_mask >> (detail::layer_of(other) & 31)) & 1u)) continue;
-            b2WorldManifold wm;
+            if (ct->GetManifold()->pointCount <= 0) continue;
+            b2WorldManifold wm{};
             ct->GetWorldManifold(&wm);
             const b2Vec2 out = side == 0 ? wm.normal : -wm.normal;  // from the platform toward the other collider
             Transform* t = transform_of(plat);
@@ -1216,9 +1221,10 @@ void find_collision_pairs(std::unordered_map<uint64_t, Pair>& out) {
         }
         p.info.friction = ct->GetFriction();
         p.info.bounciness = ct->GetRestitution();
-        b2WorldManifold wm;
-        ct->GetWorldManifold(&wm);
         const b2Manifold* m = ct->GetManifold();
+        if (m->pointCount <= 0) continue;
+        b2WorldManifold wm{};
+        ct->GetWorldManifold(&wm);
         // Box2D's normal points from fixture A to fixture B; ours from collider b (higher id) to collider a.
         const b2Vec2 n = ca->instance_id == p.a ? -wm.normal : wm.normal;
         for (int32 i = 0; i < m->pointCount; i++) {
