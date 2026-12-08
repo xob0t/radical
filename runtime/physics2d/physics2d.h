@@ -175,6 +175,9 @@ public:
     struct TriggerCache {
         b2Body* host = nullptr;
         float px = 0, py = 0, s = 0, c = 1;
+        float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        float aa_min_x = 0, aa_min_y = 0, aa_max_x = 0, aa_max_y = 0;
+        float aa_radius = 0;
         uint32_t build_seq = 0;
         uint32_t epoch = 0;
         uint32_t include_layers = 0;
@@ -184,6 +187,8 @@ public:
         bool own_body = false;
         bool moving = false;
         bool is_trigger = false;
+        bool is_aa_box = false;
+        bool aabb_valid = false;
         bool valid = false;
     } trigger_cache;
 
@@ -298,7 +303,7 @@ struct ContactPoint {
 };
 
 struct Event {
-    EventKind kind;
+    EventKind kind = EventKind::TriggerEnter;
     int32_t collider_a = 0, collider_b = 0;    // instance ids
     int32_t body_a = 0, body_b = 0;            // their Rigidbody2Ds' instance ids (0: none)
     Vector2 velocity_a{0, 0}, velocity_b{0, 0};
