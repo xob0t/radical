@@ -2276,14 +2276,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
             pr->persistent_asset)
             continue;
+        Material* mat = pr->active_material(0);
+        if (!mat) continue;
         if (frustum.valid) {
             Vector3 bc, be;
             if (particles::renderer_world_bounds(pr, bc, be, particle_bounds_stamp) &&
                 !frustum.intersects_aabb(bc, be))
                 continue;
         }
-        Material* mat = pr->active_material(0);
-        if (!mat) continue;
         int q = mat->queue();
         Drawable d;
         d.kind = Drawable::ParticleR;
@@ -2389,6 +2389,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         profile::counter("render: scene_lines"),    profile::counter("render: scene_trails"),
     };
     static std::vector<uint32_t> run_tiles;
+    static std::vector<const particles::ParticleSystemRenderer*> run_particles;
     static std::vector<SpriteBatchVert> batch_verts;
     static std::vector<uint16_t> batch_idx;
     for (size_t i = 0; i < list.size(); ) {
@@ -2446,8 +2447,33 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
                 case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
                 case Drawable::ParticleR: {
-                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
-                    with_mask_test(pr, [&] { particles::draw_renderer(pr); });
+                    auto* pr0 = static_cast<particles::ParticleSystemRenderer*>(d.obj);
+                    if (i + 1 < list.size() && list[i + 1].kind == Drawable::ParticleR) {
+                        const particles::ParticleBatchKey k0 = particles::particle_batch_key(pr0);
+                        if (k0.ok && material_allows_geometry_batching(k0.mat, nullptr, true)) {
+                            const particles::ParticleBatchKey k1 = particles::particle_batch_key(
+                                static_cast<particles::ParticleSystemRenderer*>(list[i + 1].obj));
+                            if (k1.ok && k1.mat == k0.mat && k1.override_tex == k0.override_tex) {
+                                run_particles.clear();
+                                run_particles.push_back(pr0);
+                                size_t end = i + 1;
+                                while (end < list.size() && list[end].kind == Drawable::ParticleR) {
+                                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(list[end].obj);
+                                    if (end > i + 1) {
+                                        const particles::ParticleBatchKey kn = particles::particle_batch_key(pr);
+                                        if (!kn.ok || kn.mat != k0.mat || kn.override_tex != k0.override_tex) break;
+                                    }
+                                    run_particles.push_back(pr);
+                                    ++end;
+                                }
+                                particles::draw_renderer_batch(run_particles.data(), run_particles.size());
+                                run_particles.clear();
+                                i = end - 1;
+                                break;
+                            }
+                        }
+                    }
+                    with_mask_test(pr0, [&] { particles::draw_renderer(pr0); });
                     break;
                 }
                 case Drawable::TilemapR: {

@@ -22,9 +22,10 @@ struct Frame {
     // emitter_pos by their birth time, in world and custom space) and its length.
     Vector3 prev_emitter_pos{0, 0, 0};
     float step_dt = 0;
+    bool space_is_identity = false;
 
-    Vector3 to_world(Vector3 p) const { return space_pos + space_rot * mul(space_scale, p); }
-    Vector3 vector_to_world(Vector3 v) const { return space_rot * mul(space_scale, v); }
+    Vector3 to_world(Vector3 p) const { return space_is_identity ? p : space_pos + space_rot * mul(space_scale, p); }
+    Vector3 vector_to_world(Vector3 v) const { return space_is_identity ? v : space_rot * mul(space_scale, v); }
 };
 
 // The texture sheet frame a particle shows (0 .. frames-1): frame over time (lifetime, speed or FPS) plus the start

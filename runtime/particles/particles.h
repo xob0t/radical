@@ -140,6 +140,8 @@ struct MinMaxCurve {
     }
     // Whether the value changes with time (a curve), so a per-step value has to be evaluated per particle.
     bool varies() const { return mode == kCurve || mode == kTwoCurves; }
+    // Whether evaluation uses the per-particle random `r`.
+    bool needs_random() const { return mode == kTwoCurves || mode == kTwoConstants; }
     float max_value() const;
 };
 
@@ -177,6 +179,8 @@ struct MinMaxGradient {
     }
     Gradient& edit_max_gradient() { return gradients.ensure().max_gradient; }
     Gradient& edit_min_gradient() { return gradients.ensure().min_gradient.ensure(); }
+    // Whether evaluation uses the per-particle random `r`.
+    bool needs_random() const { return mode == kTwoColors || mode == kTwoGradients || mode == kRandomColor; }
     Color eval(float t, float r) const;
 };
 
@@ -540,6 +544,16 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
                            int64_t cache_stamp = -1);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
+// Batch key for merging consecutive compatible ParticleSystemRenderers into one transient draw call.
+struct ParticleBatchKey {
+    render::Material* mat = nullptr;
+    render::Texture* override_tex = nullptr;
+    bool ok = false;
+};
+ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r);
+// Draws a run of consecutive compatible ParticleSystemRenderers (same ParticleBatchKey) in as few
+// transient draw calls as 16-bit indexing allows (up to 16,383 quads per draw).
+void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
 // (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
 // ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the
