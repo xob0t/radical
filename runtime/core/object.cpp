@@ -1087,15 +1087,30 @@ void notify_persistent_asset_changed(Object* o) {
     }
 }
 
+namespace {
+std::atomic<UiStructureHook> g_ui_structure_hook{nullptr};
+}
+
+void set_ui_structure_hook(UiStructureHook hook) { g_ui_structure_hook.store(hook, std::memory_order_release); }
+
 uint64_t ui_structure_generation() { return g_ui_structure_gen.load(std::memory_order_acquire); }
 
 void notify_ui_structure_changed() { g_ui_structure_gen.fetch_add(1, std::memory_order_release); }
+
+void notify_ui_structure_changed_for(const GameObject* go) {
+    if (go) {
+        if (UiStructureHook hook = g_ui_structure_hook.load(std::memory_order_acquire)) {
+            if (hook(go)) return;
+        }
+    }
+    notify_ui_structure_changed();
+}
 
 void GameObject::apply_active_in_hierarchy(bool v) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
     if (changed && activity_observer_mask_ != 0) {
-        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed();
+        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         notify_activity_changed(this);
     }
 }
@@ -1114,7 +1129,7 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
     if (changed && activity_observer_mask_ != 0) {
-        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed();
+        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         notify_activity_changed(this);
     }
     if (!changed && !force_children) return;
@@ -1133,7 +1148,10 @@ void Component::unlink_component() {
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
-        if (old_go->has_activity_observer(GameObject::kObserverUi)) notify_ui_structure_changed();
+        if (old_go->has_activity_observer(GameObject::kObserverUi)) {
+            if (class_id == ClassID::Canvas) notify_ui_structure_changed();
+            else notify_ui_structure_changed_for(old_go);
+        }
         if (is_activity_observed_component(this)) notify_component_attach(this);
         // Transform::unlink_transform() already detached and propagated children before ~Transform() ran.
         if (is_transform_component(this)) old_go->refresh_active_in_hierarchy(false);
@@ -1148,15 +1166,24 @@ Component::~Component() {
 }
 
 void Transform::unlink_transform() {
+    Transform* old_parent = parent;
     const bool ui_touched =
         (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
-        (parent && parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi));
+        (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi));
+    if (ui_touched) {
+        if (game_object && game_object->has_activity_observer(GameObject::kObserverCanvas)) {
+            notify_ui_structure_changed();
+        } else if (old_parent && old_parent->game_object) {
+            notify_ui_structure_changed_for(old_parent->game_object);
+        } else {
+            notify_ui_structure_changed_for(game_object);
+        }
+    }
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
     }
-    if (ui_touched) notify_ui_structure_changed();
     std::vector<Transform*> detached;
     detached.swap(children);
     for (Transform* child : detached) {
@@ -1185,8 +1212,11 @@ void GameObject::unlink_game_object() {
     Transform* tr = transform();
     const uint8_t prev_mask = activity_observer_mask_;
     const bool notify_obs = prev_mask != 0;
+    if (prev_mask & kObserverUi) {
+        if (prev_mask & kObserverCanvas) notify_ui_structure_changed();
+        else notify_ui_structure_changed_for(this);
+    }
     activity_observer_mask_ = 0;
-    if (prev_mask & kObserverUi) notify_ui_structure_changed();
     std::vector<Component*> old_comps;
     old_comps.swap(components);
     for (Component* c : old_comps) {
@@ -1301,8 +1331,13 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
     c->game_object = this;
     components.push_back(c);
-    if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
-        notify_ui_structure_changed();
+    if (c->class_id == ClassID::Canvas) {
+        if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
+            notify_ui_structure_changed();
+    } else {
+        if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
+        if (old_go && old_go->has_activity_observer(kObserverUi)) notify_ui_structure_changed_for(old_go);
+    }
     if (uint8_t obs = activity_observer_bit(c)) {
         activity_observer_mask_ |= obs;
         notify_component_attach(c);
@@ -1435,9 +1470,10 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         world_y = transform_vector({0.0f, 1.0f, 0.0f});
         world_z = transform_vector({0.0f, 0.0f, 1.0f});
     }
+    Transform* old_parent = parent;
     const bool ui_touched =
         (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
-        (parent && parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
+        (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (new_parent && new_parent->game_object &&
          new_parent->game_object->has_activity_observer(GameObject::kObserverUi));
     if (parent) {
@@ -1457,7 +1493,16 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
             propagate(propagate, this);
         }
     }
-    if (ui_touched) notify_ui_structure_changed();
+    if (ui_touched) {
+        if (game_object && game_object->has_activity_observer(GameObject::kObserverCanvas)) {
+            notify_ui_structure_changed();
+        } else {
+            if (old_parent && old_parent->game_object) notify_ui_structure_changed_for(old_parent->game_object);
+            if (new_parent && new_parent->game_object) notify_ui_structure_changed_for(new_parent->game_object);
+            if ((!old_parent || !old_parent->game_object) && (!new_parent || !new_parent->game_object))
+                notify_ui_structure_changed();
+        }
+    }
     if (world_position_stays) {
         set_position(world_pos);
         set_rotation(world_rot);

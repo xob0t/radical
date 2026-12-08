@@ -3483,16 +3483,16 @@ bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* mater
 
 bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const PropertySheet* override_props,
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
-                             bool camera_pass_only, const gfx::DrawCall& call) {
+                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated) {
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
         return false;
 
-    const bool ready = cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
+    const bool ready = prevalidated ? true : cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
     if (ready) {
-        bool need_env_update = b.always_update_env;
-        if (!need_env_update && !b.env_params.empty()) {
+        if (!b.env_params.empty()) {
+            bool need_env_update = false;
             if (b.target_w != g_target_w || b.target_h != g_target_h ||
                 std::memcmp(b.world.m, world.m, sizeof(world.m)) != 0 ||
                 std::memcmp(b.view.m, g_gl.view.m, sizeof(g_gl.view.m)) != 0 ||
@@ -3509,34 +3509,95 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     need_env_update = true;
                 }
             }
+            if (need_env_update) {
+                DrawEnv env = make_env(world);
+                for (const auto& ep : b.env_params) {
+                    auto& cb = b.cbs[ep.cb_index];
+                    const CBParam& cp = *ep.param;
+                    if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
+                    float v[16] = {};
+                    if (builtin_value(cp.prop, env, v)) {
+                        pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                    }
+                }
+                b.world = world;
+                b.view = g_gl.view;
+                b.proj = g_gl.proj;
+                b.target_w = g_target_w;
+                b.target_h = g_target_h;
+                b.camera = g_current;
+                b.cam_near = g_current ? g_current->near_clip : 0.3f;
+                b.cam_far = g_current ? g_current->far_clip : 1000.0f;
+                b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
+                b.cam_ortho = g_current ? g_current->orthographic : false;
+            }
         }
-        if (need_env_update && !b.env_params.empty()) {
-            DrawEnv env = make_env(world);
-            for (const auto& ep : b.env_params) {
-                auto& cb = b.cbs[ep.cb_index];
-                const CBParam& cp = *ep.param;
-                if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
-                float v[16] = {};
-                if (builtin_value(cp.prop, env, v)) {
+        if (!b.time_params.empty()) {
+            const float st = shader_time();
+            const float dt = player::state.delta_time;
+            if (std::memcmp(&b.last_shader_time, &st, sizeof(float)) != 0 ||
+                std::memcmp(&b.last_delta_time, &dt, sizeof(float)) != 0) {
+                for (const auto& ep : b.time_params) {
+                    auto& cb = b.cbs[ep.cb_index];
+                    const CBParam& cp = *ep.param;
+                    if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
+                    float v[4] = {};
+                    switch (ep.kind) {
+                        case Builtins::Time:
+                            v[0] = st / 20;
+                            v[1] = st;
+                            v[2] = st * 2;
+                            v[3] = st * 3;
+                            break;
+                        case Builtins::SinTime:
+                            v[0] = std::sin(st / 8);
+                            v[1] = std::sin(st / 4);
+                            v[2] = std::sin(st / 2);
+                            v[3] = std::sin(st);
+                            break;
+                        case Builtins::CosTime:
+                            v[0] = std::cos(st / 8);
+                            v[1] = std::cos(st / 4);
+                            v[2] = std::cos(st / 2);
+                            v[3] = std::cos(st);
+                            break;
+                        case Builtins::DeltaTime:
+                            v[0] = dt;
+                            v[1] = dt > 0 ? 1 / dt : 0;
+                            v[2] = dt;
+                            v[3] = dt > 0 ? 1 / dt : 0;
+                            break;
+                        default: continue;
+                    }
                     pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
                 }
+                b.last_shader_time = st;
+                b.last_delta_time = dt;
             }
-            b.world = world;
-            b.view = g_gl.view;
-            b.proj = g_gl.proj;
-            b.target_w = g_target_w;
-            b.target_h = g_target_h;
-            b.camera = g_current;
-            b.cam_near = g_current ? g_current->near_clip : 0.3f;
-            b.cam_far = g_current ? g_current->far_clip : 1000.0f;
-            b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
-            b.cam_ortho = g_current ? g_current->orthographic : false;
+        }
+        if (!b.cam_pos_params.empty()) {
+            Vector3 cp_pos{0.0f, 0.0f, 0.0f};
+            if (g_current && g_current->game_object && g_current->game_object->transform())
+                cp_pos = g_current->game_object->transform()->position();
+            if (std::memcmp(&b.cam_pos, &cp_pos, sizeof(Vector3)) != 0) {
+                const float v[4] = {cp_pos.x, cp_pos.y, cp_pos.z, 1.0f};
+                for (const auto& ep : b.cam_pos_params) {
+                    auto& cb = b.cbs[ep.cb_index];
+                    const CBParam& cp = *ep.param;
+                    if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
+                    pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                }
+                b.cam_pos = cp_pos;
+            }
         }
 
         for (const auto& cb : b.cbs) dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
-        for (const auto& ts : b.textures) {
+        for (auto& ts : b.textures) {
             gfx::Texture* g = ts.tex ? ts.tex->gpu() : nullptr;
-            if (!g) g = ts.default_gpu;
+            if (!g) {
+                if (!ts.default_gpu) ts.default_gpu = default_for(b.sd, ts.prop);
+                g = ts.default_gpu;
+            }
             dev->set_texture(ts.stage, ts.slot, g);
             if (ts.sampler_slot >= 0) dev->set_sampler(ts.stage, ts.sampler_slot, ts.tex ? ts.tex->sampler() : gfx::Sampler());
         }
@@ -3579,13 +3640,17 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                 const uint8_t kind = bi.kind_of(cp.prop);
                 if (kind != Builtins::None && kind != Builtins::WorldTransformParams &&
                     kind != Builtins::ColorSpaceDouble) {
-                    b.env_params.push_back({cb_idx, &cp});
                     if (kind == Builtins::Time || kind == Builtins::SinTime || kind == Builtins::CosTime ||
-                        kind == Builtins::DeltaTime || kind == Builtins::CameraPos) {
-                        b.always_update_env = true;
-                    } else if (kind == Builtins::ProjectionParams || kind == Builtins::ZBufferParams ||
-                               kind == Builtins::OrthoParams) {
-                        b.reads_camera_params = true;
+                        kind == Builtins::DeltaTime) {
+                        b.time_params.push_back({cb_idx, &cp, kind});
+                    } else if (kind == Builtins::CameraPos) {
+                        b.cam_pos_params.push_back({cb_idx, &cp, kind});
+                    } else {
+                        b.env_params.push_back({cb_idx, &cp, kind});
+                        if (kind == Builtins::ProjectionParams || kind == Builtins::ZBufferParams ||
+                            kind == Builtins::OrthoParams) {
+                            b.reads_camera_params = true;
+                        }
                     }
                 } else if (kind == Builtins::None) {
                     record_global_dep(b, cp.prop, props);
@@ -3609,12 +3674,15 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
         for (const TexBinding& tb : v.textures) {
             record_global_dep(b, tb.prop, props);
             Texture* t = texture_of(tb.prop, props);
-            gfx::Texture* def_gpu = default_for(props.shader, tb.prop);
             gfx::Texture* g = t ? t->gpu() : nullptr;
-            if (!g) g = def_gpu;
+            gfx::Texture* def_gpu = nullptr;
+            if (!g) {
+                def_gpu = default_for(props.shader, tb.prop);
+                g = def_gpu;
+            }
             dev->set_texture(stage, tb.slot, g);
             if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, t ? t->sampler() : gfx::Sampler());
-            b.textures.push_back({stage, tb.slot, tb.sampler_slot, t, def_gpu});
+            b.textures.push_back({stage, tb.slot, tb.sampler_slot, tb.prop, t, def_gpu});
         }
         for (const InlineSampler& is : v.samplers) {
             gfx::Sampler s;
@@ -3663,6 +3731,11 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.cam_far = g_current ? g_current->far_clip : 1000.0f;
     b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
     b.cam_ortho = g_current ? g_current->orthographic : false;
+    b.cam_pos = {0.0f, 0.0f, 0.0f};
+    if (g_current && g_current->game_object && g_current->game_object->transform())
+        b.cam_pos = g_current->game_object->transform()->position();
+    b.last_shader_time = shader_time();
+    b.last_delta_time = player::state.delta_time;
     b.valid = true;
 
     gfx::DrawCall geometry = call;

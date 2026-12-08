@@ -710,10 +710,14 @@ using ComponentAttachHook = void (*)(Component* c);
 void add_game_object_activity_hook(GameObjectActivityHook hook);
 void add_component_attach_hook(ComponentAttachHook hook);
 void notify_persistent_asset_changed(Object* o);
-// Monotonic structural generation for uGUI Canvas batch caches: bumped whenever any UI-observed
-// GameObject changes hierarchy/active state, sibling order, or components, or a UI asset retires.
+// Monotonic structural generation for uGUI Canvas batch caches: bumped globally when a UI asset
+// retires or a detached/unowned UI node changes, or targeted to the owning root Canvas via
+// notify_ui_structure_changed_for() so edits in one canvas do not invalidate unrelated canvases.
+using UiStructureHook = bool (*)(const GameObject* go);
+void set_ui_structure_hook(UiStructureHook hook);
 uint64_t ui_structure_generation();
 void notify_ui_structure_changed();
+void notify_ui_structure_changed_for(const GameObject* go);
 // Next Object::creation value to be assigned (monotonically increasing).
 uint32_t next_object_creation();
 

@@ -801,7 +801,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetSiblingIndex_Injected(System.IntPtr,Sys
     kids.insert(kids.begin() + index, t);
     if ((t->parent->game_object && t->parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (t->game_object && t->game_object->has_activity_observer(GameObject::kObserverUi))) {
-        notify_ui_structure_changed();
+        notify_ui_structure_changed_for(t->parent->game_object ? t->parent->game_object : t->game_object);
     }
 }
 

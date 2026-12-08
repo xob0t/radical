@@ -223,11 +223,13 @@ struct CachedDrawBinding {
     struct EnvParam {
         uint32_t cb_index = 0;
         const CBParam* param = nullptr;
+        uint8_t kind = 0;  // Builtins::Kind (used for fast time/camera-pos updates without make_env)
     };
     struct TexSlot {
         gfx::Stage stage = gfx::Stage::Fragment;
         int slot = 0;
         int sampler_slot = -1;
+        int32_t prop = -1;
         Texture* tex = nullptr;
         gfx::Texture* default_gpu = nullptr;
     };
@@ -264,7 +266,6 @@ struct CachedDrawBinding {
     uint8_t reserved_stencil = 0;
     bool valid = false;
 
-    bool always_update_env = false;
     bool reads_camera_params = false;
     Matrix4 world = Matrix4::identity();
     Matrix4 view = Matrix4::identity();
@@ -276,12 +277,17 @@ struct CachedDrawBinding {
     float cam_far = 0.0f;
     float cam_ortho_size = 0.0f;
     bool cam_ortho = false;
+    Vector3 cam_pos{0.0f, 0.0f, 0.0f};
+    float last_shader_time = 0.0f;
+    float last_delta_time = 0.0f;
 
     gfx::Program* vs = nullptr;
     gfx::Program* ps = nullptr;
     gfx::PipelineState state{};
     std::vector<CB> cbs;
-    std::vector<EnvParam> env_params;
+    std::vector<EnvParam> env_params;      // matrix / screen / camera-lens builtins
+    std::vector<EnvParam> time_params;     // _Time / _SinTime / _CosTime / unity_DeltaTime
+    std::vector<EnvParam> cam_pos_params;  // _WorldSpaceCameraPos
     std::vector<TexSlot> textures;
     std::vector<InlineSmp> inline_samplers;
     std::vector<TexelDep> texel_deps;
@@ -289,7 +295,6 @@ struct CachedDrawBinding {
 
     void clear() {
         valid = false;
-        always_update_env = false;
         reads_camera_params = false;
         dev = nullptr;
         mat = nullptr;
@@ -299,6 +304,8 @@ struct CachedDrawBinding {
         ps = nullptr;
         cbs.clear();
         env_params.clear();
+        time_params.clear();
+        cam_pos_params.clear();
         textures.clear();
         inline_samplers.clear();
         texel_deps.clear();
@@ -312,9 +319,11 @@ bool cached_draw_binding_ready(const CachedDrawBinding& binding, const Material*
                                const std::vector<std::string>* extra_keywords, bool camera_pass_only);
 // Submits `call` using `binding` when ready, or populates `binding` (from `override_props`) and submits.
 // Caller must pass non-null `override_props` whenever `cached_draw_binding_ready` returned false.
+// When `prevalidated` is true, the caller has just confirmed `cached_draw_binding_ready(...) == true`
+// with no intervening state mutations, avoiding a redundant second validation pass.
 bool submit_draw_call_cached(CachedDrawBinding& binding, Material* material, const PropertySheet* override_props,
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
-                             bool camera_pass_only, const gfx::DrawCall& call);
+                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated = false);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);

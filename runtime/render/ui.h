@@ -41,6 +41,11 @@ public:
     // at runtime); 0 while inactive. Unity leaves equal-sortingOrder overlay order undocumented, and this tie-break
     // matches the shipped game's observed startup behaviour.
     uint64_t enable_order = 0;
+    // Per-root-canvas structural generation for CanvasDrawCache invalidation so hierarchy/active edits
+    // inside one canvas do not invalidate unrelated canvases.
+    uint64_t structure_gen = 0;
+    // Slot index in ActiveCanvasTable (-1 when not indexed).
+    int32_t active_slot = -1;
 
     // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
     float last_driven_w = -1.0f;
