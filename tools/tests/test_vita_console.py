@@ -13,6 +13,7 @@
   stager wrote and verified; a recursive delete refuses names an FTP listing shouldn't give.
 """
 
+import argparse
 import contextlib
 import ftplib
 import hashlib
@@ -20,6 +21,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -1175,6 +1177,462 @@ class RunValidation(Quick):
         text = seen["run.txt"].decode("utf-8")
         self.assertIn("env RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run\n", text)
         self.assertNotIn("RADICAL_TEXTURE_PACK_SHA256", text)
+
+
+class SizedFakeConsole(FakeConsole):
+    """FakeConsole whose listing(), size(), get(), put(), and install() behave like a real Vita over FTP."""
+
+    def __init__(self, host=HOST):
+        super().__init__()
+        self.host = host
+        self.installed = []
+        self.puts = []
+
+    def size(self, p):
+        return len(self.files[p]) if p in self.files else None
+
+    def get(self, p):
+        if p not in self.files:
+            raise ftplib.error_perm(f"550 {p}")
+        return self.files[p]
+
+    def put(self, src, dst):
+        self.put_bytes(Path(src).read_bytes(), dst)
+
+    def put_bytes(self, data, p):
+        self.puts.append(p)
+        super().put_bytes(data, p)
+
+    def listing(self, folder):
+        if not self.exists(folder) or folder in self.files:
+            return None
+        names = {}
+        for k in list(self.files) + list(self.dirs):
+            if k.startswith(folder + "/"):
+                rest = k[len(folder) + 1:]
+                first = rest.split("/", 1)[0]
+                is_dir = "/" in rest or k in self.dirs
+                sz = 0 if is_dir else len(self.files.get(f"{folder}/{first}", b""))
+                prev_dir, prev_sz = names.get(first, (False, 0))
+                names[first] = (prev_dir or is_dir, 0 if (prev_dir or is_dir) else sz)
+        return [(n, d, sz) for n, (d, sz) in names.items()]
+
+    def install(self, vpk):
+        self.installed.append(str(vpk))
+        tid, _ = run.vpk_info(vpk)
+        app_dir = f"ux0:app/{tid}"
+        for k in list(self.files):
+            if k.startswith(app_dir + "/"):
+                del self.files[k]
+        self.mkdirs(app_dir)
+        with zipfile.ZipFile(vpk) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                rel = info.filename.replace("\\", "/").lstrip("/")
+                self.files[f"{app_dir}/{rel}"] = z.read(info)
+        # Simulate Vita promoter metadata files added on full install.
+        self.files[f"{app_dir}/sce_sys/package/head.bin"] = b"HEAD" * 8
+        self.files[f"{app_dir}/sce_sys/package/work.bin"] = b"WORK" * 8
+        return "Installed"
+
+
+def make_full_vpk(path, title_id="DEMO00001", eboot=b"EBOOT-V1", shader_cache=b"GXP-PACK-V1",
+                  cfg_lines=("data ux0:radical-data/demo/Data",), extra=None):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("sce_sys/param.sfo", make_sfo(title_id))
+        if eboot is not None:
+            z.writestr("eboot.bin", eboot)
+        if cfg_lines:
+            z.writestr("radical-game.txt", "\n".join(cfg_lines) + "\n")
+        if shader_cache is not None:
+            z.writestr("shader-cache.bin", shader_cache)
+        for rel, data in (extra or {}).items():
+            z.writestr(rel, data)
+
+
+class DeployAndIntegrity(Quick):
+    """eboot-only deploy, full-install fallback, and pre-run integrity verification."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="radical-deploy-"))
+
+    def test_eboot_only_deploy_and_up_to_date(self):
+        c = SizedFakeConsole()
+        v1 = self.dir / "v1.vpk"
+        v2 = self.dir / "v2.vpk"
+        make_full_vpk(v1, eboot=b"EBOOT-OLD-1111", extra={"cg/a.cg": b"shader-a"})
+        make_full_vpk(v2, eboot=b"EBOOT-NEW-22222222", extra={"cg/a.cg": b"shader-a"})
+
+        # 1. Not installed -> full install
+        with contextlib.redirect_stdout(io.StringIO()):
+            r1 = run.deploy_vpk(c, v1, run.inspect_vpk(v1), mode="auto")
+        self.assertEqual(r1["method"], "full")
+        self.assertEqual(len(c.installed), 1)
+
+        # 2. Same VPK again -> up-to-date (no install, no eboot upload)
+        c.puts.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r_same = run.deploy_vpk(c, v1, run.inspect_vpk(v1), mode="auto")
+        self.assertEqual(r_same["method"], "up-to-date")
+        self.assertEqual(len(c.installed), 1)
+        self.assertEqual(c.puts, [])
+
+        # 3. Code-only change (different eboot.bin, identical sce_sys/cg/shader-cache; promoter files ignored)
+        c.puts.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r2 = run.deploy_vpk(c, v2, run.inspect_vpk(v2), mode="auto")
+        self.assertEqual(r2["method"], "eboot-only")
+        self.assertEqual(len(c.installed), 1)  # no promoter reinstall
+        self.assertEqual(c.puts, ["ux0:app/DEMO00001/eboot.bin"])
+        self.assertEqual(c.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-NEW-22222222")
+
+    def test_deploy_falls_back_to_full_install_on_any_non_eboot_diff(self):
+        v1 = self.dir / "v1.vpk"
+        make_full_vpk(v1, eboot=b"EBOOT-1", shader_cache=b"SC-1111", extra={"cg/a.cg": b"cg-1"})
+
+        cases = [
+            ("shader-cache hash mismatch (same size)",
+             make_full_vpk, {"shader_cache": b"SC-2222", "extra": {"cg/a.cg": b"cg-1"}}, "hash mismatch"),
+            ("shader-cache size mismatch",
+             make_full_vpk, {"shader_cache": b"SC-LONGER", "extra": {"cg/a.cg": b"cg-1"}}, "size mismatch"),
+            ("cg shader changed",
+             make_full_vpk, {"shader_cache": b"SC-1111", "extra": {"cg/a.cg": b"cg-2"}}, "hash mismatch"),
+            ("extra file removed in new VPK",
+             make_full_vpk, {"shader_cache": b"SC-1111", "extra": {}}, "extra 1"),
+            ("new file added in VPK",
+             make_full_vpk, {"shader_cache": b"SC-1111", "extra": {"cg/a.cg": b"cg-1", "cg/b.cg": b"cg-b"}}, "missing 1"),
+            ("radical-game.txt changed",
+             make_full_vpk, {"shader_cache": b"SC-1111", "cfg_lines": ("data ux0:radical-data/demo/Data", "env RADICAL_X=1"),
+                             "extra": {"cg/a.cg": b"cg-1"}}, "size mismatch"),
+        ]
+        for idx, (label, builder, kwargs, expect_reason) in enumerate(cases):
+            with self.subTest(label):
+                c = SizedFakeConsole()
+                c.install(v1)
+                v_next = self.dir / f"case_{idx}.vpk"
+                builder(v_next, eboot=b"EBOOT-2", **kwargs)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    res = run.deploy_vpk(c, v_next, run.inspect_vpk(v_next), mode="auto")
+                self.assertEqual(res["method"], "full")
+                self.assertIn(expect_reason, res["reason"])
+                self.assertEqual(len(c.installed), 2)
+
+        # Forced full mode always runs full install even when console matches
+        c = SizedFakeConsole()
+        c.install(v1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = run.deploy_vpk(c, v1, run.inspect_vpk(v1), mode="full")
+        self.assertEqual(res["method"], "full")
+        self.assertEqual(len(c.installed), 2)
+
+        # FTP STOR error falls back cleanly to full install
+        c = SizedFakeConsole()
+        c.install(v1)
+        v2 = self.dir / "v2_stor_err.vpk"
+        make_full_vpk(v2, eboot=b"EBOOT-DIFFERENT", shader_cache=b"SC-1111", extra={"cg/a.cg": b"cg-1"})
+        c.put_bytes = mock.Mock(side_effect=ftplib.error_perm("550 read-only"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = run.deploy_vpk(c, v2, run.inspect_vpk(v2), mode="auto")
+        self.assertEqual(res["method"], "full")
+        self.assertIn("STOR", res["reason"])
+
+    def test_verify_integrity_and_cross_console_checks(self):
+        c = SizedFakeConsole()
+        vpk = self.dir / "app.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-BIN", shader_cache=b"SHADER-BIN")
+        meta = run.inspect_vpk(vpk)
+        c.install(vpk)
+
+        data_dir = "ux0:radical-data/demo/Data"
+        stage_sha = digest("stage-1")
+        manifest_bytes = b"MANIFEST-BYTES"
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        c.files[f"{data_dir}/globalgamemanagers"] = b"ggm"
+        c.files[f"{data_dir}/.radical-stage"] = (stage_sha + "\n").encode()
+        c.files[f"{data_dir}/{device.OWNER_FILE}"] = device.owner_marker("stager", stage_sha)
+        c.files[f"{data_dir}/radical-textures.required"] = (manifest_sha + "\n").encode()
+        c.files[f"{data_dir}/radical-textures/manifest.bin"] = manifest_bytes
+
+        # All matching -> passes and returns hashes
+        rep = run.verify_integrity(
+            c, meta, data_dir, "", verify_eboot_hash=True,
+            expect_build_id=meta.build_id, expect_data_sha=manifest_sha[:12],
+            expect_shader_sha=meta.shader_cache_sha256[:12],
+        )
+        self.assertEqual(rep["eboot_sha256"], meta.eboot_sha256)
+        self.assertEqual(rep["shader_cache_sha256"], meta.shader_cache_sha256)
+        self.assertEqual(rep["stage_digest"], stage_sha)
+        self.assertEqual(rep["texture_subst_sha256"], manifest_sha)
+
+        # Mismatched expected build ID / data SHA / shader SHA
+        with self.assertRaises(device.Failed):
+            run.verify_integrity(c, meta, data_dir, "", expect_build_id="DEMO00001:deadbeef")
+        with self.assertRaises(device.Failed):
+            run.verify_integrity(c, meta, data_dir, "", expect_data_sha="0" * 16)
+        with self.assertRaises(device.Failed):
+            run.verify_integrity(c, meta, data_dir, "", expect_shader_sha="f" * 16)
+
+        # Corrupted shader-cache.bin on console
+        c.files["ux0:app/DEMO00001/shader-cache.bin"] = b"STALE-PACK"
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, data_dir, "")
+        self.assertIn("shader-cache.bin", str(e.exception))
+        c.files["ux0:app/DEMO00001/shader-cache.bin"] = b"SHADER-BIN"
+
+        # Stale eboot.bin on console with verify_eboot_hash=True (--no-install)
+        c.files["ux0:app/DEMO00001/eboot.bin"] = b"OLD-EBOOT"
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, data_dir, "", verify_eboot_hash=True)
+        self.assertIn("eboot.bin", str(e.exception))
+        c.files["ux0:app/DEMO00001/eboot.bin"] = b"EBOOT-BIN"
+
+        # Mismatched radical-textures.required vs manifest.bin (stale staged data)
+        c.files[f"{data_dir}/radical-textures/manifest.bin"] = b"OLD-MANIFEST"
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, data_dir, "")
+        self.assertIn("texture substitution pack mismatch", str(e.exception))
+        c.files[f"{data_dir}/radical-textures/manifest.bin"] = manifest_bytes
+
+        # Cross-console integrity check: identical passes, differing stage_digest fails unless allow_stage_diff=True,
+        # while differing texture_subst_sha256 always fails even with allow_stage_diff=True.
+        rep2 = dict(rep, host=FALLBACK)
+        run.check_cross_console_integrity([rep, rep2])
+        rep_stale = dict(rep2, stage_digest=digest("stale-stage"))
+        with self.assertRaises(device.Failed) as e:
+            run.check_cross_console_integrity([rep, rep_stale])
+        self.assertIn("staged data digest", str(e.exception))
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.check_cross_console_integrity([rep, rep_stale], allow_stage_diff=True)
+        rep_bad_subst = dict(rep2, texture_subst_sha256=digest("other-subst"))
+        with self.assertRaises(device.Failed) as e:
+            run.check_cross_console_integrity([rep, rep_bad_subst], allow_stage_diff=True)
+        self.assertIn("texture substitution pack", str(e.exception))
+
+
+class AbRunner(Quick):
+    """A/B schedules, frame metrics, phase timings, per-device comparison, and busy-console fallback."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="radical-ab-"))
+
+    def test_build_ab_schedules(self):
+        self.assertEqual(run.build_ab_schedules([HOST], "auto", 2), {HOST: ["A", "B", "B", "A"]})
+        self.assertEqual(
+            run.build_ab_schedules([HOST, FALLBACK], "auto", 2),
+            {HOST: ["A", "B"], FALLBACK: ["B", "A"]},
+        )
+        self.assertEqual(
+            run.build_ab_schedules([HOST, FALLBACK], "auto", 4),
+            {HOST: ["A", "B", "B", "A"], FALLBACK: ["B", "A", "A", "B"]},
+        )
+        self.assertEqual(
+            run.build_ab_schedules([HOST, FALLBACK], "abba", 2),
+            {HOST: ["A", "B", "B", "A"], FALLBACK: ["B", "A", "A", "B"]},
+        )
+        with self.assertRaises(ValueError):
+            run.build_ab_schedules([HOST], "aaa", 2)
+        with self.assertRaises(ValueError):
+            run.build_ab_schedules([HOST], "auto", 0)
+
+    def test_parse_run_metrics_and_phase_timings(self):
+        d = self.dir / "run1"
+        d.mkdir()
+        (d / "radical.log").write_text(
+            "I stats    start-up: frame 0 ended 19500 ms after the process started\n"
+            "I Debug    RUB_PERF_SEG seg=1/1 frames=20-39 n=20 fps=25.00\n"
+            "I host     done in 30.2 s, exit code 0\n"
+            "I host     RESULT exit 0\n",
+            encoding="utf-8",
+        )
+        lines = ["frame\twork_ms\thost_ms"]
+        lines.append("0\t1000.0\t0.1")
+        for f in range(1, 20):
+            lines.append(f"{f}\t500.0\t0.0")  # 19 * 0.5 s = 9.5 s warp
+        # Measurement window 20..39: 17 frames @ 40 ms + 3 stall frames @ 60 ms
+        for f in range(20, 37):
+            lines.append(f"{f}\t40.0\t0.0")
+        for f in range(37, 40):
+            lines.append(f"{f}\t60.0\t0.0")
+        (d / "frames.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        m = run.parse_run_metrics(d, stall_ms=50.0, lock_wait_s=1.2, deploy_s=7.5, verify_s=0.8, wall_s=31.0, fetch_s=0.9)
+        self.assertEqual(m["frames_range"], "20-39")
+        self.assertEqual(m["window_source"], "log")
+        self.assertEqual(m["frame_count"], 20)
+        self.assertAlmostEqual(m["work_p50"], 40.0)
+        self.assertAlmostEqual(m["work_p90"], 60.0)
+        self.assertEqual(m["stalls"], 3)
+        # 17*40 + 3*60 = 860 ms = 0.86 s -> 20 / 0.86 = 23.2558 fps
+        self.assertAlmostEqual(m["phases"]["measurement_window_s"], 0.86, places=3)
+        self.assertAlmostEqual(m["fps"], 20.0 / 0.86, places=2)
+        self.assertAlmostEqual(m["phases"]["boot_to_frame0_s"], 19.5, places=3)
+        self.assertAlmostEqual(m["phases"]["scene_warp_s"], 9.5, places=3)
+        self.assertAlmostEqual(m["phases"]["lock_wait_s"], 1.2, places=3)
+        self.assertAlmostEqual(m["phases"]["deploy_s"], 7.5, places=3)
+
+        # Explicit --window overrides log marker
+        m2 = run.parse_run_metrics(d, window="20-36", stall_ms=50.0)
+        self.assertEqual(m2["frames_range"], "20-36")
+        self.assertEqual(m2["window_source"], "arg")
+        self.assertEqual(m2["stalls"], 0)
+
+    def test_summarize_ab_compares_each_device_only_with_itself(self):
+        def make_run(idx, state, p50, p90, fps, stalls):
+            return {
+                "index": idx, "state": state, "rc": 0, "why": None,
+                "metrics": {
+                    "frames_range": "20-119", "frame_count": 100,
+                    "work_p50": p50, "work_p90": p90, "work_p99": p90 + 5, "work_max": p90 + 10,
+                    "fps": fps, "stall_ms": 50.0, "stalls": stalls,
+                    "phases": {"lock_wait_s": 0.1, "deploy_s": 5.0 if idx == 1 else 0.0,
+                               "verify_s": 0.5 if idx == 1 else 0.0, "boot_to_frame0_s": 20.0,
+                               "scene_warp_s": 30.0, "measurement_window_s": 30.0, "wall_s": 82.0, "fetch_s": 1.0},
+                },
+            }
+
+        # Device 1 is 10 ms slower than Device 2 overall, but both show the exact same -4 ms improvement for B.
+        dev1 = {
+            "host": HOST, "deploy": {"method": "eboot-only", "elapsed_s": 8.0, "reason": "ok"},
+            "integrity": {"build_id": "DEMO00001:abc", "eboot_sha256": "a" * 64, "shader_cache_sha256": "b" * 64,
+                          "stage_digest": "c" * 64, "texture_subst_sha256": "d" * 64},
+            "lock_wait_s": 0.1, "device_time_s": 170.0,
+            "runs": [make_run(1, "A", 40.0, 50.0, 25.0, 10), make_run(2, "B", 36.0, 46.0, 27.5, 4)],
+        }
+        dev2 = {
+            "host": FALLBACK, "deploy": {"method": "eboot-only", "elapsed_s": 8.2, "reason": "ok"},
+            "integrity": {"build_id": "DEMO00001:abc", "eboot_sha256": "a" * 64, "shader_cache_sha256": "b" * 64,
+                          "stage_digest": "c" * 64, "texture_subst_sha256": "d" * 64},
+            "lock_wait_s": 0.2, "device_time_s": 168.0,
+            "runs": [make_run(1, "B", 26.0, 36.0, 37.5, 2), make_run(2, "A", 30.0, 40.0, 33.0, 8)],
+        }
+        summary = run.summarize_ab([dev1, dev2], label_a="off", label_b="on", wall_total_s=172.0)
+        self.assertTrue(summary["all_passed"])
+        self.assertAlmostEqual(summary["per_device"][0]["delta"]["work_p50_ms"], -4.0)
+        self.assertAlmostEqual(summary["per_device"][1]["delta"]["work_p50_ms"], -4.0)
+        self.assertAlmostEqual(summary["combined_delta"]["work_p50_ms"], -4.0)
+        self.assertAlmostEqual(summary["combined_delta"]["stalls"], -6.0)
+        text = run.format_ab_summary(summary)
+        self.assertIn("Within-device delta (on - off on 192.0.2.10)", text)
+        self.assertIn("Within-device delta (on - off on 192.0.2.11)", text)
+        self.assertIn("Combined within-device delta (on - off, 2 consoles, 2 balanced pairs)", text)
+        self.assertIn("phases: lock=", text)
+
+    def test_single_console_ab_deploys_once_and_switches_env_only(self):
+        c = SizedFakeConsole()
+        vpk = self.dir / "ab.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-AB", shader_cache=b"SC-AB")
+        meta = run.inspect_vpk(vpk)
+        c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+        c.files["ux0:radical-data/demo/Data/.radical-stage"] = (digest("stage-ab") + "\n").encode()
+
+        seen_envs = []
+
+        def fake_launch(con, title, log_path, marker_re, seconds, perf_log):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen_envs.append(rtxt)
+            is_b = "env RADICAL_TEST_OPT=1" in rtxt
+            ms = 30.0 if is_b else 40.0
+            m_id = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt)
+            rid = m_id.group(1)
+            log = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                f"I stats    start-up: frame 0 ended 15000 ms after the process started\n"
+                f"I Debug    RUB_PERF_SEG seg=1/1 frames=10-29 n=20\n"
+                f"I host     done in 25.0 s, exit code 0\n"
+                f"I host     RESULT exit 0\n"
+            ).encode()
+            rows = ["frame\twork_ms\thost_ms", "0\t500.0\t0.0"]
+            rows += [f"{f}\t100.0\t0.0" for f in range(1, 10)]
+            rows += [f"{f}\t{ms:.1f}\t0.0" for f in range(10, 30)]
+            con.files[f"{out_dir}/radical.log"] = log
+            con.files[f"{out_dir}/frames.tsv"] = ("\n".join(rows) + "\n").encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 30\n"
+            return log, 25.0, "ended"
+
+        args = argparse.Namespace(
+            vpk=str(vpk), frames=30, seconds=60,
+            env=["RADICAL_FIXED_DT=50"], env_a=["RADICAL_TEST_OPT=0"], env_b=["RADICAL_TEST_OPT=1"],
+            label_a="off", label_b="on", input=None, clear_saves=False, keep_cache=True,
+            no_install=False, deploy="auto", window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+            stall_ms=50.0, expect_build_id=meta.build_id, expect_data_sha=digest("stage-ab")[:12],
+            expect_shader_sha=meta.shader_cache_sha256[:12],
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c, meta, args, ["A", "B", "B", "A"], self.dir / "out")
+
+        self.assertEqual(len(c.installed), 1)  # installed ONCE for all 4 runs
+        self.assertEqual(len(seen_envs), 4)
+        self.assertIn("env RADICAL_TEST_OPT=0", seen_envs[0])
+        self.assertIn("env RADICAL_TEST_OPT=1", seen_envs[1])
+        self.assertIn("env RADICAL_TEST_OPT=1", seen_envs[2])
+        self.assertIn("env RADICAL_TEST_OPT=0", seen_envs[3])
+        self.assertEqual(len(res["runs"]), 4)
+        self.assertTrue(all(r["rc"] == 0 for r in res["runs"]))
+        self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", c.files)
+
+        summary = run.summarize_ab([res], label_a="off", label_b="on", wall_total_s=100.0)
+        self.assertAlmostEqual(summary["per_device"][0]["delta"]["work_p50_ms"], -10.0)
+
+    def test_parallel_acquire_skips_busy_console_and_uses_free_one(self):
+        """With two configured consoles and one lock held, _acquire_ab_workers skips the busy console and runs on the
+        free console under its own lock, then releases cleanly."""
+        if os.name != "nt":
+            self.skipTest("lock.py is Windows-only")
+        cfg_dir = Path(tempfile.mkdtemp(prefix="radical-ab-locks-"))
+        lock1 = cfg_dir / "c1.lock"
+        lock2 = cfg_dir / "c2.lock"
+        cfg = cfg_dir / "local.json"
+        cfg.write_text(json.dumps({"consoles": {
+            HOST: {"lock": str(lock1)},
+            FALLBACK: {"lock": str(lock2)},
+        }}), encoding="utf-8")
+        # Hold HOST's lock (manual take with no pid line -> never stale)
+        lock1.write_text("other: busy 10:00\n", encoding="utf-8")
+
+        ctrl_root = cfg_dir / "ctrl"
+        ctrl_root.mkdir()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            acquired = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: parallel", wait_s=0)
+            try:
+                self.assertEqual(list(acquired.keys()), [FALLBACK])
+                self.assertTrue(lock2.is_file())
+                # Tell worker to abort cleanly so lock.py releases lock2
+                p, cdir, _ = acquired[FALLBACK]
+                run._write_json_atomic(cdir / "abort.json", {"abort": True})
+                p.wait(timeout=15)
+            finally:
+                for p, cdir, _ in acquired.values():
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+            self.assertFalse(lock2.exists())
+            self.assertTrue(lock1.exists())  # busy lock untouched
+
+            # Now free lock1 and acquire BOTH consoles in parallel
+            lock1.unlink()
+            acquired2 = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: parallel2", wait_s=0)
+            try:
+                self.assertEqual(set(acquired2.keys()), {HOST, FALLBACK})
+                self.assertTrue(lock1.is_file())
+                self.assertTrue(lock2.is_file())
+                for p, cdir, _ in acquired2.values():
+                    run._write_json_atomic(cdir / "abort.json", {"abort": True})
+                for p, _, _ in acquired2.values():
+                    p.wait(timeout=15)
+            finally:
+                for p, _, _ in acquired2.values():
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=5)
+            self.assertFalse(lock1.exists())
+            self.assertFalse(lock2.exists())
 
 
 if __name__ == "__main__":
