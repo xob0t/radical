@@ -67,15 +67,9 @@ void put_i32(void* base, int off, int32_t v) {
     if (off >= 0) std::memcpy(static_cast<char*>(base) + off, &v, 4);
 }
 
-struct Desc {
-    int32_t width = 0, height = 0, msaa = 1, volume = 1, mips = 1, gformat = 0, stencil = 0, depth = 0, dimension = 2,
-            shadow = 2, vr = 0, memoryless = 0;
-    uint32_t flags = 0;
-};
-
-Desc read_descriptor(const void* desc) {
+RenderTextureDescriptor read_descriptor(const void* desc) {
     const DescLayout& l = desc_layout();
-    Desc d;
+    RenderTextureDescriptor d;
     if (!l.ok) return d;
     d.width = get_i32(desc, l.width);
     d.height = get_i32(desc, l.height);
@@ -93,25 +87,7 @@ Desc read_descriptor(const void* desc) {
     return d;
 }
 
-void apply_descriptor(RenderTexture* rt, const Desc& d) {
-    rt->width = d.width;
-    rt->height = d.height;
-    rt->msaa = d.msaa;
-    rt->volume_depth = d.volume;
-    rt->mip_count = d.mips;
-    rt->color_format = d.gformat;
-    rt->graphics_format = d.gformat;
-    rt->stencil_format = d.stencil;
-    rt->depth_format = d.depth;
-    rt->dimension = d.dimension;
-    rt->shadow_sampling = d.shadow;
-    rt->vr_usage = d.vr;
-    rt->creation_flags = d.flags;
-    rt->memoryless = d.memoryless;
-    rt->use_mipmap = (d.flags & 1u) != 0;
-    rt->auto_generate_mips = (d.flags & 2u) != 0;
-    rt->srgb = (d.flags & 4u) != 0;
-}
+void apply_descriptor(RenderTexture* rt, const RenderTextureDescriptor& d) { rt->apply_descriptor(d); }
 
 void fill_descriptor(const RenderTexture* rt, void* desc) {
     const DescLayout& l = desc_layout();
@@ -648,7 +624,7 @@ RADICAL_ICALL("UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected(Sy
 
 RADICAL_ICALL("UnityEngine.RenderTexture::GetTemporary_Internal_Injected(UnityEngine.RenderTextureDescriptor&)", intptr_t,
               render_texture_get_temporary, (const void* desc)) {
-    Desc d = read_descriptor(desc);
+    RenderTextureDescriptor d = read_descriptor(desc);
     RenderTexture* rt = get_temporary(d.width, d.height, d.gformat, d.depth, d.msaa, d.mips, d.flags, d.dimension, d.volume);
     apply_descriptor(rt, d);
     return managed::return_object(rt);

@@ -324,6 +324,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     tex.stored_height = t.stored_height;
     tex.stored_mips = t.mips;
     tex.dirty = true;
+    bump_texture_state_generation();
     // Stored texels aren't the asset's pixels: a readable asset the pack approved becomes not readable now, and not
     // before (a substitution refused above leaves the asset readable, with its own data).
     tex.readable = false;

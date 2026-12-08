@@ -331,6 +331,7 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
     if (!db.load(h, t)) {
         source_loaded = true;
         dirty = false;
+        bump_texture_state_generation();
         return true;
     }
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
@@ -357,6 +358,7 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
         RWARN("texture", "%s: no pixel data", name.c_str());
         source_loaded = true;
         dirty = false;
+        bump_texture_state_generation();
         return true;
     }
     auto side = [](int s, int l) { return std::max(1, s >> l); };
@@ -728,6 +730,28 @@ RenderTexture::~RenderTexture() {
         forget_texture(this);
         unbind_render_target(this);
     }
+}
+
+void RenderTexture::apply_descriptor(const RenderTextureDescriptor& d) {
+    const bool size_changed = (width != d.width || height != d.height);
+    width = d.width;
+    height = d.height;
+    msaa = d.msaa;
+    volume_depth = d.volume;
+    mip_count = d.mips;
+    color_format = d.gformat;
+    graphics_format = d.gformat;
+    stencil_format = d.stencil;
+    depth_format = d.depth;
+    dimension = d.dimension;
+    shadow_sampling = d.shadow;
+    vr_usage = d.vr;
+    creation_flags = d.flags;
+    memoryless = d.memoryless;
+    use_mipmap = (d.flags & 1u) != 0;
+    auto_generate_mips = (d.flags & 2u) != 0;
+    srgb = (d.flags & 4u) != 0;
+    if (size_changed) bump_texture_state_generation();
 }
 
 namespace {
