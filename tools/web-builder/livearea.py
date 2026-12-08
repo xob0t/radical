@@ -38,6 +38,7 @@ FLAT_LIVEAREA_MAP = {
     'bg0.png': 'sce_sys/livearea/contents/bg0.png',
     'startup.png': 'sce_sys/livearea/contents/startup.png',
     'default_gate.png': 'sce_sys/livearea/contents/default_gate.png',
+    'gate.png': 'sce_sys/livearea/contents/gate.png',
     'template.xml': 'sce_sys/livearea/contents/template.xml',
 }
 XML_DISALLOWED_RE = re.compile(r'<!\s*(DOCTYPE|ENTITY)\b', re.IGNORECASE)
@@ -502,6 +503,11 @@ def validate_livearea(files: dict[str, bytes]) -> list[str]:
             _check_png_constraints(full_path, files[full_path], expected_size, allow_trns=allow_trns)
             referenced.add(target)
 
+        if not bg_targets:
+            raise ValueError(f'{template_path}: missing <livearea-background><image> entry')
+        if not startup_targets:
+            raise ValueError(f'{template_path}: missing <gate><startup-image> entry')
+
         for target in bg_targets:
             check_ref(target, '<image>', (840, 500), allow_trns=False)
         for target in startup_targets:
@@ -512,14 +518,9 @@ def validate_livearea(files: dict[str, bytes]) -> list[str]:
         for name, full_path in sorted(contents_entries.items()):
             if name not in referenced:
                 raise ValueError(f'unexpected unreferenced LiveArea file {full_path!r} (not named in template.xml)')
-    else:
-        for name, full_path in sorted(contents_entries.items()):
-            if name == 'bg0.png':
-                continue  # already validated above
-            if name in ('startup.png', 'default_gate.png'):
-                _check_png_constraints(full_path, files[full_path], (280, 158), allow_trns=True)
-            else:
-                raise ValueError(f'unexpected LiveArea entry {full_path!r} without template.xml')
+    elif contents_entries:
+        names_list = ', '.join(sorted(contents_entries.values()))
+        raise ValueError(f'LiveArea contents ({names_list}) require {template_path}')
 
     return sorted(files.keys())
 
@@ -670,8 +671,9 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
             for rel_path in validated_paths:
                 data = livearea_files[rel_path]
                 zi = zipfile.ZipInfo(filename=rel_path, date_time=ZIP_DATE_TIME)
+                zi.create_system = 3
                 zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = 0o644 << 16
+                zi.external_attr = (stat.S_IFREG | 0o644) << 16
                 dst_zf.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
                 digests[rel_path] = hashlib.sha256(data).hexdigest()
 
