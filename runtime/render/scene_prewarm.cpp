@@ -19,6 +19,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
+#include "render/texture_subst.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
@@ -53,17 +54,24 @@ bool is_renderer_class(ClassID id) {
     }
 }
 
-size_t estimate_texture_gpu_bytes(const Texture2D* tex, gfx::Device* dev) {
+size_t estimate_texture_gpu_bytes(const Texture2D* tex, gfx::Device* dev, bool* is_substituted = nullptr) {
+    if (is_substituted) *is_substituted = false;
     if (!tex || !dev) return 0;
-    int w = 0, h = 0;
-    tex->sampled_size(w, h);
-    if (w <= 0 || h <= 0) return 0;
     gfx::TextureDesc d;
-    d.width = w;
-    d.height = h;
-    d.format = tex->stored_width > 0 ? tex->pixel_format : fmt::to_device(tex->graphics_format);
-    if (d.format == gfx::Format::Unknown) d.format = gfx::Format::RGBA8;
-    d.mips = tex->stored_mips > 0 ? tex->stored_mips : std::max(1, tex->mip_count);
+    if (tex->stored_width <= 0 && tex->source && !tex->source_loaded &&
+        texture_subst::stored_desc(tex->source.file->name(), tex->source.path_id, d.width, d.height, d.format,
+                                   d.mips)) {
+        if (is_substituted) *is_substituted = true;
+    } else {
+        int w = 0, h = 0;
+        tex->sampled_size(w, h);
+        if (w <= 0 || h <= 0) return 0;
+        d.width = w;
+        d.height = h;
+        d.format = tex->stored_width > 0 ? tex->pixel_format : fmt::to_device(tex->graphics_format);
+        if (d.format == gfx::Format::Unknown) d.format = gfx::Format::RGBA8;
+        d.mips = tex->stored_mips > 0 ? tex->stored_mips : std::max(1, tex->mip_count);
+    }
     if (!dev->texture_supported(d)) {
         d.format = gfx::Format::RGBA8;
         d.mips = 1;
@@ -346,6 +354,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     struct PendingTex {
         Texture2D* tex = nullptr;
         size_t est_bytes = 0;
+        bool is_substituted = false;
     };
     std::vector<PendingTex> to_upload;
     to_upload.reserve(textures.size());
@@ -361,10 +370,11 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             stats.textures_already_ready++;
             continue;
         }
-        const size_t est = estimate_texture_gpu_bytes(tex, dev);
+        bool is_subst = false;
+        const size_t est = estimate_texture_gpu_bytes(tex, dev, &is_subst);
         stats.estimated_gpu_bytes += est;
         if (est < kMaxSharedEstimate) shared_bytes += est;
-        to_upload.push_back({tex, est});
+        to_upload.push_back({tex, est, is_subst});
     }
 
     if (!to_upload.empty()) {
@@ -378,10 +388,13 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             const int64_t free_heap = g_c_heap_probe ? g_c_heap_probe() : platform::c_heap_free_bytes();
             if (free_heap >= 0) {
                 if (size_t(free_heap) <= kMinFreeCHeap) break;
-                int w = 0, h = 0;
-                tex->sampled_size(w, h);
-                const size_t rgba_bytes = (w > 0 && h > 0) ? (size_t(w) * size_t(h) * 4) : 0;
-                const size_t decode_cost = std::max(item.est_bytes, rgba_bytes) + item.est_bytes;
+                size_t decode_cost = item.est_bytes * 2;
+                if (!item.is_substituted) {
+                    int w = 0, h = 0;
+                    tex->sampled_size(w, h);
+                    const size_t rgba_bytes = (w > 0 && h > 0) ? (size_t(w) * size_t(h) * 4) : 0;
+                    decode_cost = std::max(item.est_bytes, rgba_bytes) + item.est_bytes;
+                }
                 if (size_t(free_heap) - kMinFreeCHeap < decode_cost) continue;
             }
             const bool had_tex = (tex->tex != nullptr) && !tex->dirty;

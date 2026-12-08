@@ -203,6 +203,17 @@ bool stored_size(const std::string& file, int64_t path_id, int& width, int& heig
     return true;
 }
 
+bool stored_desc(const std::string& file, int64_t path_id, int& width, int& height, gfx::Format& format, int& mips) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    if (i < 0) return false;
+    const Texture& t = g->manifest.textures[size_t(i)];
+    width = t.stored_width;
+    height = t.stored_height;
+    format = device_format(t.format);
+    mips = std::max(1, int(t.mips));
+    return true;
+}
+
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
           const SourceHasher& hash_source) {
     if (!g) return Load::NotListed;
