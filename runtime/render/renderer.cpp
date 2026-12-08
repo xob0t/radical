@@ -3409,10 +3409,17 @@ void prewarm_postfx_temporary_rt() {
     }
     if (!screen_cam) return;
     const int32_t fmt = camera_effect_format(screen_cam, dev);
+    gfx::TextureDesc est_desc;
+    est_desc.width = bw;
+    est_desc.height = bh;
+    est_desc.format = dev->hdr_targets() ? fmt::to_device(fmt) : gfx::Format::RGBA8;
+    if (est_desc.format == gfx::Format::Unknown) est_desc.format = gfx::Format::RGBA8;
+    est_desc.render_target = true;
+    if (!dev->can_prewarm_textures(dev->texture_memory_for(est_desc), false)) return;
     RenderTexture* rt = get_temporary(bw, bh, fmt, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
     if (!rt) return;
     const bool was_created = rt->created();
-    if (!was_created && rt->create()) {
+    if (!was_created && rt->create_on(dev, /*fast_memory_only=*/true, /*no_reclaim=*/true)) {
         RLOG("render", "prewarmed post-process temporary RT %dx%d (%.2f MiB color)", bw, bh,
              double(temp_rt_color_bytes(rt)) / (1024.0 * 1024.0));
     }

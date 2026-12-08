@@ -727,7 +727,7 @@ D3D11Device::~D3D11Device() {
 std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
     // An injected failure is no memory: what the reclaim handler gives back is tried (gfx/device.h).
     while (take_injected_texture_failure())
-        if (!reclaim_memory(texture_memory_for(desc))) return nullptr;
+        if (desc.no_reclaim || !reclaim_memory(texture_memory_for(desc))) return nullptr;
     auto t = std::make_unique<D3DTexture>();
     t->owner = this;
     t->desc = desc;
