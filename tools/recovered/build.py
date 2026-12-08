@@ -2142,14 +2142,20 @@ def stage_il2cpp(p, a):
 
 # --- package --------------------------------------------------------------------------------------
 
-def vita_config(p, has_shader_cache=False):
+def vita_config(p, has_shader_cache=False, data_stage_sha256=None, texture_subst_sha256=None, texture_pack_sha256=None):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
+    stage_sha = data_stage_sha256 or v.data_stage_sha256
+    subst_sha = texture_subst_sha256 or v.texture_subst_sha256
+    pack_sha = texture_pack_sha256 or v.texture_pack_sha256
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
             f"title_id {v.title_id}\ntitle {v.title}\n"
             + (f"short_title {v.short_title}\n" if v.short_title else "")
             + f"data {v.data}\nplatform {v.platform}\n"
+            + (f"data_stage_sha256 {stage_sha}\n" if stage_sha else "")
             + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
+            + (f"texture_pack_sha256 {pack_sha}\n" if pack_sha else "")
+            + (f"texture_subst_sha256 {subst_sha}\n" if subst_sha else "")
             + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else "")
             + ("shader_cache app0:shader-cache.bin\n" if has_shader_cache else "")
             + "".join(f"{line}\n" for line in packs.vita_env_lines(v.env)))
@@ -2304,8 +2310,26 @@ def stage_package_vita(p, a, after):
     elif prev_shader_count > 0:
         log(f"package: WARNING: previous package included {prev_shader_count} pre-compiled GXP shaders, "
             "but neither --precompile-shaders nor --vita-shader-cache was passed; runtime will compile shaders on the Vita")
+    def _opt_cli_sha256(flag_name, attr_name):
+        raw = getattr(a, attr_name, None)
+        if not raw:
+            return None
+        val = raw.strip().lower()
+        if not packs.HEX64.fullmatch(val):
+            shutil.rmtree(dst)
+            sys.exit(f"package: {flag_name} {raw!r} is not 64 hex digits")
+        return val
+    stage_sha = _opt_cli_sha256("--vita-data-stage-sha256", "vita_data_stage_sha256")
+    subst_sha = _opt_cli_sha256("--vita-texture-subst-sha256", "vita_texture_subst_sha256")
+    pack_sha = _opt_cli_sha256("--vita-texture-pack-sha256", "vita_texture_pack_sha256")
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
-        f.write(vita_config(p, has_shader_cache=shader_cache_count > 0))
+        f.write(vita_config(
+            p,
+            has_shader_cache=shader_cache_count > 0,
+            data_stage_sha256=stage_sha,
+            texture_subst_sha256=subst_sha,
+            texture_pack_sha256=pack_sha,
+        ))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
                                 .encode("utf-8")).hexdigest()
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
@@ -2693,6 +2717,12 @@ def parser():
                     help="package (armv7): pre-compile all Vita Cg shaders ahead of time on Vita3K and pack into app0:shader-cache.bin")
     ap.add_argument("--vita-shader-cache", metavar="DIR",
                     help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
+    ap.add_argument("--vita-data-stage-sha256", metavar="HEX",
+                    help="package (armv7): pin expected .radical-stage SHA-256 in app0:radical-game.txt")
+    ap.add_argument("--vita-texture-subst-sha256", metavar="HEX",
+                    help="package (armv7): pin expected texture substitution manifest SHA-256 in app0:radical-game.txt")
+    ap.add_argument("--vita-texture-pack-sha256", metavar="HEX",
+                    help="package (armv7): pin expected texture pack manifest SHA-256 in app0:radical-game.txt")
     ap.add_argument("--schemas", help="package (armv7 --precompile-shaders): type-tree schemas directory")
     ap.add_argument("--radical-exe", help="package (armv7 --precompile-shaders): path to PC radical.exe")
     return ap

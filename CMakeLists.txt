@@ -66,6 +66,7 @@ add_library(radical_runtime OBJECT
   runtime/core/language.cpp
   runtime/core/object.cpp
   runtime/core/sha256.cpp
+  runtime/core/data_pack_check.cpp
   runtime/core/profile.cpp
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
@@ -247,6 +248,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   endfunction()
 
   radical_add_test(language SOURCES tests/core/language_test.cpp runtime/core/language.cpp)
+  radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
   radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
   radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
   # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
