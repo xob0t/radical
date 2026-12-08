@@ -6,7 +6,9 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "core/log.h"
@@ -238,6 +240,51 @@ double frame_end(int frame, double work_ms, int top) {
     g_frame_counters.clear();
     g_frame_covered_ns = 0;
     return covered_ms;
+}
+
+Counter* counter(const char* name);
+
+namespace {
+struct ScriptCounterKey {
+    const void* class_key;
+    std::string message;
+    bool operator==(const ScriptCounterKey& o) const {
+        return class_key == o.class_key && message == o.message;
+    }
+};
+struct ScriptCounterKeyHash {
+    size_t operator()(const ScriptCounterKey& k) const noexcept {
+        size_t h1 = std::hash<const void*>{}(k.class_key);
+        size_t h2 = std::hash<std::string>{}(k.message);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+// Main-thread-only lazy cache of per-class script counters (guarded by on_main() before touch).
+std::unordered_map<ScriptCounterKey, Counter*, ScriptCounterKeyHash> g_script_counters;
+}  // namespace
+
+Counter* script_counter(const void* class_key, const char* assembly_name, const char* class_name, const char* message) {
+    if (!enabled() || !on_main() || !class_key || !class_name || !message) return nullptr;
+    ScriptCounterKey key{class_key, message};
+    auto it = g_script_counters.find(key);
+    if (it != g_script_counters.end()) return it->second;
+    std::string label = "script: ";
+    if (assembly_name && assembly_name[0]) {
+        std::string_view asm_sv(assembly_name);
+        if (asm_sv.size() > 4 && asm_sv.substr(asm_sv.size() - 4) == ".dll")
+            asm_sv.remove_suffix(4);
+        if (!asm_sv.empty()) {
+            label.push_back('[');
+            label.append(asm_sv.data(), asm_sv.size());
+            label.append("] ");
+        }
+    }
+    label.append(class_name);
+    label.push_back('.');
+    label.append(message);
+    Counter* c = counter(label.c_str());
+    g_script_counters.emplace(std::move(key), c);
+    return c;
 }
 
 void log(const char* when, int top) {

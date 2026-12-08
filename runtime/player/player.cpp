@@ -391,23 +391,48 @@ bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void
 
 // Fast path for per-frame passes where phase and (method, report slot) are already resolved.
 bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, const std::string& phase,
-               uint64_t& phase_gen, void** args = nullptr, profile::Counter* prof_counter = nullptr) {
+               uint64_t& phase_gen, void** args = nullptr) {
+    if (!method || !mb || mb->destroyed) return true;
+    Il2CppObject* self = managed::wrapper_of(mb);
+    if (!self) return true;
+    report::note_message_begin(slot);
+    bool ok = managed::invoke(method, self, args, report::message_slot_name(slot));
+    report::note_message(slot, ok);
+    if (icalls::phase_generation() != phase_gen) {
+        phase_gen = icalls::set_phase(phase);
+    }
+    return ok;
+}
+
+bool send_fast_profiled(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
+                        profile::Counter* prof_counter, const std::string& phase, uint64_t& phase_gen) {
     if (!method || !mb || mb->destroyed) return true;
     Il2CppObject* self = managed::wrapper_of(mb);
     if (!self) return true;
     report::note_message_begin(slot);
     bool ok;
-    if (prof_counter) {
+    {
         profile::Scope timed(prof_counter);
-        ok = managed::invoke(method, self, args, report::message_slot_name(slot));
-    } else {
-        ok = managed::invoke(method, self, args, report::message_slot_name(slot));
+        ok = managed::invoke(method, self, nullptr, report::message_slot_name(slot));
     }
     report::note_message(slot, ok);
     if (icalls::phase_generation() != phase_gen) {
         phase_gen = icalls::set_phase(phase);
     }
     return ok;
+}
+
+const char* class_assembly_name(Il2CppClass* klass) {
+    if (!klass) return "";
+    if (il2cpp::il2cpp_class_get_image && il2cpp::il2cpp_image_get_name) {
+        if (const Il2CppImage* img = il2cpp::il2cpp_class_get_image(klass)) {
+            if (const char* n = il2cpp::il2cpp_image_get_name(img); n && n[0]) return n;
+        }
+    }
+    if (il2cpp::il2cpp_class_get_assemblyname) {
+        if (const char* n = il2cpp::il2cpp_class_get_assemblyname(klass); n && n[0]) return n;
+    }
+    return "";
 }
 
 std::vector<int32_t> g_pending_starts;
@@ -1808,19 +1833,7 @@ void run_pending_starts(const std::string& where) {
         g_pending_starts.end());
 }
 
-void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    const bool prof = profile::enabled();
-    std::optional<profile::Scope> dispatch_scope;
-    if (prof) {
-        static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
-        static profile::Counter* const c_update = profile::counter("player: Update dispatch");
-        static profile::Counter* const c_late = profile::counter("player: LateUpdate dispatch");
-        profile::Counter* dc = nullptr;
-        if (which == &Messages::fixed_update) dc = c_fixed;
-        else if (which == &Messages::update) dc = c_update;
-        else if (which == &Messages::late_update) dc = c_late;
-        if (dc) dispatch_scope.emplace(dc);
-    }
+void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
     ActiveTickList* tick = active_tick_list_for(which);
     DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
     if (!list || list->empty()) return;
@@ -1844,7 +1857,48 @@ void send_all(const MethodInfo* Messages::*which, const char* message, const std
             phase_gen = icalls::set_phase(phase);
             phase_set = true;
         }
-        send_fast(mb, method, slot, phase, phase_gen, nullptr, prof ? report::message_profile_counter(slot) : nullptr);
+        send_fast(mb, method, slot, phase, phase_gen);
+    }
+}
+
+void send_all_profiled(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+    static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
+    static profile::Counter* const c_update = profile::counter("player: Update dispatch");
+    static profile::Counter* const c_late = profile::counter("player: LateUpdate dispatch");
+    profile::Counter* dc = nullptr;
+    if (which == &Messages::fixed_update) dc = c_fixed;
+    else if (which == &Messages::update) dc = c_update;
+    else if (which == &Messages::late_update) dc = c_late;
+    profile::Scope dispatch_scope(dc);
+
+    ActiveTickList* tick = active_tick_list_for(which);
+    DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
+    if (!list || list->empty()) return;
+    std::string phase;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+    for (const DispatchEntry& e : *list) {
+        MonoBehaviour* mb = e.mb;
+        if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        const MethodInfo* method = e.method;
+        report::MessageSlot* slot = e.slot;
+        if (!method) {
+            if (!klass) continue;
+            method = messages_of(klass).*which;
+            if (!method) continue;
+            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
+        }
+        if (!phase_set) {
+            phase = where + " " + message;
+            phase_gen = icalls::set_phase(phase);
+            phase_set = true;
+        }
+        profile::Counter* sc =
+            klass ? profile::script_counter(klass, class_assembly_name(klass), messages_of(klass).full_name.c_str(),
+                                            message)
+                  : nullptr;
+        send_fast_profiled(mb, method, slot, sc, phase, phase_gen);
     }
 }
 
@@ -4577,6 +4631,14 @@ int run(const Options& options) {
 
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
     const bool limited = options.frames > 0;
+    const bool prof_on = profile::enabled();
+    using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
+    const SendAllFn send_all = prof_on ? &send_all_profiled : &send_all_plain;
+    profile::Counter* const c_phys2d_fixed = prof_on ? profile::counter("physics2d: fixed_update") : nullptr;
+    profile::Counter* const c_coro_fixed = prof_on ? profile::counter("player: coroutines FixedUpdate") : nullptr;
+    profile::Counter* const c_coro_upd = prof_on ? profile::counter("player: coroutines and invokes") : nullptr;
+    profile::Counter* const c_directors = prof_on ? profile::counter("player: PlayableDirectors") : nullptr;
+    profile::Counter* const c_particles = prof_on ? profile::counter("particles: update") : nullptr;
     int rc = 0;
     int last_frame = -1;
     for (int frame = 0; !limited || frame < options.frames; frame++) {
@@ -4633,19 +4695,13 @@ int run(const Options& options) {
             icalls::set_phase(where + " Physics2D");
             {
                 std::optional<profile::Scope> sc;
-                if (profile::enabled()) {
-                    static profile::Counter* const c_phys2d_fixed = profile::counter("physics2d: fixed_update");
-                    sc.emplace(c_phys2d_fixed);
-                }
+                if (c_phys2d_fixed) sc.emplace(c_phys2d_fixed);
                 physics2d::fixed_update(step_dt, state.fixed_time);
             }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             {
                 std::optional<profile::Scope> sc;
-                if (profile::enabled()) {
-                    static profile::Counter* const c_coro_fixed = profile::counter("player: coroutines FixedUpdate");
-                    sc.emplace(c_coro_fixed);
-                }
+                if (c_coro_fixed) sc.emplace(c_coro_fixed);
                 tick_coroutines(WaitKind::FixedUpdate, where);
             }
             player_loop::end_fixed_step();
@@ -4662,10 +4718,7 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
             {
                 std::optional<profile::Scope> sc;
-                if (profile::enabled()) {
-                    static profile::Counter* const c_coro_upd = profile::counter("player: coroutines and invokes");
-                    sc.emplace(c_coro_upd);
-                }
+                if (c_coro_upd) sc.emplace(c_coro_upd);
                 tick_invokes(where);
                 fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
                 tick_coroutines(WaitKind::NextFrame, where);
@@ -4675,10 +4728,7 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::DirectorUpdate);
             {
                 std::optional<profile::Scope> sc;
-                if (profile::enabled()) {
-                    static profile::Counter* const c_directors = profile::counter("player: PlayableDirectors");
-                    sc.emplace(c_directors);
-                }
+                if (c_directors) sc.emplace(c_directors);
                 update_directors(where);
             }
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
@@ -4688,10 +4738,7 @@ int run(const Options& options) {
             icalls::set_phase(where + " ParticleSystem");
             {
                 std::optional<profile::Scope> sc;
-                if (profile::enabled()) {
-                    static profile::Counter* const c_particles = profile::counter("particles: update");
-                    sc.emplace(c_particles);
-                }
+                if (c_particles) sc.emplace(c_particles);
                 particles::update(state.delta_time, state.unscaled_delta_time,
                                   assets::settings().maximum_particle_delta_time);
             }
