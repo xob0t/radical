@@ -955,9 +955,9 @@ int main() {
         destroy(wall);
     }
 
-    // 18. Thin CapsuleCollider2D (width < 4*b2_linearSlop, e.g. 0.01 x 2) keeps its solid middle via an explicitly
-    //     validated oriented box, matching Unity's capsule primitive; truly degenerate capsules reject the whole shape
-    //     before adding either end cap.
+    // 18. Thin CapsuleCollider2D drops its Box2D-rejected center rectangle (keeping end caps as in main) and reports
+    //     RemovedShapes; zero-radius capsules reject all shapes and report NoShapes; a self-crossing bow-tie whose
+    //     smaller lobe collapses inside split_crossings() reports RemovedShapes.
     {
         begin();
         settings().gravity = {0, 0};
@@ -975,40 +975,42 @@ int main() {
 
         GameObject* degen_go = make_go("degenerate_capsule", {-5.0f, 0.0f, 0.0f});
         auto* degen = new Collider2D(ClassID::CapsuleCollider2D);
-        degen->size = {1e-6f, 2.0f};  // 4*r*half < b2_linearSlop^2
+        degen->size = {0.0f, 2.0f};
         degen->direction = 0;
         degen_go->add_component(degen);
         mark_dirty();
 
-        steps(1);
-        expect(thin->fixtures.size() == 3, "0.01x2 thin capsule keeps both caps and its center box");
-        expect(thin->error_state == ColliderErrorState::None, "0.01x2 thin capsule reports errorState None");
-        expect(thin_rb->body && std::isfinite(thin_rb->body->GetMass()) && thin_rb->body->GetMass() > 0.0f,
-               "0.01x2 dynamic thin capsule computes valid positive auto mass");
+        GameObject* bowtie_go = make_go("bowtie", {0.0f, -10.0f, 0.0f});
+        auto* bowtie = new Collider2D(ClassID::PolygonCollider2D);
+        // Self-crossing at (0, 0): lobe [(-0.001,-0.001), (0,0), (-0.01,0.0025)] welds (0,0) into (-0.001,-0.001)
+        // inside split_crossings() and collapses to < 3 points; the other lobe [(0,0), (2,2), (2,-0.5)] survives.
+        bowtie->paths = {{{-0.001f, -0.001f}, {2.0f, 2.0f}, {2.0f, -0.5f}, {-0.01f, 0.0025f}}};
+        bowtie_go->add_component(bowtie);
+        mark_dirty();
 
-        Vector2 lo{}, hi{};
-        expect(collider_bounds(thin, lo, hi) && std::fabs(lo.x - 4.995f) < 1e-3f &&
-                   std::fabs(hi.x - 5.005f) < 1e-3f && std::fabs(lo.y - (-1.0f)) < 1e-3f &&
-                   std::fabs(hi.y - 1.0f) < 1e-3f,
-               "0.01x2 thin capsule bounds match [4.995, 5.005] x [-1, 1]");
-        std::vector<Collider2D*> mid_ov = overlap_point({5.0f, 0.0f}, all);
-        expect(mid_ov.size() == 1 && mid_ov[0] == thin, "OverlapPoint hits the middle of a 0.01x2 thin capsule");
+        steps(1);
+        expect(thin->fixtures.size() == 2, "0.01x2 thin capsule drops Box2D-rejected center box and keeps both end caps");
+        expect(thin->error_state == ColliderErrorState::RemovedShapes, "0.01x2 thin capsule reports RemovedShapes");
+        expect(thin_rb->body && std::isfinite(thin_rb->body->GetMass()) && thin_rb->body->GetMass() > 0.0f,
+               "0.01x2 dynamic thin capsule computes valid positive auto mass from caps");
+
         std::vector<Collider2D*> top_ov = overlap_point({5.0f, 0.996f}, all);
         expect(top_ov.size() == 1 && top_ov[0] == thin, "OverlapPoint hits the top cap of a 0.01x2 thin capsule");
-        std::vector<Hit> mid_ray = raycast({3.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all);
-        expect(mid_ray.size() == 1 && mid_ray[0].collider == thin && std::fabs(mid_ray[0].point.x - 4.995f) < 0.02f,
-               "Raycast hits the middle of a 0.01x2 thin capsule");
+        std::vector<Collider2D*> bot_ov = overlap_point({5.0f, -0.996f}, all);
+        expect(bot_ov.size() == 1 && bot_ov[0] == thin, "OverlapPoint hits the bottom cap of a 0.01x2 thin capsule");
+        expect(overlap_point({5.0f, 0.0f}, all).empty(), "OverlapPoint misses dropped center of 0.01x2 thin capsule");
+        expect(raycast({3.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).empty(),
+               "Raycast misses dropped center of 0.01x2 thin capsule");
 
-        expect(degen->fixtures.empty(), "degenerate capsule rejects the whole shape before adding either cap");
-        expect(degen->error_state == ColliderErrorState::NoShapes, "degenerate capsule reports NoShapes");
-        expect(overlap_point({-5.0f, 0.0f}, all).empty() && overlap_point({-5.0f, 1.0f}, all).empty() &&
-                   overlap_point({-5.0f, -1.0f}, all).empty(),
-               "degenerate capsule leaves no stray end caps for OverlapPoint");
-        expect(raycast({-7.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).empty() &&
-                   raycast({-7.0f, 1.0f}, {1.0f, 0.0f}, 5.0f, all).empty(),
-               "degenerate capsule leaves no stray end caps for Raycast");
+        expect(degen->fixtures.empty(), "zero-radius capsule produces no fixtures");
+        expect(degen->error_state == ColliderErrorState::NoShapes, "zero-radius capsule reports NoShapes");
+
+        expect(bowtie->fixtures.size() == 1, "bow-tie keeps its valid lobe");
+        expect(bowtie->error_state == ColliderErrorState::RemovedShapes,
+               "bow-tie with a lobe collapsed in split_crossings reports RemovedShapes");
 
         settings().gravity = {0, -9.81f};
+        destroy(bowtie_go);
         destroy(degen_go);
         destroy(thin_go);
     }

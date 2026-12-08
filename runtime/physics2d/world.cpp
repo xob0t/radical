@@ -473,22 +473,17 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, 
     const float weld = 0.5f * b2_linearSlop;
     const float min_area = b2_linearSlop * b2_linearSlop;
     bool dropped = false;
-    auto make_polygon = [&](const geom::Path& pts, float extra_radius) -> std::unique_ptr<b2PolygonShape> {
+    auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
         geom::Path hull = geom::convex_hull(pts, weld);
         if (hull.size() < 3 || geom::signed_area(hull) < min_area || hull.size() > size_t(b2_maxPolygonVertices))
-            return nullptr;
+            return false;
         b2Vec2 v[b2_maxPolygonVertices];
         for (size_t i = 0; i < hull.size(); i++) v[i] = {hull[i].x, hull[i].y};
         auto s = std::make_unique<b2PolygonShape>();
         // Box2D's b2ComputeHull welds at 4*b2_linearSlop and drops nearly-collinear points within 2*b2_linearSlop;
         // when it rejects a sliver, Set() returns false and leaves m_count == 0 with uninitialized m_vertices/m_normals.
-        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return nullptr;
+        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return false;
         s->m_radius = b2_polygonRadius + std::max(0.0f, extra_radius);
-        return s;
-    };
-    auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
-        auto s = make_polygon(pts, extra_radius);
-        if (!s) return false;
         out.push_back({std::move(s), 1.0f});
         return true;
     };
@@ -525,43 +520,18 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, 
             Vector2 axis = vertical ? Vector2{m.c, m.d} : Vector2{m.a, m.b};
             const float len = std::hypot(axis.x, axis.y);
             if (len > 0) axis = {axis.x / len, axis.y / len};
-            if (!(r > 0) || !std::isfinite(r) || !std::isfinite(half) || !std::isfinite(center.x) ||
-                !std::isfinite(center.y)) {
-                dropped = true;
-                break;
-            }
             if (half <= b2_linearSlop) {
                 if (!circle(center, r)) dropped = true;
                 break;
             }
-            if (!(len > 0) || !std::isfinite(axis.x) || !std::isfinite(axis.y)) {
-                dropped = true;
-                break;
-            }
             const Vector2 p0{center.x - axis.x * half, center.y - axis.y * half};
             const Vector2 p1{center.x + axis.x * half, center.y + axis.y * half};
-            const Vector2 n{-axis.y * r, axis.x * r};
-            auto box = make_polygon(
-                {{p0.x + n.x, p0.y + n.y}, {p0.x - n.x, p0.y - n.y}, {p1.x - n.x, p1.y - n.y}, {p1.x + n.x, p1.y + n.y}},
-                -1);
-            // Unity's CapsuleCollider2D is a true capsule primitive (solid along its full length even when width <
-            // 4*b2_linearSlop, e.g. 0.01 x 2). When b2PolygonShape::Set() rejects a thin center rectangle solely due to
-            // b2ComputeHull's 4*b2_linearSlop weld threshold, construct the oriented box directly via SetAsBox (exact
-            // unit normals and 4 CCW vertices, no hull weld) if its width and area are safe for Box2D's mass/clip math.
-            // If even that is degenerate, reject the whole capsule before emitting either end cap.
-            if (!box) {
-                if (!(2.0f * r > b2_epsilon) || !(4.0f * r * half >= min_area)) {
-                    dropped = true;
-                    break;
-                }
-                box = std::make_unique<b2PolygonShape>();
-                box->SetAsBox(half, r, to_b2(center), std::atan2(axis.y, axis.x));
-                box->m_radius = b2_polygonRadius;
-            }
             // Half of each end circle lies inside the box: at half density the three add up to the capsule's area.
-            circle(p0, r, 0.5f);
-            circle(p1, r, 0.5f);
-            out.push_back({std::move(box), 1.0f});
+            if (!circle(p0, r, 0.5f)) dropped = true;
+            if (!circle(p1, r, 0.5f)) dropped = true;
+            const Vector2 n{-axis.y * r, axis.x * r};
+            if (!polygon({{p0.x + n.x, p0.y + n.y}, {p0.x - n.x, p0.y - n.y}, {p1.x - n.x, p1.y - n.y}, {p1.x + n.x, p1.y + n.y}}, -1))
+                dropped = true;
             break;
         }
         case ClassID::PolygonCollider2D: {

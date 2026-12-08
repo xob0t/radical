@@ -59,14 +59,18 @@ bool proper_crossing(P a, P b, P c, P d, P& x) {
 }
 
 // A self-crossing outline cut at each crossing into simple loops.
-void split_crossings(Path path, float weld, std::vector<Path>& out, int& splits) {
+void split_crossings(Path path, float weld, std::vector<Path>& out, int& splits, int& dropped) {
     std::vector<Path> stack;
     stack.push_back(std::move(path));
     int guard = 0;
     while (!stack.empty()) {
+        const bool had_points = !stack.back().empty();
         Path q = clean(stack.back(), weld);
         stack.pop_back();
-        if (q.size() < 3) continue;
+        if (q.size() < 3) {
+            if (had_points) dropped++;
+            continue;
+        }
         const size_t n = q.size();
         bool split = false;
         for (size_t i = 0; i < n && !split; i++) {
@@ -324,14 +328,13 @@ std::vector<Path> decompose(const std::vector<Path>& paths, int max_vertices, fl
     std::vector<Path> loops;
     for (const Path& p : paths) {
         const size_t before = loops.size();
-        split_crossings(p, weld, loops, st.self_crossings);
+        split_crossings(p, weld, loops, st.self_crossings, st.dropped);
         auto kept_end = std::remove_if(
             loops.begin() + ptrdiff_t(before), loops.end(),
             [&](const Path& l) { return l.size() < 3 || std::fabs(signed_area(l)) < min_area; });
         const int removed = int(loops.end() - kept_end);
         loops.erase(kept_end, loops.end());
         if (removed > 0) st.dropped += removed;
-        else if (!p.empty() && loops.size() == before) st.dropped++;
     }
     st.loops = int(loops.size());
 
