@@ -255,11 +255,150 @@ std::atomic<uint64_t> g_main_id_epoch{1};
 std::atomic<uint64_t> g_live_classes_generation{1};
 std::atomic<uint64_t> g_managed_class_epoch{1};
 
-struct ObjectThreadCache {
-    static constexpr size_t kLiveSize = 512;
-    static constexpr size_t kLiveShift = 55;  // top 9 bits of 64-bit Fibonacci hash -> [0, 511]
-    static constexpr size_t kIdSize = 256;
-    static constexpr size_t kIdShift = 24;  // top 8 bits of 32-bit Knuth hash -> [0, 255]
+template <size_t Bits>
+size_t hash_ptr_bits(const Object* p) {
+    if constexpr (sizeof(uintptr_t) == 4) {
+        // Heap allocations on 32-bit targets (including PS Vita) are 8-byte aligned.
+        const uint32_t x = uint32_t(reinterpret_cast<uintptr_t>(p)) >> 3;
+        return size_t((x * 2654435761u) >> (32 - Bits));
+    } else {
+        const uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 4;
+        return size_t((x * 11400714819323198485ull) >> (64 - Bits));
+    }
+}
+
+// Main-thread object validation and instance-id cache: set-associative so hundreds to thousands
+// of hot objects touched per frame do not thrash into g_objects_mutex + g_live on conflict misses.
+// Each set fits in one L1D cache line (32 B on 32-bit ARMv7, 64 B on 64-bit x86_64).
+struct MainObjectCache {
+    static constexpr size_t kLiveBits = 10;
+    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 1024 sets x 4 ways = 4096 live entries
+    static constexpr size_t kLiveWays = 4;
+    static constexpr size_t kIdBits = 9;
+    static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 512 sets x 2 ways = 1024 id entries
+    static constexpr size_t kIdWays = 2;
+    static constexpr size_t kSetAlign = sizeof(void*) == 4 ? 32 : 64;
+
+    struct alignas(kSetAlign) LiveSet {
+        Object* ptr[kLiveWays] = {};
+        uint64_t epoch = 0;
+        uint8_t next_way = 0;
+    };
+    struct alignas(kSetAlign) IdSet {
+        uint64_t epoch = 0;
+        Object* ptr[kIdWays] = {};
+        int32_t id[kIdWays] = {};
+        uint8_t next_way = 0;
+    };
+
+    LiveSet live[kLiveSets] = {};
+    IdSet ids[kIdSets] = {};
+
+    static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
+    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
+
+    bool contains_live(const Object* o, uint64_t ep) const {
+        const LiveSet& s = live[live_index(o)];
+        if (s.epoch != ep) return false;
+        return s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o;
+    }
+
+    void insert_live(Object* o, uint64_t ep) {
+        LiveSet& s = live[live_index(o)];
+        if (s.epoch != ep) {
+            s.ptr[0] = o;
+            s.ptr[1] = nullptr;
+            s.ptr[2] = nullptr;
+            s.ptr[3] = nullptr;
+            s.epoch = ep;
+            s.next_way = 1;
+            return;
+        }
+        size_t empty = kLiveWays;
+        for (size_t w = 0; w < kLiveWays; w++) {
+            if (s.ptr[w] == o) return;
+            if (!s.ptr[w] && empty == kLiveWays) empty = w;
+        }
+        if (empty < kLiveWays) {
+            s.ptr[empty] = o;
+            return;
+        }
+        const uint8_t victim = s.next_way & 3u;
+        s.ptr[victim] = o;
+        s.next_way = uint8_t((victim + 1u) & 3u);
+    }
+
+    void evict_live(const Object* o) {
+        LiveSet& s = live[live_index(o)];
+        for (size_t w = 0; w < kLiveWays; w++) {
+            if (s.ptr[w] == o) s.ptr[w] = nullptr;
+        }
+    }
+
+    Object* lookup_id(int32_t id, uint64_t ep) const {
+        const IdSet& s = ids[id_index(id)];
+        if (s.epoch != ep) return nullptr;
+        if (s.id[0] == id) return s.ptr[0];
+        if (s.id[1] == id) return s.ptr[1];
+        return nullptr;
+    }
+
+    void insert_id(int32_t id, Object* o, uint64_t ep) {
+        IdSet& s = ids[id_index(id)];
+        if (s.epoch != ep) {
+            s.epoch = ep;
+            s.id[0] = id;
+            s.ptr[0] = o;
+            s.id[1] = 0;
+            s.ptr[1] = nullptr;
+            s.next_way = 1;
+            return;
+        }
+        if (s.id[0] == id) {
+            s.ptr[0] = o;
+            return;
+        }
+        if (s.id[1] == id) {
+            s.ptr[1] = o;
+            return;
+        }
+        if (s.id[0] == 0) {
+            s.id[0] = id;
+            s.ptr[0] = o;
+            return;
+        }
+        if (s.id[1] == 0) {
+            s.id[1] = id;
+            s.ptr[1] = o;
+            return;
+        }
+        const uint8_t victim = s.next_way & 1u;
+        s.id[victim] = id;
+        s.ptr[victim] = o;
+        s.next_way = uint8_t(victim ^ 1u);
+    }
+
+    void evict_id(int32_t id) {
+        IdSet& s = ids[id_index(id)];
+        if (s.id[0] == id) {
+            s.id[0] = 0;
+            s.ptr[0] = nullptr;
+        }
+        if (s.id[1] == id) {
+            s.id[1] = 0;
+            s.ptr[1] = nullptr;
+        }
+    }
+};
+static_assert(sizeof(MainObjectCache::LiveSet) == MainObjectCache::kSetAlign, "LiveSet fits in one cache line");
+static_assert(sizeof(MainObjectCache::IdSet) == MainObjectCache::kSetAlign, "IdSet fits in one cache line");
+
+// Compact worker-thread cache so TLS stays small on every worker thread.
+struct WorkerObjectCache {
+    static constexpr size_t kLiveBits = 8;
+    static constexpr size_t kLiveSize = size_t(1) << kLiveBits;  // 256
+    static constexpr size_t kIdBits = 7;
+    static constexpr size_t kIdSize = size_t(1) << kIdBits;  // 128
 
     struct LiveEntry {
         Object* ptr = nullptr;
@@ -274,57 +413,37 @@ struct ObjectThreadCache {
     LiveEntry live[kLiveSize] = {};
     IdEntry ids[kIdSize] = {};
 
-    static size_t live_index(const Object* p) {
-        const uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 4;
-        return size_t((x * 11400714819323198485ull) >> kLiveShift);
-    }
-    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> kIdShift); }
+    static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
+    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
 };
-ObjectThreadCache g_main_cache;
-thread_local ObjectThreadCache t_obj_cache;
+
+MainObjectCache g_main_cache;
+thread_local WorkerObjectCache t_obj_cache;
 
 void cache_live_object(Object* o) {
     if (profile::on_main()) {
-        ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
-        e.ptr = o;
-        e.epoch = g_main_destroy_epoch.load(std::memory_order_relaxed);
+        g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
         return;
     }
-    ObjectThreadCache::LiveEntry& e = t_obj_cache.live[ObjectThreadCache::live_index(o)];
+    WorkerObjectCache::LiveEntry& e = t_obj_cache.live[WorkerObjectCache::live_index(o)];
     e.ptr = o;
     e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
 }
 
 void cache_id_object(int32_t id, Object* o) {
     if (profile::on_main()) {
-        ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
-        e.id = id;
-        e.ptr = o;
-        e.epoch = g_main_id_epoch.load(std::memory_order_relaxed);
+        g_main_cache.insert_id(id, o, g_main_id_epoch.load(std::memory_order_relaxed));
         return;
     }
-    ObjectThreadCache::IdEntry& e = t_obj_cache.ids[ObjectThreadCache::id_index(id)];
+    WorkerObjectCache::IdEntry& e = t_obj_cache.ids[WorkerObjectCache::id_index(id)];
     e.id = id;
     e.ptr = o;
     e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
 }
 
-void evict_main_live(const Object* o) {
-    ObjectThreadCache::LiveEntry& e = g_main_cache.live[ObjectThreadCache::live_index(o)];
-    if (e.ptr == o) {
-        e.ptr = nullptr;
-        e.epoch = 0;
-    }
-}
+void evict_main_live(const Object* o) { g_main_cache.evict_live(o); }
 
-void evict_main_id(int32_t id) {
-    ObjectThreadCache::IdEntry& e = g_main_cache.ids[ObjectThreadCache::id_index(id)];
-    if (e.id == id) {
-        e.ptr = nullptr;
-        e.epoch = 0;
-        e.id = 0;
-    }
-}
+void evict_main_id(int32_t id) { g_main_cache.evict_id(id); }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
 constexpr size_t kMaxActivityHooks = 8;
@@ -1611,17 +1730,23 @@ void note_object_reclassified(Object* o) noexcept {
 
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
-    const bool main = profile::on_main();
-    const uint64_t ep = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_acquire);
-    ObjectThreadCache::IdEntry& e =
-        (main ? g_main_cache : t_obj_cache).ids[ObjectThreadCache::id_index(instance_id)];
+    if (profile::on_main()) {
+        const uint64_t ep = g_main_id_epoch.load(std::memory_order_acquire);
+        if (Object* hit = g_main_cache.lookup_id(instance_id, ep)) return hit;
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        Object* o = find_object_locked(instance_id);
+        if (o) g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
+        return o;
+    }
+    const uint64_t ep = g_worker_id_epoch.load(std::memory_order_acquire);
+    WorkerObjectCache::IdEntry& e = t_obj_cache.ids[WorkerObjectCache::id_index(instance_id)];
     if (e.id == instance_id && e.epoch == ep) return e.ptr;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     Object* o = find_object_locked(instance_id);
     if (o) {
         e.id = instance_id;
         e.ptr = o;
-        e.epoch = (main ? g_main_id_epoch : g_worker_id_epoch).load(std::memory_order_relaxed);
+        e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
     }
     return o;
 }
@@ -1652,14 +1777,21 @@ bool set_instance_id(Object* o, int32_t instance_id) {
 Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
-    const bool main = profile::on_main();
-    const uint64_t ep = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_acquire);
-    ObjectThreadCache::LiveEntry& e = (main ? g_main_cache : t_obj_cache).live[ObjectThreadCache::live_index(o)];
+    if (profile::on_main()) {
+        const uint64_t ep = g_main_destroy_epoch.load(std::memory_order_acquire);
+        if (g_main_cache.contains_live(o, ep)) return o;
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        if (!g_live.contains(o)) return nullptr;
+        g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
+        return o;
+    }
+    const uint64_t ep = g_worker_destroy_epoch.load(std::memory_order_acquire);
+    WorkerObjectCache::LiveEntry& e = t_obj_cache.live[WorkerObjectCache::live_index(o)];
     if (e.ptr == o && e.epoch == ep) return o;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     if (!g_live.contains(o)) return nullptr;
     e.ptr = o;
-    e.epoch = (main ? g_main_destroy_epoch : g_worker_destroy_epoch).load(std::memory_order_relaxed);
+    e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
     return o;
 }
 

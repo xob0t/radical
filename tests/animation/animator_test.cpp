@@ -2559,6 +2559,42 @@ int main() {
         }
     }
 
+    // 25. anim::clip_weights(): single-clip fast path (steady + transition) and reusable output buffer.
+    {
+        auto* cw_a = event_clip("CW_A", 1.0f, true, {});
+        auto* cw_b = event_clip("CW_B", 1.0f, true, {});
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 1)};
+        auto* cw_ctrl = make_ctrl({cw_a, cw_b}, {}, {sm}, {anim::Layer{}});
+        auto* cw_anim = make_animator("clip-weights", cw_ctrl);
+        step(1, 0.0f);
+
+        std::vector<anim::ClipWeight> out;
+        anim::clip_weights(cw_anim, 0, false, out);
+        expect(out.size() == 1 && out[0].clip == cw_a && near(out[0].weight, 1.0f),
+               "clip_weights: single-clip steady state returns weight 1");
+
+        // Reusing `out` for next clip when not in transition clears previous results.
+        anim::clip_weights(cw_anim, 0, true, out);
+        expect(out.empty(), "clip_weights: next clip is empty outside transition and clears reused buffer");
+
+        // Mid-transition single-clip weights: current = 1 - progress, next = progress.
+        anim::cross_fade(cw_anim, int32_t(h("B")), 1.0f, 0, 0.0f, 0.25f, false);
+        step(1, 0.0f);
+        anim::clip_weights(cw_anim, 0, false, out);
+        expect(out.size() == 1 && out[0].clip == cw_a && near(out[0].weight, 0.75f),
+               "clip_weights: current clip weight during transition is 1 - progress");
+        anim::clip_weights(cw_anim, 0, true, out);
+        expect(out.size() == 1 && out[0].clip == cw_b && near(out[0].weight, 0.25f),
+               "clip_weights: next clip weight during transition is progress");
+
+        retire_object(cw_anim);
+        retire_object(cw_ctrl);
+        retire_object(cw_b);
+        retire_object(cw_a);
+        flush_graveyard();
+    }
+
     delete move;
     delete a;
     delete ctrl;

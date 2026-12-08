@@ -3549,8 +3549,14 @@ void clip_weights(Animator* a, int32_t layer, bool next, std::vector<ClipWeight>
         const float pr = std::clamp(m->progress, 0.0f, 1.0f);
         sw = next ? pr : 1.0f - pr;
     }
+    const BlendTree* tree = st->tree(rt->data->layers[size_t(layer)].motion_set);
+    if (!tree || tree->nodes.empty()) return;
+    if (tree->nodes[0].children.empty()) {
+        if (AnimationClip* c = a->controller->resolve_clip(tree->nodes[0].clip_index)) out.push_back({c, sw});
+        return;
+    }
     std::vector<Leaf> leaves;
-    state_leaves(*rt, *st, rt->data->layers[size_t(layer)].motion_set, leaves);
+    collect_leaves(*rt, *tree, 0, 1.0f, 0, leaves);
     for (const Leaf& l : leaves)
         if (AnimationClip* c = a->controller->resolve_clip(l.clip_index)) out.push_back({c, l.weight * sw});
 }
