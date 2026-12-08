@@ -542,6 +542,7 @@ public:
 namespace anim {
 struct ClipData;
 struct ControllerData;
+struct CompiledControllerBindings;
 struct AnimatorRuntime;
 struct TimelineRuntime;
 }  // namespace anim
@@ -570,6 +571,8 @@ public:
     // Layers, state machines and parameters (animation/data.h); null for an override controller.
     std::shared_ptr<const anim::ControllerData> data;
     std::vector<AnimationClip*> clips;
+    // Cached deduplicated binding plan built on demand by animation/animator.cpp; cleared on retire.
+    mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
 
     // For AnimatorOverrideController (ClassID 221):
     RuntimeAnimatorController* base_controller = nullptr;
@@ -622,13 +625,33 @@ public:
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
 // reach a stub with a valid self pointer instead of a NullReferenceException.
+// int32_t slot that bumps managed_class_epoch() whenever its value changes so untyped Placeholder caches stay exact.
+struct SerializedClassIdSlot {
+    int32_t value = 0;
+
+    constexpr SerializedClassIdSlot() noexcept = default;
+    constexpr explicit SerializedClassIdSlot(int32_t v) noexcept : value(v) {}
+    int32_t operator=(int32_t v) noexcept {
+        if (value != v) {
+            value = v;
+            bump_managed_class_epoch();
+        }
+        return v;
+    }
+    SerializedClassIdSlot& operator=(const SerializedClassIdSlot& o) noexcept {
+        *this = o.value;
+        return *this;
+    }
+    operator int32_t() const noexcept { return value; }
+};
+
 class Placeholder final : public Component {
 public:
     Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
     ~Placeholder() override { begin_destroy(); }
     bool component = false;
     // Unity class id of the serialized object it stands for (0 when made at run time).
-    int32_t serialized_class_id = 0;
+    SerializedClassIdSlot serialized_class_id{0};
 };
 
 // Interned GameObject tag table (index 0 is always "Untagged").
