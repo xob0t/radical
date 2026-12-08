@@ -468,7 +468,9 @@ RADICAL_ICALL("UnityEngine.Animator::ApplyBuiltinRootMotion_Injected(System.IntP
 }
 
 RADICAL_ICALL("UnityEngine.Animator::OnUpdateModeChanged_Injected(System.IntPtr)", void, animator_on_update_mode_changed,
-              (intptr_t)) {}
+              (intptr_t self)) {
+    if (Animator* a = animator(self)) anim::update_mode_changed(a);
+}
 RADICAL_ICALL("UnityEngine.Animator::OnCullingModeChanged_Injected(System.IntPtr)", void,
               animator_on_culling_mode_changed, (intptr_t)) {}
 
@@ -489,7 +491,10 @@ RADICAL_ICALL("UnityEngine.Animator::get_updateMode_Injected(System.IntPtr)", in
 }
 RADICAL_ICALL("UnityEngine.Animator::set_updateMode_Injected(System.IntPtr,UnityEngine.AnimatorUpdateMode)", void,
               animator_set_update_mode, (intptr_t self, int32_t mode)) {
-    if (Animator* a = animator(self)) a->update_mode = mode;
+    if (Animator* a = animator(self)) {
+        a->update_mode = mode;
+        anim::update_mode_changed(a);
+    }
 }
 RADICAL_ICALL("UnityEngine.Animator::get_animatePhysics_Injected(System.IntPtr)", bool, animator_get_animate_physics,
               (intptr_t self)) {
@@ -498,7 +503,10 @@ RADICAL_ICALL("UnityEngine.Animator::get_animatePhysics_Injected(System.IntPtr)"
 }
 RADICAL_ICALL("UnityEngine.Animator::set_animatePhysics_Injected(System.IntPtr,System.Boolean)", void,
               animator_set_animate_physics, (intptr_t self, bool v)) {
-    if (Animator* a = animator(self)) a->update_mode = v ? 1 : 0;
+    if (Animator* a = animator(self)) {
+        a->update_mode = v ? 1 : 0;
+        anim::update_mode_changed(a);
+    }
 }
 RADICAL_ICALL("UnityEngine.Animator::get_cullingMode_Injected(System.IntPtr)", int32_t, animator_get_culling_mode,
               (intptr_t self)) {

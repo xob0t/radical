@@ -635,6 +635,8 @@ public:
     void ensure_initialized();
     // Slot inside animation/animator.cpp's active-animator index (-1 when absent).
     int32_t active_slot = -1;
+    // Whether this Animator is currently counted toward the active-animator index's AnimatePhysics count.
+    bool active_is_fixed = false;
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it

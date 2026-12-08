@@ -44,8 +44,11 @@ void update_fixed(float fixed_delta_time, float time_scale);
 void update_one(Animator* a, float delta_time);
 // Called from player::set_behaviour_enabled() so the active-Animator index tracks enabled toggles.
 void behaviour_enabled_changed(Behaviour* b);
+// Called when Animator::update_mode changes so the active-Animator index keeps its fixed-update count exact.
+void update_mode_changed(Animator* a);
 // For tests/diagnostics: number of Animators currently in the active-Animator index.
 size_t active_animator_index_size();
+size_t active_fixed_animator_count();
 
 // ---- state control ----
 
@@ -183,7 +186,8 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
 // binding's attribute name ("m_Size.x"). Another module (Physics2D's collider shapes, ...) registers its own.
 using FloatGetter = float (*)(Component* c);
 using FloatSetter = void (*)(Component* c, float v);
-void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set);
+void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set,
+                             bool pure = false);
 
 // TEST-ONLY: sees every animation event as it fires (before it is sent to the scripts), with the receiving
 // GameObject. Runs even when no managed runtime is loaded.

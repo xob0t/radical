@@ -2595,6 +2595,173 @@ int main() {
         flush_graveyard();
     }
 
+    // 26. Fast-eval paths: fixed-update tracking, wrote_is_def + WriteDefaults overwrite, flush_graveyard target
+    //     and PPtr cache invalidation, and single-clip -> WriteDefaults=false handoff.
+    {
+        auto pos_binding = [](const char* path) {
+            anim::Binding b;
+            b.path = path[0] ? h(path) : 0;
+            b.type_id = 4;
+            b.attribute = anim::kTransformPosition;
+            b.curves = 3;
+            return b;
+        };
+        auto sprite_binding = [](const char* path) {
+            anim::Binding b;
+            b.path = path[0] ? h(path) : 0;
+            b.type_id = 212;
+            b.attribute = 0;
+            b.custom_type = anim::kCustomSpriteRenderer;
+            b.is_pptr = true;
+            b.curves = 1;
+            return b;
+        };
+        auto one_state = [](std::vector<AnimationClip*> clips) {
+            anim::StateMachine sm;
+            sm.states = {state("Only", 0)};
+            return make_ctrl(std::move(clips), {}, {sm}, {anim::Layer{}});
+        };
+
+        // 26a. Active AnimatePhysics (update_mode == 1) count & update_fixed() gating.
+        auto fx_data = std::make_shared<anim::ClipData>();
+        fx_data->bindings = {pos_binding("")};
+        add_streamed_curve(*fx_data, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        fx_data->constants = {0.0f, 0.0f};
+        auto* fx_clip = make_clip("FX", 1.0f, true, fx_data);
+        auto* fx_ctrl = one_state({fx_clip});
+        auto* fx_anim = make_animator("fixed-mode", fx_ctrl);
+        Transform* fx_t = fx_anim->game_object->transform();
+        const size_t fixed_before = anim::active_fixed_animator_count();
+        anim::update(0.0f, 0.0f, 1.0f);
+        expect(anim::active_fixed_animator_count() == fixed_before,
+               "fast-eval: Normal-mode Animator does not increment active_fixed_animator_count");
+
+        fx_anim->update_mode = 1;
+        anim::update_mode_changed(fx_anim);
+        expect(anim::active_fixed_animator_count() == fixed_before + 1,
+               "fast-eval: switching to AnimatePhysics increments active_fixed_animator_count");
+        anim::update_fixed(0.5f, 1.0f);
+        expect(near(fx_t->local_position.x, 5.0f),
+               "fast-eval: AnimatePhysics Animator advances during update_fixed()");
+
+        fx_anim->update_mode = 0;
+        anim::update_mode_changed(fx_anim);
+        expect(anim::active_fixed_animator_count() == fixed_before,
+               "fast-eval: switching back to Normal decrements active_fixed_animator_count");
+        anim::update_fixed(0.25f, 1.0f);
+        expect(near(fx_t->local_position.x, 5.0f),
+               "fast-eval: Normal-mode Animator does not advance during update_fixed()");
+
+        retire_object(fx_anim);
+        retire_object(fx_ctrl);
+        retire_object(fx_clip);
+        flush_graveyard();
+
+        // 26b. wrote_is_def fast path still enforces WriteDefaults over external mutations, survives flush_graveyard(),
+        //      and preserves hold/wrote state when transitioning to a write_defaults=false state.
+        auto clip_a_data = std::make_shared<anim::ClipData>();
+        clip_a_data->bindings = {pos_binding("ChildA")};
+        clip_a_data->constants = {2.0f, 0.0f, 0.0f};
+        auto* clip_a = make_clip("OnlyA", 1.0f, true, clip_a_data);
+
+        auto clip_b_data = std::make_shared<anim::ClipData>();
+        clip_b_data->bindings = {pos_binding("ChildB")};
+        clip_b_data->constants = {7.0f, 0.0f, 0.0f};
+        auto* clip_b = make_clip("OnlyB", 1.0f, true, clip_b_data);
+
+        auto clip_empty_data = std::make_shared<anim::ClipData>();
+        auto* clip_empty = make_clip("Empty", 1.0f, true, clip_empty_data);
+
+        anim::StateMachine sm26;
+        anim::State st_a = state("A", 0);
+        st_a.write_defaults = true;
+        anim::State st_nowd = state("NoWD", 2);
+        st_nowd.write_defaults = false;
+        anim::State st_b = state("B", 1);
+        st_b.write_defaults = true;
+        sm26.states = {st_a, st_nowd, st_b};
+        auto* ctrl26 = make_ctrl({clip_a, clip_b, clip_empty}, {}, {sm26}, {anim::Layer{}});
+        auto* anim26 = make_animator("wd-fast", ctrl26);
+        auto* child_a = make_go("ChildA", anim26->game_object->transform());
+        auto* child_b = make_go("ChildB", anim26->game_object->transform());
+        child_a->transform()->local_position.x = 1.0f;
+        child_b->transform()->local_position.x = 3.0f;
+
+        // Two frames in A: ChildA is animated (2.0), ChildB settles into wrote_is_def (default 3.0).
+        anim::update_one(anim26, 0.1f);
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_a->transform()->local_position.x, 2.0f) && near(child_b->transform()->local_position.x, 3.0f),
+               "fast-eval: single-clip steady state writes animated ChildA and default ChildB");
+
+        // External script mutates ChildB while ChildB is on the wrote_is_def fast path; WriteDefaults must restore it.
+        child_b->transform()->local_position.x = 99.0f;
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_b->transform()->local_position.x, 3.0f),
+               "fast-eval: wrote_is_def fast path still restores WriteDefaults after external mutation");
+
+        // Trigger a real graveyard flush (bumps graveyard_flush_epoch) and verify cached target pointers refresh cleanly.
+        auto* dummy_go = new GameObject();
+        retire_object(dummy_go);
+        flush_graveyard();
+        child_b->transform()->local_position.x = 77.0f;
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_b->transform()->local_position.x, 3.0f),
+               "fast-eval: slot target cache refreshes cleanly after flush_graveyard()");
+
+        // Retiring ChildB mid-run does not crash and leaves ChildA animating cleanly.
+        retire_object(child_b);
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_a->transform()->local_position.x, 2.0f),
+               "fast-eval: retired slot target is skipped safely before graveyard flush");
+        flush_graveyard();
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_a->transform()->local_position.x, 2.0f),
+               "fast-eval: retired slot target stays skipped safely after graveyard flush");
+
+        // Transitioning to NoWD leaves ChildA at 2.0 (doesn't revert) and respects subsequent external writes.
+        anim::play(anim26, int32_t(h("NoWD")), 0, 0.0f, false);
+        anim::update_one(anim26, 0.1f);
+        expect(near(child_a->transform()->local_position.x, 2.0f),
+               "fast-eval: single-clip -> write_defaults=false preserves last pose");
+
+        retire_object(anim26);
+        retire_object(child_a);
+        retire_object(ctrl26);
+        retire_object(clip_empty);
+        retire_object(clip_b);
+        retire_object(clip_a);
+        flush_graveyard();
+
+        // 26c. Fast PPtr cache handles sprite retirement + flush_graveyard cleanly.
+        auto* sp_live = new render::Sprite();
+        auto sp_data = std::make_shared<anim::ClipData>();
+        sp_data->bindings = {sprite_binding("")};
+        sp_data->constants = {0.0f};
+        sp_data->pptrs = {{0, 1}};
+        sp_data->pptr_ids = {sp_live->instance_id};
+        sp_data->pptr_resolved = {1};
+        auto* sp_clip = make_clip("PPtrFast", 1.0f, true, sp_data);
+        auto* sp_ctrl = one_state({sp_clip});
+        auto* sp_anim = make_animator("pptr-fast", sp_ctrl);
+        auto* sp_sr = new render::SpriteRenderer();
+        sp_anim->game_object->add_component(sp_sr);
+
+        anim::update_one(sp_anim, 0.1f);
+        expect(sp_sr->sprite == sp_live, "fast-eval: PPtr fast path binds live sprite");
+        anim::update_one(sp_anim, 0.1f);
+        expect(sp_sr->sprite == sp_live, "fast-eval: PPtr fast path keeps live sprite on cached hit");
+        retire_object(sp_live);
+        flush_graveyard();
+        anim::update_one(sp_anim, 0.1f);
+        expect(sp_sr->sprite == nullptr, "fast-eval: PPtr fast path clears sprite after retirement and flush");
+
+        retire_object(sp_anim);
+        retire_object(sp_sr);
+        retire_object(sp_ctrl);
+        retire_object(sp_clip);
+        flush_graveyard();
+    }
+
     delete move;
     delete a;
     delete ctrl;

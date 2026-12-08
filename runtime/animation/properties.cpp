@@ -31,7 +31,7 @@ using render::SpriteRenderer;
     } while (0)
 #define PROP(cls, name, get_expr, set_stmt)                                          \
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
-                            [](Component* c, float v) { set_stmt; })
+                            [](Component* c, float v) { set_stmt; }, true)
 
 // Gradient key i, channel ch (0-2 the colour key's r, g, b; 3 the alpha key), of a LineRenderer or TrailRenderer.
 template <int I, int CH>
@@ -51,7 +51,7 @@ void register_gradient_key() {
         std::string("m_Parameters.colorGradient.key") + char('0' + I) + "." + kChannels[CH];
     for (int32_t cls : {120, 96})
         register_float_property(cls, name.c_str(), [](Component* c) { return *gradient_key<I, CH>(c); },
-                                [](Component* c, float v) { *gradient_key<I, CH>(c) = v; });
+                                [](Component* c, float v) { *gradient_key<I, CH>(c) = v; }, true);
 }
 
 template <int I>
