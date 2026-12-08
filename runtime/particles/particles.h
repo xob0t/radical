@@ -401,7 +401,14 @@ struct SubInstance {
 struct Rand {
     uint32_t x = 123456789u, y = 362436069u, z = 521288629u, w = 88675123u;
     void seed(uint32_t s);
-    uint32_t next();
+    uint32_t next() {
+        uint32_t t = x ^ (x << 11);
+        x = y;
+        y = z;
+        z = w;
+        w = w ^ (w >> 19) ^ t ^ (t >> 8);
+        return w;
+    }
     float value() { return float(next() >> 8) * (1.0f / 16777216.0f); }  // [0, 1)
 };
 

@@ -1708,6 +1708,367 @@ int main() {
         flush_graveyard();
     }
 
+    // --- Hoisted prewarm bit-for-bit parity against step-by-step prewarm --------------------------------------------
+    {
+        auto mem_eq = [](const void* a, const void* b, size_t n) { return n == 0 || std::memcmp(a, b, n) == 0; };
+        auto systems_bit_identical = [&](const ParticleSystem* a, const ParticleSystem* b) {
+            if (a->particles.size() != b->particles.size()) return false;
+            if (!mem_eq(a->particles.data(), b->particles.data(), a->particles.size() * sizeof(Particle))) return false;
+            if (a->rng.x != b->rng.x || a->rng.y != b->rng.y || a->rng.z != b->rng.z || a->rng.w != b->rng.w)
+                return false;
+            if (!mem_eq(&a->time, &b->time, sizeof(float)) || !mem_eq(&a->total_time, &b->total_time, sizeof(float)))
+                return false;
+            if (!mem_eq(&a->rate_accum, &b->rate_accum, sizeof(double)) ||
+                !mem_eq(&a->distance_accum, &b->distance_accum, sizeof(double)))
+                return false;
+            if (a->emitted_total != b->emitted_total || a->burst_cycles_done != b->burst_cycles_done) return false;
+            if (a->playing != b->playing || a->emitting != b->emitting || a->has_last_pos != b->has_last_pos ||
+                a->has_frame_last_pos != b->has_frame_last_pos)
+                return false;
+            if (!mem_eq(&a->last_world_pos, &b->last_world_pos, sizeof(Vector3)) ||
+                !mem_eq(&a->emitter_velocity, &b->emitter_velocity, sizeof(Vector3)))
+                return false;
+            if (a->sub_instances.size() != b->sub_instances.size()) return false;
+            if (!mem_eq(a->sub_instances.data(), b->sub_instances.data(),
+                        a->sub_instances.size() * sizeof(SubInstance)))
+                return false;
+            return true;
+        };
+
+        auto run_prewarm_parity = [&](const char* label, const Vector3& parent_pos, const Quaternion& parent_rot,
+                                      const Vector3& parent_scale, const Vector3& local_pos, const Vector3& local_scale,
+                                      auto configure) {
+            GameObject* p_pre = make_go("prewarm_parent_a", parent_pos);
+            p_pre->transform()->local_rotation = parent_rot;
+            p_pre->transform()->local_scale = parent_scale;
+            GameObject* p_ref = make_go("prewarm_parent_b", parent_pos);
+            p_ref->transform()->local_rotation = parent_rot;
+            p_ref->transform()->local_scale = parent_scale;
+
+            ParticleSystem* ps_pre = make_system("prewarm_a", local_pos);
+            ParticleSystem* ps_ref = make_system("prewarm_b", local_pos);
+            ps_pre->game_object->transform()->set_parent(p_pre->transform(), false);
+            ps_ref->game_object->transform()->set_parent(p_ref->transform(), false);
+            ps_pre->game_object->transform()->local_scale = local_scale;
+            ps_ref->game_object->transform()->local_scale = local_scale;
+
+            configure(ps_pre->edit());
+            configure(ps_ref->edit());
+            ps_pre->edit().main.auto_random_seed = false;
+            ps_pre->edit().main.random_seed = 0x13572468u;
+            ps_pre->edit().main.looping = true;
+            ps_pre->edit().main.prewarm = true;
+
+            ps_ref->edit().main.auto_random_seed = false;
+            ps_ref->edit().main.random_seed = 0x13572468u;
+            ps_ref->edit().main.looping = true;
+            ps_ref->edit().main.prewarm = false;
+
+            const float dur = std::max(ps_ref->cfg().main.duration, 1e-4f);
+            const int steps = std::clamp(int(std::ceil(dur * 20)), 1, 200);
+            const float d = dur / float(steps);
+
+            // Hoisted prewarm triggered on first step().
+            play(ps_pre);
+            step(ps_pre, 0.02f);
+
+            // Reference: explicit unhoisted step() loop matching pre-PR prewarm().
+            play(ps_ref);
+            ps_ref->delay_left = 0;
+            for (int i = 0; i < steps; i++) step(ps_ref, d);
+            ps_ref->has_last_pos = false;
+            ps_ref->has_frame_last_pos = false;
+            step(ps_ref, 0.02f);
+
+            bool ok = !ps_pre->particles.empty() && systems_bit_identical(ps_pre, ps_ref);
+            // Also step once more after moving the emitter to verify post-prewarm baseline state matches.
+            ps_pre->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z};
+            ps_ref->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z};
+            step(ps_pre, 0.02f);
+            step(ps_ref, 0.02f);
+            ok = ok && systems_bit_identical(ps_pre, ps_ref);
+            expect(ok, label);
+
+            for (GameObject* g : {ps_pre->game_object, ps_ref->game_object, p_pre, p_ref}) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+            flush_graveyard();
+        };
+
+        const Quaternion rot_z30{0.0f, 0.0f, std::sin(0.2617994f), std::cos(0.2617994f)};
+
+        // 1. 200-step ballistic fast path + rotated Cone + bursts + start_delay ignored + Hierarchy scaling.
+        run_prewarm_parity(
+            "prewarm bit-identical: 200-step ballistic cone + bursts + hierarchy scale",
+            {3.0f, -2.0f, 0.5f}, rot_z30, {1.5f, 0.75f, 1.0f}, {1.0f, 2.0f, 0.0f}, {2.0f, 1.0f, 1.0f},
+            [](SystemConfig& c) {
+                c.main.duration = 10.0f;  // hits 200-step cap
+                c.main.scaling_mode = 0;  // Hierarchy
+                c.main.simulation_space = 0;  // Local
+                c.main.start_delay = MinMaxCurve(2.5f);
+                c.main.start_lifetime = MinMaxCurve(1.8f);
+                c.main.start_speed = MinMaxCurve(4.0f);
+                c.main.start_size = MinMaxCurve(0.6f);
+                c.main.gravity_modifier = MinMaxCurve(0.5f);
+                c.main.max_particles = 500;
+                c.emission.enabled = true;
+                c.emission.rate_over_time = MinMaxCurve(35.0f);
+                Burst b;
+                b.time = 0.5f;
+                b.count = MinMaxCurve(8.0f);
+                b.cycles = 3;
+                b.interval = 1.2f;
+                b.probability = 0.8f;
+                c.emission.bursts.push_back(b);
+                c.shape.enabled = true;
+                c.shape.type = kCone;
+                c.shape.angle = 35.0f;
+                c.shape.radius.value = 1.2f;
+                c.shape.radius_thickness = 0.4f;
+                c.shape.arc.value = 360.0f;
+                c.shape.rotation = {-90.0f, 25.0f, 15.0f};
+                c.shape.scale = {1.2f, 0.8f, 1.0f};
+                c.shape.position = {0.2f, -0.3f, 0.0f};
+                c.rotation.ensure().enabled = true;
+                c.rotation.ensure().z = MinMaxCurve(1.25f);
+            });
+
+        // 2. World space + Sphere (thickness 0) + max_particles saturation + kTwoColors + size3d + flip_rotation.
+        run_prewarm_parity(
+            "prewarm bit-identical: world-space sphere + max_particles saturation + random start values",
+            {-4.0f, 5.0f, 0.0f}, rot_z30, {1.0f, 1.0f, 1.0f}, {0.5f, -1.0f, 0.0f}, {1.2f, 1.5f, 1.0f},
+            [](SystemConfig& c) {
+                c.main.duration = 5.0f;
+                c.main.simulation_space = 1;  // World
+                c.main.scaling_mode = 2;      // Shape
+                c.main.max_particles = 40;
+                c.main.start_lifetime.mode = kTwoConstants;
+                c.main.start_lifetime.min_scalar = 0.8f;
+                c.main.start_lifetime.scalar = 2.2f;
+                c.main.start_speed.mode = kTwoConstants;
+                c.main.start_speed.min_scalar = 1.0f;
+                c.main.start_speed.scalar = 3.5f;
+                c.main.size3d = true;
+                c.main.start_size = MinMaxCurve(0.5f);
+                c.main.start_size_y = MinMaxCurve(0.8f);
+                c.main.start_size_z = MinMaxCurve(1.0f);
+                c.main.start_color.mode = kTwoColors;
+                c.main.start_color.min_color = {0.2f, 0.4f, 0.6f, 0.8f};
+                c.main.start_color.max_color = {1.0f, 0.9f, 0.3f, 1.0f};
+                c.main.flip_rotation = 0.5f;
+                c.emission.enabled = true;
+                c.emission.rate_over_time = MinMaxCurve(80.0f);
+                c.shape.enabled = true;
+                c.shape.type = kSphere;
+                c.shape.radius.value = 2.0f;
+                c.shape.radius_thickness = 0.0f;
+                c.shape.align_to_direction = true;
+                c.shape.random_direction = 0.3f;
+                c.shape.spherical_direction = 0.25f;
+                c.shape.random_position = 0.15f;
+            });
+
+        // 3. Custom space + Sprite shape + constant orbital/radial/offset/force + inherit_velocity custom velocity.
+        {
+            GameObject* custom_go = make_go("prewarm_custom_space", {7.0f, -3.0f, 0.0f});
+            custom_go->transform()->local_rotation = rot_z30;
+            auto* sp_tex = new render::Texture2D();
+            sp_tex->width = 64;
+            sp_tex->height = 32;
+            auto* shape_sp = new render::Sprite();
+            shape_sp->texture = sp_tex;
+            shape_sp->rect = {0, 0, 64, 32};
+            shape_sp->pixels_per_unit = 32.0f;
+            shape_sp->pivot_norm = {0.25f, 0.75f};
+
+            run_prewarm_parity(
+                "prewarm bit-identical: custom space + sprite shape + constant orbital/radial/force + inherit_vel",
+                {1.0f, 1.0f, 0.0f}, Quaternion{0, 0, 0, 1}, {1.0f, 1.0f, 1.0f}, {2.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f},
+                [&](SystemConfig& c) {
+                    c.main.duration = 4.0f;
+                    c.main.simulation_space = 2;  // Custom
+                    c.main.custom_space_id = custom_go->transform()->instance_id;
+                    c.main.emitter_velocity_mode = 2;  // Custom
+                    c.main.custom_emitter_velocity = {2.0f, -1.0f, 0.0f};
+                    c.main.start_lifetime = MinMaxCurve(1.5f);
+                    c.main.start_speed = MinMaxCurve(1.5f);
+                    c.emission.enabled = true;
+                    c.emission.rate_over_time = MinMaxCurve(25.0f);
+                    c.shape.enabled = true;
+                    c.shape.type = kSprite;
+                    c.shape.sprite_id = shape_sp->instance_id;
+                    c.shape.rotation = {0.0f, 0.0f, 45.0f};
+                    c.inherit_velocity.ensure().enabled = true;
+                    c.inherit_velocity.ensure().curve = MinMaxCurve(0.5f);
+                    ForceModule& fm = c.force.ensure();
+                    fm.enabled = true;
+                    fm.world_space = true;
+                    fm.x = MinMaxCurve(1.5f);
+                    fm.y = MinMaxCurve(-0.5f);
+                    VelocityModule& vm = c.velocity.ensure();
+                    vm.enabled = true;
+                    vm.x = MinMaxCurve(0.5f);
+                    vm.orbital_z = MinMaxCurve(2.0f);
+                    vm.radial = MinMaxCurve(-1.2f);
+                    vm.offset_x = MinMaxCurve(0.3f);
+                    vm.speed_modifier = MinMaxCurve(0.8f);
+                });
+
+            retire_object(shape_sp);
+            retire_object(sp_tex);
+            for (Component* c : custom_go->components) retire_object(c);
+            retire_object(custom_go);
+            flush_graveyard();
+        }
+
+        // 4. General dynamic path: curves + 3-octave Noise + scroll_speed + LimitVelocity + RotationBySpeed + curve gravity.
+        run_prewarm_parity(
+            "prewarm bit-identical: dynamic curves + 3-octave noise + limit_velocity + rbs + curve gravity",
+            {0.0f, 0.0f, 0.0f}, Quaternion{0, 0, 0, 1}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f},
+            [](SystemConfig& c) {
+                c.main.duration = 3.0f;
+                c.main.simulation_space = 1;  // World
+                c.main.start_lifetime = MinMaxCurve(1.2f);
+                c.main.start_speed = MinMaxCurve(5.0f);
+                c.main.gravity_modifier.mode = kCurve;
+                c.main.gravity_modifier.scalar = 0.6f;
+                c.main.gravity_modifier.edit_max_curve() = linear01();
+                c.emission.enabled = true;
+                c.emission.rate_over_time = MinMaxCurve(30.0f);
+                c.shape.enabled = true;
+                c.shape.type = kCircle;
+                c.shape.radius.value = 1.5f;
+                c.shape.radius_thickness = 0.7f;
+                c.shape.arc.value = 360.0f;
+                c.shape.arc.mode = 1;  // Loop
+                VelocityModule& vm = c.velocity.ensure();
+                vm.enabled = true;
+                vm.radial.mode = kCurve;
+                vm.radial.scalar = -2.0f;
+                vm.radial.edit_max_curve() = linear01();
+                LimitVelocityModule& lm = c.limit_velocity.ensure();
+                lm.enabled = true;
+                lm.magnitude = MinMaxCurve(2.0f);
+                lm.dampen = 0.4f;
+                lm.drag = MinMaxCurve(0.25f);
+                lm.multiply_drag_by_size = true;
+                lm.multiply_drag_by_velocity = true;
+                NoiseModule& nm = c.noise.ensure();
+                nm.enabled = true;
+                nm.separate_axes = true;
+                nm.strength = MinMaxCurve(1.5f);
+                nm.strength_y.mode = kCurve;
+                nm.strength_y.scalar = 2.0f;
+                nm.strength_y.edit_max_curve() = linear01();
+                nm.frequency = 0.8f;
+                nm.octaves = 3;
+                nm.scroll_speed = MinMaxCurve(0.5f);
+                RotationBySpeedModule& rbs = c.rotation_by_speed.ensure();
+                rbs.enabled = true;
+                rbs.range = {0.5f, 4.0f};
+                rbs.z = MinMaxCurve(3.0f);
+            });
+
+        // 5. Birth + Death SubEmitters during prewarm: reuse the same parent/child objects so instance_id matches.
+        {
+            ParticleSystem* parent = make_system("sub_pre", {2.0f, 3.0f, 0.0f});
+            ParticleSystem* child = make_system("sub_child", {0.0f, 0.0f, 0.0f});
+            child->game_object->transform()->set_parent(parent->game_object->transform(), false);
+            SystemConfig& cc = child->edit();
+            cc.main.auto_random_seed = false;
+            cc.main.random_seed = 0x99887766u;
+            cc.main.simulation_space = 1;
+            cc.main.start_lifetime = MinMaxCurve(0.4f);
+            cc.main.start_speed = MinMaxCurve(1.0f);
+            cc.emission.enabled = true;
+            cc.emission.rate_over_time = MinMaxCurve(15.0f);
+            Burst cb;
+            cb.time = 0.0f;
+            cb.count = MinMaxCurve(2.0f);
+            cc.emission.bursts.push_back(cb);
+            cc.shape.enabled = true;
+            cc.shape.type = kCircle;
+            cc.shape.radius.value = 0.5f;
+            cc.shape.rotation = {0, 0, 30.0f};
+            child->reconciled = false;
+            reconcile(child);
+
+            SystemConfig& pc = parent->edit();
+            pc.main.auto_random_seed = false;
+            pc.main.random_seed = 0x11223344u;
+            pc.main.duration = 2.0f;
+            pc.main.looping = true;
+            pc.main.prewarm = true;
+            pc.main.start_lifetime = MinMaxCurve(0.5f);
+            pc.main.start_speed = MinMaxCurve(2.0f);
+            pc.emission.enabled = true;
+            pc.emission.rate_over_time = MinMaxCurve(20.0f);
+            pc.sub_emitters.ensure().enabled = true;
+            SubEmitter sb;
+            sb.system_id = child->instance_id;
+            sb.type = 0;  // Birth
+            sb.properties = 3;
+            SubEmitter sd;
+            sd.system_id = child->instance_id;
+            sd.type = 2;  // Death
+            sd.properties = 1;
+            pc.sub_emitters.ensure().emitters.push_back(sb);
+            pc.sub_emitters.ensure().emitters.push_back(sd);
+
+            // Run 1: hoisted prewarm.
+            play(parent);
+            step(parent, 0.02f);
+            const std::vector<Particle> snap_parent_p = parent->particles;
+            const std::vector<Particle> snap_child_p = child->particles;
+            const std::vector<SubInstance> snap_child_sub = child->sub_instances;
+            const Rand snap_parent_rng = parent->rng;
+            const Rand snap_child_rng = child->rng;
+
+            // Reset both systems cleanly and run the unhoisted step-by-step reference.
+            stop(parent, 0);
+            parent->sub_instances.clear();
+            child->particles.clear();
+            child->sub_instances.clear();
+            sync_nonempty(child);
+            child->rng = Rand{};
+            child->emitted_total = 0;
+
+            parent->edit().main.prewarm = false;
+            const float dur = 2.0f;
+            const int steps = std::clamp(int(std::ceil(dur * 20)), 1, 200);
+            const float d = dur / float(steps);
+            play(parent);
+            parent->delay_left = 0;
+            for (int i = 0; i < steps; i++) step(parent, d);
+            parent->has_last_pos = false;
+            parent->has_frame_last_pos = false;
+            step(parent, 0.02f);
+
+            const bool ok =
+                !snap_parent_p.empty() && !snap_child_p.empty() &&
+                snap_parent_p.size() == parent->particles.size() &&
+                mem_eq(snap_parent_p.data(), parent->particles.data(), snap_parent_p.size() * sizeof(Particle)) &&
+                snap_child_p.size() == child->particles.size() &&
+                mem_eq(snap_child_p.data(), child->particles.data(), snap_child_p.size() * sizeof(Particle)) &&
+                snap_child_sub.size() == child->sub_instances.size() &&
+                mem_eq(snap_child_sub.data(), child->sub_instances.data(),
+                       snap_child_sub.size() * sizeof(SubInstance)) &&
+                snap_parent_rng.x == parent->rng.x && snap_parent_rng.y == parent->rng.y &&
+                snap_parent_rng.z == parent->rng.z && snap_parent_rng.w == parent->rng.w &&
+                snap_child_rng.x == child->rng.x && snap_child_rng.y == child->rng.y &&
+                snap_child_rng.z == child->rng.z && snap_child_rng.w == child->rng.w;
+            expect(ok, "prewarm bit-identical: birth + death sub-emitters match parent and child buffers");
+
+            for (ParticleSystem* s : {child, parent}) {
+                GameObject* g = s->game_object;
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+            flush_graveyard();
+        }
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

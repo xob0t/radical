@@ -152,13 +152,4 @@ void Rand::seed(uint32_t s) {
     w = z * 1812433253u + 1u;
 }
 
-uint32_t Rand::next() {
-    uint32_t t = x ^ (x << 11);
-    x = y;
-    y = z;
-    z = w;
-    w = w ^ (w >> 19) ^ t ^ (t >> 8);
-    return w;
-}
-
 }  // namespace radical::particles
