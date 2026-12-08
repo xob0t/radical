@@ -165,7 +165,7 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     if (pack_source >= 0) texture_pack::stand_in_gone(this);
     pack_source = -1;
     stored_width = stored_height = stored_mips = 0;
-    source_loaded = true;  // the asset's own contents are gone: a pending lazy load mustn't bring them back
+    revoke_prewarm_eviction();  // clears source & marks source_loaded=true so lazy load never restores old asset pixels
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
@@ -202,7 +202,7 @@ void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
     pixels_have_mips = false;
     pixels_level = 0;
     stored_width = stored_height = stored_mips = 0;
-    source_loaded = true;  // as reinitialize()
+    revoke_prewarm_eviction();  // as reinitialize()
     texture_format = fmt::tex::RGBA32;
     graphics_format = fmt::R8G8B8A8_UNorm;
     tex.reset();
@@ -216,6 +216,7 @@ void Texture2D::apply(bool update_mips, bool make_non_readable) {
         if (make_non_readable) readable = false;
         return;
     }
+    revoke_prewarm_eviction();
     dirty = true;
     gpu();
     if (make_non_readable) {
@@ -544,6 +545,7 @@ bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out
 }
 
 bool Texture2D::cpu_rgba8() {
+    revoke_prewarm_eviction();
     const size_t want = size_t(width) * size_t(height) * 4;
     if (!stored_width && pixels.size() == want && pixel_format == gfx::Format::RGBA8) return false;
     stored_width = stored_height = stored_mips = 0;

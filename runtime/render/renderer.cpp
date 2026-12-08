@@ -883,6 +883,19 @@ struct PreparedPass {
     }
 };
 
+// Active PreparedPasses whose raw gfx::Texture* entries have not yet been submitted to the device
+// (pending draw batch, candidate pass being built, or same-matrix batch pass). Reclaim skips any
+// texture referenced here so uploading a later item's texture cannot evict an unsubmitted batch's
+// texture before submission.
+std::vector<const PreparedPass*> g_pending_passes;
+
+struct ScopedPendingPass {
+    explicit ScopedPendingPass(const PreparedPass* pp) { g_pending_passes.push_back(pp); }
+    ~ScopedPendingPass() { g_pending_passes.pop_back(); }
+    ScopedPendingPass(const ScopedPendingPass&) = delete;
+    ScopedPendingPass& operator=(const ScopedPendingPass&) = delete;
+};
+
 bool same_state(const gfx::PipelineState& a, const gfx::PipelineState& b) {
     const gfx::BlendState &x = a.blend, &y = b.blend;
     const gfx::StencilState &sx = a.stencil, &sy = b.stencil;
@@ -956,6 +969,7 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
                   const DrawEnv& env, PreparedPass& out) {
     out.clear();
     if (pass.type != 0) return false;
+    ScopedPendingPass pin_out(&out);
     const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
     const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
     if (!vs || !ps) return false;
@@ -1489,8 +1503,13 @@ bool draw_batch(Batch& b) {
         Queued& q = *b.items[0]->q;
         Props p = props_of(*b.items[0], b.shader);
         static PreparedPass pp;
-        if (!prepare_pass(*b.shader, *b.pass, p, q.material->keywords, make_env(q.matrix), pp)) return false;
+        ScopedPendingPass pin_pp(&pp);
+        if (!prepare_pass(*b.shader, *b.pass, p, q.material->keywords, make_env(q.matrix), pp)) {
+            pp.clear();
+            return false;
+        }
         submit_pass(pp, c);
+        pp.clear();
     } else {
         submit_pass(b.prepared, c);
     }
@@ -1506,6 +1525,7 @@ void flush_batch(Batch& b) {
         for (Item* it : b.items) draw_item(*it);
     for (Item* it : b.items) release_item(*it);
     b.items.clear();
+    b.prepared.clear();
 }
 
 void bind_device_target(RenderTexture* rt) {
@@ -2368,7 +2388,12 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     const bool batching = batching_enabled();
     const DrawEnv identity_env = make_env(Matrix4::identity());
     batch.items.clear();
+    batch.prepared.clear();
+    cand.clear();
+    ScopedPendingPass pin_batch(&batch.prepared);
+    ScopedPendingPass pin_cand(&cand);
     for (const Key& k : keys) {
+        cand.clear();
         Item& it = *k.it;
         Queued& q = *it.q;
         if (q.quad_data) {
@@ -2399,10 +2424,12 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         }
         Props p = props_of(it, &sd);
         if (!prepare_pass(sd, *only, p, q.material->keywords, identity_env, cand)) {  // draws nothing
+            cand.clear();
             release_item(it);
             continue;
         }
         if (!programs_allow_batching(cand.programs.vs, cand.programs.ps)) {
+            cand.clear();
             flush_batch(batch);
             draw_item(it);
             release_item(it);
@@ -2434,6 +2461,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         batch.vertices = vc;
         batch.indices = ic;
     }
+    cand.clear();
     flush_batch(batch);
 }
 
@@ -4846,6 +4874,17 @@ void forget_texture_in_renderer(Texture* t) {
     for (StagedQuad& sq : g_staged_quads) {
         if (sq.q.texture == t) sq.q.texture = nullptr;
     }
+}
+
+bool texture_pending_draw(const gfx::Texture* t) {
+    if (!t) return false;
+    for (const PreparedPass* pp : g_pending_passes) {
+        if (!pp) continue;
+        for (const PreparedPass::Tex& tx : pp->textures) {
+            if (tx.texture == t) return true;
+        }
+    }
+    return false;
 }
 
 void for_each_queued_draw_object(void (*fn)(Object*, void*), void* ctx) {

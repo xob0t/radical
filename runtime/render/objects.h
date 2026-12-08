@@ -85,6 +85,20 @@ public:
     bool prewarm_from_inactive = false;
     int32_t prewarm_scene_handle = 0;
 
+    // Revokes optional-prewarm eviction eligibility whenever script/runtime code mutates this
+    // texture's contents (Apply, SetPixels*, LoadImage, ReadPixels, GetWritableImageData,
+    // Reinitialize), detaching any serialized asset source so eviction can never discard generated
+    // pixels and reload stale serialized data.
+    void revoke_prewarm_eviction(bool content_mutated = true) {
+        upload_origin = UploadOrigin::Game;
+        prewarm_from_inactive = false;
+        prewarm_scene_handle = 0;
+        if (content_mutated) {
+            source = {};
+            source_loaded = true;
+        }
+    }
+
     gfx::Texture* gpu() override;
     // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
     // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture

@@ -272,6 +272,7 @@ public:
     ID3D11ShaderResourceView* srv = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
+    bool ever_used = false;
 };
 
 class D3DBuffer : public Buffer {
@@ -314,6 +315,9 @@ public:
     bool fence_done(uint64_t fence) override;
     bool wait_fence(uint64_t fence) override;
     uint64_t release_fence(Texture* t) override;
+    bool texture_ever_used(const Texture* t) const override {
+        return t && static_cast<const D3DTexture*>(t)->ever_used;
+    }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
@@ -753,7 +757,8 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
         if (can_rt && td.MipLevels > 1) td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     }
     HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
-    while (hr == E_OUTOFMEMORY && reclaim_memory(texture_memory_for(desc))) hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
+    while (hr == E_OUTOFMEMORY && !desc.no_reclaim && reclaim_memory(texture_memory_for(desc)))
+        hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
     if (FAILED(hr)) {
         RERROR("d3d11", "CreateTexture2D %dx%d format %d failed: 0x%08x", desc.width, desc.height, int(desc.format),
                static_cast<unsigned int>(hr));
@@ -982,6 +987,8 @@ void D3D11Device::forget_texture(const D3DTexture* t) {
 void D3D11Device::set_render_target(Texture* color, Texture* depth) {
     auto* c = static_cast<D3DTexture*>(color);
     auto* d = static_cast<D3DTexture*>(depth);
+    if (c) c->ever_used = true;
+    if (d) d->ever_used = true;
     const uint64_t cid = c ? c->id : 0;
     const uint64_t did = d ? d->id : 0;
     if (!targets_dirty_ && color_ == c && depth_ == d && color_id_ == cid && depth_id_ == did) return;
@@ -1130,6 +1137,7 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     if (targets_dirty_) bind_targets();
     const int st = stage == Stage::Vertex ? 0 : 1;
     auto* dt = static_cast<D3DTexture*>(t);
+    if (dt) dt->ever_used = true;
     const uint64_t tid = dt ? dt->id : 0;
     if (bound_[st][slot] == t && bound_srv_id_[st][slot] == tid) return;
     ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
@@ -1609,6 +1617,8 @@ void D3D11Device::copy_texture(Texture* src, Texture* dst) {
     auto* s = static_cast<D3DTexture*>(src);
     auto* d = static_cast<D3DTexture*>(dst);
     if (!s || !d || !s->tex || !d->tex) return;
+    s->ever_used = true;
+    d->ever_used = true;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, s->tex, 0, nullptr);
     counters().copies++;
 }
@@ -1620,6 +1630,7 @@ bool D3D11Device::copy_backbuffer(Texture* dst) {
     bb_tex_->GetDesc(&bd);
     d->tex->GetDesc(&dd);
     if (bd.Width != dd.Width || bd.Height != dd.Height || bd.Format != dd.Format) return false;
+    d->ever_used = true;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, bb_tex_, 0, nullptr);
     counters().copies++;
     return true;

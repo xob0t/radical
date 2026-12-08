@@ -541,7 +541,7 @@ size_t reclaim_unused_prewarmed_textures(size_t bytes_needed) {
                 continue;
             if (!dev->texture_in_fast_memory(t->tex.get())) continue;
             if (dev->texture_ever_used(t->tex.get()) || dev->texture_fence(t->tex.get()) != 0 ||
-                dev->texture_bound(t->tex.get()))
+                dev->texture_bound(t->tex.get()) || texture_pending_draw(t->tex.get()))
                 continue;
             // Only evict textures that can cleanly reload on a future draw (either from their CPU
             // pixel copy or from their serialized/substituted asset source).

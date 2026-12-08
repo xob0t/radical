@@ -2,16 +2,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "animation/data.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
+#include "render/material.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
+#include "render/shader.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
@@ -34,6 +37,10 @@ void expect(bool cond, const char* msg) {
 struct DummyTex : gfx::Texture {
     bool ever_used = false;
     bool in_fast = true;
+    std::unordered_set<const gfx::Texture*>* live_set = nullptr;
+    ~DummyTex() override {
+        if (live_set) live_set->erase(this);
+    }
 };
 struct DummyBuf : gfx::Buffer {};
 struct DummyProg : gfx::Program {};
@@ -47,12 +54,22 @@ public:
     bool allow_prewarm = true;
     bool allow_inactive_prewarm = true;
     bool fail_create = false;
+    bool reclaim_on_game_create = false;
+    int game_create_reclaims = 0;
+    int draw_calls = 0;
+    bool saw_dangling_texture_bind = false;
     bool all_prewarm_fast_only = true;
     bool all_prewarm_no_reclaim = true;
     size_t max_single_prewarm_bytes = SIZE_MAX;
     std::vector<gfx::TextureDesc> created_descs;
+    std::unordered_set<const gfx::Texture*> live_textures;
+    std::vector<const gfx::Texture*> bound_textures;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+        if (reclaim_on_game_create && !desc.no_reclaim) {
+            game_create_reclaims++;
+            gfx::reclaim_memory(0);
+        }
         if (fail_create) return nullptr;
         if (prewarm_calls == 0) prewarm_before_first_texture = false;
         if (!desc.fast_memory_only) all_prewarm_fast_only = false;
@@ -61,6 +78,8 @@ public:
         textures_created++;
         auto t = std::make_unique<DummyTex>();
         t->desc = desc;
+        t->live_set = &live_textures;
+        live_textures.insert(t.get());
         return t;
     }
     void update_texture(gfx::Texture*, int, const void*, size_t) override {}
@@ -87,10 +106,16 @@ public:
     void set_viewport(const gfx::Viewport&) override {}
     void set_scissor(const gfx::Viewport&) override {}
     void set_constants(gfx::Stage, int, const void*, size_t) override {}
-    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_texture(gfx::Stage, int, gfx::Texture* t) override {
+        if (t) {
+            if (live_textures.count(t) == 0) saw_dangling_texture_bind = true;
+            else static_cast<DummyTex*>(t)->ever_used = true;
+            bound_textures.push_back(t);
+        }
+    }
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
-    void draw(const gfx::DrawCall&) override {}
+    void draw(const gfx::DrawCall&) override { draw_calls++; }
     void backbuffer_size(int& w, int& h) const override {
         w = 960;
         h = 544;
@@ -99,7 +124,10 @@ public:
     void present(int) override {}
     bool pump_events() override { return true; }
     bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
-    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+    void copy_texture(gfx::Texture* src, gfx::Texture* dst) override {
+        if (src) static_cast<DummyTex*>(src)->ever_used = true;
+        if (dst) static_cast<DummyTex*>(dst)->ever_used = true;
+    }
 
     bool texture_in_fast_memory(const gfx::Texture* t) const override {
         return !t || static_cast<const DummyTex*>(t)->in_fast;
@@ -530,6 +558,187 @@ int main() {
     // Reloading an evicted texture via gpu() succeeds cleanly.
     expect(tex_s10_inact_lg->gpu() != nullptr && !tex_s10_inact_lg->dirty,
            "evicted prewarmed texture cleanly reloads on first real gpu() use");
+
+    // 13. Pending draw batch protection: if uploading a later mesh's texture triggers reclaim
+    //     before flush_batch() submits the pending batch, the pending batch's prewarmed texture
+    //     must NOT be evicted (preventing a use-after-free), while unrelated unused prewarmed
+    //     textures still get evicted.
+    {
+        for (Object* o : objects_of_class_raw(ClassID::Texture2D)) {
+            auto* t = static_cast<Texture2D*>(o);
+            if (t && t->tex) static_cast<DummyTex*>(t->tex.get())->ever_used = true;
+        }
+        GameObject* go_s11_a = make_go(11, "BatchA");
+        auto* sr_s11_a = new SpriteRenderer();
+        go_s11_a->add_component(sr_s11_a, false);
+        Texture2D* tex_batch_a = make_tex(64, 64, "s11_batch_a");
+        sr_s11_a->sprite = make_sprite(tex_batch_a);
+
+        GameObject* go_s11_u = make_go(11, "Unrelated");
+        auto* sr_s11_u = new SpriteRenderer();
+        go_s11_u->add_component(sr_s11_u, false);
+        Texture2D* tex_unrelated = make_tex(64, 64, "s11_unrelated");
+        sr_s11_u->sprite = make_sprite(tex_unrelated);
+
+        const ScenePrewarmStats s11 = prewarm_scene_textures(11);
+        expect(s11.textures_uploaded == 2 && tex_batch_a->tex && tex_unrelated->tex,
+               "scene 11 prewarms batch texture A and unrelated texture");
+        const gfx::Texture* ptr_a = tex_batch_a->tex.get();
+
+        // Build a minimal 1-pass batchable shader binding _MainTex.
+        auto* sh = new Shader();
+        sh->data = std::make_shared<ShaderData>();
+        SubShader sub;
+        ShaderPass pass;
+        pass.type = 0;
+        ProgramVariant vs;
+        vs.materialized = true;
+        vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+        pass.vs.variants.push_back(std::move(vs));
+        ProgramVariant ps;
+        ps.materialized = true;
+        ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+        TexBinding tb;
+        tb.prop = property_id("_MainTex");
+        tb.name = "_MainTex";
+        tb.slot = 0;
+        tb.sampler_slot = -1;
+        tb.dim = 2;
+        ps.textures.push_back(tb);
+        pass.ps.variants.push_back(std::move(ps));
+        sub.passes.push_back(std::move(pass));
+        sh->data->subshaders.push_back(std::move(sub));
+
+        auto* mat_a = new Material();
+        mat_a->shader = sh;
+        mat_a->props.set_texture(property_id("_MainTex"), tex_batch_a);
+
+        Texture2D* tex_batch_b = make_tex(64, 64, "s11_batch_b");  // NOT prewarmed: uploads during prepare_pass
+        auto* mat_b = new Material();
+        mat_b->shader = sh;
+        mat_b->props.set_texture(property_id("_MainTex"), tex_batch_b);
+
+        auto* mesh = new Mesh();
+        const float verts[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+        const uint32_t idxs[3] = {0, 1, 2};
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 3, false);
+        mesh->set_indices(0, 0, idxs, 3, false, 0);
+
+        GameObject* cam_go = make_go(11, "Cam");
+        auto* cam = new Camera();
+        cam_go->add_component(cam, false);
+        cam->orthographic = true;
+
+        // Queue two items with mat_a (different matrices -> multi-item batch submitting b.prepared)
+        // followed by mat_b whose tex_batch_b upload triggers reclaim_memory(0) before flush_batch!
+        Matrix4 m0 = Matrix4::identity();
+        Matrix4 m1 = Matrix4::identity();
+        m1.m[12] = 1.0f;
+        Matrix4 m2 = Matrix4::identity();
+        m2.m[12] = 2.0f;
+        queue_mesh(mesh, 0, m0, mat_a, 0, cam, nullptr);
+        queue_mesh(mesh, 0, m1, mat_a, 0, cam, nullptr);
+        queue_mesh(mesh, 0, m2, mat_b, 0, cam, nullptr);
+
+        dev.reclaim_on_game_create = true;
+        dev.game_create_reclaims = 0;
+        dev.draw_calls = 0;
+        dev.saw_dangling_texture_bind = false;
+        dev.bound_textures.clear();
+
+        CameraHooks no_hooks;
+        render_frame({cam}, no_hooks, "pending-batch-reclaim");
+        dev.reclaim_on_game_create = false;
+
+        expect(dev.game_create_reclaims > 0, "uploading later batch item triggered reclaim before flush");
+        expect(!dev.saw_dangling_texture_bind, "pending batch prewarmed texture was never bound as dangling");
+        expect(tex_batch_a->tex.get() == ptr_a, "pending batch texture A was protected from eviction");
+        expect(tex_unrelated->tex == nullptr && tex_unrelated->dirty,
+               "unrelated unused prewarmed texture was still evicted under pressure");
+        expect(dev.draw_calls >= 2, "both pending batch and following mesh submitted draws cleanly");
+    }
+
+    // 14. Script content mutations revoke prewarm eviction eligibility so generated pixels are
+    //     never discarded and replaced by stale serialized asset data.
+    {
+        for (Object* o : objects_of_class_raw(ClassID::Texture2D)) {
+            auto* t = static_cast<Texture2D*>(o);
+            if (t && t->tex) static_cast<DummyTex*>(t->tex.get())->ever_used = true;
+        }
+        auto fake_serialized_ref = []() {
+            serialize::ObjectRef ref;
+            ref.file = reinterpret_cast<serialize::SerializedFile*>(uintptr_t(0x1000));
+            ref.path_id = 777;
+            return ref;
+        };
+
+        // Case A: SetPixels + Apply(false, true) on a prewarmed serialized texture before first draw.
+        GameObject* go_s12 = make_go(12, "ScriptMutated");
+        auto* sr_s12 = new SpriteRenderer();
+        go_s12->add_component(sr_s12, false);
+        Texture2D* tex_apply = make_tex(32, 32, "s12_apply");
+        tex_apply->source = fake_serialized_ref();
+        tex_apply->source_loaded = true;
+        sr_s12->sprite = make_sprite(tex_apply);
+
+        // Case B: Reinitialize + Apply(false, true) on a prewarmed texture.
+        GameObject* go_s12_reinit = make_go(12, "Reinit");
+        auto* sr_s12_reinit = new SpriteRenderer();
+        go_s12_reinit->add_component(sr_s12_reinit, false);
+        Texture2D* tex_reinit = make_tex(32, 32, "s12_reinit");
+        tex_reinit->source = fake_serialized_ref();
+        tex_reinit->source_loaded = true;
+        sr_s12_reinit->sprite = make_sprite(tex_reinit);
+
+        // Case C: set_loaded_image + Apply(true, true) on a prewarmed texture.
+        GameObject* go_s12_img = make_go(12, "LoadImg");
+        auto* sr_s12_img = new SpriteRenderer();
+        go_s12_img->add_component(sr_s12_img, false);
+        Texture2D* tex_img = make_tex(32, 32, "s12_img");
+        tex_img->source = fake_serialized_ref();
+        tex_img->source_loaded = true;
+        sr_s12_img->sprite = make_sprite(tex_img);
+
+        // Case D: GPU copy into a prewarmed texture marks it ever_used and blocks eviction.
+        GameObject* go_s12_copy = make_go(12, "GpuCopyDst");
+        auto* sr_s12_copy = new SpriteRenderer();
+        go_s12_copy->add_component(sr_s12_copy, false);
+        Texture2D* tex_copy_dst = make_tex(32, 32, "s12_copy_dst");
+        tex_copy_dst->source = fake_serialized_ref();
+        tex_copy_dst->source_loaded = true;
+        sr_s12_copy->sprite = make_sprite(tex_copy_dst);
+
+        const ScenePrewarmStats s12 = prewarm_scene_textures(12);
+        expect(s12.textures_uploaded == 4, "scene 12 prewarms all 4 textures");
+
+        // Mutate A via cpu_rgba8 (SetPixels path) + Apply(false, make_non_readable=true).
+        tex_apply->cpu_rgba8();
+        tex_apply->pixels[0] = 0xAB;
+        tex_apply->apply(false, true);
+        expect(tex_apply->tex != nullptr && !tex_apply->readable && tex_apply->pixels.empty() && !tex_apply->source,
+               "SetPixels + Apply(false, true) detaches source and revokes eviction eligibility");
+
+        // Mutate B via reinitialize + apply(false, true).
+        tex_reinit->reinitialize(16, 16, false, 0x11223344u);
+        tex_reinit->apply(false, true);
+        expect(tex_reinit->tex != nullptr && !tex_reinit->source, "reinitialize + apply detaches source");
+
+        // Mutate C via set_loaded_image + apply(true, true).
+        tex_img->set_loaded_image(8, 8, std::vector<uint8_t>(8 * 8 * 4, 0x55));
+        tex_img->apply(true, true);
+        expect(tex_img->tex != nullptr && !tex_img->source, "set_loaded_image + apply detaches source");
+
+        // Mutate D via GPU copy into tex_copy_dst.
+        dev.copy_texture(tex_apply->tex.get(), tex_copy_dst->tex.get());
+
+        // Reclaim all eligible unused prewarmed textures: NONE of A/B/C/D may be evicted!
+        const size_t r_mut = gfx::reclaim_memory(0);
+        expect(r_mut == 0, "reclaim evicts 0 script-mutated / GPU-copied prewarmed textures");
+        expect(tex_apply->tex != nullptr, "SetPixels + Apply(false, true) texture preserved across reclaim");
+        expect(tex_reinit->tex != nullptr, "reinitialize + Apply texture preserved across reclaim");
+        expect(tex_img->tex != nullptr, "set_loaded_image + Apply texture preserved across reclaim");
+        expect(tex_copy_dst->tex != nullptr, "GPU copy destination texture preserved across reclaim");
+    }
 
     set_device_for_test(nullptr);
     if (g_failures) {
