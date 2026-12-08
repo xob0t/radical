@@ -328,6 +328,18 @@ int main() {
         gfx::set_reclaim_handler(nullptr);
         expect(reclaimed >= 16384 && !rt2->created() && !fallback_called,
                "temp pool: gfx::reclaim_memory() frees idle temporary RT before fallback handler");
+        // Depth-only temporaries (no color attachment, e.g. shadow/depth targets) must not be retained
+        // past 15 idle frames even when the color pool budget has plenty of headroom.
+        render::RenderTexture* depth_only =
+            render::get_temporary(64, 64, render::fmt::None, render::fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+        expect(depth_only && depth_only->create() && !depth_only->color && depth_only->depth,
+               "temp pool: depth-only temporary RT created");
+        render::release_temporary(depth_only);
+        for (int f = 0; f < 10; f++) render::render_frame({}, {}, "");
+        expect(depth_only->created(), "temp pool: depth-only temporary RT still alive before 15 idle frames");
+        for (int f = 0; f < 10; f++) render::render_frame({}, {}, "");
+        expect(!depth_only->created(), "temp pool: depth-only temporary RT evicted after >15 idle frames");
+
         render::set_temp_rt_budget_for_test(0);
     }
 

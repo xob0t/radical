@@ -236,7 +236,14 @@ void trim_temporary_pool() {
     for (RenderTexture* rt : g_temporaries) {
         if (rt->temporary_in_use || !rt->created()) continue;
         if (g_frame - rt->temporary_last_used > 15) {
-            total_stale += temp_rt_color_bytes(rt);
+            const size_t color_bytes = temp_rt_color_bytes(rt);
+            if (color_bytes == 0) {
+                // Depth-only / shadow temporaries have no color attachment (on Vita they live in LPDDR,
+                // where allocation failures do not trigger reclaim); keep age-based eviction for them.
+                rt->release();
+                continue;
+            }
+            total_stale += color_bytes;
             stale.push_back(rt);
         }
     }
