@@ -1148,49 +1148,79 @@ int main() {
                    "Tilemap overlapping sprites: preserve strict cell order (3 draws, later cell wins)");
         }
 
-        // Animated quad tile patches GPU vertex buffer in place without recreating buffers.
+        // Animated quad tile: default snapshot cache caches each frame's VB (sharing the IB) and serves subsequent
+        // cycles with zero buffer creates/writes/rebuilds; disabling the snapshot cache falls back to in-place
+        // dynamic VB patching without recreating buffers.
         {
-            SceneScope sc;
-            auto* go = new GameObject();
-            auto* t = new Transform();
-            go->add_component(t);
-            t->local_position = {0.0f, 0.0f, 5.0f};
-            auto* tm = new render::Tilemap();
-            tm->tile_anchor = {0.0f, 0.0f, 0.0f};
-            tm->matrices.push_back(render::Matrix4::identity());
-            tm->colors.push_back(kRed);
-            render::Sprite* small_a = make_unit_tile_sprite(render::white_texture(), 1.0f, 1.0f);
-            render::Sprite* big_a = make_unit_tile_sprite(render::white_texture(), 10.0f, 10.0f);
-            render::Tilemap::CellData cd;
-            cd.sprite = small_a;
-            cd.color = kRed;
-            cd.animated = true;
-            cd.anim.sprites = {small_a, big_a};
-            cd.anim.speed = 1.0f;
-            tm->set_cell({0, 0, 0}, nullptr, cd);
-            go->add_component(tm);
-            auto* tr = new render::TilemapRenderer();
-            tr->mode = 0;
-            tr->set_shared_material(0, mat_trans);
-            go->add_component(tr);
-            go->set_active_self(true);
-            sc.track(go);
+            auto run_anim_quad_case = [&](bool cache_on) {
+                render::set_tilemap_anim_cache_for_test(cache_on ? 1 : 0);
+                SceneScope sc;
+                auto* go = new GameObject();
+                auto* t = new Transform();
+                go->add_component(t);
+                t->local_position = {0.0f, 0.0f, 5.0f};
+                auto* tm = new render::Tilemap();
+                tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+                tm->matrices.push_back(render::Matrix4::identity());
+                tm->colors.push_back(kRed);
+                render::Sprite* small_a = make_unit_tile_sprite(render::white_texture(), 1.0f, 1.0f);
+                render::Sprite* big_a = make_unit_tile_sprite(render::white_texture(), 10.0f, 10.0f);
+                render::Tilemap::CellData cd;
+                cd.sprite = small_a;
+                cd.color = kRed;
+                cd.animated = true;
+                cd.anim.sprites = {small_a, big_a};
+                cd.anim.speed = 1.0f;
+                tm->set_cell({0, 0, 0}, nullptr, cd);
+                go->add_component(tm);
+                auto* tr = new render::TilemapRenderer();
+                tr->mode = 0;
+                tr->set_shared_material(0, mat_trans);
+                go->add_component(tr);
+                go->set_active_self(true);
+                sc.track(go);
 
-            player::state.time = 0.0;
-            render::render_camera_scene(cam);
-            const uint64_t bufs_after_first = gfx::counters().buffers_created;
-            const uint64_t builds_after_first = render::tilemap_cache_stats(tr).builds;
-            const bool ok0 = read_rt_px(rt, 8, 32, left);  // outside 1x1 quad -> bg
-            player::state.time = 1.0;  // switch to 10x10 quad -> covers entire view
-            render::render_camera_scene(cam);
-            const bool ok1 = read_rt_px(rt, 8, 32, right);  // inside 10x10 quad -> red
-            expect(ok0 && is_bg(left) && ok1 && is_red(right) &&
-                       gfx::counters().buffers_created == bufs_after_first &&
-                       render::tilemap_cache_stats(tr).builds == builds_after_first + 1,
-                   "Tilemap animated quad: patches dynamic GPU VB in place without recreating buffers");
-            player::state.time = 0.0;
-            retire_object(small_a);
-            retire_object(big_a);
+                player::state.time = 0.0;
+                render::render_camera_scene(cam);
+                const uint64_t bufs_after_first = gfx::counters().buffers_created;
+                const uint64_t builds_after_first = render::tilemap_cache_stats(tr).builds;
+                const bool ok0 = read_rt_px(rt, 8, 32, left);  // outside 1x1 quad -> bg
+                player::state.time = 1.0;  // switch to 10x10 quad -> covers entire view
+                render::render_camera_scene(cam);
+                const bool ok1 = read_rt_px(rt, 8, 32, right);  // inside 10x10 quad -> red
+
+                if (cache_on) {
+                    const uint64_t bufs_after_second = gfx::counters().buffers_created;
+                    const uint64_t writes_after_second = gfx::counters().buffer_writes;
+                    const uint64_t builds_after_second = render::tilemap_cache_stats(tr).builds;
+                    uint8_t cyc0[4] = {}, cyc1[4] = {};
+                    player::state.time = 2.0;  // cycle back to frame 0 (snapshot cache hit)
+                    render::render_camera_scene(cam);
+                    const bool ok2 = read_rt_px(rt, 8, 32, cyc0);
+                    player::state.time = 3.0;  // cycle back to frame 1 (snapshot cache hit)
+                    render::render_camera_scene(cam);
+                    const bool ok3 = read_rt_px(rt, 8, 32, cyc1);
+                    const auto st = render::tilemap_cache_stats(tr);
+                    expect(ok0 && is_bg(left) && ok1 && is_red(right) && ok2 && is_bg(cyc0) && ok3 && is_red(cyc1) &&
+                               bufs_after_second == bufs_after_first + 1 &&
+                               builds_after_second == builds_after_first + 1 &&
+                               gfx::counters().buffers_created == bufs_after_second &&
+                               gfx::counters().buffer_writes == writes_after_second &&
+                               st.builds == builds_after_second && st.anim_snapshots == 2,
+                           "Tilemap animated quad (snapshot cache): caches 2 frame VBs sharing IB and hits with 0 uploads on repeat cycles");
+                } else {
+                    expect(ok0 && is_bg(left) && ok1 && is_red(right) &&
+                               gfx::counters().buffers_created == bufs_after_first &&
+                               render::tilemap_cache_stats(tr).builds == builds_after_first + 1,
+                           "Tilemap animated quad (cache off): patches dynamic GPU VB in place without recreating buffers");
+                }
+                player::state.time = 0.0;
+                render::set_tilemap_anim_cache_for_test(-1);
+                retire_object(small_a);
+                retire_object(big_a);
+            };
+            run_anim_quad_case(true);
+            run_anim_quad_case(false);
         }
 
         // Animated tile starting on a 4-vertex strip mesh (0,1,2,2,1,3) rebuilds IB when switching to a standard quad
