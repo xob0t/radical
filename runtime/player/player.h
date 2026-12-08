@@ -189,6 +189,23 @@ std::vector<GameObject*> scene_root_game_objects(int32_t handle);
 // shaders and textures. Doomed objects are never roots. Managed fields are not scanned: the unload keeps every object
 // managed code has seen.
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed);
+struct UnloadUnusedAssetsStats {
+    size_t unloaded = 0;
+    size_t kept = 0;
+    size_t textures = 0;
+    size_t sprites = 0;
+    size_t materials = 0;
+    size_t meshes = 0;
+    size_t animation_clips = 0;
+    size_t audio_clips = 0;
+    size_t prefabs = 0;
+    size_t other = 0;
+    bool gc_probed = false;
+};
+// Implements Unity's Resources.UnloadUnusedAssets() (also called by LoadSceneMode.Single after unloading old scenes):
+// frees persistent, orphaned scene-standalone, and unreferenced runtime assets not reachable from live scenes,
+// DontDestroyOnLoad, native engine holders, or the managed heap, so subsequent loads cleanly reload them from disk.
+UnloadUnusedAssetsStats unload_unused_assets(const char* where = nullptr);
 // TEST-ONLY seams for tests/player/scene_lifetime_test.cpp:
 // - add_empty_scene_for_test registers a loaded scene whose file "made" `standalone` (reclaimed at its unload);
 // - load_empty_scene_for_test runs LoadScene's sequence (Single unload, Awake/OnEnable -> `on_awake`,

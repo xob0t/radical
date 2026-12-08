@@ -421,6 +421,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
+  # Resources.UnloadUnusedAssets() and LoadSceneMode.Single automatic asset unloading, reload, and GC weak probing.
+  radical_add_test(unload_unused_assets SOURCES tests/assets/unload_unused_assets_test.cpp RUNTIME BUILD_DIR)
   # Coroutines (WaitForSeconds/FixedUpdate/EndOfFrame, StopCoroutine) and Invoke scheduling/teardown.
   radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
   # Active-started tick dispatch lists (FixedUpdate/Update/LateUpdate): re-enable order, out-of-order sort, destroy prune, mid-dispatch mutation.

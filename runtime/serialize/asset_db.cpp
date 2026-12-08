@@ -132,6 +132,20 @@ SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     return slot.target;
 }
 
+SerializedFile* AssetDatabase::external_if_open(SerializedFile* from, int32_t file_id) const {
+    if (!from) return nullptr;
+    if (file_id == 0) return from;
+    const size_t n = from->externals().size();
+    if (file_id < 0 || static_cast<size_t>(file_id) > n) return nullptr;
+    if (auto cit = external_cache_.find(from); cit != external_cache_.end() && static_cast<size_t>(file_id - 1) < cit->second.size()) {
+        const ExternalSlot& slot = cit->second[static_cast<size_t>(file_id - 1)];
+        if (slot.resolved) return slot.target;
+    }
+    const std::string key = to_lower(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+    auto it = files_.find(key);
+    return it != files_.end() ? it->second.get() : nullptr;
+}
+
 ObjectHandle AssetDatabase::find(SerializedFile* f, int64_t path_id) {
     if (!f) return {};
     const ObjectInfo* o = f->find(path_id);

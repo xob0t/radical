@@ -598,6 +598,44 @@ void forget_scene_metadata(const Object* o) {
     if (!g_field_results.empty()) g_field_results.erase(o);
 }
 
+bool rebind_mono_behaviour(MonoBehaviour* mb) {
+    if (!mb || mb->is_destroyed()) return false;
+    Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+    if (!klass || !il2cpp::il2cpp_object_new) return false;
+    ser::ObjectHandle h = handle_of(mb);
+    if (!h) return false;
+    u::MonoBehaviour d;
+    if (!db().load(h, d)) return false;
+    const ScriptClassMeta& meta = script_class_meta(klass);
+    // Reuse an empty shell wrapper if another MonoBehaviour's rebind already allocated one via assets::managed(mb),
+    // so existing managed references to `mb` immediately see its restored fields in place.
+    Il2CppObject* obj = managed::bound_wrapper(mb);
+    if (!obj) {
+        obj = il2cpp::il2cpp_object_new(klass);
+        if (!obj) return false;
+        managed::bind_wrapper(mb, obj);
+    }
+    if (meta.ctor) {
+        icalls::PhaseScope phase_guard(meta.ctor_what);
+        report::note_message_begin(meta.ctor_slot);
+        bool ok = managed::invoke(meta.ctor, obj, nullptr, meta.ctor_what.c_str());
+        report::note_message(meta.ctor_slot, ok);
+    }
+    FieldReadLabel label;
+    label.class_name = meta.full_name.c_str();
+    label.file_name = h.file->name().c_str();
+    label.path_id = h.info->path_id;
+    read_managed_fields(obj, klass, d.raw.data(), d.raw.size(), h.file, label, false);
+    std::vector<uint8_t>().swap(d.raw);
+    if (!meta.is_mono_behaviour && meta.on_enable) {
+        icalls::PhaseScope phase_guard(meta.on_enable_what);
+        report::note_message_begin(meta.on_enable_slot);
+        bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
+        report::note_message(meta.on_enable_slot, ok);
+    }
+    return true;
+}
+
 void scene_metadata_memory(HeapBytes& field_results, HeapBytes& exec_order, size_t& field_result_count) {
     field_result_count = g_field_results.size();
     if (!g_field_results.empty() || g_field_results.bucket_count() > 0) {

@@ -164,6 +164,8 @@ void set_temp_rt_budget_for_test(size_t bytes);
 void forget_texture_in_renderer(Texture* t);
 // Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
 void drop_destroyed_references();
+// Visits every native Object* referenced by queued draws, staged quads, or active pass overrides (for UnloadUnusedAssets).
+void for_each_queued_draw_object(void (*fn)(Object*, void*), void* ctx);
 
 // Batching: whether dynamic draw batching is enabled (true unless RADICAL_BATCHING=0).
 bool draw_batching_enabled();

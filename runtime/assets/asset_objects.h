@@ -20,6 +20,7 @@ class TextAsset final : public Object {
 public:
     TextAsset() : Object(ClassID::TextAsset, DeferRegister{}) { register_object(); }
     ~TextAsset() override { begin_destroy(); }
+    void on_retire() override { std::string().swap(bytes); }
     std::string bytes;  // m_Script: populated for runtime-created or small serialized TextAssets
     // Lazy file backing for large serialized TextAssets (avoids pinning multi-MB blobs in C heap).
     const serialize::SerializedFile* lazy_file = nullptr;

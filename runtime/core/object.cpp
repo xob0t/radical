@@ -1306,7 +1306,10 @@ void detach_animator_controller(RuntimeAnimatorController* ctrl) {
 
 }  // namespace
 
-void AnimationClip::on_retire() { detach_animation_clip(this); }
+void AnimationClip::on_retire() {
+    detach_animation_clip(this);
+    data.reset();
+}
 
 AnimationClip::~AnimationClip() {
     begin_destroy();

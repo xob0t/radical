@@ -70,6 +70,8 @@ public:
     // "Resources/unity default resources").
     static std::string external_name(const std::string& path);
     SerializedFile* external(SerializedFile* from, int32_t file_id);
+    // Like external(), but returns nullptr instead of opening an unopened file.
+    SerializedFile* external_if_open(SerializedFile* from, int32_t file_id) const;
     ObjectHandle resolve(SerializedFile* from, const unity::PPtr& p);
     ObjectHandle find(SerializedFile* file, int64_t path_id);
 

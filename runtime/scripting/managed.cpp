@@ -593,6 +593,101 @@ bool has_wrapper(const Object* native) {
                       native->wrapper_handle.load(std::memory_order_acquire) != nullptr);
 }
 
+namespace {
+
+struct WeakProbe {
+    Object* native = nullptr;
+    void* weak_handle = nullptr;
+};
+
+// Runs in its own non-inlined stack frame so no raw Il2CppObject* pointer to any demoted wrapper lingers in registers
+// or the caller's stack frame when Boehm GC conservatively scans the C++ stack during il2cpp_gc_collect(0).
+[[gnu::noinline]] void demote_wrappers_to_weak(const std::vector<Object*>& candidates,
+                                               std::vector<WeakProbe>& probes_out,
+                                               std::vector<Object*>& kept_out) {
+    std::vector<void*> strong_to_free;
+    strong_to_free.reserve(candidates.size());
+    probes_out.reserve(candidates.size());
+    for (Object* native : candidates) {
+        if (!native || native->is_destroyed()) continue;
+        Il2CppObject* w = bound_wrapper(native);
+        if (!w) continue;
+        void* weak = il2cpp::il2cpp_gchandle_new_weakref(w, false);
+        if (!weak) {
+            kept_out.push_back(native);
+            continue;
+        }
+        bool demoted = false;
+        {
+            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            if (bound_locked(native) == w) {
+                const bool was_full = held_by_handle(native);
+                if (const uint32_t slot = native->wrapper_slot.exchange(0, std::memory_order_acq_rel)) {
+                    write_slot(slot, nullptr);
+                    g_keep_free.push_back(slot);
+                }
+                if (void* h = native->wrapper_handle.exchange(nullptr, std::memory_order_acq_rel)) {
+                    g_wrapper_handles--;
+                    strong_to_free.push_back(h);
+                }
+                if (auto it = g_retained_handles.find(native); it != g_retained_handles.end()) {
+                    g_retained_handle_count.fetch_sub(uint32_t(it->second.size()), std::memory_order_release);
+                    strong_to_free.insert(strong_to_free.end(), it->second.begin(), it->second.end());
+                    g_retained_handles.erase(it);
+                }
+                if (was_full) {
+                    g_full_wrappers.erase(native);
+                    g_keep_full--;
+                }
+                demoted = true;
+            }
+        }
+        if (demoted) {
+            probes_out.push_back({native, weak});
+        } else {
+            il2cpp::il2cpp_gchandle_free(weak);
+        }
+    }
+    for (void* h : strong_to_free) il2cpp::il2cpp_gchandle_free(h);
+}
+
+[[gnu::noinline]] void scrub_stack_for_gc() {
+    volatile uintptr_t pad[128] = {};
+    (void)pad[0];
+}
+
+}  // namespace
+
+bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vector<Object*>& survived_out) {
+    if (!il2cpp::il2cpp_gchandle_new_weakref || !il2cpp::il2cpp_gchandle_get_target || !il2cpp::il2cpp_gchandle_free ||
+        !il2cpp::il2cpp_gc_collect)
+        return false;
+    if (il2cpp::il2cpp_gc_is_disabled && il2cpp::il2cpp_gc_is_disabled()) return false;
+    if (candidates.empty()) return true;
+
+    // Finish any in-progress incremental mark cycle before demoting so a wrapper already marked during an earlier
+    // incremental slice is not falsely retained across the probe collection.
+    if (il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_is_incremental()) il2cpp::il2cpp_gc_collect(0);
+
+    std::vector<WeakProbe> probes;
+    demote_wrappers_to_weak(candidates, probes, survived_out);
+    if (probes.empty()) return true;
+
+    scrub_stack_for_gc();
+    il2cpp::il2cpp_gc_collect(0);
+
+    for (const WeakProbe& p : probes) {
+        Il2CppObject* survived = il2cpp::il2cpp_gchandle_get_target(p.weak_handle);
+        if (survived) {
+            // Keep `survived` pinned on the stack while freeing the weak handle and re-binding it to g_keep.
+            bind_wrapper(p.native, survived);
+            survived_out.push_back(p.native);
+        }
+        il2cpp::il2cpp_gchandle_free(p.weak_handle);
+    }
+    return true;
+}
+
 Il2CppObject* bound_wrapper(const Object* native) {
     if (!native) return nullptr;
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);

@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "assets/asset_objects.h"
 #include "assets/managed_fields.h"
@@ -432,6 +433,18 @@ bool is_loaded(ser::ObjectHandle h) {
     return existing && *existing != nullptr && *existing != kLoadingSentinel();
 }
 
+Object* find_loaded(ser::SerializedFile* from, int32_t file_id, int64_t path_id) {
+    if (!from || path_id == 0 || !g_open || !g_db) return nullptr;
+    ser::SerializedFile* target = g_db->external_if_open(from, file_id);
+    if (!target) return nullptr;
+    if (SceneLoadState* sc = is_scene_file(target) ? active_scene_scope(target) : nullptr) {
+        auto it = sc->entries.find(path_id);
+        return it != sc->entries.end() ? it->second.object : nullptr;
+    }
+    Object** existing = g_cache.find(target, path_id);
+    return (existing && *existing != kLoadingSentinel()) ? *existing : nullptr;
+}
+
 Object* load(ser::ObjectHandle h) {
     if (!h) return nullptr;
     if (!managed::classes.object && il2cpp::il2cpp_domain_get) {
@@ -562,6 +575,42 @@ void forget_object(const Object* o) {
         if (lit != g_loaded.end()) g_loaded.erase(lit);
     }
     forget_scene_metadata(o);
+}
+
+void forget_objects_batch(const std::vector<Object*>& objs) {
+    if (objs.empty()) return;
+    std::unordered_set<const Object*> drop_from_loaded;
+    drop_from_loaded.reserve(objs.size());
+    for (const Object* o : objs) {
+        if (!o) continue;
+        ser::ObjectHandle h;
+        bool in_global = false;
+        {
+            std::lock_guard<std::mutex> lock(g_origin_mutex);
+            in_global = g_origin.erase(o, h);
+        }
+        if (in_global && h) {
+            g_cache.erase_if_matches(h.file, h.info->path_id, o);
+        }
+        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+            auto oit = s->origins.find(o);
+            if (oit != s->origins.end()) {
+                const ser::ObjectHandle sh = oit->second;
+                s->origins.erase(oit);
+                if (sh) {
+                    auto sit = s->entries.find(sh.info->path_id);
+                    if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
+                }
+            }
+        }
+        if (in_global || o->class_id == ClassID::TextAsset) drop_from_loaded.insert(o);
+        forget_scene_metadata(o);
+    }
+    if (!drop_from_loaded.empty()) {
+        g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
+                                      [&](Object* o) { return drop_from_loaded.count(o) != 0; }),
+                       g_loaded.end());
+    }
 }
 
 void replace_object(const Object* old_obj, Object* new_obj) {

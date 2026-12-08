@@ -4796,6 +4796,26 @@ void forget_texture_in_renderer(Texture* t) {
     }
 }
 
+void for_each_queued_draw_object(void (*fn)(Object*, void*), void* ctx) {
+    if (!fn) return;
+    for (const auto& [id, v] : g_pass.props.all())
+        if (Texture* t = v.texture()) fn(t, ctx);
+    for (const Queued& q : g_queue) {
+        if (q.mesh) fn(q.mesh, ctx);
+        if (q.material) fn(q.material, ctx);
+        if (q.camera) fn(q.camera, ctx);
+        if (q.quad_stand_in) fn(q.quad_stand_in, ctx);
+        if (q.has_props) {
+            for (const auto& [id, v] : q.props.all())
+                if (Texture* t = v.texture()) fn(t, ctx);
+        }
+    }
+    for (const StagedQuad& sq : g_staged_quads) {
+        if (sq.q.material) fn(sq.q.material, ctx);
+        if (sq.q.texture) fn(sq.q.texture, ctx);
+    }
+}
+
 void set_stencil_override(const StencilOverride* override) { g_stencil_override = override; }
 
 void set_reserved_stencil_bits(uint8_t bits) { g_reserved_stencil_bits = bits; }
