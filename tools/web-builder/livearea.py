@@ -38,6 +38,7 @@ FLAT_LIVEAREA_MAP = {
     'bg0.png': 'sce_sys/livearea/contents/bg0.png',
     'startup.png': 'sce_sys/livearea/contents/startup.png',
     'default_gate.png': 'sce_sys/livearea/contents/default_gate.png',
+    'gate.png': 'sce_sys/livearea/contents/gate.png',
     'template.xml': 'sce_sys/livearea/contents/template.xml',
 }
 XML_DISALLOWED_RE = re.compile(r'<!\s*(DOCTYPE|ENTITY)\b', re.IGNORECASE)
@@ -431,21 +432,35 @@ def _parse_template_xml(xml_bytes):
     startup_targets = []
     other_image_targets = []
 
-    def walk(elem, in_bg):
+    def walk(elem, parent_tag, depth):
         tag = elem.tag
-        next_in_bg = in_bg or tag == 'livearea-background'
-        if tag == 'image':
+        if tag == 'livearea-background':
+            if depth != 1 or parent_tag != 'livearea':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <livearea-background> must be a direct child of <livearea>'
+                )
+        elif tag == 'gate':
+            if depth != 1 or parent_tag != 'livearea':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <gate> must be a direct child of <livearea>'
+                )
+        elif tag == 'image':
             target = (elem.text or '').strip()
-            if in_bg:
+            if depth == 2 and parent_tag == 'livearea-background':
                 bg_targets.append(target)
             else:
                 other_image_targets.append(target)
         elif tag == 'startup-image':
+            if depth != 2 or parent_tag != 'gate':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <startup-image> must be a direct child of <gate>'
+                )
             startup_targets.append((elem.text or '').strip())
         for child in elem:
-            walk(child, next_in_bg)
+            walk(child, tag, depth + 1)
 
-    walk(root, False)
+    for child in root:
+        walk(child, root.tag, 1)
     return bg_targets, startup_targets, other_image_targets
 
 
@@ -502,6 +517,11 @@ def validate_livearea(files: dict[str, bytes]) -> list[str]:
             _check_png_constraints(full_path, files[full_path], expected_size, allow_trns=allow_trns)
             referenced.add(target)
 
+        if not bg_targets:
+            raise ValueError(f'{template_path}: missing <livearea-background><image> entry')
+        if not startup_targets:
+            raise ValueError(f'{template_path}: missing <gate><startup-image> entry')
+
         for target in bg_targets:
             check_ref(target, '<image>', (840, 500), allow_trns=False)
         for target in startup_targets:
@@ -512,14 +532,9 @@ def validate_livearea(files: dict[str, bytes]) -> list[str]:
         for name, full_path in sorted(contents_entries.items()):
             if name not in referenced:
                 raise ValueError(f'unexpected unreferenced LiveArea file {full_path!r} (not named in template.xml)')
-    else:
-        for name, full_path in sorted(contents_entries.items()):
-            if name == 'bg0.png':
-                continue  # already validated above
-            if name in ('startup.png', 'default_gate.png'):
-                _check_png_constraints(full_path, files[full_path], (280, 158), allow_trns=True)
-            else:
-                raise ValueError(f'unexpected LiveArea entry {full_path!r} without template.xml')
+    elif contents_entries:
+        names_list = ', '.join(sorted(contents_entries.values()))
+        raise ValueError(f'LiveArea contents ({names_list}) require {template_path}')
 
     return sorted(files.keys())
 
@@ -670,8 +685,9 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
             for rel_path in validated_paths:
                 data = livearea_files[rel_path]
                 zi = zipfile.ZipInfo(filename=rel_path, date_time=ZIP_DATE_TIME)
+                zi.create_system = 3
                 zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = 0o644 << 16
+                zi.external_attr = (stat.S_IFREG | 0o644) << 16
                 dst_zf.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
                 digests[rel_path] = hashlib.sha256(data).hexdigest()
 

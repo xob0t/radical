@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 from PIL import Image
@@ -482,58 +483,124 @@ class WebBuilderEngineTests(unittest.TestCase):
             ['sce_sys/icon0.png'],
         )
 
-        # RGBA pic0.png rejected (color_type=6).
-        buf = io.BytesIO()
-        Image.new('RGBA', (960, 544), (1, 2, 3, 255)).save(buf, format='PNG')
-        bad = dict(blobs)
-        bad['sce_sys/pic0.png'] = buf.getvalue()
-        with self.assertRaisesRegex(ValueError, 'color_type'):
-            livearea.validate_livearea(bad)
+        # Non-palettised PNGs rejected across every LiveArea slot (RGB color_type=2, RGBA color_type=6, L color_type=0).
+        for slot, mode, size in (
+            ('sce_sys/icon0.png', 'RGB', (128, 128)),
+            ('sce_sys/icon0.png', 'L', (128, 128)),
+            ('sce_sys/pic0.png', 'RGBA', (960, 544)),
+            ('sce_sys/livearea/contents/bg0.png', 'RGB', (840, 500)),
+            ('sce_sys/livearea/contents/startup.png', 'RGBA', (280, 158)),
+        ):
+            buf = io.BytesIO()
+            Image.new(mode, size, 128 if mode == 'L' else ((1, 2, 3) if mode == 'RGB' else (1, 2, 3, 255))).save(
+                buf, format='PNG'
+            )
+            bad = dict(blobs)
+            bad[slot] = buf.getvalue()
+            with self.subTest(non_indexed=slot, mode=mode), self.assertRaisesRegex(ValueError, 'color_type'):
+                livearea.validate_livearea(bad)
 
-        # tRNS transparency on icon0.png rejected.
-        t_icon = Image.new('RGBA', (128, 128), (0, 0, 0, 0))
-        t_icon.paste((255, 0, 0, 255), (0, 0, 64, 64))
-        bad = dict(blobs)
-        bad['sce_sys/icon0.png'] = livearea.encode_png(livearea.indexed_transparent_png(t_icon))
-        with self.assertRaisesRegex(ValueError, 'tRNS'):
-            livearea.validate_livearea(bad)
+        # tRNS transparency on opaque slots (icon0, bg0, pic0) rejected.
+        for slot, size in (
+            ('sce_sys/icon0.png', (128, 128)),
+            ('sce_sys/livearea/contents/bg0.png', (840, 500)),
+            ('sce_sys/pic0.png', (960, 544)),
+        ):
+            t_img = Image.new('RGBA', size, (0, 0, 0, 0))
+            t_img.paste((255, 0, 0, 255), (0, 0, 64, 64))
+            bad = dict(blobs)
+            bad[slot] = livearea.encode_png(livearea.indexed_transparent_png(t_img))
+            with self.subTest(trns_slot=slot), self.assertRaisesRegex(ValueError, 'tRNS'):
+                livearea.validate_livearea(bad)
 
-        # tRNS transparency on bg0.png rejected.
-        t_bg = Image.new('RGBA', (840, 500), (0, 0, 0, 0))
-        t_bg.paste((0, 255, 0, 255), (0, 0, 100, 100))
-        bad = dict(blobs)
-        bad['sce_sys/livearea/contents/bg0.png'] = livearea.encode_png(livearea.indexed_transparent_png(t_bg))
-        with self.assertRaisesRegex(ValueError, 'tRNS'):
-            livearea.validate_livearea(bad)
+        # Wrong dimensions rejected for every LiveArea slot (icon0, pic0, bg0, startup).
+        for slot, wrong_size, want_label in (
+            ('sce_sys/icon0.png', (64, 64), '128x128'),
+            ('sce_sys/pic0.png', (800, 450), '960x544'),
+            ('sce_sys/livearea/contents/bg0.png', (800, 480), '840x500'),
+            ('sce_sys/livearea/contents/startup.png', (100, 100), '280x158'),
+        ):
+            bad = dict(blobs)
+            bad[slot] = livearea.encode_png(livearea.indexed_png(Image.new('RGB', wrong_size, (1, 2, 3))))
+            with self.subTest(wrong_size_slot=slot), self.assertRaisesRegex(ValueError, want_label):
+                livearea.validate_livearea(bad)
 
-        # Wrong dimensions rejected (icon0, pic0, bg0, startup).
-        bad = dict(blobs)
-        bad['sce_sys/icon0.png'] = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (64, 64), (1, 2, 3))))
-        with self.assertRaisesRegex(ValueError, '128x128'):
-            livearea.validate_livearea(bad)
+        # bit_depth != 8 rejected (1-bit and 4-bit indexed PNGs).
+        for colors in (2, 16):
+            buf = io.BytesIO()
+            im = Image.new('RGB', (128, 128), (10, 20, 30))
+            for i in range(colors):
+                im.putpixel((i, 0), (i * 15, (i * 31) % 256, (i * 47) % 256))
+            low_bd = im.quantize(colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+            low_bd.save(buf, format='PNG', optimize=True)
+            self.assertNotEqual(livearea.inspect_png(buf.getvalue())['bit_depth'], 8)
+            bad = dict(blobs)
+            bad['sce_sys/icon0.png'] = buf.getvalue()
+            with self.subTest(colors=colors), self.assertRaisesRegex(ValueError, 'bit_depth'):
+                livearea.validate_livearea(bad)
 
-        bad = dict(blobs)
-        bad['sce_sys/livearea/contents/startup.png'] = livearea.encode_png(
-            livearea.indexed_png(Image.new('RGB', (100, 100), (1, 2, 3)))
+        # Interlaced indexed PNG rejected (construct a valid Adam7 128x128 8-bit indexed PNG).
+        def _chunk(ctype, payload):
+            return struct.pack('>I4s', len(payload), ctype) + payload + struct.pack('>I', zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+        adam7_passes = livearea._png_expected_scanlines(128, 128, 8, 3, 1)
+        adam7_raw = b''.join(b'\x00' * (rows * (1 + row_bytes)) for rows, row_bytes in adam7_passes)
+        interlaced_png = (
+            livearea.PNG_SIGNATURE
+            + _chunk(b'IHDR', struct.pack('>IIBBBBB', 128, 128, 8, 3, 0, 0, 1))
+            + _chunk(b'PLTE', b'\x00' * 768)
+            + _chunk(b'IDAT', zlib.compress(adam7_raw))
+            + _chunk(b'IEND', b'')
         )
-        with self.assertRaisesRegex(ValueError, '280x158'):
-            livearea.validate_livearea(bad)
-
-        # bit_depth != 8 rejected (1-bit indexed PNG).
-        buf = io.BytesIO()
-        low_bd = Image.new('RGB', (128, 128), (10, 20, 30)).quantize(2, method=Image.Quantize.MEDIANCUT)
-        low_bd.save(buf, format='PNG', optimize=True)
-        self.assertNotEqual(livearea.inspect_png(buf.getvalue())['bit_depth'], 8)
+        self.assertEqual(livearea.inspect_png(interlaced_png)['interlace'], 1)
         bad = dict(blobs)
-        bad['sce_sys/icon0.png'] = buf.getvalue()
-        with self.assertRaisesRegex(ValueError, 'bit_depth'):
+        bad['sce_sys/icon0.png'] = interlaced_png
+        with self.assertRaisesRegex(ValueError, 'interlaced'):
             livearea.validate_livearea(bad)
 
-        # Missing template.xml target rejected.
+        # Missing template.xml target, missing template.xml with contents, and empty <livearea/> rejected.
         bad = dict(blobs)
         del bad['sce_sys/livearea/contents/startup.png']
         with self.assertRaisesRegex(ValueError, 'missing file'):
             livearea.validate_livearea(bad)
+
+        bad = dict(blobs)
+        del bad['sce_sys/livearea/contents/template.xml']
+        with self.assertRaisesRegex(ValueError, 'template.xml'):
+            livearea.validate_livearea(bad)
+
+        bad = dict(blobs)
+        bad['sce_sys/livearea/contents/template.xml'] = b'<?xml version="1.0" encoding="utf-8"?><livearea style="a1"/>'
+        with self.assertRaisesRegex(ValueError, 'livearea-background'):
+            livearea.validate_livearea(bad)
+
+        # Misplaced <startup-image>, <livearea-background>, or <gate> under <frame> rejected.
+        for label, xml_text, err_pat in (
+            (
+                'startup-image under frame without gate',
+                '<livearea style="a1"><livearea-background><image>bg0.png</image></livearea-background>'
+                '<frame id="frame1"><startup-image>startup.png</startup-image></frame></livearea>',
+                'direct child of <gate>',
+            ),
+            (
+                'livearea-background nested under frame',
+                '<livearea style="a1"><frame id="frame1"><livearea-background><image>bg0.png</image>'
+                '</livearea-background></frame><gate><startup-image>startup.png</startup-image></gate></livearea>',
+                'direct child of <livearea>',
+            ),
+            (
+                'gate nested under frame',
+                '<livearea style="a1"><livearea-background><image>bg0.png</image></livearea-background>'
+                '<frame id="frame1"><gate><startup-image>startup.png</startup-image></gate></frame></livearea>',
+                'direct child of <livearea>',
+            ),
+        ):
+            bad = dict(blobs)
+            bad['sce_sys/livearea/contents/template.xml'] = (
+                f'<?xml version="1.0" encoding="utf-8"?>{xml_text}'.encode('utf-8')
+            )
+            with self.subTest(misplaced_template=label), self.assertRaisesRegex(ValueError, err_pat):
+                livearea.validate_livearea(bad)
 
         # Traversal / non-sce_sys / unexpected paths rejected.
         for bad_path in ('../evil.png', '/sce_sys/icon0.png', 'eboot.bin', 'sce_sys/param.sfo',
@@ -626,6 +693,8 @@ class WebBuilderEngineTests(unittest.TestCase):
                 self.assertEqual(zf.read(rel), expected)
                 li = zf.getinfo(rel)
                 self.assertEqual(li.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(li.create_system, 3)
+                self.assertEqual(li.external_attr, 0o100644 << 16)
                 self.assertEqual(li.compress_type, zipfile.ZIP_DEFLATED)
 
         # Update vpk/provenance.json (as build.py stage_vpk does right after pack_vpk_livearea) and confirm
