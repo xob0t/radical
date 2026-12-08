@@ -562,8 +562,12 @@ int main() {
             const size_t cv0 = geometry::stats(gfx::BufferKind::Vertex).spans;
             const size_t ci0 = geometry::stats(gfx::BufferKind::Index).spans;
 
-            // Animated UI: SetMesh every frame must NOT churn geometry_pool for either VB or IB.
+            // Animated UI: SetMesh every frame with changing vertices must NOT churn geometry_pool for either VB or IB.
             for (int f = 0; f < 4; ++f) {
+                const Vector3 anim_verts[4] = {{float(f + 1), 0, 0}, {10.0f + float(f + 1), 0, 0},
+                                               {10.0f + float(f + 1), 10, 0}, {float(f + 1), 10, 0}};
+                ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3,
+                                     reinterpret_cast<const uint8_t*>(anim_verts), 4);
                 cr->set_mesh(ui_mesh);
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
@@ -785,7 +789,12 @@ int main() {
             check_invalidates("CanvasGroup alpha change invalidates canvas cache", [&] { cg->alpha = 0.5f; });
             check_invalidates("CanvasRenderer color change invalidates canvas cache",
                               [&] { cr2->color = {0.25f, 0.75f, 1.0f, 1.0f}; });
-            check_invalidates("CanvasRenderer SetMesh invalidates canvas cache", [&] { cr1->set_mesh(ui_mesh); });
+            check_invalidates("CanvasRenderer SetMesh invalidates canvas cache", [&] {
+                const Vector3 verts_shifted[4] = {{1, 0, 0}, {11, 0, 0}, {11, 10, 0}, {1, 10, 0}};
+                ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3,
+                                     reinterpret_cast<const uint8_t*>(verts_shifted), 4);
+                cr1->set_mesh(ui_mesh);
+            });
             check_invalidates("RectMask2D clipping change invalidates canvas cache", [&] {
                 cr1->has_rect_clipping = true;
                 cr1->ensure_data().clip_rect = {0, 0, 50, 50};
@@ -1170,7 +1179,12 @@ int main() {
             const size_t spans_with_both = geometry::stats(gfx::BufferKind::Vertex).spans;
             expect_eq(spans_with_both, cv0 + 2, "merged batch + standalone SingleSubmesh promote 2 VB spans");
             // 1. Standalone SetMesh: drops only s_cr's VB span, keeps merged batch VB span promoted!
-            s_cr->set_mesh(ui_mesh);
+            {
+                const Vector3 verts_single[4] = {{2, 0, 0}, {12, 0, 0}, {12, 10, 0}, {2, 10, 0}};
+                ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3,
+                                     reinterpret_cast<const uint8_t*>(verts_single), 4);
+                s_cr->set_mesh(ui_mesh);
+            }
             draw_canvas_tree(canvas, false, ~0u);
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
                       "standalone SingleSubmesh SetMesh keeps sibling MergedBatch promoted");
@@ -1735,6 +1749,10 @@ int main() {
                 // (spans stays >= cv0 + 1), canvas never enters cooldown, and only the MergedBatch uploads.
                 for (int f = 0; f < 5; ++f) {
                     if (f % 3 == 0) {
+                        const Vector3 shifted[4] = {{float(f + 1), 0, 0}, {10.0f + float(f + 1), 0, 0},
+                                                    {10.0f + float(f + 1), 10, 0}, {float(f + 1), 10, 0}};
+                        tri_mesh->set_channel(0, gfx::AttribFormat::Float32, 3,
+                                              reinterpret_cast<const uint8_t*>(shifted), 4);
                         b1_cr->set_mesh(tri_mesh);
                     } else if (f % 3 == 1) {
                         b1_cr->color = {1.0f, 0.5f, 0.25f * float(f), 1.0f};

@@ -97,11 +97,13 @@ struct CanvasMesh {
         std::vector<uint8_t> data;
     };
     int32_t vertex_count = 0;
+    uint32_t source_mesh_rev = 0;  // low 32 bits of Mesh::revision() (used when rev <= UINT32_MAX); fits padding
     std::vector<Channel> channels;
     std::vector<SubMesh> submeshes;
 
     void clear() {
         vertex_count = 0;
+        source_mesh_rev = 0;
         channels.clear();
         submeshes.clear();
     }
