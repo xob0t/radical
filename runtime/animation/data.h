@@ -11,6 +11,8 @@
 
 #include "core/math.h"
 
+struct Il2CppClass;
+
 namespace radical {
 class Object;
 namespace serialize {
@@ -22,6 +24,8 @@ namespace radical::anim {
 
 // Unity's property hashes: CRC-32 (zlib's) of the UTF-8 name. Animator.StringToHash, the binding paths
 // ("Child/Grandchild") and attributes ("m_Color.a") all use it.
+// Incremental CRC32 (matches Unity's Animator.StringToHash): start with 0xffffffffu, finish with ^ 0xffffffffu.
+uint32_t crc32_update(uint32_t crc, const char* s, size_t n);
 uint32_t crc32(const char* s, size_t n);
 inline uint32_t crc32(const std::string& s) { return crc32(s.data(), s.size()); }
 
@@ -103,6 +107,8 @@ struct ClipData {
     mutable std::mutex resolve_mutex;
     mutable std::vector<int32_t> pptr_ids;       // instance ids once resolved (0: names nothing)
     mutable std::vector<uint8_t> pptr_resolved;  // whether pptr_ids[i] has been looked up
+    mutable std::vector<Il2CppClass*> binding_scripts;    // resolved MonoScript::script_class per binding
+    mutable std::vector<uint8_t> binding_script_resolved;  // whether binding_scripts[i] has been looked up
 
     uint32_t curve_count() const { return streamed_count + dense_count + uint32_t(constants.size()); }
     // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
@@ -111,6 +117,8 @@ struct ClipData {
     float sample_curve(uint32_t curve, float t) const;
     // The object pptrCurveMapping[index] names (loaded on first use), or null.
     Object* resolve_pptr(int32_t index) const;
+    // The Il2CppClass* of bindings[binding_index]'s MonoScript (cached on first use), or null.
+    Il2CppClass* resolve_binding_script(size_t binding_index) const;
     // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.
     Object* resolve(int32_t file_id, int64_t path_id) const;
 };

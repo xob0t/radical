@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "animation/data.h"
+#include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/object.h"
@@ -19,7 +20,7 @@
 
 namespace radical::anim {
 
-uint32_t crc32(const char* s, size_t n) {
+static const uint32_t* crc32_table() {
     static uint32_t table[256];
     static const bool built = [] {
         for (uint32_t i = 0; i < 256; i++) {
@@ -30,10 +31,16 @@ uint32_t crc32(const char* s, size_t n) {
         return true;
     }();
     (void)built;
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < n; i++) crc = table[(crc ^ uint8_t(s[i])) & 0xff] ^ (crc >> 8);
-    return crc ^ 0xffffffffu;
+    return table;
 }
+
+uint32_t crc32_update(uint32_t crc, const char* s, size_t n) {
+    const uint32_t* table = crc32_table();
+    for (size_t i = 0; i < n; i++) crc = table[(crc ^ uint8_t(s[i])) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+uint32_t crc32(const char* s, size_t n) { return crc32_update(0xffffffffu, s, n) ^ 0xffffffffu; }
 
 namespace {
 
@@ -255,6 +262,8 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     for (const u::PPtr& p : r.pptrs) d->pptrs.push_back({p.file_id, p.path_id});
     d->pptr_ids.assign(d->pptrs.size(), 0);
     d->pptr_resolved.assign(d->pptrs.size(), 0);
+    d->binding_scripts.assign(d->bindings.size(), nullptr);
+    d->binding_script_resolved.assign(d->bindings.size(), 0);
     d->events.reserve(r.events.size());
     for (EventData& e : r.events) {
         Event ev;
@@ -704,6 +713,30 @@ Object* ClipData::resolve_pptr(int32_t index) const {
         return id ? find_object(id) : nullptr;
     }
     return o;
+}
+
+Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
+    if (binding_index >= bindings.size()) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(resolve_mutex);
+        if (binding_index < binding_script_resolved.size() && binding_script_resolved[binding_index]) {
+            return binding_scripts[binding_index];
+        }
+    }
+    const Binding& b = bindings[binding_index];
+    Object* so = resolve(b.script_file_id, b.script_path_id);
+    auto* script = dynamic_cast<MonoScript*>(so);
+    Il2CppClass* sk = script ? script->script_class : nullptr;
+    std::lock_guard<std::mutex> lock(resolve_mutex);
+    if (binding_scripts.size() < bindings.size()) {
+        binding_scripts.resize(bindings.size(), nullptr);
+        binding_script_resolved.resize(bindings.size(), 0);
+    }
+    if (!binding_script_resolved[binding_index]) {
+        binding_scripts[binding_index] = sk;
+        binding_script_resolved[binding_index] = 1;
+    }
+    return binding_scripts[binding_index];
 }
 
 float ClipData::sample_curve(uint32_t curve, float t) const {

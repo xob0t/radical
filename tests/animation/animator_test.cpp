@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -1958,6 +1959,200 @@ int main() {
         g_log_target = nullptr;
         a22->enabled = false;
         anim::behaviour_enabled_changed(a22);
+    }
+
+    // 23. Compiled controller binding fast path: incremental CRC32 (including empty names & first-wins siblings),
+    //     Euler + Quaternion slot sharing across clips, pooled SetActive(false)/SetActive(true) rebind capturing
+    //     mutated defaults, mid-flight AnimatorOverrideController introducing a new path, and lazy culling.
+    {
+        // 23a. Incremental crc32_update parity across normal, empty-prefix, and empty-segment paths.
+        auto inc_path = [](const std::vector<const char*>& parts) {
+            uint32_t crc = 0xffffffffu;
+            bool nonempty = false;
+            for (const char* p : parts) {
+                const size_t n = std::strlen(p);
+                if (nonempty) crc = anim::crc32_update(crc, "/", 1);
+                if (n > 0) crc = anim::crc32_update(crc, p, n);
+                nonempty = nonempty || n > 0;
+            }
+            return crc ^ 0xffffffffu;
+        };
+        expect(inc_path({"A", "B", "C"}) == h("A/B/C") && inc_path({"", "leaf"}) == h("leaf") &&
+                   inc_path({"A", "", "B"}) == h("A//B") && inc_path({"A", ""}) == h("A/") && inc_path({""}) == h(""),
+               "fast-bind: incremental crc32_update matches crc32 including empty segments");
+
+        // 23b. Scene with empty intermediate child, duplicate same-named siblings, Euler+Quat clips, and extra override target.
+        GameObject* root23 = make_go("root23", nullptr);
+        GameObject* empty_mid = make_go("", root23->transform());
+        GameObject* empty_leaf = make_go("empty_leaf", empty_mid->transform());  // path "" + "empty_leaf" = "empty_leaf"
+        GameObject* dup_a = make_go("dup", root23->transform());
+        GameObject* dup_b = make_go("dup", root23->transform());
+        GameObject* mid_a = make_go("A", root23->transform());
+        GameObject* mid_empty = make_go("", mid_a->transform());
+        GameObject* deep_b = make_go("B", mid_empty->transform());  // path "A//B"
+        GameObject* extra = make_go("override_only", root23->transform());
+        auto* extra_sr = new render::SpriteRenderer();
+        extra->add_component(extra_sr);
+
+        // Clip 0: Euler rotation on "dup", position x on "empty_leaf", position x on "A//B".
+        auto d0 = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b_rot;
+            b_rot.path = h("dup");
+            b_rot.attribute = anim::kTransformEuler;
+            b_rot.type_id = 4;
+            b_rot.curves = 3;
+            b_rot.first_curve = 0;
+            anim::Binding b_el;
+            b_el.path = h("empty_leaf");
+            b_el.attribute = anim::kTransformPosition;
+            b_el.type_id = 4;
+            b_el.curves = 3;
+            b_el.first_curve = 3;
+            anim::Binding b_ab;
+            b_ab.path = h("A//B");
+            b_ab.attribute = anim::kTransformPosition;
+            b_ab.type_id = 4;
+            b_ab.curves = 3;
+            b_ab.first_curve = 6;
+            d0->bindings = {b_rot, b_el, b_ab};
+            d0->constants = {0.0f, 0.0f, 90.0f, 5.0f, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f};
+        }
+        AnimationClip* clip0 = make_clip("EulerClip", 1.0f, true, d0);
+
+        // Clip 1: Quaternion rotation on "dup" (must collapse into the same Rotation slot as clip0's Euler).
+        auto d1 = std::make_shared<anim::ClipData>();
+        {
+            const Quaternion q180 = anim::euler_degrees({0, 0, 180});
+            anim::Binding b_quat;
+            b_quat.path = h("dup");
+            b_quat.attribute = anim::kTransformRotation;
+            b_quat.type_id = 4;
+            b_quat.curves = 4;
+            b_quat.first_curve = 0;
+            d1->bindings = {b_quat};
+            d1->constants = {q180.x, q180.y, q180.z, q180.w};
+        }
+        AnimationClip* clip1 = make_clip("QuatClip", 1.0f, true, d1);
+
+        // Override clip: animates "override_only" alpha (not present in base controller's unique_paths!).
+        auto dov = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b_ov;
+            b_ov.path = h("override_only");
+            b_ov.attribute = h("m_Color.a");
+            b_ov.type_id = 212;
+            b_ov.first_curve = 0;
+            dov->bindings = {b_ov};
+            dov->constants = {0.25f};
+        }
+        AnimationClip* clip_ov = make_clip("OverrideClip", 1.0f, true, dov);
+
+        anim::StateMachine sm23;
+        anim::State s0 = state("S0", 0);
+        anim::State s1 = state("S1", 1);
+        s0.transitions.push_back(go_to(1, {when("Swap")}));
+        sm23.states = {s0, s1};
+        RuntimeAnimatorController* ctrl23 =
+            make_ctrl({clip0, clip1}, {param("Swap", anim::kParamBool)}, {sm23}, {anim::Layer{}});
+        auto* a23 = new Animator();
+        root23->add_component(a23);
+        a23->controller = ctrl23;
+        a23->ensure_initialized();
+
+        dup_a->transform()->local_rotation = {0, 0, 0, 1};
+        dup_b->transform()->local_rotation = {0, 0, 0, 1};
+        empty_leaf->transform()->local_position = {1.0f, 0.0f, 0.0f};
+        deep_b->transform()->local_position = {2.0f, 0.0f, 0.0f};
+        step(1, 0.1f);
+        const Quaternion q90 = anim::euler_degrees({0, 0, 90});
+        const Quaternion da_q = dup_a->transform()->local_rotation;
+        const Quaternion db_q = dup_b->transform()->local_rotation;
+        expect(std::fabs(da_q.x * q90.x + da_q.y * q90.y + da_q.z * q90.z + da_q.w * q90.w) > 0.9999f &&
+                   near(db_q.w, 1.0f) && near(db_q.z, 0.0f),
+               "fast-bind: filtered path walk binds first same-named sibling and leaves second untouched");
+        expect(near(empty_leaf->transform()->local_position.x, 5.0f) &&
+                   near(deep_b->transform()->local_position.x, 7.0f),
+               "fast-bind: filtered path walk resolves empty-prefix ('empty_leaf') and empty-segment ('A//B') paths");
+
+        // Switch to S1 (QuatClip): drives dup_a to 180 deg and restores empty_leaf/deep_b to their bound defaults (1, 2).
+        anim::set_bool(a23, int32_t(h("Swap")), true);
+        step(1, 0.1f);
+        const Quaternion q180 = anim::euler_degrees({0, 0, 180});
+        const Quaternion da_q1 = dup_a->transform()->local_rotation;
+        expect(std::fabs(da_q1.x * q180.x + da_q1.y * q180.y + da_q1.z * q180.z + da_q1.w * q180.w) > 0.9999f &&
+                   near(empty_leaf->transform()->local_position.x, 1.0f) &&
+                   near(deep_b->transform()->local_position.x, 2.0f),
+               "fast-bind: Euler and Quaternion bindings share one Rotation slot and write-defaults restores rest");
+
+        // Mid-flight swap to AnimatorOverrideController replacing clip1 with clip_ov (new path not in base plan).
+        auto* ov23 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        ov23->base_controller = ctrl23;
+        ov23->overrides = {{clip1, clip_ov}};
+        anim::set_controller(a23, ov23);
+        step(1, 0.1f);
+        expect(current_state(a23) == h("S1") && near(extra_sr->color.a, 0.25f),
+               "fast-bind: mid-flight AnimatorOverrideController lazily resolves new paths while keeping state");
+
+        // Pooled deactivate -> mutate scene defaults -> reactivate rebinds with fresh defaults and reset state.
+        anim::set_controller(a23, ctrl23);
+        step(1, 0.1f);
+        player::set_active(root23, false);
+        step(1, 0.1f);
+        expect(a23->runtime == nullptr, "fast-bind: SetActive(false) drops runtime (recycled) when !keep_state_on_disable");
+        empty_leaf->transform()->local_position = {11.0f, 0.0f, 0.0f};
+        player::set_active(root23, true);
+        step(1, 0.1f);  // enters S0 (fresh state), captures new default 11.0 for empty_leaf, writes 5.0
+        expect(current_state(a23) == h("S0") && near(empty_leaf->transform()->local_position.x, 5.0f),
+               "fast-bind: pooled reactivation resets to entry state and binds cleanly");
+        anim::set_bool(a23, int32_t(h("Swap")), true);
+        step(1, 0.1f);  // switches to S1 -> write-defaults must restore the newly captured 11.0 (not stale 1.0!)
+        expect(near(empty_leaf->transform()->local_position.x, 11.0f),
+               "fast-bind: pooled reactivation captures mutated scene defaults rather than stale pooled slots");
+
+        // 23c. Lazy collect_renderers(): start at culling_mode=0 (AlwaysAnimate), switch to 2 (CullCompletely) mid-run.
+        GameObject* cam23_go = make_go("cam23", nullptr);
+        auto* cam23 = new Camera();
+        cam23->orthographic = true;
+        cam23->orthographic_size = 5.0f;
+        cam23->culling_mask = 0xffffffffu;
+        cam23_go->add_component(cam23);
+        player::state.screen_width = 100;
+        player::state.screen_height = 100;
+
+        extra->transform()->local_position = {100.0f, 0.0f, 0.0f};  // off-screen
+        anim::StateInfo before_cull{}, after_cull{}, after_vis{};
+        anim::state_info(a23, 0, false, &before_cull);
+        a23->culling_mode = 2;  // CullCompletely switched on after initial AlwaysAnimate bind
+        step(1, 0.2f);
+        anim::state_info(a23, 0, false, &after_cull);
+        expect(near(after_cull.normalized_time, before_cull.normalized_time),
+               "fast-bind: switching culling_mode 0 -> 2 lazily collects renderers and culls off-screen Animator");
+        extra->transform()->local_position = {0.0f, 0.0f, 0.0f};  // move renderer back into camera view
+        step(1, 0.2f);
+        anim::state_info(a23, 0, false, &after_vis);
+        expect(after_vis.normalized_time > after_cull.normalized_time + 0.1f,
+               "fast-bind: moving lazily-collected renderer into camera view resumes Animator");
+
+        retire_object(cam23);
+        retire_object(cam23_go);
+        retire_object(a23);
+        retire_object(extra_sr);
+        retire_object(extra);
+        retire_object(deep_b);
+        retire_object(mid_empty);
+        retire_object(mid_a);
+        retire_object(dup_b);
+        retire_object(dup_a);
+        retire_object(empty_leaf);
+        retire_object(empty_mid);
+        retire_object(root23);
+        flush_graveyard();
+        delete ov23;
+        delete ctrl23;
+        delete clip_ov;
+        delete clip1;
+        delete clip0;
     }
 
     delete move;
