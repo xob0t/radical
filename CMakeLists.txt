@@ -498,6 +498,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(mesh_decode SOURCES tests/render/mesh_decode_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(ugui_sprite SOURCES tests/render/ugui_sprite_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(tilemap SOURCES tests/render/tilemap_test.cpp RUNTIME BUILD_DIR)
+radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)

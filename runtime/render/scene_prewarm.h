@@ -1,0 +1,46 @@
+// Scene-scoped texture and device working-set prewarming.
+//
+// At scene load (and post-Start of the newly loaded scene), walks objects belonging to that scene
+// and the prefabs/assets they reference — SpriteRenderers, Tilemaps, ParticleSystemRenderers,
+// ParticleSystems, UI CanvasRenderers/Images, Animators (and all AnimationClip PPtr sprite
+// keyframes), Materials/PropertyBlocks, and serialized MonoBehaviour/ScriptableObject references
+// — then prewarms the device's shared texture memory working set and decodes/uploads every
+// referenced Texture2D (skipping paged texture-pack stand-ins with pack_source >= 0).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace radical {
+class GameObject;
+class Object;
+}
+
+namespace radical::render {
+
+struct ScenePrewarmStats {
+    size_t objects_visited = 0;
+    size_t textures_found = 0;
+    size_t textures_uploaded = 0;
+    size_t textures_skipped_pack = 0;
+    size_t textures_already_ready = 0;
+    size_t estimated_gpu_bytes = 0;
+    size_t working_set_reserved = 0;
+    double elapsed_ms = 0.0;
+};
+
+// Prewarms textures reachable from `scene_handle` (plus any explicit `loaded_game_objects`
+// and `extra_roots` from that scene load, including ones that moved to DontDestroyOnLoad
+// during Awake). Never crosses into other loaded scenes or unrelated DontDestroyOnLoad objects.
+// Disabled when RADICAL_SCENE_PREWARM=0.
+ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
+                                         const std::vector<GameObject*>* loaded_game_objects = nullptr,
+                                         const std::vector<Object*>* extra_roots = nullptr);
+
+// Core entry point operating on an explicit list of root objects (also used by unit tests).
+// When `scope_scene_handle > 0`, GameObjects and attached Components belonging to a different
+// non-prefab scene are not traversed.
+ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle = 0);
+
+}  // namespace radical::render

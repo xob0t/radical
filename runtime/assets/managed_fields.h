@@ -140,6 +140,11 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
                           const std::unordered_map<Object*, Object*>& remap);
 
+// Collects every live native UnityEngine.Object* referenced by Unity-serialized fields of `obj`
+// (an instance of `klass`), walking nested structs, [Serializable] classes, arrays, and List<T>s.
+// Read-only: never invokes managed callbacks or mutates managed state.
+void collect_managed_object_refs(Il2CppObject* obj, Il2CppClass* klass, std::vector<Object*>& out);
+
 // Compare valid UTF-8 bytes against a managed UTF-16 buffer without copying into C-heap strings.
 // Returns false on invalid UTF-8 or mismatch.
 bool utf8_equals_utf16(const char* utf8, size_t utf8_len, const uint16_t* u16, int32_t u16_len);
