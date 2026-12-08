@@ -412,6 +412,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
   radical_add_test(sprite_batch SOURCES tests/render/sprite_batch_test.cpp RUNTIME)
+  # SpriteShapeRenderer static GPU geometry cache: Prepare upload, zero-write replay, tint reuse, invalidation.
+  radical_add_test(sprite_shape_cache SOURCES tests/render/sprite_shape_cache_test.cpp RUNTIME)
   # Scene renderer sorting (opaque/transparent, sortingLayer, sortingOrder, sortingFudge, creation tie-breaker) and SpriteMask interaction.
   radical_add_test(scene_sort SOURCES tests/render/scene_sort_test.cpp RUNTIME BUILD_DIR GPU)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
