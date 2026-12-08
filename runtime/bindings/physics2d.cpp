@@ -323,8 +323,21 @@ Collider2D* receiving_collider(int32_t id, bool exit) {
 // Each side's scripts get the message: on the collider's GameObject, and on its Rigidbody2D's when that is another.
 // Both colliders are checked again before each side (a handler of the first side may destroy either), and the
 // argument is only built when a script listens.
+uint8_t message_bit(EventKind k) {
+    switch (k) {
+        case EventKind::TriggerEnter: return player::kPhysicsTriggerEnter2D;
+        case EventKind::TriggerStay: return player::kPhysicsTriggerStay2D;
+        case EventKind::TriggerExit: return player::kPhysicsTriggerExit2D;
+        case EventKind::CollisionEnter: return player::kPhysicsCollisionEnter2D;
+        case EventKind::CollisionStay: return player::kPhysicsCollisionStay2D;
+        case EventKind::CollisionExit: return player::kPhysicsCollisionExit2D;
+    }
+    return 0;
+}
+
 void send_event(const Event& e) {
     const char* name = message_name(e.kind);
+    const uint8_t bit = message_bit(e.kind);
     const bool exit = is_exit_event(e.kind);
     for (int side = 0; side < 2; side++) {
         Collider2D* self = receiving_collider(side ? e.collider_b : e.collider_a, exit);
@@ -332,20 +345,33 @@ void send_event(const Event& e) {
         if (!self || !other) return;  // never a message with a gone collider on either side
         GameObject* go = self->game_object;
         GameObject* body_go = nullptr;
-        if (Object* rb = find_object(side ? e.body_b : e.body_a); rb && rb->class_id == ClassID::Rigidbody2D)
-            body_go = static_cast<Rigidbody2D*>(rb)->game_object;
+        const int32_t body_id = side ? e.body_b : e.body_a;
+        if (body_id) {
+            Rigidbody2D* rb = (self->attached_id == body_id) ? rigidbody_of(self) : nullptr;
+            if (!rb) {
+                if (Object* o = find_object(body_id); o && o->class_id == ClassID::Rigidbody2D)
+                    rb = static_cast<Rigidbody2D*>(o);
+            }
+            if (rb) body_go = rb->game_object;
+        }
         if (body_go == go) body_go = nullptr;
-        const bool to_go = player::has_physics_message(go, name);
-        const bool to_body = body_go && player::has_physics_message(body_go, name);
+        const bool to_go = (player::physics_message_mask(go) & bit) != 0;
+        const bool to_body = body_go && (player::physics_message_mask(body_go) & bit) != 0;
         if (!to_go && !to_body) continue;
+        const int32_t self_id = self->instance_id, other_id = other->instance_id;
         const int32_t go_id = go->instance_id, body_go_id = to_body ? body_go->instance_id : 0;
         Il2CppObject* arg = is_trigger_event(e.kind) ? managed::wrapper_of(other) : make_collision(e, side);
+        static const bool hash_on = event_hash_enabled();
         if (to_go)
-            if (Object* g = find_object(go_id); g && g->class_id == ClassID::GameObject)
+            if (Object* g = find_object(go_id); g && g->class_id == ClassID::GameObject) {
+                if (hash_on) note_delivered_callback(e.kind, self_id, other_id, go_id);
                 player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+            }
         if (body_go_id)
-            if (Object* g = find_object(body_go_id); g && g->class_id == ClassID::GameObject)
+            if (Object* g = find_object(body_go_id); g && g->class_id == ClassID::GameObject) {
+                if (hash_on) note_delivered_callback(e.kind, self_id, other_id, body_go_id);
                 player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+            }
     }
 }
 

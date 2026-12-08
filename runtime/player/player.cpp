@@ -2251,8 +2251,42 @@ struct PhysicsMessage {
     const MethodInfo* method = nullptr;
     bool with_arg = false;
 };
+
+constexpr const char* kPhysics2DMessageNames[6] = {
+    "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D",
+    "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D",
+};
+
+int physics2d_message_index(const char* message) {
+    if (!message || message[0] != 'O' || message[1] != 'n') return -1;
+    for (int i = 0; i < 6; i++)
+        if (std::strcmp(message, kPhysics2DMessageNames[i]) == 0) return i;
+    return -1;
+}
+
+struct ClassPhysics2DMessages {
+    PhysicsMessage msg[6];
+    uint8_t mask = 0;
+};
+
+const ClassPhysics2DMessages& class_physics2d_messages(Il2CppClass* klass) {
+    static std::unordered_map<Il2CppClass*, ClassPhysics2DMessages> cache;
+    auto it = cache.find(klass);
+    if (it != cache.end()) return it->second;
+    ClassPhysics2DMessages entry;
+    for (int i = 0; i < 6; i++) {
+        PhysicsMessage& f = entry.msg[i];
+        if ((f.method = find_message(klass, kPhysics2DMessageNames[i], 1))) f.with_arg = true;
+        else f.method = find_message(klass, kPhysics2DMessageNames[i], 0);
+        if (f.method) entry.mask |= uint8_t(1u << i);
+    }
+    return cache.emplace(klass, entry).first->second;
+}
+
 // A physics message's overload on a class: one parameter first, else none (cached).
 const PhysicsMessage& physics_message(Il2CppClass* klass, const char* message) {
+    const int idx = physics2d_message_index(message);
+    if (idx >= 0) return class_physics2d_messages(klass).msg[idx];
     static std::map<std::pair<Il2CppClass*, std::string>, PhysicsMessage> cache;
     auto key = std::make_pair(klass, std::string(message));
     auto it = cache.find(key);
@@ -2266,7 +2300,20 @@ const PhysicsMessage& physics_message(Il2CppClass* klass, const char* message) {
 }
 }  // namespace
 
+uint8_t physics_message_mask(const GameObject* go) {
+    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return 0;
+    uint8_t mask = 0;
+    for (Component* c : go->components) {
+        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
+        if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire))
+            mask |= class_physics2d_messages(klass).mask;
+    }
+    return mask;
+}
+
 bool has_physics_message(const GameObject* go, const char* message) {
+    const int idx = physics2d_message_index(message);
+    if (idx >= 0) return (physics_message_mask(go) & uint8_t(1u << idx)) != 0;
     if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return false;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;

@@ -21,6 +21,7 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "physics2d/physics2d.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
@@ -842,6 +843,7 @@ void end_record() {
                  "load time p50 %.2f p99 %.2f max %.2f ms", n, g_recorded_frames, l50, l99, lmax, t50, t99, tmax);
         }
     }
+    physics2d::log_event_hash_summary();
     if (profile::enabled() && !g_frames_path.empty()) {
         profile::log("end of run");
         std::string path = g_frames_path;

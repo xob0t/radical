@@ -711,6 +711,156 @@ int main() {
         destroy(anchor);
     }
 
+    // 16. Event ordering: Exit before Enter before Stay, triggers before collisions in each phase,
+    //     deduplicated kinematic-kinematic trigger pairs, and exact touching() state.
+    {
+        begin();
+        // Static trigger zone A (at x=0), static trigger zone B (at x=10), and static solid floor (at y=-1).
+        GameObject* zone_a = make_go("zone_a", {0, 0, 0});
+        Collider2D* ta = add_box(zone_a, {2, 2}, true);
+        GameObject* zone_b = make_go("zone_b", {10, 0, 0});
+        Collider2D* tb = add_box(zone_b, {2, 2}, true);
+        GameObject* floor = make_go("floor", {0, -1, 0});
+        Collider2D* fc = add_box(floor, {20, 1}, false);
+
+        // Two kinematic triggers overlapping at x=0 (kinematic-kinematic trigger pair, deduplicated).
+        GameObject* kin1 = make_go("kin1", {0, 0, 0});
+        Collider2D* k1c = add_box(kin1, {1, 1}, true);
+        add_body(kin1, 1);
+        GameObject* kin2 = make_go("kin2", {0, 0, 0});
+        Collider2D* k2c = add_box(kin2, {1, 1}, true);
+        add_body(kin2, 1);
+
+        // Dynamic solid box resting on floor (collision contact).
+        GameObject* dyn = make_go("dyn", {5, -0.05f, 0});
+        Collider2D* dc = add_box(dyn, {1, 1}, false);
+        add_body(dyn, 0);
+
+        // Step 1: all initial Enters happen; triggers before collisions.
+        g_seen.clear();
+        steps(1);
+        expect(touching(ta, k1c) && touching(ta, k2c) && touching(k1c, k2c),
+               "all overlapping static-kinematic and kinematic-kinematic trigger pairs are touching");
+        expect(count(EventKind::TriggerEnter, k1c->instance_id, k2c->instance_id) == 1,
+               "kinematic-kinematic trigger pair emits exactly one TriggerEnter (deduplicated)");
+        expect(count(EventKind::CollisionEnter, fc->instance_id, dc->instance_id) == 1,
+               "solid floor-box pair emits CollisionEnter");
+        {
+            int last_trig_enter = -1, first_coll_enter = 9999;
+            for (int i = 0; i < int(g_seen.size()); i++) {
+                if (g_seen[i].kind == EventKind::TriggerEnter) last_trig_enter = i;
+                if (g_seen[i].kind == EventKind::CollisionEnter) first_coll_enter = std::min(first_coll_enter, i);
+            }
+            expect(last_trig_enter >= 0 && first_coll_enter < 9999 && last_trig_enter < first_coll_enter,
+                   "TriggerEnter events precede CollisionEnter events");
+        }
+
+        // Step 2: move kin2 out of zone_a/kin1 and into zone_b -> simultaneously triggers Exit (ta,k2c), (k1c,k2c),
+        //         Enter (tb,k2c), and Stay (ta,k1c) + CollisionStay (fc,dc).
+        kin2->transform()->set_position({10, 0, 0});
+        g_seen.clear();
+        steps(1);
+        expect(!touching(ta, k2c) && !touching(k1c, k2c) && touching(tb, k2c) && touching(ta, k1c),
+               "touching() reflects exits, enters, and continuing stays");
+        {
+            int last_exit = -1, first_enter = 9999, last_enter = -1;
+            int first_trig_stay = 9999, last_trig_stay = -1, first_coll_stay = 9999;
+            for (int i = 0; i < int(g_seen.size()); i++) {
+                switch (g_seen[i].kind) {
+                    case EventKind::TriggerExit:
+                    case EventKind::CollisionExit:
+                        last_exit = i;
+                        break;
+                    case EventKind::TriggerEnter:
+                    case EventKind::CollisionEnter:
+                        first_enter = std::min(first_enter, i);
+                        last_enter = i;
+                        break;
+                    case EventKind::TriggerStay:
+                        first_trig_stay = std::min(first_trig_stay, i);
+                        last_trig_stay = i;
+                        break;
+                    case EventKind::CollisionStay:
+                        first_coll_stay = std::min(first_coll_stay, i);
+                        break;
+                }
+            }
+            expect(last_exit >= 0 && first_enter < 9999 && first_trig_stay < 9999,
+                   "step 2 emits Exit, Enter, and Stay together");
+            expect(last_exit < first_enter && last_enter < first_trig_stay,
+                   "strict ordering: all Exits before all Enters before all Stays");
+            if (first_coll_stay < 9999) {
+                expect(last_trig_stay < first_coll_stay,
+                       "TriggerStay events precede CollisionStay events");
+            }
+        }
+        destroy(dyn);
+        destroy(kin2);
+        destroy(kin1);
+        destroy(floor);
+        destroy(zone_b);
+        destroy(zone_a);
+    }
+
+    // Review repro: Box2D's overlap threshold can depend on the argument order.
+    {
+        begin();
+        GameObject* a = make_go("large trigger", {0, 0, 0});
+        GameObject* b = make_go("small trigger", {11.061141014099121f, 0, 0});
+        Collider2D* ca = add_circle(a, 9.051568984985352f);
+        Collider2D* cb = add_circle(b, 2.009570837020874f);
+        ca->is_trigger = cb->is_trigger = true;
+        add_body(b, 1);
+        expect(set_instance_id(ca, 1000001) && set_instance_id(cb, 1000002),
+               "review: large trigger sorts before small trigger");
+        steps(1);
+        const auto* fa = ca->fixtures[0], *fb = cb->fixtures[0];
+        const auto& xa = fa->GetBody()->GetTransform();
+        const auto& xb = fb->GetBody()->GetTransform();
+        expect(!b2TestOverlap(fa->GetShape(), 0, fb->GetShape(), 0, xa, xb) &&
+                   b2TestOverlap(fb->GetShape(), 0, fa->GetShape(), 0, xb, xa),
+               "review: Box2D only reports overlap in the reverse direction");
+        expect(touching(ca, cb) && count(EventKind::TriggerEnter, ca->instance_id, cb->instance_id) == 1,
+               "review: a reverse-only overlap records contact and emits TriggerEnter");
+        destroy(b);
+        destroy(a);
+    }
+
+    // Review repro: the settings loader accepts matrix rows as supplied.
+    {
+        begin();
+        GameObject* a = make_go("layer 1", {0, 0, 0}, 1);
+        GameObject* b = make_go("layer 2", {0, 0, 0}, 2);
+        Collider2D* ca = add_box(a, {1, 1}, true);
+        Collider2D* cb = add_box(b, {1, 1}, true);
+        add_body(b, 1);
+        expect(set_instance_id(ca, 1000001) && set_instance_id(cb, 1000002),
+               "review: blocked matrix row sorts first");
+        settings().layer_collision[1] &= ~(1u << 2);
+        steps(1);
+        expect(touching(ca, cb) && count(EventKind::TriggerEnter, ca->instance_id, cb->instance_id) == 1,
+               "review: either matrix direction can allow two triggers to meet");
+        destroy(b);
+        destroy(a);
+    }
+
+    // Review repro: skipping identity rotations changes the sign bit of basis entries.
+    {
+        GameObject* parent = make_go("mirrored parent", {0, 0, 0});
+        GameObject* child = make_go("child", {0, 0, 0});
+        child->transform()->set_parent(parent->transform(), false);
+        parent->transform()->local_scale.y = -1.0f;
+        const Transform* t = child->transform();
+        const auto original_x = t->transform_vector({1, 0, 0});
+        const auto actual = world_affine(t);
+        expect(!std::signbit(original_x.y), "review: Transform::transform_vector returns positive zero");
+        expect(std::signbit(actual.a) == std::signbit(original_x.x) &&
+                   std::signbit(actual.b) == std::signbit(original_x.y),
+               "review: world_affine preserves basis sign bits");
+        destroy(child);
+        destroy(parent);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

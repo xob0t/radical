@@ -158,6 +158,7 @@ public:
     float friction = 0.4f, bounciness = 0.0f;
     int32_t friction_combine = Mean, bounce_combine = Maximum;
     size_t registry_index = SIZE_MAX;
+    int32_t step_idx = -1;  // transient index into world.cpp's per-step flat collider cache
 
     void changed() { shape_version++; }
 };
@@ -358,6 +359,11 @@ Component* clone_component(const Component* src);
 
 // TEST-ONLY: drops the world and every setting (tests/physics2d/physics2d_test.cpp).
 void reset_for_test();
+// Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
+void log_event_hash_summary();
+// Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).
+bool event_hash_enabled();
+void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id);
 
 }  // namespace radical::physics2d
 
