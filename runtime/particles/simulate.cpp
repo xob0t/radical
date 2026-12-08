@@ -54,6 +54,7 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         f.space_scale = {1, 1, 1};
         f.local_to_sim = emitter_linear;
         f.world_to_sim = Mat3();
+        f.space_is_identity = true;
     } else if (custom) {  // Custom: the custom Transform's position and rotation
         f.space_pos = custom->position();
         f.space_rot = Mat3::rotation(custom->rotation());
@@ -61,12 +62,14 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         const Mat3 inv_rot = f.space_rot.transposed();
         f.local_to_sim = inv_rot * emitter_linear;
         f.world_to_sim = inv_rot;
+        f.space_is_identity = false;
     } else {  // Local (and Custom without its Transform)
         f.space_pos = f.emitter_pos;
         f.space_rot = f.emitter_rot;
         f.space_scale = f.scale;
         f.local_to_sim = Mat3();
         f.world_to_sim = Mat3::diagonal(safe_inv(f.scale)) * f.emitter_rot.transposed();
+        f.space_is_identity = false;
     }
     return true;
 }
@@ -123,19 +126,38 @@ float value_noise(float x, float y, uint32_t salt) {
     v = v * v * (3 - 2 * v);
     const float a = lattice(ix, iy, salt), b = lattice(ix + 1, iy, salt);
     const float c = lattice(ix, iy + 1, salt), d = lattice(ix + 1, iy + 1, salt);
-    return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v;
+    const float ab = a + (b - a) * u;
+    const float cd = c + (d - c) * u;
+    return ab + (cd - ab) * v;
 }
 
-float fbm(const NoiseModule& n, float x, float y, uint32_t salt) {
-    float sum = 0, amp = 1, norm = 0, freq = 1;
-    const int oct = std::clamp(n.octaves, 1, 4);
+float fbm_norm(const NoiseModule& n, int oct) {
+    float amp = 1.0f, norm = 0.0f;
+    for (int i = 0; i < oct; i++) {
+        norm += amp;
+        amp *= n.octave_multiplier;
+    }
+    return norm;
+}
+
+float fbm_precomputed(const NoiseModule& n, int oct, float norm, float x, float y, uint32_t salt) {
+    if (oct == 1) return value_noise(x, y, salt);
+    if (!(norm > 0.0f)) return 0.0f;
+    float sum = 0.0f, amp = 1.0f, freq = 1.0f;
     for (int i = 0; i < oct; i++) {
         sum += value_noise(x * freq, y * freq, salt + uint32_t(i) * 7919u) * amp;
-        norm += amp;
         amp *= n.octave_multiplier;
         freq *= n.octave_scale;
     }
-    return norm > 0 ? sum / norm : 0;
+    return sum / norm;
+}
+
+bool is_const_zero(const MinMaxCurve& c) { return c.mode == kConstant && c.scalar == 0.0f; }
+bool is_const_one(const MinMaxCurve& c) { return c.mode == kConstant && c.scalar == 1.0f; }
+bool is_identity_mat3(const Mat3& m) {
+    return m.c0.x == 1.0f && m.c0.y == 0.0f && m.c0.z == 0.0f &&
+           m.c1.x == 0.0f && m.c1.y == 1.0f && m.c1.z == 0.0f &&
+           m.c2.x == 0.0f && m.c2.y == 0.0f && m.c2.z == 1.0f;
 }
 
 // --- Shapes -------------------------------------------------------------------------------------------------------
@@ -595,7 +617,9 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
     const bool gravity_random = gm.mode == kTwoConstants || gm.mode == kTwoCurves;
     const float gravity_fixed = gravity_random ? 0 : gm.eval(tsys, 0);
     const bool gravity_on = gravity_random || gravity_fixed != 0;
-    const Vector3 gravity_unit = f.world_to_sim * Vector3{0, -9.81f, 0};
+    const Vector3 gravity_unit = gravity_on ? (f.world_to_sim * Vector3{0, -9.81f, 0}) : Vector3{0, 0, 0};
+    const Vector3 gravity_fixed_step = (!gravity_random && gravity_on) ? (gravity_unit * (gravity_fixed * dt))
+                                                                       : Vector3{0, 0, 0};
     const VelocityModule& vel = c.velocity.get();
     const LimitVelocityModule& lim = c.limit_velocity.get();
     const ForceModule& force = c.force.get();
@@ -605,18 +629,54 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
     SubTarget birth[4], death[4];
     const int n_birth = resolve_subs(ps, 0, birth, 4);
     const int n_death = resolve_subs(ps, 2, death, 4);
+
+    // Hoist per-system module invariants out of the particle loop.
     const Mat3 vel_to_sim = vel.world_space ? f.world_to_sim : f.local_to_sim;
-    const Mat3 force_to_sim = force.world_space ? f.world_to_sim : f.local_to_sim;
+    const bool vel_to_sim_id = vel.enabled && is_identity_mat3(vel_to_sim);
+    const bool vel_has_lin = vel.enabled && (!is_const_zero(vel.x) || !is_const_zero(vel.y) || !is_const_zero(vel.z));
+    const bool vel_lin_const =
+        vel_has_lin && vel.x.mode == kConstant && vel.y.mode == kConstant && vel.z.mode == kConstant;
+    const Vector3 vel_const_av =
+        vel_lin_const ? (vel_to_sim_id ? Vector3{vel.x.scalar, vel.y.scalar, vel.z.scalar}
+                                       : vel_to_sim * Vector3{vel.x.scalar, vel.y.scalar, vel.z.scalar})
+                      : Vector3{0, 0, 0};
+    const bool vel_has_orb =
+        vel.enabled && (!is_const_zero(vel.orbital_x) || !is_const_zero(vel.orbital_y) || !is_const_zero(vel.orbital_z));
+    const bool vel_has_rad = vel.enabled && !is_const_zero(vel.radial);
+    const bool vel_has_off =
+        (vel_has_orb || vel_has_rad) &&
+        (!is_const_zero(vel.offset_x) || !is_const_zero(vel.offset_y) || !is_const_zero(vel.offset_z));
+    const bool vel_has_spd = vel.enabled && !is_const_one(vel.speed_modifier);
+    const bool vel_spd_const = vel_has_spd && vel.speed_modifier.mode == kConstant;
+    const float vel_const_spd = vel_spd_const ? vel.speed_modifier.scalar : 1.0f;
     // Orbits and radial speed turn about the emitter (plus the module's offset), in sim space.
-    const Vector3 center = world_to_sim_point(f, f.emitter_pos);
+    const Vector3 center = (vel_has_orb || vel_has_rad) ? world_to_sim_point(f, f.emitter_pos) : Vector3{0, 0, 0};
+
+    const Mat3 force_to_sim = force.world_space ? f.world_to_sim : f.local_to_sim;
     const float limit_dampen = lim.enabled ? 1 - std::pow(1 - std::clamp(lim.dampen, 0.0f, 1.0f), dt * 30.0f) : 0;
+
     const float noise_scroll = noise.enabled ? noise.scroll_speed.eval(tsys, 0.5f) * ps->total_time : 0;
+    const int noise_oct = noise.enabled ? std::clamp(noise.octaves, 1, 4) : 1;
+    const float noise_norm = noise.enabled ? fbm_norm(noise, noise_oct) : 1.0f;
+    const bool noise_str_const = noise.enabled && noise.strength.mode == kConstant;
+    const bool noise_stry_const = noise.enabled && (!noise.separate_axes ? noise_str_const : noise.strength_y.mode == kConstant);
+    const bool noise_amt_const = noise.enabled && noise.position_amount.mode == kConstant;
+    const float noise_str_val = noise_str_const ? noise.strength.scalar : 0.0f;
+    const float noise_stry_val = noise_stry_const ? (noise.separate_axes ? noise.strength_y.scalar : noise_str_val) : 0.0f;
+    const float noise_amt_val = noise_amt_const ? noise.position_amount.scalar : 0.0f;
+
     const float flip_rotation = c.main.flip_rotation;
+    const bool has_av = vel_has_lin || vel_has_rad || noise.enabled;
+    const bool need_t =
+        force.enabled || lim.enabled || rot.enabled ||
+        (vel_has_lin && !vel_lin_const) || vel_has_off || vel_has_orb || vel_has_rad ||
+        (vel_has_spd && !vel_spd_const) ||
+        (noise.enabled && (!noise_str_const || !noise_stry_const || !noise_amt_const));
 
     std::vector<Particle>& v = ps->particles;
     for (size_t i = 0; i < v.size();) {
         Particle& p = v[i];
-        const float age_before = p.fresh ? 0.0f : p.start_lifetime - p.lifetime;
+        const float age_before = (n_birth && !p.fresh) ? (p.start_lifetime - p.lifetime) : 0.0f;
         p.fresh = false;
         p.lifetime -= dt;
         if (!(p.lifetime > 0)) {
@@ -626,60 +686,84 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
             continue;
         }
         const Vector3 pos_before = p.position;
-        const float t = std::clamp(1 - p.lifetime / p.start_lifetime, 0.0f, 1.0f);
+        const float t = need_t ? std::clamp(1 - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
         const uint32_t s = p.seed;
         if (gravity_on) {
-            const float g = gravity_random ? gm.eval(tsys, rand01(s, kSaltGravity)) : gravity_fixed;
-            p.velocity = p.velocity + gravity_unit * (g * dt);
+            if (gravity_random) {
+                const float g = gm.eval(tsys, rand01(s, kSaltGravity));
+                p.velocity = p.velocity + gravity_unit * (g * dt);
+            } else {
+                p.velocity = p.velocity + gravity_fixed_step;
+            }
         }
         if (force.enabled) {
-            const Vector3 fv{force.x.eval(t, rand01(s, kSaltForceX)), force.y.eval(t, rand01(s, kSaltForceY)),
-                             force.z.eval(t, rand01(s, kSaltForceZ))};
+            const Vector3 fv{force.x.eval(t, force.x.needs_random() ? rand01(s, kSaltForceX) : 0.0f),
+                             force.y.eval(t, force.y.needs_random() ? rand01(s, kSaltForceY) : 0.0f),
+                             force.z.eval(t, force.z.needs_random() ? rand01(s, kSaltForceZ) : 0.0f)};
             p.velocity = p.velocity + (force_to_sim * fv) * dt;
         }
         Vector3 av{0, 0, 0};
-        float speed_mod = 1;
+        float speed_mod = vel_const_spd;
         if (vel.enabled) {
-            const Vector3 lin{vel.x.eval(t, rand01(s, kSaltVelX)), vel.y.eval(t, rand01(s, kSaltVelY)),
-                              vel.z.eval(t, rand01(s, kSaltVelZ))};
-            av = vel_to_sim * lin;
-            const Vector3 off{vel.offset_x.eval(t, 0.5f), vel.offset_y.eval(t, 0.5f), vel.offset_z.eval(t, 0.5f)};
-            const Vector3 ctr = center + off;
-            const float ox = vel.orbital_x.eval(t, rand01(s, kSaltOrbX));
-            const float oy = vel.orbital_y.eval(t, rand01(s, kSaltOrbY));
-            const float oz = vel.orbital_z.eval(t, rand01(s, kSaltOrbZ));
-            if (ox != 0 || oy != 0 || oz != 0) {
-                Vector3 rel = p.position - ctr;
-                auto turn = [&](float a, int axis) {
-                    if (a == 0) return;
-                    const float ca = std::cos(a * dt), sa = std::sin(a * dt);
-                    float* q = &rel.x;
-                    const int i0 = (axis + 1) % 3, i1 = (axis + 2) % 3;
-                    const float a0 = q[i0], a1 = q[i1];
-                    q[i0] = a0 * ca - a1 * sa;
-                    q[i1] = a0 * sa + a1 * ca;
-                };
-                turn(ox, 0);
-                turn(oy, 1);
-                turn(oz, 2);
-                p.position = ctr + rel;
+            if (vel_has_lin) {
+                if (vel_lin_const) {
+                    av = vel_const_av;
+                } else {
+                    const Vector3 lin{vel.x.eval(t, vel.x.needs_random() ? rand01(s, kSaltVelX) : 0.0f),
+                                      vel.y.eval(t, vel.y.needs_random() ? rand01(s, kSaltVelY) : 0.0f),
+                                      vel.z.eval(t, vel.z.needs_random() ? rand01(s, kSaltVelZ) : 0.0f)};
+                    av = vel_to_sim_id ? lin : vel_to_sim * lin;
+                }
             }
-            const float radial = vel.radial.eval(t, rand01(s, kSaltRadial));
-            if (radial != 0) {
-                const Vector3 out = p.position - ctr;
-                const float len = length(out);
-                if (len > 1e-6f) av = av + out * (radial / len);
+            if (vel_has_orb || vel_has_rad) {
+                Vector3 ctr = center;
+                if (vel_has_off) {
+                    ctr = ctr + Vector3{vel.offset_x.eval(t, 0.5f), vel.offset_y.eval(t, 0.5f),
+                                        vel.offset_z.eval(t, 0.5f)};
+                }
+                if (vel_has_orb) {
+                    const float ox = vel.orbital_x.eval(t, vel.orbital_x.needs_random() ? rand01(s, kSaltOrbX) : 0.0f);
+                    const float oy = vel.orbital_y.eval(t, vel.orbital_y.needs_random() ? rand01(s, kSaltOrbY) : 0.0f);
+                    const float oz = vel.orbital_z.eval(t, vel.orbital_z.needs_random() ? rand01(s, kSaltOrbZ) : 0.0f);
+                    if (ox != 0 || oy != 0 || oz != 0) {
+                        Vector3 rel = p.position - ctr;
+                        auto turn = [&](float a, int axis) {
+                            if (a == 0) return;
+                            const float ca = std::cos(a * dt), sa = std::sin(a * dt);
+                            float* q = &rel.x;
+                            const int i0 = (axis + 1) % 3, i1 = (axis + 2) % 3;
+                            const float a0 = q[i0], a1 = q[i1];
+                            q[i0] = a0 * ca - a1 * sa;
+                            q[i1] = a0 * sa + a1 * ca;
+                        };
+                        turn(ox, 0);
+                        turn(oy, 1);
+                        turn(oz, 2);
+                        p.position = ctr + rel;
+                    }
+                }
+                if (vel_has_rad) {
+                    const float radial = vel.radial.eval(t, vel.radial.needs_random() ? rand01(s, kSaltRadial) : 0.0f);
+                    if (radial != 0) {
+                        const Vector3 out = p.position - ctr;
+                        const float len = length(out);
+                        if (len > 1e-6f) av = av + out * (radial / len);
+                    }
+                }
             }
-            speed_mod = vel.speed_modifier.eval(t, rand01(s, kSaltSpeedMod));
+            if (vel_has_spd && !vel_spd_const) {
+                speed_mod = vel.speed_modifier.eval(
+                    t, vel.speed_modifier.needs_random() ? rand01(s, kSaltSpeedMod) : 0.0f);
+            }
         }
         if (lim.enabled) {
             const float speed = length(p.velocity);
-            const float limit = lim.magnitude.eval(t, rand01(s, kSaltLimit));
+            const float limit = lim.magnitude.eval(t, lim.magnitude.needs_random() ? rand01(s, kSaltLimit) : 0.0f);
             if (speed > limit && speed > 0) {
                 const float target = speed - (speed - limit) * limit_dampen;
                 p.velocity = p.velocity * (target / speed);
             }
-            const float drag = lim.drag.eval(t, rand01(s, kSaltDrag));
+            const float drag = lim.drag.eval(t, lim.drag.needs_random() ? rand01(s, kSaltDrag) : 0.0f);
             if (drag > 0) {
                 float k = drag;
                 if (lim.multiply_drag_by_size) k *= std::max(p.start_size.x, p.start_size.y);
@@ -688,23 +772,40 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
             }
         }
         if (noise.enabled) {
-            const float strength = noise.strength.eval(t, rand01(s, kSaltNoiseStrength));
-            const float sy = noise.separate_axes ? noise.strength_y.eval(t, rand01(s, kSaltNoiseStrength)) : strength;
-            const float amount = noise.position_amount.eval(t, 0.5f);
-            const float fq = noise.frequency;
-            const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
-            av.x += fbm(noise, nx, ny, 17u) * strength * amount;
-            av.y += fbm(noise, nx + 31.4f, ny + 47.2f, 29u) * sy * amount;
+            const float strength =
+                noise_str_const ? noise_str_val
+                                : noise.strength.eval(t, noise.strength.needs_random() ? rand01(s, kSaltNoiseStrength)
+                                                                                       : 0.0f);
+            const float sy =
+                noise_stry_const
+                    ? noise_stry_val
+                    : (noise.separate_axes
+                           ? noise.strength_y.eval(t, noise.strength_y.needs_random() ? rand01(s, kSaltNoiseStrength)
+                                                                                      : 0.0f)
+                           : strength);
+            const float amount = noise_amt_const ? noise_amt_val : noise.position_amount.eval(t, 0.5f);
+            if (amount != 0.0f && (strength != 0.0f || sy != 0.0f)) {
+                const float fq = noise.frequency;
+                const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
+                if (strength != 0.0f)
+                    av.x += fbm_precomputed(noise, noise_oct, noise_norm, nx, ny, 17u) * strength * amount;
+                if (sy != 0.0f)
+                    av.y += fbm_precomputed(noise, noise_oct, noise_norm, nx + 31.4f, ny + 47.2f, 29u) * sy * amount;
+            }
         }
         p.animated_velocity = av;
-        p.position = p.position + (p.velocity + av) * (speed_mod * dt);
+        if (has_av) {
+            p.position = p.position + (p.velocity + av) * (speed_mod * dt);
+        } else {
+            p.position = p.position + p.velocity * (speed_mod * dt);
+        }
         float angular = p.angular_velocity;
-        if (rot.enabled) angular += rot.z.eval(t, rand01(s, kSaltRot));
+        if (rot.enabled) angular += rot.z.eval(t, rot.z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
         if (rbs.enabled) {
-            const float speed = length(p.velocity + av);
+            const float speed = has_av ? length(p.velocity + av) : length(p.velocity);
             const float span = rbs.range.y - rbs.range.x;
             const float fr = span > 0 ? std::clamp((speed - rbs.range.x) / span, 0.0f, 1.0f) : 0;
-            angular += rbs.z.eval(fr, rand01(s, kSaltRotSpeed));
+            angular += rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f);
         }
         if (angular != 0) p.rotation += (flipped(p, flip_rotation) ? -angular : angular) * dt;
         if (n_birth) {

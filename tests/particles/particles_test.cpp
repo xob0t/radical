@@ -21,10 +21,15 @@
 
 #include "assets/assets.h"
 #include "core/object.h"
+#include "gfx/device.h"
 #include "particles/internal.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/material.h"
 #include "render/objects.h"
+#include "render/renderer.h"
+#include "render/shader.h"
+#include "render/sprite.h"
 #include "serialize/serialized_file.h"
 
 using namespace radical;
@@ -1301,6 +1306,406 @@ int main() {
             }
         }
         std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    // --- Fast render/update paths: PreparedGradient, Sprites-mode sheet, stretched billboard, velocity/noise/bounds ---
+    {
+        // 1. PreparedGradient (Blend, Fixed, constant-RGB alpha fade) parity with Gradient::eval via BakeMesh.
+        GameObject* go = make_go("fast_grad_ps");
+        auto* ps = new ParticleSystem();
+        auto* pr = new ParticleSystemRenderer();
+        go->add_component(ps);
+        go->add_component(pr);
+        pr->max_particle_size = 0.0f;
+        SystemConfig& cfg = ps->edit();
+        cfg.main.simulation_space = 1;  // World
+        ColorModule& cm = cfg.color.ensure();
+        cm.enabled = true;
+        cm.gradient.mode = kGradient;
+        Gradient& g = cm.gradient.edit_max_gradient();
+        g.mode = 0;  // Blend
+        g.color_count = 3;
+        g.color_times[0] = 0.0f; g.color_times[1] = 0.4f; g.color_times[2] = 1.0f;
+        g.colors[0] = {1.0f, 0.0f, 0.0f, 1.0f};
+        g.colors[1] = {0.0f, 1.0f, 0.0f, 1.0f};
+        g.colors[2] = {0.0f, 0.0f, 1.0f, 1.0f};
+        g.alpha_count = 2;
+        g.alpha_times[0] = 0.0f; g.alpha_times[1] = 1.0f;
+        g.alphas[0] = 1.0f; g.alphas[1] = 0.2f;
+
+        auto make_p = [](Vector3 pos, float age, float rot, Vector3 vel) {
+            Particle p{};
+            p.position = pos;
+            p.velocity = vel;
+            p.start_size = {2.0f, 2.0f, 2.0f};
+            p.start_color = 0xffffffffu;
+            p.rotation = rot;
+            p.start_lifetime = 1.0f;
+            p.lifetime = 1.0f - age;
+            p.seed = 42u;
+            return p;
+        };
+        ps->particles = {make_p({0, 0, 0}, 0.2f, 0.0f, {0, 0, 0}),
+                         make_p({5, 0, 0}, 0.7f, 1.5707963f, {0, 0, 0})};
+
+        auto* mesh = new render::Mesh();
+        expect(bake_mesh(pr, nullptr, 3, mesh) && mesh->vertex_count() == 8,
+               "BakeMesh emits 2 quads for multi-key kGradient");
+        const auto* cblob = mesh->channel(3);
+        const auto* pblob = mesh->channel(0);
+        if (cblob && pblob) {
+            const uint8_t* cb = cblob->data();
+            const Color e0 = g.eval(0.2f);
+            const Color e1 = g.eval(0.7f);
+            auto eq8 = [](uint8_t got, float want) {
+                return std::abs(int(got) - int(std::lround(std::clamp(want, 0.0f, 1.0f) * 255.0f))) <= 1;
+            };
+            expect(eq8(cb[0], e0.r) && eq8(cb[1], e0.g) && eq8(cb[2], e0.b) && eq8(cb[3], e0.a),
+                   "PreparedGradient Blend t=0.2 matches Gradient::eval");
+            expect(eq8(cb[16], e1.r) && eq8(cb[17], e1.g) && eq8(cb[18], e1.b) && eq8(cb[19], e1.a),
+                   "PreparedGradient Blend t=0.7 matches Gradient::eval");
+            // Zero rotation quad at (0,0,0) has corners (-1,-1) to (+1,+1); rotated pi/2 quad at (5,0,0) has v0=(4,+1).
+            const auto* vp = reinterpret_cast<const Vector3*>(pblob->data());
+            expect(near(vp[0].x, -1.0f) && near(vp[0].y, -1.0f) && near(vp[2].x, 1.0f) && near(vp[2].y, 1.0f),
+                   "zero-rotation fast path produces exact quad corners");
+            expect(near(vp[4].x, 4.0f) && near(vp[4].y, 1.0f) && near(vp[6].x, 6.0f) && near(vp[6].y, -1.0f),
+                   "nonzero-rotation path rotates quad corners by -rotation");
+        }
+
+        // Fixed-mode gradient parity.
+        g.mode = 1;  // Fixed
+        expect(bake_mesh(pr, nullptr, 3, mesh) && mesh->vertex_count() == 8, "BakeMesh Fixed-mode gradient succeeds");
+        if (const auto* cblob2 = mesh->channel(3)) {
+            const uint8_t* cb = cblob2->data();
+            const Color e0 = g.eval(0.2f);
+            const Color e1 = g.eval(0.7f);
+            auto eq8 = [](uint8_t got, float want) {
+                return std::abs(int(got) - int(std::lround(std::clamp(want, 0.0f, 1.0f) * 255.0f))) <= 1;
+            };
+            expect(eq8(cb[0], e0.r) && eq8(cb[1], e0.g) && eq8(cb[2], e0.b) && eq8(cb[3], e0.a) &&
+                       eq8(cb[16], e1.r) && eq8(cb[17], e1.g) && eq8(cb[18], e1.b) && eq8(cb[19], e1.a),
+                   "PreparedGradient Fixed mode matches Gradient::eval");
+        }
+
+        // Sprites-mode TextureSheetModule pre-resolution (2 distinct sprites with different aspect ratios & UVs).
+        auto* tex = new render::Texture2D();
+        tex->width = 64;
+        tex->height = 64;
+        auto* sp0 = new render::Sprite();
+        sp0->texture = tex;
+        sp0->rect = {0, 0, 64, 32};  // aspect_y = 0.5
+        sp0->texture_rect = {0, 0, 64, 32};
+        sp0->pivot_norm = {0.5f, 0.5f};
+        auto* sp1 = new render::Sprite();
+        sp1->texture = tex;
+        sp1->rect = {0, 32, 32, 64};  // aspect_x = 0.5
+        sp1->texture_rect = {0, 32, 32, 64};
+        sp1->pivot_norm = {0.5f, 0.5f};
+        TextureSheetModule& ts = cfg.texture_sheet.ensure();
+        ts.enabled = true;
+        ts.mode = 1;  // Sprites
+        ts.time_mode = 0;
+        ts.cycles = 1.0f;
+        ts.frame_over_time = MinMaxCurve(1.0f);
+        ts.frame_over_time.mode = kCurve;
+        ts.frame_over_time.edit_max_curve().set_keys({{0.0f, 0.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}});
+        ts.sprite_ids = {sp0->instance_id, sp1->instance_id};
+        ps->particles = {make_p({0, 0, 0}, 0.1f, 0.0f, {0, 0, 0}),
+                         make_p({10, 0, 0}, 0.8f, 0.0f, {0, 0, 0})};
+        expect(bake_mesh(pr, nullptr, 3, mesh) && mesh->vertex_count() == 8,
+               "Sprites-mode TextureSheet pre-resolution bakes 2 quads");
+        if (const auto* pblob2 = mesh->channel(0)) {
+            const auto* vp = reinterpret_cast<const Vector3*>(pblob2->data());
+            expect(near(vp[2].x - vp[0].x, 2.0f) && near(vp[2].y - vp[0].y, 1.0f),
+                   "Sprites-mode frame 0 applies wide sprite aspect (2x1)");
+            expect(near(vp[6].x - vp[4].x, 1.0f) && near(vp[6].y - vp[4].y, 2.0f),
+                   "Sprites-mode frame 1 applies tall sprite aspect (1x2)");
+        }
+
+        // Stretched billboard computes wvel lazily even when col_speed and size_speed are disabled.
+        ts.enabled = false;
+        pr->render_mode = 1;  // Stretched
+        pr->length_scale = 2.0f;
+        pr->velocity_scale = 0.5f;
+        ps->particles = {make_p({0, 0, 0}, 0.1f, 0.0f, {4, 0, 0})};  // len = 2*2 + 4*0.5 = 6 along +x
+        expect(bake_mesh(pr, nullptr, 3, mesh) && mesh->vertex_count() == 4,
+               "stretched billboard bakes 1 quad");
+        if (const auto* pblob3 = mesh->channel(0)) {
+            const auto* vp = reinterpret_cast<const Vector3*>(pblob3->data());
+            expect(near(vp[2].x - vp[0].x, 6.0f) && near(vp[2].y - vp[0].y, 2.0f),
+                   "stretched billboard computes world velocity lazily and stretches to length 6");
+        }
+
+        // renderer_world_bounds: uniform non-stretched fast path matches non-uniform emitter scale.
+        pr->render_mode = 0;
+        go->transform()->local_scale = {3.0f, 1.5f, 1.0f};
+        cfg.main.scaling_mode = 1;  // Local
+        ps->particles = {make_p({10, 0, 0}, 0.0f, 0.0f, {0, 0, 0})};  // sx=sy=2 -> hx=3, hy=1.5 -> rad=sqrt(11.25)*1.001
+        Vector3 bc{}, be{};
+        expect(renderer_world_bounds(pr, bc, be), "renderer_world_bounds uniform fast path succeeds");
+        const float want_rad = std::sqrt(3.0f * 3.0f + 1.5f * 1.5f) * 1.001f;
+        expect(near(bc.x, 10.0f) && near(be.x, want_rad, 1e-3f) && near(be.y, want_rad, 1e-3f),
+               "renderer_world_bounds uniform diag_factor matches non-uniform emitter scale");
+
+        // update_particles: VelocityModule constant linear fast path vs orbital+radial+speed_modifier + NoiseModule.
+        GameObject* ugo = make_go("fast_update_ps");
+        auto* ups = new ParticleSystem();
+        ugo->add_component(ups);
+        SystemConfig& uc = ups->edit();
+        uc.main.simulation_space = 1;
+        uc.emission.enabled = false;
+        VelocityModule& vm = uc.velocity.ensure();
+        vm.enabled = true;
+        vm.world_space = true;
+        vm.x = MinMaxCurve(3.0f);
+        vm.y = MinMaxCurve(-2.0f);
+        vm.z = MinMaxCurve(0.0f);
+        vm.speed_modifier = MinMaxCurve(0.5f);
+        ups->particles = {make_p({1, 2, 0}, 0.0f, 0.0f, {1, 0, 0})};
+        step(ups, 0.2f);  // (vel + av) * (0.5 * 0.2) = ({1,0,0} + {3,-2,0}) * 0.1 = {0.4, -0.2, 0}
+        expect(ups->particle_count() == 1 && near(ups->particles[0].position.x, 1.4f) &&
+                   near(ups->particles[0].position.y, 1.8f),
+               "update_particles hoisted constant linear VelocityModule + speed_modifier");
+
+        // Orbital + radial + offset path.
+        vm.x = MinMaxCurve(0.0f);
+        vm.y = MinMaxCurve(0.0f);
+        vm.speed_modifier = MinMaxCurve(1.0f);
+        vm.orbital_z = MinMaxCurve(3.14159265f);  // 180 deg/s around Z
+        vm.radial = MinMaxCurve(2.0f);
+        ups->particles = {make_p({1, 0, 0}, 0.0f, 0.0f, {0, 0, 0})};
+        step(ups, 0.5f);  // orbital turns (1,0) -> (0,1), then radial along (0,1) adds av=(0,2), pos += (0,1) -> (0,2)
+        expect(ups->particle_count() == 1 && near(ups->particles[0].position.x, 0.0f, 1e-2f) &&
+                   near(ups->particles[0].position.y, 2.0f, 1e-2f),
+               "update_particles orbital + radial VelocityModule moves accurately");
+
+        // NoiseModule 1-octave vs 3-octave precomputed fbm.
+        vm.enabled = false;
+        NoiseModule& nm = uc.noise.ensure();
+        nm.enabled = true;
+        nm.frequency = 1.0f;
+        nm.strength = MinMaxCurve(0.0f);
+        nm.position_amount = MinMaxCurve(1.0f);
+        nm.octaves = 1;
+        ups->particles = {make_p({1.25f, 2.5f, 0.0f}, 0.0f, 0.0f, {0, 0, 0})};
+        step(ups, 0.1f);
+        expect(near(ups->particles[0].position.x, 1.25f) && near(ups->particles[0].position.y, 2.5f),
+               "NoiseModule zero strength skips displacement");
+        nm.strength = MinMaxCurve(2.0f);
+        nm.octaves = 3;
+        nm.octave_multiplier = 0.5f;
+        nm.octave_scale = 2.0f;
+        ups->particles = {make_p({1.25f, 2.5f, 0.0f}, 0.0f, 0.0f, {0, 0, 0})};
+        step(ups, 0.1f);
+        expect(ups->particles[0].animated_velocity.x != 0.0f || ups->particles[0].animated_velocity.y != 0.0f,
+               "NoiseModule 3-octave precomputed fbm produces non-zero animated velocity");
+
+        retire_object(ups);
+        retire_object(ugo);
+        retire_object(sp1);
+        retire_object(sp0);
+        retire_object(tex);
+        retire_object(mesh);
+        retire_object(pr);
+        retire_object(ps);
+        retire_object(go);
+        flush_graveyard();
+    }
+
+    // --- ParticleSystemRenderer batching, interleaved single stream, and shared static quad IB --------------------
+    {
+        struct MockBuffer final : gfx::Buffer {
+            std::vector<uint8_t> data;
+        };
+        struct MockDevice final : gfx::Device {
+            int draw_calls = 0;
+            int index_writes = 0;
+            int vertex_writes = 0;
+            std::vector<uint32_t> draw_index_counts;
+            std::vector<int> draw_stream_counts;
+            std::vector<gfx::Buffer*> draw_index_buffers;
+
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                                       gfx::BufferUsage usage) override {
+                auto b = std::make_unique<MockBuffer>();
+                b->kind = kind;
+                b->usage = usage;
+                b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+                b->data.assign(b->size, 0);
+                if (data && size) std::memcpy(b->data.data(), data, size);
+                return b;
+            }
+            bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+                if (!buf || !data || !size || size > buf->size) return false;
+                std::memcpy(static_cast<MockBuffer*>(buf)->data.data(), data, size);
+                return true;
+            }
+            bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+                if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+                if (buf->kind == gfx::BufferKind::Index) index_writes++;
+                else vertex_writes++;
+                std::memcpy(static_cast<MockBuffer*>(buf)->data.data() + offset, data, size);
+                return true;
+            }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<gfx::Program>();
+                p->stage = stage;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& call) override {
+                draw_calls++;
+                draw_index_counts.push_back(call.index_count);
+                draw_stream_counts.push_back(call.stream_count);
+                draw_index_buffers.push_back(call.index_buffer);
+            }
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        MockDevice dev;
+        render::set_device_for_test(&dev);
+
+        auto* sh = new render::Shader();
+        sh->data = std::make_shared<render::ShaderData>();
+        {
+            render::SubShader sub;
+            render::ShaderPass pass;
+            pass.type = 0;
+            render::ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            render::ProgramVariant ps_v;
+            ps_v.materialized = true;
+            ps_v.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps_v));
+            sub.passes.push_back(std::move(pass));
+            sh->data->subshaders.push_back(std::move(sub));
+        }
+        auto* mat_a = new render::Material();
+        mat_a->shader = sh;
+        auto* mat_b = new render::Material();
+        mat_b->shader = sh;
+
+        GameObject* cam_go = make_go("batch_cam", {0, 0, -10});
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 20.0f;
+        cam->culling_mask = 0xffffffffu;
+        cam_go->add_component(cam);
+
+        auto make_ps_obj = [&](const char* name, render::Material* mat, int count, int order) {
+            GameObject* g = make_go(name, {0, 0, 0});
+            auto* ps = new ParticleSystem();
+            auto* pr = new ParticleSystemRenderer();
+            g->add_component(ps);
+            g->add_component(pr);
+            ps->edit().main.simulation_space = 1;
+            pr->set_shared_material(0, mat);
+            pr->sorting_order = order;
+            for (int i = 0; i < count; i++) {
+                Particle p{};
+                p.position = {float(i), 0, 0};
+                p.start_size = {1, 1, 1};
+                p.start_color = 0xffffffffu;
+                p.start_lifetime = 5.0f;
+                p.lifetime = 4.0f;
+                ps->particles.push_back(p);
+            }
+            sync_nonempty(ps);
+            return std::pair<GameObject*, ParticleSystemRenderer*>{g, pr};
+        };
+
+        auto [g1, r1] = make_ps_obj("batch_p1", mat_a, 3, 1);
+        auto [g2, r2] = make_ps_obj("batch_p2", mat_a, 4, 2);
+        auto [g3, r3] = make_ps_obj("batch_p3", mat_a, 5, 3);
+
+        const ParticleBatchKey k1 = particle_batch_key(r1);
+        const ParticleBatchKey k2 = particle_batch_key(r2);
+        expect(k1.ok && k2.ok && k1.mat == k2.mat && k1.override_tex == k2.override_tex,
+               "matching ParticleSystemRenderers produce identical ParticleBatchKey");
+
+        // Mask interaction, MPB, and Mesh mode reject batching.
+        r3->mask_interaction = 1;
+        expect(!particle_batch_key(r3).ok, "masked ParticleSystemRenderer rejects batching");
+        r3->mask_interaction = 0;
+        r3->edit_property_block().set_float(render::property_id("_Custom"), 1.0f);
+        expect(!particle_batch_key(r3).ok, "non-empty MaterialPropertyBlock rejects batching");
+        r3->clear_property_block();
+        r3->render_mode = 4;
+        expect(!particle_batch_key(r3).ok, "Mesh render mode rejects batching");
+        r3->render_mode = 0;
+
+        // 3 consecutive compatible systems merge into 1 single-stream draw call of (3+4+5)*6 = 72 indices.
+        render::set_render_matrices(render::camera_world_to_camera(cam), render::camera_projection(cam),
+                                    render::Matrix4::identity());
+        render::render_camera_scene_components(cam, 100);
+        expect(dev.draw_calls == 1 && dev.draw_index_counts.size() == 1 && dev.draw_index_counts[0] == 72u &&
+                   dev.draw_stream_counts[0] == 1,
+               "3 consecutive compatible ParticleSystemRenderers merge into 1 single-stream draw call");
+
+        // Repeat render reuses the shared static quad index buffer (0 extra index buffer writes).
+        const int ib_writes_after_first = dev.index_writes;
+        gfx::Buffer* ib0 = dev.draw_index_buffers[0];
+        render::render_camera_scene_components(cam, 101);
+        expect(dev.draw_calls == 2 && dev.index_writes == ib_writes_after_first && dev.draw_index_buffers[1] == ib0,
+               "repeat particle draw reuses shared static quad index buffer with 0 index uploads");
+
+        // Changing the middle system's material splits into 3 separate draw calls (18, 24, 30 indices).
+        r2->set_shared_material(0, mat_b);
+        dev.draw_calls = 0;
+        dev.draw_index_counts.clear();
+        render::render_camera_scene_components(cam, 102);
+        expect(dev.draw_calls == 3 && dev.draw_index_counts.size() == 3 && dev.draw_index_counts[0] == 18u &&
+                   dev.draw_index_counts[1] == 24u && dev.draw_index_counts[2] == 30u,
+               "material change in middle splits particle batch into 3 draw calls");
+
+        // Overflow (>16,383 combined quads) splits cleanly across 2 draw calls without dropping quads.
+        r2->set_shared_material(0, mat_a);
+        ParticleSystem* ps1 = system_of(r1);
+        ParticleSystem* ps2 = system_of(r2);
+        Particle base_p = ps1->particles[0];
+        ps1->particles.assign(10000, base_p);
+        ps2->particles.assign(10000, base_p);
+        dev.draw_calls = 0;
+        dev.draw_index_counts.clear();
+        const ParticleSystemRenderer* big_run[2] = {r1, r2};
+        draw_renderer_batch(big_run, 2);
+        expect(dev.draw_calls == 2 && dev.draw_index_counts.size() == 2 && dev.draw_index_counts[0] == 60000u &&
+                   dev.draw_index_counts[1] == 60000u,
+               "draw_renderer_batch splits >16,383 quads cleanly into 2 draw calls without dropping particles");
+
+        render::set_device_for_test(nullptr);
+        for (GameObject* g : {g1, g2, g3, cam_go}) {
+            for (Component* c : g->components) retire_object(c);
+            retire_object(g);
+        }
+        retire_object(mat_a);
+        retire_object(mat_b);
+        retire_object(sh);
+        flush_graveyard();
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

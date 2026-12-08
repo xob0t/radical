@@ -4,10 +4,12 @@
 // and rotation over lifetime and by speed; renderer flip, pivot and min/max particle size.
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 #include "core/log.h"
 #include "particles/internal.h"
 #include "player/player.h"
+#include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -33,17 +35,177 @@ int32_t prop_flip() {
 enum : uint32_t { kSaltRow = 101, kSaltStartFrame, kSaltFrameCurve, kSaltFlipX, kSaltFlipY, kSaltColorLife,
                   kSaltColorSpeed, kSaltSizeX, kSaltSizeY, kSaltSizeSpeedX, kSaltSizeSpeedY };
 
-// Reused across draws (submit_transient_draw copies them out synchronously): no allocation once warm.
+// Interleaved particle vertex (single GPU stream; uploaded directly to transient vertex ring).
+struct ParticleVert {
+    Vector3 pos;
+    Color col;
+    Vector2 uv;
+};
+static_assert(sizeof(ParticleVert) == 36, "ParticleVert must be tightly packed");
+static_assert(offsetof(ParticleVert, pos) == 0);
+static_assert(offsetof(ParticleVert, col) == 12);
+static_assert(offsetof(ParticleVert, uv) == 28);
+
+struct ResolvedSpriteFrame {
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    float px = 0.5f, py = 0.5f;
+    float aspect_x = 1, aspect_y = 1;
+};
+
+struct PreparedGradient {
+    Color colors[8];
+    float color_times[8];
+    float inv_cspan[7];
+    float alphas[8];
+    float alpha_times[8];
+    float inv_aspan[7];
+    int nc = 1, na = 1;
+    bool fixed = false;
+    bool const_rgb = true;
+    bool const_a = true;
+
+    void init(const Gradient& g) {
+        fixed = (g.mode == 1);
+        nc = std::clamp<int>(g.color_count, 1, 8);
+        na = std::clamp<int>(g.alpha_count, 1, 8);
+        const_rgb = true;
+        for (int i = 0; i < nc; i++) {
+            colors[i] = g.colors[i];
+            color_times[i] = g.color_times[i];
+            if (i > 0 && (colors[i].r != colors[0].r || colors[i].g != colors[0].g || colors[i].b != colors[0].b))
+                const_rgb = false;
+        }
+        for (int i = 0; i + 1 < nc; i++) {
+            const float span = color_times[i + 1] - color_times[i];
+            inv_cspan[i] = span > 0.0f ? (1.0f / span) : 0.0f;
+        }
+        const_a = true;
+        for (int i = 0; i < na; i++) {
+            alphas[i] = g.alphas[i];
+            alpha_times[i] = g.alpha_times[i];
+            if (i > 0 && alphas[i] != alphas[0]) const_a = false;
+        }
+        for (int i = 0; i + 1 < na; i++) {
+            const float span = alpha_times[i + 1] - alpha_times[i];
+            inv_aspan[i] = span > 0.0f ? (1.0f / span) : 0.0f;
+        }
+    }
+
+    Color eval(float t) const {
+        Color c;
+        if (const_rgb || t <= color_times[0]) {
+            c.r = colors[0].r;
+            c.g = colors[0].g;
+            c.b = colors[0].b;
+        } else if (t >= color_times[nc - 1]) {
+            c.r = colors[nc - 1].r;
+            c.g = colors[nc - 1].g;
+            c.b = colors[nc - 1].b;
+        } else {
+            int i = 0;
+            while (i + 2 < nc && color_times[i + 1] < t) i++;
+            if (fixed) {
+                const Color& k = colors[i + 1];
+                c.r = k.r;
+                c.g = k.g;
+                c.b = k.b;
+            } else {
+                const float f = (t - color_times[i]) * inv_cspan[i];
+                c.r = colors[i].r + (colors[i + 1].r - colors[i].r) * f;
+                c.g = colors[i].g + (colors[i + 1].g - colors[i].g) * f;
+                c.b = colors[i].b + (colors[i + 1].b - colors[i].b) * f;
+            }
+        }
+        if (const_a || t <= alpha_times[0]) {
+            c.a = alphas[0];
+        } else if (t >= alpha_times[na - 1]) {
+            c.a = alphas[na - 1];
+        } else {
+            int i = 0;
+            while (i + 2 < na && alpha_times[i + 1] < t) i++;
+            if (fixed) {
+                c.a = alphas[i + 1];
+            } else {
+                const float f = (t - alpha_times[i]) * inv_aspan[i];
+                c.a = alphas[i] + (alphas[i + 1] - alphas[i]) * f;
+            }
+        }
+        return c;
+    }
+};
+
+constexpr size_t kMaxBatchQuads = 16383;  // 16-bit indices: 4 vertices per quad (65,532 <= 65,535)
+
+// Reused across draws: no allocation once warm.
 std::vector<uint16_t> g_indices;
-std::vector<uint32_t> g_order;
 std::vector<std::pair<float, uint32_t>> g_keys;  // (sort key, particle index): sorted in place, no temporary buffer
-std::vector<Vector3> g_pos;
-std::vector<Color> g_col;
-std::vector<Vector2> g_uv;
+std::vector<ParticleVert> g_verts;
+std::vector<ResolvedSpriteFrame> g_sheet_frames;
+
+// Shared static quad index buffer (0,1,2, 0,2,3, ...), allocated once in render::geometry pool.
+struct QuadIndexCache {
+    gfx::Device* dev = nullptr;
+    render::geometry::Span span;
+    size_t cap_quads = 0;
+};
+QuadIndexCache g_quad_ib;
+
+void ensure_cpu_quad_indices(size_t quads) {
+    if (g_indices.size() >= quads * 6) return;
+    const size_t have = g_indices.size() / 6;
+    g_indices.resize(quads * 6);
+    for (size_t q = have; q < quads; q++) {
+        const uint16_t b = uint16_t(q * 4);
+        uint16_t* ix = &g_indices[q * 6];
+        ix[0] = b; ix[1] = uint16_t(b + 1); ix[2] = uint16_t(b + 2);
+        ix[3] = b; ix[4] = uint16_t(b + 2); ix[5] = uint16_t(b + 3);
+    }
+}
+
+bool get_quad_index_buffer(size_t quads, gfx::Buffer*& out_buf, uint32_t& out_first_index) {
+    gfx::Device* dev = render::device();
+    if (!dev || quads == 0 || quads > kMaxBatchQuads) return false;
+    if (g_quad_ib.dev == dev && g_quad_ib.span.valid() && g_quad_ib.cap_quads >= quads) {
+        if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span.page)) {
+            out_buf = b;
+            out_first_index = g_quad_ib.span.offset / 2;
+            return true;
+        }
+    }
+    const size_t want_quads =
+        std::min<size_t>(kMaxBatchQuads, std::max<size_t>(1024, std::max(quads, g_quad_ib.cap_quads * 2)));
+    ensure_cpu_quad_indices(want_quads);
+    if (g_quad_ib.dev == nullptr || g_quad_ib.dev == dev) {
+        render::geometry::Span next_span;
+        if (render::geometry::alloc(gfx::BufferKind::Index, g_indices.data(), want_quads * 6 * sizeof(uint16_t),
+                                    next_span)) {
+            if (g_quad_ib.dev == dev && g_quad_ib.span.valid()) {
+                render::geometry::release(gfx::BufferKind::Index, g_quad_ib.span,
+                                          g_quad_ib.cap_quads * 6 * sizeof(uint16_t));
+            }
+            g_quad_ib.dev = dev;
+            g_quad_ib.span = next_span;
+            g_quad_ib.cap_quads = want_quads;
+            if (gfx::Buffer* b = render::geometry::buffer(gfx::BufferKind::Index, g_quad_ib.span.page)) {
+                out_buf = b;
+                out_first_index = g_quad_ib.span.offset / 2;
+                return true;
+            }
+        }
+    }
+    // Fallback to transient index ring if geometry pool cannot allocate or a test switched devices.
+    uint32_t ib_off = 0;
+    if (!render::upload_transient_bytes(gfx::BufferKind::Index, g_indices.data(), quads * 6 * sizeof(uint16_t), out_buf,
+                                        ib_off))
+        return false;
+    out_first_index = ib_off / 2;
+    return true;
+}
 
 Color unpack(uint32_t c) {
-    return {float(c & 255) / 255.0f, float((c >> 8) & 255) / 255.0f, float((c >> 16) & 255) / 255.0f,
-            float(c >> 24) / 255.0f};
+    constexpr float kInv255 = 1.0f / 255.0f;
+    return {float(c & 255) * kInv255, float((c >> 8) & 255) * kInv255, float((c >> 16) & 255) * kInv255,
+            float(c >> 24) * kInv255};
 }
 
 float speed_fraction(float speed, Vector2 range) {
@@ -86,19 +248,26 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
     const uint32_t s = p.seed;
     float fr = 0;
     switch (ts.time_mode) {
-        case 1: fr = ts.frame_over_time.eval(speed_fraction(speed, ts.speed_range), rand01(s, kSaltFrameCurve)); break;
+        case 1:
+            fr = ts.frame_over_time.eval(speed_fraction(speed, ts.speed_range),
+                                         ts.frame_over_time.needs_random() ? rand01(s, kSaltFrameCurve) : 0.0f);
+            break;
         case 2: fr = std::fmod((p.start_lifetime - p.lifetime) * ts.fps / float(frames), 1.0f); break;
         default: {
             float tt = t * std::max(ts.cycles, 0.0f);
             tt -= std::floor(tt);
             if (t >= 1 && ts.cycles > 0) tt = 1;
-            fr = ts.frame_over_time.eval(tt, rand01(s, kSaltFrameCurve));
+            fr = ts.frame_over_time.eval(tt, ts.frame_over_time.needs_random() ? rand01(s, kSaltFrameCurve) : 0.0f);
             break;
         }
     }
     int32_t frame = int32_t(std::floor(fr * float(frames)));
     // Start frame is serialized as a fraction of the sheet, as frame over time is.
-    frame += int32_t(std::floor(ts.start_frame.eval(0, rand01(s, kSaltStartFrame)) * float(frames)));
+    if (!(ts.start_frame.mode == kConstant && ts.start_frame.scalar == 0.0f)) {
+        frame += int32_t(
+            std::floor(ts.start_frame.eval(0, ts.start_frame.needs_random() ? rand01(s, kSaltStartFrame) : 0.0f) *
+                       float(frames)));
+    }
     return ((frame % frames) + frames) % frames;
 }
 
@@ -235,39 +404,69 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         max_ay = any_missing ? 1.0f : (ay_hi > 0.0f ? ay_hi : 1.0f);
     }
 
+    const float sx_scale = scx * max_ax;
+    const float sy_scale = scy * max_ay;
+    const bool uniform_size = !stretched && !c.main.size3d && (!size_mod.enabled || !size_mod.separate_axes) &&
+                              (!size_speed.enabled || !size_speed.separate_axes);
+    const float diag_factor =
+        uniform_size ? std::sqrt((sx_scale * reach_x) * (sx_scale * reach_x) +
+                                 (sy_scale * reach_y) * (sy_scale * reach_y)) *
+                           1.001f
+                     : 0.0f;
+    const bool need_t = size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()));
+    const bool need_speed = size_speed.enabled || stretched;
+    const bool smx_rand = size_mod.enabled && size_mod.x.needs_random();
+    const bool smy_rand = size_mod.enabled && size_mod.separate_axes && size_mod.y.needs_random();
+    const bool ssx_rand = size_speed.enabled && size_speed.x.needs_random();
+    const bool ssy_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
+    const float abs_len_scale = std::fabs(r->length_scale);
+    const float abs_vel_scale = std::fabs(r->velocity_scale);
+
     Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
     bool any = false;
     for (const Particle& p : ps->particles) {
-        const float t = p.start_lifetime > 0.0f ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+        const float t = (need_t && p.start_lifetime > 0.0f)
+                            ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f)
+                            : 0.0f;
         float sx = p.start_size.x;
-        float sy = c.main.size3d ? p.start_size.y : p.start_size.x;
         float speed = 0.0f;
-        if (size_speed.enabled || stretched)
-            speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
-        if (size_mod.enabled) {
-            const float mx = size_mod.x.eval(t, rand01(p.seed, kSaltSizeX));
-            sx *= mx;
-            sy *= size_mod.separate_axes ? size_mod.y.eval(t, rand01(p.seed, kSaltSizeY)) : mx;
-        }
-        if (size_speed.enabled) {
-            const float fr = speed_fraction(speed, size_speed.range);
-            const float mx = size_speed.x.eval(fr, rand01(p.seed, kSaltSizeSpeedX));
-            sx *= mx;
-            sy *= size_speed.separate_axes ? size_speed.y.eval(fr, rand01(p.seed, kSaltSizeSpeedY)) : mx;
-        }
-        sx = std::fabs(sx) * scx * max_ax;
-        sy = std::fabs(sy) * scy * max_ay;
-        float hx, hy;
-        if (stretched) {
-            // Stretched billboard is centred on wp with half-axes (len/2, sy/2).
-            hx = 0.5f * (sx * std::fabs(r->length_scale) + speed * std::fabs(r->velocity_scale));
-            hy = 0.5f * sy;
+        if (need_speed) speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
+        float rad;
+        if (uniform_size) {
+            if (size_mod.enabled) sx *= size_mod.x.eval(t, smx_rand ? rand01(p.seed, kSaltSizeX) : 0.0f);
+            if (size_speed.enabled) {
+                const float fr = speed_fraction(speed, size_speed.range);
+                sx *= size_speed.x.eval(fr, ssx_rand ? rand01(p.seed, kSaltSizeSpeedX) : 0.0f);
+            }
+            rad = std::fabs(sx) * diag_factor;
         } else {
-            hx = sx * reach_x;
-            hy = sy * reach_y;
+            float sy = c.main.size3d ? p.start_size.y : p.start_size.x;
+            if (size_mod.enabled) {
+                const float mx = size_mod.x.eval(t, smx_rand ? rand01(p.seed, kSaltSizeX) : 0.0f);
+                sx *= mx;
+                sy *= size_mod.separate_axes ? size_mod.y.eval(t, smy_rand ? rand01(p.seed, kSaltSizeY) : 0.0f) : mx;
+            }
+            if (size_speed.enabled) {
+                const float fr = speed_fraction(speed, size_speed.range);
+                const float mx = size_speed.x.eval(fr, ssx_rand ? rand01(p.seed, kSaltSizeSpeedX) : 0.0f);
+                sx *= mx;
+                sy *= size_speed.separate_axes ? size_speed.y.eval(fr, ssy_rand ? rand01(p.seed, kSaltSizeSpeedY) : 0.0f)
+                                               : mx;
+            }
+            sx = std::fabs(sx) * sx_scale;
+            sy = std::fabs(sy) * sy_scale;
+            float hx, hy;
+            if (stretched) {
+                // Stretched billboard is centred on wp with half-axes (len/2, sy/2).
+                hx = 0.5f * (sx * abs_len_scale + speed * abs_vel_scale);
+                hy = 0.5f * sy;
+            } else {
+                hx = sx * reach_x;
+                hy = sy * reach_y;
+            }
+            // Conservative Euclidean radius covering any rotation and camera orientation.
+            rad = std::sqrt(hx * hx + hy * hy) * 1.001f;
         }
-        // Conservative Euclidean radius covering any rotation and camera orientation.
-        const float rad = std::sqrt(hx * hx + hy * hy) * 1.001f;
         const Vector3 wp = f.to_world(p.position);
         lo = {std::min(lo.x, wp.x - rad), std::min(lo.y, wp.y - rad), std::min(lo.z, wp.z - rad)};
         hi = {std::max(hi.x, wp.x + rad), std::max(hi.y, wp.y + rad), std::max(hi.z, wp.z + rad)};
@@ -300,16 +499,14 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
 
 namespace {
 
-// One quad per particle (4 vertices: corners, colours, UVs) in world space into g_pos, g_col and g_uv, facing `cam`.
+// Appends one quad per particle (4 interleaved vertices) in world space to g_verts, facing `cam`.
 // Returns the first sprite of a Sprites-mode texture sheet (its texture draws), or null.
-const render::Sprite* build_quads(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
-                                  const CameraBasis& cam) {
+const render::Sprite* append_quads(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
+                                   const CameraBasis& cam, size_t max_count) {
     const SystemConfig& c = ps->cfg();
-    const size_t n = std::min<size_t>(ps->particles.size(), 16383);  // 16-bit indices: 4 vertices each
-    // Draw order (sort mode).
-    g_order.resize(n);
-    for (size_t i = 0; i < n; i++) g_order[i] = uint32_t(i);
-    if (r->sort_mode != 0 && n > 1) {
+    const size_t n = std::min<size_t>(ps->particles.size(), max_count);
+    const bool sorted = (r->sort_mode != 0 && n > 1);
+    if (sorted) {
         g_keys.resize(n);
         for (size_t i = 0; i < n; i++) {
             const Particle& p = ps->particles[i];
@@ -324,106 +521,185 @@ const render::Sprite* build_quads(const ParticleSystemRenderer* r, const Particl
         }
         // The index breaks ties, so std::sort is stable here without std::stable_sort's buffer.
         std::sort(g_keys.begin(), g_keys.end());
-        for (size_t i = 0; i < n; i++) g_order[i] = g_keys[i].second;
     }
 
     // Texture sheet.
     const TextureSheetModule& ts = c.texture_sheet.get();
     const bool sheet = ts.enabled && (ts.mode == 1 ? !ts.sprite_ids.empty() : (ts.tiles_x > 1 || ts.tiles_y > 1));
     const int32_t tiles_x = std::max(1, ts.tiles_x), tiles_y = std::max(1, ts.tiles_y);
+    const float inv_tiles_x = 1.0f / float(tiles_x), inv_tiles_y = 1.0f / float(tiles_y);
     const int32_t frames = !sheet ? 1
                            : ts.mode == 1 ? int32_t(ts.sprite_ids.size())
                            : ts.animation_type == 1 ? tiles_x
                                                     : tiles_x * tiles_y;
-    const render::Sprite* first_sprite = ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()
-                                             ? live_sprite(ts.sprite_ids[0])
-                                             : nullptr;
-
-    // Size limits from the camera: min/max particle size are fractions of the viewport's height.
-    auto viewport_height_at = [&](Vector3 wp) {
-        if (cam.ortho) return 2 * cam.ortho_size;
-        return 2 * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov;
-    };
+    const render::Sprite* first_sprite = nullptr;
+    if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
+        g_sheet_frames.resize(ts.sprite_ids.size());
+        for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
+            ResolvedSpriteFrame rf;
+            if (const render::Sprite* sp = live_sprite(ts.sprite_ids[i])) {
+                if (i == 0) first_sprite = sp;
+                const Vector4 uv = sp->outer_uvs();
+                rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
+                const float w = sp->rect.width, h = sp->rect.height;
+                if (w > 0 && h > 0) {
+                    if (w >= h) rf.aspect_y = h / w;
+                    else rf.aspect_x = w / h;
+                }
+                rf.px = sp->pivot_norm.x;
+                rf.py = sp->pivot_norm.y;
+            }
+            g_sheet_frames[i] = rf;
+        }
+    }
 
     const ColorModule& col_mod = c.color.get();
     const ColorBySpeedModule& col_speed = c.color_by_speed.get();
     const SizeModule& size_mod = c.size.get();
     const SizeBySpeedModule& size_speed = c.size_by_speed.get();
-    const Vector3 size_scale = f.scale;
+    const float abs_scx = std::fabs(f.scale.x), abs_scy = std::fabs(f.scale.y);
 
-    g_pos.clear();
-    g_col.clear();
-    g_uv.clear();
+    const bool col_mod_const = col_mod.enabled && col_mod.gradient.mode == kColor;
+    const bool col_mod_grad = col_mod.enabled && col_mod.gradient.mode == kGradient;
+    const bool col_mod_rand = col_mod.enabled && col_mod.gradient.needs_random();
+    const Color col_mod_const_val = col_mod_const ? col_mod.gradient.max_color : Color{1, 1, 1, 1};
+    PreparedGradient col_mod_pg;
+    if (col_mod_grad) col_mod_pg.init(col_mod.gradient.max_gradient());
+
+    const bool col_speed_rand = col_speed.enabled && col_speed.gradient.needs_random();
+    const bool size_mod_x_rand = size_mod.enabled && size_mod.x.needs_random();
+    const bool size_mod_y_rand = size_mod.enabled && size_mod.separate_axes && size_mod.y.needs_random();
+    const bool size_speed_x_rand = size_speed.enabled && size_speed.x.needs_random();
+    const bool size_speed_y_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
+
+    const bool need_wvel = (r->render_mode == 1);
+    const bool need_speed = col_speed.enabled || size_speed.enabled || (sheet && frames > 1 && ts.time_mode == 1);
+    const bool need_t =
+        (col_mod.enabled && (col_mod.gradient.mode == kGradient || col_mod.gradient.mode == kTwoGradients)) ||
+        (size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()))) ||
+        (sheet && frames > 1 && ts.time_mode != 1 && ts.time_mode != 2);
+
+    const bool has_minmax = (r->max_particle_size > 0.0f || r->min_particle_size > 0.0f);
+    const float ortho_vh = cam.ortho ? 2.0f * cam.ortho_size : 0.0f;
+    const float ortho_hi = r->max_particle_size * ortho_vh;
+    const float ortho_lo = r->min_particle_size * ortho_vh;
+
+    const bool flip_x_on = r->flip.x > 0.0f;
+    const bool flip_y_on = r->flip.y > 0.0f;
+    const bool sheet_flip_u = sheet && ts.flip_u > 0.0f;
+    const bool sheet_flip_v = sheet && ts.flip_v > 0.0f;
+    const bool stretched = (r->render_mode == 1);
+    const bool per_particle_facing = (!stretched && r->render_mode == 0 && r->render_alignment == 3 && !cam.ortho);
+
+    // Hoist billboard basis when invariant across particles in the system.
+    Vector3 base_right = cam.right, base_up = cam.up;
+    if (!stretched && !per_particle_facing) {
+        switch (r->render_mode) {
+            case 2:
+                base_right = {1, 0, 0};
+                base_up = {0, 0, 1};
+                break;
+            case 3: {
+                Vector3 fwd = cam.forward;
+                fwd.y = 0;
+                const float fl = length(fwd);
+                fwd = fl > 1e-6f ? fwd * (1.0f / fl) : Vector3{0, 0, 1};
+                base_up = {0, 1, 0};
+                base_right = cross(base_up, fwd);
+                break;
+            }
+            default:
+                if (r->render_alignment == 1) {  // World
+                    base_right = {1, 0, 0};
+                    base_up = {0, 1, 0};
+                } else if (r->render_alignment == 2) {  // Local
+                    base_right = f.emitter_rot * Vector3{1, 0, 0};
+                    base_up = f.emitter_rot * Vector3{0, 1, 0};
+                }
+                break;
+        }
+    }
+
+    const size_t base_verts = g_verts.size();
+    g_verts.resize(base_verts + n * 4);
+    ParticleVert* dst = g_verts.data() + base_verts;
+
+    const Particle* const particles = ps->particles.data();
     for (size_t k = 0; k < n; k++) {
-        const Particle& p = ps->particles[g_order[k]];
-        const float t = std::clamp(1 - p.lifetime / p.start_lifetime, 0.0f, 1.0f);
+        const Particle& p = particles[sorted ? g_keys[k].second : uint32_t(k)];
+        const float t = need_t ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
         const uint32_t s = p.seed;
-        const Vector3 wvel = f.vector_to_world(p.velocity + p.animated_velocity);
-        const float speed = length(wvel);
+        Vector3 wvel{0, 0, 0};
+        float speed = 0.0f;
+        if (need_wvel || need_speed) {
+            wvel = f.vector_to_world(p.velocity + p.animated_velocity);
+            if (need_speed) speed = length(wvel);
+        }
 
         // Colour.
         Color color = unpack(p.start_color);
         if (col_mod.enabled) {
-            const Color m = col_mod.gradient.eval(t, rand01(s, kSaltColorLife));
+            Color m;
+            if (col_mod_const) m = col_mod_const_val;
+            else if (col_mod_grad) m = col_mod_pg.eval(t);
+            else m = col_mod.gradient.eval(t, col_mod_rand ? rand01(s, kSaltColorLife) : 0.0f);
             color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
         }
         if (col_speed.enabled) {
-            const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range), rand01(s, kSaltColorSpeed));
+            const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
+                                                    col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
             color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
         }
 
         // Size.
         float sx = p.start_size.x, sy = c.main.size3d ? p.start_size.y : p.start_size.x;
         if (size_mod.enabled) {
-            const float mx = size_mod.x.eval(t, rand01(s, kSaltSizeX));
+            const float mx = size_mod.x.eval(t, size_mod_x_rand ? rand01(s, kSaltSizeX) : 0.0f);
             sx *= mx;
-            sy *= size_mod.separate_axes ? size_mod.y.eval(t, rand01(s, kSaltSizeY)) : mx;
+            sy *= size_mod.separate_axes ? size_mod.y.eval(t, size_mod_y_rand ? rand01(s, kSaltSizeY) : 0.0f) : mx;
         }
         if (size_speed.enabled) {
             const float fr = speed_fraction(speed, size_speed.range);
-            const float mx = size_speed.x.eval(fr, rand01(s, kSaltSizeSpeedX));
+            const float mx = size_speed.x.eval(fr, size_speed_x_rand ? rand01(s, kSaltSizeSpeedX) : 0.0f);
             sx *= mx;
-            sy *= size_speed.separate_axes ? size_speed.y.eval(fr, rand01(s, kSaltSizeSpeedY)) : mx;
+            sy *= size_speed.separate_axes ? size_speed.y.eval(fr, size_speed_y_rand ? rand01(s, kSaltSizeSpeedY) : 0.0f)
+                                           : mx;
         }
         // The emitter's scale (Hierarchy or Local scaling) stretches the quad on each axis, 3D start size or not: a
         // system on a transform scaled (3.8, 1.7) draws its round sprite as a flat ellipse.
-        sx *= std::fabs(size_scale.x);
-        sy *= std::fabs(size_scale.y);
-        if (!(sx > 0) && !(sy > 0)) continue;
+        sx *= abs_scx;
+        sy *= abs_scy;
+        if (!(sx > 0.0f) && !(sy > 0.0f)) continue;
         const Vector3 wp = f.to_world(p.position);
-        if (r->max_particle_size > 0 || r->min_particle_size > 0) {
-            const float vh = viewport_height_at(wp);
-            if (vh > 0) {
-                const float hi = r->max_particle_size * vh, lo = r->min_particle_size * vh;
+        if (has_minmax) {
+            const float vh = cam.ortho ? ortho_vh : (2.0f * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov);
+            if (vh > 0.0f) {
+                const float hi = cam.ortho ? ortho_hi : (r->max_particle_size * vh);
+                const float lo = cam.ortho ? ortho_lo : (r->min_particle_size * vh);
                 const float m = std::max(sx, sy);
-                if (r->max_particle_size > 0 && m > hi && m > 0) {
-                    sx *= hi / m;
-                    sy *= hi / m;
-                } else if (m < lo && m > 0) {
-                    sx *= lo / m;
-                    sy *= lo / m;
+                if (r->max_particle_size > 0.0f && m > hi && m > 0.0f) {
+                    const float inv = hi / m;
+                    sx *= inv;
+                    sy *= inv;
+                } else if (m < lo && m > 0.0f) {
+                    const float inv = lo / m;
+                    sx *= inv;
+                    sy *= inv;
                 }
             }
         }
 
         // UVs: the frame's rectangle.
-        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         float px = 0.5f, py = 0.5f;  // the quad's pivot (sprites)
-        float aspect_x = 1, aspect_y = 1;
         if (sheet) {
-            const int32_t frame = sheet_frame(ts, p, t, speed, frames);
+            const int32_t frame = frames > 1 ? sheet_frame(ts, p, t, speed, frames) : 0;
             if (ts.mode == 1) {
-                if (const render::Sprite* sp = live_sprite(ts.sprite_ids[size_t(frame)])) {
-                    const Vector4 uv = sp->outer_uvs();
-                    u0 = uv.x, v0 = uv.y, u1 = uv.z, v1 = uv.w;
-                    const float w = sp->rect.width, h = sp->rect.height;
-                    if (w > 0 && h > 0) {
-                        if (w >= h) aspect_y = h / w;
-                        else aspect_x = w / h;
-                    }
-                    px = sp->pivot_norm.x;
-                    py = sp->pivot_norm.y;
-                }
+                const ResolvedSpriteFrame& rf = g_sheet_frames[size_t(frame)];
+                u0 = rf.u0; v0 = rf.v0; u1 = rf.u1; v1 = rf.v1;
+                px = rf.px; py = rf.py;
+                sx *= rf.aspect_x;
+                sy *= rf.aspect_y;
             } else {
                 int32_t col, row;
                 if (ts.animation_type == 1) {
@@ -434,88 +710,171 @@ const render::Sprite* build_quads(const ParticleSystemRenderer* r, const Particl
                     col = frame % tiles_x;
                     row = frame / tiles_x;
                 }
-                u0 = float(col) / float(tiles_x);
-                u1 = float(col + 1) / float(tiles_x);
-                v1 = 1 - float(row) / float(tiles_y);
-                v0 = 1 - float(row + 1) / float(tiles_y);
+                u0 = float(col) * inv_tiles_x;
+                u1 = float(col + 1) * inv_tiles_x;
+                v1 = 1.0f - float(row) * inv_tiles_y;
+                v0 = 1.0f - float(row + 1) * inv_tiles_y;
             }
-            if (ts.flip_u > 0 && rand01(s, kSaltFlipX) < ts.flip_u) std::swap(u0, u1);
-            if (ts.flip_v > 0 && rand01(s, kSaltFlipY) < ts.flip_v) std::swap(v0, v1);
-        } else if (first_sprite) {
-            const Vector4 uv = first_sprite->outer_uvs();
-            u0 = uv.x, v0 = uv.y, u1 = uv.z, v1 = uv.w;
+            if (sheet_flip_u && rand01(s, kSaltFlipX) < ts.flip_u) std::swap(u0, u1);
+            if (sheet_flip_v && rand01(s, kSaltFlipY) < ts.flip_v) std::swap(v0, v1);
         }
-        if (r->flip.x > 0 && rand01(s, kSaltFlipX + 50) < r->flip.x) std::swap(u0, u1);
-        if (r->flip.y > 0 && rand01(s, kSaltFlipY + 50) < r->flip.y) std::swap(v0, v1);
-        sx *= aspect_x;
-        sy *= aspect_y;
+        if (flip_x_on && rand01(s, kSaltFlipX + 50) < r->flip.x) std::swap(u0, u1);
+        if (flip_y_on && rand01(s, kSaltFlipY + 50) < r->flip.y) std::swap(v0, v1);
 
         // The quad's axes.
         Vector3 ax, ay;
         Vector3 center = wp;
-        if (r->render_mode == 1) {  // Stretched billboard: along the velocity on screen
-            Vector3 v = wvel * r->velocity_scale;
+        if (stretched) {  // Stretched billboard: along the velocity on screen
+            const Vector3 v = wvel * r->velocity_scale;
             Vector3 dir = wvel - cam.forward * dot(wvel, cam.forward);
             float dl = length(dir);
             if (dl < 1e-6f) {
                 dir = cam.up;
-                dl = 1;
+                dl = 1.0f;
             }
             dir = dir * (1.0f / dl);
             const float len = sx * r->length_scale + length(v);
-            Vector3 side = cross(cam.forward, dir);
+            const Vector3 side = cross(cam.forward, dir);
             ax = dir * (len * 0.5f);  // u along the velocity, centred on the particle
             ay = side * (sy * 0.5f);
         } else {
-            Vector3 right = cam.right, up = cam.up;
-            switch (r->render_mode) {
-                case 2: right = {1, 0, 0}; up = {0, 0, 1}; break;  // Horizontal billboard: lies in XZ
-                case 3: {                                            // Vertical billboard: upright, faces the camera
-                    Vector3 fwd = cam.forward;
-                    fwd.y = 0;
-                    const float fl = length(fwd);
-                    fwd = fl > 1e-6f ? fwd * (1.0f / fl) : Vector3{0, 0, 1};
-                    up = {0, 1, 0};
-                    right = cross(up, fwd);
-                    break;
-                }
-                default:
-                    if (r->render_alignment == 1) {  // World
-                        right = {1, 0, 0};
-                        up = {0, 1, 0};
-                    } else if (r->render_alignment == 2) {  // Local
-                        right = f.emitter_rot * Vector3{1, 0, 0};
-                        up = f.emitter_rot * Vector3{0, 1, 0};
-                    } else if (r->render_alignment == 3 && !cam.ortho) {  // Facing the camera's position
-                        const Vector3 to = normalized(wp - cam.pos);
-                        right = normalized(cross(cam.up, to));
-                        up = cross(to, right);
-                    }
-                    break;
+            Vector3 right = base_right, up = base_up;
+            if (per_particle_facing) {
+                const Vector3 to = normalized(wp - cam.pos);
+                right = normalized(cross(cam.up, to));
+                up = cross(to, right);
             }
             // Rotation: positive turns clockwise as seen by the camera.
-            const float a = -p.rotation;
-            const float ca = std::cos(a), sa = std::sin(a);
-            const Vector3 rr = right * ca + up * sa;
-            const Vector3 uu = up * ca - right * sa;
+            Vector3 rr, uu;
+            if (p.rotation == 0.0f) {
+                rr = right;
+                uu = up;
+            } else {
+                const float a = -p.rotation;
+                const float ca = std::cos(a), sa = std::sin(a);
+                rr = right * ca + up * sa;
+                uu = up * ca - right * sa;
+            }
             ax = rr * (sx * 0.5f);
             ay = uu * (sy * 0.5f);
             // Sprite pivot, then the renderer's pivot (in particle sizes).
-            center = wp - rr * (sx * (px - 0.5f)) - uu * (sy * (py - 0.5f));
-            center = center + rr * (sx * r->pivot.x) + uu * (sy * r->pivot.y);
+            const float ox = r->pivot.x - (px - 0.5f);
+            const float oy = r->pivot.y - (py - 0.5f);
+            if (ox != 0.0f) center = center + rr * (sx * ox);
+            if (oy != 0.0f) center = center + uu * (sy * oy);
         }
-        const Vector3 corners[4] = {center - ax - ay, center - ax + ay, center + ax + ay, center + ax - ay};
-        const Vector2 uvs[4] = {{u0, v0}, {u0, v1}, {u1, v1}, {u1, v0}};
-        for (int i = 0; i < 4; i++) {
-            g_pos.push_back(corners[i]);
-            g_col.push_back(color);
-            g_uv.push_back(uvs[i]);
-        }
+        const Vector3 c_m_ax = center - ax;
+        const Vector3 c_p_ax = center + ax;
+        dst[0] = {c_m_ax - ay, color, {u0, v0}};
+        dst[1] = {c_m_ax + ay, color, {u0, v1}};
+        dst[2] = {c_p_ax + ay, color, {u1, v1}};
+        dst[3] = {c_p_ax - ay, color, {u1, v0}};
+        dst += 4;
     }
+    g_verts.resize(size_t(dst - g_verts.data()));
     return first_sprite;
 }
 
+void submit_particle_verts(render::Material* mat, render::Texture* override_tex, const render::PropertySheet* pb,
+                           size_t quads) {
+    if (quads == 0 || !mat) return;
+    gfx::Buffer* vb = nullptr;
+    uint32_t vb_off = 0;
+    gfx::Buffer* ib = nullptr;
+    uint32_t first_index = 0;
+    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, g_verts.data(), quads * 4 * sizeof(ParticleVert), vb,
+                                        vb_off) ||
+        !get_quad_index_buffer(quads, ib, first_index))
+        return;
+
+    const bool has_pb = pb && !pb->all().empty();
+    const bool need_rc = !mat->props.find(prop_renderer_color());
+    const bool need_fl = !mat->props.find(prop_flip());
+
+    static render::PropertySheet plain_no_tex;
+    static bool plain_no_tex_ready = false;
+    static render::PropertySheet plain_with_tex;
+    static bool plain_with_tex_ready = false;
+    static render::PropertySheet overrides;
+
+    const render::PropertySheet* override_ptr = nullptr;
+    bool clear_tex_slot = false;
+    if (!has_pb && need_rc && need_fl) {
+        if (!override_tex) {
+            if (!plain_no_tex_ready) {
+                plain_no_tex_ready = true;
+                const float one[4] = {1, 1, 1, 1};
+                plain_no_tex.set_vector(prop_renderer_color(), one);
+                plain_no_tex.set_vector(prop_flip(), one);
+            }
+            override_ptr = &plain_no_tex;
+        } else {
+            if (!plain_with_tex_ready) {
+                plain_with_tex_ready = true;
+                const float one[4] = {1, 1, 1, 1};
+                plain_with_tex.set_texture(prop_main_tex(), nullptr);
+                plain_with_tex.set_vector(prop_renderer_color(), one);
+                plain_with_tex.set_vector(prop_flip(), one);
+            }
+            plain_with_tex.set_texture(prop_main_tex(), override_tex);
+            override_ptr = &plain_with_tex;
+            clear_tex_slot = true;
+        }
+    } else {
+        if (has_pb) overrides = *pb;
+        else overrides.clear();
+        if (!overrides.find(prop_main_tex()) && override_tex) overrides.set_texture(prop_main_tex(), override_tex);
+        const float one[4] = {1, 1, 1, 1};
+        if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
+        if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
+        override_ptr = &overrides;
+    }
+
+    static const gfx::VertexAttrib kParticleAttribs[3] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 12},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 28},
+    };
+    gfx::DrawCall call;
+    call.streams[0] = {vb, sizeof(ParticleVert), vb_off};
+    call.stream_count = 1;
+    call.attribs = kParticleAttribs;
+    call.attrib_count = 3;
+    call.index_buffer = ib;
+    call.index32 = false;
+    call.first_index = first_index;
+    call.index_count = uint32_t(quads * 6);
+    call.topology = gfx::Topology::Triangles;
+    render::submit_draw_call(mat, override_ptr, nullptr, render::Matrix4::identity(), true, call);
+
+    if (clear_tex_slot) plain_with_tex.set_texture(prop_main_tex(), nullptr);
+}
+
 }  // namespace
+
+ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r) {
+    ParticleBatchKey k;
+    if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 4 || r->render_mode == 5)
+        return k;
+    if (r->mask_interaction == 1 || r->mask_interaction == 2) return k;
+    if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return k;
+    if (!player::active_in_hierarchy(r->game_object)) return k;
+    if (const render::PropertySheet* pb = r->property_block_if_any(); pb && !pb->all().empty()) return k;
+    const ParticleSystem* ps = system_of(r);
+    if (!ps || ps->particles.empty()) return k;
+    render::Material* mat = r->active_material(0);
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
+    const TextureSheetModule& ts = ps->cfg().texture_sheet.get();
+    render::Texture* override_tex = nullptr;
+    if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
+        if (const render::Sprite* sp = live_sprite(ts.sprite_ids[0]); sp && sp->texture && !sp->texture->is_destroyed())
+            override_tex = sp->texture;
+    }
+    k.mat = mat;
+    k.override_tex = override_tex;
+    k.ok = true;
+    return k;
+}
 
 void draw_renderer(const ParticleSystemRenderer* r) {
     if (!renderer_visible(r)) return;
@@ -530,60 +889,44 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     Frame f;
     if (!make_frame(ps, f)) return;
     const CameraBasis cam = camera_basis(render::current_camera());
-    const render::Sprite* first_sprite = build_quads(r, ps, f, cam);
-
-    const size_t quads = g_pos.size() / 4;
+    g_verts.clear();
+    const render::Sprite* first_sprite = append_quads(r, ps, f, cam, kMaxBatchQuads);
+    const size_t quads = g_verts.size() / 4;
     if (quads == 0) return;
-    if (g_indices.size() < quads * 6) {
-        const size_t have = g_indices.size() / 6;
-        g_indices.resize(quads * 6);
-        for (size_t q = have; q < quads; q++) {
-            const uint16_t b = uint16_t(q * 4);
-            uint16_t* ix = &g_indices[q * 6];
-            ix[0] = b; ix[1] = uint16_t(b + 1); ix[2] = uint16_t(b + 2);
-            ix[3] = b; ix[4] = uint16_t(b + 2); ix[5] = uint16_t(b + 3);
-        }
+    render::Texture* override_tex =
+        (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
+                                                                                         : nullptr;
+    submit_particle_verts(mat, override_tex, r->property_block_if_any(), quads);
+}
+
+void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count) {
+    if (!list || count == 0) return;
+    if (count == 1) {
+        draw_renderer(list[0]);
+        return;
     }
-    const size_t nv = g_pos.size();
-
-    static render::PropertySheet overrides;
-    if (const render::PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
-    else overrides.clear();
-    // Sprites mode draws its sprites' texture.
-    if (!overrides.find(prop_main_tex()) && first_sprite && first_sprite->texture &&
-        !first_sprite->texture->is_destroyed())
-        overrides.set_texture(prop_main_tex(), first_sprite->texture);
-    const float one[4] = {1, 1, 1, 1};
-    if (!overrides.find(prop_renderer_color()) && !mat->props.find(prop_renderer_color()))
-        overrides.set_vector(prop_renderer_color(), one);
-    if (!overrides.find(prop_flip()) && !mat->props.find(prop_flip())) overrides.set_vector(prop_flip(), one);
-
-    render::TransientStream streams[3];
-    streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
-    streams[0].data = g_pos.data();
-    streams[0].stride = sizeof(Vector3);
-    streams[0].vertex_count = uint32_t(nv);
-    streams[1].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 1, 0};
-    streams[1].data = g_col.data();
-    streams[1].stride = sizeof(Color);
-    streams[1].vertex_count = uint32_t(nv);
-    streams[2].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 2, 0};
-    streams[2].data = g_uv.data();
-    streams[2].stride = sizeof(Vector2);
-    streams[2].vertex_count = uint32_t(nv);
-
-    render::TransientDraw draw;
-    draw.material = mat;
-    draw.override_props = &overrides;
-    draw.world = render::Matrix4::identity();  // vertices are in world space, as Unity's particle meshes are
-    draw.streams = streams;
-    draw.stream_count = 3;
-    draw.indices = g_indices.data();
-    draw.index_count = uint32_t(quads * 6);
-    draw.index32 = false;
-    draw.topology = gfx::Topology::Triangles;
-    draw.camera_pass_only = true;
-    render::submit_transient_draw(draw);
+    const ParticleBatchKey k0 = particle_batch_key(list[0]);
+    if (!k0.ok) {
+        for (size_t i = 0; i < count; i++) draw_renderer(list[i]);
+        return;
+    }
+    const CameraBasis cam = camera_basis(render::current_camera());
+    g_verts.clear();
+    for (size_t i = 0; i < count; i++) {
+        const ParticleSystemRenderer* r = list[i];
+        ParticleSystem* ps = system_of(r);
+        if (!ps || ps->particles.empty()) continue;
+        Frame f;
+        if (!make_frame(ps, f)) continue;
+        const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
+        if (g_verts.size() / 4 + n > kMaxBatchQuads && !g_verts.empty()) {
+            submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts.size() / 4);
+            g_verts.clear();
+        }
+        append_quads(r, ps, f, cam, n);
+    }
+    const size_t quads = g_verts.size() / 4;
+    if (quads > 0) submit_particle_verts(k0.mat, k0.override_tex, nullptr, quads);
 }
 
 bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out) {
@@ -598,24 +941,32 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
     if (!t) return true;
     Frame f;
     if (!make_frame(ps, f)) return true;
-    build_quads(r, ps, f, camera_basis(camera));
-    const size_t nv = g_pos.size();
+    g_verts.clear();
+    append_quads(r, ps, f, camera_basis(camera), kMaxBatchQuads);
+    const size_t nv = g_verts.size();
     if (nv == 0) return true;
+    static std::vector<Vector3> pos;
+    static std::vector<Vector2> uv;
+    static std::vector<uint8_t> colors;
+    pos.resize(nv);
+    uv.resize(nv);
+    colors.resize(nv * 4);
     // The vertices are built in world space; take out what the options leave out of the transform.
     const bool with_position = (options & 2) != 0, with_rotation_scale = (options & 1) != 0;
-    if (!with_position || !with_rotation_scale) {
-        const Vector3 origin = t->position();
-        const render::Matrix4 to_local = render::transform_local_to_world(t).inverse();
-        for (Vector3& v : g_pos) {
+    const Vector3 origin = (!with_position || !with_rotation_scale) ? t->position() : Vector3{0, 0, 0};
+    const render::Matrix4 to_local =
+        (!with_position || !with_rotation_scale) ? render::transform_local_to_world(t).inverse()
+                                                 : render::Matrix4::identity();
+    for (size_t i = 0; i < nv; i++) {
+        Vector3 v = g_verts[i].pos;
+        if (!with_position || !with_rotation_scale) {
             if (with_rotation_scale) v = v - origin;        // rotated and scaled, about the origin
             else if (with_position) v = to_local.vector(v);  // world position without rotation/scale
             else v = to_local.point(v);                      // local space
         }
-    }
-    static std::vector<uint8_t> colors;
-    colors.resize(nv * 4);
-    for (size_t i = 0; i < nv; i++) {
-        const Color& c = g_col[i];
+        pos[i] = v;
+        uv[i] = g_verts[i].uv;
+        const Color& c = g_verts[i].col;
         const float ch[4] = {c.r, c.g, c.b, c.a};
         for (int k = 0; k < 4; k++) colors[i * 4 + k] = uint8_t(std::lround(std::clamp(ch[k], 0.0f, 1.0f) * 255.0f));
     }
@@ -627,9 +978,9 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
         ix[0] = b; ix[1] = b + 1; ix[2] = b + 2;
         ix[3] = b; ix[4] = b + 2; ix[5] = b + 3;
     }
-    out->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(g_pos.data()), int(nv), true);
+    out->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), int(nv), true);
     out->set_channel(3, gfx::AttribFormat::UNorm8, 4, colors.data(), int(nv));
-    out->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(g_uv.data()), int(nv));
+    out->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv.data()), int(nv));
     out->set_indices(-1, 0, indices.data(), int(indices.size()), true, 0);
     return true;
 }
