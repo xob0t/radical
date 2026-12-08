@@ -1405,6 +1405,57 @@ int main() {
             bulk_solid_go->transform()->set_position({200.0f, 0.0f, 0.0f});
             do_step(31);
 
+            // 12. Translated-origin grazing cases far from the origin (x=16384, y=-16384 and x=65536, y=32768):
+            // world-space vertex rounding in Box2D GJK is |coord|*2^-23 (~0.00195 at 16384), so fine boundary sweeps
+            // must agree event-for-event with full b2TestOverlap.
+            constexpr float kFarX = 16384.0f;
+            constexpr float kFarY = -16384.0f;
+            GameObject* far_box_go = track(make_go("far_box", {kFarX, kFarY, 0.0f}, 0));
+            Collider2D* far_box = add_box(far_box_go, {1.0f, 1.0f}, true);
+            GameObject* far_cir_go = track(make_go("far_cir", {kFarX + 1.05f, kFarY, 0.0f}, 0));
+            Collider2D* far_cir = add_circle(far_cir_go, 0.5f);
+            add_body(far_cir_go, 1);
+
+            GameObject* far_rbox_go = track(make_go("far_rbox", {kFarX, kFarY + 20.0f, 0.0f}, 0));
+            far_rbox_go->transform()->set_rotation({0.0f, 0.0f, std::sin(0.261799f), std::cos(0.261799f)});
+            Collider2D* far_rbox = add_box(far_rbox_go, {1.0f, 1.0f}, true);
+            GameObject* far_rcir_go = track(make_go("far_rcir", {kFarX + 1.2f, kFarY + 20.0f, 0.0f}, 0));
+            Collider2D* far_rcir = add_circle(far_rcir_go, 0.5f);
+            add_body(far_rcir_go, 1);
+
+            GameObject* far_cc_a_go = track(make_go("far_cc_a", {kFarX, kFarY + 40.0f, 0.0f}, 0));
+            Collider2D* far_cc_a = add_circle(far_cc_a_go, 0.5f);
+            far_cc_a->is_trigger = true;
+            GameObject* far_cc_b_go = track(make_go("far_cc_b", {kFarX + 1.05f, kFarY + 40.0f, 0.0f}, 0));
+            Collider2D* far_cc_b = add_circle(far_cc_b_go, 0.5f);
+            add_body(far_cc_b_go, 1);
+
+            GameObject* far_aa_a_go = track(make_go("far_aa_a", {65536.0f, 32768.0f, 0.0f}, 0));
+            Collider2D* far_aa_a = add_box(far_aa_a_go, {1.0f, 1.0f}, true);
+            GameObject* far_aa_b_go = track(make_go("far_aa_b", {65536.0f + 1.05f, 32768.0f, 0.0f}, 0));
+            Collider2D* far_aa_b = add_box(far_aa_b_go, {1.0f, 1.0f}, false);
+            add_body(far_aa_b_go, 1);
+
+            set_instance_id(far_box, 3004001);
+            set_instance_id(far_cir, 3004002);
+            set_instance_id(far_rbox, 3004003);
+            set_instance_id(far_rcir, 3004004);
+            set_instance_id(far_cc_a, 3004005);
+            set_instance_id(far_cc_b, 3004006);
+            set_instance_id(far_aa_a, 3004007);
+            set_instance_id(far_aa_b, 3004008);
+
+            // Sweep across each exact grazing boundary in fine increments covering multiple ULPs at 16384/65536.
+            // Box half-width 0.5 + polygon radius 0.01 + circle radius 0.5 = 1.01; rotated box corner at 30 deg is ~0.683 + 0.51 = 1.193.
+            for (int k = 0; k < 25; k++) {
+                const float delta = -0.006f + k * 0.0005f;
+                far_cir_go->transform()->set_position({kFarX + 1.01f + delta, kFarY + 0.125f, 0.0f});
+                far_rcir_go->transform()->set_position({kFarX + 1.193f + delta, kFarY + 20.0f, 0.0f});
+                far_cc_b_go->transform()->set_position({kFarX + 1.0f + delta, kFarY + 40.0f, 0.0f});
+                far_aa_b_go->transform()->set_position({65536.0f + 1.02f + delta, 32768.0f, 0.0f});
+                do_step(32 + k);
+            }
+
             for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
             return log;
         };
@@ -1422,7 +1473,71 @@ int main() {
             }
         }
         expect(!ref.empty() && identical,
-               "cross-frame trigger cache (parents, overrides, destroy mid-contact, layer-31 early-out, >128 fallback) matches full scan event-for-event");
+               "cross-frame trigger cache (parents, overrides, destroy mid-contact, layer-31 early-out, >128 fallback, translated-origin grazing) matches full scan event-for-event");
+    }
+
+    // 21. Solid collision-pair grouping: multi-fixture contacts for one pair aggregate into a single CollisionEnter
+    // preserving all contact points, and many simultaneous resting pairs report in sorted pair-key order.
+    {
+        reset_for_test();
+        settings().gravity = {0, -10};
+        set_event_sink(sink);
+        std::vector<GameObject*> cleanup;
+        auto track = [&](GameObject* go) {
+            cleanup.push_back(go);
+            return go;
+        };
+
+        GameObject* floor_go = track(make_go("grp_floor", {0.0f, 0.0f, 0.0f}, 0));
+        Collider2D* floor_col = add_box(floor_go, {200.0f, 1.0f}, false);
+        set_instance_id(floor_col, 4000001);
+
+        // Concave U-shape PolygonCollider2D decomposed into multiple fixtures, resting both feet on the floor.
+        GameObject* u_go = track(make_go("grp_ushape", {-20.0f, 1.5f, 0.0f}, 0));
+        auto* u_poly = new Collider2D(ClassID::PolygonCollider2D);
+        u_poly->paths = {{{-1.5f, -1.0f}, {-0.8f, -1.0f}, {-0.8f, 0.0f}, {0.8f, 0.0f},
+                          {0.8f, -1.0f}, {1.5f, -1.0f}, {1.5f, 0.8f}, {-1.5f, 0.8f}}};
+        u_go->add_component(u_poly);
+        mark_dirty();
+        add_body(u_go, 0);
+        set_instance_id(u_poly, 4000002);
+
+        // Row of 48 dynamic boxes resting on the floor (creates 48 distinct solid collision pairs).
+        constexpr int kBoxCount = 48;
+        for (int i = 0; i < kBoxCount; i++) {
+            GameObject* bg = track(make_go("grp_box", {-10.0f + i * 1.5f, 1.02f, 0.0f}, 0));
+            Collider2D* bc = add_box(bg, {1.0f, 1.0f}, false);
+            add_body(bg, 0);
+            set_instance_id(bc, 4000100 + i);
+        }
+
+        int u_enters = 0;
+        size_t u_contacts = 0;
+        int box_enters = 0;
+        bool sorted_order = true;
+        for (int s = 0; s < 15; s++) {
+            g_seen.clear();
+            fixed_update(0.02f);
+            int32_t prev_b = 0;
+            for (const Event& e : g_seen) {
+                if (e.kind == EventKind::CollisionEnter && e.collider_a == floor_col->instance_id) {
+                    if (e.collider_b <= prev_b) sorted_order = false;
+                    prev_b = e.collider_b;
+                    if (e.collider_b == u_poly->instance_id) {
+                        u_enters++;
+                        u_contacts = e.contacts.size();
+                    } else if (e.collider_b >= 4000100 && e.collider_b < 4000100 + kBoxCount) {
+                        box_enters++;
+                    }
+                }
+            }
+        }
+        expect(u_enters == 1 && u_contacts >= 2,
+               "multi-fixture PolygonCollider2D aggregates contacts into one CollisionEnter per pair");
+        expect(box_enters == kBoxCount && sorted_order,
+               "all resting solid collision pairs grouped and delivered in sorted key order");
+
+        for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
     }
 
     if (g_failures) {

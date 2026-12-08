@@ -1500,6 +1500,15 @@ inline bool b2_test_overlap_dir(const b2Shape* sA, int32 chA, const b2Transform&
     return output.distance < 10.0f * b2_epsilon;
 }
 
+// Box2D's GJK transforms local vertices into world space (b2Mul(xf, v)), rounding at |coord| * 2^-23 (b2_epsilon).
+// Adding a coordinate-magnitude margin ensures fast local-space / single-direction tests fall back to exact
+// b2TestOverlap whenever world-coordinate rounding could change the boundary verdict.
+inline float world_coord_margin(float ax, float ay, float bx, float by) {
+    const float mag = std::max(std::max(std::fabs(ax), std::fabs(ay)),
+                               std::max(std::fabs(bx), std::fabs(by)));
+    return 32.0f * b2_epsilon * mag;
+}
+
 // Exact match for `(ab_ok && b2TestOverlap(sA, sB)) || (ba_ok && b2TestOverlap(sB, sA))`, skipping GJK for clearly
 // separated / clearly overlapping circle-circle and circle-polygon pairs and avoiding redundant reverse GJK calls
 // outside the grazing floating-point boundary.
@@ -1517,7 +1526,7 @@ bool shapes_overlap_fast(const b2Shape* sA, int32 chA, const b2Transform& xfA,
         const float dy = pB.y - pA.y;
         const float d2 = dx * dx + dy * dy;
         const float rsum = cA->m_radius + cB->m_radius;
-        const float margin = 1e-4f * (1.0f + rsum);
+        const float margin = 1e-4f * (1.0f + rsum) + world_coord_margin(pA.x, pA.y, pB.x, pB.y);
         const float hi = rsum + margin;
         if (d2 > hi * hi) return false;
         const float lo = rsum - margin;
@@ -1532,10 +1541,15 @@ bool shapes_overlap_fast(const b2Shape* sA, int32 chA, const b2Transform& xfA,
         const b2Vec2 cW = b2Mul(xfC, cir->m_p);
         const b2Vec2 cL = b2MulT(xfP, cW);
         const float rsum = cir->m_radius + poly->m_radius;
-        const float margin = 1e-4f * (1.0f + rsum + std::fabs(cL.x) + std::fabs(cL.y));
+        const int32 n = poly->m_count;
+        float v_mag = 0.0f;
+        for (int32 i = 0; i < n; i++) {
+            v_mag = std::max(v_mag, std::max(std::fabs(poly->m_vertices[i].x), std::fabs(poly->m_vertices[i].y)));
+        }
+        const float margin = 1e-4f * (1.0f + rsum + std::fabs(cL.x) + std::fabs(cL.y)) +
+                             world_coord_margin(cW.x, cW.y, xfP.p.x, xfP.p.y) + 32.0f * b2_epsilon * v_mag;
         float max_sep = -std::numeric_limits<float>::max();
         int32 best = 0;
-        const int32 n = poly->m_count;
         for (int32 i = 0; i < n; i++) {
             const float sep = b2Dot(poly->m_normals[i], cL - poly->m_vertices[i]);
             if (sep > rsum + margin) return false;
@@ -1564,7 +1578,8 @@ bool shapes_overlap_fast(const b2Shape* sA, int32 chA, const b2Transform& xfA,
         if (!ba_ok) return false;
         const float scale = 1.0f + sA->m_radius + sB->m_radius +
                             std::fabs(xfA.p.x - xfB.p.x) + std::fabs(xfA.p.y - xfB.p.y);
-        if (dist > 1e-4f * scale) return false;
+        const float thresh = 1e-4f * scale + world_coord_margin(xfA.p.x, xfA.p.y, xfB.p.x, xfB.p.y);
+        if (dist > thresh) return false;
         return b2_test_overlap_dir(sB, chB, xfB, sA, chA, xfA, nullptr);
     }
     return ba_ok && b2_test_overlap_dir(sB, chB, xfB, sA, chA, xfA, nullptr);
@@ -2001,40 +2016,58 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     }
 }
 
+struct CollisionContactRef {
+    uint64_t key = 0;
+    uint32_t seq = 0;
+    b2Contact* ct = nullptr;
+    Collider2D* ca = nullptr;
+    Collider2D* cb = nullptr;
+};
+std::vector<CollisionContactRef> g_coll_refs;
+
 // Touching, enabled contacts of Box2D, grouped per collider pair.
 void find_collision_pairs(std::vector<Pair>& out) {
     static profile::Counter* p_coll = nullptr;
     profile::Scope timed(physics_counter(p_coll, "physics2d: collision_pairs"));
-    const size_t coll_begin = out.size();
+    g_coll_refs.clear();
+    uint32_t seq = 0;
     for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
         if (!ct->IsTouching() || !ct->IsEnabled()) continue;
         Collider2D* ca = detail::collider_of(ct->GetFixtureA());
         Collider2D* cb = detail::collider_of(ct->GetFixtureB());
         if (!ca || !cb || ca == cb) continue;
-        const uint64_t k = pair_key(ca->instance_id, cb->instance_id);
-        Pair* pp = nullptr;
-        for (size_t i = coll_begin; i < out.size(); i++) {
-            if (out[i].key == k) {
-                pp = &out[i];
-                break;
-            }
-        }
-        if (!pp) {
+        g_coll_refs.push_back({pair_key(ca->instance_id, cb->instance_id), seq++, ct, ca, cb});
+    }
+    if (g_coll_refs.size() > 1) {
+        std::sort(g_coll_refs.begin(), g_coll_refs.end(),
+                  [](const CollisionContactRef& x, const CollisionContactRef& y) {
+                      return x.key != y.key ? x.key < y.key : x.seq < y.seq;
+                  });
+    }
+    uint64_t cur_key = 0;
+    bool has_cur = false;
+    for (const CollisionContactRef& ref : g_coll_refs) {
+        b2Contact* ct = ref.ct;
+        Collider2D* ca = ref.ca;
+        Collider2D* cb = ref.cb;
+        if (!has_cur || ref.key != cur_key) {
+            cur_key = ref.key;
+            has_cur = true;
             out.emplace_back();
-            pp = &out.back();
-            pp->key = k;
+            Pair& p = out.back();
+            p.key = ref.key;
             const bool a_first = ca->instance_id < cb->instance_id;
-            pp->a = a_first ? ca->instance_id : cb->instance_id;
-            pp->b = a_first ? cb->instance_id : ca->instance_id;
-            pp->col_a = a_first ? ca : cb;
-            pp->col_b = a_first ? cb : ca;
-            pp->step_idx_a = a_first ? ca->step_idx : cb->step_idx;
-            pp->step_idx_b = a_first ? cb->step_idx : ca->step_idx;
-            pp->epoch_a = a_first ? ca->epoch : cb->epoch;
-            pp->epoch_b = a_first ? cb->epoch : ca->epoch;
-            pp->trigger = false;
+            p.a = a_first ? ca->instance_id : cb->instance_id;
+            p.b = a_first ? cb->instance_id : ca->instance_id;
+            p.col_a = a_first ? ca : cb;
+            p.col_b = a_first ? cb : ca;
+            p.step_idx_a = a_first ? ca->step_idx : cb->step_idx;
+            p.step_idx_b = a_first ? cb->step_idx : ca->step_idx;
+            p.epoch_a = a_first ? ca->epoch : cb->epoch;
+            p.epoch_b = a_first ? cb->epoch : ca->epoch;
+            p.trigger = false;
         }
-        Pair& p = *pp;
+        Pair& p = out.back();
         const bool a_first = ca->instance_id == p.a;
         if (!p.info.presolve_velocity) {
             auto pv = g_presolve.find(ct);
@@ -2834,6 +2867,7 @@ void reset_for_test() {
     g_override_ct_buf.clear();
     g_dirty_trig_todo.clear();
     g_dirty_solid_todo.clear();
+    g_coll_refs.clear();
     g_dispatch_events.clear();
     g_saved_bodies.clear();
     g_write_order.clear();
