@@ -2760,6 +2760,203 @@ int main() {
         retire_object(sp_ctrl);
         retire_object(sp_clip);
         flush_graveyard();
+
+        // 26d. Animation events fire exactly once during a single-layer fade into an empty state
+        //      (motions.list.size() == 1 with c.weight < 1.0 falls through from the fast path to the general loop).
+        {
+            auto ev_data = std::make_shared<anim::ClipData>();
+            ev_data->bindings = {pos_binding("")};
+            ev_data->constants = {1.0f, 0.0f, 0.0f};
+            anim::Event ev;
+            ev.time = 0.5f;
+            ev.function = "fade_hit";
+            ev.message_options = 1;
+            ev_data->events.push_back(ev);
+            auto* ev_clip = make_clip("EvFade", 1.0f, false, ev_data);
+
+            anim::State st_play = state("Play", 0);
+            anim::State st_empty;
+            st_empty.name_hash = h("Empty");
+            st_empty.full_path_hash = h("Base Layer.Empty");
+            anim::StateMachine sm_ev;
+            sm_ev.states = {st_play, st_empty};
+            auto* ev_ctrl = make_ctrl({ev_clip}, {}, {sm_ev}, {anim::Layer{}});
+            auto* ev_anim = make_animator("fade-ev", ev_ctrl);
+
+            static int fade_hit_count = 0;
+            fade_hit_count = 0;
+            anim::set_event_observer_for_test([](GameObject*, const anim::Event& e) {
+                if (e.function == "fade_hit") fade_hit_count++;
+            });
+
+            anim::update_one(ev_anim, 0.0f);  // bind at nt = 0
+            anim::cross_fade(ev_anim, int32_t(h("Empty")), 1.0f, 0, 0.0f, 0.0f, false);
+            anim::update_one(ev_anim, 0.4f);  // nt = 0.4 (still before 0.5 event)
+            expect(fade_hit_count == 0, "fast-eval: fade into empty state has not fired event before event time");
+            anim::update_one(ev_anim, 0.2f);  // nt = 0.6 (crosses 0.5 event mid-fade with weight 0.4 < 1.0)
+            expect(fade_hit_count == 1,
+                   "fast-eval: single-layer fade into empty state fires crossed animation event exactly once");
+
+            anim::set_event_observer_for_test(on_event);
+            retire_object(ev_anim);
+            retire_object(ev_ctrl);
+            retire_object(ev_clip);
+            flush_graveyard();
+        }
+
+        // 26e. Animated camera movement in an earlier Animator updates culling visibility for a later
+        //      CullCompletely Animator in the same anim::update() pass (no stale cached camera rects).
+        {
+            player::state.screen_width = 100;
+            player::state.screen_height = 100;
+
+            auto* cam_go = make_go("cull-live-cam", nullptr);
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.0f;
+            cam->culling_mask = 0xffffffffu;
+            cam_go->add_component(cam);
+
+            // 1) Earlier CullCompletely Animator at x=0: populates CullingCache on every anim::update() call.
+            auto* probe_clip = make_clip("Probe", 1.0f, true, std::make_shared<anim::ClipData>());
+            auto* probe_ctrl = one_state({probe_clip});
+            auto* probe_anim = make_animator("cull-probe", probe_ctrl);
+            probe_anim->culling_mode = 2;
+            auto* probe_sr = new render::SpriteRenderer();
+            probe_anim->game_object->add_component(probe_sr);
+
+            // 2) Middle AlwaysAnimate Animator: moves cam_go from x=0 to x=50 without running scripts.
+            auto stay_data = std::make_shared<anim::ClipData>();
+            stay_data->bindings = {pos_binding("")};
+            stay_data->constants = {0.0f, 0.0f, 0.0f};
+            auto* stay_clip = make_clip("CamStay", 1.0f, true, stay_data);
+
+            auto move_data = std::make_shared<anim::ClipData>();
+            move_data->bindings = {pos_binding("")};
+            move_data->constants = {50.0f, 0.0f, 0.0f};
+            auto* move_clip = make_clip("CamMove", 1.0f, true, move_data);
+
+            anim::StateMachine sm_cam;
+            sm_cam.states = {state("Stay", 0), state("Move", 1)};
+            auto* cam_ctrl = make_ctrl({stay_clip, move_clip}, {}, {sm_cam}, {anim::Layer{}});
+            auto* cam_anim = new Animator();
+            cam_anim->controller = cam_ctrl;
+            cam_go->add_component(cam_anim);
+
+            // 3) Later CullCompletely Animator at x=50: off-screen when cam is at 0, on-screen once cam moves to 50.
+            auto* target_clip = make_clip("Target", 1.0f, true, std::make_shared<anim::ClipData>());
+            auto* target_ctrl = one_state({target_clip});
+            auto* target_anim = make_animator("cull-target", target_ctrl);
+            target_anim->culling_mode = 2;
+            target_anim->game_object->transform()->local_position = {50.0f, 0.0f, 0.0f};
+            auto* target_sr = new render::SpriteRenderer();
+            target_anim->game_object->add_component(target_sr);
+
+            // Frame 1: cam at x=0 -> target at x=50 is culled and does not advance.
+            anim::StateInfo t0{}, t1{}, t2{};
+            step(1, 0.2f);
+            anim::state_info(target_anim, 0, false, &t0);
+            step(1, 0.2f);
+            anim::state_info(target_anim, 0, false, &t1);
+            expect(near(t1.normalized_time, t0.normalized_time),
+                   "fast-eval: off-screen CullCompletely Animator stays culled before camera moves");
+
+            // Frame 2: cam_anim moves cam_go to x=50 in the same update() pass after probe_anim primed CullingCache.
+            anim::play(cam_anim, int32_t(h("Move")), 0, 0.0f, false);
+            step(1, 0.2f);
+            anim::state_info(target_anim, 0, false, &t2);
+            expect(near(cam_go->transform()->local_position.x, 50.0f) && t2.normalized_time > t1.normalized_time + 0.1f,
+                   "fast-eval: CullCompletely Animator sees live camera movement from an earlier Animator in same pass");
+
+            retire_object(target_sr);
+            retire_object(target_anim);
+            retire_object(target_ctrl);
+            retire_object(target_clip);
+            retire_object(cam_anim);
+            retire_object(cam_ctrl);
+            retire_object(move_clip);
+            retire_object(stay_clip);
+            retire_object(probe_sr);
+            retire_object(probe_anim);
+            retire_object(probe_ctrl);
+            retire_object(probe_clip);
+            retire_object(cam);
+            retire_object(cam_go);
+            flush_graveyard();
+        }
+
+        // 26f. Culled CullUpdateTransforms evaluation invalidates wrote_is_def when held value changes,
+        //      so returning to a WriteDefaults state restores sb.hold to default before a later rest_value() blend.
+        {
+            player::state.screen_width = 100;
+            player::state.screen_height = 100;
+
+            auto* cam_go = make_go("cull-wd-cam", nullptr);
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.0f;
+            cam->culling_mask = 0xffffffffu;
+            cam_go->add_component(cam);
+
+            auto anim_x_data = std::make_shared<anim::ClipData>();
+            anim_x_data->bindings = {pos_binding("ChildX")};
+            anim_x_data->constants = {10.0f, 0.0f, 0.0f};
+            auto* anim_x_clip = make_clip("AnimX", 1.0f, true, anim_x_data);
+            auto* empty_clip = make_clip("EmptyWD", 1.0f, true, std::make_shared<anim::ClipData>());
+
+            anim::State st_idle = state("Idle", 1);
+            st_idle.write_defaults = true;
+            anim::State st_move = state("Move", 0);
+            st_move.write_defaults = true;
+            anim::State st_hold = state("Hold", 1);
+            st_hold.write_defaults = false;
+            anim::StateMachine sm_wd;
+            sm_wd.states = {st_idle, st_move, st_hold};
+            auto* wd_ctrl = make_ctrl({anim_x_clip, empty_clip}, {}, {sm_wd}, {anim::Layer{}});
+            auto* wd_anim = make_animator("cull-wd", wd_ctrl);
+            wd_anim->culling_mode = 1;  // CullUpdateTransforms
+            auto* wd_sr = new render::SpriteRenderer();
+            wd_anim->game_object->add_component(wd_sr);
+            auto* child_x = make_go("ChildX", wd_anim->game_object->transform());
+            child_x->transform()->local_position.x = 3.0f;
+
+            // 1) Visible in Idle (WriteDefaults=true, unanimated): sets wrote_is_def=true, hold=3, wrote=3.
+            anim::update_one(wd_anim, 0.1f);
+            expect(near(child_x->transform()->local_position.x, 3.0f),
+                   "fast-eval: CullUpdateTransforms baseline holds default 3.0 in Idle");
+
+            // 2) Move off-screen (write=false) and sample Move (animates ChildX to 10.0): updates hold=10,
+            //    must clear wrote_is_def even though scene write is culled.
+            wd_anim->game_object->transform()->local_position = {100.0f, 0.0f, 0.0f};
+            anim::play(wd_anim, int32_t(h("Move")), 0, 0.0f, false);
+            anim::update_one(wd_anim, 0.1f);
+            expect(near(child_x->transform()->local_position.x, 3.0f),
+                   "fast-eval: CullUpdateTransforms skips scene write while off-screen");
+
+            // 3) Return on-screen in Idle (WriteDefaults=true, unanimated): must restore hold=3.0 (not skip via stale wrote_is_def).
+            wd_anim->game_object->transform()->local_position = {0.0f, 0.0f, 0.0f};
+            anim::play(wd_anim, int32_t(h("Idle")), 0, 0.0f, false);
+            anim::update_one(wd_anim, 0.1f);
+
+            // 4) Cross-fade Hold (wd=false) -> Idle (wd=true) at 0.5 progress (base_wd=0.5): rest_value() blends
+            //    sb.hold with def (3.0). Stale hold=10.0 would produce 6.5; clean hold=3.0 keeps 3.0.
+            anim::play(wd_anim, int32_t(h("Hold")), 0, 0.0f, false);
+            anim::update_one(wd_anim, 0.0f);
+            anim::cross_fade(wd_anim, int32_t(h("Idle")), 1.0f, 0, 0.0f, 0.5f, false);
+            anim::update_one(wd_anim, 0.0f);
+            expect(near(child_x->transform()->local_position.x, 3.0f),
+                   "fast-eval: wrote_is_def cleared on culled evaluation so hold is restored to default 3.0");
+
+            retire_object(child_x);
+            retire_object(wd_sr);
+            retire_object(wd_anim);
+            retire_object(wd_ctrl);
+            retire_object(empty_clip);
+            retire_object(anim_x_clip);
+            retire_object(cam);
+            retire_object(cam_go);
+            flush_graveyard();
+        }
     }
 
     delete move;
