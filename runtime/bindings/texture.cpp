@@ -569,12 +569,22 @@ RADICAL_ICALL("UnityEngine.RenderTexture::get_height_Injected(System.IntPtr)", i
 
 RADICAL_ICALL("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,System.Int32)", void, render_texture_set_width,
               (intptr_t self, int32_t v)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->width = v;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->width != v) {
+            rt->width = v;
+            bump_texture_state_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::set_height_Injected(System.IntPtr,System.Int32)", void, render_texture_set_height,
               (intptr_t self, int32_t v)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->height = v;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->height != v) {
+            rt->height = v;
+            bump_texture_state_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::set_depthStencilFormat_Injected(System.IntPtr,UnityEngine.Experimental.Rendering.GraphicsFormat)",

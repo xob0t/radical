@@ -1026,6 +1026,7 @@ void grab(const ShaderPass& pass) {
     }
     g.rt->width = w;
     g.rt->height = h;
+    bump_texture_state_generation();
     g.rt->color_format = format;
     g.rt->depth_format = 0;
     g.rt->srgb = fmt::is_srgb(format);
@@ -3328,6 +3329,7 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
     rt->name = "TempBuffer " + std::to_string(g_temporaries.size() + 1) + " " + std::to_string(w) + "x" + std::to_string(h);
     rt->width = w;
     rt->height = h;
+    bump_texture_state_generation();
     rt->color_format = color_format;
     rt->depth_format = depth_format;
     rt->msaa = msaa;
@@ -4419,10 +4421,42 @@ void record_global_dep(CachedDrawBinding& b, int32_t prop_id, const Props& props
     b.global_deps.push_back(std::move(dep));
 }
 
+inline bool mat4_bits_equal(const Matrix4& a, const Matrix4& b) {
+    uint32_t ua[16], ub[16];
+    std::memcpy(ua, a.m, sizeof(ua));
+    std::memcpy(ub, b.m, sizeof(ub));
+    uint32_t diff = 0;
+    for (int i = 0; i < 16; ++i) diff |= (ua[i] ^ ub[i]);
+    return diff == 0;
+}
+
 bool global_dep_matches(const CachedDrawBinding::GlobalDep& dep) {
-    const PropValue* gv = global_properties().find(dep.prop);
+    const PropertySheet& gp = global_properties();
+    const uint64_t lver = gp.layout_version();
+    const PropValue* gv = nullptr;
+    if (dep.layout_ver == lver) {
+        const auto& all = gp.all();
+        if (dep.cached_slot < all.size()) gv = &all[dep.cached_slot].second;
+    } else {
+        const size_t idx = gp.find_index(dep.prop);
+        dep.layout_ver = lver;
+        if (idx != SIZE_MAX) {
+            dep.cached_slot = uint32_t(idx);
+            gv = &gp.all()[idx].second;
+        } else {
+            dep.cached_slot = UINT32_MAX;
+        }
+    }
     if (!dep.present) return gv == nullptr;
-    return gv != nullptr && prop_value_equal(*gv, dep.value);
+    if (!gv) return false;
+    if (dep.value.type() == PropValue::Type::Float && gv->type() == PropValue::Type::Float) {
+        uint32_t a, b;
+        const float fa = gv->as_float(), fb = dep.value.as_float();
+        std::memcpy(&a, &fa, 4);
+        std::memcpy(&b, &fb, 4);
+        return a == b;
+    }
+    return prop_value_equal(*gv, dep.value);
 }
 
 void record_pass_state_global_deps(CachedDrawBinding& b, const PassState& s, const Props& props) {
@@ -4486,14 +4520,18 @@ bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* mater
         }
         b.global_props_ver = gp_ver;
     }
-    for (const auto& ts : b.textures) {
-        if (ts.tex && ts.tex->is_destroyed()) return false;
-    }
-    for (const auto& td : b.texel_deps) {
-        if (td.tex && td.tex->is_destroyed()) return false;
-        int iw = 4, ih = 4;
-        if (td.tex) td.tex->sampled_size(iw, ih);
-        if (iw != td.width || ih != td.height) return false;
+    const uint64_t ts_gen = texture_state_generation();
+    if (b.tex_state_gen != ts_gen) {
+        for (const auto& ts : b.textures) {
+            if (ts.tex && ts.tex->is_destroyed()) return false;
+        }
+        for (const auto& td : b.texel_deps) {
+            if (td.tex && td.tex->is_destroyed()) return false;
+            int iw = 4, ih = 4;
+            if (td.tex) td.tex->sampled_size(iw, ih);
+            if (iw != td.width || ih != td.height) return false;
+        }
+        b.tex_state_gen = ts_gen;
     }
     return true;
 }
@@ -4511,9 +4549,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
         if (!b.env_params.empty()) {
             bool need_env_update = false;
             if (b.target_w != g_target_w || b.target_h != g_target_h ||
-                std::memcmp(b.world.m, world.m, sizeof(world.m)) != 0 ||
-                std::memcmp(b.view.m, g_gl.view.m, sizeof(g_gl.view.m)) != 0 ||
-                std::memcmp(b.proj.m, g_gl.proj.m, sizeof(g_gl.proj.m)) != 0) {
+                !mat4_bits_equal(b.world, world) || !mat4_bits_equal(b.view, g_gl.view) ||
+                !mat4_bits_equal(b.proj, g_gl.proj)) {
                 need_env_update = true;
             } else if (b.reads_camera_params) {
                 const Camera* cam = g_current;
@@ -4737,6 +4774,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.camera_pass_only = camera_pass_only;
     b.mat_props_ver = material->props.version();
     b.global_props_ver = global_properties().version();
+    b.tex_state_gen = texture_state_generation();
     b.into_texture = g_target_is_texture;
     b.reserved_stencil = g_reserved_stencil_bits;
     b.world = world;

@@ -15,9 +15,16 @@
 
 namespace radical::render {
 
+// Monotonic counter bumped whenever any Texture retires or changes its sampled size/dimensions.
+uint64_t texture_state_generation() noexcept;
+void bump_texture_state_generation() noexcept;
+
 class Texture : public Object {
 public:
-    ~Texture() override { begin_destroy(); }
+    ~Texture() override {
+        bump_texture_state_generation();
+        begin_destroy();
+    }
     int width = 0;
     int height = 0;
     int mip_count = 1;
@@ -151,7 +158,10 @@ struct MeshBlob {
     enum Kind : uint8_t { Vertex = 0, Indices = 1 };  // Indices + MeshTopology for index data
     uint32_t refs = 0;
     uint32_t size = 0;  // bytes of data()
-    uint32_t hash = 0;
+    union {
+        uint32_t hash = 0;  // kInterned blobs: content hash
+        uint32_t capacity;  // uninterned CPU blobs: allocated payload bytes (>= size)
+    };
     gfx::AttribFormat format = gfx::AttribFormat::Float32;  // indices: UInt16 or UInt32
     uint8_t dim = 1;    // components per element (indices: 1)
     uint8_t kind = Vertex;
