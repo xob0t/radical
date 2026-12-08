@@ -254,12 +254,13 @@ std::vector<uint8_t> build_serialized_file(const std::vector<ObjSpec>& objs) {
 
 std::vector<uint8_t> make_texture2d_payload(const std::string& name, int width, int height, int32_t tex_fmt, int mips,
                                             bool readable, const std::vector<uint8_t>& image_bytes,
-                                            const std::string& stream_path = "") {
+                                            const std::string& stream_path = "", uint64_t stream_offset = 0,
+                                            uint32_t stream_size = 0) {
     std::vector<uint8_t> b;
     push_unity_str(b, name);
     push_le32(b, uint32_t(width));
     push_le32(b, uint32_t(height));
-    push_le32(b, uint32_t(image_bytes.size()));
+    push_le32(b, uint32_t(stream_size ? stream_size : image_bytes.size()));
     push_le32(b, uint32_t(tex_fmt));
     push_le32(b, uint32_t(mips));
     b.push_back(readable ? 1 : 0);
@@ -272,8 +273,8 @@ std::vector<uint8_t> make_texture2d_payload(const std::string& name, int width, 
     push_le32(b, uint32_t(image_bytes.size()));
     b.insert(b.end(), image_bytes.begin(), image_bytes.end());
     while (b.size() % 4) b.push_back(0);
-    push_le64(b, 0);
-    push_le32(b, 0);
+    push_le64(b, stream_offset);
+    push_le32(b, stream_size);
     push_unity_str(b, stream_path);
     return b;
 }
@@ -641,12 +642,20 @@ int main() {
 
         write_file(schema_dir / "6000.3.23f1.bin", build_schema());
         write_file(data_dir / "globalgamemanagers", build_serialized_file({{1, 141, bs_payload}}));
+        write_file(data_dir / "fail_mip0.resS", rgb24_raw);
+        write_file(data_dir / "fail_mip1.resS", rgb24_raw);
         write_file(data_dir / "sharedassets0.assets",
                    build_serialized_file({
                        {10, 28, make_texture2d_payload("MipRGB24", W, H, fmt::tex::RGB24, MIPS, false, rgb24_raw)},
                        {11, 28, make_texture2d_payload("MipRGB24Gxm", W, H, fmt::tex::RGB24, MIPS, false, rgb24_raw)},
                        {12, 28, make_texture2d_payload("InlineBC7", 256, 256, fmt::tex::BC7, 1, false, bc7_raw)},
                        {13, 28, make_texture2d_payload("OomRGB24", W, H, fmt::tex::RGB24, MIPS, false, rgb24_raw)},
+                       {14, 28,
+                        make_texture2d_payload("FailMip0RGB24", W, H, fmt::tex::RGB24, MIPS, false, {},
+                                               "fail_mip0.resS", 0, uint32_t(rgb24_raw.size()))},
+                       {15, 28,
+                        make_texture2d_payload("FailMip1RGB24", W, H, fmt::tex::RGB24, MIPS, false, {},
+                                               "fail_mip1.resS", 0, uint32_t(rgb24_raw.size()))},
                    }));
 
         expect(assets::open(data_dir.string(), schema_dir.string()), "assets::open succeeds for streaming upload test");
@@ -736,6 +745,92 @@ int main() {
             expect(mt != nullptr && tex->source_loaded && mt->mips.size() == size_t(MIPS) &&
                        mt->mips[0].size() == m0 && std::memcmp(mt->mips[0].data(), ref_rgb24_mips.data(), m0) == 0,
                    "OOM texture retries on the next frame and uploads byte-identically");
+        }
+
+        // 5e. Mip 0 read failure releases the partial GPU texture, throttles same-frame retries, and
+        //     retries cleanly on the next frame once the stream becomes readable.
+        {
+            const fs::path ress0 = data_dir / "fail_mip0.resS";
+            uint8_t tail = 0;
+            unity::StreamRef prime0;
+            prime0.path = "fail_mip0.resS";
+            prime0.offset = 0;
+            prime0.size = uint64_t(rgb24_raw.size());
+            expect(assets::db().read_stream_range(prime0, rgb24_raw.size() - 1, &tail, 1),
+                   "prime fail_mip0.resS open handle at full size");
+            fs::resize_file(ress0, 0);
+
+            dev.update_calls = 0;
+            player::state.frame_count = 200;
+            auto* tex = dynamic_cast<render::Texture2D*>(assets::load(assets::db().find(sf, 14)));
+            expect(tex && tex->gpu() == nullptr && tex->tex == nullptr && !tex->source_loaded && tex->dirty &&
+                       dev.update_calls == 0,
+                   "mip 0 read failure releases partial GPU texture and stays retryable");
+            const int creates_before = dev.create_calls;
+            expect(tex && tex->gpu() == nullptr && dev.create_calls == creates_before,
+                   "mip 0 read failure is throttled on the same frame");
+
+            write_file(ress0, rgb24_raw);
+            player::state.frame_count = 201;
+            gfx::Texture* gt = tex ? tex->gpu() : nullptr;
+            auto* mt = static_cast<MockTexture*>(gt);
+            expect(mt != nullptr && tex->source_loaded && !tex->dirty && mt->mips.size() == size_t(MIPS),
+                   "mip 0 failure retries cleanly on the next frame");
+            if (mt) {
+                size_t pos = 0;
+                bool ok = true;
+                for (int m = 0; m < MIPS; m++) {
+                    const size_t n = gfx::image_size(gfx::Format::RGBA8, W >> m, H >> m);
+                    if (mt->mips[size_t(m)].size() != n ||
+                        std::memcmp(mt->mips[size_t(m)].data(), ref_rgb24_mips.data() + pos, n) != 0)
+                        ok = false;
+                    pos += n;
+                }
+                expect(ok, "retried mip 0 upload matches reference bytes across all mips");
+            }
+        }
+
+        // 5f. Later-mip (mip 1) read failure releases the partial GPU texture (after mip 0 uploaded),
+        //     throttles same-frame retries, and uploads every mip byte-identically on the next frame.
+        {
+            const fs::path ress1 = data_dir / "fail_mip1.resS";
+            uint8_t tail = 0;
+            unity::StreamRef prime1;
+            prime1.path = "fail_mip1.resS";
+            prime1.offset = 0;
+            prime1.size = uint64_t(rgb24_raw.size());
+            expect(assets::db().read_stream_range(prime1, rgb24_raw.size() - 1, &tail, 1),
+                   "prime fail_mip1.resS open handle at full size");
+            fs::resize_file(ress1, fmt::mip_size(fmt::tex::RGB24, W, H));
+
+            dev.update_calls = 0;
+            player::state.frame_count = 210;
+            auto* tex = dynamic_cast<render::Texture2D*>(assets::load(assets::db().find(sf, 15)));
+            expect(tex && tex->gpu() == nullptr && tex->tex == nullptr && !tex->source_loaded && tex->dirty &&
+                       dev.update_calls == 1,
+                   "mip 1 read failure releases partial texture after mip 0 and stays retryable");
+            const int creates_before = dev.create_calls;
+            expect(tex && tex->gpu() == nullptr && dev.create_calls == creates_before,
+                   "mip 1 read failure is throttled on the same frame");
+
+            write_file(ress1, rgb24_raw);
+            player::state.frame_count = 211;
+            gfx::Texture* gt = tex ? tex->gpu() : nullptr;
+            auto* mt = static_cast<MockTexture*>(gt);
+            expect(mt != nullptr && tex->source_loaded && !tex->dirty && mt->mips.size() == size_t(MIPS),
+                   "mip 1 failure retries cleanly on the next frame");
+            if (mt) {
+                size_t pos = 0;
+                bool ok = true;
+                for (int m = 0; m < MIPS; m++) {
+                    const size_t n = gfx::image_size(gfx::Format::RGBA8, W >> m, H >> m);
+                    if (mt->mips[size_t(m)].size() != n ||
+                        std::memcmp(mt->mips[size_t(m)].data(), ref_rgb24_mips.data() + pos, n) != 0)
+                        ok = false;
+                    pos += n;
+                }
+                expect(ok, "retried mip 1 upload matches reference bytes across all mips");
+            }
         }
 
         render::set_device_for_test(nullptr);

@@ -383,11 +383,20 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
                 return true;  // source_loaded stays false so a later frame retries
             }
             std::vector<uint8_t> decoded;
+            bool read_failed = false;
             auto read_blocks = [&](uint64_t off, void* dst, size_t len) {
-                return read_data(skip_bytes + off, dst, len);
+                if (read_data(skip_bytes + off, dst, len)) return true;
+                read_failed = true;
+                return false;
             };
             if (!bc::decode_stream(pixel_fmt, sw, sh, src_bytes, read_blocks, decoded, level - src_level)) {
                 tex.reset();
+                if (read_failed) {
+                    RWARN("texture", "%s: failed to read %dx%d format %d blocks; releasing partial texture",
+                          name.c_str(), sw, sh, int(pixel_fmt));
+                    upload_failed_frame = player::state.frame_count;
+                    return true;  // source_loaded stays false and dirty stays true so a later frame retries
+                }
                 RERROR("texture", "%s: %dx%d format %d failed to decode", name.c_str(), t.width, t.height,
                        int(pixel_fmt));
                 source_loaded = true;
@@ -425,19 +434,25 @@ bool Texture2D::stream_upload(gfx::Device* dev) {
         upload_failed_frame = player::state.frame_count;
         return true;  // source_loaded stays false so a later frame retries without having read pixels
     }
-    if (skip)
-        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t.width,
-             t.height, skip, side(t.width, skip), side(t.height, skip));
     // Only read the mips the device actually keeps (e.g. sceGxm clamps tex->desc.mips to 1).
     const int upload_levels = std::min(d.mips, std::max(1, tex->desc.mips));
     std::vector<uint8_t> mip_buf;
     uint64_t mip_off = skip_bytes;
     for (int m = 0; m < upload_levels; m++) {
         const int mw = side(t.width, level + m), mh = side(t.height, level + m);
-        if (!fmt::decode_mip_stream(t.texture_format, mw, mh, mip_off, read_data, mip_buf)) break;
+        if (!fmt::decode_mip_stream(t.texture_format, mw, mh, mip_off, read_data, mip_buf)) {
+            RWARN("texture", "%s: failed to read mip %d (%dx%d); releasing partial texture", name.c_str(), level + m,
+                  mw, mh);
+            tex.reset();
+            upload_failed_frame = player::state.frame_count;
+            return true;  // source_loaded stays false and dirty stays true so a later frame retries
+        }
         dev->update_texture(tex.get(), m, mip_buf.data());
         mip_off += fmt::mip_size(t.texture_format, mw, mh);
     }
+    if (skip)
+        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t.width,
+             t.height, skip, side(t.width, skip), side(t.height, skip));
     pixel_format = pixel_fmt;
     pixels_have_mips = true;
     pixels_level = skip;
