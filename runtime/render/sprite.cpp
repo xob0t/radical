@@ -2688,6 +2688,28 @@ void draw_trail_renderer(TrailRenderer* tr, const Vector3& cam_forward) {
     if (build_trail_geometry(tr, cam_forward, geo)) draw_strip(tr, geo);
 }
 
+Material* strip_batch_material(const Renderer* r) {
+    if (!r || r->property_block_if_any() != nullptr) return nullptr;
+    if (r->mask_interaction == 1 || r->mask_interaction == 2) return nullptr;
+    Material* mat = r->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    return mat;
+}
+
+bool append_strip_geometry(LineGeometry& dst, const LineGeometry& src) {
+    if (src.indices.empty()) return true;
+    const size_t base = dst.positions.size();
+    if (base + src.positions.size() > 65535u) return false;
+    dst.positions.insert(dst.positions.end(), src.positions.begin(), src.positions.end());
+    dst.uv.insert(dst.uv.end(), src.uv.begin(), src.uv.end());
+    dst.colors.insert(dst.colors.end(), src.colors.begin(), src.colors.end());
+    const size_t old_i = dst.indices.size();
+    dst.indices.resize(old_i + src.indices.size());
+    const uint16_t b = uint16_t(base);
+    for (size_t k = 0; k < src.indices.size(); ++k) dst.indices[old_i + k] = uint16_t(src.indices[k] + b);
+    return true;
+}
+
 }  // namespace
 
 SpriteShapeRenderer::~SpriteShapeRenderer() {
@@ -3856,8 +3878,60 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 case Drawable::ShapeR:
                     draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), worlds[d.world_idx]);
                     break;
-                case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
-                case Drawable::TrailR: draw_trail_renderer(static_cast<TrailRenderer*>(d.obj), fwd); break;
+                case Drawable::LineR: {
+                    auto* lr0 = static_cast<LineRenderer*>(d.obj);
+                    Material* mat0 = strip_batch_material(lr0);
+                    if (mat0 && i + 1 < list.size() && list[i + 1].kind == Drawable::LineR &&
+                        strip_batch_material(static_cast<LineRenderer*>(list[i + 1].obj)) == mat0 &&
+                        material_allows_geometry_batching(mat0, nullptr, true)) {
+                        static LineGeometry batch, one;
+                        batch.positions.clear();
+                        batch.uv.clear();
+                        batch.colors.clear();
+                        batch.indices.clear();
+                        size_t end = i;
+                        while (end < list.size() && list[end].kind == Drawable::LineR) {
+                            auto* lr = static_cast<LineRenderer*>(list[end].obj);
+                            if (end > i && strip_batch_material(lr) != mat0) break;
+                            if (build_line_geometry(lr, fwd, one) && !append_strip_geometry(batch, one)) break;
+                            ++end;
+                        }
+                        if (end > i) {
+                            if (!batch.indices.empty()) draw_strip(lr0, batch);
+                            i = end - 1;
+                            break;
+                        }
+                    }
+                    draw_line_renderer(lr0, fwd);
+                    break;
+                }
+                case Drawable::TrailR: {
+                    auto* tr0 = static_cast<TrailRenderer*>(d.obj);
+                    Material* mat0 = strip_batch_material(tr0);
+                    if (mat0 && i + 1 < list.size() && list[i + 1].kind == Drawable::TrailR &&
+                        strip_batch_material(static_cast<TrailRenderer*>(list[i + 1].obj)) == mat0 &&
+                        material_allows_geometry_batching(mat0, nullptr, true)) {
+                        static LineGeometry batch, one;
+                        batch.positions.clear();
+                        batch.uv.clear();
+                        batch.colors.clear();
+                        batch.indices.clear();
+                        size_t end = i;
+                        while (end < list.size() && list[end].kind == Drawable::TrailR) {
+                            auto* tr = static_cast<TrailRenderer*>(list[end].obj);
+                            if (end > i && strip_batch_material(tr) != mat0) break;
+                            if (build_trail_geometry(tr, fwd, one) && !append_strip_geometry(batch, one)) break;
+                            ++end;
+                        }
+                        if (end > i) {
+                            if (!batch.indices.empty()) draw_strip(tr0, batch);
+                            i = end - 1;
+                            break;
+                        }
+                    }
+                    draw_trail_renderer(tr0, fwd);
+                    break;
+                }
                 case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
                 case Drawable::ParticleR: {
                     auto* pr0 = static_cast<particles::ParticleSystemRenderer*>(d.obj);

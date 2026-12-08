@@ -191,6 +191,7 @@ struct CountingDevice final : gfx::Device {
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void draw(const gfx::DrawCall& c) override {
         ++draw_calls;
+        last_index_count = c.index_count;
         last_state = c.state;
         last_stream_count = c.stream_count;
         last_attrib_count = c.attrib_count;
@@ -3381,6 +3382,137 @@ int main() {
                                                             sp_lo, mat14, sh14, tex14}) {
                 retire_object(o);
             }
+            flush_graveyard();
+        }
+
+        // 15. TrailRenderer & LineRenderer strip batching.
+        {
+            auto* sh = new Shader();
+            {
+                ShaderPass pass;
+                auto add_stage = [&](StageProgram& stage, gfx::Stage kind) {
+                    ProgramVariant variant;
+                    variant.materialized = true;
+                    variant.program = std::shared_ptr<gfx::Program>(dev.create_program(kind, nullptr, 0, nullptr));
+                    stage.variants.push_back(std::move(variant));
+                };
+                add_stage(pass.vs, gfx::Stage::Vertex);
+                add_stage(pass.ps, gfx::Stage::Fragment);
+                TexBinding tb;
+                tb.prop = property_id("_MainTex");
+                tb.name = "_MainTex";
+                tb.slot = 0;
+                pass.ps.variants[0].textures.push_back(tb);
+                sh->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                sub.passes.push_back(std::move(pass));
+                sh->data->subshaders.push_back(std::move(sub));
+            }
+
+            Texture2D* tx0 = make_1x1_rgba_texture(10);
+            Texture2D* tx1 = make_1x1_rgba_texture(11);
+            auto* mat0 = new Material();
+            mat0->shader = sh;
+            mat0->render_queue = 3000;
+            mat0->props.set_texture(property_id("_MainTex"), tx0);
+            auto* mat1 = new Material();
+            mat1->shader = sh;
+            mat1->render_queue = 3000;
+            mat1->props.set_texture(property_id("_MainTex"), tx1);
+
+            auto* cam_go = new GameObject();
+            auto* cam_t = new Transform();
+            cam_t->local_position = {0, 0, -10};
+            cam_go->add_component(cam_t);
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.0f;
+            cam->near_clip = 0.1f;
+            cam->far_clip = 100.0f;
+            cam->culling_mask = 1u << 0;
+            cam_go->add_component(cam);
+            set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+
+            NativeKeyframe wk{};
+            wk.time = 0.0f;
+            wk.value = 0.25f;
+
+            auto make_trail = [&](float x, Material* mat, bool with_points) {
+                auto* go = new GameObject();
+                auto* t = new Transform();
+                t->local_position = {x, 0, 0};
+                go->add_component(t);
+                auto* tr = new TrailRenderer();
+                go->add_component(tr);
+                tr->set_shared_material(0, mat);
+                tr->width_multiplier = 1.0f;
+                tr->width_curve.set_keys({wk});
+                tr->emitting = false;
+                tr->sorting_order = 0;
+                if (with_points) tr->points = {{{x, 0, 0}, 0.0f}, {{x, 1, 0}, 0.1f}};
+                return std::pair<GameObject*, TrailRenderer*>{go, tr};
+            };
+
+            // 15a: 4 matching trails + 1 empty trail in the middle collapse into 1 draw call (4 * 6 = 24 indices).
+            auto [tg0, tr0] = make_trail(-2.0f, mat0, true);
+            auto [tg1, tr1] = make_trail(-1.0f, mat0, true);
+            auto [tg_empty, tr_empty] = make_trail(0.0f, mat0, false);
+            auto [tg2, tr2] = make_trail(1.0f, mat0, true);
+            auto [tg3, tr3] = make_trail(2.0f, mat0, true);
+
+            dev.draw_calls = 0;
+            dev.last_index_count = 0;
+            render_camera_scene_components(cam, 100);
+            expect_eq(dev.draw_calls, 1, "15a: 4 matching TrailRenderers (+ 1 empty) batch into 1 draw call");
+            expect_eq(dev.last_index_count, 24u, "15a: batched TrailRenderers emit all 24 indices");
+
+            // 15b: property block, mask interaction, or different material breaks the batch cleanly.
+            tr2->edit_property_block().set_float(property_id("_Custom"), 1.0f);
+            dev.draw_calls = 0;
+            render_camera_scene_components(cam, 101);
+            expect_eq(dev.draw_calls, 3, "15b: MaterialPropertyBlock splits TrailRenderer batch into 3 draws");
+
+            tr2->clear_property_block();
+            tr2->set_shared_material(0, mat1);
+            dev.draw_calls = 0;
+            render_camera_scene_components(cam, 102);
+            expect_eq(dev.draw_calls, 3, "15b: distinct material splits TrailRenderer batch into 3 draws");
+
+            for (GameObject* g : {tg0, tg1, tg_empty, tg2, tg3}) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+
+            // 15c: 3 consecutive LineRenderers sharing a batchable material collapse into 1 draw call (18 indices).
+            auto make_line = [&](float x, Material* mat) {
+                auto* go = new GameObject();
+                auto* t = new Transform();
+                t->local_position = {x, 0, 0};
+                go->add_component(t);
+                auto* lr = new LineRenderer();
+                go->add_component(lr);
+                lr->set_shared_material(0, mat);
+                lr->width_multiplier = 1.0f;
+                lr->width_curve.set_keys({wk});
+                lr->use_world_space = true;
+                lr->positions = {{x, -1, 0}, {x, 1, 0}};
+                return std::pair<GameObject*, LineRenderer*>{go, lr};
+            };
+            auto [lg0, lr0] = make_line(-1.0f, mat0);
+            auto [lg1, lr1] = make_line(0.0f, mat0);
+            auto [lg2, lr2] = make_line(1.0f, mat0);
+
+            dev.draw_calls = 0;
+            dev.last_index_count = 0;
+            render_camera_scene_components(cam, 103);
+            expect_eq(dev.draw_calls, 1, "15c: 3 matching LineRenderers batch into 1 draw call");
+            expect_eq(dev.last_index_count, 18u, "15c: batched LineRenderers emit all 18 indices");
+
+            for (GameObject* g : {lg0, lg1, lg2, cam_go}) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+            for (Object* o : std::vector<Object*>{mat0, mat1, tx0, tx1, sh}) retire_object(o);
             flush_graveyard();
         }
 
