@@ -26,10 +26,13 @@ import socket
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
+
+REAL_SLEEP = time.sleep
 
 sys.dont_write_bytecode = True
 TOOLS = Path(__file__).resolve().parents[1] / "vita-console"
@@ -1237,6 +1240,26 @@ class SizedFakeConsole(FakeConsole):
         return "Installed"
 
 
+def put_staged_data(c, data_dir, stage_sha, files, owner="stager"):
+    """Populates a staged game data folder on FakeConsole matching stage_data.py's metadata files."""
+    c.mkdirs(data_dir)
+    manifest_entries = []
+    for rel, data in sorted(files.items()):
+        c.files[f"{data_dir}/{rel}"] = data
+        manifest_entries.append({
+            "name": rel,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    c.files[f"{data_dir}/.radical-stage"] = (stage_sha + "\n").encode()
+    c.files[f"{data_dir}/.radical-stage.json"] = (json.dumps({
+        "digest": stage_sha,
+        "files": manifest_entries,
+    }) + "\n").encode()
+    if owner:
+        c.files[f"{data_dir}/{device.OWNER_FILE}"] = device.owner_marker(owner, stage_sha)
+
+
 def make_full_vpk(path, title_id="DEMO00001", eboot=b"EBOOT-V1", shader_cache=b"GXP-PACK-V1",
                   cfg_lines=("data ux0:radical-data/demo/Data",), extra=None):
     with zipfile.ZipFile(path, "w") as z:
@@ -1279,14 +1302,140 @@ class DeployAndIntegrity(Quick):
         self.assertEqual(len(c.installed), 1)
         self.assertEqual(c.puts, [])
 
-        # 3. Code-only change (different eboot.bin, identical sce_sys/cg/shader-cache; promoter files ignored)
+        # 3. Code-only change: uploads to temp name, verifies SHA-256, atomically swaps into eboot.bin with no leftovers
         c.puts.clear()
         with contextlib.redirect_stdout(io.StringIO()):
             r2 = run.deploy_vpk(c, v2, run.inspect_vpk(v2), mode="auto")
         self.assertEqual(r2["method"], "eboot-only")
         self.assertEqual(len(c.installed), 1)  # no promoter reinstall
-        self.assertEqual(c.puts, ["ux0:app/DEMO00001/eboot.bin"])
+        self.assertEqual(len(c.puts), 1)
+        self.assertTrue(c.puts[0].startswith("ux0:app/DEMO00001/eboot.bin.tmp-"))
         self.assertEqual(c.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-NEW-22222222")
+        leftovers = [k for k in c.files if ".tmp-" in k or ".bak-" in k]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_eboot_swap_recovers_from_partial_upload_corrupt_readback_and_rename_failure(self):
+        v1 = self.dir / "v1.vpk"
+        v2 = self.dir / "v2.vpk"
+        make_full_vpk(v1, eboot=b"EBOOT-GOOD-LIVE-1111", extra={"cg/a.cg": b"shader-a"})
+        make_full_vpk(v2, eboot=b"EBOOT-NEW-CANDIDATE!", extra={"cg/a.cg": b"shader-a"})
+        meta2 = run.inspect_vpk(v2)
+
+        # 1. Partial/dropped temp upload: live eboot untouched, temp removed, falls back to full install
+        c1 = SizedFakeConsole()
+        c1.install(v1)
+        orig_put = c1.put_bytes
+
+        def partial_put(data, p):
+            orig_put(data[:4], p)
+            raise EOFError("dropped mid-STOR")
+
+        c1.put_bytes = partial_put
+        with self.assertRaises(run._EbootSwapFailed):
+            run._atomic_replace_eboot(c1, v2, meta2, "ux0:app/DEMO00001")
+        self.assertEqual(c1.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-GOOD-LIVE-1111")
+        self.assertEqual([k for k in c1.files if ".tmp-" in k or ".bak-" in k], [])
+
+        # 2. Same-size corrupted temp readback: SHA-256 mismatch aborts before touching live eboot
+        c2 = SizedFakeConsole()
+        c2.install(v1)
+        orig_put2 = c2.put_bytes
+
+        def corrupt_put(data, p):
+            orig_put2(b"X" * len(data), p)
+
+        c2.put_bytes = corrupt_put
+        with self.assertRaises(run._EbootSwapFailed) as e:
+            run._atomic_replace_eboot(c2, v2, meta2, "ux0:app/DEMO00001")
+        self.assertIn("verification failed", str(e.exception))
+        self.assertEqual(c2.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-GOOD-LIVE-1111")
+        self.assertEqual([k for k in c2.files if ".tmp-" in k or ".bak-" in k], [])
+
+        # 3. Failure on second rename (tmp -> live) after live -> bak: restores backup into live eboot
+        c3 = SizedFakeConsole()
+        c3.install(v1)
+        orig_rename = c3.rename
+
+        def fail_second_rename(a, b):
+            if ".tmp-" in a and b.endswith("/eboot.bin"):
+                raise ftplib.error_perm("550 rename failed")
+            return orig_rename(a, b)
+
+        c3.rename = fail_second_rename
+        with self.assertRaises(run._EbootSwapFailed) as e:
+            run._atomic_replace_eboot(c3, v2, meta2, "ux0:app/DEMO00001")
+        self.assertIn("restored previous eboot", str(e.exception))
+        self.assertEqual(c3.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-GOOD-LIVE-1111")
+        self.assertEqual([k for k in c3.files if ".tmp-" in k or ".bak-" in k], [])
+
+        # End-to-end deploy_vpk falls back to full install when _atomic_replace_eboot fails
+        c3.rename = fail_second_rename
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = run.deploy_vpk(c3, v2, meta2, mode="auto")
+        self.assertEqual(res["method"], "full")
+        self.assertEqual(len(c3.installed), 2)
+        self.assertEqual(c3.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-NEW-CANDIDATE!")
+
+        # 4. Lost FTP reply AFTER rename lands reconciles cleanly and finishes swap with no leftovers
+        c4 = SizedFakeConsole()
+        c4.install(v1)
+        orig_rename4 = c4.rename
+        dropped = {"n": 0}
+
+        def drop_reply_after_rename(a, b):
+            orig_rename4(a, b)
+            if dropped["n"] < 2:
+                dropped["n"] += 1
+                raise EOFError("reply lost after rename")
+
+        c4.rename = drop_reply_after_rename
+        with contextlib.redirect_stdout(io.StringIO()):
+            res4 = run.deploy_vpk(c4, v2, meta2, mode="auto")
+        self.assertEqual(res4["method"], "eboot-only")
+        self.assertEqual(c4.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-NEW-CANDIDATE!")
+        self.assertEqual([k for k in c4.files if ".tmp-" in k or ".bak-" in k], [])
+
+    def test_incomplete_listing_and_unexpected_promoter_files_force_full_install(self):
+        v1 = self.dir / "v1.vpk"
+        v2 = self.dir / "v2.vpk"
+        make_full_vpk(v1, eboot=b"EBOOT-1", extra={"cg/a.cg": b"shader-a"})
+        make_full_vpk(v2, eboot=b"EBOOT-2", extra={"cg/a.cg": b"shader-a"})
+        meta2 = run.inspect_vpk(v2)
+
+        # 1. Subdirectory listing returning None (FTP 550) must NOT look like an empty/matching tree -> full install
+        c1 = SizedFakeConsole()
+        c1.install(v1)
+        orig_listing = c1.listing
+        c1.listing = lambda f: None if f == "ux0:app/DEMO00001/cg" else orig_listing(f)
+        with contextlib.redirect_stdout(io.StringIO()):
+            res1 = run.deploy_vpk(c1, v2, meta2, mode="auto")
+        self.assertEqual(res1["method"], "full")
+        self.assertIn("incomplete FTP listing", res1["reason"])
+
+        # 2. Unexpected file under sce_sys/package/ or sce_pfs/ must trigger full install (only exact promoter files ignored)
+        for rogue in ("sce_sys/package/rogue.bin", "sce_pfs/rogue.bin"):
+            with self.subTest(rogue=rogue):
+                c2 = SizedFakeConsole()
+                c2.install(v1)
+                c2.files[f"ux0:app/DEMO00001/{rogue}"] = b"UNEXPECTED"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    res2 = run.deploy_vpk(c2, v2, meta2, mode="auto")
+                self.assertEqual(res2["method"], "full")
+                self.assertIn("extra", res2["reason"])
+
+        # 3. Exact promoter files (including sce_pfs/files.db) and mixed-case paths on exFAT allow eboot-only deploy
+        c3 = SizedFakeConsole()
+        c3.install(v1)
+        c3.files["ux0:app/DEMO00001/sce_pfs/files.db"] = b"DB"
+        # Rename installed paths to mixed case to simulate case-insensitive exFAT differences
+        for old_k in list(c3.files):
+            if old_k.startswith("ux0:app/DEMO00001/"):
+                rel = old_k[len("ux0:app/DEMO00001/"):]
+                c3.files["ux0:app/DEMO00001/" + rel.upper()] = c3.files.pop(old_k)
+        with contextlib.redirect_stdout(io.StringIO()):
+            res3 = run.deploy_vpk(c3, v2, meta2, mode="auto")
+        self.assertEqual(res3["method"], "eboot-only")
+        self.assertEqual(c3.files["ux0:app/DEMO00001/eboot.bin"], b"EBOOT-2")
 
     def test_deploy_falls_back_to_full_install_on_any_non_eboot_diff(self):
         v1 = self.dir / "v1.vpk"
@@ -1349,15 +1498,15 @@ class DeployAndIntegrity(Quick):
         stage_sha = digest("stage-1")
         manifest_bytes = b"MANIFEST-BYTES"
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-        c.files[f"{data_dir}/globalgamemanagers"] = b"ggm"
-        c.files[f"{data_dir}/.radical-stage"] = (stage_sha + "\n").encode()
-        c.files[f"{data_dir}/{device.OWNER_FILE}"] = device.owner_marker("stager", stage_sha)
-        c.files[f"{data_dir}/radical-textures.required"] = (manifest_sha + "\n").encode()
-        c.files[f"{data_dir}/radical-textures/manifest.bin"] = manifest_bytes
+        put_staged_data(c, data_dir, stage_sha, {
+            "globalgamemanagers": b"ggm",
+            "radical-textures.required": (manifest_sha + "\n").encode(),
+            "radical-textures/manifest.bin": manifest_bytes,
+        })
 
         # All matching -> passes and returns hashes
         rep = run.verify_integrity(
-            c, meta, data_dir, "", verify_eboot_hash=True,
+            c, meta, data_dir, "", verify_eboot_hash=True, verify_app_tree=True,
             expect_build_id=meta.build_id, expect_data_sha=manifest_sha[:12],
             expect_shader_sha=meta.shader_cache_sha256[:12],
         )
@@ -1388,12 +1537,24 @@ class DeployAndIntegrity(Quick):
         self.assertIn("eboot.bin", str(e.exception))
         c.files["ux0:app/DEMO00001/eboot.bin"] = b"EBOOT-BIN"
 
-        # Mismatched radical-textures.required vs manifest.bin (stale staged data)
+        # Mismatched radical-textures.required vs manifest.bin (stale staged data; manifest updated too so stage check passes)
         c.files[f"{data_dir}/radical-textures/manifest.bin"] = b"OLD-MANIFEST"
         with self.assertRaises(device.Failed) as e:
             run.verify_integrity(c, meta, data_dir, "")
+        self.assertIn("changed size", str(e.exception))
+        put_staged_data(c, data_dir, stage_sha, {
+            "globalgamemanagers": b"ggm",
+            "radical-textures.required": (manifest_sha + "\n").encode(),
+            "radical-textures/manifest.bin": b"OLD-MANIFEST",
+        })
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, data_dir, "")
         self.assertIn("texture substitution pack mismatch", str(e.exception))
-        c.files[f"{data_dir}/radical-textures/manifest.bin"] = manifest_bytes
+        put_staged_data(c, data_dir, stage_sha, {
+            "globalgamemanagers": b"ggm",
+            "radical-textures.required": (manifest_sha + "\n").encode(),
+            "radical-textures/manifest.bin": manifest_bytes,
+        })
 
         # Cross-console integrity check: identical passes, differing stage_digest fails unless allow_stage_diff=True,
         # while differing texture_subst_sha256 always fails even with allow_stage_diff=True.
@@ -1409,6 +1570,99 @@ class DeployAndIntegrity(Quick):
         with self.assertRaises(device.Failed) as e:
             run.check_cross_console_integrity([rep, rep_bad_subst], allow_stage_diff=True)
         self.assertIn("texture substitution pack", str(e.exception))
+
+    def test_verify_staged_data_detects_post_staging_edits(self):
+        """A recorded .radical-stage digest is never trusted blindly: missing manifest, missing/extra files,
+        size changes, and same-size content edits to key/small staged files all fail verification."""
+        data_dir = "ux0:radical-data/demo/Data"
+        stage_sha = digest("stage-live")
+        base_files = {
+            "globalgamemanagers": b"GGM-CONTENT-1234",
+            "boot.config": b"wait-for-native-debugger=0\n",
+            "level0": b"L" * 8192,
+        }
+
+        # 1. Missing .radical-stage.json when .radical-stage is present
+        c = SizedFakeConsole()
+        put_staged_data(c, data_dir, stage_sha, base_files)
+        del c.files[f"{data_dir}/.radical-stage.json"]
+        with self.assertRaises(device.Failed) as e:
+            run._verify_staged_data(c, data_dir)
+        self.assertIn(".radical-stage.json", str(e.exception))
+
+        # 2. Missing staged file
+        c = SizedFakeConsole()
+        put_staged_data(c, data_dir, stage_sha, base_files)
+        del c.files[f"{data_dir}/level0"]
+        with self.assertRaises(device.Failed) as e:
+            run._verify_staged_data(c, data_dir)
+        self.assertIn("missing", str(e.exception))
+
+        # 3. Extra staged file added after staging
+        c = SizedFakeConsole()
+        put_staged_data(c, data_dir, stage_sha, base_files)
+        c.files[f"{data_dir}/extra.assets"] = b"ROGUE"
+        with self.assertRaises(device.Failed) as e:
+            run._verify_staged_data(c, data_dir)
+        self.assertIn("extra", str(e.exception))
+
+        # 4. Size changed on large file
+        c = SizedFakeConsole()
+        put_staged_data(c, data_dir, stage_sha, base_files)
+        c.files[f"{data_dir}/level0"] = b"L" * 4096
+        with self.assertRaises(device.Failed) as e:
+            run._verify_staged_data(c, data_dir)
+        self.assertIn("changed size", str(e.exception))
+
+        # 5. Same-size byte edit to globalgamemanagers (or small file <= 4096 B) fails SHA-256 re-hash
+        for target, edited in (
+            ("globalgamemanagers", b"GGM-CONTENT-9999"),
+            ("boot.config", b"wait-for-native-debugger=1\n"),
+        ):
+            with self.subTest(target=target):
+                c = SizedFakeConsole()
+                put_staged_data(c, data_dir, stage_sha, base_files)
+                c.files[f"{data_dir}/{target}"] = edited
+                with self.assertRaises(device.Failed) as e:
+                    run._verify_staged_data(c, data_dir)
+                self.assertIn("changed after staging", str(e.exception))
+
+    def test_ab_no_install_verifies_full_app_tree_before_run_one(self):
+        """ab --no-install verifies every installed non-eboot file (cg/*, sce_sys/param.sfo, extra files),
+        not just eboot.bin and shader-cache.bin."""
+        vpk = self.dir / "app.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-OK", shader_cache=b"SC-OK", extra={"cg/a.cg": b"CG-GOOD"})
+        meta = run.inspect_vpk(vpk)
+        data_dir = "ux0:radical-data/demo/Data"
+        stage_sha = digest("stage-noinst")
+
+        def make_args():
+            return argparse.Namespace(
+                vpk=str(vpk), frames=10, seconds=60,
+                env=[], env_a=["RADICAL_X=0"], env_b=["RADICAL_X=1"],
+                label_a="A", label_b="B", input=None, clear_saves=False, keep_cache=True,
+                no_install=True, deploy="auto", window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+                stall_ms=50.0, expect_build_id=None, expect_data_sha=None, expect_shader_sha=None,
+                allow_data_diff=False,
+            )
+
+        for label, mutate, expect_err in (
+            ("stale cg shader (same size)",
+             lambda con: con.files.__setitem__("ux0:app/DEMO00001/cg/a.cg", b"CG-OLD!"), "hash mismatch"),
+            ("stale param.sfo",
+             lambda con: con.files.__setitem__("ux0:app/DEMO00001/sce_sys/param.sfo", make_sfo("DEMO99999")), "hash mismatch"),
+            ("stale extra app file",
+             lambda con: con.files.__setitem__("ux0:app/DEMO00001/cg/stale.cg", b"OLD"), "extra"),
+        ):
+            with self.subTest(label):
+                c = SizedFakeConsole()
+                c.install(vpk)
+                put_staged_data(c, data_dir, stage_sha, {"globalgamemanagers": b"ggm"})
+                mutate(c)
+                with mock.patch.object(run, "launch_and_wait", side_effect=AssertionError("must not launch")), \
+                        self.assertRaises(device.Failed) as e:
+                    run._run_ab_on_console(c, meta, make_args(), ["A", "B"], self.dir / f"noinst-{label[:6]}")
+                self.assertIn(expect_err, str(e.exception))
 
 
 class AbRunner(Quick):
@@ -1525,12 +1779,11 @@ class AbRunner(Quick):
         vpk = self.dir / "ab.vpk"
         make_full_vpk(vpk, eboot=b"EBOOT-AB", shader_cache=b"SC-AB")
         meta = run.inspect_vpk(vpk)
-        c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
-        c.files["ux0:radical-data/demo/Data/.radical-stage"] = (digest("stage-ab") + "\n").encode()
+        put_staged_data(c, "ux0:radical-data/demo/Data", digest("stage-ab"), {"globalgamemanagers": b"ggm"})
 
         seen_envs = []
 
-        def fake_launch(con, title, log_path, marker_re, seconds, perf_log):
+        def fake_launch(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
             out_dir = f"ux0:data/radical-game/{title}"
             rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
             seen_envs.append(rtxt)
@@ -1578,6 +1831,282 @@ class AbRunner(Quick):
 
         summary = run.summarize_ab([res], label_a="off", label_b="on", wall_total_s=100.0)
         self.assertAlmostEqual(summary["per_device"][0]["delta"]["work_p50_ms"], -10.0)
+
+    def test_ab_blocks_state_data_diff_unless_allowed_and_verifies_effective_inputs(self):
+        """A/B rejects differing data/pack/shader overrides between A and B unless --allow-data-diff is set,
+        and always verifies the effective paths (including shared --env overrides) rather than radical-game.txt alone."""
+        vpk = self.dir / "ab-data.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-D", shader_cache=b"SC-D")
+        meta = run.inspect_vpk(vpk)
+
+        def base_args(**overrides):
+            kw = dict(
+                vpk=str(vpk), frames=20, seconds=60,
+                env=[], env_a=[], env_b=[],
+                label_a="A", label_b="B", input=None, clear_saves=False, keep_cache=True,
+                no_install=False, deploy="auto", window="10-19", window_marker=run.DEFAULT_WINDOW_MARKER,
+                stall_ms=50.0, expect_build_id=None, expect_data_sha=None, expect_shader_sha=None,
+                allow_data_diff=False,
+            )
+            kw.update(overrides)
+            return argparse.Namespace(**kw)
+
+        # 1. State B overriding RADICAL_DATA, RADICAL_TEXTURE_PACK, RADICAL_TEXTURE_SUBST, or RADICAL_SHADER_CACHE
+        #    is refused BEFORE deploy unless --allow-data-diff is passed.
+        for env_b in (
+            ["RADICAL_DATA=ux0:radical-data/other/Data"],
+            ["RADICAL_TEXTURE_PACK=ux0:radical-data/demo/pack-b/manifest.bin"],
+            ["RADICAL_TEXTURE_SUBST=ux0:radical-data/demo/subst-b/manifest.bin"],
+            ["RADICAL_SHADER_CACHE=ux0:radical-data/demo/sc-b.bin"],
+        ):
+            with self.subTest(env_b=env_b):
+                c = SizedFakeConsole()
+                with self.assertRaises(device.Failed) as e:
+                    run._run_ab_on_console(c, meta, base_args(env_b=env_b), ["A", "B"], self.dir / "nope")
+                self.assertIn("--allow-data-diff", str(e.exception))
+                self.assertEqual(c.installed, [])
+
+        # 2. Shared --env RADICAL_DATA=ux0:radical-data/alt/Data verifies alt/Data (NOT radical-game.txt's demo/Data)
+        c_alt = SizedFakeConsole()
+        put_staged_data(c_alt, "ux0:radical-data/demo/Data", digest("demo"), {"globalgamemanagers": b"demo-ggm"})
+        # alt/Data is NOT staged yet -> must fail before deploy
+        with self.assertRaises(SystemExit) as e:
+            run._run_ab_on_console(
+                c_alt, meta, base_args(env=["RADICAL_DATA=ux0:radical-data/alt/Data"]),
+                ["A", "B"], self.dir / "alt-missing",
+            )
+        self.assertIn("ux0:radical-data/alt/Data", str(e.exception))
+        self.assertEqual(c_alt.installed, [])
+
+        # 3. With --allow-data-diff, both A and B effective inputs are verified and each run pins its own pack SHA
+        c_diff = SizedFakeConsole()
+        put_staged_data(c_diff, "ux0:radical-data/demo/Data", digest("stage-a"), {"globalgamemanagers": b"ggm-a"})
+        put_staged_data(c_diff, "ux0:radical-data/alt/Data", digest("stage-b"), {"globalgamemanagers": b"ggm-b"})
+        c_diff.files["ux0:radical-data/demo/pack-a.bin"] = b"PACK-A"
+        c_diff.files["ux0:radical-data/alt/pack-b.bin"] = b"PACK-B"
+        sha_a = hashlib.sha256(b"PACK-A").hexdigest()
+        sha_b = hashlib.sha256(b"PACK-B").hexdigest()
+        seen_run_txt = []
+
+        def fake_launch(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen_run_txt.append(rtxt)
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files[f"{out_dir}/radical.log"] = f"I host     env RADICAL_RUN_ID={rid}\nI host     RESULT exit 0\n".encode()
+            rows = ["frame\twork_ms\thost_ms"] + [f"{f}\t30.0\t0.0" for f in range(20)]
+            con.files[f"{out_dir}/frames.tsv"] = ("\n".join(rows) + "\n").encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 20\n"
+            return b"RESULT exit 0", 5.0, "ended"
+
+        args_diff = base_args(
+            env_a=["RADICAL_DATA=ux0:radical-data/demo/Data", "RADICAL_TEXTURE_PACK=ux0:radical-data/demo/pack-a.bin"],
+            env_b=["RADICAL_DATA=ux0:radical-data/alt/Data", "RADICAL_TEXTURE_PACK=ux0:radical-data/alt/pack-b.bin"],
+            allow_data_diff=True,
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c_diff, meta, args_diff, ["A", "B"], self.dir / "out-diff")
+        self.assertTrue(all(r["rc"] == 0 for r in res["runs"]))
+        self.assertEqual(res["integrity"]["stage_digest"], digest("stage-a"))
+        self.assertEqual(res["integrity"]["state_b"]["stage_digest"], digest("stage-b"))
+        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={sha_a}\n", seen_run_txt[0])
+        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={sha_b}\n", seen_run_txt[1])
+
+    def test_incomplete_or_missing_measurement_window_fails_ab_and_is_excluded(self):
+        """Missing frames.tsv, truncated measurement windows, or gaps inside [lo, hi] fail the run, report
+        missing frames, exclude that run from A/B deltas, and fail the A/B summary."""
+        # 1. Missing frames.tsv
+        d_miss = self.dir / "win-missing"
+        d_miss.mkdir()
+        (d_miss / "radical.log").write_text("I Debug    frames=20-39\nI host     RESULT exit 0\n", encoding="utf-8")
+        m_miss = run.parse_run_metrics(d_miss)
+        self.assertFalse(m_miss["window_complete"])
+        self.assertEqual(m_miss["missing_frame_count"], 20)
+        self.assertIn("missing", m_miss["window_error"])
+
+        # 2. Truncated window (frames=20-39 in log, but frames.tsv only has 0..30)
+        d_trunc = self.dir / "win-trunc"
+        d_trunc.mkdir()
+        (d_trunc / "radical.log").write_text("I Debug    frames=20-39\nI host     RESULT exit 0\n", encoding="utf-8")
+        rows = ["frame\twork_ms\thost_ms"] + [f"{f}\t40.0\t0.0" for f in range(31)]
+        (d_trunc / "frames.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        m_trunc = run.parse_run_metrics(d_trunc)
+        self.assertFalse(m_trunc["window_complete"])
+        self.assertEqual(m_trunc["missing_frame_count"], 9)
+        self.assertEqual(m_trunc["missing_frames"], "31-39")
+        self.assertIn("31-39", m_trunc["window_error"])
+
+        # 3. Gap inside explicit --window (missing 25-27)
+        d_gap = self.dir / "win-gap"
+        d_gap.mkdir()
+        (d_gap / "radical.log").write_text("I host     RESULT exit 0\n", encoding="utf-8")
+        rows_gap = ["frame\twork_ms\thost_ms"] + [f"{f}\t40.0\t0.0" for f in range(40) if f not in (25, 26, 27)]
+        (d_gap / "frames.tsv").write_text("\n".join(rows_gap) + "\n", encoding="utf-8")
+        m_gap = run.parse_run_metrics(d_gap, window="20-39")
+        self.assertFalse(m_gap["window_complete"])
+        self.assertEqual(m_gap["missing_frame_count"], 3)
+        self.assertEqual(m_gap["missing_frames"], "25-27")
+
+        # 4. End-to-end _run_ab_on_console fails run B when its measurement window is truncated even if RESULT exit 0
+        c = SizedFakeConsole()
+        vpk = self.dir / "ab-win.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-W", shader_cache=b"SC-W")
+        meta = run.inspect_vpk(vpk)
+        put_staged_data(c, "ux0:radical-data/demo/Data", digest("stage-w"), {"globalgamemanagers": b"ggm"})
+
+        def fake_launch_trunc(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            is_b = "env RADICAL_OPT=1" in rtxt
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                f"I Debug    RUB_PERF_SEG seg=1/1 frames=20-39 n=20\n"
+                f"I host     RESULT exit 0\n"
+            ).encode()
+            # State A has all 40 frames (0..39); State B truncates at frame 30 (missing 31-39)
+            n_frames = 31 if is_b else 40
+            frows = ["frame\twork_ms\thost_ms"] + [f"{f}\t35.0\t0.0" for f in range(n_frames)]
+            con.files[f"{out_dir}/frames.tsv"] = ("\n".join(frows) + "\n").encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 40\n"
+            return b"RESULT exit 0", 10.0, "ended"
+
+        args = argparse.Namespace(
+            vpk=str(vpk), frames=40, seconds=60,
+            env=[], env_a=["RADICAL_OPT=0"], env_b=["RADICAL_OPT=1"],
+            label_a="off", label_b="on", input=None, clear_saves=False, keep_cache=True,
+            no_install=False, deploy="auto", window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+            stall_ms=50.0, expect_build_id=None, expect_data_sha=None, expect_shader_sha=None,
+            allow_data_diff=False,
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch_trunc), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c, meta, args, ["A", "B"], self.dir / "out-trunc")
+
+        self.assertEqual(res["runs"][0]["rc"], 0)
+        self.assertEqual(res["runs"][1]["rc"], 1)
+        self.assertIn("31-39", res["runs"][1]["why"])
+
+        # Even if a caller passed rc=0 with window_complete=False, summarize_ab still excludes it and fails A/B
+        res["runs"][1]["rc"] = 0
+        summary = run.summarize_ab([res], label_a="off", label_b="on", wall_total_s=25.0)
+        self.assertFalse(summary["all_passed"])
+        self.assertIsNotNone(summary["per_device"][0]["A"])
+        self.assertIsNone(summary["per_device"][0]["B"])
+        self.assertIsNone(summary["per_device"][0]["delta"])
+        self.assertIsNone(summary["combined_delta"])
+        text = run.format_ab_summary(summary)
+        self.assertIn("MISSING=31-39", text)
+        self.assertIn("Status: FAIL", text)
+
+    def test_cancellation_mid_run_waits_for_quit_cleanup_and_lock_release(self):
+        """Mid-run abort.json cancels launch_and_wait promptly, runs device.end_run (quit + marker removal),
+        removes run.txt and input.txt, and stops before the next scheduled run; _WorkerPool.shutdown waits for
+        a ready worker to finish cleanup before escalating."""
+        c = SizedFakeConsole()
+        vpk = self.dir / "ab-abort.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-ABT", shader_cache=b"SC-ABT")
+        meta = run.inspect_vpk(vpk)
+        put_staged_data(c, "ux0:radical-data/demo/Data", digest("stage-abt"), {"globalgamemanagers": b"ggm"})
+        inp = self.dir / "inp.txt"
+        inp.write_text("0 press cross\n", encoding="utf-8")
+        abort_path = self.dir / "abort.json"
+
+        # Simulate launch_and_wait polling once, seeing the title running, then abort.json appearing
+        polls = {"n": 0}
+        orig_get = c.get_or_none
+
+        def poll_then_abort(p):
+            if p.endswith("/radical.log"):
+                polls["n"] += 1
+                c.app = "DEMO00001 Demo"
+                if polls["n"] >= 2:
+                    run._write_json_atomic(abort_path, {"abort": True})
+                return None
+            return orig_get(p)
+
+        c.get_or_none = poll_then_abort
+        args = argparse.Namespace(
+            vpk=str(vpk), frames=40, seconds=60,
+            env=[], env_a=["RADICAL_OPT=0"], env_b=["RADICAL_OPT=1"],
+            label_a="A", label_b="B", input=str(inp), clear_saves=False, keep_cache=True,
+            no_install=False, deploy="auto", window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+            stall_ms=50.0, expect_build_id=None, expect_data_sha=None, expect_shader_sha=None,
+            allow_data_diff=False,
+        )
+        with mock.patch.object(run.time, "sleep", lambda s: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(
+                c, meta, args, ["A", "B", "B", "A"], self.dir / "out-abort", abort_path=abort_path,
+            )
+        self.assertTrue(res["aborted"])
+        self.assertEqual(len(res["runs"]), 1)  # stopped after run 1, never started run 2
+        self.assertEqual(res["runs"][0]["why"], "aborted")
+        self.assertEqual(c.app, "none")  # title quit confirmed
+        self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", c.files)
+        self.assertNotIn("ux0:data/radical-game/DEMO00001/input.txt", c.files)
+        self.assertNotIn(f"{device.RUNS}/DEMO00001", c.files)  # run marker removed
+
+        # Verify _WorkerPool.shutdown waits for a ready worker to finish cleanup (and does NOT prematurely terminate)
+        ctrl_ready = self.dir / "pool-ready"
+        ctrl_ready.mkdir()
+        run._write_json_atomic(ctrl_ready / "ready.json", {"host": HOST, "pid": 123})
+        cleaned = self.dir / "cleaned.flag"
+        script = (
+            "import pathlib, time; "
+            f"abort = pathlib.Path({str(ctrl_ready / 'abort.json')!r}); "
+            "t0 = time.monotonic()\n"
+            "while not abort.is_file() and time.monotonic() - t0 < 10: time.sleep(0.05)\n"
+            "time.sleep(0.4)\n"
+            f"pathlib.Path({str(cleaned)!r}).write_text('done', encoding='utf-8')\n"
+        )
+        proc = run.subprocess.Popen([sys.executable, "-I", "-c", script])
+        pool = run._WorkerPool()
+        pool.add(HOST, proc, ctrl_ready)
+        pool.shutdown(grace_s=10.0, non_ready_s=0.1)
+        self.assertEqual(proc.poll(), 0)
+        self.assertTrue(cleaned.is_file())
+
+    def test_cancellation_during_acquisition_releases_all_locks_and_workers(self):
+        """A KeyboardInterrupt mid-acquisition cleans up every already-spawned lock.py wrapper (releasing acquired
+        locks and terminating waiting wrappers) so zero locks are stranded."""
+        if os.name != "nt":
+            self.skipTest("lock.py is Windows-only")
+        cfg_dir = Path(tempfile.mkdtemp(prefix="radical-ab-int-"))
+        lock1 = cfg_dir / "c1.lock"
+        lock2 = cfg_dir / "c2.lock"
+        cfg = cfg_dir / "local.json"
+        cfg.write_text(json.dumps({"consoles": {
+            HOST: {"lock": str(lock1)},
+            FALLBACK: {"lock": str(lock2)},
+        }}), encoding="utf-8")
+        # Hold HOST's lock so FALLBACK acquires immediately while HOST stays non-ready/exits busy
+        lock1.write_text("other: busy 10:00\n", encoding="utf-8")
+
+        ctrl_root = cfg_dir / "ctrl"
+        ctrl_root.mkdir()
+        ticks = {"n": 0}
+
+        def interrupt_once_locked(s):
+            ticks["n"] += 1
+            # Trigger even as soon as lock2 is acquired (before ready.json lands) to test _worker_holds_lock too.
+            if lock2.is_file() or (ctrl_root / run._host_slug(FALLBACK) / "ready.json").is_file() or ticks["n"] > 100:
+                raise KeyboardInterrupt("simulated Ctrl-C during acquisition")
+            REAL_SLEEP(s)
+
+        pool = run._WorkerPool()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(run.time, "sleep", side_effect=interrupt_once_locked):
+                with self.assertRaises(KeyboardInterrupt):
+                    run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: interrupt", wait_s=30, pool=pool)
+            with mock.patch.object(run.time, "sleep", REAL_SLEEP):
+                pool.shutdown(grace_s=15.0, non_ready_s=0.2)
+        self.assertFalse(lock2.exists(), "acquired lock2 must be released after interrupt during acquisition")
+        self.assertTrue(lock1.exists(), "foreign busy lock1 must not be touched")
 
     def test_parallel_acquire_skips_busy_console_and_uses_free_one(self):
         """With two configured consoles and one lock held, _acquire_ab_workers skips the busy console and runs on the
