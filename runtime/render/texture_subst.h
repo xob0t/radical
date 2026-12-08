@@ -12,6 +12,9 @@
 
 #include "serialize/classes.h"
 
+namespace radical::gfx {
+enum class Format : uint8_t;
+}
 namespace radical::render {
 class Texture2D;
 }
@@ -42,6 +45,8 @@ bool approved_readable(const std::string& file, int64_t path_id, const serialize
 
 // The stored size of the texture (asset file, path ID) the pack lists, for _TexelSize before its texels are read.
 bool stored_size(const std::string& file, int64_t path_id, int& width, int& height);
+// The stored size, device format and mip count of a pack-listed texture, before its texels are read.
+bool stored_desc(const std::string& file, int64_t path_id, int& width, int& height, gfx::Format& format, int& mips);
 
 enum class Load {
     NotListed,  // no pack, or the pack doesn't list it: read the asset's own data

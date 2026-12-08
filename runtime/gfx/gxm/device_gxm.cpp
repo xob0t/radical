@@ -493,6 +493,30 @@ public:
     }
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
     size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
+    size_t prewarm_texture_working_set(size_t additional_bytes) override {
+        if (!heaps_[0]) return 0;
+        constexpr size_t kKeepCdramFree = size_t(24) << 20;
+        constexpr size_t kMinHeadroom = size_t(4) << 20;
+        const gxm::HeapStats st = heaps_[0]->stats();
+        const gxm::FreeMemory fm = gxm::free_memory();
+        const size_t need = st.used + additional_bytes + kMinHeadroom;
+        const size_t target = gxm::prewarm_target(need, st.reserved, fm.kernel_cdram, kKeepCdramFree, kCdramBlock);
+        if (target <= st.reserved) return st.reserved;
+        return heaps_[0]->prewarm(target);
+    }
+    bool can_prewarm_textures(size_t next_bytes = 0) const override {
+        // Keep at least 16 MiB of free CDRAM after admitting `next_bytes` so optional scene
+        // prewarming never falls back to LPDDR or starves render targets.
+        constexpr size_t kMinFreeCdram = size_t(16) << 20;
+        constexpr size_t kDedicatedThreshold = size_t(8) << 20;
+        const gxm::FreeMemory fm = gxm::free_memory();
+        const size_t free_cdram = fm.heap_cdram + fm.kernel_cdram;
+        if (free_cdram < kMinFreeCdram) return false;
+        if (next_bytes >= kDedicatedThreshold) {
+            return fm.kernel_cdram >= kMinFreeCdram && fm.kernel_cdram - kMinFreeCdram >= next_bytes;
+        }
+        return free_cdram - kMinFreeCdram >= next_bytes;
+    }
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind);

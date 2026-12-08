@@ -289,6 +289,20 @@ public:
     // padding and allocation granules included), and what an existing texture took.
     virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
     virtual size_t texture_memory(const Texture* t) { return t ? texture_memory_for(t->desc) : 0; }
+    // Pre-allocates shared texture memory blocks for `additional_bytes` of upcoming texture uploads
+    // (plus working-set headroom) without violating backend free-memory reserves. Returns the
+    // reserved shared bytes after prewarm (0 if the backend does not prewarm).
+    virtual size_t prewarm_texture_working_set(size_t additional_bytes) {
+        (void)additional_bytes;
+        return 0;
+    }
+    // Whether the device has enough fast texture memory headroom to admit an optional prewarm
+    // upload of `next_bytes` without spilling to slower memory or starving render targets (true
+    // by default on PC).
+    virtual bool can_prewarm_textures(size_t next_bytes = 0) const {
+        (void)next_bytes;
+        return true;
+    }
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
     // Whether create_texture can make a texture of this description (format and size) and sample it. The renderer
