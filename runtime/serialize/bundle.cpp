@@ -85,6 +85,45 @@ long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst
     return static_cast<long>(op);
 }
 
+long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, size_t target_len) {
+    if (target_len == 0) return 0;
+    size_t ip = 0, op = 0;
+    while (ip < src_len && op < target_len) {
+        uint8_t token = src[ip++];
+        size_t lit = token >> 4;
+        if (lit == 15) {
+            uint8_t b;
+            do {
+                if (ip >= src_len) return -1;
+                b = src[ip++];
+                lit += b;
+            } while (b == 255);
+        }
+        if (lit > src_len - ip) return -1;
+        const size_t lit_take = lit < (target_len - op) ? lit : (target_len - op);
+        std::memcpy(dst + op, src + ip, lit_take);
+        ip += lit;
+        op += lit_take;
+        if (op >= target_len || ip >= src_len) break;
+        if (src_len - ip < 2) return -1;
+        size_t off = static_cast<size_t>(src[ip]) | static_cast<size_t>(src[ip + 1]) << 8;
+        ip += 2;
+        if (off == 0 || off > op) return -1;
+        size_t match = (token & 15) + 4;
+        if ((token & 15) == 15) {
+            uint8_t b;
+            do {
+                if (ip >= src_len) return -1;
+                b = src[ip++];
+                match += b;
+            } while (b == 255);
+        }
+        const size_t match_take = match < (target_len - op) ? match : (target_len - op);
+        for (size_t k = 0; k < match_take; ++k, ++op) dst[op] = dst[op - off];  // overlapping copy
+    }
+    return static_cast<long>(op);
+}
+
 bool Bundle::is_bundle(IFile& file) {
     char sig[8];
     return file.size() >= 8 && file.read(0, sig, 8) && std::memcmp(sig, "UnityFS", 8) == 0;

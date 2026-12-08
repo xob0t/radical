@@ -224,6 +224,34 @@ ShaderCacheStats shader_cache_stats() {
     return s;
 }
 
+bool has_precompiled_entry(Stage stage, const std::string& source, const std::vector<std::string>& defines) {
+    if (compile_options_text() != render::kCgCompileOptions) return false;
+    const uint64_t key = cache_key(stage, source, defines);
+    std::string path;
+    bool is_pack = false;
+    bool need_load = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        path = g_precompiled_dir;
+        is_pack = g_precompiled_is_pack;
+        need_load = is_pack && !g_precompiled_loaded;
+    }
+    if (path.empty()) return false;
+    if (!is_pack) {
+        const std::string f = join_cache_file(path, key);
+        SceIoStat st;
+        return !f.empty() && sceIoGetstat(f.c_str(), &st) >= 0 && st.st_size > 0;
+    }
+    if (need_load) {
+        std::vector<uint8_t> dummy;
+        std::string label;
+        return read_precompiled_entry(key, dummy, label);
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
+    return e && uint64_t(e->offset) + e->size <= g_pack_bytes.size();
+}
+
 std::string cache_path(Stage stage, const std::string& source, const std::vector<std::string>& defines) {
     return cache_file(cache_key(stage, source, defines));
 }

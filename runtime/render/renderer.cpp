@@ -28,6 +28,10 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 
+#ifdef __vita__
+#include "gfx/gxm/gxm.h"
+#endif
+
 namespace radical::render {
 
 namespace {
@@ -186,6 +190,68 @@ std::vector<Queued> g_queue;
 uint64_t g_queue_order = 0;
 
 std::vector<RenderTexture*> g_temporaries;
+size_t g_temp_rt_budget_override = 0;
+bool g_temp_rt_reclaim_installed = false;
+
+size_t temp_rt_color_bytes(const RenderTexture* rt) {
+    if (!rt || !rt->color) return 0;
+    const gfx::TextureDesc& d = rt->color->desc;
+    if (d.width <= 0 || d.height <= 0) return 0;
+    size_t bytes = gfx::image_size(d.format, d.width, d.height);
+    if (d.mips > 1) bytes += bytes / 3;
+    return bytes;
+}
+
+size_t temp_rt_idle_budget() {
+    if (g_temp_rt_budget_override > 0) return g_temp_rt_budget_override;
+#ifdef __vita__
+    // 2.5 MiB holds one full-screen 960x544 RGBA8/RGBX8 post-process target (~1.99 MiB CDRAM) plus
+    // a small quarter-res auxiliary target, while keeping steady CDRAM usage tightly bounded.
+    constexpr size_t kVitaCdramHeadroomFloor = size_t(6) << 20;
+    if (gfx::gxm::free_memory().cdram_for_textures < kVitaCdramHeadroomFloor) return 0;
+    return (size_t(5) << 20) / 2u;
+#else
+    return size_t(16) << 20;
+#endif
+}
+
+void ensure_temp_rt_reclaim_installed() {
+    if (g_temp_rt_reclaim_installed) return;
+    g_temp_rt_reclaim_installed = true;
+    gfx::set_temp_rt_reclaim_handler([](size_t bytes) { return reclaim_idle_temporaries(bytes); });
+}
+
+void trim_temporary_pool() {
+    if (!shader_prewarm_postfx_enabled()) {
+        for (RenderTexture* rt : g_temporaries)
+            if (!rt->temporary_in_use && g_frame - rt->temporary_last_used > 15 && rt->created()) rt->release();
+        return;
+    }
+    const size_t budget = temp_rt_idle_budget();
+    // Only count stale (>15 frames unused) temporaries against the idle-retention budget: targets used
+    // every frame (e.g. GrabPass or always-on camera image effects) are part of the active working set
+    // and must not crowd out a pooled post-process target whose volume weight toggles between 0 and >0.
+    size_t total_stale = 0;
+    std::vector<RenderTexture*> stale;
+    for (RenderTexture* rt : g_temporaries) {
+        if (rt->temporary_in_use || !rt->created()) continue;
+        if (g_frame - rt->temporary_last_used > 15) {
+            total_stale += temp_rt_color_bytes(rt);
+            stale.push_back(rt);
+        }
+    }
+    if (total_stale <= budget || stale.empty()) return;
+    // Evict least-recently-used stale temporaries until retained stale color memory fits within the budget.
+    std::stable_sort(stale.begin(), stale.end(), [](const RenderTexture* a, const RenderTexture* b) {
+        return a->temporary_last_used < b->temporary_last_used;
+    });
+    for (RenderTexture* rt : stale) {
+        if (total_stale <= budget) break;
+        const size_t b = temp_rt_color_bytes(rt);
+        rt->release();
+        total_stale = (total_stale > b) ? (total_stale - b) : 0;
+    }
+}
 
 // Property ids of the values the engine fills.
 struct Builtins {
@@ -2743,9 +2809,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
                   g_queue.end());
     drop_destroyed_references();
-    // Temporaries unused for a while give back their memory.
-    for (RenderTexture* rt : g_temporaries)
-        if (!rt->temporary_in_use && g_frame - rt->temporary_last_used > 15 && rt->created()) rt->release();
+    // Temporaries unused for a while give back their memory when idle pool exceeds its budget.
+    trim_temporary_pool();
     // RenderTexture.Release() since the frame began: the device textures go now.
     for (Object* o : objects_of_class_raw(ClassID::RenderTexture)) {
         auto* rt = static_cast<RenderTexture*>(o);
@@ -3232,6 +3297,7 @@ bool read_back(RenderTexture* rt, int x, int y, int w, int h, std::vector<uint8_
 
 RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_format, int msaa, int mips, uint32_t flags,
                              int dimension, int volume_depth) {
+    ensure_temp_rt_reclaim_installed();
     for (RenderTexture* rt : g_temporaries) {
         if (rt->temporary_in_use || rt->width != w || rt->height != h || rt->color_format != color_format ||
             rt->depth_format != depth_format || rt->msaa != msaa || rt->dimension != dimension ||
@@ -3271,6 +3337,60 @@ void release_temporary(RenderTexture* rt) {
 void forget_temporary(RenderTexture* rt) {
     if (!rt) return;
     g_temporaries.erase(std::remove(g_temporaries.begin(), g_temporaries.end(), rt), g_temporaries.end());
+}
+
+size_t idle_temporary_color_bytes() {
+    size_t total = 0;
+    for (const RenderTexture* rt : g_temporaries)
+        if (rt && !rt->temporary_in_use && rt->created()) total += temp_rt_color_bytes(rt);
+    return total;
+}
+
+void set_temp_rt_budget_for_test(size_t bytes) { g_temp_rt_budget_override = bytes; }
+
+size_t reclaim_idle_temporaries(size_t bytes_needed) {
+    std::vector<RenderTexture*> idle;
+    for (RenderTexture* rt : g_temporaries)
+        if (rt && !rt->temporary_in_use && rt->created()) idle.push_back(rt);
+    if (idle.empty()) return 0;
+    std::stable_sort(idle.begin(), idle.end(), [](const RenderTexture* a, const RenderTexture* b) {
+        return a->temporary_last_used < b->temporary_last_used;
+    });
+    size_t freed = 0;
+    for (RenderTexture* rt : idle) {
+        const size_t b = temp_rt_color_bytes(rt);
+        rt->release();
+        freed += b;
+        if (bytes_needed > 0 && freed >= bytes_needed) break;
+    }
+    return freed;
+}
+
+void prewarm_postfx_temporary_rt() {
+    if (!shader_prewarm_postfx_enabled()) return;
+    gfx::Device* dev = device();
+    if (!dev) return;
+    int bw = 0, bh = 0;
+    dev->backbuffer_size(bw, bh);
+    if (bw <= 0 || bh <= 0) return;
+    // Find a live screen camera to match the exact format camera rendering will request when post-FX activates.
+    Camera* screen_cam = nullptr;
+    for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+        auto* cam = static_cast<Camera*>(o);
+        if (!cam || cam->is_destroyed() || cam->target_texture) continue;
+        screen_cam = cam;
+        if (cam->enabled && cam->game_object && cam->game_object->active_in_hierarchy()) break;
+    }
+    if (!screen_cam) return;
+    const int32_t fmt = camera_effect_format(screen_cam, dev);
+    RenderTexture* rt = get_temporary(bw, bh, fmt, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+    if (!rt) return;
+    const bool was_created = rt->created();
+    if (!was_created && rt->create()) {
+        RLOG("render", "prewarmed post-process temporary RT %dx%d (%.2f MiB color)", bw, bh,
+             double(temp_rt_color_bytes(rt)) / (1024.0 * 1024.0));
+    }
+    release_temporary(rt);
 }
 
 // Queued draws outlive the frame they were queued in (a camera's own items wait for that camera,

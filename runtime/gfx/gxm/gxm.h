@@ -133,6 +133,10 @@ void set_cache_dir(const std::string& dir);
 void set_precompiled_cache_dir(const std::string& dir);
 // Counters of pre-compiled hits, runtime cache hits, runtime compiles, and compiler module load state.
 ShaderCacheStats shader_cache_stats();
+// True when the pre-compiled GXP cache (app0:shader-cache.bin / dir) already holds a valid entry for these inputs,
+// without touching the runtime cache or loading SceShaccCg. Used by scene-load speculative warmup so unshipped
+// variants never trigger runtime compilation.
+bool has_precompiled_entry(Stage stage, const std::string& source, const std::vector<std::string>& defines);
 // Compiles Cg source for the vertex or fragment profile with "NAME" or "NAME=VALUE" defines.
 // `recompile` skips pre-compiled and runtime cache entries (deleting the runtime entry): for a cached program the
 // device rejected.

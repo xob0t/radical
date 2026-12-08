@@ -1644,9 +1644,13 @@ void probe_programs() {
         const render::SubShader* sub = sd.active();
         for (size_t pi = 0; pi < sub->passes.size(); pi++) {
             const render::ShaderPass& pass = sub->passes[pi];
+            render::expand_lazy_variants(sd, pass.vs);
+            render::expand_lazy_variants(sd, pass.ps);
             for (const render::ProgramVariant& vs : pass.vs.variants)
                 for (const render::ProgramVariant& ps : pass.ps.variants) {
                     if (vs.keywords != ps.keywords) continue;
+                    render::ensure_variant_ready(vs, true);
+                    render::ensure_variant_ready(ps, true);
                     std::string kw;
                     for (uint16_t k : vs.keywords)
                         if (k < sd.keyword_names.size()) kw += (kw.empty() ? "" : " ") + sd.keyword_names[k];

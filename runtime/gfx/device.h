@@ -432,7 +432,10 @@ extern bool g_grabs_disabled_for_test;
 // bytes that came back. It isn't called from inside itself. One handler; null removes it.
 using ReclaimHandler = std::function<size_t(size_t bytes)>;
 void set_reclaim_handler(ReclaimHandler handler);
-// For backends: what the handler gave back (0 without one, or from inside it).
+// Secondary reclaim handler invoked first under device-memory pressure (used by the renderer to
+// drop idle pooled temporary render targets before evicting texture-pack pages or spilling to LPDDR).
+void set_temp_rt_reclaim_handler(ReclaimHandler handler);
+// For backends: what the handlers gave back (0 without any, or from inside one).
 size_t reclaim_memory(size_t bytes);
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"

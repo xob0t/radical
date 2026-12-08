@@ -133,6 +133,21 @@ const CgProgram* pick_cg_pair_program(const CgProgram* vertex_own, const CgProgr
 
 const std::vector<CgProgram>& game_cg_programs() { return game_programs(); }
 
+bool has_cg_program_for_shader(const std::string& shader) {
+    for (const CgProgram& p : game_programs())
+        if (p.shader == shader) return true;
+    for (const CgProgram& p : builtin_cg_programs())
+        if (p.shader == shader) return true;
+    return false;
+}
+
+void collect_cg_programs_for_shader(const std::string& shader, std::vector<const CgProgram*>& out) {
+    for (const CgProgram& p : game_programs())
+        if (p.shader == shader) out.push_back(&p);
+    for (const CgProgram& p : builtin_cg_programs())
+        if (p.shader == shader) out.push_back(&p);
+}
+
 void clear_game_cg_programs() { game_programs().clear(); }
 
 bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const std::string& name, std::string& out),

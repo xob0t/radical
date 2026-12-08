@@ -292,6 +292,45 @@ int main() {
         tier.tier_hdr_mode = orig_mode;
     }
 
+    // 6. Temporary RT pool: retains idle post-process targets across >15 frames within budget,
+    // evicts LRU stale targets when exceeding budget, and releases immediately on gfx::reclaim_memory().
+    {
+        // 64x64 RGBA8 = 16,384 bytes; set budget to 20,000 bytes so one 64x64 fits, two exceed budget.
+        render::set_temp_rt_budget_for_test(20000);
+        render::RenderTexture* rt1 =
+            render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        expect(rt1 && rt1->create(), "temp pool: first 64x64 RT created");
+        render::release_temporary(rt1);
+        for (int f = 0; f < 20; f++) render::render_frame({}, {}, "");
+        expect(rt1->created(), "temp pool: single idle RT within budget stays pooled after >15 frames");
+
+        // Allocate a second distinct 64x64 (with depth). While rt2 is actively used (age <= 15), it is not
+        // counted against the stale retention budget, so stale rt1 stays pooled.
+        render::RenderTexture* rt2 =
+            render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+        expect(rt2 && rt2 != rt1 && rt2->create(), "temp pool: second 64x64 RT created");
+        render::release_temporary(rt2);
+        render::render_frame({}, {}, "");
+        expect(rt1->created() && rt2->created(),
+               "temp pool: active RT (age <= 15) does not evict stale RT within stale retention budget");
+        // Advance 20 frames so both become stale (32,768 B > 20,000 B budget); LRU (rt1) must be evicted.
+        for (int f = 0; f < 20; f++) render::render_frame({}, {}, "");
+        expect(!rt1->created() && rt2->created(),
+               "temp pool: LRU stale RT evicted past budget while newest RT stays pooled");
+
+        // Under memory pressure, gfx::reclaim_memory() drops idle temporary RTs before fallback handlers.
+        bool fallback_called = false;
+        gfx::set_reclaim_handler([&](size_t) -> size_t {
+            fallback_called = true;
+            return 0;
+        });
+        const size_t reclaimed = gfx::reclaim_memory(16384);
+        gfx::set_reclaim_handler(nullptr);
+        expect(reclaimed >= 16384 && !rt2->created() && !fallback_called,
+               "temp pool: gfx::reclaim_memory() frees idle temporary RT before fallback handler");
+        render::set_temp_rt_budget_for_test(0);
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

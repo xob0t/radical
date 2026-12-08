@@ -13,6 +13,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "player/report.h"
+#include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -337,6 +338,58 @@ const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
     return cache.emplace(klass, std::move(m)).first->second;
 }
 
+void scan_raw_for_shader_pptrs(ser::SerializedFile* file, const uint8_t* raw, size_t raw_size) {
+    if (!file || !raw || raw_size < 12) return;
+    const size_t max_fid = file->externals().size();
+    const bool be = file->big_endian();
+    for (size_t off = 0; off + 12 <= raw_size; off += 4) {
+        ser::ByteReader r(raw + off, 12, be);
+        const int32_t fid = r.i32();
+        const int64_t pid = r.i64();
+        if (fid < 0 || size_t(fid) > max_fid || pid <= 0) continue;
+        ser::ObjectHandle sh = db().resolve(file, {fid, pid});
+        if (sh && sh.class_id() == int32_t(ClassID::Shader))
+            render::register_discovered_shader(ser::ObjectRef::from(sh));
+    }
+}
+
+void discover_postprocess_shaders(ser::SerializedFile* file, const std::string& full_name, const uint8_t* raw,
+                                  size_t raw_size) {
+    if (!file || !raw || raw_size < 12) return;
+    static const ser::AssetDatabase* scanned_db = nullptr;
+    static std::unordered_set<uint64_t> scanned_ppr;
+    if (scanned_db != &db()) {
+        scanned_db = &db();
+        scanned_ppr.clear();
+    }
+    if (full_name == "UnityEngine.Rendering.PostProcessing.PostProcessResources") {
+        scan_raw_for_shader_pptrs(file, raw, raw_size);
+        return;
+    }
+    if (full_name != "UnityEngine.Rendering.PostProcessing.PostProcessLayer") return;
+    render::note_scene_has_postprocess_layer();
+    const size_t max_fid = file->externals().size();
+    const bool be = file->big_endian();
+    for (size_t off = 0; off + 12 <= raw_size; off += 4) {
+        ser::ByteReader r(raw + off, 12, be);
+        const int32_t fid = r.i32();
+        const int64_t pid = r.i64();
+        if (fid < 0 || size_t(fid) > max_fid || pid <= 0) continue;
+        ser::ObjectHandle target = db().resolve(file, {fid, pid});
+        if (!target || target.class_id() != int32_t(ClassID::MonoBehaviour)) continue;
+        const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(target.file)) * 11400714819323198485ull) ^
+                             uint64_t(target.info->path_id);
+        if (!scanned_ppr.insert(key).second) continue;
+        u::MonoBehaviour ppr_mb;
+        if (!db().load(target, ppr_mb)) continue;
+        ser::ObjectHandle ms_h = db().resolve(target.file, ppr_mb.script);
+        u::MonoScript ms;
+        if (ms_h && db().load(ms_h, ms) && ms.class_name == "PostProcessResources") {
+            scan_raw_for_shader_pptrs(target.file, ppr_mb.raw.data(), ppr_mb.raw.size());
+        }
+    }
+}
+
 Object* load_mono_behaviour(ser::ObjectHandle h) {
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
@@ -383,6 +436,11 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     label.path_id = h.info->path_id;
     const size_t raw_size = d.raw.size();
     FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, label, want_summary);
+    if (render::shader_prewarm_postfx_enabled() &&
+        (meta.full_name == "UnityEngine.Rendering.PostProcessing.PostProcessLayer" ||
+         meta.full_name == "UnityEngine.Rendering.PostProcessing.PostProcessResources")) {
+        discover_postprocess_shaders(h.file, meta.full_name, d.raw.data(), raw_size);
+    }
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
     std::vector<uint8_t>().swap(d.raw);
     if (log_fields) {

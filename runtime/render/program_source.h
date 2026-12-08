@@ -67,6 +67,10 @@ const CgProgram* pick_cg_pair_program(const CgProgram* vertex_own, const CgProgr
 const std::vector<CgProgram>& builtin_cg_programs();
 // The game's programs, as the last load_cg_programs left them.
 const std::vector<CgProgram>& game_cg_programs();
+// True when either the game's programs or the built-ins register at least one Cg program for `shader`.
+bool has_cg_program_for_shader(const std::string& shader);
+// All registered Cg programs (game first, then built-in) for `shader`.
+void collect_cg_programs_for_shader(const std::string& shader, std::vector<const CgProgram*>& out);
 
 // Reads a game port's Cg programs: the manifest at `manifest` and the files it names, relative to its folder
 // (docs/vita-shaders.md, "The manifest"). All or nothing: on any error nothing changes and `error` says why. On

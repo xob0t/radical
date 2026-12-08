@@ -29,6 +29,7 @@ enum class FieldKind : uint8_t {
     String,   // std::string, from a string node
     Bytes,    // std::vector<uint8_t>, from TypelessData, a byte vector or a string
     BlobRef,  // serialize::BlobRef: where the bytes lie in the file; not copied
+    RawSpan,  // serialize::BlobRef: file offset and byte size of any serialized node; skipped without decoding
     Struct,   // a nested struct described by Field::sub
     Array,    // a std::vector<Elem> described by Field::array
 };
@@ -97,6 +98,7 @@ enum class OpCode : uint8_t {
     String,      // std::string at offset
     Bytes,       // std::vector<uint8_t> at offset (arg: 0 = length-prefixed run)
     BlobRef,     // BlobRef at offset
+    RawSpan,     // BlobRef at offset: skip node arg and record its [start, end) byte span
     Array,       // std::vector at offset; arg = block index of the element program, ptr = ArrayOps
     SkipFixed,   // skip arg bytes
     SkipString,  // length-prefixed run, then align

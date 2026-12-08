@@ -190,10 +190,14 @@ std::vector<ProgramPair> program_pairs(const char* shader) {
     Shader* sh = find_shader(shader);
     if (!sh || !sh->data || !sh->data->active() || sh->data->active()->passes.empty()) return out;
     const ShaderPass& pass = sh->data->active()->passes[0];
+    expand_lazy_variants(*sh->data, pass.vs);
+    expand_lazy_variants(*sh->data, pass.ps);
     const std::vector<uint8_t> none(32, 0);
     for (const ProgramVariant& vs : pass.vs.variants)
         for (const ProgramVariant& ps : pass.ps.variants)
             if (vs.keywords == ps.keywords) {
+                ensure_variant_ready(vs, true);
+                ensure_variant_ready(ps, true);
                 const PairPrograms pair = pair_programs(vs, ps);
                 out.push_back({std::vector<uint8_t>(vs.sha256, vs.sha256 + 32), std::vector<uint8_t>(ps.sha256, ps.sha256 + 32),
                                pair.vs_cg ? std::vector<uint8_t>(pair.vs_cg, pair.vs_cg + 32) : none,
@@ -1009,9 +1013,10 @@ Shader* blit_variant(Owned& own, bool two_passes, bool shared_sampler) {
     sub->passes.resize(1);
     const int32_t main = property_id("_MainTex"), other = property_id("_OtherTex");
     if (two_passes) {
+        expand_lazy_variants(*data, sub->passes[0].ps);
         ShaderPass second = sub->passes[0];
         for (ProgramVariant& v : second.ps.variants) {
-            ensure_variant_ready(v);
+            ensure_variant_ready(v, true);
             for (TexBinding& tb : v.textures)
                 if (tb.prop == main) {
                     tb.prop = other;
@@ -1020,9 +1025,10 @@ Shader* blit_variant(Owned& own, bool two_passes, bool shared_sampler) {
         }
         sub->passes.push_back(second);
     }
-    if (shared_sampler)
+    if (shared_sampler) {
+        expand_lazy_variants(*data, sub->passes[0].ps);
         for (ProgramVariant& v : sub->passes[0].ps.variants) {
-            ensure_variant_ready(v);
+            ensure_variant_ready(v, true);
             TexBinding extra;
             for (const TexBinding& tb : v.textures)
                 if (tb.prop == main) extra = tb;
@@ -1032,6 +1038,7 @@ Shader* blit_variant(Owned& own, bool two_passes, bool shared_sampler) {
             extra.slot = extra.slot + 1;
             v.textures.push_back(extra);
         }
+    }
     auto* sh = own.keep(new Shader());
     sh->name = data->name;
     sh->data = data;
