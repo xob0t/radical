@@ -287,6 +287,9 @@ void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& ou
 
 // Chunk-mode renderers and, for Individual mode, the tiles of the chunks in view, appended in draw order.
 void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out);
+// Fast path: uses pre-filtered active TilemapRenderers and the camera's precomputed view-projection matrix.
+void collect_tilemap_items(Camera* cam, const Matrix4& vp_mat, const std::vector<Renderer*>& active_renderers,
+                           std::vector<TilemapItem>& out);
 // Draws one Chunk-mode renderer, or (Individual mode) the given tiles of one renderer, for `cam`.
 void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t tile_count);
 

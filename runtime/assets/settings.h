@@ -70,6 +70,8 @@ std::string tag_name(uint16_t tag);
 // Draw order for a SortingLayer uniqueID (falls back to Default layer's order, or 0).
 int32_t sorting_layer_order(const Settings& s, uint32_t unique_id);
 int32_t sorting_layer_order(uint32_t unique_id);
+// Monotonic generation bumped when global Settings::sorting_layers are populated.
+uint32_t sorting_layers_generation();
 // Draw order for a SortingLayer name (0 when unknown).
 int32_t sorting_layer_order_from_name(const Settings& s, const std::string& name);
 int32_t sorting_layer_order_from_name(const std::string& name);

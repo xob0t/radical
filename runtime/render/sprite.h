@@ -105,6 +105,9 @@ public:
     bool has_primary_shared_ = false;
     Material* primary_shared_material_ = nullptr;
     std::unique_ptr<Rare> rare_;
+    // O(1) slot in sprite.cpp's active-renderer layer buckets (-1 when not listed).
+    int32_t active_slot = -1;
+    int8_t active_layer = -1;
 
     size_t shared_material_count() const;
     size_t material_count() const;
@@ -133,7 +136,7 @@ public:
     void compute_world_bounds(Vector3& center, Vector3& extents) const;
 
 protected:
-    Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    Renderer(ClassID id, DeferRegister);
     Rare& ensure_rare();
 };
 
@@ -152,9 +155,22 @@ public:
     float adaptive_mode_threshold = 0.5f;
     int32_t tile_mode = 0;          // 0 Continuous, 1 Adaptive
     int32_t sprite_sort_point = 0;  // 0 Center, 1 Pivot
-    // O(1) slot in sprite.cpp's active-sprite layer buckets (-1 when not listed).
-    int32_t active_slot = -1;
-    int8_t active_layer = -1;
+
+    // Cached world AABB & sorting-layer order invalidated on Transform world_ver, local bounds, or sorting layer change.
+    struct CullCache {
+        const Transform* transform = nullptr;
+        uint32_t transform_creation = 0;
+        uint32_t world_ver = 0;
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
+        Vector3 wc{0, 0, 0};
+        Vector3 we{0, 0, 0};
+        bool has_extents = false;
+        int32_t sl_id = 0;
+        uint32_t sl_gen = 0;
+        int32_t sl_order = 0;
+    };
+    mutable CullCache cull_cache;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };

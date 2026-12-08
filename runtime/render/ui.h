@@ -193,8 +193,11 @@ void prepare_canvases();
 // Draws a single Canvas subtree (used by camera scene sorting for ScreenSpaceCamera/WorldSpace
 // canvases, and by render_overlay_canvases for ScreenSpaceOverlay canvases).
 void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask);
+// O(1) check whether any Canvas is currently active.
+bool has_active_canvases();
 // Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)
 // that should draw in `cam`.
+void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out);
 std::vector<Canvas*> canvases_for_camera(Camera* cam);
 // Tracks canvas activation order (serialized file order at scene load, then active+enabled order at runtime).
 // Unity documents equal-sortingOrder overlay order as undefined; this deterministic tie-break matches the shipped

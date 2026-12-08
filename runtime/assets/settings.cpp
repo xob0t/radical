@@ -87,6 +87,7 @@ constexpr int32_t kGraphicsSettingsClassId = 30;
 
 Settings g_settings;
 bool g_tried = false;
+uint32_t g_sorting_layers_gen = 1;
 
 ser::ObjectHandle manager(ser::AssetDatabase& d, int32_t class_id) {
     ser::SerializedFile* ggm = d.file("globalgamemanagers");
@@ -262,7 +263,13 @@ const Settings& settings() {
     if (g_tried || !is_open()) return g_settings;
     g_tried = true;
     g_settings = read_settings(db());
+    g_sorting_layers_gen++;
     return g_settings;
+}
+
+uint32_t sorting_layers_generation() {
+    (void)settings();
+    return g_sorting_layers_gen;
 }
 
 std::string tag_name(uint16_t tag) {

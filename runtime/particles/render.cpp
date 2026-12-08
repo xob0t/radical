@@ -367,9 +367,21 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         }
         return ok;
     };
-    Frame f;
-    if (!make_frame(ps, f)) return store(false);
     const SystemConfig& c = ps->cfg();
+    Frame f;
+    if (c.main.simulation_space == 1) {  // World: bounds only need f.scale (skip position/rotation ancestor walks)
+        const GameObject* go = ps->game_object;
+        const Transform* t = go ? go->transform() : nullptr;
+        if (!t) return store(false);
+        switch (c.main.scaling_mode) {
+            case 0: f.scale = t->lossy_scale(); break;
+            case 2: f.scale = {1, 1, 1}; break;
+            default: f.scale = t->local_scale; break;
+        }
+        f.space_is_identity = true;
+    } else {
+        if (!make_frame(ps, f)) return store(false);
+    }
     const SizeModule& size_mod = c.size.get();
     const SizeBySpeedModule& size_speed = c.size_by_speed.get();
     const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
