@@ -1150,6 +1150,120 @@ int main() {
                "same-address new Object invalidates cleanly on destroy");
     }
 
+    // 25. Review-round hardening (#367):
+    //     - flush_graveyard() off-main defers freeing to the main thread;
+    //     - worker find_object()/object_from_ptr() bypasses epoch caching and never returns stale objects
+    //       after a concurrent main-thread destroy or ID handoff (A -> new_id, B -> old_id);
+    //     - set_instance_id() rejects retired/unregistered objects and id 0;
+    //     - set_instance_id() bad_alloc during insert leaves old_id, o->instance_id, and cache intact.
+    {
+        profile::set_main_thread();
+        flush_graveyard();
+
+        // Off-main flush_graveyard() must not free retired objects.
+        {
+            auto* doomed = new Placeholder();
+            const intptr_t doomed_ptr = reinterpret_cast<intptr_t>(doomed);
+            const int32_t doomed_id = doomed->instance_id;
+            retire_object(doomed);
+            expect(graveyard_size() == 1, "retire_object() queues object in graveyard");
+            std::thread off_main_flusher([] { flush_graveyard(); });
+            off_main_flusher.join();
+            expect(graveyard_size() == 1 && object_from_ptr(doomed_ptr) == nullptr &&
+                       find_object(doomed_id) == nullptr,
+                   "off-main flush_graveyard() defers freeing to the main thread");
+            flush_graveyard();
+            expect(graveyard_size() == 0, "main-thread flush_graveyard() drains deferred graveyard");
+        }
+
+        // Worker lookup paused while main thread destroys A (and flushes) and hands C's old ID to B.
+        {
+            auto* a = new Placeholder();
+            auto* b = new Placeholder();
+            auto* c = new Placeholder();
+            const intptr_t ptr_a = reinterpret_cast<intptr_t>(a);
+            const int32_t id_a = a->instance_id;
+            const int32_t shared_id = 9200002;
+            const int32_t new_id_c = 9200004;
+            expect(set_instance_id(c, shared_id), "initial set_instance_id(c, shared_id) succeeds");
+
+            std::atomic<int> phase{0};
+            std::atomic<bool> worker_ok{false};
+            std::thread worker([&] {
+                // Warm/verify on worker before pause.
+                const bool pre = (object_from_ptr(ptr_a) == a && find_object(id_a) == a &&
+                                  find_object(shared_id) == c);
+                phase.store(1, std::memory_order_release);
+                while (phase.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+                // Resume after main destroys A and transfers shared_id from C to B.
+                const bool post = (object_from_ptr(ptr_a) == nullptr && find_object(id_a) == nullptr &&
+                                   find_object(shared_id) == b && find_object(new_id_c) == c);
+                worker_ok.store(pre && post, std::memory_order_release);
+            });
+            while (phase.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+            retire_object(a);
+            flush_graveyard();
+            expect(set_instance_id(c, new_id_c) && set_instance_id(b, shared_id),
+                   "main thread transfers shared_id from C to B");
+            phase.store(2, std::memory_order_release);
+            worker.join();
+            expect(worker_ok.load(std::memory_order_acquire),
+                   "worker lookup after pause never returns destroyed A or stale owner C for transferred ID");
+            delete b;
+            delete c;
+        }
+
+        // set_instance_id() rejects retired/unregistered objects and id 0.
+        {
+            auto* live = new Placeholder();
+            expect(!set_instance_id(live, 0), "set_instance_id() rejects id 0");
+            const int32_t prev_id = live->instance_id;
+            retire_object(live);
+            expect(!set_instance_id(live, 9200010), "set_instance_id() rejects retired object");
+            expect(live->instance_id == prev_id && find_object(9200010) == nullptr &&
+                       object_from_ptr(reinterpret_cast<intptr_t>(live)) == nullptr,
+                   "rejected set_instance_id() on retired object leaves id and cache untouched");
+            flush_graveyard();
+        }
+
+        // set_instance_id() strong exception safety: bad_alloc in insert_moved_locked leaves old mapping intact.
+        {
+            auto* o = new Placeholder();
+            const int32_t slot_orig_id = o->instance_id;
+            (void)find_object(slot_orig_id);
+            // Odd positive ID always goes to g_moved (guaranteed allocation on fresh key).
+            const int32_t sparse_id_1 = 0x55555551;
+            const int32_t sparse_id_2 = 0x55555553;
+            bool threw_1 = false;
+            arm_alloc_failure(1);
+            try {
+                (void)set_instance_id(o, sparse_id_1);
+            } catch (const std::bad_alloc&) {
+                threw_1 = true;
+            }
+            disarm_alloc_failure();
+            expect(threw_1 && o->instance_id == slot_orig_id && find_object(slot_orig_id) == o &&
+                       find_object(sparse_id_1) == nullptr,
+                   "set_instance_id() bad_alloc from slot id preserves old id and cache");
+
+            // Now move o to sparse_id_1, warm cache, and fail moving from sparse_id_1 -> sparse_id_2.
+            expect(set_instance_id(o, sparse_id_1) && find_object(sparse_id_1) == o,
+                   "set_instance_id() succeeds once allocation is restored");
+            bool threw_2 = false;
+            arm_alloc_failure(1);
+            try {
+                (void)set_instance_id(o, sparse_id_2);
+            } catch (const std::bad_alloc&) {
+                threw_2 = true;
+            }
+            disarm_alloc_failure();
+            expect(threw_2 && o->instance_id == sparse_id_1 && find_object(sparse_id_1) == o &&
+                       find_object(sparse_id_2) == nullptr,
+                   "set_instance_id() bad_alloc from moved id preserves old moved mapping and cache");
+            delete o;
+        }
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

@@ -244,12 +244,19 @@ struct PointerSet {
 };
 PointerSet g_live;
 // Start epochs at 1 so zero-initialized cache entries never match.
-// Worker threads validate against g_worker_*_epoch (bumped on every destroy/re-id).
-// The main thread owns g_main_cache exclusively: main-thread destroys/re-ids evict only the
-// affected slot in O(1) without invalidating the rest of the cache; off-main destroys/re-ids
-// bump g_main_*_epoch so the main thread's cache invalidates atomically with zero data races.
-std::atomic<uint64_t> g_worker_destroy_epoch{1};
-std::atomic<uint64_t> g_worker_id_epoch{1};
+//
+// Main-thread lookup cache ownership & lifetime contract:
+// - The main thread owns g_main_cache exclusively (no worker ever reads or writes g_main_cache).
+// - In production, Objects are freed only via flush_graveyard() on the main thread and re-IDed only
+//   via assets::adopt() on the main thread, so main-thread cache hits are single-threaded with respect
+//   to frees and re-IDs. flush_graveyard() refuses off-main execution (deferring to the main thread),
+//   and off-main begin_destroy() / set_instance_id() log a one-time warning and bump g_main_*_epoch.
+// - Main-thread lookups match the entry in g_main_cache first and then compare its stored epoch
+//   against g_main_*_epoch.load(acquire), closing the pause-before-lookup invalidation window without
+//   an extra atomic load on the hot path.
+// - Worker threads bypass g_main_cache (no worker TLS epoch cache) and validate directly under
+//   g_objects_mutex so a paused worker can never return a stale epoch-cached object after a main-thread
+//   destroy or re-ID.
 std::atomic<uint64_t> g_main_destroy_epoch{1};
 std::atomic<uint64_t> g_main_id_epoch{1};
 std::atomic<uint64_t> g_live_classes_generation{1};
@@ -297,10 +304,13 @@ struct MainObjectCache {
     static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
     static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
 
-    bool contains_live(const Object* o, uint64_t ep) const {
+    bool find_live_entry(const Object* o, uint64_t& out_epoch) const {
         const LiveSet& s = live[live_index(o)];
-        if (s.epoch != ep) return false;
-        return s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o;
+        if (s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o) {
+            out_epoch = s.epoch;
+            return true;
+        }
+        return false;
     }
 
     void insert_live(Object* o, uint64_t ep) {
@@ -335,11 +345,16 @@ struct MainObjectCache {
         }
     }
 
-    Object* lookup_id(int32_t id, uint64_t ep) const {
+    Object* lookup_id_entry(int32_t id, uint64_t& out_epoch) const {
         const IdSet& s = ids[id_index(id)];
-        if (s.epoch != ep) return nullptr;
-        if (s.id[0] == id) return s.ptr[0];
-        if (s.id[1] == id) return s.ptr[1];
+        if (s.id[0] == id) {
+            out_epoch = s.epoch;
+            return s.ptr[0];
+        }
+        if (s.id[1] == id) {
+            out_epoch = s.epoch;
+            return s.ptr[1];
+        }
         return nullptr;
     }
 
@@ -393,52 +408,10 @@ struct MainObjectCache {
 static_assert(sizeof(MainObjectCache::LiveSet) == MainObjectCache::kSetAlign, "LiveSet fits in one cache line");
 static_assert(sizeof(MainObjectCache::IdSet) == MainObjectCache::kSetAlign, "IdSet fits in one cache line");
 
-// Compact worker-thread cache so TLS stays small on every worker thread.
-struct WorkerObjectCache {
-    static constexpr size_t kLiveBits = 8;
-    static constexpr size_t kLiveSize = size_t(1) << kLiveBits;  // 256
-    static constexpr size_t kIdBits = 7;
-    static constexpr size_t kIdSize = size_t(1) << kIdBits;  // 128
-
-    struct LiveEntry {
-        Object* ptr = nullptr;
-        uint64_t epoch = 0;
-    };
-    struct IdEntry {
-        Object* ptr = nullptr;
-        uint64_t epoch = 0;
-        int32_t id = 0;
-    };
-
-    LiveEntry live[kLiveSize] = {};
-    IdEntry ids[kIdSize] = {};
-
-    static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
-    static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
-};
-
 MainObjectCache g_main_cache;
-thread_local WorkerObjectCache t_obj_cache;
 
 void cache_live_object(Object* o) {
-    if (profile::on_main()) {
-        g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
-        return;
-    }
-    WorkerObjectCache::LiveEntry& e = t_obj_cache.live[WorkerObjectCache::live_index(o)];
-    e.ptr = o;
-    e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
-}
-
-void cache_id_object(int32_t id, Object* o) {
-    if (profile::on_main()) {
-        g_main_cache.insert_id(id, o, g_main_id_epoch.load(std::memory_order_relaxed));
-        return;
-    }
-    WorkerObjectCache::IdEntry& e = t_obj_cache.ids[WorkerObjectCache::id_index(id)];
-    e.id = id;
-    e.ptr = o;
-    e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
+    if (profile::on_main()) g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
 }
 
 void evict_main_live(const Object* o) { g_main_cache.evict_live(o); }
@@ -899,9 +872,7 @@ void Object::begin_destroy() {
         g_live_count--;
         if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
-        g_worker_destroy_epoch.fetch_add(1, std::memory_order_release);
-        g_worker_id_epoch.fetch_add(1, std::memory_order_release);
-        if (profile::on_main()) {
+        if (on_main) {
             evict_main_live(this);
             evict_main_id(instance_id);
         } else {
@@ -1029,6 +1000,12 @@ void set_graveyard_flush_hook(GraveyardFlushHook hook) {
 }
 
 void flush_graveyard() {
+    if (profile::main_thread_set() && !profile::on_main()) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("object", "flush_graveyard() called off the main thread; deferring flush to main thread");
+        return;
+    }
     drain_anim_curve_graveyard();
     if (g_graveyard_count.load(std::memory_order_acquire) == 0) return;
     if (GraveyardFlushHook hook = g_graveyard_flush_hook.load(std::memory_order_acquire)) hook();
@@ -1731,29 +1708,32 @@ void note_object_reclassified(Object* o) noexcept {
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
     if (profile::on_main()) {
-        const uint64_t ep = g_main_id_epoch.load(std::memory_order_acquire);
-        if (Object* hit = g_main_cache.lookup_id(instance_id, ep)) return hit;
+        uint64_t entry_ep = 0;
+        if (Object* hit = g_main_cache.lookup_id_entry(instance_id, entry_ep);
+            hit && entry_ep == g_main_id_epoch.load(std::memory_order_acquire))
+            return hit;
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         Object* o = find_object_locked(instance_id);
         if (o) g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
         return o;
     }
-    const uint64_t ep = g_worker_id_epoch.load(std::memory_order_acquire);
-    WorkerObjectCache::IdEntry& e = t_obj_cache.ids[WorkerObjectCache::id_index(instance_id)];
-    if (e.id == instance_id && e.epoch == ep) return e.ptr;
+    // Worker threads validate directly under g_objects_mutex (no TLS epoch cache) so a paused worker
+    // can never return a stale entry after a main-thread destroy or re-ID.
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    Object* o = find_object_locked(instance_id);
-    if (o) {
-        e.id = instance_id;
-        e.ptr = o;
-        e.epoch = g_worker_id_epoch.load(std::memory_order_relaxed);
-    }
-    return o;
+    return find_object_locked(instance_id);
 }
 
 bool set_instance_id(Object* o, int32_t instance_id) {
-    if (!o) return false;
+    if (!o || instance_id == 0) return false;
+    const bool on_main = profile::on_main();
+    if (profile::main_thread_set() && !on_main) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("object", "set_instance_id(%d) called off the main thread (%s %d)", instance_id,
+                  class_id_name(o->class_id), o->instance_id);
+    }
     std::lock_guard<std::mutex> lock(g_objects_mutex);
+    if (!g_live.contains(o) || o->is_destroyed()) return false;
     if (o->instance_id == instance_id) return true;
     if (Object* existing = find_object_locked(instance_id); existing && existing != o) {
         RWARN("object", "set_instance_id(%d): id already in use by %s", instance_id,
@@ -1761,16 +1741,18 @@ bool set_instance_id(Object* o, int32_t instance_id) {
         return false;
     }
     const int32_t old_id = o->instance_id;
-    if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
-    o->instance_id = instance_id;
+    // Insert the new mapping before mutating o->instance_id or removing old_id so a std::bad_alloc
+    // inside insert_moved_locked leaves the registry, o->instance_id, and g_main_cache unchanged.
     if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
-    g_worker_id_epoch.fetch_add(1, std::memory_order_release);
-    if (profile::on_main()) {
+    // Commit point (noexcept).
+    o->instance_id = instance_id;
+    if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
+    if (on_main) {
         evict_main_id(old_id);
+        g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
     } else {
         g_main_id_epoch.fetch_add(1, std::memory_order_release);
     }
-    cache_id_object(instance_id, o);
     return true;
 }
 
@@ -1778,21 +1760,18 @@ Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
     if (profile::on_main()) {
-        const uint64_t ep = g_main_destroy_epoch.load(std::memory_order_acquire);
-        if (g_main_cache.contains_live(o, ep)) return o;
+        uint64_t entry_ep = 0;
+        if (g_main_cache.find_live_entry(o, entry_ep) &&
+            entry_ep == g_main_destroy_epoch.load(std::memory_order_acquire))
+            return o;
         std::lock_guard<std::mutex> lock(g_objects_mutex);
         if (!g_live.contains(o)) return nullptr;
         g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
         return o;
     }
-    const uint64_t ep = g_worker_destroy_epoch.load(std::memory_order_acquire);
-    WorkerObjectCache::LiveEntry& e = t_obj_cache.live[WorkerObjectCache::live_index(o)];
-    if (e.ptr == o && e.epoch == ep) return o;
+    // Worker threads validate directly under g_objects_mutex (no TLS epoch cache).
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    if (!g_live.contains(o)) return nullptr;
-    e.ptr = o;
-    e.epoch = g_worker_destroy_epoch.load(std::memory_order_relaxed);
-    return o;
+    return g_live.contains(o) ? o : nullptr;
 }
 
 const anim::ControllerData* RuntimeAnimatorController::effective_data() const {
