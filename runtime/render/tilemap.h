@@ -229,6 +229,7 @@ public:
     // The sprite a cell shows now (its animation frame at the current time, else its sprite).
     Sprite* current_sprite(const Tile& t) const;
     int32_t current_frame(const Tile& t) const;
+    int32_t current_frame_for_anim(uint32_t anim_idx, float time_shift) const;
     // A cell's animation clock in seconds (GetAnimationTime), and setting it (SetAnimationTime; SetAnimationFrame
     // sets it to the start of that frame). Playback continues from there.
     double animation_time(const Tile& t) const;
@@ -276,12 +277,19 @@ struct TilemapItem {
 // `build`, (re)builds those that need it. Returns how many chunks are in view.
 size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, int frame, bool build);
 struct TilemapCacheStats {
-    size_t chunks = 0;    // chunks with cells
-    size_t built = 0;     // chunks holding geometry
-    size_t visible = 0;   // chunks in view at the last prepare
-    uint64_t builds = 0;  // chunk geometry builds, all time
+    size_t chunks = 0;           // chunks with cells
+    size_t built = 0;            // chunks holding geometry
+    size_t visible = 0;          // chunks in view at the last prepare
+    uint64_t builds = 0;         // chunk geometry builds and animation updates, all time
+    uint64_t static_uploads = 0; // static VB/IB GPU creations, all time
+    uint64_t anim_uploads = 0;   // animated VB GPU uploads (write_buffer or create_buffer), all time
+    uint64_t anim_rebuilds = 0;  // animated-layer-only rebuilds (static layer untouched), all time
 };
 TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r);
+// Prebuilds all chunks of one renderer (Chunk mode) and resolves/uploads all tile and animation-frame textures.
+void prewarm_tilemap(TilemapRenderer* r);
+// Prewarms every live scene TilemapRenderer (called at scene load).
+void prewarm_scene_tilemaps();
 // The cells of the chunks in view at the last prepare, in draw order (chunks, then cells, by the sort order).
 void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& out);
 

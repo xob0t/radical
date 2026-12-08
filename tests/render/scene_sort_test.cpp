@@ -1241,7 +1241,7 @@ int main() {
             retire_object(quad_a);
         }
 
-        // Bucketed chunk with an animated tile that grows past cell bounds rebuilds unbucketed so cell order holds.
+        // Split/bucketed chunk with an animated tile that grows past cell bounds rebuilds unsplit/unbucketed so cell order holds.
         {
             SceneScope sc;
             auto* go = new GameObject();
@@ -1262,9 +1262,10 @@ int main() {
             cd.animated = true;
             cd.anim.sprites = {tile_a, wide_a};  // frame 0: 1x1 (no overlap), frame 1: 3x3 (overlaps cell (1,0))
             cd.anim.speed = 1.0f;
-            auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;  // tex A, red (first)
-            auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 1; c1.matrix = 0;  // tex B, green (second)
-            tm->set_cell({2, 0, 0}, nullptr, cd);                                      // tex A, blue (third, on top!)
+            auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;  // static tex A, red (first)
+            auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 1; c1.matrix = 0;  // static tex B, green (second)
+            auto& c3 = tm->cell({3, 0, 0}); c3.sprite = 1; c3.color = 1; c3.matrix = 0;  // static tex B, green (collapses with c1)
+            tm->set_cell({2, 0, 0}, nullptr, cd);                                      // anim tex A, blue (overlaps c1 on frame 1)
             go->add_component(tm);
             auto* tr = new render::TilemapRenderer();
             tr->mode = 0;
@@ -1276,15 +1277,15 @@ int main() {
             player::state.time = 0.0;
             const uint64_t draws0 = gfx::counters().draws;
             render::render_camera_scene(cam);
-            expect(gfx::counters().draws - draws0 == 2,
-                   "Tilemap bucketed animated growth: starts bucketed (2 draws)");
+            expect(gfx::counters().draws - draws0 == 3,
+                   "Tilemap bucketed animated growth: starts split+bucketed (2 static + 1 anim = 3 draws, down from 4)");
 
             player::state.time = 1.0;  // cell (2,0) grows to 3x3, overlapping cell (1,0) at camera center
             const uint64_t draws1 = gfx::counters().draws;
             render::render_camera_scene(cam);
-            const bool ok = read_rt_px(rt, 32, 32, px);  // center = cell (1,0); if still bucketed, tex B green would draw AFTER tex A blue!
-            expect(ok && is_blue(px) && gfx::counters().draws - draws1 == 3,
-                   "Tilemap bucketed animated growth: rebuilds unbucketed (3 draws) so cell (2,0) blue draws over (1,0) green");
+            const bool ok = read_rt_px(rt, 32, 32, px);  // center = cell (1,0); strict cell order draws (2,0) blue over (1,0) green
+            expect(ok && is_blue(px) && gfx::counters().draws - draws1 == 4,
+                   "Tilemap bucketed animated growth: rebuilds unbucketed (4 draws) so cell (2,0) blue draws over (1,0) green");
             player::state.time = 0.0;
         }
 

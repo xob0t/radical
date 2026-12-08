@@ -377,6 +377,7 @@ public:
     uint64_t buffers_created = 0;
     uint64_t update_buffer_calls = 0;
     uint64_t write_buffer_calls = 0;
+    size_t last_write_bytes = 0;
     std::vector<CapturedDraw> draws;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
@@ -419,6 +420,7 @@ public:
         auto* b = static_cast<TestBuffer*>(buf);
         if (!b || !data || !size || offset >= b->size || size > b->size - offset) return false;
         write_buffer_calls++;
+        last_write_bytes = size;
         std::memcpy(b->persistent.data() + offset, data, size);
         b->base = b->persistent.data();
         return true;
@@ -627,8 +629,9 @@ void test_gpu_cache_and_patch_invariants() {
         flush_graveyard();
     }
 
-    // 3. Bucketed chunk with an animated tile patches in place while the new frame stays within cell-relative bounds,
-    //    and rebuilds unbucketed in strict cell order when a frame exceeds those bounds.
+    // 3. Split static/animated chunk: static tiles live in a Static VB built/uploaded once (collapsing
+    //    alternating static textures), animated tiles live in a small Dynamic VB patched in place while frames
+    //    stay within non-overlapping bounds, and fall back to strict cell order when a frame overlaps neighbors.
     {
         Sprite* a_unit = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
         Sprite* a_small = make_sized_quad_sprite(tex_a, 0.6f, 0.6f);
@@ -649,36 +652,43 @@ void test_gpu_cache_and_patch_invariants() {
         cd.anim.sprites = {a_unit, a_small, a_wide};
         cd.anim.speed = 1.0f;
         tm->set_cell({0, 0, 0}, nullptr, cd);
-        auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 0; c1.matrix = 0;  // tex B
-        auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 0; c2.color = 0; c2.matrix = 0;  // tex A
+        auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 0; c1.matrix = 0;  // static tex B
+        auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 0; c2.color = 0; c2.matrix = 0;  // static tex A
+        auto& c3 = tm->cell({3, 0, 0}); c3.sprite = 1; c3.color = 0; c3.matrix = 0;  // static tex B
         go->add_component(tm);
         auto* r = new TilemapRenderer();
         r->set_shared_material(0, mat);
         go->add_component(r);
 
-        // Frame 0: all 1x1 -> bucketed into 2 runs (tex A: 2 tiles, tex B: 1 tile).
+        // Frame 0: non-overlapping -> static VB buckets B(2 tiles)+A(1 tile) into 2 draws, anim VB draws A(1 tile) = 3 draws.
         player::state.time = 0.0;
         fake.draws.clear();
         draw_tilemap(nullptr, r, nullptr, 0);
-        expect(fake.draws.size() == 2 && fake.draws[0].index_count == 12 && fake.draws[1].index_count == 6,
-               "bucketed animated chunk collapses 3 alternating-texture tiles to 2 draws");
+        expect(fake.draws.size() == 3 && fake.draws[0].index_count == 12 && fake.draws[1].index_count == 6 &&
+                   fake.draws[2].index_count == 6,
+               "split chunk buckets alternating static tiles (2 draws) separately from animated tiles (1 draw)");
         const uint64_t bufs_f0 = fake.buffers_created;
         const uint64_t writes_f0 = fake.write_buffer_calls;
+        const TilemapCacheStats st_f0 = tilemap_cache_stats(r);
+        expect(st_f0.static_uploads == 1 && st_f0.anim_uploads == 1, "split chunk uploads static and anim VBs once");
 
-        // Frame 1: (0,0) shrinks to 0.6x0.6 (inside [-0.5, 0.5]) -> patches in place, stays bucketed (2 draws).
+        // Frame 1: (0,0) shrinks to 0.6x0.6 -> patches ONLY the 1-tile animated VB (4 verts * 20 B = 80 B); static untouched.
         player::state.time = 1.0;
         fake.draws.clear();
         draw_tilemap(nullptr, r, nullptr, 0);
-        expect(fake.buffers_created == bufs_f0 && fake.write_buffer_calls == writes_f0 + 1 && fake.draws.size() == 2,
-               "animated frame inside bucketed chunk bounds patches in place without rebuilding");
+        const TilemapCacheStats st_f1 = tilemap_cache_stats(r);
+        expect(fake.buffers_created == bufs_f0 && fake.write_buffer_calls == writes_f0 + 1 &&
+                   fake.last_write_bytes == 4 * 20 && fake.draws.size() == 3 && st_f1.static_uploads == 1,
+               "animated frame inside non-overlapping bounds patches only the small animated VB without touching static VB");
 
-        // Frame 2: (0,0) grows to 3x3 (outside [-0.5, 0.5], overlaps (1,0)) -> rebuilds unbucketed (3 draws).
+        // Frame 2: (0,0) grows to 3x3 (overlaps (1,0)) -> falls back to unsplit strict cell order (4 draws).
         player::state.time = 2.0;
         fake.draws.clear();
         draw_tilemap(nullptr, r, nullptr, 0);
-        expect(fake.buffers_created > bufs_f0 && fake.draws.size() == 3 &&
-                   fake.draws[0].index_count == 6 && fake.draws[1].index_count == 6 && fake.draws[2].index_count == 6,
-               "animated frame exceeding bucketed chunk bounds triggers rebuild in strict cell order (3 draws)");
+        expect(fake.buffers_created > bufs_f0 && fake.draws.size() == 4 &&
+                   fake.draws[0].index_count == 6 && fake.draws[1].index_count == 6 &&
+                   fake.draws[2].index_count == 6 && fake.draws[3].index_count == 6,
+               "animated frame exceeding non-overlapping bounds falls back to strict cell order (4 draws)");
 
         player::state.time = 0.0;
         retire_object(go);
@@ -686,6 +696,103 @@ void test_gpu_cache_and_patch_invariants() {
         retire_object(a_small);
         retire_object(a_wide);
         retire_object(b_unit);
+        flush_graveyard();
+    }
+
+    // 5. Animated frame texture switch in a split chunk rebuilds only the animated layer (reusing anim VB/IB
+    //    when index layout is unchanged) and never touches or re-uploads the static VB.
+    {
+        Sprite* sa = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* sb = make_sized_quad_sprite(tex_b, 1.0f, 1.0f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites.push_back(sa);
+        for (int x = 0; x < 10; x++) {
+            auto& c = tm->cell({x, 0, 0});
+            c.sprite = 0; c.color = 0; c.matrix = 0;
+        }
+        Tilemap::CellData cd;
+        cd.sprite = sa;
+        cd.animated = true;
+        cd.anim.sprites = {sa, sb};  // switches texture from tex_a to tex_b
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 1, 0}, nullptr, cd);
+        tm->set_cell({1, 1, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        player::state.time = 0.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const uint64_t bufs_f0 = fake.buffers_created;
+        const uint64_t writes_f0 = fake.write_buffer_calls;
+
+        // Frame 1: animated tiles switch tex_a -> tex_b. Static VB (10 tiles) stays untouched; anim VB (2 tiles = 160 B)
+        // is updated in place via write_buffer without recreating buffers.
+        player::state.time = 1.0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const TilemapCacheStats st = tilemap_cache_stats(r);
+        expect(st.static_uploads == 1 && st.anim_rebuilds == 1 && fake.buffers_created == bufs_f0 &&
+                   fake.write_buffer_calls == writes_f0 + 1 && fake.last_write_bytes == 2 * 4 * 20,
+               "animated texture switch updates only the 2-tile anim VB via write_buffer and leaves static VB untouched");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(sa);
+        retire_object(sb);
+        flush_graveyard();
+    }
+
+    // 6. prewarm_tilemap prebuilds all chunks, uploads static+anim VBs and all animated-frame textures up front,
+    //    and keeps prewarmed chunks resident past maxFrameAge/maxChunkCount.
+    {
+        auto* tex_anim1 = new Texture2D();
+        tex_anim1->width = 4;
+        tex_anim1->height = 4;
+        tex_anim1->pixels.assign(4 * 4 * 4, 255);
+        tex_anim1->dirty = true;
+
+        Sprite* s0 = make_sized_quad_sprite(tex_a, 1.0f, 1.0f);
+        Sprite* s1 = make_sized_quad_sprite(tex_anim1, 1.0f, 1.0f);
+        Scene sc = make_scene();
+        sc.r->set_shared_material(0, mat);
+        sc.r->max_chunk_count = 4;
+        sc.r->max_frame_age = 2;
+        Tilemap::CellData cd;
+        cd.sprite = s0;
+        cd.animated = true;
+        cd.anim.sprites = {s0, s1};
+        cd.anim.speed = 1.0f;
+        sc.tm->set_cell({13, 13, 0}, nullptr, cd);
+
+        player::state.time = 0.0;
+        prewarm_tilemap(sc.r);
+        const TilemapCacheStats st0 = tilemap_cache_stats(sc.r);
+        expect(st0.chunks == 16 && st0.built == 16 && st0.static_uploads == 16 && st0.anim_uploads == 1,
+               "prewarm_tilemap builds and uploads all 16 chunks up front");
+        expect(!tex_anim1->dirty && tex_anim1->tex != nullptr,
+               "prewarm_tilemap resolves and uploads animated-frame textures before that frame is drawn");
+
+        // Advance past max_frame_age viewing only 4 chunks, then pan to the far corner: 0 evictions, 0 new builds.
+        tilemap_prepare_view(sc.r, view(0, 0), 1, true);
+        tilemap_prepare_view(sc.r, view(0, 0), 20, true);
+        expect(tilemap_cache_stats(sc.r).built == 16, "prewarmed chunks are not evicted past maxFrameAge");
+        const uint64_t builds_before_pan = tilemap_cache_stats(sc.r).builds;
+        tilemap_prepare_view(sc.r, view(8.5f, 8.5f), 21, true);
+        expect(tilemap_cache_stats(sc.r).builds == builds_before_pan,
+               "panning to a prewarmed off-screen chunk triggers 0 new builds");
+
+        free_scene(sc);
+        retire_object(s0);
+        retire_object(s1);
+        retire_object(tex_anim1);
         flush_graveyard();
     }
 

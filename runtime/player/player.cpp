@@ -40,6 +40,7 @@
 #include "render/line.h"
 #include "render/renderer.h"
 #include "render/shader.h"
+#include "render/tilemap.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -4070,6 +4071,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     notify_active_scene_changed();
     fire_scene_loaded_event(rec.handle, load_mode);
     render::warmup_scene_shaders();
+    render::prewarm_scene_tilemaps();
     g_post_start_shader_warmup = true;
     return rec.handle;
 }
@@ -4553,6 +4555,7 @@ int run(const Options& options) {
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
     render::warmup_scene_shaders();
+    render::prewarm_scene_tilemaps();
     g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
@@ -4586,6 +4589,7 @@ int run(const Options& options) {
         if (g_post_start_shader_warmup) {
             g_post_start_shader_warmup = false;
             render::warmup_scene_shaders();
+            render::prewarm_scene_tilemaps();
         }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);
