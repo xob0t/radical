@@ -106,6 +106,7 @@ struct CountingDevice final : gfx::Device {
     gfx::PipelineState last_state{};
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+        if (gfx::take_injected_texture_failure()) return nullptr;
         auto t = std::make_unique<gfx::Texture>();
         t->desc = d;
         return t;
@@ -1883,6 +1884,194 @@ int main() {
             retire_object(mat);
             retire_object(sh);
             flush_graveyard();
+        }
+
+        // 11. PassDrawPlan review regression tests (from pr359_repro):
+        //     - shortened material array clears vacated elements
+        //     - VS texture bind materializes lazy texture before PS _TexelSize reads it
+        //     - non-texture sprite overrides (_Flip) shadow material textures & derived _TexelSize
+        //     - unused shader fallback is not allocated eagerly and failed fallback is not cached
+        //     - global texture snapshot uses instance_id + ST bits (no dangling Texture* on retire)
+        {
+            struct LazySampleTexture final : Texture {
+                LazySampleTexture() : Texture(ClassID::Texture, DeferRegister{}) {}
+                gfx::Texture* gpu() override {
+                    loaded = true;
+                    return &device_texture;
+                }
+                void sampled_size(int& w, int& h) const override { w = h = loaded ? 2048 : 4096; }
+                bool loaded = false;
+                gfx::Texture device_texture;
+            };
+            auto cb_float = [](const std::vector<uint8_t>& bytes, size_t offset) -> float {
+                float result = 0.0f;
+                if (offset + sizeof(result) <= bytes.size())
+                    std::memcpy(&result, bytes.data() + offset, sizeof(result));
+                return result;
+            };
+            auto float4_cb = [](const char* name, int count = 0) -> CBLayout {
+                CBParam cp;
+                cp.prop = property_id(name);
+                cp.name = name;
+                cp.rows = 4;
+                cp.array_size = count;
+                CBLayout result;
+                result.slot = 0;
+                result.size = 16 * std::max(count, 1);
+                result.params.push_back(cp);
+                return result;
+            };
+            auto single_pass = [&](CountingDevice& d) -> ShaderPass {
+                ShaderPass pass;
+                auto add_stage = [&](StageProgram& stage, gfx::Stage kind) {
+                    ProgramVariant variant;
+                    variant.materialized = true;
+                    variant.program = std::shared_ptr<gfx::Program>(d.create_program(kind, nullptr, 0, nullptr));
+                    stage.variants.push_back(std::move(variant));
+                };
+                add_stage(pass.vs, gfx::Stage::Vertex);
+                add_stage(pass.ps, gfx::Stage::Fragment);
+                return pass;
+            };
+            auto set_pass = [](Shader& shader, ShaderPass pass) {
+                shader.data = std::make_shared<ShaderData>();
+                SubShader sub;
+                sub.passes.push_back(std::move(pass));
+                shader.data->subshaders.push_back(std::move(sub));
+            };
+            auto tex_binding = [](const char* name) -> TexBinding {
+                TexBinding tex;
+                tex.prop = property_id(name);
+                tex.name = name;
+                tex.slot = 0;
+                return tex;
+            };
+
+            gfx::DrawCall call;
+            call.index_count = 3;
+            const Matrix4 identity = Matrix4::identity();
+
+            // 11a. Shortened material array must clear vacated elements to zero.
+            {
+                auto* shader = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.ps.variants[0].cbs.push_back(float4_cb("_Weights", 2));
+                set_pass(*shader, std::move(pass));
+                auto* mat = new Material();
+                mat->shader = shader;
+                const float initial[] = {1, 2, 3, 4, 5, 6, 7, 8};
+                const float shortened[] = {9, 10, 11, 12};
+                const int32_t weights = property_id("_Weights");
+                mat->props.set_array(weights, initial, 8);
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect_near(cb_float(dev.last_ps_cb0, 16), 5.0f, 1e-5f, "11a: initial array element");
+                mat->props.set_array(weights, shortened, 4);
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect_near(cb_float(dev.last_ps_cb0, 16), 0.0f, 1e-5f,
+                            "11a: shortened array clears its old second element");
+                retire_object(mat);
+                retire_object(shader);
+                flush_graveyard();
+            }
+
+            // 11b. Stage-by-stage execution: VS texture bind materializes lazy texture before PS _TexelSize.
+            {
+                auto* shader = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.vs.variants[0].cbs.push_back(float4_cb("_MainTex_TexelSize"));
+                pass.vs.variants[0].textures.push_back(tex_binding("_MainTex"));
+                pass.ps.variants[0].cbs.push_back(float4_cb("_MainTex_TexelSize"));
+                set_pass(*shader, std::move(pass));
+                auto* mat = new Material();
+                mat->shader = shader;
+                LazySampleTexture lazy;
+                submit_plain_sprite_draw(mat, &lazy, identity, call);
+                expect_near(cb_float(dev.last_vs_cb0, 8), 4096.0f, 1e-5f,
+                            "11b: VS texel size before first texture bind");
+                expect_near(cb_float(dev.last_ps_cb0, 8), 2048.0f, 1e-5f,
+                            "11b: PS texel size after VS texture bind materialized it");
+                retire_object(mat);
+                retire_object(shader);
+                flush_graveyard();
+            }
+
+            // 11c. Sprite vector override (_Flip) shadows material texture & derived _Flip_TexelSize.
+            {
+                auto* shader = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.ps.variants[0].cbs.push_back(float4_cb("_Flip_TexelSize"));
+                pass.ps.variants[0].textures.push_back(tex_binding("_Flip"));
+                set_pass(*shader, std::move(pass));
+                auto* mat = new Material();
+                mat->shader = shader;
+                Texture2D* tex = make_1x1_rgba_texture(33);
+                mat->props.set_texture(property_id("_Flip"), tex);
+                submit_plain_sprite_draw(mat, tex, identity, call);
+                expect_near(cb_float(dev.last_ps_cb0, 8), 4.0f, 1e-5f,
+                            "11c: sprite vector override shadows _Flip as a texture");
+                expect(dev.last_ps_tex[0] != tex->gpu(),
+                       "11c: sprite vector override forces the _Flip texture fallback");
+                retire_object(tex);
+                retire_object(mat);
+                retire_object(shader);
+                flush_graveyard();
+            }
+
+            // 11d. Unused fallback is not allocated eagerly, and a failed fallback allocation is not cached.
+            {
+                auto* shader = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.ps.variants[0].textures.push_back(tex_binding("_FallbackProbe"));
+                set_pass(*shader, std::move(pass));
+                ShaderProperty property;
+                property.prop = property_id("_FallbackProbe");
+                property.default_texture = "red";
+                shader->data->properties.push_back(property);
+                auto* mat = new Material();
+                mat->shader = shader;
+                Texture2D* tex = make_1x1_rgba_texture(33);
+                gfx::Texture* uploaded = tex->gpu();
+                mat->props.set_texture(property.prop, tex);
+                gfx::inject_texture_failures(1);
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect(dev.last_ps_tex[0] == uploaded, "11d: explicit texture binds during memory pressure");
+                gfx::inject_texture_failures(0);
+                mat->props.set_texture(property.prop, nullptr);
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect(dev.last_ps_tex[0] != nullptr,
+                       "11d: previously unused fallback allocates cleanly after memory recovers");
+                retire_object(tex);
+                retire_object(mat);
+                retire_object(shader);
+                flush_graveyard();
+            }
+
+            // 11e. Global texture snapshot uses instance_id + ST bits (safe across retirement + replacement).
+            {
+                const int32_t p_gtex = property_id("_TestPlanGlobalTex");
+                auto* shader = new Shader();
+                ShaderPass pass = single_pass(dev);
+                pass.ps.variants[0].textures.push_back(tex_binding("_TestPlanGlobalTex"));
+                set_pass(*shader, std::move(pass));
+                auto* mat = new Material();
+                mat->shader = shader;
+                Texture2D* t1 = make_1x1_rgba_texture(44);
+                Texture2D* t2 = make_1x1_rgba_texture(55);
+                global_properties().set_texture(p_gtex, t1);
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect(dev.last_ps_tex[0] == t1->gpu(), "11e: global texture t1 bound initially");
+                // Retire t1 and replace global property with t2; plan validation must not dereference dead t1.
+                global_properties().set_texture(p_gtex, t2);
+                retire_object(t1);
+                flush_graveyard();
+                submit_draw_call(mat, nullptr, nullptr, identity, true, call);
+                expect(dev.last_ps_tex[0] == t2->gpu(), "11e: global texture t2 bound cleanly after t1 retired");
+                global_properties().erase(p_gtex);
+                retire_object(t2);
+                retire_object(mat);
+                retire_object(shader);
+                flush_graveyard();
+            }
         }
 
         set_device_for_test(nullptr);

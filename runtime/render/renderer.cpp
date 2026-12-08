@@ -632,8 +632,25 @@ inline void write_prop_value_fast(const CBParam& cp, const PropValue& pv, uint8_
     if (pv.type() == PropValue::Type::Texture) return;
     if (pv.type() == PropValue::Type::Array) {
         const size_t per = cp.matrix ? 16 : 4;
-        pack_param(cp, pv.array_data(), std::min(pv.array_size() / per, size_t(std::max(1, cp.array_size))),
-                   buf + cp.offset, size - size_t(cp.offset));
+        const size_t max_elems = size_t(std::max(1, cp.array_size));
+        const size_t n = std::min(pv.array_size() / per, max_elems);
+        uint8_t* dst = buf + cp.offset;
+        const size_t room = size - size_t(cp.offset);
+        pack_param(cp, pv.array_data(), n, dst, room);
+        if (n < max_elems) {
+            int regs = 1, width = 1;
+            param_shape(cp, regs, width);
+            const uint32_t zero = 0;
+            for (size_t e = n; e < max_elems; ++e) {
+                for (int k = 0; k < regs; ++k) {
+                    for (int j = 0; j < width; ++j) {
+                        const size_t at = ((e * size_t(regs) + size_t(k)) * 4 + size_t(j)) * 4;
+                        if (at + 4 > room) return;
+                        std::memcpy(dst + at, &zero, 4);
+                    }
+                }
+            }
+        }
         return;
     }
     if (cp.matrix || pv.type() == PropValue::Type::Matrix) {
@@ -1913,6 +1930,7 @@ gfx::Texture* default_texture(const std::string& name) {
         d.width = d.height = 1;
         t = dev->create_texture(d, px);
     }
+    if (!t) return nullptr;
     return cache.emplace(key, std::move(t)).first->second.get();
 }
 
@@ -3613,6 +3631,9 @@ struct Material::PassDrawPlan {
     struct GlobalDep {
         int32_t prop = -1;
         bool present = false;
+        bool is_tex = false;
+        int32_t tex_instance_id = 0;
+        uint32_t tex_st_bits[4]{};
         PropValue value;
     };
 
@@ -3628,6 +3649,10 @@ struct Material::PassDrawPlan {
     bool has_time_stamp = false;
     uint32_t last_time_bits = 0;
     uint32_t last_dt_bits = 0;
+    uint16_t vs_cb_count = 0;
+    uint16_t vs_texel_count = 0;
+    uint16_t vs_tex_count = 0;
+    uint16_t vs_smp_count = 0;
 
     gfx::PipelineState base_state{};
     std::vector<StageCB> cbs;
@@ -3693,7 +3718,16 @@ void plan_record_global_dep(Material::PassDrawPlan& plan, int32_t prop_id) {
     dep.prop = prop_id;
     if (const PropValue* gv = global_properties().find(prop_id)) {
         dep.present = true;
-        dep.value = *gv;
+        if (gv->type() == PropValue::Type::Texture) {
+            dep.is_tex = true;
+            Texture* t = gv->texture();
+            dep.tex_instance_id = (t && !t->is_destroyed()) ? t->instance_id : 0;
+            float st[4];
+            gv->copy_st(st);
+            std::memcpy(dep.tex_st_bits, st, sizeof(dep.tex_st_bits));
+        } else {
+            dep.value = *gv;
+        }
     } else {
         dep.present = false;
     }
@@ -3706,7 +3740,17 @@ bool plan_global_deps_match(const Material::PassDrawPlan& plan) {
         const PropValue* gv = gp.find(dep.prop);
         if (!dep.present) {
             if (gv != nullptr) return false;
-        } else if (!gv || !prop_value_equal(*gv, dep.value)) {
+        } else if (!gv) {
+            return false;
+        } else if (dep.is_tex) {
+            if (gv->type() != PropValue::Type::Texture) return false;
+            Texture* t = gv->texture();
+            const int32_t cur_id = (t && !t->is_destroyed()) ? t->instance_id : 0;
+            if (cur_id != dep.tex_instance_id) return false;
+            float st[4];
+            gv->copy_st(st);
+            if (std::memcmp(st, dep.tex_st_bits, sizeof(dep.tex_st_bits)) != 0) return false;
+        } else if (!prop_value_equal(*gv, dep.value)) {
             return false;
         }
     }
@@ -3788,12 +3832,24 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                 }
                 const uint8_t dk = cp.derived_kind;
                 if (dk != Derived::None) {
-                    if (plain_sprite && cp.derived_base == sids.main_tex) {
-                        if (dk == Derived::ST || dk == Derived::HDR) {
-                            const float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
-                            write_fast_vec(cp, st, dst, sz);
-                        } else if (dk == Derived::TexelSize) {
-                            plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, true, &cp});
+                    if (plain_sprite && sids.is_override(cp.derived_base)) {
+                        if (cp.derived_base == sids.main_tex) {
+                            if (dk == Derived::ST || dk == Derived::HDR) {
+                                const float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+                                write_fast_vec(cp, st, dst, sz);
+                            } else if (dk == Derived::TexelSize) {
+                                plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, true, &cp});
+                            }
+                        } else {
+                            // Non-texture sprite overrides (_EnableExternalAlpha, _RendererColor, _Flip) shadow
+                            // any material/global texture under that name, yielding default ST/HDR and 4x4 texel size.
+                            if (dk == Derived::TexelSize) {
+                                const float ts[4] = {0.25f, 0.25f, 4.0f, 4.0f};
+                                write_fast_vec(cp, ts, dst, sz);
+                            } else {
+                                const float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+                                write_fast_vec(cp, st, dst, sz);
+                            }
                         }
                     } else {
                         const size_t base_idx = mprops.find_index(cp.derived_base);
@@ -3829,22 +3885,22 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
 
         for (const TexBinding& tb : v.textures) {
-            gfx::Texture* def_gpu = default_for(&sd, tb.prop);
-            if (plain_sprite && tb.prop == sids.main_tex) {
-                plan.textures.push_back(
-                    {Material::PassDrawPlan::TexPlan::SpriteMain, stage, tb.slot, tb.sampler_slot, -1, tb.prop, def_gpu});
+            if (plain_sprite && sids.is_override(tb.prop)) {
+                const auto kind = (tb.prop == sids.main_tex) ? Material::PassDrawPlan::TexPlan::SpriteMain
+                                                             : Material::PassDrawPlan::TexPlan::DefaultOnly;
+                plan.textures.push_back({kind, stage, tb.slot, tb.sampler_slot, -1, tb.prop, nullptr});
                 continue;
             }
             const size_t mat_idx = mprops.find_index(tb.prop);
             if (mat_idx != SIZE_MAX) {
                 plan.textures.push_back({Material::PassDrawPlan::TexPlan::MatProp, stage, tb.slot, tb.sampler_slot,
-                                         int32_t(mat_idx), tb.prop, def_gpu});
+                                         int32_t(mat_idx), tb.prop, nullptr});
                 continue;
             }
             plan_record_global_dep(plan, tb.prop);
             const auto kind = gprops.find(tb.prop) ? Material::PassDrawPlan::TexPlan::Global
                                                    : Material::PassDrawPlan::TexPlan::DefaultOnly;
-            plan.textures.push_back({kind, stage, tb.slot, tb.sampler_slot, -1, tb.prop, def_gpu});
+            plan.textures.push_back({kind, stage, tb.slot, tb.sampler_slot, -1, tb.prop, nullptr});
         }
 
         for (const InlineSampler& is : v.samplers) {
@@ -3858,6 +3914,10 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
     };
 
     add_stage(gfx::Stage::Vertex, vs);
+    plan.vs_cb_count = uint16_t(plan.cbs.size());
+    plan.vs_texel_count = uint16_t(plan.texel_patches.size());
+    plan.vs_tex_count = uint16_t(plan.textures.size());
+    plan.vs_smp_count = uint16_t(plan.inline_samplers.size());
     add_stage(gfx::Stage::Fragment, ps);
 
     auto rec_state_prop = [&](const StateValue& sv) {
@@ -4008,9 +4068,11 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
         write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
     }
 
-    if (!plan.texel_patches.empty()) {
-        const auto& mall = material->props.all();
-        for (const auto& tp : plan.texel_patches) {
+    const auto& mall = material->props.all();
+    auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
+                          size_t smp_lo, size_t smp_hi) {
+        for (size_t i = txl_lo; i < txl_hi; ++i) {
+            const auto& tp = plan.texel_patches[i];
             Texture* t = nullptr;
             if (tp.is_sprite_main) {
                 t = (sprite_main_tex && !sprite_main_tex->is_destroyed()) ? sprite_main_tex : nullptr;
@@ -4028,13 +4090,12 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
             auto& cb = plan.cbs[tp.cb_idx];
             write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
         }
-    }
-
-    for (const auto& cb : plan.cbs) dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
-
-    if (!plan.textures.empty()) {
-        const auto& mall = material->props.all();
-        for (const auto& tp : plan.textures) {
+        for (size_t i = cb_lo; i < cb_hi; ++i) {
+            const auto& cb = plan.cbs[i];
+            dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
+        }
+        for (size_t i = tex_lo; i < tex_hi; ++i) {
+            auto& tp = plan.textures[i];
             Texture* t = nullptr;
             switch (tp.kind) {
                 case Material::PassDrawPlan::TexPlan::SpriteMain:
@@ -4055,12 +4116,21 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
                     break;
             }
             gfx::Texture* g = t ? t->gpu() : nullptr;
-            if (!g) g = tp.default_gpu;
+            if (!g) {
+                if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+                g = tp.default_gpu;
+            }
             dev->set_texture(tp.stage, tp.slot, g);
             if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, t ? t->sampler() : gfx::Sampler());
         }
-    }
-    for (const auto& is : plan.inline_samplers) dev->set_sampler(is.stage, is.slot, is.sampler);
+        for (size_t i = smp_lo; i < smp_hi; ++i) {
+            const auto& is = plan.inline_samplers[i];
+            dev->set_sampler(is.stage, is.slot, is.sampler);
+        }
+    };
+    bind_stage(0, plan.vs_cb_count, 0, plan.vs_texel_count, 0, plan.vs_tex_count, 0, plan.vs_smp_count);
+    bind_stage(plan.vs_cb_count, plan.cbs.size(), plan.vs_texel_count, plan.texel_patches.size(), plan.vs_tex_count,
+               plan.textures.size(), plan.vs_smp_count, plan.inline_samplers.size());
 
     gfx::DrawCall geometry = call;
     geometry.vs = pc.programs.vs;
