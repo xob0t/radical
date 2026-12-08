@@ -322,10 +322,17 @@ std::vector<Path> decompose(const std::vector<Path>& paths, int max_vertices, fl
                             DecomposeStats* stats) {
     DecomposeStats st;
     std::vector<Path> loops;
-    for (const Path& p : paths) split_crossings(p, weld, loops, st.self_crossings);
-    loops.erase(std::remove_if(loops.begin(), loops.end(),
-                               [&](const Path& l) { return l.size() < 3 || std::fabs(signed_area(l)) < min_area; }),
-                loops.end());
+    for (const Path& p : paths) {
+        const size_t before = loops.size();
+        split_crossings(p, weld, loops, st.self_crossings);
+        auto kept_end = std::remove_if(
+            loops.begin() + ptrdiff_t(before), loops.end(),
+            [&](const Path& l) { return l.size() < 3 || std::fabs(signed_area(l)) < min_area; });
+        const int removed = int(loops.end() - kept_end);
+        loops.erase(kept_end, loops.end());
+        if (removed > 0) st.dropped += removed;
+        else if (!p.empty() && loops.size() == before) st.dropped++;
+    }
     st.loops = int(loops.size());
 
     // Even-odd fill: a loop inside an odd number of others is a hole of the smallest loop around it.

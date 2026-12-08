@@ -1383,7 +1383,10 @@ RADICAL_ICALL("UnityEngine.Collider2D::get_shapeCount_Injected(System.IntPtr)", 
 }
 RADICAL_ICALL("UnityEngine.Collider2D::get_errorState_Injected(System.IntPtr)", int32_t, collider2d_get_error_state,
               (intptr_t self)) {
-    return 0;  // ColliderErrorState2D.None
+    Collider2D* c = col(self);
+    if (!c) return 0;
+    prepare_query();
+    return static_cast<int32_t>(c->error_state);
 }
 RADICAL_ICALL("UnityEngine.Collider2D::GetShapeHash_Injected(System.IntPtr)", uint32_t, collider2d_get_shape_hash,
               (intptr_t self)) {

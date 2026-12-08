@@ -469,29 +469,36 @@ struct Shape {
     float density = 1;
 };
 
-void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) {
+void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, bool* any_dropped = nullptr) {
     const float weld = 0.5f * b2_linearSlop;
     const float min_area = b2_linearSlop * b2_linearSlop;
-    auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
+    bool dropped = false;
+    auto make_polygon = [&](const geom::Path& pts, float extra_radius) -> std::unique_ptr<b2PolygonShape> {
         geom::Path hull = geom::convex_hull(pts, weld);
         if (hull.size() < 3 || geom::signed_area(hull) < min_area || hull.size() > size_t(b2_maxPolygonVertices))
-            return false;
+            return nullptr;
         b2Vec2 v[b2_maxPolygonVertices];
         for (size_t i = 0; i < hull.size(); i++) v[i] = {hull[i].x, hull[i].y};
         auto s = std::make_unique<b2PolygonShape>();
         // Box2D's b2ComputeHull welds at 4*b2_linearSlop and drops nearly-collinear points within 2*b2_linearSlop;
         // when it rejects a sliver, Set() returns false and leaves m_count == 0 with uninitialized m_vertices/m_normals.
-        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return false;
+        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return nullptr;
         s->m_radius = b2_polygonRadius + std::max(0.0f, extra_radius);
+        return s;
+    };
+    auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
+        auto s = make_polygon(pts, extra_radius);
+        if (!s) return false;
         out.push_back({std::move(s), 1.0f});
         return true;
     };
-    auto circle = [&](Vector2 center, float r, float density = 1.0f) {
-        if (!(r > 0) || !std::isfinite(center.x) || !std::isfinite(center.y)) return;
+    auto circle = [&](Vector2 center, float r, float density = 1.0f) -> bool {
+        if (!(r > 0) || !std::isfinite(r) || !std::isfinite(center.x) || !std::isfinite(center.y)) return false;
         auto s = std::make_unique<b2CircleShape>();
         s->m_p = to_b2(center);
         s->m_radius = r;
         out.push_back({std::move(s), density});
+        return true;
     };
     const float sx = scale_of(m, true), sy = scale_of(m, false);
     switch (c->class_id) {
@@ -502,11 +509,11 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
                 Vector2 p = m.apply({c->offset.x + corner.x, c->offset.y + corner.y});
                 pts.push_back({p.x, p.y});
             }
-            polygon(pts, c->edge_radius * std::max(sx, sy));
+            if (!polygon(pts, c->edge_radius * std::max(sx, sy))) dropped = true;
             break;
         }
         case ClassID::CircleCollider2D:
-            circle(m.apply(c->offset), c->radius * std::max(sx, sy));
+            if (!circle(m.apply(c->offset), c->radius * std::max(sx, sy))) dropped = true;
             break;
         case ClassID::CapsuleCollider2D: {
             const float w = std::fabs(c->size.x) * sx, h = std::fabs(c->size.y) * sy;
@@ -518,18 +525,43 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             Vector2 axis = vertical ? Vector2{m.c, m.d} : Vector2{m.a, m.b};
             const float len = std::hypot(axis.x, axis.y);
             if (len > 0) axis = {axis.x / len, axis.y / len};
+            if (!(r > 0) || !std::isfinite(r) || !std::isfinite(half) || !std::isfinite(center.x) ||
+                !std::isfinite(center.y)) {
+                dropped = true;
+                break;
+            }
             if (half <= b2_linearSlop) {
-                circle(center, r);
+                if (!circle(center, r)) dropped = true;
+                break;
+            }
+            if (!(len > 0) || !std::isfinite(axis.x) || !std::isfinite(axis.y)) {
+                dropped = true;
                 break;
             }
             const Vector2 p0{center.x - axis.x * half, center.y - axis.y * half};
             const Vector2 p1{center.x + axis.x * half, center.y + axis.y * half};
+            const Vector2 n{-axis.y * r, axis.x * r};
+            auto box = make_polygon(
+                {{p0.x + n.x, p0.y + n.y}, {p0.x - n.x, p0.y - n.y}, {p1.x - n.x, p1.y - n.y}, {p1.x + n.x, p1.y + n.y}},
+                -1);
+            // Unity's CapsuleCollider2D is a true capsule primitive (solid along its full length even when width <
+            // 4*b2_linearSlop, e.g. 0.01 x 2). When b2PolygonShape::Set() rejects a thin center rectangle solely due to
+            // b2ComputeHull's 4*b2_linearSlop weld threshold, construct the oriented box directly via SetAsBox (exact
+            // unit normals and 4 CCW vertices, no hull weld) if its width and area are safe for Box2D's mass/clip math.
+            // If even that is degenerate, reject the whole capsule before emitting either end cap.
+            if (!box) {
+                if (!(2.0f * r > b2_epsilon) || !(4.0f * r * half >= min_area)) {
+                    dropped = true;
+                    break;
+                }
+                box = std::make_unique<b2PolygonShape>();
+                box->SetAsBox(half, r, to_b2(center), std::atan2(axis.y, axis.x));
+                box->m_radius = b2_polygonRadius;
+            }
             // Half of each end circle lies inside the box: at half density the three add up to the capsule's area.
             circle(p0, r, 0.5f);
             circle(p1, r, 0.5f);
-            const Vector2 n{-axis.y * r, axis.x * r};
-            polygon({{p0.x + n.x, p0.y + n.y}, {p0.x - n.x, p0.y - n.y}, {p1.x - n.x, p1.y - n.y}, {p1.x + n.x, p1.y + n.y}},
-                    -1);
+            out.push_back({std::move(box), 1.0f});
             break;
         }
         case ClassID::PolygonCollider2D: {
@@ -546,6 +578,7 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             geom::DecomposeStats st;
             for (const geom::Path& piece : geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st))
                 if (!polygon(piece, -1)) st.dropped++;
+            if (st.dropped > 0) dropped = true;
             if (st.dropped || st.forced_ears || st.self_crossings) {
                 static LogOnceLimit logged;
                 if (log_once_take(logged, 32) < 32)
@@ -559,8 +592,14 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             std::vector<b2Vec2> pts;
             for (Vector2 v : c->points) {
                 Vector2 w = m.apply({v.x + c->offset.x, v.y + c->offset.y});
-                if (!std::isfinite(w.x) || !std::isfinite(w.y)) continue;
-                if (!pts.empty() && b2DistanceSquared(pts.back(), to_b2(w)) <= b2_linearSlop * b2_linearSlop) continue;
+                if (!std::isfinite(w.x) || !std::isfinite(w.y)) {
+                    dropped = true;
+                    continue;
+                }
+                if (!pts.empty() && b2DistanceSquared(pts.back(), to_b2(w)) <= b2_linearSlop * b2_linearSlop) {
+                    dropped = true;
+                    continue;
+                }
                 pts.push_back(to_b2(w));
             }
             const float radius = std::max(b2_polygonRadius, c->edge_radius * std::max(sx, sy));
@@ -577,6 +616,7 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
         default:  // CompositeCollider2D: not modelled (its children keep their own shapes)
             break;
     }
+    if (any_dropped) *any_dropped = dropped;
 }
 
 void apply_mass(Rigidbody2D* rb) {
@@ -600,6 +640,7 @@ void apply_mass(Rigidbody2D* rb) {
 
 void destroy_fixtures(Collider2D* c) {
     c->step_idx = -1;
+    c->error_state = ColliderErrorState::None;
     if (!c->host) {
         c->fixtures.clear();
         return;
@@ -639,8 +680,18 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
     resolve_material(c, rb);
+    bool any_dropped = false;
     std::vector<Shape> shapes;
-    make_shapes(c, c->built_relative, shapes);
+    make_shapes(c, c->built_relative, shapes, &any_dropped);
+    if (c->class_id == ClassID::CompositeCollider2D) {
+        c->error_state = ColliderErrorState::None;
+    } else if (shapes.empty()) {
+        c->error_state = ColliderErrorState::NoShapes;
+    } else if (any_dropped) {
+        c->error_state = ColliderErrorState::RemovedShapes;
+    } else {
+        c->error_state = ColliderErrorState::None;
+    }
     const bool dynamic = c->host->GetType() == b2_dynamicBody;
     for (const Shape& s : shapes) {
         b2FixtureDef fd;

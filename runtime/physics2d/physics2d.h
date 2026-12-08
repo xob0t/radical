@@ -111,6 +111,13 @@ public:
     size_t registry_index = SIZE_MAX;
 };
 
+// UnityEngine.ColliderErrorState2D.
+enum class ColliderErrorState : int32_t {
+    None = 0,
+    NoShapes = 1,
+    RemovedShapes = 2,
+};
+
 class Collider2D final : public Behaviour {
 public:
     explicit Collider2D(ClassID shape);
@@ -159,6 +166,7 @@ public:
     int32_t friction_combine = Mean, bounce_combine = Maximum;
     size_t registry_index = SIZE_MAX;
     int32_t step_idx = -1;  // transient index into world.cpp's per-step flat collider cache
+    ColliderErrorState error_state = ColliderErrorState::None;
 
     void changed() { shape_version++; }
 };
