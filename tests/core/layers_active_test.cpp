@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "assets/assets.h"
 #include "assets/settings.h"
 #include "assets/scene.h"
 #include "core/object.h"
@@ -454,6 +455,31 @@ int main() {
                    "lazily typed Placeholder is promoted on unchanged class generation");
             retire_object(ph1);
             retire_object(ph2);
+        }
+
+        // REVIEW REPRO (PR #358): an untyped Placeholder whose serialized_class_id changes after a query is cached.
+        {
+            static int tag_eng_x = 0, tag_eng_y = 0;
+            auto* eng_x = reinterpret_cast<Il2CppClass*>(&tag_eng_x);
+            auto* eng_y = reinterpret_cast<Il2CppClass*>(&tag_eng_y);
+            Il2CppClass* prev_obj = managed::classes.object;
+            managed::classes.object = eng_x;
+            Il2CppClass* got_x = assets::engine_class(900001);
+            managed::classes.object = eng_y;
+            Il2CppClass* got_y = assets::engine_class(900002);
+            managed::classes.object = prev_obj;
+            expect(got_x == eng_x && got_y == eng_y, "repro: engine_class stubs");
+            auto* ph = new Placeholder();
+            ph->serialized_class_id = 900001;
+            std::vector<Object*> r0 = bindings::find_objects_of_type_for_test(eng_y);
+            std::vector<Object*> r0b = bindings::find_objects_of_type_for_test(eng_y);
+            expect(r0.empty() && r0b.empty(), "repro: untyped placeholder of class X does not match Y");
+            ph->serialized_class_id = 900002;
+            std::vector<Object*> r1 = bindings::find_objects_of_type_for_test(eng_y);
+            std::printf("REPRO serialized-class change: %zu result(s)\n", r1.size());
+            expect(r1.size() == 1 && r1[0] == ph, "repro: untyped placeholder retyped to Y is found");
+            retire_object(ph);
+            flush_graveyard();
         }
 
         managed::classes.mono_behaviour = prev_mb_cls;

@@ -270,7 +270,10 @@ struct ClassGroupCache {
         if (bind_ep != last_bind_epoch || untyped_dirty) {
             const ObjectSnapshot guard = snapshot_guard();
             (void)guard;
-            if (!untyped.empty()) promote_untyped();
+            if (!untyped.empty()) {
+                promote_untyped();
+                if (class_id == ClassID::Placeholder && bind_ep != last_bind_epoch) untyped_dirty = true;
+            }
             refresh_untyped_engine_classes_guarded();
             last_bind_epoch = bind_ep;
             const QueryEntry& entry = ensure_query(k);
