@@ -110,12 +110,15 @@ void Sprite::release_gpu_geometry() const {
     gpu_geo_.ib_bytes = 0;
     gpu_geo_.dev = nullptr;
     gpu_geo_.attempted = false;
+    gpu_geo_.finite_state = 0;
+    gpu_geo_.finite_count = 0;
+    if (++gpu_geo_.geo_ver == 0) gpu_geo_.geo_ver = 1;
 }
 
 bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Buffer*& ib_out, uint32_t& ib_off) const {
     gfx::Device* dev = device();
     if (!dev) return false;
-    if (gpu_geo_.dev != dev) release_gpu_geometry();
+    if (gpu_geo_.dev && gpu_geo_.dev != dev) release_gpu_geometry();
     if (gpu_geo_.vb.valid() && gpu_geo_.ib.valid()) {
         vb_out = geometry::buffer(gfx::BufferKind::Vertex, gpu_geo_.vb.page);
         ib_out = geometry::buffer(gfx::BufferKind::Index, gpu_geo_.ib.page);
@@ -1245,6 +1248,7 @@ struct TransformWorldCache {
     uint32_t count = 0;
     uint32_t pass_stamp = 1;
     uint32_t next_world_ver = 1;
+    uint32_t tcache_epoch = 1;
 
     static uint32_t hash_ptr(const Transform* p) {
         uintptr_t v = reinterpret_cast<uintptr_t>(p);
@@ -1270,6 +1274,7 @@ struct TransformWorldCache {
         }
         count = 0;
         if (++pass_stamp == 0) pass_stamp = 1;
+        if (++tcache_epoch == 0) tcache_epoch = 1;
     }
 
     void compact_stale() {
@@ -1765,6 +1770,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
 // Sprites/Default and general finite affine/rotated transforms). Default on; RADICAL_SPRITE_BATCH_EXTENDED=0
 // restores axis-aligned, non-_Flip sprite batching only.
 static int g_sprite_extended_batch_override = -1;
+static int g_sprite_static_batch_override = -1;
 
 void set_sprite_extended_batch_for_test(int mode) { g_sprite_extended_batch_override = mode; }
 
@@ -1779,20 +1785,37 @@ bool sprite_extended_batch_enabled() {
     return on != 0;
 }
 
-// Helper for CPU-transform dynamic batching of consecutive plain SpriteRenderers sharing
-// material, textures, and stencil state, whose shader passes satisfy canonical_object_transform
-// (optionally with a leading UnityFlipSprite _Flip multiply) and whose transforms are finite affine.
-SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) {
+void set_sprite_static_batch_for_test(int mode) { g_sprite_static_batch_override = mode; }
+
+bool sprite_static_batch_enabled() {
+    if (g_sprite_static_batch_override >= 0) return g_sprite_static_batch_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_SPRITE_STATIC_BATCH");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "static sprite batch cache off (RADICAL_SPRITE_STATIC_BATCH=0)");
+    }
+    return on != 0;
+}
+
+namespace {
+
+SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, const Matrix4& world, bool allow_high_vertex,
+                                     Material* resolved_mat = nullptr) {
     SpriteBatchKey k;
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return k;
     if (sr->mask_interaction == 1 || sr->mask_interaction == 2) return k;
     const Sprite* sp = sr->sprite;
     if (!sp || sp->is_destroyed() || !sr->game_object || !sp->secondary_textures.empty()) return k;
-    if (sr->draw_mode == 0 && sp->positions.size() > kMaxSpriteBatchVertices) return k;
+    const bool high_vert = (sr->draw_mode == 0 && sp->positions.size() > kMaxSpriteBatchVertices);
+    if (high_vert && !allow_high_vertex) return k;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
-    const bool ok_mat = sprite_extended_batch_enabled() ? is_cpu_affine_matrix(world) : is_cpu_exact_matrix(world);
+    // High-vertex static sprites require an exact axis-aligned matrix so CPU-baked positions are
+    // bit-identical to single-draw GPU vertex transforms (no rotated FMA rounding drift on dense meshes).
+    const bool ok_mat = (!high_vert && sprite_extended_batch_enabled()) ? is_cpu_affine_matrix(world)
+                                                                        : is_cpu_exact_matrix(world);
     if (!ok_mat) return k;
-    Material* mat = sr->active_material(0);
+    Material* mat = resolved_mat ? resolved_mat : sr->active_material(0);
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
     k.mat = mat;
@@ -1803,7 +1826,34 @@ SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) 
     return k;
 }
 
+}  // namespace
+
+// Helper for CPU-transform dynamic batching of consecutive plain SpriteRenderers sharing
+// material, textures, and stencil state, whose shader passes satisfy canonical_object_transform
+// (optionally with a leading UnityFlipSprite _Flip multiply) and whose transforms are finite affine.
+SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) {
+    return sprite_batch_key_impl(sr, world, false);
+}
+
 namespace {
+
+inline bool sprite_positions_finite(const Sprite* sp) {
+    const size_t n = sp->positions.size();
+    if (sp->gpu_geo_.finite_state != 0 && sp->gpu_geo_.finite_count == uint32_t(n)) {
+        return sp->gpu_geo_.finite_state == 1;
+    }
+    bool ok = true;
+    const Vector3* p = sp->positions.data();
+    for (size_t k = 0; k < n; ++k) {
+        if (!std::isfinite(p[k].x) || !std::isfinite(p[k].y) || !std::isfinite(p[k].z)) {
+            ok = false;
+            break;
+        }
+    }
+    sp->gpu_geo_.finite_count = uint32_t(n);
+    sp->gpu_geo_.finite_state = ok ? 1 : 2;
+    return ok;
+}
 
 inline Vector3 transform_affine_ordered(const Matrix4& world, float px, float py, float pz, const uint8_t order[3]) {
     const float p[3] = {px, py, pz};
@@ -1894,9 +1944,73 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
 
 namespace {
 
-bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4& world, const uint8_t order[3],
-                                        std::vector<SpriteBatchVert>& out_verts, std::vector<uint16_t>& out_idx) {
+inline bool color_bits_equal(const Color& a, const Color& b) {
+    return std::memcmp(&a, &b, sizeof(Color)) == 0;
+}
+
+inline bool is_white_color(const Color& c) {
+    return c.r == 1.0f && c.g == 1.0f && c.b == 1.0f && c.a == 1.0f;
+}
+
+inline bool float_bits_equal(float a, float b) {
+    return std::memcmp(&a, &b, sizeof(float)) == 0;
+}
+
+enum class SpriteBatchVertexLayout : uint8_t { WhitePosUv, UniformColorPosUv, PerVertColor };
+
+bool resolve_sprite_mesh(const SpriteRenderer* sr, std::vector<Vector3>& tmp_pos, std::vector<Vector2>& tmp_uv,
+                         std::vector<uint16_t>& tmp_idx, const Vector3*& src_pos, const Vector2*& src_uv,
+                         const uint16_t*& src_idx, size_t& vcount, size_t& icount, bool& finite_ok) {
     const Sprite* sp = sr->sprite;
+    if (sr->draw_mode == 2) {
+        build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, tmp_pos, tmp_uv, tmp_idx);
+        src_pos = tmp_pos.data();
+        src_uv = tmp_uv.data();
+        src_idx = tmp_idx.data();
+        vcount = tmp_pos.size();
+        icount = tmp_idx.size();
+        finite_ok = true;
+        for (size_t k = 0; k < vcount; ++k) {
+            if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) {
+                finite_ok = false;
+                break;
+            }
+        }
+    } else if (sr->draw_mode != 0) {
+        build_sliced_mesh(sp, sr->size, tmp_pos, tmp_uv, tmp_idx);
+        src_pos = tmp_pos.data();
+        src_uv = tmp_uv.data();
+        src_idx = tmp_idx.data();
+        vcount = tmp_pos.size();
+        icount = tmp_idx.size();
+        finite_ok = true;
+        for (size_t k = 0; k < vcount; ++k) {
+            if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) {
+                finite_ok = false;
+                break;
+            }
+        }
+    } else {
+        if (sp->positions.empty() || sp->indices.empty()) {
+            vcount = 0;
+            icount = 0;
+            finite_ok = true;
+            return true;
+        }
+        src_pos = sp->positions.data();
+        src_uv = sp->uvs.data();
+        src_idx = sp->indices.data();
+        vcount = sp->positions.size();
+        icount = sp->indices.size();
+        finite_ok = sprite_positions_finite(sp);
+    }
+    return true;
+}
+
+template <typename VertT, typename WriteColorFn>
+bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, const Matrix4& world, const uint8_t order[3],
+                                        size_t max_verts_per_sprite, std::vector<VertT>& out_verts,
+                                        std::vector<uint16_t>& out_idx, WriteColorFn&& write_col) {
     static std::vector<Vector3> tmp_pos;
     static std::vector<Vector2> tmp_uv;
     static std::vector<uint16_t> tmp_idx;
@@ -1905,56 +2019,42 @@ bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4&
     const uint16_t* src_idx = nullptr;
     size_t vcount = 0;
     size_t icount = 0;
-    if (sr->draw_mode == 2) {
-        build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, tmp_pos, tmp_uv, tmp_idx);
-        src_pos = tmp_pos.data();
-        src_uv = tmp_uv.data();
-        src_idx = tmp_idx.data();
-        vcount = tmp_pos.size();
-        icount = tmp_idx.size();
-    } else if (sr->draw_mode != 0) {
-        build_sliced_mesh(sp, sr->size, tmp_pos, tmp_uv, tmp_idx);
-        src_pos = tmp_pos.data();
-        src_uv = tmp_uv.data();
-        src_idx = tmp_idx.data();
-        vcount = tmp_pos.size();
-        icount = tmp_idx.size();
-    } else {
-        if (sp->positions.empty() || sp->indices.empty()) return true;
-        src_pos = sp->positions.data();
-        src_uv = sp->uvs.data();
-        src_idx = sp->indices.data();
-        vcount = sp->positions.size();
-        icount = sp->indices.size();
-    }
+    bool finite_ok = true;
+    resolve_sprite_mesh(sr, tmp_pos, tmp_uv, tmp_idx, src_pos, src_uv, src_idx, vcount, icount, finite_ok);
     if (vcount == 0 || icount == 0) return true;
-    if (vcount > kMaxSpriteBatchVertices) return false;
+    if (vcount > max_verts_per_sprite) return false;
     if (out_verts.size() + vcount > 65535u) return false;
-    for (size_t k = 0; k < vcount; ++k) {
-        if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) return false;
-    }
+    if (!finite_ok) return false;
+
     const uint32_t base = uint32_t(out_verts.size());
     const bool fx = sr->flip_x, fy = sr->flip_y;
-    const Color col = sr->color;
     out_verts.resize(base + vcount);
-    SpriteBatchVert* dst = out_verts.data() + base;
+    VertT* dst = out_verts.data() + base;
     if (is_cpu_exact_matrix(world)) {
         const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
         const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
+        const float esx = fx ? -sx : sx;
+        const float esy = fy ? -sy : sy;
         for (size_t k = 0; k < vcount; ++k) {
-            const float px = fx ? -src_pos[k].x : src_pos[k].x;
-            const float py = fy ? -src_pos[k].y : src_pos[k].y;
-            dst[k].pos = {px * sx + tx, py * sy + ty, src_pos[k].z * sz + tz};
+            dst[k].pos = {src_pos[k].x * esx + tx, src_pos[k].y * esy + ty, src_pos[k].z * sz + tz};
             dst[k].uv = src_uv[k];
-            dst[k].col = col;
+            write_col(dst[k], sr->color);
         }
     } else {
+        const int i0 = order[0], i1 = order[1], i2 = order[2];
+        const float m00 = world.at(0, i0), m01 = world.at(0, i1), m02 = world.at(0, i2), tx = world.at(0, 3);
+        const float m10 = world.at(1, i0), m11 = world.at(1, i1), m12 = world.at(1, i2), ty = world.at(1, 3);
+        const float m20 = world.at(2, i0), m21 = world.at(2, i1), m22 = world.at(2, i2), tz = world.at(2, 3);
         for (size_t k = 0; k < vcount; ++k) {
-            const float px = fx ? -src_pos[k].x : src_pos[k].x;
-            const float py = fy ? -src_pos[k].y : src_pos[k].y;
-            dst[k].pos = transform_affine_ordered(world, px, py, src_pos[k].z, order);
+            const float p[3] = {fx ? -src_pos[k].x : src_pos[k].x, fy ? -src_pos[k].y : src_pos[k].y, src_pos[k].z};
+            const float c0 = p[i0], c1 = p[i1], c2 = p[i2];
+            dst[k].pos = {
+                ((m00 * c0 + m01 * c1) + m02 * c2) + tx,
+                ((m10 * c0 + m11 * c1) + m12 * c2) + ty,
+                ((m20 * c0 + m21 * c1) + m22 * c2) + tz,
+            };
             dst[k].uv = src_uv[k];
-            dst[k].col = col;
+            write_col(dst[k], sr->color);
         }
     }
     const size_t idx_base = out_idx.size();
@@ -1972,35 +2072,69 @@ bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4&
     return true;
 }
 
-void submit_sprite_batch(const SpriteBatchKey& key, const std::vector<SpriteBatchVert>& verts,
-                         const std::vector<uint16_t>& idx) {
-    if (verts.empty() || idx.empty()) return;
-    gfx::Buffer* vb = nullptr;
-    gfx::Buffer* ib = nullptr;
-    uint32_t vb_off = 0, ib_off = 0;
-    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpriteBatchVert), vb, vb_off) ||
-        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off)) {
-        return;
-    }
+bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4& world, const uint8_t order[3],
+                                        size_t max_verts_per_sprite, std::vector<SpriteBatchVert>& out_verts,
+                                        std::vector<uint16_t>& out_idx) {
+    return append_sprite_vertices_and_indices(sr, world, order, max_verts_per_sprite, out_verts, out_idx,
+                                              [](SpriteBatchVert& v, const Color& c) { v.col = c; });
+}
+
+bool append_sprite_to_pos_uv_batch(const SpriteRenderer* sr, const Matrix4& world, const uint8_t order[3],
+                                   size_t max_verts_per_sprite, std::vector<SpritePosUv>& out_verts,
+                                   std::vector<uint16_t>& out_idx) {
+    return append_sprite_vertices_and_indices(sr, world, order, max_verts_per_sprite, out_verts, out_idx,
+                                              [](SpritePosUv&, const Color&) {});
+}
+
+bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLayout layout, const Color& uniform_color,
+                                 gfx::Buffer* vb, uint32_t vb_off, gfx::Buffer* ib, uint32_t ib_off,
+                                 uint32_t index_count) {
+    if (!vb || !ib || index_count == 0) return false;
+    static const gfx::VertexAttrib kWhiteAttribs[2] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+    };
+    static const gfx::VertexAttrib kTintedAttribs[3] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 1, 0},
+    };
     static const gfx::VertexAttrib kBatchAttribs[3] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
         {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
         {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 20},
     };
     gfx::DrawCall call;
-    call.streams[0] = {vb, sizeof(SpriteBatchVert), vb_off};
-    call.stream_count = 1;
-    call.attribs = kBatchAttribs;
-    call.attrib_count = 3;
     call.index_buffer = ib;
     call.index32 = false;
     call.first_index = ib_off / 2;
-    call.index_count = uint32_t(idx.size());
+    call.index_count = index_count;
     call.topology = gfx::Topology::Triangles;
 
+    if (layout == SpriteBatchVertexLayout::WhitePosUv) {
+        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
+        call.stream_count = 1;
+        call.attribs = kWhiteAttribs;
+        call.attrib_count = 2;
+    } else if (layout == SpriteBatchVertexLayout::UniformColorPosUv) {
+        gfx::Buffer* col_buf = nullptr;
+        uint32_t col_off = 0;
+        if (!upload_transient_constant_color(uniform_color, col_buf, col_off)) return false;
+        call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
+        call.streams[1] = {col_buf, 0, col_off};
+        call.stream_count = 2;
+        call.attribs = kTintedAttribs;
+        call.attrib_count = 3;
+    } else {
+        call.streams[0] = {vb, sizeof(SpriteBatchVert), vb_off};
+        call.stream_count = 1;
+        call.attribs = kBatchAttribs;
+        call.attrib_count = 3;
+    }
+
     if (!key.alpha_tex) {
-        submit_plain_sprite_draw(key.mat, key.main_tex, Matrix4::identity(), call);
-        return;
+        submit_plain_sprite_draw(key.mat, key.main_tex, Matrix4::identity(), call, true);
+        return true;
     }
     static PropertySheet alpha_props;
     static bool alpha_ready = false;
@@ -2018,7 +2152,247 @@ void submit_sprite_batch(const SpriteBatchKey& key, const std::vector<SpriteBatc
     submit_draw_call(key.mat, &alpha_props, nullptr, Matrix4::identity(), true, call);
     alpha_props.set_texture(prop_main_tex(), nullptr);
     alpha_props.set_texture(prop_alpha_tex(), nullptr);
+    return true;
 }
+
+void submit_sprite_batch(const SpriteBatchKey& key, const std::vector<SpriteBatchVert>& verts,
+                         const std::vector<uint16_t>& idx) {
+    if (verts.empty() || idx.empty()) return;
+    gfx::Buffer* vb = nullptr;
+    gfx::Buffer* ib = nullptr;
+    uint32_t vb_off = 0, ib_off = 0;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpriteBatchVert), vb, vb_off) ||
+        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off)) {
+        return;
+    }
+    submit_sprite_batch_buffers(key, SpriteBatchVertexLayout::PerVertColor, {1, 1, 1, 1}, vb, vb_off, ib, ib_off,
+                                uint32_t(idx.size()));
+}
+
+void submit_sprite_pos_uv_batch(const SpriteBatchKey& key, SpriteBatchVertexLayout layout, const Color& uniform_color,
+                                const std::vector<SpritePosUv>& verts, const std::vector<uint16_t>& idx) {
+    if (verts.empty() || idx.empty()) return;
+    gfx::Buffer* vb = nullptr;
+    gfx::Buffer* ib = nullptr;
+    uint32_t vb_off = 0, ib_off = 0;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpritePosUv), vb, vb_off) ||
+        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off)) {
+        return;
+    }
+    submit_sprite_batch_buffers(key, layout, uniform_color, vb, vb_off, ib, ib_off, uint32_t(idx.size()));
+}
+
+// Persistent GPU cache for consecutive static SpriteRenderer runs (including axis-aligned high-vertex runs
+// above kMaxSpriteBatchVertices once unchanged across consecutive frames). Backed by geometry_pool with a
+// strict total byte budget and idle eviction so moving sprites stay on the transient/single-draw paths.
+struct StaticSpriteBatchCache {
+    static constexpr size_t kMaxTotalBytes = 512u << 10;
+    static constexpr size_t kMaxSingleBatchBytes = 384u << 10;
+    static constexpr size_t kMaxEntries = 128;
+    static constexpr int kIdleFrames = 15;
+
+    struct Member {
+        int32_t sr_id = 0;
+        uint32_t sr_creation = 0;
+        const Sprite* sp = nullptr;
+        uint32_t sp_creation = 0;
+        uint32_t sp_geo_ver = 0;
+        uint32_t sp_vcount = 0;
+        uint32_t sp_icount = 0;
+        uint32_t world_ver = 0;
+        int32_t draw_mode = 0;
+        int32_t tile_mode = 0;
+        Vector2 size{0, 0};
+        float adaptive_threshold = 0.0f;
+        Color color{1, 1, 1, 1};
+        bool flip_x = false;
+        bool flip_y = false;
+    };
+
+    struct Entry {
+        uint64_t run_hash = 0;
+        const Material* mat = nullptr;
+        uint32_t mat_creation = 0;
+        const Texture* main_tex = nullptr;
+        uint32_t main_tex_creation = 0;
+        const Texture* alpha_tex = nullptr;
+        uint32_t alpha_tex_creation = 0;
+        uint8_t xform_order[3] = {1, 0, 2};
+        bool has_non_simple = false;
+        uint64_t tex_state_gen = 0;
+        int last_seen_frame = -1;
+        uint32_t stable_frames = 0;
+        std::vector<Member> members;
+
+        SpriteBatchVertexLayout layout = SpriteBatchVertexLayout::PerVertColor;
+        Color uniform_color{1, 1, 1, 1};
+        geometry::Span vb;
+        geometry::Span ib;
+        uint32_t vb_bytes = 0;
+        uint32_t ib_bytes = 0;
+        uint32_t index_count = 0;
+        bool promoted = false;
+        bool promote_failed = false;
+    };
+
+    const gfx::Device* dev = nullptr;
+    uint32_t tcache_epoch = 0;
+    size_t total_gpu_bytes = 0;
+    int last_prune_frame = -1;
+    std::vector<Entry> entries;
+
+    void release_entry_gpu(Entry& e) {
+        if (e.vb.valid()) {
+            geometry::release(gfx::BufferKind::Vertex, e.vb, e.vb_bytes);
+            e.vb = {};
+        }
+        if (e.ib.valid()) {
+            geometry::release(gfx::BufferKind::Index, e.ib, e.ib_bytes);
+            e.ib = {};
+        }
+        const size_t freed = size_t(e.vb_bytes) + size_t(e.ib_bytes);
+        total_gpu_bytes = (freed <= total_gpu_bytes) ? (total_gpu_bytes - freed) : 0;
+        e.vb_bytes = 0;
+        e.ib_bytes = 0;
+        e.index_count = 0;
+        e.promoted = false;
+    }
+
+    void clear() {
+        for (Entry& e : entries) release_entry_gpu(e);
+        entries.clear();
+        total_gpu_bytes = 0;
+        dev = nullptr;
+        tcache_epoch = 0;
+        last_prune_frame = -1;
+    }
+
+    void sync_context(const gfx::Device* cur_dev, uint32_t cur_epoch, int cur_frame) {
+        if (dev != cur_dev || tcache_epoch != cur_epoch) {
+            clear();
+            dev = cur_dev;
+            tcache_epoch = cur_epoch;
+        }
+        if (cur_frame != last_prune_frame && (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 10)) {
+            last_prune_frame = cur_frame;
+            for (size_t i = 0; i < entries.size();) {
+                if (cur_frame - entries[i].last_seen_frame > kIdleFrames) {
+                    release_entry_gpu(entries[i]);
+                    entries[i] = std::move(entries.back());
+                    entries.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+        }
+    }
+
+    void evict_matching_sprite(const Sprite* s) {
+        if (!s || entries.empty()) return;
+        for (size_t i = 0; i < entries.size();) {
+            bool hit = false;
+            for (const Member& m : entries[i].members) {
+                if (m.sp == s) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void evict_matching_texture(const Texture* t) {
+        if (!t || entries.empty()) return;
+        for (size_t i = 0; i < entries.size();) {
+            if (entries[i].main_tex == t || entries[i].alpha_tex == t) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void evict_matching_material(const Material* m) {
+        if (!m || entries.empty()) return;
+        for (size_t i = 0; i < entries.size();) {
+            if (entries[i].mat == m) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    bool make_room_for(size_t need_bytes, int cur_frame, const Entry* keep) {
+        if (need_bytes > kMaxSingleBatchBytes || need_bytes > kMaxTotalBytes) return false;
+        while (total_gpu_bytes + need_bytes > kMaxTotalBytes) {
+            Entry* victim = nullptr;
+            for (Entry& e : entries) {
+                if (&e == keep || !e.promoted || e.last_seen_frame == cur_frame) continue;
+                if (!victim || e.last_seen_frame < victim->last_seen_frame) victim = &e;
+            }
+            if (!victim) return false;
+            release_entry_gpu(*victim);
+            victim->stable_frames = 0;
+        }
+        return true;
+    }
+
+    static uint64_t hash_mix(uint64_t h, uint64_t v) {
+        h ^= v;
+        return h * 1099511628211ull;
+    }
+
+    static Member snapshot_member(const SpriteRenderer* sr, uint32_t world_ver) {
+        const Sprite* sp = sr->sprite;
+        Member m;
+        m.sr_id = sr->instance_id;
+        m.sr_creation = sr->creation;
+        m.sp = sp;
+        m.sp_creation = sp->creation;
+        m.sp_geo_ver = sp->gpu_geo_.geo_ver;
+        m.sp_vcount = uint32_t(sp->positions.size());
+        m.sp_icount = uint32_t(sp->indices.size());
+        m.world_ver = world_ver;
+        m.draw_mode = sr->draw_mode;
+        m.tile_mode = sr->tile_mode;
+        m.size = sr->size;
+        m.adaptive_threshold = sr->adaptive_mode_threshold;
+        m.color = sr->color;
+        m.flip_x = sr->flip_x;
+        m.flip_y = sr->flip_y;
+        return m;
+    }
+
+    static bool member_equals(const Member& a, const SpriteRenderer* sr, uint32_t world_ver) {
+        const Sprite* sp = sr->sprite;
+        return a.sr_id == sr->instance_id && a.sr_creation == sr->creation && a.sp == sp &&
+               a.sp_creation == sp->creation && a.sp_geo_ver == sp->gpu_geo_.geo_ver &&
+               a.sp_vcount == uint32_t(sp->positions.size()) && a.sp_icount == uint32_t(sp->indices.size()) &&
+               a.world_ver == world_ver && a.draw_mode == sr->draw_mode && a.tile_mode == sr->tile_mode &&
+               float_bits_equal(a.size.x, sr->size.x) && float_bits_equal(a.size.y, sr->size.y) &&
+               float_bits_equal(a.adaptive_threshold, sr->adaptive_mode_threshold) &&
+               color_bits_equal(a.color, sr->color) && a.flip_x == sr->flip_x && a.flip_y == sr->flip_y;
+    }
+};
+
+StaticSpriteBatchCache g_static_sprite_batches;
+
+}  // namespace
+
+void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
+
+namespace {
 
 void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
@@ -2354,7 +2728,7 @@ bool SpriteShapeRenderer::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb
                                               uint32_t& ib_off) const {
     gfx::Device* dev = device();
     if (!dev) return false;
-    if (gpu_geo_.dev != dev) release_gpu_geometry();
+    if (gpu_geo_.dev && gpu_geo_.dev != dev) release_gpu_geometry();
     if (gpu_geo_.ready && (!gpu_geo_.has_colors || std::memcmp(&gpu_geo_.baked_color, &color, sizeof(Color)) == 0)) {
         if (gpu_geo_.segments.empty()) {
             vb_out = ib_out = nullptr;
@@ -2679,15 +3053,18 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     static std::vector<Drawable> shared_list;
     static std::vector<Drawable> shared_sort_scratch;
     static std::vector<Matrix4> shared_worlds;
+    static std::vector<uint32_t> shared_world_vers;
     static TransformWorldCache shared_tcache;
     static std::unordered_map<int32_t, std::vector<uint32_t>> shared_cam_perms;
     static bool shared_busy = false;
     std::vector<Drawable> own_list;
     std::vector<Matrix4> own_worlds;
+    std::vector<uint32_t> own_world_vers;
     TransformWorldCache own_tcache;
     const bool use_shared = !shared_busy;
     std::vector<Drawable>& list = use_shared ? shared_list : own_list;
     std::vector<Matrix4>& worlds = use_shared ? shared_worlds : own_worlds;
+    std::vector<uint32_t>& world_vers = use_shared ? shared_world_vers : own_world_vers;
     TransformWorldCache& tcache = use_shared ? shared_tcache : own_tcache;
     struct Release {
         bool active;
@@ -2698,6 +3075,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     shared_busy = true;
     list.clear();
     worlds.clear();
+    world_vers.clear();
     tcache.begin_pass(use_fast && use_shared);
     const uint32_t mask = cam->culling_mask;
     const uint32_t sl_gen = assets::sorting_layers_generation();
@@ -2808,6 +3186,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.tie = sr->creation;
         d.world_idx = uint32_t(worlds.size());
         worlds.push_back(te.world);
+        world_vers.push_back(te.world_ver);
         push_drawable(d);
     }
 
@@ -2836,6 +3215,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.tie = mr->creation;
         d.world_idx = uint32_t(worlds.size());
         worlds.push_back(world);
+        world_vers.push_back(0);
         push_drawable(d);
     };
     if (use_fast) {
@@ -2871,6 +3251,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         d.tie = ss->creation;
         d.world_idx = uint32_t(worlds.size());
         worlds.push_back(world);
+        world_vers.push_back(0);
         push_drawable(d);
     };
     if (use_fast) {
@@ -3119,7 +3500,86 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     static std::vector<uint32_t> run_tiles;
     static std::vector<const particles::ParticleSystemRenderer*> run_particles;
     static std::vector<SpriteBatchVert> batch_verts;
+    static std::vector<SpritePosUv> batch_pos_uv;
     static std::vector<uint16_t> batch_idx;
+    const bool allow_static_batch = sprite_static_batch_enabled() && use_fast && use_shared;
+    const int cur_frame = player::state.frame_count;
+    if (allow_static_batch) {
+        g_static_sprite_batches.sync_context(device(), tcache.tcache_epoch, cur_frame);
+    }
+
+    auto classify_run_layout = [&](size_t lo, size_t hi, Color& out_color) -> SpriteBatchVertexLayout {
+        const Color c0 = static_cast<SpriteRenderer*>(list[lo].obj)->color;
+        out_color = c0;
+        bool all_same = true;
+        for (size_t k = lo + 1; k < hi; ++k) {
+            if (!color_bits_equal(static_cast<SpriteRenderer*>(list[k].obj)->color, c0)) {
+                all_same = false;
+                break;
+            }
+        }
+        if (!all_same) return SpriteBatchVertexLayout::PerVertColor;
+        return is_white_color(c0) ? SpriteBatchVertexLayout::WhitePosUv : SpriteBatchVertexLayout::UniformColorPosUv;
+    };
+
+    auto draw_dynamic_sprite_run = [&](const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t lo, size_t hi) {
+        for (size_t p = lo; p < hi;) {
+            auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
+            if (srp->draw_mode == 0 && srp->sprite->positions.size() > kMaxSpriteBatchVertices) {
+                draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+                ++p;
+                continue;
+            }
+            size_t sub_end = p + 1;
+            while (sub_end < hi) {
+                auto* srn = static_cast<SpriteRenderer*>(list[sub_end].obj);
+                if (srn->draw_mode == 0 && srn->sprite->positions.size() > kMaxSpriteBatchVertices) break;
+                ++sub_end;
+            }
+            if (sub_end == p + 1) {
+                draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+                ++p;
+                continue;
+            }
+            Color uniform_col{1, 1, 1, 1};
+            const SpriteBatchVertexLayout layout = classify_run_layout(p, sub_end, uniform_col);
+            size_t built_end = p;
+            if (layout != SpriteBatchVertexLayout::PerVertColor) {
+                batch_pos_uv.clear();
+                batch_idx.clear();
+                while (built_end < sub_end) {
+                    auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
+                    if (!append_sprite_to_pos_uv_batch(srn, worlds[list[built_end].world_idx], xform_order,
+                                                       kMaxSpriteBatchVertices, batch_pos_uv, batch_idx))
+                        break;
+                    ++built_end;
+                }
+                if (built_end > p + 1) {
+                    submit_sprite_pos_uv_batch(k0, layout, uniform_col, batch_pos_uv, batch_idx);
+                    p = built_end;
+                    continue;
+                }
+            } else {
+                batch_verts.clear();
+                batch_idx.clear();
+                while (built_end < sub_end) {
+                    auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
+                    if (!append_sprite_to_interleaved_batch(srn, worlds[list[built_end].world_idx], xform_order,
+                                                            kMaxSpriteBatchVertices, batch_verts, batch_idx))
+                        break;
+                    ++built_end;
+                }
+                if (built_end > p + 1) {
+                    submit_sprite_batch(k0, batch_verts, batch_idx);
+                    p = built_end;
+                    continue;
+                }
+            }
+            draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+            ++p;
+        }
+    };
+
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
         profile::Scope sc_kind(c_kind[int(kind)]);
@@ -3140,33 +3600,251 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                              !sr1->sprite->texture) &&
                             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
                                                                    xform_order)) {
-                            const SpriteBatchKey k0 = sprite_batch_key(sr0, worlds[d.world_idx]);
+                            const SpriteBatchKey k0 =
+                                sprite_batch_key_impl(sr0, worlds[d.world_idx], allow_static_batch, mat0);
                             if (k0.ok) {
-                                const SpriteBatchKey k1 = sprite_batch_key(sr1, worlds[list[i + 1].world_idx]);
+                                const SpriteBatchKey k1 = sprite_batch_key_impl(
+                                    sr1, worlds[list[i + 1].world_idx], allow_static_batch, mat1);
                                 if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
                                     k1.alpha_tex == k0.alpha_tex) {
-                                    batch_verts.clear();
-                                    batch_idx.clear();
-                                    size_t end = i;
+                                    // Scan maximal consecutive compatible run (capping total simple vertices at 65535).
+                                    size_t run_verts =
+                                        (sr0->draw_mode == 0 ? sr0->sprite->positions.size() : 0) +
+                                        (sr1->draw_mode == 0 ? sr1->sprite->positions.size() : 0);
+                                    bool run_non_simple = (sr0->draw_mode != 0 || sr1->draw_mode != 0);
+                                    bool run_has_high_vert =
+                                        (sr0->draw_mode == 0 && sr0->sprite->positions.size() > kMaxSpriteBatchVertices) ||
+                                        (sr1->draw_mode == 0 && sr1->sprite->positions.size() > kMaxSpriteBatchVertices);
+                                    size_t end = i + 2;
                                     while (end < list.size() && list[end].kind == Drawable::SpriteR) {
                                         auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
-                                        if (end > i) {
-                                            const SpriteBatchKey kn =
-                                                sprite_batch_key(sr, worlds[list[end].world_idx]);
-                                            if (!kn.ok || kn.mat != k0.mat || kn.main_tex != k0.main_tex ||
-                                                kn.alpha_tex != k0.alpha_tex)
-                                                break;
-                                        }
-                                        if (!append_sprite_to_interleaved_batch(sr, worlds[list[end].world_idx],
-                                                                                xform_order, batch_verts, batch_idx))
-                                            break;
+                                        Material* matn = sr->active_material(0);
+                                        if (!matn) matn = default_sprite_material();
+                                        if (matn != k0.mat) break;
+                                        const SpriteBatchKey kn = sprite_batch_key_impl(
+                                            sr, worlds[list[end].world_idx], allow_static_batch, matn);
+                                        if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex) break;
+                                        const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
+                                        if (run_verts + sv > 65535u) break;
+                                        run_verts += sv;
+                                        if (sv > kMaxSpriteBatchVertices) run_has_high_vert = true;
+                                        if (sr->draw_mode != 0) run_non_simple = true;
                                         ++end;
                                     }
-                                    if (end > i + 1) {
-                                        submit_sprite_batch(k0, batch_verts, batch_idx);
-                                        i = end - 1;
-                                        break;
+
+                                    bool handled = false;
+                                    if (allow_static_batch && run_verts <= 65535u) {
+                                        uint64_t h = 14695981039346656037ull;
+                                        h = StaticSpriteBatchCache::hash_mix(h, uint64_t(uint32_t(k0.mat->instance_id)));
+                                        h = StaticSpriteBatchCache::hash_mix(h, uint64_t(uint32_t(k0.main_tex->instance_id)));
+                                        h = StaticSpriteBatchCache::hash_mix(
+                                            h, k0.alpha_tex ? uint64_t(uint32_t(k0.alpha_tex->instance_id)) : 0ull);
+                                        h = StaticSpriteBatchCache::hash_mix(
+                                            h, uint64_t(xform_order[0]) | (uint64_t(xform_order[1]) << 8) |
+                                                   (uint64_t(xform_order[2]) << 16));
+                                        const size_t rcount = end - i;
+                                        h = StaticSpriteBatchCache::hash_mix(h, uint64_t(rcount));
+                                        for (size_t r = i; r < end; ++r) {
+                                            auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
+                                            h = StaticSpriteBatchCache::hash_mix(h, uint64_t(uint32_t(sr->instance_id)));
+                                        }
+
+                                        StaticSpriteBatchCache::Entry* entry = nullptr;
+                                        for (auto& e : g_static_sprite_batches.entries) {
+                                            if (e.run_hash == h && e.mat == k0.mat && e.mat_creation == k0.mat->creation &&
+                                                e.main_tex == k0.main_tex && e.main_tex_creation == k0.main_tex->creation &&
+                                                e.alpha_tex == k0.alpha_tex &&
+                                                (!k0.alpha_tex || e.alpha_tex_creation == k0.alpha_tex->creation) &&
+                                                e.xform_order[0] == xform_order[0] && e.xform_order[1] == xform_order[1] &&
+                                                e.xform_order[2] == xform_order[2] && e.members.size() == rcount) {
+                                                bool id_match = true;
+                                                for (size_t r = 0; r < rcount; ++r) {
+                                                    auto* sr = static_cast<SpriteRenderer*>(list[i + r].obj);
+                                                    if (e.members[r].sr_id != sr->instance_id ||
+                                                        e.members[r].sr_creation != sr->creation) {
+                                                        id_match = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (id_match) {
+                                                    entry = &e;
+                                                    break;
+                                                }
+                                            }
+                                        }
+
+                                        const uint64_t ts_gen = run_non_simple ? texture_state_generation() : 0;
+                                        if (entry) {
+                                            bool unchanged = (!run_non_simple || entry->tex_state_gen == ts_gen);
+                                            if (unchanged) {
+                                                for (size_t r = 0; r < rcount; ++r) {
+                                                    const Drawable& dr = list[i + r];
+                                                    auto* sr = static_cast<SpriteRenderer*>(dr.obj);
+                                                    if (!StaticSpriteBatchCache::member_equals(
+                                                            entry->members[r], sr, world_vers[dr.world_idx])) {
+                                                        unchanged = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (unchanged) {
+                                                if (entry->last_seen_frame != cur_frame) {
+                                                    entry->last_seen_frame = cur_frame;
+                                                    if (entry->stable_frames < 0xffffffffu) ++entry->stable_frames;
+                                                }
+                                                if (entry->promoted) {
+                                                    gfx::Buffer* vb =
+                                                        geometry::buffer(gfx::BufferKind::Vertex, entry->vb.page);
+                                                    gfx::Buffer* ib =
+                                                        geometry::buffer(gfx::BufferKind::Index, entry->ib.page);
+                                                    if (vb && ib &&
+                                                        submit_sprite_batch_buffers(k0, entry->layout, entry->uniform_color,
+                                                                                    vb, entry->vb.offset, ib,
+                                                                                    entry->ib.offset, entry->index_count)) {
+                                                        handled = true;
+                                                    } else if (!vb || !ib) {
+                                                        g_static_sprite_batches.release_entry_gpu(*entry);
+                                                    }
+                                                } else if (entry->stable_frames >= (run_has_high_vert ? 4u : 2u) &&
+                                                           !entry->promote_failed) {
+                                                    Color ucol{1, 1, 1, 1};
+                                                    const SpriteBatchVertexLayout layout =
+                                                        classify_run_layout(i, end, ucol);
+                                                    bool built_ok = true;
+                                                    const void* vdata = nullptr;
+                                                    size_t vbytes = 0;
+                                                    batch_idx.clear();
+                                                    if (layout != SpriteBatchVertexLayout::PerVertColor) {
+                                                        batch_pos_uv.clear();
+                                                        for (size_t r = i; r < end; ++r) {
+                                                            auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
+                                                            if (!append_sprite_to_pos_uv_batch(
+                                                                    sr, worlds[list[r].world_idx], xform_order, 65535u,
+                                                                    batch_pos_uv, batch_idx)) {
+                                                                built_ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                        vdata = batch_pos_uv.data();
+                                                        vbytes = batch_pos_uv.size() * sizeof(SpritePosUv);
+                                                    } else {
+                                                        batch_verts.clear();
+                                                        for (size_t r = i; r < end; ++r) {
+                                                            auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
+                                                            if (!append_sprite_to_interleaved_batch(
+                                                                    sr, worlds[list[r].world_idx], xform_order, 65535u,
+                                                                    batch_verts, batch_idx)) {
+                                                                built_ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                        vdata = batch_verts.data();
+                                                        vbytes = batch_verts.size() * sizeof(SpriteBatchVert);
+                                                    }
+                                                    const size_t ibytes = batch_idx.size() * sizeof(uint16_t);
+                                                    if (built_ok && vbytes > 0 && ibytes > 0 &&
+                                                        g_static_sprite_batches.make_room_for(vbytes + ibytes, cur_frame,
+                                                                                              entry)) {
+                                                        geometry::Span vbs, ibs;
+                                                        if (geometry::alloc(gfx::BufferKind::Vertex, vdata, vbytes, vbs)) {
+                                                            if (geometry::alloc(gfx::BufferKind::Index, batch_idx.data(),
+                                                                                ibytes, ibs)) {
+                                                                entry->layout = layout;
+                                                                entry->uniform_color = ucol;
+                                                                entry->vb = vbs;
+                                                                entry->ib = ibs;
+                                                                entry->vb_bytes = uint32_t(vbytes);
+                                                                entry->ib_bytes = uint32_t(ibytes);
+                                                                entry->index_count = uint32_t(batch_idx.size());
+                                                                entry->promoted = true;
+                                                                g_static_sprite_batches.total_gpu_bytes += vbytes + ibytes;
+                                                                gfx::Buffer* vb = geometry::buffer(gfx::BufferKind::Vertex,
+                                                                                                   vbs.page);
+                                                                gfx::Buffer* ib = geometry::buffer(gfx::BufferKind::Index,
+                                                                                                   ibs.page);
+                                                                if (vb && ib &&
+                                                                    submit_sprite_batch_buffers(k0, layout, ucol, vb,
+                                                                                                vbs.offset, ib, ibs.offset,
+                                                                                                entry->index_count)) {
+                                                                    handled = true;
+                                                                }
+                                                            } else {
+                                                                geometry::release(gfx::BufferKind::Vertex, vbs, vbytes);
+                                                                entry->promote_failed = true;
+                                                            }
+                                                        } else {
+                                                            entry->promote_failed = true;
+                                                        }
+                                                    } else {
+                                                        entry->promote_failed = true;
+                                                    }
+                                                }
+                                            } else {
+                                                // At least one member changed: release cached GPU spans and re-snapshot.
+                                                g_static_sprite_batches.release_entry_gpu(*entry);
+                                                entry->has_non_simple = run_non_simple;
+                                                entry->tex_state_gen = ts_gen;
+                                                entry->last_seen_frame = cur_frame;
+                                                entry->stable_frames = 1;
+                                                entry->promote_failed = false;
+                                                for (size_t r = 0; r < rcount; ++r) {
+                                                    const Drawable& dr = list[i + r];
+                                                    entry->members[r] = StaticSpriteBatchCache::snapshot_member(
+                                                        static_cast<SpriteRenderer*>(dr.obj), world_vers[dr.world_idx]);
+                                                }
+                                            }
+                                        } else {
+                                            // Track new static batch candidate if capacity allows (or evict oldest idle).
+                                            if (g_static_sprite_batches.entries.size() >=
+                                                StaticSpriteBatchCache::kMaxEntries) {
+                                                size_t oldest_idx = SIZE_MAX;
+                                                int oldest_f = cur_frame;
+                                                for (size_t ei = 0; ei < g_static_sprite_batches.entries.size(); ++ei) {
+                                                    const auto& e = g_static_sprite_batches.entries[ei];
+                                                    if (e.last_seen_frame < oldest_f) {
+                                                        oldest_f = e.last_seen_frame;
+                                                        oldest_idx = ei;
+                                                    }
+                                                }
+                                                if (oldest_idx != SIZE_MAX) {
+                                                    g_static_sprite_batches.release_entry_gpu(
+                                                        g_static_sprite_batches.entries[oldest_idx]);
+                                                    g_static_sprite_batches.entries[oldest_idx] =
+                                                        std::move(g_static_sprite_batches.entries.back());
+                                                    g_static_sprite_batches.entries.pop_back();
+                                                }
+                                            }
+                                            if (g_static_sprite_batches.entries.size() <
+                                                StaticSpriteBatchCache::kMaxEntries) {
+                                                StaticSpriteBatchCache::Entry ne;
+                                                ne.run_hash = h;
+                                                ne.mat = k0.mat;
+                                                ne.mat_creation = k0.mat->creation;
+                                                ne.main_tex = k0.main_tex;
+                                                ne.main_tex_creation = k0.main_tex->creation;
+                                                ne.alpha_tex = k0.alpha_tex;
+                                                ne.alpha_tex_creation = k0.alpha_tex ? k0.alpha_tex->creation : 0;
+                                                std::memcpy(ne.xform_order, xform_order, 3);
+                                                ne.has_non_simple = run_non_simple;
+                                                ne.tex_state_gen = ts_gen;
+                                                ne.last_seen_frame = cur_frame;
+                                                ne.stable_frames = 1;
+                                                ne.members.reserve(rcount);
+                                                for (size_t r = 0; r < rcount; ++r) {
+                                                    const Drawable& dr = list[i + r];
+                                                    ne.members.push_back(StaticSpriteBatchCache::snapshot_member(
+                                                        static_cast<SpriteRenderer*>(dr.obj), world_vers[dr.world_idx]));
+                                                }
+                                                g_static_sprite_batches.entries.push_back(std::move(ne));
+                                            }
+                                        }
                                     }
+
+                                    if (!handled) {
+                                        draw_dynamic_sprite_run(k0, xform_order, i, end);
+                                    }
+                                    i = end - 1;
+                                    break;
                                 }
                             }
                         }
@@ -3281,6 +3959,7 @@ bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const 
 
 void forget_texture_in_sprites(const Texture* t) {
     if (!t) return;
+    g_static_sprite_batches.evict_matching_texture(t);
     for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
         auto* sp = static_cast<Sprite*>(o);
         if (sp->texture == t) sp->texture = nullptr;
@@ -3304,6 +3983,7 @@ void forget_texture_in_sprites(const Texture* t) {
 
 void forget_material_in_sprites(const Material* m) {
     if (!m) return;
+    g_static_sprite_batches.evict_matching_material(m);
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
@@ -3325,6 +4005,7 @@ void forget_mesh_in_sprites(const Mesh* m) {
 
 void forget_sprite_in_renderers(const Sprite* s) {
     if (!s) return;
+    g_static_sprite_batches.evict_matching_sprite(s);
     for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
         auto* sr = static_cast<SpriteRenderer*>(o);
         if (sr->sprite == s) sr->sprite = nullptr;

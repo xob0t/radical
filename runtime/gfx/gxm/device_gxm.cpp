@@ -256,6 +256,40 @@ public:
     std::vector<Attribute> attributes;
     unsigned default_uniform_bytes = 0;
     uint32_t uniform_slot_mask = 0;
+
+    // Lazy per-program patch caches (allocated only for drawn programs) so multi-shader frames
+    // don't thrash a small global cache when switching shaders, layouts, or blend states.
+    struct VpCache {
+        static constexpr int kCap = 4;
+        struct Entry {
+            bool valid = false;
+            bool index32 = false;
+            uint8_t attrib_count = 0;
+            uint8_t stream_count = 0;
+            VertexAttrib attribs[8]{};
+            uint32_t strides[8]{};
+            SceGxmVertexProgram* vp = nullptr;
+            int stream_of[17]{};
+        };
+        Entry entries[kCap]{};
+        uint8_t last = 0;
+        uint8_t next = 0;
+    };
+    struct FpCache {
+        static constexpr int kCap = 4;
+        struct Entry {
+            bool valid = false;
+            uint64_t vs_serial = 0;
+            uint64_t blend_key = 0;
+            SceGxmFragmentProgram* fp = nullptr;
+        };
+        uint64_t epoch = 0;
+        Entry entries[kCap]{};
+        uint8_t last = 0;
+        uint8_t next = 0;
+    };
+    std::unique_ptr<VpCache> vp_cache;
+    std::unique_ptr<FpCache> fp_cache;
 };
 
 Semantic semantic_of(SceGxmParameterSemantic s) {
@@ -712,29 +746,7 @@ private:
             return size_t(h ^ (h >> 31));
         }
     };
-    static constexpr int kProgCacheSize = 8;
-    struct LastVpCache {
-        bool valid = false;
-        uint64_t vs_serial = 0;
-        bool index32 = false;
-        int attrib_count = 0;
-        int stream_count = 0;
-        VertexAttrib attribs[16]{};
-        uint32_t strides[16]{};
-        SceGxmVertexProgram* vp = nullptr;
-        int stream_of[17]{};
-    } vp_cache_[kProgCacheSize];
-    uint8_t last_vp_idx_ = 0;
-    uint8_t vp_next_ = 0;
-    struct LastFpCache {
-        bool valid = false;
-        uint64_t ps_serial = 0;
-        uint64_t vs_serial = 0;
-        BlendState blend{};
-        SceGxmFragmentProgram* fp = nullptr;
-    } fp_cache_[kProgCacheSize];
-    uint8_t last_fp_idx_ = 0;
-    uint8_t fp_next_ = 0;
+    uint64_t fp_cache_epoch_ = 1;
     struct SceneStateCache {
         SceGxmVertexProgram* vp = nullptr;
         SceGxmFragmentProgram* fp = nullptr;
@@ -1030,10 +1042,9 @@ void GxmDevice::shutdown() {
     }
     vertex_programs_.clear();
     fragment_programs_.clear();
-    for (auto& e : vp_cache_) e.valid = false;
-    for (auto& e : fp_cache_) e.valid = false;
-    last_vp_idx_ = vp_next_ = 0;
-    last_fp_idx_ = fp_next_ = 0;
+    ++fp_cache_epoch_;
+    ub_cache_[0].prog_serial = 0;
+    ub_cache_[1].prog_serial = 0;
     reset_scene_state_cache();
     clear_vp_ = nullptr;
     clear_fp_color_ = clear_fp_depth_ = nullptr;
@@ -1186,12 +1197,10 @@ void GxmDevice::release_program(GxmProgram* p) {
     r.blob = std::move(p->blob);
     p->id = nullptr;
     p->gxp = nullptr;
-    for (auto& e : vp_cache_) {
-        if (e.valid && e.vs_serial == p->serial) e.valid = false;
-    }
-    for (auto& e : fp_cache_) {
-        if (e.valid && (e.ps_serial == p->serial || e.vs_serial == p->serial)) e.valid = false;
-    }
+    p->vp_cache.reset();
+    p->fp_cache.reset();
+    if (ub_cache_[0].prog_serial == p->serial) ub_cache_[0].prog_serial = 0;
+    if (ub_cache_[1].prog_serial == p->serial) ub_cache_[1].prog_serial = 0;
     for (auto it = vertex_programs_.begin(); it != vertex_programs_.end();) {
         if (it->first.vs_serial == p->serial) {
             if (it->second) {
@@ -1203,6 +1212,7 @@ void GxmDevice::release_program(GxmProgram* p) {
             ++it;
         }
     }
+    bool erased_fp = false;
     for (auto it = fragment_programs_.begin(); it != fragment_programs_.end();) {
         if (it->first.ps_serial == p->serial || it->first.vs_serial == p->serial) {
             if (it->second) {
@@ -1210,10 +1220,12 @@ void GxmDevice::release_program(GxmProgram* p) {
                 r.fragment.push_back(it->second);
             }
             it = fragment_programs_.erase(it);
+            erased_fp = true;
         } else {
             ++it;
         }
     }
+    if (erased_fp) ++fp_cache_epoch_;
     // Released, and the registration with them, once no scene in flight can run the variants.
     program_releases_.push_back(std::move(r));
     collect_retired();
@@ -1696,29 +1708,31 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
 
 SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32,
                                                int (&fallback_stream_of)[17], const int*& out_stream_of) {
-    if (c.attrib_count <= 16 && c.stream_count <= 16) {
-        auto matches = [&](const LastVpCache& e) -> bool {
-            if (!e.valid || e.vs_serial != vs->serial || e.index32 != index32 ||
-                e.attrib_count != c.attrib_count || e.stream_count != c.stream_count)
-                return false;
-            if (c.attrib_count > 0 &&
-                std::memcmp(e.attribs, c.attribs, size_t(c.attrib_count) * sizeof(VertexAttrib)) != 0)
+    const bool cacheable = c.attrib_count <= 8 && c.stream_count <= 8;
+    if (cacheable && vs->vp_cache) {
+        auto& vc = *vs->vp_cache;
+        auto matches = [&](const GxmProgram::VpCache::Entry& e) -> bool {
+            if (!e.valid || e.index32 != index32 || e.attrib_count != c.attrib_count ||
+                e.stream_count != c.stream_count)
                 return false;
             for (int i = 0; i < c.stream_count; i++) {
                 if (e.strides[i] != c.streams[i].stride) return false;
             }
+            if (c.attrib_count > 0 &&
+                std::memcmp(e.attribs, c.attribs, size_t(c.attrib_count) * sizeof(VertexAttrib)) != 0)
+                return false;
             return true;
         };
-        if (matches(vp_cache_[last_vp_idx_])) {
-            out_stream_of = vp_cache_[last_vp_idx_].stream_of;
-            return vp_cache_[last_vp_idx_].vp;
+        if (matches(vc.entries[vc.last])) {
+            out_stream_of = vc.entries[vc.last].stream_of;
+            return vc.entries[vc.last].vp;
         }
-        for (int idx = 0; idx < kProgCacheSize; ++idx) {
-            if (idx == last_vp_idx_) continue;
-            if (matches(vp_cache_[idx])) {
-                last_vp_idx_ = uint8_t(idx);
-                out_stream_of = vp_cache_[idx].stream_of;
-                return vp_cache_[idx].vp;
+        for (int idx = 0; idx < GxmProgram::VpCache::kCap; ++idx) {
+            if (idx == vc.last) continue;
+            if (matches(vc.entries[idx])) {
+                vc.last = uint8_t(idx);
+                out_stream_of = vc.entries[idx].stream_of;
+                return vc.entries[idx].vp;
             }
         }
     }
@@ -1776,17 +1790,18 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         }
         vertex_programs_.emplace(key, vp);
     }
-    if (c.attrib_count <= 16 && c.stream_count <= 16) {
-        uint8_t slot = vp_next_;
-        if (slot == last_vp_idx_) slot = uint8_t((slot + 1) & (kProgCacheSize - 1));
-        vp_next_ = uint8_t((slot + 1) & (kProgCacheSize - 1));
-        last_vp_idx_ = slot;
-        auto& e = vp_cache_[slot];
+    if (cacheable) {
+        if (!vs->vp_cache) vs->vp_cache = std::make_unique<GxmProgram::VpCache>();
+        auto& vc = *vs->vp_cache;
+        uint8_t slot = vc.next;
+        if (slot == vc.last && vc.entries[slot].valid) slot = uint8_t((slot + 1) & (GxmProgram::VpCache::kCap - 1));
+        vc.next = uint8_t((slot + 1) & (GxmProgram::VpCache::kCap - 1));
+        vc.last = slot;
+        auto& e = vc.entries[slot];
         e.valid = true;
-        e.vs_serial = vs->serial;
         e.index32 = index32;
-        e.attrib_count = c.attrib_count;
-        e.stream_count = c.stream_count;
+        e.attrib_count = uint8_t(c.attrib_count);
+        e.stream_count = uint8_t(c.stream_count);
         if (c.attrib_count > 0) std::memcpy(e.attribs, c.attribs, size_t(c.attrib_count) * sizeof(VertexAttrib));
         for (int i = 0; i < c.stream_count; i++) e.strides[i] = c.streams[i].stride;
         e.vp = vp;
@@ -1799,18 +1814,26 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
 }
 
 SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b) {
-    auto matches = [&](const LastFpCache& e) -> bool {
-        return e.valid && e.ps_serial == ps->serial && e.vs_serial == vs->serial &&
-               e.blend.src == b.src && e.blend.dst == b.dst && e.blend.src_alpha == b.src_alpha &&
-               e.blend.dst_alpha == b.dst_alpha && e.blend.op == b.op && e.blend.op_alpha == b.op_alpha &&
-               e.blend.write_mask == b.write_mask;
-    };
-    if (matches(fp_cache_[last_fp_idx_])) return fp_cache_[last_fp_idx_].fp;
-    for (int idx = 0; idx < kProgCacheSize; ++idx) {
-        if (idx == last_fp_idx_) continue;
-        if (matches(fp_cache_[idx])) {
-            last_fp_idx_ = uint8_t(idx);
-            return fp_cache_[idx].fp;
+    const uint64_t blend_key = uint64_t(b.src) | (uint64_t(b.dst) << 8) | (uint64_t(b.src_alpha) << 16) |
+                               (uint64_t(b.dst_alpha) << 24) | (uint64_t(b.op) << 32) | (uint64_t(b.op_alpha) << 40) |
+                               (uint64_t(b.write_mask) << 48);
+    if (ps->fp_cache) {
+        auto& fc = *ps->fp_cache;
+        if (fc.epoch == fp_cache_epoch_) {
+            const auto& last_e = fc.entries[fc.last];
+            if (last_e.valid && last_e.vs_serial == vs->serial && last_e.blend_key == blend_key) return last_e.fp;
+            for (int idx = 0; idx < GxmProgram::FpCache::kCap; ++idx) {
+                if (idx == fc.last) continue;
+                const auto& e = fc.entries[idx];
+                if (e.valid && e.vs_serial == vs->serial && e.blend_key == blend_key) {
+                    fc.last = uint8_t(idx);
+                    return e.fp;
+                }
+            }
+        } else {
+            for (auto& e : fc.entries) e.valid = false;
+            fc.last = fc.next = 0;
+            fc.epoch = fp_cache_epoch_;
         }
     }
     const uint8_t color_mask =
@@ -1849,15 +1872,19 @@ SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProg
         }
         fragment_programs_.emplace(key, fp);
     }
-    uint8_t slot = fp_next_;
-    if (slot == last_fp_idx_) slot = uint8_t((slot + 1) & (kProgCacheSize - 1));
-    fp_next_ = uint8_t((slot + 1) & (kProgCacheSize - 1));
-    last_fp_idx_ = slot;
-    auto& e = fp_cache_[slot];
+    if (!ps->fp_cache) {
+        ps->fp_cache = std::make_unique<GxmProgram::FpCache>();
+        ps->fp_cache->epoch = fp_cache_epoch_;
+    }
+    auto& fc = *ps->fp_cache;
+    uint8_t slot = fc.next;
+    if (slot == fc.last && fc.entries[slot].valid) slot = uint8_t((slot + 1) & (GxmProgram::FpCache::kCap - 1));
+    fc.next = uint8_t((slot + 1) & (GxmProgram::FpCache::kCap - 1));
+    fc.last = slot;
+    auto& e = fc.entries[slot];
     e.valid = true;
-    e.ps_serial = ps->serial;
     e.vs_serial = vs->serial;
-    e.blend = b;
+    e.blend_key = blend_key;
     e.fp = fp;
     return fp;
 }

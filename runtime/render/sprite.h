@@ -69,6 +69,9 @@ public:
         uint32_t vb_bytes = 0;
         uint32_t ib_bytes = 0;
         const gfx::Device* dev = nullptr;
+        uint32_t geo_ver = 1;
+        uint32_t finite_count = 0;
+        uint8_t finite_state = 0;  // 0 = unchecked, 1 = finite, 2 = non-finite
         bool attempted = false;
     };
     mutable GpuGeometry gpu_geo_;
@@ -339,6 +342,9 @@ struct SpriteBatchKey {
 };
 bool sprite_extended_batch_enabled();
 void set_sprite_extended_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
+bool sprite_static_batch_enabled();
+void set_sprite_static_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
+void clear_static_sprite_batches();
 SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world);
 bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std::vector<Vector3>& out_pos,
                             std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx,

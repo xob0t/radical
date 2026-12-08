@@ -223,7 +223,8 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 // Fast path for plain SpriteRenderer draws (no MaterialPropertyBlock, no split alpha texture,
 // no secondary textures): supplies _MainTex = main_tex, _EnableExternalAlpha = 0, _RendererColor = 1,
 // _Flip = 1 without mutating a temporary PropertySheet, using the material's compiled PassDrawPlan.
-bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call);
+bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
+                              bool world_is_identity = false);
 
 struct CBParam;
 struct ShaderData;
