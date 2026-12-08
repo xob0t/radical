@@ -109,6 +109,10 @@ struct CountingDevice final : gfx::Device {
     gfx::Texture* last_ps_tex[4] = {};
     std::vector<gfx::Texture*> drawn_ps_tex0;
     gfx::PipelineState last_state{};
+    int last_stream_count = 0;
+    int last_attrib_count = 0;
+    uint32_t last_stream0_stride = 0;
+    uint32_t last_index_count = 0;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
         if (gfx::take_injected_texture_failure()) return nullptr;
@@ -188,6 +192,10 @@ struct CountingDevice final : gfx::Device {
     void draw(const gfx::DrawCall& c) override {
         ++draw_calls;
         last_state = c.state;
+        last_stream_count = c.stream_count;
+        last_attrib_count = c.attrib_count;
+        last_stream0_stride = c.stream_count > 0 ? c.streams[0].stride : 0;
+        last_index_count = c.index_count;
         drawn_ps_tex0.push_back(last_ps_tex[0]);
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
@@ -3140,6 +3148,239 @@ int main() {
             retire_object(mat_static);
             retire_object(mat_anim);
             retire_object(ui_shader);
+            flush_graveyard();
+        }
+
+        // 14. Static GPU sprite batch cache + compact 20-byte white/uniform-color sprite batching:
+        // - high-vertex (>64) axis-aligned static runs stay individual during warmup, promote to a single
+        //   cached geometry_pool draw after 4 stable frames with zero per-frame write_buffer uploads;
+        // - moving a sprite or changing its color immediately invalidates the cached batch;
+        // - rotated high-vertex (>64) sprites stay unbatched to preserve bit-exact GPU FMA output;
+        // - dynamic and static white/uniform-color batches use 20-byte SpritePosUv layout (1 stream white,
+        //   2 streams uniform tint) while mixed-color batches use 36-byte SpriteBatchVert;
+        // - set_sprite_static_batch_for_test(0) disables static promotion cleanly.
+        {
+            clear_static_sprite_batches();
+            set_sprite_static_batch_for_test(1);
+            set_sprite_extended_batch_for_test(1);
+
+            auto* sh14 = new Shader();
+            sh14->data = std::make_shared<ShaderData>();
+            SubShader sub14;
+            ShaderPass pass14;
+            pass14.type = 0;
+            ProgramVariant vs14, ps14;
+            vs14.canonical_object_transform = true;
+            vs14.canonical_object_transform_with_flip = true;
+            vs14.canonical_transform_order[0] = 1;
+            vs14.canonical_transform_order[1] = 0;
+            vs14.canonical_transform_order[2] = 2;
+            vs14.materialized = true;
+            vs14.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            ps14.materialized = true;
+            ps14.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            {
+                CBLayout cb;
+                cb.slot = 0;
+                cb.size = 128;
+                CBParam p_o2w;
+                p_o2w.name = "unity_ObjectToWorld";
+                p_o2w.prop = property_id("unity_ObjectToWorld");
+                p_o2w.offset = 0;
+                p_o2w.rows = 4;
+                p_o2w.columns = 4;
+                cb.params.push_back(p_o2w);
+                CBParam p_mvp;
+                p_mvp.name = "UNITY_MATRIX_MVP";
+                p_mvp.prop = property_id("UNITY_MATRIX_MVP");
+                p_mvp.offset = 64;
+                p_mvp.rows = 4;
+                p_mvp.columns = 4;
+                cb.params.push_back(p_mvp);
+                vs14.cbs.push_back(cb);
+            }
+            {
+                TexBinding tb;
+                tb.name = "_MainTex";
+                tb.prop = property_id("_MainTex");
+                tb.slot = 0;
+                tb.sampler_slot = 0;
+                tb.dim = 2;
+                ps14.textures.push_back(tb);
+            }
+            pass14.vs.variants.push_back(std::move(vs14));
+            pass14.ps.variants.push_back(std::move(ps14));
+            sub14.passes.push_back(pass14);
+            sh14->data->subshaders.push_back(sub14);
+
+            auto* mat14 = new Material();
+            mat14->shader = sh14;
+            mat14->render_queue = 3000;
+
+            auto* tex14 = make_1x1_rgba_texture(99);
+            auto make_poly_sp14 = [&](size_t nverts) {
+                auto* sp = new Sprite();
+                sp->texture = tex14;
+                sp->positions.resize(nverts, {0.0f, 0.0f, 0.0f});
+                sp->uvs.resize(nverts, {0.0f, 0.0f});
+                for (size_t k = 0; k < nverts; ++k) sp->positions[k] = {float(k) * 0.01f, 0.5f, 0.0f};
+                sp->indices = {0, 1, 2, 0, 2, 3};
+                sp->recompute_bounds();
+                return sp;
+            };
+            Sprite* sp_hi = make_poly_sp14(100);  // > kMaxSpriteBatchVertices (64)
+            Sprite* sp_lo = make_quad_sprite(tex14);
+            sp_lo->recompute_bounds();
+
+            auto* cam_go14 = new GameObject();
+            cam_go14->layer = 19;
+            auto* cam_t14 = new Transform();
+            cam_go14->add_component(cam_t14);
+            cam_t14->local_position = {0.0f, 0.0f, -10.0f};
+            auto* cam14 = new Camera();
+            cam_go14->add_component(cam14);
+            cam14->orthographic = true;
+            cam14->orthographic_size = 50.0f;
+            cam14->culling_mask = 1u << 19;
+
+            auto make_sr14 = [&](Sprite* sp, float x, Color col, int order) -> std::pair<GameObject*, SpriteRenderer*> {
+                auto* go = new GameObject();
+                go->layer = 19;
+                auto* t = new Transform();
+                go->add_component(t);
+                t->local_position = {x, 0.0f, 0.0f};
+                auto* sr = make_sprite_renderer(go, sp, mat14);
+                sr->color = col;
+                sr->sorting_order = order;
+                return {go, sr};
+            };
+
+            // 14a. High-vertex axis-aligned static run promotes on frame 4 into 1 draw with 0 write_buffer calls on hit.
+            auto [g_h1, sr_h1] = make_sr14(sp_hi, 0.0f, {1, 1, 1, 1}, 1);
+            auto [g_h2, sr_h2] = make_sr14(sp_hi, 2.0f, {1, 1, 1, 1}, 2);
+            auto [g_h3, sr_h3] = make_sr14(sp_hi, 4.0f, {1, 1, 1, 1}, 3);
+
+            int saved_fc = player::state.frame_count;
+            auto render_frame = [&](int f) {
+                player::state.frame_count = f;
+                dev.draw_calls = 0;
+                dev.write_buffer_calls = 0;
+                render_camera_scene_components(cam14);
+            };
+
+            // Frames 100..102: warmup (3 individual draws each).
+            render_frame(100);
+            expect_eq(dev.draw_calls, 3, "14a: frame 1 of high-vertex static run stays 3 individual draws");
+            render_frame(101);
+            expect_eq(dev.draw_calls, 3, "14a: frame 2 of high-vertex static run stays 3 individual draws");
+            render_frame(102);
+            expect_eq(dev.draw_calls, 3, "14a: frame 3 of high-vertex static run stays 3 individual draws");
+
+            // Frame 103 (4th distinct frame): promotes to 1 static geometry_pool draw with 20B white layout.
+            render_frame(103);
+            expect_eq(dev.draw_calls, 1, "14a: frame 4 promotes high-vertex static run to 1 draw");
+            expect_eq(dev.last_stream_count, 1, "14a: white static batch uses 1 stream");
+            expect_eq(dev.last_stream0_stride, uint32_t(20), "14a: white static batch uses 20-byte SpritePosUv stride");
+            expect_eq(dev.last_index_count, uint32_t(18), "14a: merged batch draws all 18 indices");
+
+            // Frame 104: cache hit -> 1 draw, ZERO write_buffer calls!
+            render_frame(104);
+            expect_eq(dev.draw_calls, 1, "14a: frame 5 hits cached static batch (1 draw)");
+            expect_eq(dev.write_buffer_calls, 0, "14a: white static batch hit performs zero buffer writes");
+
+            // Mutating transform of one sprite invalidates cache immediately on frame 105.
+            g_h2->transform()->local_position.x = 5.0f;
+            render_frame(105);
+            expect_eq(dev.draw_calls, 3, "14a: moving a member invalidates cached static batch immediately");
+
+            // Stabilizing for 3 more frames re-promotes on frame 108.
+            render_frame(106);
+            render_frame(107);
+            render_frame(108);
+            expect_eq(dev.draw_calls, 1, "14a: moved static run re-promotes after 4 stable frames");
+
+            // Uniform non-white tint invalidates and promotes with 20-byte VB + stride-0 color stream.
+            const Color tint{0.5f, 0.25f, 0.75f, 0.8f};
+            sr_h1->color = sr_h2->color = sr_h3->color = tint;
+            render_frame(109);
+            expect_eq(dev.draw_calls, 3, "14a: color change invalidates cached static batch");
+            render_frame(110);
+            render_frame(111);
+            render_frame(112);
+            expect_eq(dev.draw_calls, 1, "14a: uniform-tinted high-vertex run promotes to 1 draw");
+            expect_eq(dev.last_stream_count, 2, "14a: uniform-tinted static batch uses 2 streams (PosUv + const Color)");
+            expect_eq(dev.last_stream0_stride, uint32_t(20), "14a: uniform-tinted static batch uses 20-byte PosUv stride");
+
+            // Disabling static sprite batching via test toggle keeps high-vertex sprites individual.
+            set_sprite_static_batch_for_test(0);
+            render_frame(113);
+            expect_eq(dev.draw_calls, 3, "14a: static batch toggle off keeps high-vertex sprites at 3 draws");
+            set_sprite_static_batch_for_test(1);
+
+            // 14b. Rotated high-vertex (>64) sprites stay unbatched (exact GPU FMA parity).
+            sr_h1->enabled = sr_h2->enabled = sr_h3->enabled = false;
+
+            auto [g_r1, sr_r1] = make_sr14(sp_hi, 0.0f, {1, 1, 1, 1}, 10);
+            auto [g_r2, sr_r2] = make_sr14(sp_hi, 2.0f, {1, 1, 1, 1}, 11);
+            const Quaternion q45{0.0f, 0.0f, 0.38268343f, 0.92387953f};
+            g_r1->transform()->local_rotation = q45;
+            g_r2->transform()->local_rotation = q45;
+            for (int f = 120; f <= 125; ++f) {
+                render_frame(f);
+                expect_eq(dev.draw_calls, 2, "14b: rotated high-vertex sprites stay unbatched");
+            }
+
+            sr_r1->enabled = sr_r2->enabled = false;
+
+            // 14c. Compact dynamic batching: white (20B, 1 stream), uniform tint (20B, 2 streams), mixed (36B, 1 stream).
+            auto [g_d1, sr_d1] = make_sr14(sp_lo, 0.0f, {1, 1, 1, 1}, 20);
+            auto [g_d2, sr_d2] = make_sr14(sp_lo, 3.0f, {1, 1, 1, 1}, 21);
+            set_sprite_static_batch_for_test(0);
+
+            render_frame(130);
+            expect_eq(dev.draw_calls, 1, "14c: white dynamic quad run batches into 1 draw");
+            expect_eq(dev.last_stream_count, 1, "14c: white dynamic batch uses 1 stream");
+            expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: white dynamic batch uses 20-byte SpritePosUv stride");
+
+            sr_d1->color = sr_d2->color = {0.2f, 0.4f, 0.6f, 1.0f};
+            render_frame(131);
+            expect_eq(dev.draw_calls, 1, "14c: uniform-tinted dynamic quad run batches into 1 draw");
+            expect_eq(dev.last_stream_count, 2, "14c: uniform-tinted dynamic batch uses 2 streams");
+            expect_eq(dev.last_stream0_stride, uint32_t(20), "14c: uniform-tinted dynamic batch uses 20-byte PosUv stride");
+
+            sr_d2->color = {0.9f, 0.1f, 0.2f, 1.0f};
+            render_frame(132);
+            expect_eq(dev.draw_calls, 1, "14c: mixed-color dynamic quad run batches into 1 draw");
+            expect_eq(dev.last_stream_count, 1, "14c: mixed-color dynamic batch uses 1 stream");
+            expect_eq(dev.last_stream0_stride, uint32_t(36), "14c: mixed-color dynamic batch uses 36-byte SpriteBatchVert stride");
+
+            // 14d. Low-vertex static batch promotes on frame 2 and evicts cleanly on forget_sprite_in_renderers.
+            set_sprite_static_batch_for_test(1);
+            sr_d1->color = sr_d2->color = {1, 1, 1, 1};
+            render_frame(140);
+            expect_eq(dev.draw_calls, 1, "14d: frame 1 low-vertex static run dynamically batches (1 draw)");
+            expect(dev.write_buffer_calls > 0, "14d: frame 1 writes transient ring buffers");
+            render_frame(141);
+            expect_eq(dev.draw_calls, 1, "14d: frame 2 promotes low-vertex static run to geometry_pool (1 draw)");
+            render_frame(142);
+            expect_eq(dev.draw_calls, 1, "14d: frame 3 hits cached low-vertex static batch (1 draw)");
+            expect_eq(dev.write_buffer_calls, 0, "14d: frame 3 cached static batch hit performs zero buffer writes");
+            forget_sprite_in_renderers(sp_lo);
+            sr_d1->sprite = sp_lo;
+            sr_d2->sprite = sp_lo;
+            render_frame(143);
+            expect(dev.write_buffer_calls > 0, "14d: forget_sprite_in_renderers evicted cached static batch");
+
+            player::state.frame_count = saved_fc;
+            clear_static_sprite_batches();
+            set_sprite_static_batch_for_test(-1);
+            set_sprite_extended_batch_for_test(-1);
+
+            for (Object* o : std::initializer_list<Object*>{sr_h1, sr_h2, sr_h3, g_h1, g_h2, g_h3, sr_r1, sr_r2, g_r1,
+                                                            g_r2, sr_d1, sr_d2, g_d1, g_d2, cam14, cam_go14, sp_hi,
+                                                            sp_lo, mat14, sh14, tex14}) {
+                retire_object(o);
+            }
             flush_graveyard();
         }
 

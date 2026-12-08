@@ -526,14 +526,18 @@ inline void write_fast_mat(const CBParam& cp, const float m[16], uint8_t* buf, s
 }
 
 inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& world, const CamEnv& cam,
-                                uint8_t* buf, size_t size) {
+                                uint8_t* buf, size_t size, bool world_is_identity = false) {
     if (kind == Builtins::None) return false;
     if (cp.offset < 0 || size_t(cp.offset) >= size) return true;
     switch (kind) {
         case Builtins::ObjectToWorld: write_fast_mat(cp, world.m, buf, size); return true;
         case Builtins::WorldToObject: {
-            const Matrix4 inv = world.inverse();
-            write_fast_mat(cp, inv.m, buf, size);
+            if (world_is_identity) {
+                write_fast_mat(cp, world.m, buf, size);
+            } else {
+                const Matrix4 inv = world.inverse();
+                write_fast_mat(cp, inv.m, buf, size);
+            }
             return true;
         }
         case Builtins::MatrixVP: write_fast_mat(cp, cam.vp.m, buf, size); return true;
@@ -541,13 +545,21 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
         case Builtins::MatrixInvV: write_fast_mat(cp, cam.view_inverse().m, buf, size); return true;
         case Builtins::MatrixP: write_fast_mat(cp, cam.proj_gpu.m, buf, size); return true;
         case Builtins::MatrixMVP: {
-            const Matrix4 mvp = cam.vp * world;
-            write_fast_mat(cp, mvp.m, buf, size);
+            if (world_is_identity) {
+                write_fast_mat(cp, cam.vp.m, buf, size);
+            } else {
+                const Matrix4 mvp = cam.vp * world;
+                write_fast_mat(cp, mvp.m, buf, size);
+            }
             return true;
         }
         case Builtins::MatrixMV: {
-            const Matrix4 mv = cam.view * world;
-            write_fast_mat(cp, mv.m, buf, size);
+            if (world_is_identity) {
+                write_fast_mat(cp, cam.view.m, buf, size);
+            } else {
+                const Matrix4 mv = cam.view * world;
+                write_fast_mat(cp, mv.m, buf, size);
+            }
             return true;
         }
         case Builtins::CameraProjection: write_fast_mat(cp, cam.proj_gl.m, buf, size); return true;
@@ -4161,7 +4173,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
 
 void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderData& sd, const ShaderPass& pass,
                             Material::PassCache& pc, bool plain_sprite, Texture* sprite_main_tex, const Matrix4& world,
-                            const gfx::DrawCall& call) {
+                            const gfx::DrawCall& call, bool world_is_identity = false) {
     auto& plan_ptr = plain_sprite ? pc.plan_sprite : pc.plan_direct;
     const uint64_t mat_lver = material->props.layout_version();
     const uint64_t gp_ver = global_properties().version();
@@ -4257,7 +4269,8 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
 
     for (const auto& ep : plan.per_draw_env_patches) {
         auto& cb = plan.cbs[ep.cb_idx];
-        write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
+        write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
+                            world_is_identity);
     }
 
     const auto& mall = material->props.all();
@@ -4324,7 +4337,7 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
     bind_stage(plan.vs_cb_count, plan.cbs.size(), plan.vs_texel_count, plan.texel_patches.size(), plan.vs_tex_count,
                plan.textures.size(), plan.vs_smp_count, plan.inline_samplers.size());
 
-    gfx::DrawCall geometry = call;
+    static gfx::DrawCall geometry;
     geometry.vs = pc.programs.vs;
     geometry.ps = pc.programs.ps;
     geometry.state = plan.base_state;
@@ -4332,6 +4345,17 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
     }
+    geometry.attribs = call.attribs;
+    geometry.attrib_count = call.attrib_count;
+    const int sc = call.stream_count < 0 ? 0 : (call.stream_count > 16 ? 16 : call.stream_count);
+    geometry.stream_count = sc;
+    for (int i = 0; i < sc; ++i) geometry.streams[i] = call.streams[i];
+    geometry.index_buffer = call.index_buffer;
+    geometry.index32 = call.index32;
+    geometry.topology = call.topology;
+    geometry.index_count = call.index_count;
+    geometry.first_index = call.first_index;
+    geometry.base_vertex = call.base_vertex;
     dev->draw(geometry);
 }
 
@@ -4373,7 +4397,8 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
     return true;
 }
 
-bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call) {
+bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
+                              bool world_is_identity) {
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4386,7 +4411,7 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
             pc && pc->valid_single_pass) {
             if (pc->programs.vs && pc->programs.ps) {
                 execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc, true,
-                                       main_tex, world, call);
+                                       main_tex, world, call, world_is_identity);
             }
             return true;
         }
