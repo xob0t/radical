@@ -169,6 +169,9 @@ bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Bu
 void Sprite::on_retire() {
     release_gpu_geometry();
     forget_sprite_in_renderers(this);
+    std::vector<Vector3>().swap(positions);
+    std::vector<Vector2>().swap(uvs);
+    std::vector<uint16_t>().swap(indices);
 }
 
 Sprite::~Sprite() {

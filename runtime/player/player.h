@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -189,6 +190,23 @@ std::vector<GameObject*> scene_root_game_objects(int32_t handle);
 // shaders and textures. Doomed objects are never roots. Managed fields are not scanned: the unload keeps every object
 // managed code has seen.
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed);
+struct UnloadUnusedAssetsStats {
+    size_t unloaded = 0;
+    size_t kept = 0;
+    size_t textures = 0;
+    size_t sprites = 0;
+    size_t materials = 0;
+    size_t meshes = 0;
+    size_t animation_clips = 0;
+    size_t audio_clips = 0;
+    size_t prefabs = 0;
+    size_t other = 0;
+    bool gc_probed = false;
+};
+// Implements Unity's Resources.UnloadUnusedAssets() (also called by LoadSceneMode.Single after unloading old scenes):
+// frees persistent, orphaned scene-standalone, and unreferenced runtime assets not reachable from live scenes,
+// DontDestroyOnLoad, native engine holders, or the managed heap, so subsequent loads cleanly reload them from disk.
+UnloadUnusedAssetsStats unload_unused_assets(const char* where = nullptr);
 // TEST-ONLY seams for tests/player/scene_lifetime_test.cpp:
 // - add_empty_scene_for_test registers a loaded scene whose file "made" `standalone` (reclaimed at its unload);
 // - load_empty_scene_for_test runs LoadScene's sequence (Single unload, Awake/OnEnable -> `on_awake`,
@@ -196,6 +214,9 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
 // - the observers see activeSceneChanged as (previous, next) handle pairs, and sceneLoaded.
 int32_t add_empty_scene_for_test(const std::string& name, const std::vector<Object*>& standalone = {});
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle));
+int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
+                            const std::function<void(std::vector<GameObject*>&, std::vector<Object*>&)>& populate,
+                            void (*on_awake)(int32_t handle) = nullptr);
 using ActiveSceneChangedObserver = void (*)(int32_t prev_handle, int32_t next_handle);
 void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver observer);
 using SceneLoadedObserver = void (*)(int32_t handle);

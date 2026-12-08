@@ -521,7 +521,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.Int
 }
 
 RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, resources_unload_unused, ()) {
-    gc::collect_at_transition("Resources.UnloadUnusedAssets");
+    player::unload_unused_assets("Resources.UnloadUnusedAssets");
     return player::create_completed_async_op();
 }
 

@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "assets/asset_objects.h"
 #include "assets/managed_fields.h"
@@ -194,6 +195,23 @@ OriginTable g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
 
+struct PersistentIdKey {
+    const ser::SerializedFile* file = nullptr;
+    int64_t path_id = 0;
+    bool operator==(const PersistentIdKey& o) const { return file == o.file && path_id == o.path_id; }
+};
+struct PersistentIdKeyHash {
+    size_t operator()(const PersistentIdKey& k) const noexcept {
+        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(k.file)) * 0x9e3779b97f4a7c15ull;
+        x ^= uint64_t(k.path_id) * 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 30;
+        return size_t(x);
+    }
+};
+// PersistentManager-style stable ID map: remembers the positive instance_id of unloaded persistent assets keyed by
+// (file, path_id) so reloading an asset from disk gives it its exact previous instance_id back.
+std::unordered_map<PersistentIdKey, int32_t, PersistentIdKeyHash> g_retired_persistent_ids;
+
 SceneLoadState* active_scene_scope(const ser::SerializedFile* f) {
     for (SceneLoadState* s = g_scene_load; s; s = s->prev)
         if (s->file == f) return s;
@@ -319,8 +337,20 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
         g_origin.insert_or_assign(o, h);
     }
     if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
-    g_next_persistent_id += 2;
-    set_instance_id(o, g_next_persistent_id);
+    int32_t persistent_id = 0;
+    if (!scene && !g_retired_persistent_ids.empty()) {
+        auto it = g_retired_persistent_ids.find({h.file, h.info->path_id});
+        if (it != g_retired_persistent_ids.end()) {
+            const int32_t saved = it->second;
+            g_retired_persistent_ids.erase(it);
+            if (saved > 0 && find_object(saved) == nullptr) persistent_id = saved;
+        }
+    }
+    if (persistent_id == 0) {
+        g_next_persistent_id += 2;
+        persistent_id = g_next_persistent_id;
+    }
+    set_instance_id(o, persistent_id);
     // GameObject, MonoBehaviour and MonoScript factories already populated o->name before adopt(), and Unity
     // Components do not serialize m_Name (effective_name() delegates to their GameObject). Skip redundant
     // object_name() re-reads on every component / unnamed MonoBehaviour during scene loads.
@@ -430,6 +460,18 @@ bool is_loaded(ser::ObjectHandle h) {
     }
     Object** existing = g_cache.find(h.file, h.info->path_id);
     return existing && *existing != nullptr && *existing != kLoadingSentinel();
+}
+
+Object* find_loaded(ser::SerializedFile* from, int32_t file_id, int64_t path_id) {
+    if (!from || path_id == 0 || !g_open || !g_db) return nullptr;
+    ser::SerializedFile* target = g_db->external_if_open(from, file_id);
+    if (!target) return nullptr;
+    if (SceneLoadState* sc = is_scene_file(target) ? active_scene_scope(target) : nullptr) {
+        auto it = sc->entries.find(path_id);
+        return it != sc->entries.end() ? it->second.object : nullptr;
+    }
+    Object** existing = g_cache.find(target, path_id);
+    return (existing && *existing != kLoadingSentinel()) ? *existing : nullptr;
 }
 
 Object* load(ser::ObjectHandle h) {
@@ -544,6 +586,8 @@ void forget_object(const Object* o) {
         in_global = g_origin.erase(o, h);
     }
     if (in_global && h) {
+        if (o->persistent_asset && o->instance_id > 0)
+            g_retired_persistent_ids[{h.file, h.info->path_id}] = o->instance_id;
         g_cache.erase_if_matches(h.file, h.info->path_id, o);
     }
     for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
@@ -562,6 +606,44 @@ void forget_object(const Object* o) {
         if (lit != g_loaded.end()) g_loaded.erase(lit);
     }
     forget_scene_metadata(o);
+}
+
+void forget_objects_batch(const std::vector<Object*>& objs) {
+    if (objs.empty()) return;
+    std::unordered_set<const Object*> drop_from_loaded;
+    drop_from_loaded.reserve(objs.size());
+    for (const Object* o : objs) {
+        if (!o) continue;
+        ser::ObjectHandle h;
+        bool in_global = false;
+        {
+            std::lock_guard<std::mutex> lock(g_origin_mutex);
+            in_global = g_origin.erase(o, h);
+        }
+        if (in_global && h) {
+            if (o->persistent_asset && o->instance_id > 0)
+                g_retired_persistent_ids[{h.file, h.info->path_id}] = o->instance_id;
+            g_cache.erase_if_matches(h.file, h.info->path_id, o);
+        }
+        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+            auto oit = s->origins.find(o);
+            if (oit != s->origins.end()) {
+                const ser::ObjectHandle sh = oit->second;
+                s->origins.erase(oit);
+                if (sh) {
+                    auto sit = s->entries.find(sh.info->path_id);
+                    if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
+                }
+            }
+        }
+        if (in_global || o->class_id == ClassID::TextAsset) drop_from_loaded.insert(o);
+        forget_scene_metadata(o);
+    }
+    if (!drop_from_loaded.empty()) {
+        g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
+                                      [&](Object* o) { return drop_from_loaded.count(o) != 0; }),
+                       g_loaded.end());
+    }
 }
 
 void replace_object(const Object* old_obj, Object* new_obj) {

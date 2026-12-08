@@ -805,6 +805,7 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
 
     auto* clip = new AudioClip();
     clip->name = clip_name;
+    clip->hide_flags = 32;  // HideFlags.DontUnloadUnusedAsset: explicitly owned via release_fsb5_clip()
     clip->load_type = int32_t(load_type);
     clip->channels = s.channels;
     clip->frequency = s.rate;

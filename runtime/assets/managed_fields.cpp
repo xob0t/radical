@@ -1296,18 +1296,22 @@ private:
     const ObjectRemap& remap_;
 };
 
-class RefCollector {
+class RefScanner {
 public:
-    explicit RefCollector(std::vector<Object*>& out) : out_(out) {}
+    RefScanner(void (*visit)(Object*, void*), void* ctx) : visit_(visit), ctx_(ctx) {}
 
-    void collect_fields(const ClassPlan& plan, const uint8_t* base, int depth) {
+    void scan_fields(const ClassPlan& plan, const uint8_t* base, int depth) {
         for (const FieldPlan& f : plan.fields) {
-            collect_value(f.type, base + f.offset, depth);
+            if (f.type.kind == Kind::Skip || f.type.kind == Kind::Primitive || f.type.kind == Kind::PlainStruct ||
+                f.type.kind == Kind::PropertyName || f.type.kind == Kind::String || f.type.kind == Kind::RectOffset ||
+                f.type.kind == Kind::AnimationCurve || f.type.kind == Kind::Unsupported)
+                continue;
+            scan_value(f.type, base + f.offset, depth);
         }
     }
 
 private:
-    void collect_value(const TypeInfo& ti, const uint8_t* slot, int depth) {
+    void scan_value(const TypeInfo& ti, const uint8_t* slot, int depth) {
         switch (ti.kind) {
             case Kind::Skip:
             case Kind::Primitive:
@@ -1322,14 +1326,14 @@ private:
                 Il2CppObject* ref = *reinterpret_cast<Il2CppObject* const*>(slot);
                 if (!ref) return;
                 if (Object* nat = object_from_ptr(managed::cached_ptr(ref))) {
-                    if (!nat->is_destroyed()) out_.push_back(nat);
+                    if (!nat->is_destroyed()) visit_(nat, ctx_);
                 }
                 return;
             }
             case Kind::Struct: {
                 if (depth >= kMaxDepth) return;
                 const ClassPlan& sub = ti.sub_plan ? *ti.sub_plan : plan_of(ti.klass);
-                collect_fields(sub, slot - g.object_header, depth + 1);
+                scan_fields(sub, slot - g.object_header, depth + 1);
                 return;
             }
             case Kind::Class: {
@@ -1339,14 +1343,14 @@ private:
                 Il2CppClass* ck = il2cpp::il2cpp_object_get_class(obj);
                 if (!ck) return;
                 const ClassPlan& sub = (ck == ti.klass && ti.sub_plan) ? *ti.sub_plan : plan_of(ck);
-                collect_fields(sub, reinterpret_cast<const uint8_t*>(obj), depth + 1);
+                scan_fields(sub, reinterpret_cast<const uint8_t*>(obj), depth + 1);
                 return;
             }
             case Kind::Array: {
                 Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(slot);
                 if (!arr || !ti.elem_info || !seen_.insert(arr).second) return;
                 const uintptr_t len = il2cpp::il2cpp_array_length(arr);
-                if (len > 0) collect_elements(ti, arr, len, depth);
+                if (len > 0) scan_elements(ti, arr, len, depth);
                 return;
             }
             case Kind::List: {
@@ -1359,13 +1363,13 @@ private:
                 if (count <= 0 || !arr) return;
                 const uintptr_t arr_len = il2cpp::il2cpp_array_length(arr);
                 const uintptr_t n = uintptr_t(count) < arr_len ? uintptr_t(count) : arr_len;
-                if (n > 0) collect_elements(ti, arr, n, depth);
+                if (n > 0) scan_elements(ti, arr, n, depth);
                 return;
             }
         }
     }
 
-    void collect_elements(const TypeInfo& container, Il2CppArray* arr, uintptr_t count, int depth) {
+    void scan_elements(const TypeInfo& container, Il2CppArray* arr, uintptr_t count, int depth) {
         const TypeInfo& et = *container.elem_info;
         if (et.kind == Kind::Skip || et.kind == Kind::Primitive || et.kind == Kind::PlainStruct ||
             et.kind == Kind::PropertyName || et.kind == Kind::String || et.kind == Kind::RectOffset ||
@@ -1375,22 +1379,29 @@ private:
         const int stride = container.elem_stride;
         if (!data || stride <= 0) return;
         for (uintptr_t i = 0; i < count; i++) {
-            collect_value(et, data + size_t(i) * size_t(stride), depth);
+            scan_value(et, data + size_t(i) * size_t(stride), depth);
         }
     }
 
-    std::vector<Object*>& out_;
+    void (*visit_)(Object*, void*);
+    void* ctx_;
     std::unordered_set<const void*> seen_;
 };
 
 }  // namespace
 
-void collect_managed_object_refs(Il2CppObject* obj, Il2CppClass* klass, std::vector<Object*>& out) {
-    if (!obj || !klass) return;
+void for_each_managed_object_ref(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx) {
+    if (!obj || !klass || !visit || !il2cpp::il2cpp_object_get_class) return;
     init_globals();
     const ClassPlan& plan = plan_of(klass);
-    RefCollector collector(out);
-    collector.collect_fields(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+    RefScanner scanner(visit, ctx);
+    scanner.scan_fields(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+}
+
+void collect_managed_object_refs(Il2CppObject* obj, Il2CppClass* klass, std::vector<Object*>& out) {
+    for_each_managed_object_ref(
+        obj, klass,
+        [](Object* target, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(target); }, &out);
 }
 
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass, const ObjectRemap& remap) {

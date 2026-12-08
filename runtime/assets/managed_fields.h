@@ -140,6 +140,10 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
                           const std::unordered_map<Object*, Object*>& remap);
 
+// Walks Unity-serialized managed fields of `obj` (instance of `klass`) without invoking any managed callbacks,
+// calling `visit(target, ctx)` for every live native UnityEngine.Object referenced.
+void for_each_managed_object_ref(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx);
+
 // Collects every live native UnityEngine.Object* referenced by Unity-serialized fields of `obj`
 // (an instance of `klass`), walking nested structs, [Serializable] classes, arrays, and List<T>s.
 // Read-only: never invokes managed callbacks or mutates managed state.

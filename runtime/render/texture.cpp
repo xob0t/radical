@@ -139,6 +139,8 @@ void Texture2D::on_retire() {
         pack_source = -1;
     }
     forget_texture(this);
+    tex.reset();
+    std::vector<uint8_t>().swap(pixels);
 }
 
 Texture2D::~Texture2D() {
@@ -699,6 +701,8 @@ void RenderTexture::on_retire() {
     forget_temporary(this);
     forget_texture(this);
     unbind_render_target(this);
+    color.reset();
+    depth.reset();
 }
 
 RenderTexture::~RenderTexture() {

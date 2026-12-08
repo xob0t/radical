@@ -17,6 +17,7 @@
 
 #include "assets/asset_objects.h"
 #include "animation/animation.h"
+#include "animation/data.h"
 #include "animation/timeline.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
@@ -42,6 +43,7 @@
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
+#include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
@@ -3881,14 +3883,136 @@ void for_each_native_ref(Object* o, F&& f) {
         if (id)
             if (Object* r = find_object(id)) f(r);
     };
+    auto renderer_refs = [&](render::Renderer* r) {
+        f(r->primary_shared_material_);
+        if (r->rare_) {
+            for (render::Material* m : r->rare_->extra_shared) f(m);
+            for (render::Material* m : r->rare_->instanced_materials) f(m);
+            if (r->has_property_block) {
+                for (const auto& [id, v] : r->rare_->property_block.all())
+                    if (render::Texture* t = v.texture()) f(t);
+            }
+        }
+    };
+    if (o->is_component()) {
+        f(static_cast<Component*>(o)->game_object);
+    }
     switch (o->class_id) {
+        case ClassID::GameObject: {
+            auto* go = static_cast<GameObject*>(o);
+            for (Component* c : go->components) f(c);
+            if (Transform* tr = go->transform()) {
+                f(tr->parent);
+                for (Transform* ch : tr->children) f(ch);
+            }
+            break;
+        }
+        case ClassID::Transform:
+        case ClassID::RectTransform: {
+            auto* tr = static_cast<Transform*>(o);
+            f(tr->parent);
+            for (Transform* ch : tr->children) f(ch);
+            break;
+        }
         case ClassID::Camera:
             f(static_cast<Camera*>(o)->target_texture);
             break;
+        case ClassID::Canvas:
+            f(static_cast<render::Canvas*>(o)->world_camera);
+            break;
+        case ClassID::CanvasRenderer: {
+            auto* cr = static_cast<render::CanvasRenderer*>(o);
+            if (const auto* d = cr->data()) {
+                f(d->source_mesh);
+                f(d->texture);
+                f(d->alpha_texture);
+                for (const auto& st : d->secondary_textures) f(st.texture);
+                for (render::Material* m : d->materials) f(m);
+                for (render::Material* m : d->pop_materials) f(m);
+            }
+            break;
+        }
+        case ClassID::Sprite: {
+            auto* sp = static_cast<render::Sprite*>(o);
+            f(sp->texture);
+            f(sp->alpha_texture);
+            for (const auto& st : sp->secondary_textures) f(st.texture);
+            break;
+        }
+        case ClassID::SpriteRenderer: {
+            auto* sr = static_cast<render::SpriteRenderer*>(o);
+            renderer_refs(sr);
+            f(sr->sprite);
+            break;
+        }
+        case ClassID::SpriteMask: {
+            auto* sm = static_cast<render::SpriteMask*>(o);
+            renderer_refs(sm);
+            f(sm->sprite);
+            break;
+        }
+        case ClassID::SpriteShapeRenderer: {
+            auto* ss = static_cast<render::SpriteShapeRenderer*>(o);
+            renderer_refs(ss);
+            f(ss->fill_texture);
+            for (render::Sprite* sp : ss->sprites) f(sp);
+            break;
+        }
+        case ClassID::MeshRenderer:
+        case ClassID::TilemapRenderer:
+        case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
+            renderer_refs(static_cast<render::Renderer*>(o));
+            break;
+        case ClassID::ParticleSystemRenderer: {
+            auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
+            renderer_refs(pr);
+            by_id(pr->mesh_id);
+            break;
+        }
+        case ClassID::MeshFilter: {
+            auto* mf = static_cast<render::MeshFilter*>(o);
+            f(mf->shared_mesh);
+            f(mf->instanced_mesh);
+            break;
+        }
+        case ClassID::Tilemap: {
+            auto* tm = static_cast<render::Tilemap*>(o);
+            for (render::Sprite* sp : tm->sprites) f(sp);
+            for (const auto& a : tm->anims)
+                for (render::Sprite* sp : a.sprites) f(sp);
+            for (int32_t id : tm->assets) by_id(id);
+            for (int32_t id : tm->objects_to_instantiate) by_id(id);
+            break;
+        }
+        case ClassID::ParticleSystem: {
+            auto* ps = static_cast<particles::ParticleSystem*>(o);
+            if (ps->config) {
+                const particles::SystemConfig& cfg = *ps->config;
+                by_id(cfg.main.custom_space_id);
+                by_id(cfg.shape.sprite_id);
+                by_id(cfg.shape.sprite_renderer_id);
+                by_id(cfg.shape.texture_id);
+                if (cfg.texture_sheet) {
+                    for (int32_t sid : cfg.texture_sheet.raw()->sprite_ids) by_id(sid);
+                }
+                if (cfg.sub_emitters) {
+                    for (const auto& se : cfg.sub_emitters.raw()->emitters) by_id(se.system_id);
+                }
+            }
+            break;
+        }
         case ClassID::Animator: {
             auto* a = static_cast<Animator*>(o);
             f(a->controller);
             by_id(a->avatar_id);
+            using FnPtr = std::remove_reference_t<decltype(f)>*;
+            anim::for_each_saved_asset_id(
+                a,
+                [](int32_t id, void* ctx) {
+                    if (Object* target = find_object(id)) (*static_cast<FnPtr>(ctx))(target);
+                },
+                &f);
             break;
         }
         case ClassID::AnimatorController:
@@ -3902,6 +4026,30 @@ void for_each_native_ref(Object* o, F&& f) {
             }
             break;
         }
+        case ClassID::AnimationClip: {
+            auto* clip = static_cast<AnimationClip*>(o);
+            if (clip->data) {
+                const anim::ClipData& d = *clip->data;
+                std::lock_guard<std::mutex> lock(d.resolve_mutex);
+                for (size_t i = 0; i < d.pptrs.size(); i++) {
+                    if (i < d.pptr_resolved.size() && d.pptr_resolved[i]) {
+                        by_id(d.pptr_ids[i]);
+                    } else if (d.file && d.pptrs[i].path_id != 0) {
+                        if (Object* loaded = assets::find_loaded(d.file, d.pptrs[i].file_id, d.pptrs[i].path_id))
+                            f(loaded);
+                    }
+                }
+                if (d.file) {
+                    for (const anim::Event& ev : d.events) {
+                        if (ev.object_path_id != 0) {
+                            if (Object* loaded = assets::find_loaded(d.file, ev.object_file_id, ev.object_path_id))
+                                f(loaded);
+                        }
+                    }
+                }
+            }
+            break;
+        }
         case ClassID::PlayableDirector: {
             auto* pd = static_cast<PlayableDirector*>(o);
             by_id(pd->playable_asset_id);
@@ -3910,6 +4058,12 @@ void for_each_native_ref(Object* o, F&& f) {
                 by_id(b.value_id);
             }
             for (const PlayableDirector::ExposedReference& e : pd->exposed_references) by_id(e.value_id);
+            for (const PlayableDirector::ActivationTrackState& t : pd->activation_tracks) by_id(t.target_id);
+            for (const PlayableDirector::AnimationTrackState& t : pd->animation_tracks) {
+                by_id(t.animator_id);
+                for (const auto& layer : t.layers)
+                    for (const auto& clip : layer) by_id(clip.clip_id);
+            }
             break;
         }
         case ClassID::AudioSource:
@@ -3922,12 +4076,336 @@ void for_each_native_ref(Object* o, F&& f) {
                 if (render::Texture* t = v.texture()) f(t);
             break;
         }
+        case ClassID::Rigidbody2D:
+            by_id(static_cast<physics2d::Rigidbody2D*>(o)->material_id);
+            break;
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+            by_id(static_cast<physics2d::Collider2D*>(o)->material_id);
+            break;
         default:
             break;
     }
 }
 
+bool is_unloadable_asset_class(const Object* o) {
+    switch (o->class_id) {
+        case ClassID::Texture:
+        case ClassID::Texture2D:
+        case ClassID::RenderTexture:
+        case ClassID::Sprite:
+        case ClassID::Material:
+        case ClassID::Mesh:
+        case ClassID::AnimationClip:
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController:
+        case ClassID::AudioClip:
+        case ClassID::TextAsset:
+        case ClassID::PhysicsMaterial2D:
+            return true;
+        case ClassID::Placeholder:
+            return !static_cast<const Placeholder*>(o)->component;
+        case ClassID::MonoBehaviour:
+            return static_cast<const MonoBehaviour*>(o)->game_object == nullptr;
+        default:
+            return false;
+    }
+}
+
+int unload_retire_tier(const Object* o) {
+    if (o->class_id == ClassID::GameObject ||
+        (o->is_component() && !(o->class_id == ClassID::MonoBehaviour && static_cast<const MonoBehaviour*>(o)->game_object == nullptr) &&
+         !(o->class_id == ClassID::Placeholder && !static_cast<const Placeholder*>(o)->component)))
+        return 0;
+    switch (o->class_id) {
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController:
+            return 1;
+        case ClassID::AnimationClip:
+            return 2;
+        case ClassID::Sprite:
+            return 3;
+        case ClassID::Material:
+            return 4;
+        default:
+            return 5;
+    }
+}
+
+bool g_unloading_unused = false;
+
 }  // namespace
+
+UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+    UnloadUnusedAssetsStats stats;
+    if (const char* e = std::getenv("RADICAL_UNLOAD_UNUSED_ASSETS"); e && std::strcmp(e, "0") == 0) {
+        gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
+        return stats;
+    }
+    if (g_unloading_unused) return stats;
+    g_unloading_unused = true;
+    struct Guard {
+        ~Guard() { g_unloading_unused = false; }
+    } guard;
+
+    const double t0 = platform::now();
+
+    // Collect standalone object ids still owned by currently loaded scenes so they stay rooted until their scene unloads.
+    std::unordered_set<int32_t> loaded_scene_standalones;
+    for (const SceneRecord& s : g_scenes) {
+        if (auto it = g_scene_standalone_ids.find(s.handle); it != g_scene_standalone_ids.end()) {
+            loaded_scene_standalones.insert(it->second.begin(), it->second.end());
+        }
+    }
+
+    // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
+    std::vector<Object*> all;
+    {
+        ObjectSnapshot snap = all_objects();
+        all.reserve(snap.size());
+        for (Object* o : snap)
+            if (!o->destroying && !o->destroyed) all.push_back(o);
+    }
+
+    constexpr uint16_t kDontUnloadUnusedAsset = 32u;  // UnityEngine.HideFlags.DontUnloadUnusedAsset
+    std::unordered_set<Object*> live_set;
+    live_set.reserve(all.size());
+    for (Object* o : all) live_set.insert(o);
+
+    std::unordered_set<Object*> candidates_set;
+    std::vector<Object*> candidates;
+    std::unordered_set<Object*> alive;
+    std::vector<Object*> work;
+    candidates.reserve(all.size());
+    alive.reserve(all.size());
+    work.reserve(all.size());
+
+    auto mark_alive = [&](Object* target) {
+        if (!target || target->destroying || target->destroyed) return;
+        if (!live_set.count(target)) return;
+        if (alive.insert(target).second) work.push_back(target);
+    };
+
+    render::RenderTexture* active_rt = render::active_target();
+    for (Object* o : all) {
+        bool is_root = false;
+        if ((o->hide_flags & kDontUnloadUnusedAsset) != 0) {
+            is_root = true;
+        } else if (o->class_id == ClassID::Shader || o->class_id == ClassID::MonoScript) {
+            is_root = true;
+        } else if (o == active_rt) {
+            is_root = true;
+        } else if (loaded_scene_standalones.count(o->instance_id) != 0) {
+            is_root = true;
+        } else if (o->class_id == ClassID::GameObject) {
+            is_root = !o->persistent_asset;
+        } else if (o->is_component() && !(o->class_id == ClassID::MonoBehaviour &&
+                                          static_cast<const MonoBehaviour*>(o)->game_object == nullptr) &&
+                   !(o->class_id == ClassID::Placeholder && !static_cast<const Placeholder*>(o)->component)) {
+            GameObject* go = static_cast<Component*>(o)->game_object;
+            if (go && !go->persistent_asset) {
+                is_root = true;
+            } else if (!go && !o->persistent_asset && !o->from_scene_file) {
+                is_root = true;
+            } else if (o->class_id == ClassID::MonoBehaviour && !assets::handle_of(o)) {
+                // Runtime-added MonoBehaviour on a prefab cannot be re-deserialized if its wrapper were collected.
+                is_root = true;
+            }
+        } else if (!o->persistent_asset && !o->from_scene_file && !is_unloadable_asset_class(o)) {
+            is_root = true;
+        }
+
+        if (is_root) {
+            mark_alive(o);
+        } else {
+            candidates_set.insert(o);
+            candidates.push_back(o);
+        }
+    }
+
+    if (candidates.empty()) {
+        gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
+        return stats;
+    }
+
+    // Engine global native roots (global shader textures, MaterialPropertyBlocks, queued draws).
+    for (const auto& [id, v] : render::global_properties().all())
+        if (render::Texture* t = v.texture()) mark_alive(t);
+    {
+        std::vector<Object*> block_textures;
+        render::for_each_property_block_texture(
+            [](render::Texture* t, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(t); },
+            &block_textures);
+        for (Object* t : block_textures) mark_alive(t);
+    }
+    {
+        std::vector<Object*> queued_objs;
+        render::for_each_queued_draw_object(
+            [](Object* obj, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(obj); }, &queued_objs);
+        for (Object* q : queued_objs) mark_alive(q);
+    }
+
+    auto drain_work = [&]() {
+        auto visit_fn = [](Object* target, void* ctx) { (*static_cast<decltype(mark_alive)*>(ctx))(target); };
+        while (!work.empty()) {
+            Object* o = work.back();
+            work.pop_back();
+            for_each_native_ref(o, mark_alive);
+            if (o->class_id == ClassID::MonoBehaviour) {
+                auto* mb = static_cast<MonoBehaviour*>(o);
+                if (Il2CppObject* w = managed::bound_wrapper(mb)) {
+                    if (Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire)) {
+                        assets::for_each_managed_object_ref(w, k, visit_fn, &mark_alive);
+                    }
+                }
+            }
+        }
+    };
+
+    // Pass 1: native + serialized managed reachability from all unconditional roots.
+    drain_work();
+
+    // Conservatively keep a serialized prefab hierarchy alive (without demoting its component wrappers) whenever it
+    // has a wrapped MonoBehaviour alongside a wrapped GameObject or sibling wrapper in the same prefab tree, so
+    // rescuing the prefab from another wrapper never collects or resets a surviving component's managed state.
+    {
+        auto prefab_root_of = [](GameObject* go) -> GameObject* {
+            if (!go || !go->persistent_asset) return nullptr;
+            GameObject* cur = go;
+            for (int depth = 0; depth < 256; depth++) {
+                Transform* t = cur->transform();
+                if (!t || !t->parent || !t->parent->game_object || !t->parent->game_object->persistent_asset) break;
+                cur = t->parent->game_object;
+            }
+            return cur;
+        };
+        struct PrefabWrapInfo {
+            size_t wrapped = 0;
+            bool has_wrapped_mb = false;
+        };
+        std::unordered_map<GameObject*, PrefabWrapInfo> prefab_wraps;
+        for (Object* o : candidates) {
+            if (alive.count(o) || !managed::has_wrapper(o)) continue;
+            GameObject* go = nullptr;
+            if (o->class_id == ClassID::GameObject && o->persistent_asset) {
+                go = static_cast<GameObject*>(o);
+            } else if (o->is_component() &&
+                       !(o->class_id == ClassID::MonoBehaviour &&
+                         static_cast<const MonoBehaviour*>(o)->game_object == nullptr) &&
+                       !(o->class_id == ClassID::Placeholder && !static_cast<const Placeholder*>(o)->component)) {
+                GameObject* owner = static_cast<Component*>(o)->game_object;
+                if (owner && owner->persistent_asset) go = owner;
+            }
+            if (GameObject* proot = prefab_root_of(go)) {
+                PrefabWrapInfo& info = prefab_wraps[proot];
+                info.wrapped++;
+                if (o->class_id == ClassID::MonoBehaviour) info.has_wrapped_mb = true;
+            }
+        }
+        bool kept_any_prefab = false;
+        for (const auto& [proot, info] : prefab_wraps) {
+            if (info.has_wrapped_mb && info.wrapped >= 2) {
+                mark_alive(proot);
+                kept_any_prefab = true;
+            }
+        }
+        if (kept_any_prefab) drain_work();
+    }
+
+    // Pass 2: GC weak-handle liveness probe for remaining wrapped candidates.
+    std::vector<Object*> wrapped_candidates;
+    for (Object* o : candidates) {
+        if (alive.count(o)) continue;
+        if (managed::has_wrapper(o)) {
+            wrapped_candidates.push_back(o);
+        }
+    }
+
+    bool ran_gc = false;
+    if (!wrapped_candidates.empty()) {
+        std::vector<Object*> survived;
+        if (managed::probe_wrappers_for_unload(wrapped_candidates, survived)) {
+            ran_gc = true;
+            stats.gc_probed = true;
+            for (Object* s : survived) mark_alive(s);
+            // Pass 3: transitive native + managed closure from every GC survivor.
+            drain_work();
+        } else {
+            // Managed GC weak-handle API is unavailable or GC is disabled: conservatively keep all wrapped candidates
+            // and everything they reach natively/via serialized fields.
+            for (Object* o : wrapped_candidates) mark_alive(o);
+            drain_work();
+        }
+    }
+
+    // Pass 4: collect unreachable candidates, retire holders before leaf assets, and flush graveyard when safe.
+    std::vector<Object*> dead;
+    dead.reserve(candidates.size());
+    for (Object* o : candidates) {
+        if (!alive.count(o)) {
+            dead.push_back(o);
+        } else {
+            stats.kept++;
+        }
+    }
+
+    if (!dead.empty()) {
+        std::stable_sort(dead.begin(), dead.end(),
+                         [](const Object* a, const Object* b) { return unload_retire_tier(a) < unload_retire_tier(b); });
+        assets::forget_objects_batch(dead);
+        for (Object* o : dead) {
+            if (o->destroying || o->destroyed) continue;
+            stats.unloaded++;
+            switch (o->class_id) {
+                case ClassID::Texture:
+                case ClassID::Texture2D:
+                case ClassID::RenderTexture:
+                    stats.textures++;
+                    break;
+                case ClassID::Sprite:
+                    stats.sprites++;
+                    break;
+                case ClassID::Material:
+                    stats.materials++;
+                    break;
+                case ClassID::Mesh:
+                    stats.meshes++;
+                    break;
+                case ClassID::AnimationClip:
+                case ClassID::AnimatorController:
+                case ClassID::AnimatorOverrideController:
+                    stats.animation_clips++;
+                    break;
+                case ClassID::AudioClip:
+                    stats.audio_clips++;
+                    break;
+                case ClassID::GameObject:
+                    stats.prefabs++;
+                    break;
+                default:
+                    stats.other++;
+                    break;
+            }
+            retire_object(o);
+        }
+        if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
+    }
+
+    if (!ran_gc) gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
+
+    const double ms = (platform::now() - t0) * 1000.0;
+    RLOG("assets",
+         "UnloadUnusedAssets(%s): unloaded %zu assets (%zu tex, %zu sprite, %zu mat, %zu mesh, %zu anim, %zu audio, "
+         "%zu prefab, %zu other), kept %zu in %.2f ms%s",
+         where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
+         stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
+         stats.gc_probed ? " [gc]" : "");
+    return stats;
+}
 
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed) {
     std::unordered_set<Object*> kept;
@@ -4124,16 +4602,18 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
                        const std::function<void(int32_t)>& after_awake) {
     SceneOpScope scope;
     DeferActiveSceneChanged defer_active(load_mode == 0);
+    bool unloaded_single_scenes = false;
     if (load_mode == 0) {
         // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
         std::vector<int32_t> to_unload;
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
-        if (!to_unload.empty()) gc::collect_at_transition("LoadScene(Single)");
+        unloaded_single_scenes = !to_unload.empty();
     }
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
+        if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
         return 0;
     }
     SceneRecord rec;
@@ -4145,6 +4625,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects);
+    if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
     // Time.timeSinceLevelLoad (and the shaders' _Time) count from here after a Single load; additive loads leave it.
     if (load_mode == 0) state.level_load_time = state.time;
@@ -4185,10 +4666,17 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
 }
 
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle)) {
+    return load_scene_for_test(name, load_mode, {}, on_awake);
+}
+
+int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
+                            const std::function<void(std::vector<GameObject*>&, std::vector<Object*>&)>& populate,
+                            void (*on_awake)(int32_t handle)) {
     return run_scene_load(
         -1, name, load_mode,
         [&](assets::LoadedScene& loaded) {
             loaded.path = name;
+            if (populate) populate(loaded.game_objects, loaded.standalone_objects);
             return true;
         },
         [&](int32_t handle) {

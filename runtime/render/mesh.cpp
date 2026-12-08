@@ -440,6 +440,17 @@ uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
 void Mesh::on_retire() {
     texture_pack::forget_mesh(this);
     forget_mesh(this);
+    MeshBlob* all[kChannels];
+    gather(all);
+    for (MeshBlob* b : all) unref(b);
+    for (int i = 0; i < submesh_count_; i++) unref(sub(i)->indices);
+    channels_[0] = channels_[1] = channels_[2] = nullptr;
+    channel_mask_ = 0;
+    sub0_ = SubMesh();
+    submesh_count_ = 0;
+    vertex_count_ = 0;
+    delete extra_;
+    extra_ = nullptr;
 }
 
 Mesh::~Mesh() {

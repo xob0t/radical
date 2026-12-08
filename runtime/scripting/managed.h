@@ -103,6 +103,12 @@ Il2CppObject* bound_wrapper(const Object* native);
 // handles) until the object is destroyed, so for a live object this is "managed code may hold it". Lock-free; never
 // touches the GC.
 bool has_wrapper(const Object* native);
+// Probes which wrapped objects in `candidates` are still strongly reachable from the managed heap (statics, stack,
+// live scripts, closures, collections) for Resources.UnloadUnusedAssets(). Temporarily demotes each candidate's strong
+// wrapper retention to a weak GC handle, runs a full GC collection, restores strong retention for every survivor
+// (appending it to `survived_out`), and leaves collected wrappers unbound (wrapper_slot == 0, wrapper_handle == null).
+// Returns false without modifying wrappers when the managed GC weak-handle API is unavailable or GC is disabled.
+bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vector<Object*>& survived_out);
 // The managed wrapper of a native object, creating one (without running a constructor, as
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);

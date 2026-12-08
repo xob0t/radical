@@ -27,6 +27,9 @@ serialize::AssetDatabase& db();                       // opened once at startup 
 Object* load(serialize::ObjectHandle h);
 Object* load(serialize::SerializedFile* from, const serialize::unity::PPtr& p);
 bool is_loaded(serialize::ObjectHandle h);
+// Non-loading lookup: returns the already-loaded native object for (from, file_id, path_id), or nullptr without
+// opening files or invoking factories.
+Object* find_loaded(serialize::SerializedFile* from, int32_t file_id, int64_t path_id);
 // Native object for a class, built from its serialized data. Registered by static initializers
 // in other areas (the renderer registers Texture2D, Shader, Material, Mesh, RenderTexture).
 using Factory = Object* (*)(serialize::ObjectHandle h);
@@ -54,6 +57,8 @@ serialize::ObjectHandle handle_of(const Object* o);
 bool from_scene(const Object* o);
 // Removes a destroyed object from the asset/scene load cache so reloading its scene makes fresh objects.
 void forget_object(const Object* o);
+// Batch variant of forget_object() for UnloadUnusedAssets: removes all entries in one linear pass over g_loaded.
+void forget_objects_batch(const std::vector<Object*>& objs);
 // Replaces a cached serialized object with a newly created replacement (e.g. Transform -> RectTransform upgrade).
 void replace_object(const Object* old_obj, Object* new_obj);
 
