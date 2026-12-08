@@ -80,8 +80,30 @@ public:
     // pixel_format, uploaded as they are. 0: none (the asset's own data, or run-time pixels). width and height stay
     // the asset's logical size.
     int stored_width = 0, stored_height = 0, stored_mips = 0;
+    enum class UploadOrigin : uint8_t { Game = 0, ScenePrewarm = 1, TilemapPrewarm = 2 };
+    UploadOrigin upload_origin = UploadOrigin::Game;
+    bool prewarm_from_inactive = false;
+    int32_t prewarm_scene_handle = 0;
+
+    // Revokes optional-prewarm eviction eligibility whenever script/runtime code mutates this
+    // texture's contents (Apply, SetPixels*, LoadImage, ReadPixels, GetWritableImageData,
+    // Reinitialize), detaching any serialized asset source so eviction can never discard generated
+    // pixels and reload stale serialized data.
+    void revoke_prewarm_eviction(bool content_mutated = true) {
+        upload_origin = UploadOrigin::Game;
+        prewarm_from_inactive = false;
+        prewarm_scene_handle = 0;
+        if (content_mutated) {
+            source = {};
+            source_loaded = true;
+        }
+    }
 
     gfx::Texture* gpu() override;
+    // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
+    // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture
+    // cleanly unloaded (no upload_failed_frame poison, no leaked CPU pixels for non-readable assets).
+    gfx::Texture* prewarm_gpu();
     // Makes `pixels` a logical-size RGBA8 copy for a CPU write (SetPixels and the like), dropping stored texels.
     // True if it had to make a new one (its texels zero).
     bool cpu_rgba8();
@@ -92,7 +114,7 @@ public:
     // isReadable. An asset a substitution pack lists as approved readable is loaded first, so the answer is the one the
     // texture keeps: not readable once its stored texels are in, readable if the pack refused them.
     bool is_readable();
-    gfx::Texture* upload_stored(gfx::Device* dev);
+    gfx::Texture* upload_stored(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
     // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.
     void reinitialize(int w, int h, bool mips, uint32_t fill_rgba);
     // Decodes PNG or JPEG bytes into the texture. False if they don't decode.
@@ -105,8 +127,9 @@ public:
     void sampled_size(int& w, int& h) const override;
 
 private:
+    gfx::Texture* gpu_upload(bool fast_memory_only, bool no_reclaim);
     void load_source_pixels(serialize::AssetDatabase& db, const serialize::unity::Texture2D& t);
-    bool stream_upload(gfx::Device* dev);
+    bool stream_upload(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
 };
 
 struct RenderTextureDescriptor {
@@ -152,9 +175,13 @@ public:
     bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
     void apply_descriptor(const RenderTextureDescriptor& d);
     bool create();  // (re)creates the device textures if missing or the size/format changed
-    bool create_on(gfx::Device* dev);
+    bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
     void release();
     gfx::Texture* gpu() override;
+    // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
+    // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture
+    // cleanly unloaded (no upload_failed_frame poison, no leaked CPU pixels for non-readable assets).
+    gfx::Texture* prewarm_gpu();
 };
 
 // Mesh data as the GPU and the CPU both read it: one vertex channel, or one submesh's indices.

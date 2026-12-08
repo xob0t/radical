@@ -43,6 +43,14 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
 // non-prefab scene are not traversed.
 ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle = 0);
 
+// Evicts reloadable, never-drawn prewarmed textures from fast texture memory under pressure
+// (inactive-only first, largest first, older scene handle first) before anything spills to slower
+// memory. Returns total device texture bytes freed.
+size_t reclaim_unused_prewarmed_textures(size_t bytes_needed);
+
+// Installs `reclaim_unused_prewarmed_textures` as the device's first-tier memory reclaim handler.
+void ensure_prewarm_reclaim_installed();
+
 // Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
 void set_prewarm_c_heap_probe_for_test(int64_t (*probe)());
 

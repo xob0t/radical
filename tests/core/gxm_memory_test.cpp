@@ -251,6 +251,84 @@ void test_dedicated_threshold_bypasses_prewarm() {
     }
 }
 
+void test_can_fit_shared() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    constexpr size_t kM = 1024 * 1024;
+    FakeBackend be;
+    be.max_bytes = 32 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    expect(!heap.can_fit_shared(1 * kM, 256), "empty heap with no blocks cannot fit in existing shared");
+    expect(heap.prewarm(32 * kM) == 32 * kM, "prewarm 2x16 MiB shared blocks");
+    expect(heap.can_fit_shared(7 * kM, 256), "7 MiB fits in empty 16 MiB shared block");
+    expect(!heap.can_fit_shared(8 * kM, 256), "dedicated >= 8 MiB never fits in shared block");
+
+    // Fill both blocks to 12 MiB used (4 MiB free each = 8 MiB total free, max contiguous 4 MiB).
+    size_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    uint8_t* a0 = heap.alloc(6 * kM, 256, g0);
+    uint8_t* a1 = heap.alloc(6 * kM, 256, g1);
+    uint8_t* a2 = heap.alloc(6 * kM, 256, g2);
+    uint8_t* a3 = heap.alloc(6 * kM, 256, g3);
+    expect(a0 && a1 && a2 && a3 && heap.stats().blocks == 2, "4x6 MiB fills 2 shared blocks to 12/16 each");
+    expect(heap.can_fit_shared(4 * kM, 256), "4 MiB fits in remaining 4 MiB span");
+    expect(!heap.can_fit_shared(5 * kM, 256), "5 MiB does not fit across fragmented 4+4 MiB spans");
+
+    heap.set_limit(26 * kM);  // only 2 MiB under limit (24 MiB used)
+    expect(heap.can_fit_shared(2 * kM, 256), "2 MiB respects heap limit");
+    expect(!heap.can_fit_shared(3 * kM, 256), "3 MiB rejected by heap limit");
+    heap.set_limit(0);
+
+    heap.free(a0, g0);
+    heap.free(a1, g1);
+    heap.free(a2, g2);
+    heap.free(a3, g3);
+    expect(heap.stats().used == 0 && be.bad_frees == 0, "can_fit_shared test frees cleanly");
+}
+
+void test_can_prewarm_cdram() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    constexpr size_t kActiveFloor = 24 * kM;
+    constexpr size_t kInactiveFloor = 32 * kM;
+
+    // Typical PS Vita CDRAM geometry after GXM init + display ring: 90 MiB total = 5x16 MiB
+    // reserved + 10 MiB unallocatable kernel tail. With 74 MiB used, heap_free = 6 MiB and
+    // kernel_free = 10 MiB, so usable shared CDRAM is 6 MiB (NOT 6+10 = 16 MiB). Must reject
+    // even 0-byte and 1-MiB requests.
+    expect(!can_prewarm_cdram(0, 6 * kM, 10 * kM, true, 16 * kM, kBlock, kGranule),
+           "unusable 10 MiB kernel tail is never counted toward 16 MiB floor");
+    expect(!can_prewarm_cdram(1 * kM, 6 * kM, 10 * kM, true, kActiveFloor, kBlock, kGranule),
+           "6 MiB usable free rejects 1 MiB under 24 MiB active floor");
+
+    // 48 MiB reserved (44 MiB used, 4 MiB heap_free), 42 MiB kernel_free -> 4 + 32 = 36 MiB usable.
+    expect(can_prewarm_cdram(4 * kM, 4 * kM, 42 * kM, true, kActiveFloor, kBlock, kGranule),
+           "active 4 MiB fitting existing block admitted with 36 MiB usable");
+    expect(can_prewarm_cdram(6 * kM, 4 * kM, 42 * kM, false, kActiveFloor, kBlock, kGranule),
+           "active 6 MiB opening 4th 16 MiB block admitted (leaves 30 MiB >= 24 MiB)");
+    expect(can_prewarm_cdram(4 * kM, 4 * kM, 42 * kM, true, kInactiveFloor, kBlock, kGranule),
+           "inactive 4 MiB admitted right down to 32 MiB floor");
+    expect(!can_prewarm_cdram(5 * kM, 4 * kM, 42 * kM, false, kInactiveFloor, kBlock, kGranule),
+           "inactive 5 MiB rejected below 32 MiB floor (would leave 31 MiB)");
+
+    // Fragmented shared heap: 28 MiB total heap_free, but next_bytes=2 MiB doesn't fit any span,
+    // and kernel_free=10 MiB cannot open a new 16 MiB shared block -> must reject!
+    expect(!can_prewarm_cdram(2 * kM, 28 * kM, 10 * kM, false, kActiveFloor, kBlock, kGranule),
+           "fragmented heap requiring new 16 MiB block rejected when kernel_free < 16 MiB");
+    expect(can_prewarm_cdram(2 * kM, 28 * kM, 10 * kM, true, kActiveFloor, kBlock, kGranule),
+           "2 MiB fitting an existing span admitted when 28 - 2 >= 24 MiB");
+
+    // Dedicated allocation (>= 8 MiB) consumes kernel_free directly and may strand a kernel block.
+    // heap_free=12 MiB, kernel_free=24 MiB (usable=28 MiB): a 10 MiB dedicated alloc leaves
+    // kernel_free=14 MiB (0 shared blocks), dropping usable shared to 12 MiB < 24 MiB -> reject.
+    expect(!can_prewarm_cdram(10 * kM, 12 * kM, 24 * kM, false, kActiveFloor, kBlock, kGranule),
+           "10 MiB dedicated alloc that strands 14 MiB kernel tail below floor is rejected");
+    // With kernel_free=26 MiB, 10 MiB dedicated leaves 16 MiB kernel_free -> 12+16=28 >= 24 MiB.
+    expect(can_prewarm_cdram(10 * kM, 12 * kM, 26 * kM, false, kActiveFloor, kBlock, kGranule),
+           "10 MiB dedicated alloc keeping a full 16 MiB kernel block admitted");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +339,8 @@ int main() {
     test_prewarm_target_headroom();
     test_lpddr_prewarm_and_zero_midframe_blocks();
     test_dedicated_threshold_bypasses_prewarm();
+    test_can_fit_shared();
+    test_can_prewarm_cdram();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

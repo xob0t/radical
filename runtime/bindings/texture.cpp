@@ -452,6 +452,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,Unit
         return;
     }
     keep_cpu_rgba8(t);
+    t->revoke_prewarm_eviction();
     const size_t row = size_t(x1 - x0) * 4;
     for (int r = 0; r < y1 - y0; r++) {
         const size_t at = (size_t(dest_y + (y0 - y) + r) * size_t(t->width) + size_t(dest_x + (x0 - x))) * 4;
@@ -471,6 +472,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetWritableImageData_Injected(System.IntPt
         }
         return 0;
     }
+    t->revoke_prewarm_eviction();
     t->dirty = true;  // written through the pointer
     return reinterpret_cast<intptr_t>(t->pixels.data());
 }

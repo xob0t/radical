@@ -1582,9 +1582,10 @@ int run_game() {
     trophy::shutdown();
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
-    RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB; %zu vertex and %zu fragment program variants, %zu scenes, "
+    RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB (peak LPDDR tex spill %.1f MiB); %zu vertex and %zu fragment program variants, %zu scenes, "
          "%zu draws; %zu stencil state calls, %zu scenes keeping depth and stencil (%zu loading), %zu dropping it, "
-         "%zu draws testing what was dropped", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs,
+         "%zu draws testing what was dropped", mib(g.cdram.peak), mib(g.lpddr.peak), mib(g.lpddr_textures_peak),
+         g.vertex_programs,
          g.fragment_programs, g.scenes, g.draws, g.stencil_state_calls, g.kept_scenes, g.loaded_scenes,
          g.dropped_scenes, g.lost_tests);
     struct mallinfo mi = mallinfo();

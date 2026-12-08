@@ -36,6 +36,32 @@ inline size_t prewarm_target(size_t desired, size_t reserved, size_t kernel_free
     return reserved + std::min(need, headroom);
 }
 
+// Decides whether an optional prewarm allocation of `next_bytes` fits in CDRAM while preserving at
+// least `min_usable_free` bytes of *usable* shared CDRAM (`heap_free + (kernel_free / block_size) *
+// block_size`, excluding any < block_size kernel tail that cannot back a new shared block).
+// For shared allocations (< block_size / 2) that don't fit inside an existing shared block span,
+// also requires a full `block_size` of `kernel_free` so opening the new shared block cannot fail.
+// For dedicated allocations (>= block_size / 2), deducts `align_up(next_bytes, granule)` from
+// `kernel_free` and checks that the remaining usable shared CDRAM still meets `min_usable_free`.
+inline bool can_prewarm_cdram(size_t next_bytes, size_t heap_free, size_t kernel_free, bool fits_existing_shared,
+                              size_t min_usable_free, size_t block_size, size_t granule) {
+    if (block_size == 0 || granule == 0) return false;
+    const size_t usable_shared = heap_free + (kernel_free / block_size) * block_size;
+    if (usable_shared < min_usable_free) return false;
+    if (next_bytes == 0) return true;
+    const size_t aligned = align_up_size(std::max<size_t>(next_bytes, 16), 16);
+    if (aligned >= block_size / 2) {
+        const size_t need = align_up_size(aligned, granule);
+        if (kernel_free < need) return false;
+        const size_t rem_kernel = kernel_free - need;
+        const size_t rem_usable = heap_free + (rem_kernel / block_size) * block_size;
+        return rem_usable >= min_usable_free;
+    }
+    if (usable_shared - min_usable_free < aligned) return false;
+    if (!fits_existing_shared && kernel_free < block_size) return false;
+    return true;
+}
+
 struct BlockHandle {
     int32_t uid = -1;
     uint8_t* base = nullptr;
@@ -66,6 +92,23 @@ public:
     // mixed-size allocations don't strand small live allocations across multiple shared blocks.
     bool needs_own_block(size_t size) const {
         return align_up_size(std::max<size_t>(size, 16), 16) >= block_size_ / 2;
+    }
+
+    // Whether a shared suballocation (< block_size / 2) of `size` bytes aligned to `align` fits
+    // into an existing shared block without allocating a new kernel block.
+    bool can_fit_shared(size_t size, size_t align) const {
+        size = align_up_size(std::max<size_t>(size, 16), 16);
+        if (size >= block_size_ / 2) return false;
+        if (limit_ && uint64_t(stats_.used) + uint64_t(size) > uint64_t(limit_)) return false;
+        for (const Block* b : blocks_) {
+            if (b->own) continue;
+            for (const auto& [off, len] : b->free) {
+                const size_t start = align_up_size(off, align);
+                const size_t pad = start - off;
+                if (pad + size <= len) return true;
+            }
+        }
+        return false;
     }
 
     uint8_t* alloc(size_t size, size_t align, size_t& got) {
@@ -158,6 +201,34 @@ public:
             if (!new_block(block_size_, false, true)) break;
         }
         return stats_.reserved;
+    }
+
+    struct BlockInfo {
+        size_t size = 0;
+        size_t free_bytes = 0;
+        size_t largest_free = 0;
+        size_t free_spans = 0;
+        bool own = false;
+    };
+
+    std::vector<BlockInfo> block_infos() const {
+        std::vector<BlockInfo> out;
+        out.reserve(blocks_.size());
+        for (const Block* b : blocks_) {
+            BlockInfo info;
+            info.size = b->size;
+            info.own = b->own;
+            if (!b->own) {
+                info.free_spans = b->free.size();
+                for (const auto& [off, len] : b->free) {
+                    (void)off;
+                    info.free_bytes += len;
+                    if (len > info.largest_free) info.largest_free = len;
+                }
+            }
+            out.push_back(info);
+        }
+        return out;
     }
 
     const HeapStats& stats() const { return stats_; }

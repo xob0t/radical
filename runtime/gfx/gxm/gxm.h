@@ -25,6 +25,9 @@ struct HeapStats {
 struct MemoryStats {
     HeapStats cdram, lpddr;
     size_t textures = 0;        // bytes of texture and render-target memory
+    size_t lpddr_textures = 0;  // live non-depth texture/RT bytes spilled into LPDDR
+    size_t lpddr_textures_peak = 0;
+    size_t lpddr_depth = 0;     // live depth/stencil target bytes in LPDDR
     size_t buffers = 0;         // bytes of vertex and index buffers (dynamic, static, rings)
     size_t fixed = 0;           // display buffers, GXM rings, patcher, notification-free extras
     size_t vertex_programs = 0, fragment_programs = 0;  // patched variants made
@@ -37,6 +40,9 @@ struct MemoryStats {
     size_t lost_tests = 0;      // draws that tested depth or stencil such a scene dropped (0: nothing visible lost)
 };
 MemoryStats memory_stats();
+// Logs each GXM CDRAM and LPDDR kernel block's size, shared/own kind, used/free bytes, and largest
+// contiguous free span (for RADICAL_MEM_LOG diagnostics).
+void log_heap_layout(const char* when);
 // For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no
 // limit). Textures then reclaim (gfx::reclaim_memory) and go to LPDDR as when CDRAM is full.
 void limit_cdram_for_tests(size_t free_bytes);

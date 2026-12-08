@@ -84,6 +84,9 @@ struct TextureDesc {
     // Only in the device's fast texture memory (sceGxm: CDRAM): create_texture fails rather than
     // fall back to slower memory the CPU's heaps grow into (sceGxm: LPDDR). D3D11 ignores it.
     bool fast_memory_only = false;
+    // Never invoke memory-reclaim handlers if the fast heap cannot fit this allocation immediately
+    // (used by optional prewarm so it never evicts existing GPU resources or triggers GPU waits).
+    bool no_reclaim = false;
 };
 
 class Texture {
@@ -289,6 +292,16 @@ public:
     // padding and allocation granules included), and what an existing texture took.
     virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
     virtual size_t texture_memory(const Texture* t) { return t ? texture_memory_for(t->desc) : 0; }
+    // Whether `t` resides in the backend's fast texture memory (sceGxm: CDRAM; true elsewhere).
+    virtual bool texture_in_fast_memory(const Texture* t) const {
+        (void)t;
+        return true;
+    }
+    // Whether `t` has ever been sampled, rendered into, copied, or read back since creation.
+    virtual bool texture_ever_used(const Texture* t) const {
+        (void)t;
+        return false;
+    }
     // Pre-allocates shared texture memory blocks for `additional_bytes` of upcoming texture uploads
     // (plus working-set headroom) without violating backend free-memory reserves. Returns the
     // reserved shared bytes after prewarm (0 if the backend does not prewarm).
@@ -298,9 +311,11 @@ public:
     }
     // Whether the device has enough fast texture memory headroom to admit an optional prewarm
     // upload of `next_bytes` without spilling to slower memory or starving render targets (true
-    // by default on PC).
-    virtual bool can_prewarm_textures(size_t next_bytes = 0) const {
+    // by default on PC). `speculative_inactive` marks textures only reachable from currently
+    // inactive scene objects, which keep a larger reserve floor than active scene textures.
+    virtual bool can_prewarm_textures(size_t next_bytes = 0, bool speculative_inactive = false) const {
         (void)next_bytes;
+        (void)speculative_inactive;
         return true;
     }
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
@@ -446,8 +461,12 @@ extern bool g_grabs_disabled_for_test;
 // bytes that came back. It isn't called from inside itself. One handler; null removes it.
 using ReclaimHandler = std::function<size_t(size_t bytes)>;
 void set_reclaim_handler(ReclaimHandler handler);
-// Secondary reclaim handler invoked first under device-memory pressure (used by the renderer to
-// drop idle pooled temporary render targets before evicting texture-pack pages or spilling to LPDDR).
+// Secondary reclaim handlers invoked in priority order under device-memory pressure before the
+// texture-pack handler or spilling to slower memory (sceGxm: LPDDR):
+//   1. prewarm reclaim: drops never-drawn prewarmed textures (zero GPU wait, reloadable from disk);
+//   2. temp RT reclaim: drops idle pooled temporary render targets;
+//   3. main reclaim (`set_reclaim_handler`): evicts texture-pack pages.
+void set_prewarm_reclaim_handler(ReclaimHandler handler);
 void set_temp_rt_reclaim_handler(ReclaimHandler handler);
 // For backends: what the handlers gave back (0 without any, or from inside one).
 size_t reclaim_memory(size_t bytes);

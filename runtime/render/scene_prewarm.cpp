@@ -2,6 +2,7 @@
 #include "render/scene_prewarm.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -14,6 +15,9 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#ifdef __vita__
+#include "gfx/gxm/gxm.h"
+#endif
 #include "particles/particles.h"
 #include "render/formats.h"
 #include "render/objects.h"
@@ -29,6 +33,7 @@ namespace radical::render {
 namespace {
 
 int64_t (*g_c_heap_probe)() = nullptr;
+bool g_prewarm_reclaim_installed = false;
 
 bool prewarm_enabled() {
     if (const char* e = std::getenv("RADICAL_SCENE_PREWARM"); e && *e) {
@@ -92,10 +97,17 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     const double t0 = platform::now();
 
     std::unordered_set<const Object*> visited;
+    std::unordered_set<const Object*> visited_active;
     visited.reserve(roots.size() * 4 + 64);
-    std::vector<Object*> queue;
+    visited_active.reserve(roots.size() * 4 + 64);
+    struct QueueItem {
+        Object* obj = nullptr;
+        bool from_inactive = false;
+    };
+    std::vector<QueueItem> queue;
     queue.reserve(roots.size() * 2 + 64);
     std::vector<Texture2D*> textures;
+    std::unordered_set<Texture2D*> active_textures;
     std::vector<Object*> managed_refs;
 
     std::unordered_set<const Object*> root_set;
@@ -136,16 +148,24 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         return scope_scene_handle <= 0 || go->scene_handle == scope_scene_handle || root_set.count(go) != 0;
     };
 
+    bool current_from_inactive = false;
     auto enqueue = [&](Object* o) {
         if (!is_full_scope(o)) return;
-        if (visited.insert(o).second) queue.push_back(o);
+        if (!current_from_inactive) {
+            if (visited_active.insert(o).second) {
+                visited.insert(o);
+                queue.push_back({o, false});
+            }
+        } else {
+            if (visited.insert(o).second) queue.push_back({o, true});
+        }
     };
 
     // Enqueues an Animator/ParticleSystem/Tilemap component directly even when its owning scene
     // GameObject is currently inactive (e.g. a boss/enemy or pooled VFX child waiting for SetActive).
     auto enqueue_inactive_component = [&](Object* o) {
         if (!o || o->is_destroyed()) return;
-        if (visited.insert(o).second) queue.push_back(o);
+        if (visited.insert(o).second) queue.push_back({o, true});
     };
 
     auto enqueue_sheet = [&](const PropertySheet& sheet) {
@@ -171,9 +191,12 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         }
     }
 
+    std::unordered_set<Texture2D*> seen_tex_list;
     size_t head = 0;
     while (head < queue.size()) {
-        Object* o = queue[head++];
+        Object* o = queue[head].obj;
+        current_from_inactive = queue[head].from_inactive;
+        head++;
         if (!o || o->is_destroyed()) continue;
         stats.objects_visited++;
 
@@ -188,7 +211,9 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
 
         switch (o->class_id) {
             case ClassID::Texture2D: {
-                textures.push_back(static_cast<Texture2D*>(o));
+                auto* t = static_cast<Texture2D*>(o);
+                if (!current_from_inactive) active_textures.insert(t);
+                if (seen_tex_list.insert(t).second) textures.push_back(t);
                 break;
             }
             case ClassID::GameObject: {
@@ -258,14 +283,39 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                 enqueue(anim->controller);
                 break;
             }
-            case ClassID::AnimatorController:
+            case ClassID::AnimatorController: {
+                auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
+                for (AnimationClip* clip : ctrl->clips) enqueue(clip);
+                break;
+            }
             case ClassID::AnimatorOverrideController: {
                 auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
-                enqueue(ctrl->base_controller);
-                for (AnimationClip* clip : ctrl->clips) enqueue(clip);
-                for (const auto& [orig, ov] : ctrl->overrides) {
-                    enqueue(orig);
-                    enqueue(ov);
+                // Follow the effective clips only so overridden base clips that can never play are
+                // not prewarmed into fast texture memory.
+                std::vector<AnimationClip*> resolved = ctrl->all_clips();
+                if (!resolved.empty()) {
+                    for (AnimationClip* clip : resolved) enqueue(clip);
+                } else {
+                    // Fallback for synthetic controllers without ControllerData (e.g. unit tests).
+                    const RuntimeAnimatorController* base = ctrl->base_controller;
+                    for (int depth = 0; base && base->clips.empty() && base->base_controller && depth < 8; depth++)
+                        base = base->base_controller;
+                    if (base) {
+                        for (AnimationClip* clip : base->clips) {
+                            AnimationClip* eff = clip;
+                            for (const auto& [orig, ov] : ctrl->overrides) {
+                                if (orig == clip && ov) {
+                                    eff = ov;
+                                    break;
+                                }
+                            }
+                            enqueue(eff);
+                        }
+                    }
+                    for (const auto& [orig, ov] : ctrl->overrides) {
+                        if (ov) enqueue(ov);
+                        else if (!base) enqueue(orig);
+                    }
                 }
                 break;
             }
@@ -355,11 +405,13 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         Texture2D* tex = nullptr;
         size_t est_bytes = 0;
         bool is_substituted = false;
+        bool from_inactive = false;
     };
     std::vector<PendingTex> to_upload;
     to_upload.reserve(textures.size());
     constexpr size_t kMaxSharedEstimate = size_t(8) << 20;  // larger textures use dedicated blocks on GXM
-    size_t shared_bytes = 0;
+    size_t active_shared_bytes = 0;
+    size_t total_shared_bytes = 0;
     for (Texture2D* tex : textures) {
         if (!tex || tex->is_destroyed()) continue;
         if (tex->pack_source >= 0) {
@@ -372,19 +424,29 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         }
         bool is_subst = false;
         const size_t est = estimate_texture_gpu_bytes(tex, dev, &is_subst);
+        const bool from_inactive = (active_textures.count(tex) == 0);
         stats.estimated_gpu_bytes += est;
-        if (est < kMaxSharedEstimate) shared_bytes += est;
-        to_upload.push_back({tex, est, is_subst});
+        if (est < kMaxSharedEstimate) {
+            total_shared_bytes += est;
+            if (!from_inactive) active_shared_bytes += est;
+        }
+        to_upload.push_back({tex, est, is_subst, from_inactive});
     }
 
     if (!to_upload.empty()) {
-        stats.working_set_reserved = dev->prewarm_texture_working_set(shared_bytes);
+        ensure_prewarm_reclaim_installed();
+        // Prewarm active-scope textures before inactive-only speculative textures so active scene
+        // assets always get priority within the fast-memory budget.
+        std::stable_partition(to_upload.begin(), to_upload.end(),
+                              [](const PendingTex& p) { return !p.from_inactive; });
+        const size_t working_set_req = active_shared_bytes > 0 ? active_shared_bytes : total_shared_bytes;
+        stats.working_set_reserved = dev->prewarm_texture_working_set(working_set_req);
         constexpr size_t kMinFreeCHeap = size_t(24) << 20;  // C-heap reserve on fixed-heap targets (Vita)
         for (const PendingTex& item : to_upload) {
             Texture2D* tex = item.tex;
             if (tex->is_destroyed() || tex->pack_source >= 0) continue;
-            if (!dev->can_prewarm_textures(0)) break;
-            if (!dev->can_prewarm_textures(item.est_bytes)) continue;
+            if (!dev->can_prewarm_textures(0, item.from_inactive)) break;
+            if (!dev->can_prewarm_textures(item.est_bytes, item.from_inactive)) continue;
             const int64_t free_heap = g_c_heap_probe ? g_c_heap_probe() : platform::c_heap_free_bytes();
             if (free_heap >= 0) {
                 if (size_t(free_heap) <= kMinFreeCHeap) break;
@@ -398,7 +460,15 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                 if (size_t(free_heap) - kMinFreeCHeap < decode_cost) continue;
             }
             const bool had_tex = (tex->tex != nullptr) && !tex->dirty;
-            if (tex->gpu() && !had_tex) stats.textures_uploaded++;
+            const auto prev_origin = tex->upload_origin;
+            if (!had_tex) tex->upload_origin = Texture2D::UploadOrigin::ScenePrewarm;
+            if (tex->prewarm_gpu() && !had_tex) {
+                stats.textures_uploaded++;
+                tex->prewarm_scene_handle = scope_scene_handle;
+                tex->prewarm_from_inactive = item.from_inactive;
+            } else if (!had_tex) {
+                tex->upload_origin = prev_origin;
+            }
         }
     }
 
@@ -411,6 +481,13 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
              stats.textures_already_ready, stats.textures_skipped_pack,
              double(stats.estimated_gpu_bytes) / (1024.0 * 1024.0),
              double(stats.working_set_reserved) / (1024.0 * 1024.0), stats.elapsed_ms);
+#ifdef __vita__
+        if (const char* ml = std::getenv("RADICAL_MEM_LOG"); ml && *ml && std::strcmp(ml, "0") != 0) {
+            char tag[64];
+            std::snprintf(tag, sizeof tag, "after prewarm handle=%d", scope_scene_handle);
+            gfx::gxm::log_heap_layout(tag);
+        }
+#endif
     }
     return stats;
 }
@@ -441,6 +518,76 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
         }
     }
     return prewarm_objects_textures(roots, scene_handle);
+}
+
+size_t reclaim_unused_prewarmed_textures(size_t bytes_needed) {
+    gfx::Device* dev = device();
+    if (!dev) return 0;
+    struct Candidate {
+        Texture2D* tex = nullptr;
+        size_t bytes = 0;
+        bool from_inactive = false;
+        int32_t scene_handle = 0;
+    };
+    std::vector<Candidate> candidates;
+    {
+        ObjectSnapshot texs = objects_of_class_raw(ClassID::Texture2D);
+        candidates.reserve(64);
+        for (Object* o : texs) {
+            auto* t = static_cast<Texture2D*>(o);
+            if (!t || t->is_destroyed() || !t->tex || t->pack_source >= 0) continue;
+            if (t->upload_origin != Texture2D::UploadOrigin::ScenePrewarm &&
+                t->upload_origin != Texture2D::UploadOrigin::TilemapPrewarm)
+                continue;
+            if (!dev->texture_in_fast_memory(t->tex.get())) continue;
+            if (dev->texture_ever_used(t->tex.get()) || dev->texture_fence(t->tex.get()) != 0 ||
+                dev->texture_bound(t->tex.get()) || texture_pending_draw(t->tex.get()))
+                continue;
+            // Only evict textures that can cleanly reload on a future draw (either from their CPU
+            // pixel copy or from their serialized/substituted asset source).
+            if (t->pixels.empty() && !t->source) continue;
+            const size_t b = dev->texture_memory(t->tex.get());
+            candidates.push_back({t, b, t->prewarm_from_inactive, t->prewarm_scene_handle});
+        }
+    }
+    if (candidates.empty()) return 0;
+    // Evict inactive-only speculative textures first, largest first (frees contiguous multi-MiB
+    // spans quickly), then older scene handles first.
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.from_inactive != b.from_inactive) return a.from_inactive > b.from_inactive;
+        if (a.bytes != b.bytes) return a.bytes > b.bytes;
+        return a.scene_handle < b.scene_handle;
+    });
+    size_t freed = 0;
+    size_t evicted = 0;
+    for (const Candidate& c : candidates) {
+        Texture2D* t = c.tex;
+        t->tex.reset();
+        t->dirty = true;
+        t->upload_origin = Texture2D::UploadOrigin::Game;
+        t->prewarm_from_inactive = false;
+        t->prewarm_scene_handle = 0;
+        if (t->pixels.empty() && t->source) {
+            t->source_loaded = false;
+            t->stored_width = t->stored_height = t->stored_mips = 0;
+            t->pixels_level = 0;
+            t->pixels_have_mips = false;
+        }
+        freed += c.bytes;
+        evicted++;
+        if (bytes_needed > 0 && freed >= bytes_needed) break;
+    }
+    if (evicted > 0) {
+        RLOG("texture", "reclaimed %zu unused prewarmed texture(s) (%.2f MiB; requested %.2f MiB)", evicted,
+             double(freed) / (1024.0 * 1024.0), double(bytes_needed) / (1024.0 * 1024.0));
+    }
+    return freed;
+}
+
+void ensure_prewarm_reclaim_installed() {
+    if (g_prewarm_reclaim_installed) return;
+    g_prewarm_reclaim_installed = true;
+    gfx::set_prewarm_reclaim_handler([](size_t bytes) { return reclaim_unused_prewarmed_textures(bytes); });
 }
 
 void set_prewarm_c_heap_probe_for_test(int64_t (*probe)()) { g_c_heap_probe = probe; }

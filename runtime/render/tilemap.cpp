@@ -16,8 +16,10 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "player/player.h"
+#include "render/formats.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -2101,15 +2103,56 @@ TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r) {
 void set_tilemap_anim_cache_for_test(int state) { g_tilemap_anim_cache_override = state; }
 void set_tilemap_anim_cache_budget_for_test(size_t max_bytes) { g_tilemap_anim_cache_budget_override = max_bytes; }
 
+TilemapMemoryStats tilemap_memory_stats() {
+    TilemapMemoryStats ms;
+    for (Object* o : objects_of_class_raw(ClassID::TilemapRenderer)) {
+        auto* r = static_cast<TilemapRenderer*>(o);
+        if (!r || r->is_destroyed() || !r->cache) continue;
+        ms.renderers++;
+        if (r->cache->prewarmed) ms.prewarmed_renderers++;
+        for (const Cache::Chunk& ch : r->cache->chunks) {
+            if (ch.built) ms.built_chunks++;
+            if (ch.static_vb || ch.static_ib || ch.anim_vb || ch.anim_ib || ch.snapshot_gpu_bytes > 0) ms.gpu_chunks++;
+            if (ch.static_vb) ms.static_gpu_bytes += ch.static_vb->size;
+            if (ch.static_ib) ms.static_gpu_bytes += ch.static_ib->size;
+            if (ch.anim_vb) ms.anim_gpu_bytes += ch.anim_vb->size;
+            if (ch.anim_ib) ms.anim_gpu_bytes += ch.anim_ib->size;
+            ms.anim_gpu_bytes += ch.snapshot_gpu_bytes;
+            ms.cpu_staging_bytes += ch.static_vb_bytes.size() + ch.static_idx.size() * sizeof(uint16_t) +
+                                    ch.anim_vb_bytes.size() + ch.anim_idx.size() * sizeof(uint16_t);
+        }
+    }
+    return ms;
+}
+
 namespace {
 
 void prewarm_sprite_textures(const Sprite* sp, std::unordered_set<Texture2D*>& seen, size_t& uploaded) {
     if (!sp || sp->is_destroyed()) return;
+    gfx::Device* dev = device();
+    if (!dev) return;
+    ensure_prewarm_reclaim_installed();
     auto warm_tex = [&](Texture2D* tex) {
         if (!tex || tex->is_destroyed() || tex->pack_source >= 0) return;
         if (!seen.insert(tex).second) return;
         if (tex->dirty || (tex->source && !tex->source_loaded)) {
-            if (tex->gpu()) uploaded++;
+            int w = 0, h = 0;
+            tex->sampled_size(w, h);
+            gfx::TextureDesc est_desc;
+            est_desc.width = std::max(1, w);
+            est_desc.height = std::max(1, h);
+            est_desc.format = tex->stored_width > 0 ? tex->pixel_format : fmt::to_device(tex->graphics_format);
+            if (est_desc.format == gfx::Format::Unknown) est_desc.format = gfx::Format::RGBA8;
+            const size_t est_bytes = (w > 0 && h > 0) ? dev->texture_memory_for(est_desc) : 0;
+            if (!dev->can_prewarm_textures(est_bytes, false)) return;
+            const bool had_tex = (tex->tex != nullptr) && !tex->dirty;
+            const auto prev_origin = tex->upload_origin;
+            if (!had_tex) tex->upload_origin = Texture2D::UploadOrigin::TilemapPrewarm;
+            if (tex->prewarm_gpu() && !had_tex) {
+                uploaded++;
+            } else if (!had_tex) {
+                tex->upload_origin = prev_origin;
+            }
         }
     };
     warm_tex(sp->texture);

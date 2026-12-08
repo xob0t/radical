@@ -637,6 +637,14 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
     return h;
 }
 
+bool periodic_full_memory_log() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_MEM_LOG");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 void log_memory(const char* when) {
     // A figure that can't be read is logged as "unavailable", never as 0 MiB.
     auto figure = [](bool ok, double bytes) {
@@ -769,6 +777,139 @@ void log_memory(const char* when) {
         cls_line += entry;
     }
     RLOG("mem", "%s classes: %s", when, cls_line.c_str());
+
+    // GPU memory attribution (CDRAM vs LPDDR, prewarmed drawn vs never-drawn, RTs, tilemap chunks).
+    if (gfx::Device* dev = gfx::existing_device()) {
+        struct TexBucket {
+            size_t count = 0;
+            size_t fast_bytes = 0;
+            size_t slow_bytes = 0;
+        };
+        TexBucket prewarm_drawn, prewarm_unused, prewarm_unused_inactive;
+        TexBucket tilemap_drawn, tilemap_unused;
+        TexBucket game_drawn, game_unused;
+        struct TexRow {
+            const render::Texture2D* t = nullptr;
+            size_t bytes = 0;
+            bool fast = true;
+            bool used = false;
+        };
+        std::vector<TexRow> unused_prewarm_rows, drawn_prewarm_rows, game_rows;
+        size_t temp_rt_cnt = 0, temp_rt_idle_cnt = 0, temp_rt_fast = 0, temp_rt_slow = 0, temp_rt_depth = 0;
+        size_t scene_rt_cnt = 0, scene_rt_fast = 0, scene_rt_slow = 0, scene_rt_depth = 0;
+        std::vector<const render::RenderTexture*> live_rts;
+
+        for (Object* o : live_objs) {
+            if (o->class_id == ClassID::Texture2D) {
+                auto* t = static_cast<render::Texture2D*>(o);
+                if (!t->tex) continue;
+                const size_t b = dev->texture_memory(t->tex.get());
+                const bool fast = dev->texture_in_fast_memory(t->tex.get());
+                const bool used = dev->texture_ever_used(t->tex.get());
+                auto add = [&](TexBucket& bk) {
+                    bk.count++;
+                    if (fast) bk.fast_bytes += b;
+                    else bk.slow_bytes += b;
+                };
+                if (t->upload_origin == render::Texture2D::UploadOrigin::ScenePrewarm) {
+                    if (used) {
+                        add(prewarm_drawn);
+                        drawn_prewarm_rows.push_back({t, b, fast, used});
+                    } else {
+                        add(prewarm_unused);
+                        if (t->prewarm_from_inactive) add(prewarm_unused_inactive);
+                        unused_prewarm_rows.push_back({t, b, fast, used});
+                    }
+                } else if (t->upload_origin == render::Texture2D::UploadOrigin::TilemapPrewarm) {
+                    add(used ? tilemap_drawn : tilemap_unused);
+                } else {
+                    add(used ? game_drawn : game_unused);
+                    game_rows.push_back({t, b, fast, used});
+                }
+            } else if (o->class_id == ClassID::RenderTexture) {
+                auto* rt = static_cast<render::RenderTexture*>(o);
+                if (!rt->created()) continue;
+                live_rts.push_back(rt);
+                const size_t cb = rt->color ? dev->texture_memory(rt->color.get()) : 0;
+                const bool cfast = !rt->color || dev->texture_in_fast_memory(rt->color.get());
+                const size_t db = rt->depth ? dev->texture_memory(rt->depth.get()) : 0;
+                if (rt->temporary) {
+                    temp_rt_cnt++;
+                    if (!rt->temporary_in_use) temp_rt_idle_cnt++;
+                    if (cfast) temp_rt_fast += cb;
+                    else temp_rt_slow += cb;
+                    temp_rt_depth += db;
+                } else {
+                    scene_rt_cnt++;
+                    if (cfast) scene_rt_fast += cb;
+                    else scene_rt_slow += cb;
+                    scene_rt_depth += db;
+                }
+            }
+        }
+        const render::TilemapMemoryStats tms = render::tilemap_memory_stats();
+        RLOG("mem",
+             "%s gpu-attr: prewarm_drawn %zu (%.2f fast + %.2f slow MiB), "
+             "prewarm_NEVER_drawn %zu (%.2f fast + %.2f slow MiB; inactive-only %zu = %.2f+%.2f MiB), "
+             "tilemap_tex drawn %zu (%.2f+%.2f) / unused %zu (%.2f+%.2f MiB), "
+             "game_tex drawn %zu (%.2f+%.2f) / unused %zu (%.2f+%.2f MiB); "
+             "temp_RT %zu (%zu idle, color %.2f+%.2f, depth %.2f MiB), "
+             "scene_RT %zu (color %.2f+%.2f, depth %.2f MiB); "
+             "tilemap_chunks %zu/%zu gpu (%zu/%zu prewarmed rnd, static %.2f + anim %.2f MiB gpu, %.2f MiB cpu)",
+             when, prewarm_drawn.count, mib(double(prewarm_drawn.fast_bytes)), mib(double(prewarm_drawn.slow_bytes)),
+             prewarm_unused.count, mib(double(prewarm_unused.fast_bytes)), mib(double(prewarm_unused.slow_bytes)),
+             prewarm_unused_inactive.count, mib(double(prewarm_unused_inactive.fast_bytes)),
+             mib(double(prewarm_unused_inactive.slow_bytes)), tilemap_drawn.count,
+             mib(double(tilemap_drawn.fast_bytes)), mib(double(tilemap_drawn.slow_bytes)), tilemap_unused.count,
+             mib(double(tilemap_unused.fast_bytes)), mib(double(tilemap_unused.slow_bytes)), game_drawn.count,
+             mib(double(game_drawn.fast_bytes)), mib(double(game_drawn.slow_bytes)), game_unused.count,
+             mib(double(game_unused.fast_bytes)), mib(double(game_unused.slow_bytes)), temp_rt_cnt, temp_rt_idle_cnt,
+             mib(double(temp_rt_fast)), mib(double(temp_rt_slow)), mib(double(temp_rt_depth)), scene_rt_cnt,
+             mib(double(scene_rt_fast)), mib(double(scene_rt_slow)), mib(double(scene_rt_depth)), tms.gpu_chunks,
+             tms.built_chunks, tms.prewarmed_renderers, tms.renderers, mib(double(tms.static_gpu_bytes)),
+             mib(double(tms.anim_gpu_bytes)), mib(double(tms.cpu_staging_bytes)));
+
+        auto dump_top = [&](const char* label, std::vector<TexRow>& rows, size_t max_n) {
+            if (rows.empty()) return;
+            std::sort(rows.begin(), rows.end(), [](const TexRow& a, const TexRow& b) { return a.bytes > b.bytes; });
+            std::string s;
+            const size_t n = std::min(max_n, rows.size());
+            for (size_t i = 0; i < n; i++) {
+                const auto& r = rows[i];
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "%s%s(%dx%d f%d %.0fK %s h%d%s)", i ? ", " : "",
+                              r.t->name.c_str(), r.t->tex->desc.width, r.t->tex->desc.height, int(r.t->tex->desc.format),
+                              double(r.bytes) / 1024.0, r.fast ? "CD" : "LP", r.t->prewarm_scene_handle,
+                              r.t->prewarm_from_inactive ? " inact" : "");
+                s += buf;
+            }
+            RLOG("mem", "%s %s (top %zu/%zu): %s", when, label, n, rows.size(), s.c_str());
+        };
+        if (periodic_full_memory_log()) {
+            dump_top("prewarm-NEVER-drawn", unused_prewarm_rows, 25);
+            dump_top("prewarm-drawn", drawn_prewarm_rows, 15);
+            dump_top("game-loaded-tex", game_rows, 15);
+            if (!live_rts.empty()) {
+                std::string rts;
+                for (size_t i = 0; i < live_rts.size(); i++) {
+                    const auto* rt = live_rts[i];
+                    const size_t cb = rt->color ? dev->texture_memory(rt->color.get()) : 0;
+                    const size_t db = rt->depth ? dev->texture_memory(rt->depth.get()) : 0;
+                    const bool cfast = !rt->color || dev->texture_in_fast_memory(rt->color.get());
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "%s%s(%dx%d %s%s c=%.0fK/%s d=%.0fK)", i ? ", " : "",
+                                  rt->name.c_str(), rt->width, rt->height, rt->temporary ? "tmp" : "scn",
+                                  rt->temporary ? (rt->temporary_in_use ? ":use" : ":idle") : "",
+                                  double(cb) / 1024.0, cfast ? "CD" : "LP", double(db) / 1024.0);
+                    rts += buf;
+                }
+                RLOG("mem", "%s live-RTs (%zu): %s", when, live_rts.size(), rts.c_str());
+            }
+#ifdef __vita__
+            gfx::gxm::log_heap_layout(when);
+#endif
+        }
+    }
 }
 
 // O(1) periodic memory line during gameplay: avoids walking 150k+ live Objects, Mesh::native_bytes(),
@@ -793,14 +934,6 @@ void log_memory_light(const char* when) {
          mib(double(gv.capacity + gi.capacity)), (long long)gfx::counters().buffers_live[0],
          (long long)gfx::counters().buffers_live[1],
          mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
-}
-
-bool periodic_full_memory_log() {
-    static const bool on = [] {
-        const char* v = std::getenv("RADICAL_MEM_LOG");
-        return v && *v && std::strcmp(v, "0") != 0;
-    }();
-    return on;
 }
 
 void log_draws(int first, int last) {
