@@ -2256,73 +2256,54 @@ void normalize_quat(float* q) {
 }
 
 struct CullingCache {
-    struct CamRect {
-        uint32_t culling_mask = 0;
-        bool ortho = false;
-        float cx = 0, cy = 0, hw = 0, hh = 0;
-    };
     bool valid = false;
     uint64_t cam_gen = ~uint64_t(0);
-    std::vector<CamRect> cams;
-
-    void fill(const std::vector<Camera*>& raw_cams) {
-        cams.clear();
-        cams.reserve(raw_cams.size());
-        const float sw = float(player::state.screen_width);
-        const float sh = float(player::state.screen_height);
-        for (Camera* cam : raw_cams) {
-            if (!cam || cam->destroyed || cam->destroying || !cam->enabled || !cam->game_object ||
-                !player::active_in_hierarchy(cam->game_object))
-                continue;
-            CamRect cr;
-            cr.culling_mask = cam->culling_mask;
-            Transform* ct = cam->game_object->transform();
-            if (!cam->orthographic || !ct) {
-                cr.ortho = false;
-            } else {
-                cr.ortho = true;
-                const Vector3 cp = ct->position();
-                const float aspect = (sh > 0.0f && cam->rect.height > 0.0f) ? (sw * cam->rect.width) / (sh * cam->rect.height)
-                                                                            : 1.0f;
-                cr.cx = cp.x;
-                cr.cy = cp.y;
-                cr.hh = cam->orthographic_size;
-                cr.hw = cr.hh * aspect;
-            }
-            cams.push_back(cr);
-        }
-    }
+    uint64_t flush_epoch = 0;
+    std::vector<Camera*> cams;
 };
 
-bool renderer_visible(Object* o, const std::vector<CullingCache::CamRect>& cams) {
+bool renderer_visible(Object* o, const std::vector<Camera*>& cams) {
     auto* r = static_cast<render::Renderer*>(o);
     if (!r->enabled || !r->game_object || !player::active_in_hierarchy(r->game_object)) return false;
     Vector3 c, e;
     r->compute_world_bounds(c, e);
     const uint32_t layer_bit = 1u << (r->game_object->layer & 31);
-    for (const CullingCache::CamRect& cam : cams) {
-        if (!(cam.culling_mask & layer_bit)) continue;
-        if (!cam.ortho) return true;
-        if (std::fabs(c.x - cam.cx) <= cam.hw + e.x && std::fabs(c.y - cam.cy) <= cam.hh + e.y) return true;
+    const float sw = float(player::state.screen_width);
+    const float sh = float(player::state.screen_height);
+    for (Camera* cam : cams) {
+        if (!cam || cam->destroyed || cam->destroying || !cam->enabled || !cam->game_object ||
+            !player::active_in_hierarchy(cam->game_object))
+            continue;
+        if (!(cam->culling_mask & layer_bit)) continue;
+        if (!cam->orthographic) return true;
+        Transform* ct = cam->game_object->transform();
+        if (!ct) return true;
+        const Vector3 cp = ct->position();
+        const float aspect =
+            (sh > 0.0f && cam->rect.height > 0.0f) ? (sw * cam->rect.width) / (sh * cam->rect.height) : 1.0f;
+        const float hh = cam->orthographic_size;
+        const float hw = hh * aspect;
+        if (std::fabs(c.x - cp.x) <= hw + e.x && std::fabs(c.y - cp.y) <= hh + e.y) return true;
     }
     return false;
 }
 
 bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_epoch) {
     if (rt.renderers.empty()) return false;
-    CullingCache local_cache;
-    const std::vector<CullingCache::CamRect>* cams = nullptr;
+    std::vector<Camera*> local_cams;
+    const std::vector<Camera*>* cams = nullptr;
     if (cache) {
         const uint64_t gen = class_generation(ClassID::Camera);
-        if (!cache->valid || cache->cam_gen != gen) {
-            cache->fill(player::cameras());
+        if (!cache->valid || cache->cam_gen != gen || (flush_epoch != 0 && cache->flush_epoch != flush_epoch)) {
+            cache->cams = player::cameras();
             cache->cam_gen = gen;
+            cache->flush_epoch = flush_epoch;
             cache->valid = true;
         }
         cams = &cache->cams;
     } else {
-        local_cache.fill(player::cameras());
-        cams = &local_cache.cams;
+        local_cams = player::cameras();
+        cams = &local_cams;
     }
     if (cams->empty()) return false;
     if (flush_epoch != 0 && rt.renderer_ptrs_epoch != flush_epoch) {
@@ -2378,10 +2359,13 @@ bool scene_is_ours(const Slot& s, const SlotBlend& sb, const float* cur, int32_t
 }
 
 // The value under this Animator's upper layers is known (the base layer's result, or the default it writes).
-void set_hold(SlotBlend& sb, const float* v, int32_t obj) {
+// Any update to `hold` invalidates `wrote_is_def` so culled (write == false) evaluations cannot leave `wrote_is_def`
+// claiming `hold == def` when `hold` changed.
+void set_hold(Slot& s, SlotBlend& sb, const float* v, int32_t obj) {
     std::memcpy(sb.hold, v, sizeof sb.hold);
     sb.hold_obj = obj;
     sb.hold_valid = true;
+    s.wrote_is_def = false;
 }
 
 // What a property is when no state drives it: its default for the part `wd` (0..1) of the weight whose states write
@@ -2393,7 +2377,7 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
     if (wd >= 1.0f) {
         std::memcpy(v, s.def, sizeof s.def);
         *obj = s.def_obj;
-        set_hold(sb, s.def, s.def_obj);
+        set_hold(s, sb, s.def, s.def_obj);
         return;
     }
     if (Object* o = pre_target ? pre_target : (flush_epoch ? slot_target_fast(s, flush_epoch) : slot_target(s))) {
@@ -2404,6 +2388,7 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
             std::memcpy(sb.hold, cur, sizeof sb.hold);
             sb.hold_obj = cur_obj;
             sb.hold_valid = true;
+            s.wrote_is_def = false;
         }
         std::memcpy(v, sb.hold, sizeof sb.hold);
         *obj = sb.hold_obj;
@@ -2553,9 +2538,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         // a second pass over `touched`.
         if (nlayers == 1 && motions.list.size() == 1 && composes) {
             const Contribution& c = motions.list[0];
-            if (a->fire_events) collect_events(a, c, events);
             if (!c.events_only && c.weight == 1.0f && motions.state_weight[0] == 1.0f &&
                 motions.state_weight[1] == 0.0f) {
+                if (a->fire_events) collect_events(a, c, events);
                 const std::vector<int32_t>* compiled_map = nullptr;
                 const std::vector<int32_t>* direct_slots = nullptr;
                 lookup_clip_slots(c, compiled_map, direct_slots);
@@ -2596,7 +2581,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         }
                         std::memcpy(sb.out, v, sizeof sb.out);
                         sb.out_obj = obj;
-                        set_hold(sb, v, obj);
+                        set_hold(s, sb, v, obj);
                         s.out_stamp = out_stamp;
                     }
                 }
@@ -2714,7 +2699,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
             }
-            if (l == 0) set_hold(sb, lv, lobj);
+            if (l == 0) set_hold(s, sb, lv, lobj);
             float res[4];
             int32_t res_obj = lobj;
             if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
@@ -2796,7 +2781,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 obj = s.def_obj;
                 if (!s.wrote_is_def) {
                     SlotBlend& sb = blend_data[si];
-                    set_hold(sb, s.def, s.def_obj);
+                    set_hold(s, sb, s.def, s.def_obj);
                     std::memcpy(sb.wrote, s.def, sizeof sb.wrote);
                     sb.wrote_obj = s.def_obj;
                     sb.has_wrote = true;
