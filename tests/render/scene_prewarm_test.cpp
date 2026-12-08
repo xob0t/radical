@@ -42,6 +42,7 @@ public:
     size_t prewarm_bytes = 0;
     bool prewarm_before_first_texture = true;
     bool allow_prewarm = true;
+    size_t max_single_prewarm_bytes = SIZE_MAX;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
         if (prewarm_calls == 0) prewarm_before_first_texture = false;
@@ -93,8 +94,13 @@ public:
         prewarm_bytes += additional_bytes;
         return additional_bytes;
     }
-    bool can_prewarm_textures() const override { return allow_prewarm; }
+    bool can_prewarm_textures(size_t next_bytes = 0) const override {
+        return allow_prewarm && next_bytes <= max_single_prewarm_bytes;
+    }
 };
+
+int64_t g_fake_c_heap_free = -1;
+int64_t fake_c_heap_probe() { return g_fake_c_heap_free; }
 
 Texture2D* make_tex(int w, int h, const char* name) {
     auto* t = new Texture2D();
@@ -294,6 +300,68 @@ int main() {
     const ScenePrewarmStats s3_low = prewarm_scene_textures(3);
     expect(s3_low.textures_uploaded == 0 && tex_s3->tex == nullptr, "low memory headroom stops prewarm cleanly");
     dev.allow_prewarm = true;
+
+    // 5. Per-allocation CDRAM floor: skip oversized texture while still admitting smaller texture that fits.
+    GameObject* go_s4_big = make_go(4, "CdramBig");
+    auto* sr_s4_big = new SpriteRenderer();
+    go_s4_big->add_component(sr_s4_big, false);
+    Texture2D* tex_s4_big = make_tex(256, 256, "cdram_big");  // 256 KiB
+    sr_s4_big->sprite = make_sprite(tex_s4_big);
+    GameObject* go_s4_small = make_go(4, "CdramSmall");
+    auto* sr_s4_small = new SpriteRenderer();
+    go_s4_small->add_component(sr_s4_small, false);
+    Texture2D* tex_s4_small = make_tex(16, 16, "cdram_small");  // 1 KiB
+    sr_s4_small->sprite = make_sprite(tex_s4_small);
+    dev.max_single_prewarm_bytes = 64 * 1024;
+    const ScenePrewarmStats s4 = prewarm_scene_textures(4);
+    expect(s4.textures_uploaded == 1 && tex_s4_big->tex == nullptr && tex_s4_small->tex != nullptr,
+           "per-allocation CDRAM floor skips oversized texture without blocking smaller ones");
+    dev.max_single_prewarm_bytes = SIZE_MAX;
+
+    // 6. C-heap reserve check: skip decode exceeding free_heap - 24 MiB, stop completely at <= 24 MiB.
+    set_prewarm_c_heap_probe_for_test(&fake_c_heap_probe);
+    GameObject* go_s5_big = make_go(5, "CHeapBig");
+    auto* sr_s5_big = new SpriteRenderer();
+    go_s5_big->add_component(sr_s5_big, false);
+    Texture2D* tex_s5_big = make_tex(512, 512, "cheap_big");  // 1 MiB RGBA -> 2 MiB conservative decode cost
+    sr_s5_big->sprite = make_sprite(tex_s5_big);
+    GameObject* go_s5_small = make_go(5, "CHeapSmall");
+    auto* sr_s5_small = new SpriteRenderer();
+    go_s5_small->add_component(sr_s5_small, false);
+    Texture2D* tex_s5_small = make_tex(16, 16, "cheap_small");  // 1 KiB RGBA -> 2 KiB conservative decode cost
+    sr_s5_small->sprite = make_sprite(tex_s5_small);
+    g_fake_c_heap_free = int64_t(24 * 1024 * 1024) + 64 * 1024;  // 64 KiB above 24 MiB reserve
+    const ScenePrewarmStats s5 = prewarm_scene_textures(5);
+    expect(s5.textures_uploaded == 1 && tex_s5_big->tex == nullptr && tex_s5_small->tex != nullptr,
+           "C-heap check skips large decode while admitting small texture within reserve");
+    g_fake_c_heap_free = int64_t(20 * 1024 * 1024);  // below 24 MiB reserve
+    const ScenePrewarmStats s5_low = prewarm_scene_textures(5);
+    expect(s5_low.textures_uploaded == 0 && tex_s5_big->tex == nullptr,
+           "C-heap below 24 MiB reserve stops optional prewarm uploads");
+    set_prewarm_c_heap_probe_for_test(nullptr);
+
+    // 7. Clip PPtr safety: unresolved clip PPtrs never mutate ClipData::pptr_resolved, and non-Sprite/Texture2D
+    //    resolved entries (e.g. MonoBehaviour) are not enqueued.
+    GameObject* go_s6 = make_go(6, "ClipSafety");
+    auto* anim_s6 = new Animator();
+    go_s6->add_component(anim_s6, false);
+    auto* ctrl_s6 = new RuntimeAnimatorController(ClassID::AnimatorController);
+    auto* clip_s6 = new AnimationClip();
+    auto clip_s6_data = std::make_shared<anim::ClipData>();
+    auto* mb_s6 = new MonoBehaviour();
+    clip_s6_data->pptrs.push_back({0, 100});
+    clip_s6_data->pptr_ids.push_back(0);
+    clip_s6_data->pptr_resolved.push_back(0);
+    clip_s6_data->pptrs.push_back({0, 101});
+    clip_s6_data->pptr_ids.push_back(mb_s6->instance_id);
+    clip_s6_data->pptr_resolved.push_back(1);
+    clip_s6->data = clip_s6_data;
+    ctrl_s6->clips.push_back(clip_s6);
+    anim_s6->controller = ctrl_s6;
+    const ScenePrewarmStats s6 = prewarm_scene_textures(6);
+    expect(clip_s6_data->pptr_resolved[0] == 0 && clip_s6_data->pptr_ids[0] == 0,
+           "prewarm never mutates ClipData::pptr_resolved cache");
+    expect(s6.textures_uploaded == 0, "non-Sprite/Texture2D clip PPtr (MonoBehaviour) is not enqueued");
 
     set_device_for_test(nullptr);
     if (g_failures) {

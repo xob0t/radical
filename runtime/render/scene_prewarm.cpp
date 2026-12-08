@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_set>
 
 #include "animation/data.h"
+#include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "core/log.h"
 #include "core/object.h"
@@ -24,6 +26,8 @@
 namespace radical::render {
 
 namespace {
+
+int64_t (*g_c_heap_probe)() = nullptr;
 
 bool prewarm_enabled() {
     if (const char* e = std::getenv("RADICAL_SCENE_PREWARM"); e && *e) {
@@ -259,10 +263,38 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             }
             case ClassID::AnimationClip: {
                 auto* clip = static_cast<AnimationClip*>(o);
-                if (clip->data && !clip->data->pptrs.empty()) {
-                    const size_t n = clip->data->pptrs.size();
-                    for (size_t i = 0; i < n; i++) {
-                        if (Object* resolved = clip->data->resolve_pptr(int32_t(i))) enqueue(resolved);
+                if (!clip->data || clip->data->pptrs.empty()) break;
+                const anim::ClipData& d = *clip->data;
+                const size_t n = d.pptrs.size();
+                for (size_t i = 0; i < n; i++) {
+                    // Read already-resolved entries without mutating ClipData::pptr_resolved/pptr_ids.
+                    Object* resolved = nullptr;
+                    bool already_resolved = false;
+                    {
+                        std::lock_guard<std::mutex> lock(d.resolve_mutex);
+                        if (i < d.pptr_resolved.size() && d.pptr_resolved[i]) {
+                            already_resolved = true;
+                            if (i < d.pptr_ids.size() && d.pptr_ids[i]) resolved = find_object(d.pptr_ids[i]);
+                        }
+                    }
+                    if (!already_resolved && d.file && assets::is_open()) {
+                        // Inspect serialized class ID without loading; only materialize pure native
+                        // Sprite/Texture2D assets (never MonoBehaviour/ScriptableObject or anything
+                        // that can run managed code / OnEnable during prewarm).
+                        serialize::unity::PPtr p;
+                        p.file_id = d.pptrs[i].file_id;
+                        p.path_id = d.pptrs[i].path_id;
+                        const serialize::ObjectHandle h = assets::db().resolve(d.file, p);
+                        if (h) {
+                            const int32_t cid = h.class_id();
+                            if (cid == int32_t(ClassID::Sprite) || cid == int32_t(ClassID::Texture2D)) {
+                                resolved = assets::load(h);
+                            }
+                        }
+                    }
+                    if (resolved &&
+                        (resolved->class_id == ClassID::Sprite || resolved->class_id == ClassID::Texture2D)) {
+                        enqueue(resolved);
                     }
                 }
                 break;
@@ -311,7 +343,11 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     stats.textures_found = textures.size();
 
     // Filter to textures that still need decoding/uploading and estimate their shared GPU footprint.
-    std::vector<Texture2D*> to_upload;
+    struct PendingTex {
+        Texture2D* tex = nullptr;
+        size_t est_bytes = 0;
+    };
+    std::vector<PendingTex> to_upload;
     to_upload.reserve(textures.size());
     constexpr size_t kMaxSharedEstimate = size_t(8) << 20;  // larger textures use dedicated blocks on GXM
     size_t shared_bytes = 0;
@@ -328,14 +364,26 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         const size_t est = estimate_texture_gpu_bytes(tex, dev);
         stats.estimated_gpu_bytes += est;
         if (est < kMaxSharedEstimate) shared_bytes += est;
-        to_upload.push_back(tex);
+        to_upload.push_back({tex, est});
     }
 
     if (!to_upload.empty()) {
         stats.working_set_reserved = dev->prewarm_texture_working_set(shared_bytes);
-        for (Texture2D* tex : to_upload) {
+        constexpr size_t kMinFreeCHeap = size_t(24) << 20;  // C-heap reserve on fixed-heap targets (Vita)
+        for (const PendingTex& item : to_upload) {
+            Texture2D* tex = item.tex;
             if (tex->is_destroyed() || tex->pack_source >= 0) continue;
-            if (!dev->can_prewarm_textures()) break;
+            if (!dev->can_prewarm_textures(0)) break;
+            if (!dev->can_prewarm_textures(item.est_bytes)) continue;
+            const int64_t free_heap = g_c_heap_probe ? g_c_heap_probe() : platform::c_heap_free_bytes();
+            if (free_heap >= 0) {
+                if (size_t(free_heap) <= kMinFreeCHeap) break;
+                int w = 0, h = 0;
+                tex->sampled_size(w, h);
+                const size_t rgba_bytes = (w > 0 && h > 0) ? (size_t(w) * size_t(h) * 4) : 0;
+                const size_t decode_cost = std::max(item.est_bytes, rgba_bytes) + item.est_bytes;
+                if (size_t(free_heap) - kMinFreeCHeap < decode_cost) continue;
+            }
             const bool had_tex = (tex->tex != nullptr) && !tex->dirty;
             if (tex->gpu() && !had_tex) stats.textures_uploaded++;
         }
@@ -381,5 +429,7 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
     }
     return prewarm_objects_textures(roots, scene_handle);
 }
+
+void set_prewarm_c_heap_probe_for_test(int64_t (*probe)()) { g_c_heap_probe = probe; }
 
 }  // namespace radical::render

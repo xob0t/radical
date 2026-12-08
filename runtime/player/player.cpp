@@ -4100,8 +4100,22 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 namespace {
 
 bool g_post_start_shader_warmup = false;
-int32_t g_post_start_scene_handle = 0;
-std::vector<int32_t> g_post_start_scene_go_ids;
+struct PendingPostStartPrewarm {
+    int32_t scene_handle = 0;
+    std::vector<int32_t> go_ids;
+};
+std::vector<PendingPostStartPrewarm> g_post_start_prewarms;
+
+void queue_post_start_prewarm(int32_t scene_handle, const std::vector<GameObject*>& gos) {
+    if (scene_handle <= 0) return;
+    PendingPostStartPrewarm p;
+    p.scene_handle = scene_handle;
+    p.go_ids.reserve(gos.size());
+    for (GameObject* go : gos) {
+        if (go && !go->is_destroyed()) p.go_ids.push_back(go->instance_id);
+    }
+    g_post_start_prewarms.push_back(std::move(p));
+}
 
 // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
 // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
@@ -4154,12 +4168,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     render::prewarm_scene_tilemaps();
     render::prewarm_scene_textures(rec.handle, &loaded.game_objects, &loaded.standalone_objects);
     g_post_start_shader_warmup = true;
-    g_post_start_scene_handle = rec.handle;
-    g_post_start_scene_go_ids.clear();
-    g_post_start_scene_go_ids.reserve(loaded.game_objects.size());
-    for (GameObject* go : loaded.game_objects) {
-        if (go && !go->is_destroyed()) g_post_start_scene_go_ids.push_back(go->instance_id);
-    }
+    queue_post_start_prewarm(rec.handle, loaded.game_objects);
     return rec.handle;
 }
 
@@ -4649,12 +4658,7 @@ int run(const Options& options) {
     render::prewarm_scene_tilemaps();
     render::prewarm_scene_textures(initial_scene_handle, &initial_scene_gos, &initial_scene_standalone);
     g_post_start_shader_warmup = true;
-    g_post_start_scene_handle = initial_scene_handle;
-    g_post_start_scene_go_ids.clear();
-    g_post_start_scene_go_ids.reserve(initial_scene_gos.size());
-    for (GameObject* go : initial_scene_gos) {
-        if (go && !go->is_destroyed()) g_post_start_scene_go_ids.push_back(go->instance_id);
-    }
+    queue_post_start_prewarm(initial_scene_handle, initial_scene_gos);
     probe_progress("after scene Awake/OnEnable");
 
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
@@ -4696,18 +4700,21 @@ int run(const Options& options) {
             g_post_start_shader_warmup = false;
             render::warmup_scene_shaders();
             render::prewarm_scene_tilemaps();
-            if (g_post_start_scene_handle > 0) {
-                std::vector<GameObject*> live_gos;
-                live_gos.reserve(g_post_start_scene_go_ids.size());
-                for (int32_t id : g_post_start_scene_go_ids) {
-                    if (Object* o = find_object(id)) {
-                        if (!o->is_destroyed() && o->class_id == ClassID::GameObject)
-                            live_gos.push_back(static_cast<GameObject*>(o));
+            if (!g_post_start_prewarms.empty()) {
+                std::vector<PendingPostStartPrewarm> pending;
+                pending.swap(g_post_start_prewarms);
+                for (const PendingPostStartPrewarm& p : pending) {
+                    if (!scene_is_loaded(p.scene_handle)) continue;
+                    std::vector<GameObject*> live_gos;
+                    live_gos.reserve(p.go_ids.size());
+                    for (int32_t id : p.go_ids) {
+                        if (Object* o = find_object(id)) {
+                            if (!o->is_destroyed() && o->class_id == ClassID::GameObject)
+                                live_gos.push_back(static_cast<GameObject*>(o));
+                        }
                     }
+                    render::prewarm_scene_textures(p.scene_handle, &live_gos);
                 }
-                render::prewarm_scene_textures(g_post_start_scene_handle, &live_gos);
-                g_post_start_scene_handle = 0;
-                g_post_start_scene_go_ids.clear();
             }
         }
         if (frame == 0) probe_progress("after Start");

@@ -504,12 +504,18 @@ public:
         if (target <= st.reserved) return st.reserved;
         return heaps_[0]->prewarm(target);
     }
-    bool can_prewarm_textures() const override {
-        // Keep at least 16 MiB of total CDRAM (shared heap free + kernel CDRAM) for runtime render
-        // targets and late allocations so scene prewarming never spills textures into LPDDR.
+    bool can_prewarm_textures(size_t next_bytes = 0) const override {
+        // Keep at least 16 MiB of free CDRAM after admitting `next_bytes` so optional scene
+        // prewarming never falls back to LPDDR or starves render targets.
         constexpr size_t kMinFreeCdram = size_t(16) << 20;
+        constexpr size_t kDedicatedThreshold = size_t(8) << 20;
         const gxm::FreeMemory fm = gxm::free_memory();
-        return fm.heap_cdram + fm.kernel_cdram >= kMinFreeCdram;
+        const size_t free_cdram = fm.heap_cdram + fm.kernel_cdram;
+        if (free_cdram < kMinFreeCdram) return false;
+        if (next_bytes >= kDedicatedThreshold) {
+            return fm.kernel_cdram >= kMinFreeCdram && fm.kernel_cdram - kMinFreeCdram >= next_bytes;
+        }
+        return free_cdram - kMinFreeCdram >= next_bytes;
     }
 
 private:

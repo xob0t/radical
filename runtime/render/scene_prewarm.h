@@ -43,4 +43,7 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
 // non-prefab scene are not traversed.
 ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle = 0);
 
+// Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
+void set_prewarm_c_heap_probe_for_test(int64_t (*probe)());
+
 }  // namespace radical::render

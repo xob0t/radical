@@ -296,9 +296,13 @@ public:
         (void)additional_bytes;
         return 0;
     }
-    // Whether the device has enough fast texture memory headroom to upload another prewarmed
-    // texture without spilling or starving render targets (true by default on PC).
-    virtual bool can_prewarm_textures() const { return true; }
+    // Whether the device has enough fast texture memory headroom to admit an optional prewarm
+    // upload of `next_bytes` without spilling to slower memory or starving render targets (true
+    // by default on PC).
+    virtual bool can_prewarm_textures(size_t next_bytes = 0) const {
+        (void)next_bytes;
+        return true;
+    }
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
     // Whether create_texture can make a texture of this description (format and size) and sample it. The renderer
