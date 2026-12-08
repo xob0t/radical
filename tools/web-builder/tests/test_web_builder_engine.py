@@ -574,6 +574,34 @@ class WebBuilderEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'livearea-background'):
             livearea.validate_livearea(bad)
 
+        # Misplaced <startup-image>, <livearea-background>, or <gate> under <frame> rejected.
+        for label, xml_text, err_pat in (
+            (
+                'startup-image under frame without gate',
+                '<livearea style="a1"><livearea-background><image>bg0.png</image></livearea-background>'
+                '<frame id="frame1"><startup-image>startup.png</startup-image></frame></livearea>',
+                'direct child of <gate>',
+            ),
+            (
+                'livearea-background nested under frame',
+                '<livearea style="a1"><frame id="frame1"><livearea-background><image>bg0.png</image>'
+                '</livearea-background></frame><gate><startup-image>startup.png</startup-image></gate></livearea>',
+                'direct child of <livearea>',
+            ),
+            (
+                'gate nested under frame',
+                '<livearea style="a1"><livearea-background><image>bg0.png</image></livearea-background>'
+                '<frame id="frame1"><gate><startup-image>startup.png</startup-image></gate></frame></livearea>',
+                'direct child of <livearea>',
+            ),
+        ):
+            bad = dict(blobs)
+            bad['sce_sys/livearea/contents/template.xml'] = (
+                f'<?xml version="1.0" encoding="utf-8"?>{xml_text}'.encode('utf-8')
+            )
+            with self.subTest(misplaced_template=label), self.assertRaisesRegex(ValueError, err_pat):
+                livearea.validate_livearea(bad)
+
         # Traversal / non-sce_sys / unexpected paths rejected.
         for bad_path in ('../evil.png', '/sce_sys/icon0.png', 'eboot.bin', 'sce_sys/param.sfo',
                          'sce_sys/livearea/contents/extra.png'):

@@ -432,21 +432,35 @@ def _parse_template_xml(xml_bytes):
     startup_targets = []
     other_image_targets = []
 
-    def walk(elem, in_bg):
+    def walk(elem, parent_tag, depth):
         tag = elem.tag
-        next_in_bg = in_bg or tag == 'livearea-background'
-        if tag == 'image':
+        if tag == 'livearea-background':
+            if depth != 1 or parent_tag != 'livearea':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <livearea-background> must be a direct child of <livearea>'
+                )
+        elif tag == 'gate':
+            if depth != 1 or parent_tag != 'livearea':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <gate> must be a direct child of <livearea>'
+                )
+        elif tag == 'image':
             target = (elem.text or '').strip()
-            if in_bg:
+            if depth == 2 and parent_tag == 'livearea-background':
                 bg_targets.append(target)
             else:
                 other_image_targets.append(target)
         elif tag == 'startup-image':
+            if depth != 2 or parent_tag != 'gate':
+                raise ValueError(
+                    'sce_sys/livearea/contents/template.xml: <startup-image> must be a direct child of <gate>'
+                )
             startup_targets.append((elem.text or '').strip())
         for child in elem:
-            walk(child, next_in_bg)
+            walk(child, tag, depth + 1)
 
-    walk(root, False)
+    for child in root:
+        walk(child, root.tag, 1)
     return bg_targets, startup_targets, other_image_targets
 
 
