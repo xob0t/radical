@@ -1185,11 +1185,12 @@ bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps) {
 
 namespace {
 
-// Whether a pass's programs allow moving vertices to world space on the CPU (see above).
-bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant* ps) {
-    static std::map<std::pair<const void*, const void*>, bool> cache;
-    auto it = cache.find({vs, ps});
-    if (it != cache.end()) return it->second;
+// Bit 0: pure canonical_object_transform (no _Flip).
+// Bit 1: canonical_object_transform or canonical_object_transform_with_flip (safe when _Flip == (1, 1)).
+// Not cached in a static pointer map because ProgramVariant addresses can be reused across Shader
+// retirement/reload; Material::PassCache caches the result per material, validated by shader_id.
+uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVariant* ps) {
+    if (!vs->canonical_object_transform && !vs->canonical_object_transform_with_flip) return 0;
     const Builtins& b = builtins();
     auto reads = [](const ProgramVariant* v, int32_t prop) {
         for (const CBLayout& cb : v->cbs)
@@ -1197,14 +1198,22 @@ bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant
                 if (cp.prop == prop) return true;
         return false;
     };
-    bool ok = vs->canonical_object_transform && reads(vs, b.object_to_world);
+    bool ok = reads(vs, b.object_to_world);
     for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
         ok = ok && !reads(vs, id) && !reads(ps, id);
     ok = ok && !reads(ps, b.object_to_world);
     for (const gfx::ProgramInput& in : pair_programs(*vs, *ps).vs->inputs)
         if (in.semantic == gfx::Semantic::Normal || in.semantic == gfx::Semantic::Tangent) ok = false;
-    cache.emplace(std::make_pair(vs, ps), ok);
-    return ok;
+    uint8_t flags = 0;
+    if (ok) {
+        if (vs->canonical_object_transform) flags |= 3u;
+        else if (vs->canonical_object_transform_with_flip) flags |= 2u;
+    }
+    return flags;
+}
+
+bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant* ps) {
+    return (programs_cpu_transform_flags(vs, ps) & 1u) != 0;
 }
 
 // A matrix whose world positions the CPU computes exactly as the GPU does (see above).
@@ -1215,6 +1224,14 @@ bool cpu_exact_matrix(const Matrix4& m) {
     if (m.at(3, 0) != 0 || m.at(3, 1) != 0 || m.at(3, 2) != 0 || m.at(3, 3) != 1) return false;
     for (int i = 0; i < 3; i++)
         if (!std::isfinite(m.at(i, i)) || !std::isfinite(m.at(i, 3))) return false;
+    return true;
+}
+
+bool cpu_affine_matrix(const Matrix4& m) {
+    if (m.at(3, 0) != 0 || m.at(3, 1) != 0 || m.at(3, 2) != 0 || m.at(3, 3) != 1) return false;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            if (!std::isfinite(m.at(r, c))) return false;
     return true;
 }
 
@@ -3452,6 +3469,8 @@ bool draw_batching_enabled() { return batching_enabled(); }
 
 bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
 
+bool is_cpu_affine_matrix(const Matrix4& m) { return cpu_affine_matrix(m); }
+
 namespace {
 
 // Resolves (and caches on Material) the single drawable pass's variants, paired programs, and
@@ -3489,6 +3508,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.programs = PairPrograms();
         pc.batch_checked = false;
         pc.allows_cpu_xform = false;
+        pc.allows_sprite_cpu_xform = false;
         pc.allows_geom_batch = false;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
@@ -3523,10 +3543,14 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         if (pc.valid_single_pass && !subshader_disables_batching(*sub) &&
             programs_allow_batching(pc.programs.vs, pc.programs.ps)) {
             pc.allows_geom_batch = true;
-            pc.allows_cpu_xform = programs_allow_cpu_transform(pc.vs, pc.ps);
+            const uint8_t xflags = programs_cpu_transform_flags(pc.vs, pc.ps);
+            pc.allows_cpu_xform = (xflags & 1u) != 0;
+            pc.allows_sprite_cpu_xform = (xflags & 2u) != 0;
+            std::memcpy(pc.cpu_xform_order, pc.vs->canonical_transform_order, 3);
         } else {
             pc.allows_geom_batch = false;
             pc.allows_cpu_xform = false;
+            pc.allows_sprite_cpu_xform = false;
         }
     }
     return &pc;
@@ -3534,7 +3558,8 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
 
 }  // namespace
 
-bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
+bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only, bool flip_is_identity,
+                                            uint8_t out_order[3]) {
     if (!batching_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
         !mat->shader->data)
         return false;
@@ -3542,7 +3567,10 @@ bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pas
     const SubShader* sub = sd.active();
     if (!sub) return false;
     const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, camera_pass_only, true);
-    return pc && pc->allows_cpu_xform;
+    if (!pc) return false;
+    const bool ok = flip_is_identity ? pc->allows_sprite_cpu_xform : pc->allows_cpu_xform;
+    if (ok && out_order) std::memcpy(out_order, pc->cpu_xform_order, 3);
+    return ok;
 }
 
 bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords,

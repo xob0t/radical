@@ -171,8 +171,11 @@ bool draw_batching_enabled();
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
 bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
 // Whether a material's single drawable pass allows merging consecutive transient draws by
-// transforming finite float3 positions through an axis-aligned object matrix on the CPU.
-bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only = true);
+// transforming finite float3 positions through an object matrix on the CPU.
+// When `flip_is_identity` is true (plain SpriteRenderer draws, which apply flipX/flipY on CPU and
+// bind _Flip = (1, 1)), shaders with a leading UnityFlipSprite(position.xy * _Flip.xy) also qualify.
+bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only = true,
+                                            bool flip_is_identity = false, uint8_t out_order[3] = nullptr);
 // Whether a material's single drawable pass allows merging consecutive transient draws that
 // already share the same world matrix (e.g. uGUI CanvasRenderers transformed into root Canvas space).
 bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords = nullptr,
@@ -180,6 +183,9 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
 // True when `m` is axis-aligned (diagonal 3x3, bottom row 0 0 0 1, finite entries), so
 // CPU vertex transform matches GPU mul(unity_ObjectToWorld, float4(p, 1)) bit-for-bit.
 bool is_cpu_exact_matrix(const Matrix4& m);
+// True when `m` is a finite 3D affine matrix (bottom row 0 0 0 1, all 12 upper entries finite),
+// allowing CPU world-space vertex transform for rotated/sheared sprites.
+bool is_cpu_affine_matrix(const Matrix4& m);
 
 // --- transient draws (uGUI CanvasRenderer, SpriteRenderer, MeshRenderer) -----------------
 // Draws a transient vertex/index buffer through the shared ring buffers and the renderer's

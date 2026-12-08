@@ -1589,9 +1589,27 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
 
 }  // namespace
 
+// Env toggle for extended SpriteRenderer CPU-transform batching (_Flip-prefixed shaders such as
+// Sprites/Default and general finite affine/rotated transforms). Default on; RADICAL_SPRITE_BATCH_EXTENDED=0
+// restores axis-aligned, non-_Flip sprite batching only.
+static int g_sprite_extended_batch_override = -1;
+
+void set_sprite_extended_batch_for_test(int mode) { g_sprite_extended_batch_override = mode; }
+
+bool sprite_extended_batch_enabled() {
+    if (g_sprite_extended_batch_override >= 0) return g_sprite_extended_batch_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_SPRITE_BATCH_EXTENDED");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "extended sprite batching off (RADICAL_SPRITE_BATCH_EXTENDED=0)");
+    }
+    return on != 0;
+}
+
 // Helper for CPU-transform dynamic batching of consecutive plain SpriteRenderers sharing
 // material, textures, and stencil state, whose shader passes satisfy canonical_object_transform
-// and whose transforms are axis-aligned (bit-exact IEEE-754 parity with GPU mul).
+// (optionally with a leading UnityFlipSprite _Flip multiply) and whose transforms are finite affine.
 SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) {
     SpriteBatchKey k;
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return k;
@@ -1599,7 +1617,8 @@ SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) 
     const Sprite* sp = sr->sprite;
     if (!sp || sp->is_destroyed() || !sr->game_object || !sp->secondary_textures.empty()) return k;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
-    if (!is_cpu_exact_matrix(world)) return k;
+    const bool ok_mat = sprite_extended_batch_enabled() ? is_cpu_affine_matrix(world) : is_cpu_exact_matrix(world);
+    if (!ok_mat) return k;
     Material* mat = sr->active_material(0);
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
@@ -1611,8 +1630,23 @@ SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) 
     return k;
 }
 
+namespace {
+
+inline Vector3 transform_affine_ordered(const Matrix4& world, float px, float py, float pz, const uint8_t order[3]) {
+    const float p[3] = {px, py, pz};
+    const int i0 = order[0], i1 = order[1], i2 = order[2];
+    const float c0 = p[i0], c1 = p[i1], c2 = p[i2];
+    const float wx = ((world.at(0, i0) * c0 + world.at(0, i1) * c1) + world.at(0, i2) * c2) + world.at(0, 3);
+    const float wy = ((world.at(1, i0) * c0 + world.at(1, i1) * c1) + world.at(1, i2) * c2) + world.at(1, 3);
+    const float wz = ((world.at(2, i0) * c0 + world.at(2, i1) * c1) + world.at(2, i2) * c2) + world.at(2, 3);
+    return {wx, wy, wz};
+}
+
+}  // namespace
+
 bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std::vector<Vector3>& out_pos,
-                            std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx) {
+                            std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx,
+                            const uint8_t order[3]) {
     const Sprite* sp = sr->sprite;
     static std::vector<Vector3> tmp_pos;
     static std::vector<Vector2> tmp_uv;
@@ -1650,14 +1684,24 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
         if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) return false;
     }
     const uint32_t base = uint32_t(out_pos.size());
-    const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
-    const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
     const bool fx = sr->flip_x, fy = sr->flip_y;
     out_pos.reserve(out_pos.size() + vcount);
-    for (size_t k = 0; k < vcount; ++k) {
-        const float px = fx ? -src_pos[k].x : src_pos[k].x;
-        const float py = fy ? -src_pos[k].y : src_pos[k].y;
-        out_pos.push_back({px * sx + tx, py * sy + ty, src_pos[k].z * sz + tz});
+    if (is_cpu_exact_matrix(world)) {
+        const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
+        const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
+        for (size_t k = 0; k < vcount; ++k) {
+            const float px = fx ? -src_pos[k].x : src_pos[k].x;
+            const float py = fy ? -src_pos[k].y : src_pos[k].y;
+            out_pos.push_back({px * sx + tx, py * sy + ty, src_pos[k].z * sz + tz});
+        }
+    } else {
+        static const uint8_t kDefaultOrder[3] = {1, 0, 2};
+        const uint8_t* ord = order ? order : kDefaultOrder;
+        for (size_t k = 0; k < vcount; ++k) {
+            const float px = fx ? -src_pos[k].x : src_pos[k].x;
+            const float py = fy ? -src_pos[k].y : src_pos[k].y;
+            out_pos.push_back(transform_affine_ordered(world, px, py, src_pos[k].z, ord));
+        }
     }
     out_uv.insert(out_uv.end(), src_uv, src_uv + vcount);
     out_col.insert(out_col.end(), vcount, sr->color);
@@ -1676,7 +1720,7 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
 
 namespace {
 
-bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4& world,
+bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4& world, const uint8_t order[3],
                                         std::vector<SpriteBatchVert>& out_verts, std::vector<uint16_t>& out_idx) {
     const Sprite* sp = sr->sprite;
     static std::vector<Vector3> tmp_pos;
@@ -1715,18 +1759,28 @@ bool append_sprite_to_interleaved_batch(const SpriteRenderer* sr, const Matrix4&
         if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) return false;
     }
     const uint32_t base = uint32_t(out_verts.size());
-    const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
-    const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
     const bool fx = sr->flip_x, fy = sr->flip_y;
     const Color col = sr->color;
     out_verts.resize(base + vcount);
     SpriteBatchVert* dst = out_verts.data() + base;
-    for (size_t k = 0; k < vcount; ++k) {
-        const float px = fx ? -src_pos[k].x : src_pos[k].x;
-        const float py = fy ? -src_pos[k].y : src_pos[k].y;
-        dst[k].pos = {px * sx + tx, py * sy + ty, src_pos[k].z * sz + tz};
-        dst[k].uv = src_uv[k];
-        dst[k].col = col;
+    if (is_cpu_exact_matrix(world)) {
+        const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
+        const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
+        for (size_t k = 0; k < vcount; ++k) {
+            const float px = fx ? -src_pos[k].x : src_pos[k].x;
+            const float py = fy ? -src_pos[k].y : src_pos[k].y;
+            dst[k].pos = {px * sx + tx, py * sy + ty, src_pos[k].z * sz + tz};
+            dst[k].uv = src_uv[k];
+            dst[k].col = col;
+        }
+    } else {
+        for (size_t k = 0; k < vcount; ++k) {
+            const float px = fx ? -src_pos[k].x : src_pos[k].x;
+            const float py = fy ? -src_pos[k].y : src_pos[k].y;
+            dst[k].pos = transform_affine_ordered(world, px, py, src_pos[k].z, order);
+            dst[k].uv = src_uv[k];
+            dst[k].col = col;
+        }
     }
     const size_t idx_base = out_idx.size();
     out_idx.resize(idx_base + icount);
@@ -2666,10 +2720,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                         auto* sr1 = static_cast<SpriteRenderer*>(list[i + 1].obj);
                         Material* mat1 = sr1->active_material(0);
                         if (!mat1) mat1 = default_sprite_material();
+                        uint8_t xform_order[3] = {1, 0, 2};
                         if (mat1 == mat0 && sr0->sprite && sr1->sprite &&
                             (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
                              !sr1->sprite->texture) &&
-                            material_allows_cpu_transform_batching(mat0, true)) {
+                            material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
+                                                                   xform_order)) {
                             const SpriteBatchKey k0 = sprite_batch_key(sr0, worlds[d.world_idx]);
                             if (k0.ok) {
                                 const SpriteBatchKey k1 = sprite_batch_key(sr1, worlds[list[i + 1].world_idx]);
@@ -2688,7 +2744,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                 break;
                                         }
                                         if (!append_sprite_to_interleaved_batch(sr, worlds[list[end].world_idx],
-                                                                                batch_verts, batch_idx))
+                                                                                xform_order, batch_verts, batch_idx))
                                             break;
                                         ++end;
                                     }

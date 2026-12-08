@@ -312,16 +312,19 @@ void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptiv
                       std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<uint16_t>& idx);
 
 // CPU-transform dynamic batching helpers for consecutive plain SpriteRenderers sharing material, textures, and
-// unmasked stencil state under axis-aligned transforms.
+// unmasked stencil state under finite affine transforms.
 struct SpriteBatchKey {
     Material* mat = nullptr;
     Texture* main_tex = nullptr;
     Texture* alpha_tex = nullptr;
     bool ok = false;
 };
+bool sprite_extended_batch_enabled();
+void set_sprite_extended_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
 SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world);
 bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std::vector<Vector3>& out_pos,
-                            std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx);
+                            std::vector<Vector2>& out_uv, std::vector<Color>& out_col, std::vector<uint16_t>& out_idx,
+                            const uint8_t order[3] = nullptr);
 
 // Reference cleanup hooks called when a Texture, Material, Mesh, or Sprite is retired.
 void forget_texture_in_sprites(const Texture* t);
