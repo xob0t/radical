@@ -1168,6 +1168,263 @@ int main() {
                "substep pose_sync + incremental trigger_pairs cache matches full scan event-for-event");
     }
 
+    // 20. Cross-frame incremental trigger pairs: stationary carry-forward, moving, parent-moved (own-body child,
+    //     grandparent, intermediate parent), enable/disable, layer change, targeted IgnoreCollision, layer overrides,
+    //     shape resize, isTrigger flip, destroy mid-contact (between steps and inside callback), zero-candidate layer
+    //     early-out, fast narrowphase shapes (circle, AA/rotated box, capsule, grazing), and >128 tree-query fallback
+    //     all match the uncached full scan event-for-event.
+    {
+        struct StepRecord {
+            int step;
+            EventKind kind;
+            int32_t a, b;
+        };
+        auto run_cross_frame = [&](bool cache_enabled) -> std::vector<StepRecord> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            // Layer 31 has no compatible layers initially (tests zero-candidate early-out like pusher circles).
+            settings().layer_collision[31] = 0;
+            for (int i = 0; i < 32; i++) settings().layer_collision[i] &= ~(1u << 31);
+            // Layer 10 vs 11 blocked in matrix (tested with include_layers override).
+            settings().layer_collision[10] &= ~(1u << 11);
+            settings().layer_collision[11] &= ~(1u << 10);
+            layer_matrix_changed();
+
+            std::vector<GameObject*> cleanup;
+            auto track = [&](GameObject* go) {
+                cleanup.push_back(go);
+                return go;
+            };
+
+            // A. Stationary clean-clean trigger pair (must persist uninterrupted across targeted IgnoreCollision).
+            GameObject* st_a_go = track(make_go("st_a", {-20.0f, 0.0f, 0.0f}, 0));
+            Collider2D* st_a = add_box(st_a_go, {2.0f, 2.0f}, true);
+            GameObject* st_b_go = track(make_go("st_b", {-20.0f, 0.0f, 0.0f}, 0));
+            Collider2D* st_b = add_circle(st_b_go, 0.5f);
+            add_body(st_b_go, 1);
+
+            // B. Own-body child trigger moved by its parent Transform into a moving solid.
+            GameObject* own_parent = track(make_go("own_parent", {0.0f, 10.0f, 0.0f}, 0));
+            GameObject* own_child = track(make_go("own_child", {0.0f, 0.0f, 0.0f}, 0));
+            own_child->transform()->set_parent(own_parent->transform(), false);
+            Collider2D* own_trig = add_box(own_child, {2.0f, 2.0f}, true);
+            GameObject* mov_solid_go = track(make_go("mov_solid", {0.0f, 0.0f, 0.0f}, 0));
+            auto* mov_cap = new Collider2D(ClassID::CapsuleCollider2D);
+            mov_cap->size = {0.8f, 1.8f};
+            mov_solid_go->add_component(mov_cap);
+            mark_dirty();
+            add_body(mov_solid_go, 1);
+
+            // C. Grandparent -> Rigidbody2D -> intermediate parent -> child trigger.
+            GameObject* gp = track(make_go("gp", {20.0f, 10.0f, 0.0f}, 0));
+            GameObject* rb_go = track(make_go("rb_go", {0.0f, 0.0f, 0.0f}, 0));
+            rb_go->transform()->set_parent(gp->transform(), false);
+            add_body(rb_go, 1);
+            GameObject* mid = track(make_go("mid", {0.0f, 0.0f, 0.0f}, 0));
+            mid->transform()->set_parent(rb_go->transform(), false);
+            GameObject* leaf = track(make_go("leaf", {0.0f, 0.0f, 0.0f}, 0));
+            leaf->transform()->set_parent(mid->transform(), false);
+            Collider2D* leaf_col = add_circle(leaf, 0.6f);
+            leaf_col->is_trigger = true;
+            GameObject* gp_target_go = track(make_go("gp_target", {20.0f, 0.0f, 0.0f}, 0));
+            Collider2D* gp_target = add_box(gp_target_go, {2.0f, 2.0f}, false);
+            // Rotate gp_target by 45 deg to exercise circle-vs-rotated-polygon & rotated-box paths.
+            gp_target_go->transform()->set_rotation({0.0f, 0.0f, std::sin(0.392699f), std::cos(0.392699f)});
+
+            // D. Layer override pair: layer 10 trigger with include_layers=(1<<11) vs layer 11 moving solid.
+            GameObject* ovr_t_go = track(make_go("ovr_t", {40.0f, 0.0f, 0.0f}, 10));
+            Collider2D* ovr_t = add_box(ovr_t_go, {2.0f, 2.0f}, true);
+            ovr_t->include_layers = 1u << 11;
+            GameObject* ovr_s_go = track(make_go("ovr_s", {40.0f, 5.0f, 0.0f}, 11));
+            Collider2D* ovr_s = add_box(ovr_s_go, {1.0f, 1.0f}, false);
+            add_body(ovr_s_go, 1);
+
+            // E. Destroy-mid-contact colliders (one destroyed between steps, one destroyed inside a callback).
+            GameObject* d_zone_go = track(make_go("d_zone", {60.0f, 0.0f, 0.0f}, 0));
+            Collider2D* d_zone = add_box(d_zone_go, {4.0f, 4.0f}, true);
+            GameObject* d_victim1_go = make_go("d_victim1", {60.0f, 0.0f, 0.0f}, 0);
+            Collider2D* d_victim1 = add_circle(d_victim1_go, 0.5f);
+            add_body(d_victim1_go, 1);
+            GameObject* d_victim2_go = make_go("d_victim2", {60.0f, 0.0f, 0.0f}, 0);
+            Collider2D* d_victim2 = add_circle(d_victim2_go, 0.5f);
+            add_body(d_victim2_go, 1);
+
+            // F. Zero-candidate moving layer-31 triggers (pusher-style circles) + target on layer 31.
+            std::vector<GameObject*> pushers;
+            for (int i = 0; i < 16; i++) {
+                GameObject* pg = track(make_go("pusher", {80.0f + i * 0.2f, 0.0f, 0.0f}, 31));
+                Collider2D* pc = add_circle(pg, 0.5f);
+                pc->is_trigger = true;
+                add_body(pg, 1);
+                set_instance_id(pc, 3001000 + i);
+                pushers.push_back(pg);
+            }
+
+            // Deterministic IDs.
+            set_instance_id(st_a, 3000001);
+            set_instance_id(st_b, 3000002);
+            set_instance_id(own_trig, 3000003);
+            set_instance_id(mov_cap, 3000004);
+            set_instance_id(leaf_col, 3000005);
+            set_instance_id(gp_target, 3000006);
+            set_instance_id(ovr_t, 3000007);
+            set_instance_id(ovr_s, 3000008);
+            set_instance_id(d_zone, 3000009);
+            set_instance_id(d_victim1, 3000010);
+            set_instance_id(d_victim2, 3000011);
+
+            std::vector<StepRecord> log;
+            auto do_step = [&](int s) {
+                g_seen.clear();
+                fixed_update(0.02f);
+                for (const Event& e : g_seen) log.push_back({s, e.kind, e.collider_a, e.collider_b});
+            };
+
+            // 1. Initial settle + stationary frames.
+            do_step(1);
+            do_step(2);
+
+            // 2. Move layer-31 pushers while layer 31 has 0 compatible layers (early-out path).
+            for (int i = 0; i < int(pushers.size()); i++)
+                pushers[i]->transform()->set_position({80.0f + i * 0.2f + 0.05f, 0.0f, 0.0f});
+            do_step(3);
+
+            // 3. Move own_parent -> own_trig enters mov_cap; then rotate & scale own_parent.
+            own_parent->transform()->set_position({0.0f, 0.0f, 0.0f});
+            do_step(4);
+            own_parent->transform()->set_rotation({0.0f, 0.0f, std::sin(0.392699f), std::cos(0.392699f)});
+            do_step(5);
+
+            // 4. Grandparent moves rb_go -> leaf_col enters rotated gp_target; intermediate parent shifts it out.
+            gp->transform()->set_position({20.0f, 0.0f, 0.0f});
+            do_step(6);
+            mid->transform()->set_local_position({10.0f, 0.0f, 0.0f});
+            do_step(7);
+            mid->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            do_step(8);
+
+            // 5. Move override solid into clean override trigger; then toggle exclude_layers.
+            ovr_s_go->transform()->set_position({40.0f, 0.0f, 0.0f});
+            do_step(9);
+            ovr_s->exclude_layers = 1u << 10;
+            ovr_s->layer_override_priority = 5;
+            do_step(10);
+            ovr_s->exclude_layers = 0;
+            do_step(11);
+
+            // 6. Targeted IgnoreCollision on (own_trig, mov_cap) while (st_a, st_b) stays untouched.
+            set_ignore_collision(own_trig, mov_cap, true);
+            do_step(12);
+            set_ignore_collision(own_trig, mov_cap, false);
+            do_step(13);
+
+            // 7. Enable/disable, shape resize, isTrigger flip, layer change.
+            own_trig->enabled = false;
+            behaviour_enabled_changed(own_trig);
+            do_step(14);
+            own_trig->enabled = true;
+            behaviour_enabled_changed(own_trig);
+            do_step(15);
+            own_trig->size = {0.01f, 0.01f};
+            collider_changed(own_trig);
+            do_step(16);
+            own_trig->size = {3.0f, 3.0f};
+            collider_changed(own_trig);
+            do_step(17);
+            own_trig->is_trigger = false;
+            collider_changed(own_trig);
+            do_step(18);
+            own_trig->is_trigger = true;
+            collider_changed(own_trig);
+            do_step(19);
+            st_b_go->layer = 31;
+            bump_layer_generation();
+            do_step(20);
+            st_b_go->layer = 0;
+            bump_layer_generation();
+            do_step(21);
+
+            // 8. Destroy d_victim1 mid-contact between steps (retires collider -> triggers g_collider_retire_gen path).
+            destroy(d_victim1_go);
+            d_victim1_go = nullptr;
+            do_step(22);
+
+            // 9. Destroy d_victim2 INSIDE the TriggerStay callback during dispatch().
+            static GameObject* s_kill_go = nullptr;
+            static int32_t s_kill_id = 0;
+            s_kill_go = d_victim2_go;
+            s_kill_id = d_victim2->instance_id;
+            set_event_sink([](const Event& e) {
+                g_seen.push_back(e);
+                if (s_kill_go && (e.collider_a == s_kill_id || e.collider_b == s_kill_id)) {
+                    for (Component* c : std::vector<Component*>(s_kill_go->components)) retire_object(c);
+                    retire_object(s_kill_go);
+                    s_kill_go = nullptr;
+                }
+            });
+            do_step(23);
+            set_event_sink(sink);
+            flush_graveyard();
+            d_victim2_go = nullptr;
+            do_step(24);
+            do_step(25);
+
+            // 10. Enable layer 31 self-collision mid-run -> pushers immediately start reporting overlaps.
+            settings().layer_collision[31] |= (1u << 31);
+            layer_matrix_changed();
+            do_step(26);
+            do_step(27);
+
+            // 11. Large scene (>128 colliders on layer 0) to exercise the Box2D tree-query fallback path + dedup.
+            for (int i = 0; i < 135; i++) {
+                GameObject* bg = track(make_go("bulk", {200.0f + (i % 15) * 2.0f, (i / 15) * 2.0f, 0.0f}, 0));
+                Collider2D* bc = add_box(bg, {0.8f, 0.8f}, (i % 3) == 0);
+                set_instance_id(bc, 3002000 + i);
+            }
+            GameObject* bulk_mover_go = track(make_go("bulk_mover", {200.0f, 0.0f, 0.0f}, 0));
+            auto* bulk_cap = new Collider2D(ClassID::CapsuleCollider2D);
+            bulk_cap->size = {0.8f, 1.8f};
+            bulk_cap->is_trigger = true;
+            bulk_mover_go->add_component(bulk_cap);
+            mark_dirty();
+            add_body(bulk_mover_go, 1);
+            set_instance_id(bulk_cap, 3003000);
+            do_step(28);
+            bulk_mover_go->transform()->set_position({202.0f, 0.0f, 0.0f});
+            do_step(29);
+            // Also move a solid capsule across the >128 clean triggers (DirtySolidTriggerQuery fallback).
+            GameObject* bulk_solid_go = track(make_go("bulk_solid", {206.0f, 0.0f, 0.0f}, 0));
+            auto* bulk_solid = new Collider2D(ClassID::CapsuleCollider2D);
+            bulk_solid->size = {0.8f, 1.8f};
+            bulk_solid_go->add_component(bulk_solid);
+            mark_dirty();
+            add_body(bulk_solid_go, 1);
+            set_instance_id(bulk_solid, 3003001);
+            do_step(30);
+            bulk_solid_go->transform()->set_position({200.0f, 0.0f, 0.0f});
+            do_step(31);
+
+            for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
+            return log;
+        };
+
+        const std::vector<StepRecord> ref = run_cross_frame(false);
+        const std::vector<StepRecord> opt = run_cross_frame(true);
+        bool identical = ref.size() == opt.size();
+        for (size_t i = 0; identical && i < ref.size(); i++) {
+            if (ref[i].step != opt[i].step || ref[i].kind != opt[i].kind || ref[i].a != opt[i].a ||
+                ref[i].b != opt[i].b) {
+                std::printf("  mismatch at idx %zu: ref=(step=%d kind=%d a=%d b=%d) opt=(step=%d kind=%d a=%d b=%d)\n",
+                            i, ref[i].step, int(ref[i].kind), ref[i].a, ref[i].b, opt[i].step, int(opt[i].kind),
+                            opt[i].a, opt[i].b);
+                identical = false;
+            }
+        }
+        expect(!ref.empty() && identical,
+               "cross-frame trigger cache (parents, overrides, destroy mid-contact, layer-31 early-out, >128 fallback) matches full scan event-for-event");
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

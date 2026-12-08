@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "assets/assets.h"
+#include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -45,16 +46,23 @@ EventSink g_default_sink = nullptr;
 std::vector<Event> g_events;
 std::unordered_set<uint64_t> g_ignored;  // IgnoreCollision pairs, by instance ids
 
-// Pairs touching at the last step, by (lower id, higher id).
+// Pairs touching at the last step, sorted by key = (lower id, higher id).
 struct Pair {
+    uint64_t key = 0;
     int32_t a = 0, b = 0;  // collider ids, a < b
     int32_t step_idx_a = -1, step_idx_b = -1;  // transient indices into g_step_cols for current step
+    Collider2D* col_a = nullptr;  // valid while g_pairs_retire_gen == g_collider_retire_gen
+    Collider2D* col_b = nullptr;
     uint32_t epoch_a = 0, epoch_b = 0;  // the colliders' epochs when seen
     bool trigger = false;
     Event info;            // contacts etc. of this step (collisions)
 };
-std::unordered_map<uint64_t, Pair> g_pairs;
-std::unordered_map<uint64_t, Pair> g_pairs_next;
+std::vector<Pair> g_pairs;
+std::vector<Pair> g_pairs_next;
+std::vector<uint8_t> g_before_continued;
+std::vector<uint8_t> g_now_continued;
+uint64_t g_collider_retire_gen = 0;
+uint64_t g_pairs_retire_gen = 0;
 
 // Flat per-step snapshot of active in-world colliders (resolved once per step; zero mutex locks during pair finding).
 struct StepCol {
@@ -67,6 +75,9 @@ struct StepCol {
     uint32_t include_layers = 0;
     uint32_t exclude_layers = 0;
     int32_t priority = 0;
+    float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+    float aa_min_x = 0, aa_min_y = 0, aa_max_x = 0, aa_max_y = 0;
+    float aa_radius = 0;
     uint8_t layer = 0;
     uint8_t msg_mask = 0;
     bool own_body = false;
@@ -75,11 +86,18 @@ struct StepCol {
     bool has_override = false;
     bool asleep = true;
     bool multi_fixture = false;
+    bool is_aa_box = false;
+    bool aabb_ready = false;
     bool trigger_dirty = true;
 };
 std::vector<StepCol> g_step_cols;
 
-// Sub-step dirty-tracking caches (toggleable via RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 for A/B).
+struct FlatAabb {
+    float min_x, min_y, max_x, max_y;
+    int32_t step_idx;
+};
+
+// Cross-frame / sub-step dirty-tracking caches (toggleable via RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 for A/B).
 int g_substep_cache_override = -1;  // -1: read env, 0: off, 1: on
 bool substep_cache_enabled() {
     if (g_substep_cache_override >= 0) return g_substep_cache_override != 0;
@@ -100,9 +118,46 @@ bool g_trigger_cache_dirty = true;
 bool g_layer_matrix_cached = false;
 bool g_layer_matrix_symmetric = true;
 uint32_t g_cached_layer_collision[32] = {};
+uint32_t g_layer_trig_mask[32] = {};  // symmetric: row[i]; asymmetric: row[i] | col[i]
+uint32_t g_layer_rev_mask[32] = {};   // col[i]: layers j where row[j] allows i
 size_t g_step_dirty_count = 0;
 size_t g_step_clean_trigger_count = 0;
 size_t g_step_clean_moving_trigger_count = 0;
+uint32_t g_step_normal_layers = 0;
+uint32_t g_step_normal_moving_layers = 0;
+uint32_t g_step_clean_trig_layers = 0;
+uint32_t g_step_clean_mov_trig_layers = 0;
+uint32_t g_layer_all_count[32] = {};
+uint32_t g_layer_ct_count[32] = {};
+uint32_t g_layer_all_start[32] = {};
+uint32_t g_layer_ct_start[32] = {};
+uint32_t g_override_all_count = 0;
+uint32_t g_override_ct_count = 0;
+uint32_t g_override_ct_moving_count = 0;
+std::vector<FlatAabb> g_layer_all_buf;
+std::vector<FlatAabb> g_layer_ct_buf;
+std::vector<FlatAabb> g_override_all_buf;
+std::vector<FlatAabb> g_override_ct_buf;
+std::vector<int32_t> g_step_dirty_indices;
+std::vector<int32_t> g_dirty_trig_todo;
+std::vector<int32_t> g_dirty_solid_todo;
+bool g_trigger_used_tree_query = false;
+
+constexpr float kTriggerAabbPad = 1e-4f;
+constexpr uint32_t kLinearScanThreshold = 128;
+
+inline uint32_t ctz32(uint32_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return uint32_t(__builtin_ctz(x));
+#else
+    uint32_t n = 0;
+    while ((x & 1u) == 0u) {
+        x >>= 1;
+        n++;
+    }
+    return n;
+#endif
+}
 
 uint64_t effective_world_version(const Transform* t, uint64_t epoch) {
     if (!t) return 0;
@@ -141,13 +196,6 @@ uint64_t effective_world_version(const Transform* t, uint64_t epoch) {
     return acc;
 }
 
-struct SortedPair {
-    uint64_t key = 0;
-    const Pair* pair = nullptr;
-    bool continued = false;
-};
-std::vector<SortedPair> g_sorted_now;
-std::vector<SortedPair> g_sorted_before;
 std::vector<Event> g_dispatch_events;
 std::vector<std::pair<int, Rigidbody2D*>> g_write_order;
 
@@ -389,11 +437,13 @@ Collider2D::Collider2D(ClassID shape) : Behaviour(shape, DeferRegister{}) {
 }
 Collider2D::~Collider2D() {
     begin_destroy();
+    g_collider_retire_gen++;
     destroy_fixtures(this);
     registry_remove(g_colliders, this);
     g_pending.erase(this);
 }
 void Collider2D::on_retire() {
+    g_collider_retire_gen++;
     destroy_fixtures(this);
     step_idx = -1;
     epoch++;
@@ -1215,13 +1265,18 @@ void refresh_layer_matrix_cache() {
     }
     std::memcpy(g_cached_layer_collision, g_settings.layer_collision, sizeof(g_cached_layer_collision));
     bool symmetric = true;
-    for (int i = 0; i < 32 && symmetric; i++) {
-        for (int j = i + 1; j < 32; j++) {
-            if (((g_settings.layer_collision[i] >> j) & 1u) != ((g_settings.layer_collision[j] >> i) & 1u)) {
-                symmetric = false;
-                break;
-            }
+    for (int i = 0; i < 32; i++) g_layer_rev_mask[i] = 0;
+    for (int i = 0; i < 32; i++) {
+        const uint32_t row = g_settings.layer_collision[i];
+        for (int j = 0; j < 32; j++) {
+            const uint32_t bit_ij = (row >> j) & 1u;
+            if (bit_ij) g_layer_rev_mask[j] |= (1u << i);
+            if (j > i && bit_ij != ((g_settings.layer_collision[j] >> i) & 1u)) symmetric = false;
         }
+    }
+    for (int i = 0; i < 32; i++) {
+        g_layer_trig_mask[i] = symmetric ? g_settings.layer_collision[i]
+                                         : (g_settings.layer_collision[i] | g_layer_rev_mask[i]);
     }
     g_layer_matrix_symmetric = symmetric;
     g_layer_matrix_cached = true;
@@ -1231,9 +1286,19 @@ void refresh_layer_matrix_cache() {
 void build_step_cols() {
     refresh_layer_matrix_cache();
     g_step_cols.clear();
+    g_step_dirty_indices.clear();
     g_step_dirty_count = 0;
     g_step_clean_trigger_count = 0;
     g_step_clean_moving_trigger_count = 0;
+    g_step_normal_layers = 0;
+    g_step_normal_moving_layers = 0;
+    g_step_clean_trig_layers = 0;
+    g_step_clean_mov_trig_layers = 0;
+    std::memset(g_layer_all_count, 0, sizeof(g_layer_all_count));
+    std::memset(g_layer_ct_count, 0, sizeof(g_layer_ct_count));
+    g_override_all_count = 0;
+    g_override_ct_count = 0;
+    g_override_ct_moving_count = 0;
     const bool cache_on = substep_cache_enabled();
     const bool check_msgs = !g_sink && g_default_sink != nullptr;
     for (Collider2D* c : g_colliders) {
@@ -1241,6 +1306,7 @@ void build_step_cols() {
             if (c) {
                 c->step_idx = -1;
                 c->trigger_cache.valid = false;
+                c->trigger_cache.aabb_valid = false;
             }
             continue;
         }
@@ -1282,29 +1348,131 @@ void build_step_cols() {
             tc.priority == sc.priority && tc.layer == sc.layer && tc.own_body == sc.own_body &&
             tc.moving == sc.moving && tc.is_trigger == sc.is_trigger;
         sc.trigger_dirty = !unchanged;
-        tc.host = sc.host;
-        tc.px = xf.p.x;
-        tc.py = xf.p.y;
-        tc.s = xf.q.s;
-        tc.c = xf.q.c;
-        tc.build_seq = c->build_seq;
-        tc.epoch = sc.epoch;
-        tc.include_layers = sc.include_layers;
-        tc.exclude_layers = sc.exclude_layers;
-        tc.priority = sc.priority;
-        tc.layer = sc.layer;
-        tc.own_body = sc.own_body;
-        tc.moving = sc.moving;
-        tc.is_trigger = sc.is_trigger;
-        tc.valid = true;
+        if (unchanged) {
+            if (tc.aabb_valid) {
+                sc.min_x = tc.min_x;
+                sc.min_y = tc.min_y;
+                sc.max_x = tc.max_x;
+                sc.max_y = tc.max_y;
+                sc.is_aa_box = tc.is_aa_box;
+                sc.aa_min_x = tc.aa_min_x;
+                sc.aa_min_y = tc.aa_min_y;
+                sc.aa_max_x = tc.aa_max_x;
+                sc.aa_max_y = tc.aa_max_y;
+                sc.aa_radius = tc.aa_radius;
+                sc.aabb_ready = true;
+            }
+        } else {
+            tc.host = sc.host;
+            tc.px = xf.p.x;
+            tc.py = xf.p.y;
+            tc.s = xf.q.s;
+            tc.c = xf.q.c;
+            tc.build_seq = c->build_seq;
+            tc.epoch = sc.epoch;
+            tc.include_layers = sc.include_layers;
+            tc.exclude_layers = sc.exclude_layers;
+            tc.priority = sc.priority;
+            tc.layer = sc.layer;
+            tc.own_body = sc.own_body;
+            tc.moving = sc.moving;
+            tc.is_trigger = sc.is_trigger;
+            tc.aabb_valid = false;
+            tc.valid = true;
+        }
+        const uint32_t lbit = 1u << sc.layer;
+        if (sc.has_override) {
+            g_override_all_count++;
+        } else {
+            g_step_normal_layers |= lbit;
+            if (sc.moving) g_step_normal_moving_layers |= lbit;
+            g_layer_all_count[sc.layer]++;
+        }
         if (sc.trigger_dirty) {
             g_step_dirty_count++;
+            g_step_dirty_indices.push_back(idx);
         } else if (sc.is_trigger) {
             g_step_clean_trigger_count++;
             if (sc.moving) g_step_clean_moving_trigger_count++;
+            if (sc.has_override) {
+                g_override_ct_count++;
+                if (sc.moving) g_override_ct_moving_count++;
+            } else {
+                g_step_clean_trig_layers |= lbit;
+                if (sc.moving) g_step_clean_mov_trig_layers |= lbit;
+                g_layer_ct_count[sc.layer]++;
+            }
         }
         g_step_cols.push_back(sc);
     }
+}
+
+inline void ensure_step_aabb(StepCol& sc) {
+    if (sc.aabb_ready) return;
+    Collider2D* c = sc.col;
+    const b2Transform& xf = sc.host->GetTransform();
+    b2AABB total_aabb{{0.0f, 0.0f}, {0.0f, 0.0f}};
+    bool has_aabb = false;
+    for (b2Fixture* f : c->fixtures) {
+        const b2Shape* s = f->GetShape();
+        const int32 nchild = s->GetChildCount();
+        for (int32 ch = 0; ch < nchild; ch++) {
+            b2AABB a;
+            s->ComputeAABB(&a, xf, ch);
+            if (!has_aabb) {
+                total_aabb = a;
+                has_aabb = true;
+            } else {
+                total_aabb.Combine(a);
+            }
+        }
+    }
+    sc.min_x = total_aabb.lowerBound.x - kTriggerAabbPad;
+    sc.min_y = total_aabb.lowerBound.y - kTriggerAabbPad;
+    sc.max_x = total_aabb.upperBound.x + kTriggerAabbPad;
+    sc.max_y = total_aabb.upperBound.y + kTriggerAabbPad;
+    sc.is_aa_box = false;
+    if (!sc.multi_fixture && c->fixtures.size() == 1) {
+        const b2Shape* s = c->fixtures[0]->GetShape();
+        if (s->GetType() == b2Shape::e_polygon) {
+            const auto* poly = static_cast<const b2PolygonShape*>(s);
+            if (poly->m_count == 4) {
+                const float span = std::max(total_aabb.upperBound.x - total_aabb.lowerBound.x,
+                                            total_aabb.upperBound.y - total_aabb.lowerBound.y) +
+                                   1.0f;
+                bool aa = true;
+                for (int32 i = 0; i < 4; i++) {
+                    const b2Vec2 wn = b2Mul(xf.q, poly->m_normals[i]);
+                    const float err = std::min(std::fabs(wn.x), std::fabs(wn.y));
+                    if (err * span > 1e-6f) {
+                        aa = false;
+                        break;
+                    }
+                }
+                if (aa) {
+                    sc.is_aa_box = true;
+                    sc.aa_radius = poly->m_radius;
+                    sc.aa_min_x = total_aabb.lowerBound.x + poly->m_radius;
+                    sc.aa_min_y = total_aabb.lowerBound.y + poly->m_radius;
+                    sc.aa_max_x = total_aabb.upperBound.x - poly->m_radius;
+                    sc.aa_max_y = total_aabb.upperBound.y - poly->m_radius;
+                }
+            }
+        }
+    }
+    sc.aabb_ready = true;
+    Collider2D::TriggerCache& tc = c->trigger_cache;
+    tc.min_x = sc.min_x;
+    tc.min_y = sc.min_y;
+    tc.max_x = sc.max_x;
+    tc.max_y = sc.max_y;
+    tc.is_aa_box = sc.is_aa_box;
+    tc.aa_min_x = sc.aa_min_x;
+    tc.aa_min_y = sc.aa_min_y;
+    tc.aa_max_x = sc.aa_max_x;
+    tc.aa_max_y = sc.aa_max_y;
+    tc.aa_radius = sc.aa_radius;
+    tc.aabb_valid = true;
 }
 
 Vector2 velocity_of(const Collider2D* c) {
@@ -1315,6 +1483,176 @@ Vector2 velocity_of(const Collider2D* c) {
 
 Collider2D* live_collider(int32_t id);
 
+inline bool b2_test_overlap_dir(const b2Shape* sA, int32 chA, const b2Transform& xfA,
+                                const b2Shape* sB, int32 chB, const b2Transform& xfB,
+                                float* out_dist) {
+    b2DistanceInput input;
+    input.proxyA.Set(sA, chA);
+    input.proxyB.Set(sB, chB);
+    input.transformA = xfA;
+    input.transformB = xfB;
+    input.useRadii = true;
+    b2SimplexCache cache;
+    cache.count = 0;
+    b2DistanceOutput output;
+    b2Distance(&output, &cache, &input);
+    if (out_dist) *out_dist = output.distance;
+    return output.distance < 10.0f * b2_epsilon;
+}
+
+// Exact match for `(ab_ok && b2TestOverlap(sA, sB)) || (ba_ok && b2TestOverlap(sB, sA))`, skipping GJK for clearly
+// separated / clearly overlapping circle-circle and circle-polygon pairs and avoiding redundant reverse GJK calls
+// outside the grazing floating-point boundary.
+bool shapes_overlap_fast(const b2Shape* sA, int32 chA, const b2Transform& xfA,
+                         const b2Shape* sB, int32 chB, const b2Transform& xfB,
+                         bool ab_ok, bool ba_ok) {
+    const b2Shape::Type ta = sA->GetType();
+    const b2Shape::Type tb = sB->GetType();
+    if (ta == b2Shape::e_circle && tb == b2Shape::e_circle) {
+        const auto* cA = static_cast<const b2CircleShape*>(sA);
+        const auto* cB = static_cast<const b2CircleShape*>(sB);
+        const b2Vec2 pA = b2Mul(xfA, cA->m_p);
+        const b2Vec2 pB = b2Mul(xfB, cB->m_p);
+        const float dx = pB.x - pA.x;
+        const float dy = pB.y - pA.y;
+        const float d2 = dx * dx + dy * dy;
+        const float rsum = cA->m_radius + cB->m_radius;
+        const float margin = 1e-4f * (1.0f + rsum);
+        const float hi = rsum + margin;
+        if (d2 > hi * hi) return false;
+        const float lo = rsum - margin;
+        if (lo > 0.0f && d2 < lo * lo) return true;
+    } else if ((ta == b2Shape::e_circle && tb == b2Shape::e_polygon) ||
+               (ta == b2Shape::e_polygon && tb == b2Shape::e_circle)) {
+        const bool a_cir = (ta == b2Shape::e_circle);
+        const auto* cir = static_cast<const b2CircleShape*>(a_cir ? sA : sB);
+        const auto* poly = static_cast<const b2PolygonShape*>(a_cir ? sB : sA);
+        const b2Transform& xfC = a_cir ? xfA : xfB;
+        const b2Transform& xfP = a_cir ? xfB : xfA;
+        const b2Vec2 cW = b2Mul(xfC, cir->m_p);
+        const b2Vec2 cL = b2MulT(xfP, cW);
+        const float rsum = cir->m_radius + poly->m_radius;
+        const float margin = 1e-4f * (1.0f + rsum + std::fabs(cL.x) + std::fabs(cL.y));
+        float max_sep = -std::numeric_limits<float>::max();
+        int32 best = 0;
+        const int32 n = poly->m_count;
+        for (int32 i = 0; i < n; i++) {
+            const float sep = b2Dot(poly->m_normals[i], cL - poly->m_vertices[i]);
+            if (sep > rsum + margin) return false;
+            if (sep > max_sep) {
+                max_sep = sep;
+                best = i;
+            }
+        }
+        if (max_sep <= -margin) return true;
+        const b2Vec2 v1 = poly->m_vertices[best];
+        const b2Vec2 v2 = poly->m_vertices[(best + 1 < n) ? best + 1 : 0];
+        const b2Vec2 e = v2 - v1;
+        const float ee = b2Dot(e, e);
+        b2Vec2 closest = v1;
+        if (ee > 0.0f) {
+            const float t = std::clamp(b2Dot(cL - v1, e) / ee, 0.0f, 1.0f);
+            closest = v1 + t * e;
+        }
+        const float d2 = b2DistanceSquared(cL, closest);
+        const float lo = rsum - margin;
+        if (lo > 0.0f && d2 < lo * lo) return true;
+    }
+    if (ab_ok) {
+        float dist = 0.0f;
+        if (b2_test_overlap_dir(sA, chA, xfA, sB, chB, xfB, &dist)) return true;
+        if (!ba_ok) return false;
+        const float scale = 1.0f + sA->m_radius + sB->m_radius +
+                            std::fabs(xfA.p.x - xfB.p.x) + std::fabs(xfA.p.y - xfB.p.y);
+        if (dist > 1e-4f * scale) return false;
+        return b2_test_overlap_dir(sB, chB, xfB, sA, chA, xfA, nullptr);
+    }
+    return ba_ok && b2_test_overlap_dir(sB, chB, xfB, sA, chA, xfA, nullptr);
+}
+
+inline bool colliders_overlap_fast(const StepCol& sa, const b2Transform& xfA,
+                                   const StepCol& sb, const b2Transform& xfB,
+                                   bool ab_ok, bool ba_ok) {
+    if (sa.is_aa_box && sb.is_aa_box) {
+        const float dx = std::max(0.0f, std::max(sa.aa_min_x - sb.aa_max_x, sb.aa_min_x - sa.aa_max_x));
+        const float dy = std::max(0.0f, std::max(sa.aa_min_y - sb.aa_max_y, sb.aa_min_y - sa.aa_max_y));
+        const float rsum = sa.aa_radius + sb.aa_radius;
+        const float margin = 1e-4f * (1.0f + rsum +
+                                      std::fabs(sa.aa_min_x) + std::fabs(sa.aa_max_x) +
+                                      std::fabs(sa.aa_min_y) + std::fabs(sa.aa_max_y) +
+                                      std::fabs(sb.aa_min_x) + std::fabs(sb.aa_max_x) +
+                                      std::fabs(sb.aa_min_y) + std::fabs(sb.aa_max_y));
+        const float d2 = dx * dx + dy * dy;
+        const float hi = rsum + margin;
+        if (d2 > hi * hi) return false;
+        const float lo = rsum - margin;
+        if (lo > 0.0f && d2 < lo * lo) return true;
+    }
+    if (!sa.multi_fixture && !sb.multi_fixture) {
+        return shapes_overlap_fast(sa.col->fixtures[0]->GetShape(), 0, xfA,
+                                   sb.col->fixtures[0]->GetShape(), 0, xfB, ab_ok, ba_ok);
+    }
+    for (b2Fixture* fa : sa.col->fixtures) {
+        const b2Shape* sA = fa->GetShape();
+        const int32 na = sA->GetChildCount();
+        for (int32 ca = 0; ca < na; ca++) {
+            const b2AABB& aabbA = fa->GetAABB(ca);
+            for (b2Fixture* fb : sb.col->fixtures) {
+                const b2Shape* sB = fb->GetShape();
+                const int32 nb = sB->GetChildCount();
+                for (int32 cb = 0; cb < nb; cb++) {
+                    if (!b2TestOverlap(aabbA, fb->GetAABB(cb))) continue;
+                    if (shapes_overlap_fast(sA, ca, xfA, sB, cb, xfB, ab_ok, ba_ok)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline void push_trigger_pair(std::vector<Pair>& out, const StepCol& sa, int32_t idx_a,
+                              const StepCol& sb, int32_t idx_b) {
+    const bool a_first = sa.id < sb.id;
+    const StepCol& lo = a_first ? sa : sb;
+    const StepCol& hi = a_first ? sb : sa;
+    Pair p;
+    p.key = (uint64_t(uint32_t(lo.id)) << 32) | uint32_t(hi.id);
+    p.a = lo.id;
+    p.b = hi.id;
+    p.step_idx_a = a_first ? idx_a : idx_b;
+    p.step_idx_b = a_first ? idx_b : idx_a;
+    p.col_a = lo.col;
+    p.col_b = hi.col;
+    p.epoch_a = lo.epoch;
+    p.epoch_b = hi.epoch;
+    p.trigger = true;
+    out.push_back(std::move(p));
+}
+
+inline void test_dirty_trig_candidate(const StepCol& self_s, int32_t self_idx, const b2Transform& self_xf,
+                                      const StepCol& os, int32_t o_idx, bool symmetric, std::vector<Pair>& out) {
+    if (o_idx == self_idx) return;
+    if (os.is_trigger && os.trigger_dirty && self_s.id >= os.id) return;
+    if (!self_s.own_body && self_s.host == os.host) return;
+    if (!self_s.moving && !os.moving) return;
+    const bool ab_ok = may_contact_step(self_s, os);
+    const bool ba_ok = os.is_trigger ? (symmetric ? ab_ok : may_contact_step(os, self_s)) : false;
+    if (!ab_ok && !ba_ok) return;
+    if (colliders_overlap_fast(self_s, self_xf, os, os.host->GetTransform(), ab_ok, ba_ok)) {
+        push_trigger_pair(out, self_s, self_idx, os, o_idx);
+    }
+}
+
+inline void test_dirty_solid_candidate(const StepCol& self_s, int32_t self_idx, const b2Transform& self_xf,
+                                       const StepCol& os, int32_t o_idx, std::vector<Pair>& out) {
+    if (!self_s.own_body && self_s.host == os.host) return;
+    if (!self_s.moving && !os.moving) return;
+    if (!may_contact_step(os, self_s)) return;
+    if (colliders_overlap_fast(os, os.host->GetTransform(), self_s, self_xf, true, false)) {
+        push_trigger_pair(out, self_s, self_idx, os, o_idx);
+    }
+}
+
 struct TriggerQuery final : b2QueryCallback {
     const StepCol* self_s = nullptr;
     int32_t self_idx = -1;
@@ -1323,7 +1661,7 @@ struct TriggerQuery final : b2QueryCallback {
     b2Transform self_xf;
     bool layer_matrix_symmetric = true;
     bool incremental = false;
-    std::unordered_map<uint64_t, Pair>* out = nullptr;
+    std::vector<Pair>* out = nullptr;
     bool ReportFixture(b2Fixture* g) override {
         Collider2D* o = detail::collider_of(g);
         if (!o || o == self_s->col || o->step_idx < 0) return true;
@@ -1338,8 +1676,13 @@ struct TriggerQuery final : b2QueryCallback {
         const bool ab_ok = may_contact_step(*self_s, os);
         const bool ba_ok = os.is_trigger ? (layer_matrix_symmetric ? ab_ok : may_contact_step(os, *self_s)) : false;
         if (!ab_ok && !ba_ok) return true;
-        const uint64_t key = pair_key(self_s->id, os.id);
-        if ((self_s->multi_fixture || os.multi_fixture) && out->count(key)) return true;
+        if (incremental) {
+            StepCol& os_mut = g_step_cols[size_t(o->step_idx)];
+            ensure_step_aabb(os_mut);
+            if (os_mut.max_x < self_s->min_x || os_mut.min_x > self_s->max_x ||
+                os_mut.max_y < self_s->min_y || os_mut.min_y > self_s->max_y)
+                return true;
+        }
         const b2Shape* self_shape = fixture->GetShape();
         const b2Shape* oshape = g->GetShape();
         const b2Transform& oxf = g->GetBody()->GetTransform();
@@ -1347,17 +1690,12 @@ struct TriggerQuery final : b2QueryCallback {
         for (int32 gc = 0; gc < ochildren; gc++) {
             // Match querying from both directions: if (A,B) misses on a grazing pair or asymmetric matrix row,
             // test (B,A) when both colliders are triggers and B's direction allows contact.
-            if ((ab_ok && b2TestOverlap(self_shape, child, oshape, gc, self_xf, oxf)) ||
-                (ba_ok && b2TestOverlap(oshape, gc, self_shape, child, oxf, self_xf))) {
-                Pair& p = (*out)[key];
-                const bool self_first = self_s->id < os.id;
-                p.a = self_first ? self_s->id : os.id;
-                p.b = self_first ? os.id : self_s->id;
-                p.step_idx_a = self_first ? self_idx : o->step_idx;
-                p.step_idx_b = self_first ? o->step_idx : self_idx;
-                p.epoch_a = self_first ? self_s->epoch : os.epoch;
-                p.epoch_b = self_first ? os.epoch : self_s->epoch;
-                p.trigger = true;
+            const bool hit = incremental
+                                 ? shapes_overlap_fast(self_shape, child, self_xf, oshape, gc, oxf, ab_ok, ba_ok)
+                                 : ((ab_ok && b2TestOverlap(self_shape, child, oshape, gc, self_xf, oxf)) ||
+                                    (ba_ok && b2TestOverlap(oshape, gc, self_shape, child, oxf, self_xf)));
+            if (hit) {
+                push_trigger_pair(*out, *self_s, self_idx, os, o->step_idx);
                 break;
             }
         }
@@ -1365,15 +1703,15 @@ struct TriggerQuery final : b2QueryCallback {
     }
 };
 
-// Incremental reverse query: a dirty solid collider queries only clean triggers (dirty triggers already cover
-// dirtyTrigger-vs-dirtySolid in TriggerQuery). Tests contact and b2TestOverlap in exact (trigger, solid) order.
+// Incremental reverse query fallback: a dirty solid collider queries only clean triggers (dirty triggers already cover
+// dirtyTrigger-vs-dirtySolid in TriggerQuery). Tests contact and overlap in exact (trigger, solid) order.
 struct DirtySolidTriggerQuery final : b2QueryCallback {
     const StepCol* self_s = nullptr;
     int32_t self_idx = -1;
     b2Fixture* fixture = nullptr;
     int32 child = 0;
     b2Transform self_xf;
-    std::unordered_map<uint64_t, Pair>* out = nullptr;
+    std::vector<Pair>* out = nullptr;
     bool ReportFixture(b2Fixture* g) override {
         Collider2D* o = detail::collider_of(g);
         if (!o || o == self_s->col || o->step_idx < 0) return true;
@@ -1382,23 +1720,18 @@ struct DirtySolidTriggerQuery final : b2QueryCallback {
         if (!self_s->own_body && self_s->host == os.host) return true;
         if (!self_s->moving && !os.moving) return true;
         if (!may_contact_step(os, *self_s)) return true;
-        const uint64_t key = pair_key(self_s->id, os.id);
-        if ((self_s->multi_fixture || os.multi_fixture) && out->count(key)) return true;
+        StepCol& os_mut = g_step_cols[size_t(o->step_idx)];
+        ensure_step_aabb(os_mut);
+        if (os_mut.max_x < self_s->min_x || os_mut.min_x > self_s->max_x ||
+            os_mut.max_y < self_s->min_y || os_mut.min_y > self_s->max_y)
+            return true;
         const b2Shape* self_shape = fixture->GetShape();
         const b2Shape* oshape = g->GetShape();
         const b2Transform& oxf = g->GetBody()->GetTransform();
         const int32 ochildren = oshape->GetChildCount();
         for (int32 gc = 0; gc < ochildren; gc++) {
-            if (b2TestOverlap(oshape, gc, self_shape, child, oxf, self_xf)) {
-                Pair& p = (*out)[key];
-                const bool self_first = self_s->id < os.id;
-                p.a = self_first ? self_s->id : os.id;
-                p.b = self_first ? os.id : self_s->id;
-                p.step_idx_a = self_first ? self_idx : o->step_idx;
-                p.step_idx_b = self_first ? o->step_idx : self_idx;
-                p.epoch_a = self_first ? self_s->epoch : os.epoch;
-                p.epoch_b = self_first ? os.epoch : self_s->epoch;
-                p.trigger = true;
+            if (shapes_overlap_fast(oshape, gc, oxf, self_shape, child, self_xf, true, false)) {
+                push_trigger_pair(*out, *self_s, self_idx, os, o->step_idx);
                 break;
             }
         }
@@ -1406,17 +1739,20 @@ struct DirtySolidTriggerQuery final : b2QueryCallback {
     }
 };
 
-// Overlapping trigger pairs, by each trigger's AABB query and Box2D's overlap test.
-// When incremental caching is enabled, unchanged trigger pairs are carried forward from the previous step and only
-// colliders whose pose, shape, host, or filter state changed query the broadphase.
-void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
+// Overlapping trigger pairs across frames and sub-steps.
+// Clean-clean trigger pairs are carried forward without broadphase queries or object-table locks; dirty colliders
+// check per-layer presence masks first and scan compact layer-bucketed tight AABBs (falling back to Box2D's dynamic
+// tree when the compatible candidate count exceeds kLinearScanThreshold).
+void find_trigger_pairs(std::vector<Pair>& out) {
     static profile::Counter* p_trig = nullptr;
     profile::Scope timed(physics_counter(p_trig, "physics2d: trigger_pairs"));
     const bool symmetric = g_layer_matrix_symmetric;
     const bool incremental = substep_cache_enabled() && !g_trigger_cache_dirty;
     g_trigger_cache_dirty = false;
+    g_trigger_used_tree_query = false;
 
     if (!incremental) {
+        g_trigger_used_tree_query = true;
         for (size_t si = 0; si < g_step_cols.size(); si++) {
             const StepCol& sc = g_step_cols[si];
             if (!sc.is_trigger) continue;
@@ -1441,63 +1777,224 @@ void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
         return;
     }
 
-    for (const auto& kv : g_pairs) {
-        const Pair& prev = kv.second;
+    const bool ptrs_safe = (g_pairs_retire_gen == g_collider_retire_gen);
+    for (const Pair& prev : g_pairs) {
         if (!prev.trigger) continue;
-        Collider2D* ca = live_collider(prev.a);
-        Collider2D* cb = live_collider(prev.b);
+        Collider2D* ca = ptrs_safe ? prev.col_a : live_collider(prev.a);
+        Collider2D* cb = ptrs_safe ? prev.col_b : live_collider(prev.b);
         if (!ca || !cb || ca->step_idx < 0 || cb->step_idx < 0) continue;
         const StepCol& sa = g_step_cols[size_t(ca->step_idx)];
         const StepCol& sb = g_step_cols[size_t(cb->step_idx)];
         if (sa.trigger_dirty || sb.trigger_dirty) continue;
         if (sa.epoch != prev.epoch_a || sb.epoch != prev.epoch_b) continue;
-        Pair& p = out[kv.first];
+        Pair p;
+        p.key = prev.key;
         p.a = prev.a;
         p.b = prev.b;
+        p.col_a = ca;
+        p.col_b = cb;
         p.step_idx_a = ca->step_idx;
         p.step_idx_b = cb->step_idx;
         p.epoch_a = sa.epoch;
         p.epoch_b = sb.epoch;
         p.trigger = true;
+        out.push_back(std::move(p));
     }
 
     if (g_step_dirty_count == 0) return;
 
-    for (size_t si = 0; si < g_step_cols.size(); si++) {
-        const StepCol& sc = g_step_cols[si];
-        if (!sc.trigger_dirty) continue;
-        Collider2D* c = sc.col;
-        const b2Transform& xf = sc.host->GetTransform();
+    // Collect dirty colliders that have at least one potentially compatible candidate in the world, along with the
+    // union of normal layers we actually need to bucket for linear AABB scans.
+    g_dirty_trig_todo.clear();
+    g_dirty_solid_todo.clear();
+    uint32_t needed_all_layers = 0;
+    uint32_t needed_ct_layers = 0;
+    bool need_override_all = false;
+    bool need_override_ct = false;
+
+    for (int32_t si : g_step_dirty_indices) {
+        const StepCol& sc = g_step_cols[size_t(si)];
         if (sc.is_trigger) {
+            const uint32_t target_layers = sc.moving ? g_step_normal_layers : g_step_normal_moving_layers;
+            const uint32_t base_mask =
+                sc.has_override ? (g_layer_trig_mask[sc.layer] | sc.include_layers) : g_layer_trig_mask[sc.layer];
+            const uint32_t compat = base_mask & target_layers;
+            if (compat == 0 && g_override_all_count == 0) continue;
+            if (g_override_all_count == 0 && !sc.has_override && compat == (1u << sc.layer) &&
+                g_layer_all_count[sc.layer] <= 1)
+                continue;
+            g_dirty_trig_todo.push_back(si);
+            needed_all_layers |= compat;
+            if (g_override_all_count > 0) need_override_all = true;
+        } else {
+            if (g_step_clean_trigger_count == 0) continue;
+            if (!sc.moving && g_step_clean_moving_trigger_count == 0) continue;
+            const uint32_t target_layers = sc.moving ? g_step_clean_trig_layers : g_step_clean_mov_trig_layers;
+            const uint32_t target_ovr = sc.moving ? g_override_ct_count : g_override_ct_moving_count;
+            const uint32_t base_mask =
+                sc.has_override ? (g_layer_rev_mask[sc.layer] | sc.include_layers) : g_layer_rev_mask[sc.layer];
+            const uint32_t compat = base_mask & target_layers;
+            if (compat == 0 && target_ovr == 0) continue;
+            g_dirty_solid_todo.push_back(si);
+            needed_ct_layers |= compat;
+            if (target_ovr > 0) need_override_ct = true;
+        }
+    }
+
+    if (g_dirty_trig_todo.empty() && g_dirty_solid_todo.empty()) return;
+
+    // Ensure tight AABBs are populated for active querying colliders before building buckets / scanning.
+    for (int32_t si : g_dirty_trig_todo) ensure_step_aabb(g_step_cols[size_t(si)]);
+    for (int32_t si : g_dirty_solid_todo) ensure_step_aabb(g_step_cols[size_t(si)]);
+
+    // Build compact flat tight-AABB buckets ONLY for the layers needed this step.
+    uint32_t all_cursor[32] = {};
+    uint32_t ct_cursor[32] = {};
+    if (needed_all_layers) {
+        uint32_t off = 0;
+        for (uint32_t m = needed_all_layers; m; m &= m - 1) {
+            const uint32_t lay = ctz32(m);
+            g_layer_all_start[lay] = off;
+            all_cursor[lay] = off;
+            off += g_layer_all_count[lay];
+        }
+        g_layer_all_buf.resize(off);
+    }
+    if (needed_ct_layers) {
+        uint32_t off = 0;
+        for (uint32_t m = needed_ct_layers; m; m &= m - 1) {
+            const uint32_t lay = ctz32(m);
+            g_layer_ct_start[lay] = off;
+            ct_cursor[lay] = off;
+            off += g_layer_ct_count[lay];
+        }
+        g_layer_ct_buf.resize(off);
+    }
+    if (need_override_all) {
+        g_override_all_buf.clear();
+        g_override_all_buf.reserve(g_override_all_count);
+    }
+    if (need_override_ct) {
+        g_override_ct_buf.clear();
+        g_override_ct_buf.reserve(g_override_ct_count);
+    }
+    const uint32_t any_needed = needed_all_layers | needed_ct_layers;
+    if (any_needed || need_override_all || need_override_ct) {
+        for (size_t si = 0; si < g_step_cols.size(); si++) {
+            StepCol& sc = g_step_cols[si];
+            if (sc.has_override) {
+                const bool put_all = need_override_all;
+                const bool put_ct = need_override_ct && !sc.trigger_dirty && sc.is_trigger;
+                if (!put_all && !put_ct) continue;
+                ensure_step_aabb(sc);
+                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                if (put_all) g_override_all_buf.push_back(fa);
+                if (put_ct) g_override_ct_buf.push_back(fa);
+            } else {
+                const uint32_t lbit = 1u << sc.layer;
+                if ((any_needed & lbit) == 0) continue;
+                const bool put_all = (needed_all_layers & lbit) != 0;
+                const bool put_ct = (needed_ct_layers & lbit) != 0 && !sc.trigger_dirty && sc.is_trigger;
+                if (!put_all && !put_ct) continue;
+                ensure_step_aabb(sc);
+                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                if (put_all) g_layer_all_buf[all_cursor[sc.layer]++] = fa;
+                if (put_ct) g_layer_ct_buf[ct_cursor[sc.layer]++] = fa;
+            }
+        }
+    }
+
+    // 1. Dirty triggers vs compatible colliders.
+    for (int32_t si : g_dirty_trig_todo) {
+        const StepCol& sc = g_step_cols[size_t(si)];
+        const uint32_t target_layers = sc.moving ? g_step_normal_layers : g_step_normal_moving_layers;
+        const uint32_t base_mask =
+            sc.has_override ? (g_layer_trig_mask[sc.layer] | sc.include_layers) : g_layer_trig_mask[sc.layer];
+        const uint32_t compat = base_mask & target_layers;
+        uint32_t cand_count = g_override_all_count;
+        for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_all_count[ctz32(m)];
+        const b2Transform& xf = sc.host->GetTransform();
+        if (cand_count <= kLinearScanThreshold) {
+            const float ax0 = sc.min_x, ay0 = sc.min_y, ax1 = sc.max_x, ay1 = sc.max_y;
+            for (uint32_t m = compat; m; m &= m - 1) {
+                const uint32_t lay = ctz32(m);
+                const FlatAabb* p = g_layer_all_buf.data() + g_layer_all_start[lay];
+                const FlatAabb* end = p + g_layer_all_count[lay];
+                for (; p != end; ++p) {
+                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) continue;
+                    test_dirty_trig_candidate(sc, si, xf, g_step_cols[size_t(p->step_idx)], p->step_idx, symmetric, out);
+                }
+            }
+            if (need_override_all) {
+                for (const FlatAabb& fa : g_override_all_buf) {
+                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) continue;
+                    test_dirty_trig_candidate(sc, si, xf, g_step_cols[size_t(fa.step_idx)], fa.step_idx, symmetric, out);
+                }
+            }
+        } else {
+            g_trigger_used_tree_query = true;
+            Collider2D* c = sc.col;
+            const b2AABB tight{{sc.min_x, sc.min_y}, {sc.max_x, sc.max_y}};
             for (b2Fixture* f : c->fixtures) {
                 const int32 nchild = f->GetShape()->GetChildCount();
                 for (int32 child = 0; child < nchild; child++) {
                     TriggerQuery q;
                     q.self_s = &sc;
-                    q.self_idx = int32_t(si);
+                    q.self_idx = si;
                     q.fixture = f;
                     q.child = child;
                     q.self_xf = xf;
                     q.layer_matrix_symmetric = symmetric;
                     q.incremental = true;
                     q.out = &out;
-                    g_world->QueryAABB(&q, f->GetAABB(child));
+                    g_world->QueryAABB(&q, sc.multi_fixture ? f->GetAABB(child) : tight);
+                }
+            }
+        }
+    }
+
+    // 2. Dirty solids vs compatible clean triggers.
+    for (int32_t si : g_dirty_solid_todo) {
+        const StepCol& sc = g_step_cols[size_t(si)];
+        const uint32_t target_layers = sc.moving ? g_step_clean_trig_layers : g_step_clean_mov_trig_layers;
+        const uint32_t base_mask =
+            sc.has_override ? (g_layer_rev_mask[sc.layer] | sc.include_layers) : g_layer_rev_mask[sc.layer];
+        const uint32_t compat = base_mask & target_layers;
+        uint32_t cand_count = g_override_ct_count;
+        for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_ct_count[ctz32(m)];
+        const b2Transform& xf = sc.host->GetTransform();
+        if (cand_count <= kLinearScanThreshold) {
+            const float ax0 = sc.min_x, ay0 = sc.min_y, ax1 = sc.max_x, ay1 = sc.max_y;
+            for (uint32_t m = compat; m; m &= m - 1) {
+                const uint32_t lay = ctz32(m);
+                const FlatAabb* p = g_layer_ct_buf.data() + g_layer_ct_start[lay];
+                const FlatAabb* end = p + g_layer_ct_count[lay];
+                for (; p != end; ++p) {
+                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) continue;
+                    test_dirty_solid_candidate(sc, si, xf, g_step_cols[size_t(p->step_idx)], p->step_idx, out);
+                }
+            }
+            if (need_override_ct) {
+                for (const FlatAabb& fa : g_override_ct_buf) {
+                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) continue;
+                    test_dirty_solid_candidate(sc, si, xf, g_step_cols[size_t(fa.step_idx)], fa.step_idx, out);
                 }
             }
         } else {
-            if (g_step_clean_trigger_count == 0) continue;
-            if (!sc.moving && g_step_clean_moving_trigger_count == 0) continue;
+            g_trigger_used_tree_query = true;
+            Collider2D* c = sc.col;
+            const b2AABB tight{{sc.min_x, sc.min_y}, {sc.max_x, sc.max_y}};
             for (b2Fixture* f : c->fixtures) {
                 const int32 nchild = f->GetShape()->GetChildCount();
                 for (int32 child = 0; child < nchild; child++) {
                     DirtySolidTriggerQuery q;
                     q.self_s = &sc;
-                    q.self_idx = int32_t(si);
+                    q.self_idx = si;
                     q.fixture = f;
                     q.child = child;
                     q.self_xf = xf;
                     q.out = &out;
-                    g_world->QueryAABB(&q, f->GetAABB(child));
+                    g_world->QueryAABB(&q, sc.multi_fixture ? f->GetAABB(child) : tight);
                 }
             }
         }
@@ -1505,22 +2002,40 @@ void find_trigger_pairs(std::unordered_map<uint64_t, Pair>& out) {
 }
 
 // Touching, enabled contacts of Box2D, grouped per collider pair.
-void find_collision_pairs(std::unordered_map<uint64_t, Pair>& out) {
+void find_collision_pairs(std::vector<Pair>& out) {
     static profile::Counter* p_coll = nullptr;
     profile::Scope timed(physics_counter(p_coll, "physics2d: collision_pairs"));
+    const size_t coll_begin = out.size();
     for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
         if (!ct->IsTouching() || !ct->IsEnabled()) continue;
         Collider2D* ca = detail::collider_of(ct->GetFixtureA());
         Collider2D* cb = detail::collider_of(ct->GetFixtureB());
         if (!ca || !cb || ca == cb) continue;
-        Pair& p = out[pair_key(ca->instance_id, cb->instance_id)];
-        p.a = std::min(ca->instance_id, cb->instance_id);
-        p.b = std::max(ca->instance_id, cb->instance_id);
+        const uint64_t k = pair_key(ca->instance_id, cb->instance_id);
+        Pair* pp = nullptr;
+        for (size_t i = coll_begin; i < out.size(); i++) {
+            if (out[i].key == k) {
+                pp = &out[i];
+                break;
+            }
+        }
+        if (!pp) {
+            out.emplace_back();
+            pp = &out.back();
+            pp->key = k;
+            const bool a_first = ca->instance_id < cb->instance_id;
+            pp->a = a_first ? ca->instance_id : cb->instance_id;
+            pp->b = a_first ? cb->instance_id : ca->instance_id;
+            pp->col_a = a_first ? ca : cb;
+            pp->col_b = a_first ? cb : ca;
+            pp->step_idx_a = a_first ? ca->step_idx : cb->step_idx;
+            pp->step_idx_b = a_first ? cb->step_idx : ca->step_idx;
+            pp->epoch_a = a_first ? ca->epoch : cb->epoch;
+            pp->epoch_b = a_first ? cb->epoch : ca->epoch;
+            pp->trigger = false;
+        }
+        Pair& p = *pp;
         const bool a_first = ca->instance_id == p.a;
-        p.step_idx_a = a_first ? ca->step_idx : cb->step_idx;
-        p.step_idx_b = a_first ? cb->step_idx : ca->step_idx;
-        p.epoch_a = a_first ? ca->epoch : cb->epoch;
-        p.epoch_b = a_first ? cb->epoch : ca->epoch;
         if (!p.info.presolve_velocity) {
             auto pv = g_presolve.find(ct);
             if (pv != g_presolve.end()) {
@@ -1589,33 +2104,36 @@ bool same_contact(const Pair& before, const Pair& now) {
 bool asleep(const Collider2D* c) { return !c || !c->host || !c->host->IsAwake() || c->host->GetType() == b2_staticBody; }
 
 // Exits, then Enters, then Stays; triggers before collisions in each. A pair whose kind or epochs changed is an Exit
-// of the old contact and an Enter of the new one.
-void make_events(const std::unordered_map<uint64_t, Pair>& now) {
+// of the old contact and an Enter of the new one. Sorts `now` by key in place so g_pairs stays sorted after swap.
+void make_events(std::vector<Pair>& now) {
     static profile::Counter* p_ev = nullptr;
     profile::Scope timed(physics_counter(p_ev, "physics2d: make_events"));
     g_events.clear();
-    g_sorted_now.clear();
-    g_sorted_now.reserve(now.size());
-    for (const auto& kv : now) g_sorted_now.push_back({kv.first, &kv.second, false});
-    std::sort(g_sorted_now.begin(), g_sorted_now.end(),
-              [](const SortedPair& x, const SortedPair& y) { return x.key < y.key; });
+    std::sort(now.begin(), now.end(), [](const Pair& x, const Pair& y) { return x.key < y.key; });
+    if (g_trigger_used_tree_query && now.size() > 1) {
+        size_t w = 1;
+        for (size_t r = 1; r < now.size(); r++) {
+            if (now[r].key != now[w - 1].key) {
+                if (w != r) now[w] = std::move(now[r]);
+                w++;
+            }
+        }
+        now.resize(w);
+    }
 
-    g_sorted_before.clear();
-    g_sorted_before.reserve(g_pairs.size());
-    for (const auto& kv : g_pairs) g_sorted_before.push_back({kv.first, &kv.second, false});
-    std::sort(g_sorted_before.begin(), g_sorted_before.end(),
-              [](const SortedPair& x, const SortedPair& y) { return x.key < y.key; });
+    g_before_continued.assign(g_pairs.size(), 0);
+    g_now_continued.assign(now.size(), 0);
 
     size_t bi = 0, ni = 0;
-    while (bi < g_sorted_before.size() && ni < g_sorted_now.size()) {
-        if (g_sorted_before[bi].key < g_sorted_now[ni].key) {
+    while (bi < g_pairs.size() && ni < now.size()) {
+        if (g_pairs[bi].key < now[ni].key) {
             bi++;
-        } else if (g_sorted_now[ni].key < g_sorted_before[bi].key) {
+        } else if (now[ni].key < g_pairs[bi].key) {
             ni++;
         } else {
-            if (same_contact(*g_sorted_before[bi].pair, *g_sorted_now[ni].pair)) {
-                g_sorted_before[bi].continued = true;
-                g_sorted_now[ni].continued = true;
+            if (same_contact(g_pairs[bi], now[ni])) {
+                g_before_continued[bi] = 1;
+                g_now_continued[ni] = 1;
             }
             bi++;
             ni++;
@@ -1633,9 +2151,9 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
     for (int pass = 0; pass < 2; pass++) {  // Exit
         const bool triggers = pass == 0;
         const uint8_t exit_bit = triggers ? player::kPhysicsTriggerExit2D : player::kPhysicsCollisionExit2D;
-        for (const SortedPair& sp : g_sorted_before) {
-            const Pair& p = *sp.pair;
-            if (p.trigger != triggers || sp.continued) continue;
+        for (size_t i = 0; i < g_pairs.size(); i++) {
+            const Pair& p = g_pairs[i];
+            if (p.trigger != triggers || g_before_continued[i]) continue;
             Collider2D* a = live_collider(p.a);
             Collider2D* b = live_collider(p.b);
             if (!g_settings.callbacks_on_disable) {
@@ -1665,9 +2183,9 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
     for (int pass = 0; pass < 2; pass++) {  // Enter
         const bool triggers = pass == 0;
         const uint8_t enter_bit = triggers ? player::kPhysicsTriggerEnter2D : player::kPhysicsCollisionEnter2D;
-        for (const SortedPair& sp : g_sorted_now) {
-            const Pair& p = *sp.pair;
-            if (p.trigger != triggers || sp.continued) continue;
+        for (size_t i = 0; i < now.size(); i++) {
+            const Pair& p = now[i];
+            if (p.trigger != triggers || g_now_continued[i]) continue;
             const StepCol* sa = step_col(p.step_idx_a);
             const StepCol* sb = step_col(p.step_idx_b);
             if (use_default_only && !any_early_callback) {
@@ -1688,9 +2206,9 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
     bool any_prior_callback = any_early_callback;
     for (int pass = 0; pass < 2; pass++) {  // Stay
         const bool triggers = pass == 0;
-        for (const SortedPair& sp : g_sorted_now) {
-            const Pair& p = *sp.pair;
-            if (p.trigger != triggers || !sp.continued) continue;
+        for (size_t i = 0; i < now.size(); i++) {
+            const Pair& p = now[i];
+            if (p.trigger != triggers || !g_now_continued[i]) continue;
             const StepCol* sa = step_col(p.step_idx_a);
             const StepCol* sb = step_col(p.step_idx_b);
             if (triggers) {
@@ -1770,7 +2288,7 @@ void log_summary() {
             colliders++;
             fixtures += c->fixtures.size();
         }
-    for (const auto& kv : g_pairs) (kv.second.trigger ? triggers : touching)++;
+    for (const Pair& p : g_pairs) (p.trigger ? triggers : touching)++;
     RLOG("physics2d", "step %llu: %zu bodies (%zu awake), %zu colliders (%zu fixtures), %zu touching pairs, "
          "%zu trigger pairs", static_cast<unsigned long long>(steps), bodies, awake, colliders, fixtures, touching,
          triggers);
@@ -1828,12 +2346,7 @@ bool trigger_stay_has_receiver(const Event& e) {
 void record_event_hash(int mode) {
     g_hash_steps++;
     uint64_t ph = 14695981039346656037ULL;
-    std::vector<uint64_t> pkeys;
-    pkeys.reserve(g_pairs.size());
-    for (const auto& kv : g_pairs) pkeys.push_back(kv.first);
-    std::sort(pkeys.begin(), pkeys.end());
-    for (uint64_t k : pkeys) {
-        const Pair& p = g_pairs.at(k);
+    for (const Pair& p : g_pairs) {
         ph = fnv1a_u32(ph, uint32_t(p.a));
         ph = fnv1a_u32(ph, uint32_t(p.b));
         ph = fnv1a_u32(ph, uint32_t(p.trigger ? 1u : 0u));
@@ -2017,6 +2530,7 @@ void step(float dt, uint32_t layers) {
     find_collision_pairs(g_pairs_next);
     make_events(g_pairs_next);
     g_pairs.swap(g_pairs_next);
+    g_pairs_retire_gen = g_collider_retire_gen;
 }
 
 }  // namespace
@@ -2105,10 +2619,12 @@ void layer_matrix_changed() {
 
 void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
     if (!a || !b) return;
-    g_trigger_cache_dirty = true;
     const uint64_t k = pair_key(a->instance_id, b->instance_id);
-    if (ignore) g_ignored.insert(k);
-    else g_ignored.erase(k);
+    const bool changed = ignore ? g_ignored.insert(k).second : (g_ignored.erase(k) != 0);
+    if (changed) {
+        a->trigger_cache.valid = false;
+        b->trigger_cache.valid = false;
+    }
     for (b2Fixture* f : a->fixtures) f->Refilter();
 }
 
@@ -2211,14 +2727,18 @@ void set_event_sink(EventSink sink) { g_sink = sink; }
 void set_default_event_sink(EventSink sink) { g_default_sink = sink; }
 
 bool touching(const Collider2D* a, const Collider2D* b) {
-    return detail::in_world(a) && detail::in_world(b) && g_pairs.count(pair_key(a->instance_id, b->instance_id)) != 0;
+    if (!detail::in_world(a) || !detail::in_world(b)) return false;
+    const uint64_t k = pair_key(a->instance_id, b->instance_id);
+    auto it = std::lower_bound(g_pairs.begin(), g_pairs.end(), k,
+                               [](const Pair& p, uint64_t key) { return p.key < key; });
+    return it != g_pairs.end() && it->key == k;
 }
 
 void touching_colliders(const Collider2D* c, std::vector<int32_t>& out) {
     if (!detail::in_world(c)) return;
-    for (const auto& kv : g_pairs) {
-        if (kv.second.a == c->instance_id) out.push_back(kv.second.b);
-        else if (kv.second.b == c->instance_id) out.push_back(kv.second.a);
+    for (const Pair& p : g_pairs) {
+        if (p.a == c->instance_id) out.push_back(p.b);
+        else if (p.b == c->instance_id) out.push_back(p.a);
     }
 }
 
@@ -2272,6 +2792,18 @@ void reset_for_test() {
     g_step_dirty_count = 0;
     g_step_clean_trigger_count = 0;
     g_step_clean_moving_trigger_count = 0;
+    g_step_normal_layers = 0;
+    g_step_normal_moving_layers = 0;
+    g_step_clean_trig_layers = 0;
+    g_step_clean_mov_trig_layers = 0;
+    std::memset(g_layer_all_count, 0, sizeof(g_layer_all_count));
+    std::memset(g_layer_ct_count, 0, sizeof(g_layer_ct_count));
+    g_override_all_count = 0;
+    g_override_ct_count = 0;
+    g_override_ct_moving_count = 0;
+    g_trigger_used_tree_query = false;
+    g_collider_retire_gen++;
+    g_pairs_retire_gen = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
         c->host = nullptr;
@@ -2292,9 +2824,16 @@ void reset_for_test() {
     g_world = nullptr;
     g_pairs.clear();
     g_pairs_next.clear();
+    g_before_continued.clear();
+    g_now_continued.clear();
     g_step_cols.clear();
-    g_sorted_now.clear();
-    g_sorted_before.clear();
+    g_step_dirty_indices.clear();
+    g_layer_all_buf.clear();
+    g_layer_ct_buf.clear();
+    g_override_all_buf.clear();
+    g_override_ct_buf.clear();
+    g_dirty_trig_todo.clear();
+    g_dirty_solid_todo.clear();
     g_dispatch_events.clear();
     g_saved_bodies.clear();
     g_write_order.clear();
