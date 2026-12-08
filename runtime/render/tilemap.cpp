@@ -490,6 +490,8 @@ struct TilemapRenderer::Cache {
         bool built = false;
         bool empty = true;
         Vector3 lo{0, 0, 0}, hi{0, 0, 0};  // combined built geometry bounds (local)
+        mutable Vector3 cell_lo{0, 0, 0}, cell_hi{0, 0, 0};  // cached cell-center bounds (local)
+        mutable bool cell_bounds_valid = false;
         int last_used = -1;                // the frame it was last in view
     };
     const Tilemap* tilemap = nullptr;
@@ -1390,8 +1392,10 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
             if (want && at == ch.cells.end()) {
                 ch.cells.push_back(p);
                 ch.sorted = false;
+                ch.cell_bounds_valid = false;
             } else if (!want && at != ch.cells.end()) {
                 ch.cells.erase(at);
+                ch.cell_bounds_valid = false;
             }
             ch.dirty = true;
         }
@@ -1419,28 +1423,35 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
     }
 }
 
-// A chunk's local bounds: its geometry's, or (not built, or stale) its cell centers grown by the sprites' reach.
+// A chunk's local bounds: its geometry's, or (not built, stale, or animated) its cell centers grown by the sprites'
+// all-frames reach so animated tiles whose later frames are wider than frame 0 are not culled prematurely.
 bool chunk_bounds(const Cache& c, const Cache::Chunk& ch, Vector3& lo, Vector3& hi) {
     if (ch.cells.empty()) return false;
-    if (ch.built && !ch.dirty && !(ch.empty && ch.has_anim)) {
+    if (ch.built && !ch.dirty && !ch.has_anim) {
         if (ch.empty) return false;
         lo = ch.lo;
         hi = ch.hi;
         return true;
     }
-    bool any = false;
-    for (const Vector3Int& p : ch.cells) {
-        const Vector3 q = cell_center(c.geometry, c.anchor, p);
-        if (!any) {
-            lo = hi = q;
-            any = true;
-        } else {
-            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
-            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    if (!ch.cell_bounds_valid) {
+        bool any = false;
+        Vector3 clo{0, 0, 0}, chi{0, 0, 0};
+        for (const Vector3Int& p : ch.cells) {
+            const Vector3 q = cell_center(c.geometry, c.anchor, p);
+            if (!any) {
+                clo = chi = q;
+                any = true;
+            } else {
+                clo = {std::min(clo.x, q.x), std::min(clo.y, q.y), std::min(clo.z, q.z)};
+                chi = {std::max(chi.x, q.x), std::max(chi.y, q.y), std::max(chi.z, q.z)};
+            }
         }
+        ch.cell_lo = clo;
+        ch.cell_hi = chi;
+        ch.cell_bounds_valid = true;
     }
-    lo = {lo.x - c.margin, lo.y - c.margin, lo.z - c.margin};
-    hi = {hi.x + c.margin, hi.y + c.margin, hi.z + c.margin};
+    lo = {ch.cell_lo.x - c.margin, ch.cell_lo.y - c.margin, ch.cell_lo.z - c.margin};
+    hi = {ch.cell_hi.x + c.margin, ch.cell_hi.y + c.margin, ch.cell_hi.z + c.margin};
     return true;
 }
 
@@ -1463,13 +1474,28 @@ bool box_visible(const Matrix4& local_to_clip, const Vector3& lo, const Vector3&
     return !(mx[0] < -1.0f || mn[0] > 1.0f || mx[1] < -1.0f || mn[1] > 1.0f);
 }
 
+// Total GPU + CPU staging byte budget for tilemap chunk prewarm and residency.
+constexpr size_t kPrewarmChunkByteBudget = size_t(16) << 20;
+
+size_t chunk_resident_bytes(const Cache::Chunk& ch) {
+    const size_t gpu_bytes = ch.static_vb_bytes.size() + ch.static_idx.size() * sizeof(uint16_t) +
+                             ch.anim_vb_bytes.size() + ch.anim_idx.size() * sizeof(uint16_t);
+    return gpu_bytes * 2;  // GPU buffer + CPU staging copy
+}
+
 // Gives back the geometry of chunks out of view for more than maxFrameAge frames, least recently used first, while
 // more than maxChunkCount chunks are built. Once a frame.
 void evict(TilemapRenderer* r, int frame) {
     Cache& c = *r->cache;
-    if (c.prewarmed) return;
     if (c.evicted_frame == frame) return;
     c.evicted_frame = frame;
+    if (c.prewarmed) {
+        size_t resident = 0;
+        for (const Cache::Chunk& ch : c.chunks)
+            if (ch.built) resident += chunk_resident_bytes(ch);
+        if (resident <= kPrewarmChunkByteBudget) return;
+        c.prewarmed = false;
+    }
     const size_t cap = size_t(std::max(0, r->max_chunk_count));
     if (c.built_count <= cap) return;
     std::vector<uint32_t> old;
@@ -1751,11 +1777,14 @@ void prewarm_sprite_textures(const Sprite* sp, std::unordered_set<Texture2D*>& s
     for (const Sprite::SecondaryTexture& st : sp->secondary_textures) warm_tex(st.texture);
 }
 
-void prewarm_one_tilemap(TilemapRenderer* r, int frame, std::unordered_set<Texture2D*>& seen_tex,
-                         size_t& renderers_warmed, size_t& chunks_built, size_t& anim_chunks, size_t& split_chunks,
-                         size_t& static_verts, size_t& anim_verts, size_t& tex_uploaded) {
-    if (!r || r->is_destroyed()) return;
-    if (!r->game_object || r->game_object->is_destroyed() || r->game_object->persistent_asset) return;
+void prewarm_one_tilemap(TilemapRenderer* r, int frame, size_t byte_budget, size_t& bytes_used,
+                         std::unordered_set<Texture2D*>& seen_tex, size_t& renderers_warmed, size_t& chunks_built,
+                         size_t& anim_chunks, size_t& split_chunks, size_t& static_verts, size_t& anim_verts,
+                         size_t& tex_uploaded) {
+    if (!r || r->is_destroyed() || !r->enabled) return;
+    if (!r->game_object || r->game_object->is_destroyed() || r->game_object->persistent_asset ||
+        !r->game_object->active_in_hierarchy())
+        return;
     Tilemap* tm = r->tilemap();
     if (!tm || tm->tiles.empty()) return;
 
@@ -1769,10 +1798,18 @@ void prewarm_one_tilemap(TilemapRenderer* r, int frame, std::unordered_set<Textu
 
     if (r->mode == 1) return;  // Individual mode has no chunk VBs
 
+    // Estimate worst-case GPU + CPU staging bytes for quad tiles; if over budget, keep lazy upload + eviction.
+    const size_t est_bytes = tm->tiles.size() * (4 * sizeof(TileVertexCol) + 6 * sizeof(uint16_t)) * 2;
+    if (bytes_used >= byte_budget || est_bytes > byte_budget - bytes_used) {
+        if (r->cache) r->cache->prewarmed = false;
+        return;
+    }
+
     refresh_structure(r, *tm, frame);
     Cache& c = *r->cache;
-    c.prewarmed = true;
     bool touched = false;
+    bool over_budget = false;
+    size_t renderer_bytes = 0;
     for (Cache::Chunk& ch : c.chunks) {
         if (!ch.built || ch.dirty) {
             build_chunk(c, *tm, ch);
@@ -1782,6 +1819,11 @@ void prewarm_one_tilemap(TilemapRenderer* r, int frame, std::unordered_set<Textu
             static_verts += ch.static_vert_count;
             anim_verts += ch.anim_vert_count;
             touched = true;
+        }
+        renderer_bytes += chunk_resident_bytes(ch);
+        if (bytes_used + renderer_bytes > byte_budget) {
+            over_budget = true;
+            break;
         }
         if (!ch.empty && device()) {
             const bool need_static = !ch.static_empty && (ch.static_gpu_dirty || !ch.static_vb || !ch.static_ib);
@@ -1793,26 +1835,29 @@ void prewarm_one_tilemap(TilemapRenderer* r, int frame, std::unordered_set<Textu
         }
         ch.last_used = frame;
     }
+    bytes_used += renderer_bytes;
+    c.prewarmed = !over_budget;
     if (touched) renderers_warmed++;
 }
 
 }  // namespace
 
-void prewarm_tilemap(TilemapRenderer* r) {
+void prewarm_tilemap(TilemapRenderer* r, size_t byte_budget) {
     std::unordered_set<Texture2D*> seen;
-    size_t rw = 0, cb = 0, ac = 0, sc = 0, sv = 0, av = 0, tu = 0;
-    prewarm_one_tilemap(r, frame_number(), seen, rw, cb, ac, sc, sv, av, tu);
+    size_t bytes_used = 0, rw = 0, cb = 0, ac = 0, sc = 0, sv = 0, av = 0, tu = 0;
+    prewarm_one_tilemap(r, frame_number(), byte_budget, bytes_used, seen, rw, cb, ac, sc, sv, av, tu);
 }
 
 void prewarm_scene_tilemaps() {
     const double t0 = platform::now();
     const int frame = frame_number();
     std::unordered_set<Texture2D*> seen;
-    size_t renderers_warmed = 0, chunks_built = 0, anim_chunks = 0, split_chunks = 0;
+    size_t bytes_used = 0, renderers_warmed = 0, chunks_built = 0, anim_chunks = 0, split_chunks = 0;
     size_t static_verts = 0, anim_verts = 0, tex_uploaded = 0;
     for (Object* o : objects_of_class_raw(ClassID::TilemapRenderer)) {
-        prewarm_one_tilemap(static_cast<TilemapRenderer*>(o), frame, seen, renderers_warmed, chunks_built, anim_chunks,
-                            split_chunks, static_verts, anim_verts, tex_uploaded);
+        prewarm_one_tilemap(static_cast<TilemapRenderer*>(o), frame, kPrewarmChunkByteBudget, bytes_used, seen,
+                            renderers_warmed, chunks_built, anim_chunks, split_chunks, static_verts, anim_verts,
+                            tex_uploaded);
     }
     if (renderers_warmed > 0 || tex_uploaded > 0) {
         RLOG("tilemap",

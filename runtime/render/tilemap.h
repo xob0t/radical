@@ -286,9 +286,10 @@ struct TilemapCacheStats {
     uint64_t anim_rebuilds = 0;  // animated-layer-only rebuilds (static layer untouched), all time
 };
 TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r);
-// Prebuilds all chunks of one renderer (Chunk mode) and resolves/uploads all tile and animation-frame textures.
-void prewarm_tilemap(TilemapRenderer* r);
-// Prewarms every live scene TilemapRenderer (called at scene load).
+// Prebuilds all chunks of one renderer (Chunk mode) within `byte_budget` (GPU + CPU staging) and resolves/uploads all
+// tile and animation-frame textures. Renderers over budget keep lazy upload and maxFrameAge eviction.
+void prewarm_tilemap(TilemapRenderer* r, size_t byte_budget = size_t(16) << 20);
+// Prewarms every live enabled/active scene TilemapRenderer within the scene chunk byte budget (called at scene load).
 void prewarm_scene_tilemaps();
 // The cells of the chunks in view at the last prepare, in draw order (chunks, then cells, by the sort order).
 void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& out);

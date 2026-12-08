@@ -796,6 +796,69 @@ void test_gpu_cache_and_patch_invariants() {
         flush_graveyard();
     }
 
+    // 7. Review invariants: disabled/inactive renderers are not prewarmed, over-budget maps keep eviction active,
+    //    and prebuilt animated chunks keep conservative all-frames culling bounds.
+    {
+        // Disabled and inactive renderers skipped by prewarm_scene_tilemaps().
+        Scene sc_dis = make_scene();
+        sc_dis.r->set_shared_material(0, mat);
+        sc_dis.r->enabled = false;
+        Scene sc_inact = make_scene();
+        sc_inact.r->set_shared_material(0, mat);
+        sc_inact.go->set_active_self(false);
+        prewarm_scene_tilemaps();
+        expect(tilemap_cache_stats(sc_dis.r).built == 0, "disabled TilemapRenderer is skipped by prewarm_scene_tilemaps");
+        expect(tilemap_cache_stats(sc_inact.r).built == 0, "inactive TilemapRenderer is skipped by prewarm_scene_tilemaps");
+        free_scene(sc_dis);
+        free_scene(sc_inact);
+
+        // Over-budget tilemap skips chunk prewarm and retains max_frame_age eviction.
+        Scene sc_big = make_scene();
+        sc_big.r->set_shared_material(0, mat);
+        sc_big.r->max_chunk_count = 4;
+        sc_big.r->max_frame_age = 2;
+        prewarm_tilemap(sc_big.r, /*byte_budget=*/256);
+        expect(tilemap_cache_stats(sc_big.r).built == 0, "over-budget tilemap skips chunk prewarm");
+        tilemap_prepare_view(sc_big.r, view(0, 0), 1, true);
+        tilemap_prepare_view(sc_big.r, view(8.5f, 8.5f), 2, true);
+        expect(tilemap_cache_stats(sc_big.r).built > 4, "lazy build populates chunks for over-budget tilemap");
+        tilemap_prepare_view(sc_big.r, view(8.5f, 8.5f), 20, true);
+        expect(tilemap_cache_stats(sc_big.r).built <= 4, "over-budget tilemap still evicts chunks past maxFrameAge");
+        free_scene(sc_big);
+
+        // Prebuilt animated chunk with narrow frame 0 (0.2 wide) and wide frame 1 (4.0 wide) uses all-frames bounds.
+        Sprite* narrow = make_sized_quad_sprite(tex_a, 0.2f, 0.2f);
+        Sprite* wide = make_sized_quad_sprite(tex_b, 4.0f, 4.0f);
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd;
+        cd.sprite = narrow;
+        cd.animated = true;
+        cd.anim.sprites = {narrow, wide};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        player::state.time = 0.0;
+        prewarm_tilemap(r);
+        // Viewport centered at (2.2, 0) with half-extent 1.0 covers [1.2, 3.2]: outside narrow [-0.1, 0.1]
+        // but overlapping wide [-2.0, 2.0]. Conservative all-frames bounds must keep the chunk visible.
+        const size_t vis = tilemap_prepare_view(r, view(2.2f, 0.0f), 1, true);
+        expect(vis == 1, "prebuilt animated chunk keeps conservative all-frames bounds so wider later frame is not culled");
+
+        retire_object(go);
+        retire_object(narrow);
+        retire_object(wide);
+        flush_graveyard();
+    }
+
     // 4. Overlap tolerance in can_bucket rejects sub-millimetre (5e-4) overlap that old 1e-3 tolerance allowed.
     {
         Sprite* slight_a = make_sized_quad_sprite(tex_a, 1.0005f, 1.0f);
