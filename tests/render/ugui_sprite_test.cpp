@@ -563,6 +563,94 @@ void test_defaults_survive_retirement() {
     expect(sprite_mat2 && !sprite_mat2->is_destroyed(), "default_sprite_material() is recreated after it retires");
 }
 
+void test_mesh_and_canvas_renderer_reuse() {
+    using namespace radical;
+    using namespace radical::render;
+
+    auto* go = new GameObject();
+    go->name = "ReuseUI";
+    auto* cr = new CanvasRenderer();
+    go->add_component(cr);
+
+    auto* m = new Mesh();
+    const float v_a[12] = {0, 0, 0, 0, 10, 0, 10, 10, 0, 10, 0, 0};
+    const float v_b[12] = {1, 2, 0, 1, 12, 0, 11, 12, 0, 11, 2, 0};
+    const float v_c[12] = {2, 4, 0, 2, 14, 0, 12, 14, 0, 12, 4, 0};
+    const uint32_t i_a[6] = {0, 1, 2, 0, 2, 3};
+    const uint32_t i_b[6] = {0, 2, 3, 0, 1, 2};
+
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_a), 4);
+    m->set_indices(0, 0, i_a, 6, false, 0);
+    const uint64_t rev0 = m->revision();
+
+    // 1. Byte-identical channel and index writes preserve revision.
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_a), 4);
+    m->set_indices(0, 0, i_a, 6, false, 0);
+    expect(m->revision() == rev0, "Mesh: byte-identical set_channel/set_indices do not bump revision");
+
+    // 2. First mutation switches to an uninterned blob; second same-size mutation overwrites in place.
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_b), 4);
+    const MeshBlob* pos_blob_1 = m->channel(0);
+    const uint64_t rev1 = m->revision();
+    expect(pos_blob_1 && !(pos_blob_1->flags & MeshBlob::kInterned) && rev1 != rev0,
+           "Mesh: mutating an existing channel produces an uninterned blob and bumps revision");
+
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_c), 4);
+    const MeshBlob* pos_blob_2 = m->channel(0);
+    expect(pos_blob_2 == pos_blob_1 && m->revision() != rev1,
+           "Mesh: repeated same-size set_channel overwrites the uninterned blob in place");
+    std::vector<uint8_t> readback;
+    expect(m->get_channel(0, gfx::AttribFormat::Float32, 3, readback) &&
+               readback.size() == sizeof(v_c) && std::memcmp(readback.data(), v_c, sizeof(v_c)) == 0,
+           "Mesh: in-place overwritten channel reads back exact bytes");
+
+    m->set_indices(0, 0, i_b, 6, false, 0);
+    const MeshBlob* idx_blob_1 = m->indices(0);
+    m->set_indices(0, 0, i_a, 6, false, 0);
+    const MeshBlob* idx_blob_2 = m->indices(0);
+    expect(idx_blob_1 && !(idx_blob_1->flags & MeshBlob::kInterned) && idx_blob_2 == idx_blob_1,
+           "Mesh: repeated same-size set_indices overwrites the uninterned index blob in place");
+
+    // 3. CanvasRenderer::set_mesh skips unchanged revision and skips byte-identical rebuilt meshes.
+    cr->set_mesh(m);
+    expect(cr->data() != nullptr, "CanvasRenderer::set_mesh allocates Data");
+    const uint64_t mv0 = cr->data()->mesh_version;
+    const uint8_t* ch0_buf = cr->data()->mesh_data.channels[0].data.data();
+
+    cr->set_mesh(m);
+    expect(cr->data()->mesh_version == mv0,
+           "CanvasRenderer::set_mesh with same Mesh and revision does not bump mesh_version");
+
+    // Simulate Graphic.workerMesh: clear and refill with byte-identical vertices/indices.
+    m->clear(false);
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_c), 4);
+    m->set_indices(0, 0, i_a, 6, false, 0);
+    expect(m->channel(0) && !(m->channel(0)->flags & MeshBlob::kInterned),
+           "Mesh: after clear(), new channels stay uninterned");
+    cr->set_mesh(m);
+    expect(cr->data()->mesh_version == mv0 && cr->data()->mesh_data.channels[0].data.data() == ch0_buf,
+           "CanvasRenderer::set_mesh with byte-identical rebuilt mesh keeps mesh_version and buffer capacity");
+
+    // 4. Actual geometry change bumps mesh_version while reusing channel buffer capacity.
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_a), 4);
+    cr->set_mesh(m);
+    const uint64_t mv1 = cr->data()->mesh_version;
+    expect(mv1 != mv0 && cr->data()->mesh_data.channels[0].data.data() == ch0_buf &&
+               std::memcmp(cr->data()->mesh_data.channels[0].data.data(), v_a, sizeof(v_a)) == 0,
+           "CanvasRenderer::set_mesh updates changed bytes in place without reallocating channel buffer");
+
+    // 5. Repeated SetMesh(nullptr) bumps mesh_version only when clearing non-empty mesh data.
+    cr->set_mesh(nullptr);
+    const uint64_t mv2 = cr->data()->mesh_version;
+    expect(mv2 != mv1 && cr->data()->mesh_data.empty(), "CanvasRenderer::set_mesh(nullptr) clears mesh and bumps version");
+    cr->set_mesh(nullptr);
+    expect(cr->data()->mesh_version == mv2, "CanvasRenderer::set_mesh(nullptr) on empty renderer is a no-op");
+
+    retire_object(m);
+    retire_object(go);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -573,6 +661,7 @@ int main() {
     test_canvas_renderer_and_sprite_lifecycle();
     test_renderer_components_lifetime();
     test_defaults_survive_retirement();
+    test_mesh_and_canvas_renderer_reuse();
     if (g_failures > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);
         return 1;

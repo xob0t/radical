@@ -284,6 +284,7 @@ private:
     uint64_t revision_ = next_revision();
     uint16_t channel_mask_ = 0;
     uint16_t submesh_count_ = 1;  // Unity: a new or cleared mesh has one (empty) submesh
+    bool ever_mutated_ = false;   // true once cleared or overwritten: skip BlobTable interning for dynamic updates
 };
 
 class Shader final : public Object {

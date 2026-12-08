@@ -2627,58 +2627,117 @@ void CanvasRenderer::set_mesh(Mesh* m) {
     Mesh* live = (m && !m->is_destroyed()) ? m : nullptr;
     if (!live) {
         if (data_) {
+            const bool had_mesh = (data_->source_mesh != nullptr || !data_->mesh_data.empty());
             data_->source_mesh = nullptr;
-            data_->mesh_data.clear();
-            data_->mesh_version = next_canvas_mesh_version();
-            if (data_->gpu_cache) data_->gpu_cache->release_all();
+            data_->mesh_data.source_mesh_rev = 0;
+            if (had_mesh) {
+                data_->mesh_data.clear();
+                data_->mesh_version = next_canvas_mesh_version();
+                if (data_->gpu_cache) data_->gpu_cache->release_all();
+            }
         }
         return;
     }
     Data& d = ensure_data();
-    d.source_mesh = live;
-    d.mesh_data.clear();
-    d.mesh_version = next_canvas_mesh_version();
-    if (d.gpu_cache) d.gpu_cache->release_all();
-    if (d.source_mesh->vertex_count() <= 0 || d.source_mesh->submesh_count() <= 0) return;
+    const uint64_t rev = live->revision();
+    const uint32_t rev32 = (rev != 0 && rev <= 0xffffffffull) ? uint32_t(rev) : 0u;
+    if (rev32 != 0 && d.source_mesh == live && d.mesh_data.source_mesh_rev == rev32) return;
 
-    d.mesh_data.vertex_count = d.source_mesh->vertex_count();
-    for (int ch = 0; ch < Mesh::kChannels; ch++) {
-        const MeshBlob* b = d.source_mesh->channel(ch);
-        if (!b || !b->size || (b->flags & MeshBlob::kNoCpuData)) continue;
-        CanvasMesh::Channel out;
-        out.ch = ch;
-        out.format = b->format;
-        out.dim = b->dim;
-        out.data.assign(b->data(), b->data() + b->size);
-        d.mesh_data.channels.push_back(std::move(out));
+    d.source_mesh = live;
+    d.mesh_data.source_mesh_rev = rev32;
+    if (live->vertex_count() <= 0 || live->submesh_count() <= 0) {
+        if (!d.mesh_data.empty()) {
+            d.mesh_data.clear();
+            d.mesh_data.source_mesh_rev = rev32;
+            d.mesh_version = next_canvas_mesh_version();
+            if (d.gpu_cache) d.gpu_cache->release_all();
+        }
+        return;
     }
-    for (int s = 0; s < d.source_mesh->submesh_count(); s++) {
-        const MeshBlob* ib = d.source_mesh->indices(s);
+
+    bool changed = (d.mesh_data.vertex_count != live->vertex_count());
+    d.mesh_data.vertex_count = live->vertex_count();
+
+    size_t ci = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ch++) {
+        const MeshBlob* b = live->channel(ch);
+        if (!b || !b->size || (b->flags & MeshBlob::kNoCpuData)) continue;
+        if (ci == d.mesh_data.channels.size()) {
+            d.mesh_data.channels.emplace_back();
+            changed = true;
+        }
+        CanvasMesh::Channel& out = d.mesh_data.channels[ci++];
+        if (out.ch != ch || out.format != b->format || out.dim != b->dim || out.data.size() != b->size ||
+            std::memcmp(out.data.data(), b->data(), b->size) != 0) {
+            out.ch = ch;
+            out.format = b->format;
+            out.dim = b->dim;
+            out.data.resize(b->size);
+            std::memcpy(out.data.data(), b->data(), b->size);
+            changed = true;
+        }
+    }
+    if (d.mesh_data.channels.size() != ci) {
+        d.mesh_data.channels.resize(ci);
+        changed = true;
+    }
+
+    static std::vector<uint8_t> quad_scratch;
+    size_t si = 0;
+    for (int s = 0; s < live->submesh_count(); s++) {
+        const MeshBlob* ib = live->indices(s);
         if (!ib || !ib->size || (ib->flags & MeshBlob::kNoCpuData)) continue;
-        CanvasMesh::SubMesh sm;
-        sm.topology = d.source_mesh->topology(s);
-        sm.base_vertex = d.source_mesh->base_vertex(s);
-        if (sm.topology == 2) {
+        if (si == d.mesh_data.submeshes.size()) {
+            d.mesh_data.submeshes.emplace_back();
+            changed = true;
+        }
+        CanvasMesh::SubMesh& sm = d.mesh_data.submeshes[si++];
+        int32_t topo = live->topology(s);
+        const int32_t bv = live->base_vertex(s);
+        const bool i32 = (ib->format == gfx::AttribFormat::UInt32);
+        uint32_t ic = 0;
+        const uint8_t* src_ptr = nullptr;
+        size_t src_bytes = 0;
+        if (topo == 2) {
             // Convert quads to triangles.
-            uint32_t quads = ib->count() / 4;
-            sm.topology = 0;
-            sm.index32 = (ib->format == gfx::AttribFormat::UInt32);
-            sm.index_count = quads * 6;
-            size_t is = sm.index32 ? 4 : 2;
-            sm.data.resize(size_t(sm.index_count) * is);
+            const uint32_t quads = ib->count() / 4;
+            topo = 0;
+            ic = quads * 6;
+            const size_t is = i32 ? 4u : 2u;
+            src_bytes = size_t(ic) * is;
+            quad_scratch.resize(src_bytes);
             size_t o = 0;
             for (uint32_t q = 0; q < quads; q++) {
                 for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) {
-                    std::memcpy(sm.data.data() + o, ib->data() + size_t(q * 4 + k) * is, is);
+                    std::memcpy(quad_scratch.data() + o, ib->data() + size_t(q * 4 + k) * is, is);
                     o += is;
                 }
             }
+            src_ptr = quad_scratch.data();
         } else {
-            sm.index32 = (ib->format == gfx::AttribFormat::UInt32);
-            sm.index_count = ib->count();
-            sm.data.assign(ib->data(), ib->data() + ib->size);
+            ic = ib->count();
+            src_ptr = ib->data();
+            src_bytes = ib->size;
         }
-        d.mesh_data.submeshes.push_back(std::move(sm));
+        if (sm.topology != topo || sm.base_vertex != bv || sm.index32 != i32 || sm.index_count != ic ||
+            sm.data.size() != src_bytes || (src_bytes != 0 && std::memcmp(sm.data.data(), src_ptr, src_bytes) != 0)) {
+            sm.topology = topo;
+            sm.base_vertex = bv;
+            sm.index32 = i32;
+            sm.index_count = ic;
+            sm.data.resize(src_bytes);
+            if (src_bytes) std::memcpy(sm.data.data(), src_ptr, src_bytes);
+            changed = true;
+        }
+    }
+    if (d.mesh_data.submeshes.size() != si) {
+        d.mesh_data.submeshes.resize(si);
+        changed = true;
+    }
+
+    if (changed) {
+        d.mesh_version = next_canvas_mesh_version();
+        if (d.gpu_cache) d.gpu_cache->release_all();
     }
 }
 
@@ -3018,7 +3077,10 @@ void forget_mesh_in_ui(const Mesh* m) {
     notify_ui_structure_changed();
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
         auto* cr = static_cast<CanvasRenderer*>(o);
-        if (cr->data_ && cr->data_->source_mesh == m) cr->data_->source_mesh = nullptr;
+        if (cr->data_ && cr->data_->source_mesh == m) {
+            cr->data_->source_mesh = nullptr;
+            cr->data_->mesh_data.source_mesh_rev = 0;
+        }
     }
 }
 

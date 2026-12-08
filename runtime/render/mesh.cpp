@@ -115,6 +115,41 @@ MeshBlob* make_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void*
     return b;
 }
 
+// Private uninterned blob for runtime-mutated meshes (e.g. TextMeshPro / UGUI dynamic rebuilds):
+// skips BlobTable hashing/probing/removal and enables zero-allocation in-place overwrites.
+MeshBlob* make_uninterned_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void* data, size_t size) {
+    void* mem = ::operator new(sizeof(MeshBlob) + size);
+    auto* b = new (mem) MeshBlob();
+    b->size = uint32_t(size);
+    b->hash = 0;
+    b->format = format;
+    b->dim = uint8_t(dim);
+    b->kind = kind;
+    b->flags = 0;
+    b->refs = 1;
+    if (size && data) std::memcpy(const_cast<uint8_t*>(b->data()), data, size);
+    else if (size) std::memset(const_cast<uint8_t*>(b->data()), 0, size);
+    return b;
+}
+
+MeshBlob* make_uninterned_blob_resized(uint8_t kind, gfx::AttribFormat format, int dim, const void* src,
+                                       size_t src_size, size_t new_size) {
+    void* mem = ::operator new(sizeof(MeshBlob) + new_size);
+    auto* b = new (mem) MeshBlob();
+    b->size = uint32_t(new_size);
+    b->hash = 0;
+    b->format = format;
+    b->dim = uint8_t(dim);
+    b->kind = kind;
+    b->flags = 0;
+    b->refs = 1;
+    uint8_t* dst = const_cast<uint8_t*>(b->data());
+    const size_t copy_n = std::min(src_size, new_size);
+    if (copy_n && src) std::memcpy(dst, src, copy_n);
+    if (new_size > copy_n) std::memset(dst + copy_n, 0, new_size - copy_n);
+    return b;
+}
+
 
 size_t gpu_index_count(const MeshBlob* b) {
     size_t n = b->count();
@@ -496,15 +531,10 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         RWARN("mesh", "'%s': channel %d not set: the mesh isn't readable", name.c_str(), ch);
         return;
     }
-    changed();
-    // Fast path: non-empty channel update/insert into inline channels_[0..2] without 14-channel gather/scatter.
+    // Fast path: non-empty channel update/insert without 14-channel gather/scatter.
     const bool resizing_other_channels = (ch == 0 && count > 0 && count != vertex_count_ && (channel_mask_ & ~uint16_t(1u)) != 0);
     if (count > 0 && !resizing_other_channels) {
-        if (ch == 0) {
-            if (!recalc) freeze_submesh_bounds();
-            vertex_count_ = count;
-            if (submesh_count_ == 0) set_submesh_count(1);
-        } else if (count != vertex_count_) {
+        if (ch != 0 && count != vertex_count_) {
             static LogOnceLimit logged;
             if (log_once_take(logged, 8) < 8)
                 RWARN("mesh", "'%s': channel %d set with %d elements, but the mesh has %d vertices (ignored, as Unity does)",
@@ -514,18 +544,55 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         const bool present = has_channel(ch);
         const int total = popcount16(channel_mask_);
         if (present || total < 3) {
-            MeshBlob* b =
-                make_blob(MeshBlob::Vertex, format, dim, data, size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim));
+            const size_t bytes = size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim);
             if (present) {
                 MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(ch));
-                unref(*slot);
+                MeshBlob* cur = *slot;
+                // Byte-identical channel write: keep existing blob and revision untouched.
+                if (cur && !(cur->flags & MeshBlob::kNoCpuData) && cur->format == format && cur->dim == dim &&
+                    cur->size == bytes && (bytes == 0 || std::memcmp(cur->data(), data, bytes) == 0)) {
+                    if (ch == 0) {
+                        vertex_count_ = count;
+                        if (submesh_count_ == 0) set_submesh_count(1);
+                        if (recalc) recalculate_bounds();
+                    }
+                    return;
+                }
+                if (ch == 0) {
+                    if (!recalc) freeze_submesh_bounds();
+                    vertex_count_ = count;
+                    if (submesh_count_ == 0) set_submesh_count(1);
+                }
+                ever_mutated_ = true;
+                // In-place overwrite when exclusively owned, uninterned, and not yet uploaded to GPU.
+                if (cur && cur->refs == 1 &&
+                    !(cur->flags & (MeshBlob::kInterned | MeshBlob::kUploaded | MeshBlob::kNoCpuData)) &&
+                    cur->format == format && cur->dim == dim && cur->size == bytes) {
+                    if (bytes) std::memcpy(const_cast<uint8_t*>(cur->data()), data, bytes);
+                    changed();
+                    if (ch == 0 && recalc) recalculate_bounds();
+                    return;
+                }
+                MeshBlob* b = make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes);
+                unref(cur);
                 *slot = b;
-            } else {
-                const int k = popcount16(channel_mask_ & ((1u << ch) - 1));
-                for (int i = total; i > k; i--) channels_[i] = channels_[i - 1];
-                channels_[k] = b;
-                channel_mask_ |= uint16_t(1u << ch);
+                changed();
+                if (ch == 0 && recalc) recalculate_bounds();
+                return;
             }
+            if (ch == 0) {
+                if (!recalc) freeze_submesh_bounds();
+                vertex_count_ = count;
+                if (submesh_count_ == 0) set_submesh_count(1);
+            }
+            MeshBlob* b = (dynamic || ever_mutated_)
+                              ? make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes)
+                              : make_blob(MeshBlob::Vertex, format, dim, data, bytes);
+            const int k = popcount16(channel_mask_ & ((1u << ch) - 1));
+            for (int i = total; i > k; i--) channels_[i] = channels_[i - 1];
+            channels_[k] = b;
+            channel_mask_ |= uint16_t(1u << ch);
+            changed();
             if (ch == 0 && recalc) recalculate_bounds();
             return;
         }
@@ -538,6 +605,8 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
             if (recalc) recalculate_bounds();
             return;
         }
+        ever_mutated_ = true;
+        changed();
         unref(all[ch]);
         all[ch] = nullptr;
         scatter(all);
@@ -548,13 +617,13 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         // unless they're recalculated below (Unity recalculates them only when asked).
         if (!recalc) freeze_submesh_bounds();
         if (count != vertex_count_) {
+            ever_mutated_ = true;
             // A new vertex count: other channels keep their data, cut or padded with zeros.
             for (int k = 1; k < kChannels; k++) {
                 MeshBlob* b = all[k];
                 if (!b) continue;
-                std::vector<uint8_t> resized(size_t(count) * b->element_bytes(), 0);
-                std::memcpy(resized.data(), b->data(), std::min<size_t>(resized.size(), b->size));
-                all[k] = make_blob(MeshBlob::Vertex, b->format, b->dim, resized.data(), resized.size());
+                const size_t new_size = size_t(count) * b->element_bytes();
+                all[k] = make_uninterned_blob_resized(MeshBlob::Vertex, b->format, b->dim, b->data(), b->size, new_size);
                 unref(b);
             }
             vertex_count_ = count;
@@ -567,10 +636,15 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
                   name.c_str(), ch, count, vertex_count_);
         return;
     }
-    MeshBlob* b = make_blob(MeshBlob::Vertex, format, dim, data, size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim));
+    const size_t bytes = size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim);
+    if (all[ch]) ever_mutated_ = true;
+    MeshBlob* b = (dynamic || ever_mutated_)
+                      ? make_uninterned_blob(MeshBlob::Vertex, format, dim, data, bytes)
+                      : make_blob(MeshBlob::Vertex, format, dim, data, bytes);
     unref(all[ch]);
     all[ch] = b;
     scatter(all);
+    changed();
     if (ch == 0 && recalc) recalculate_bounds();
 }
 
@@ -631,7 +705,6 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
         RWARN("mesh", "'%s': indices not set: the mesh isn't readable", name.c_str());
         return;
     }
-    changed();
     bool fits16 = true;
     for (int i = 0; i < count; i++) {
         if (int64_t(idx[i]) + base_vertex >= vertex_count_ || int64_t(idx[i]) + base_vertex < 0) {
@@ -647,22 +720,48 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
     } else if (submesh >= submesh_count_) {
         set_submesh_count(submesh + 1);
     }
-    MeshBlob* b;
-    uint8_t kind = uint8_t(MeshBlob::Indices + topology);
+    const uint8_t kind = uint8_t(MeshBlob::Indices + topology);
+    const gfx::AttribFormat fmt = fits16 ? gfx::AttribFormat::UInt16 : gfx::AttribFormat::UInt32;
+    const size_t bytes = size_t(count) * (fits16 ? 2u : 4u);
+    uint16_t stack_v[64];
+    std::vector<uint16_t> heap_v;
+    const void* src_bytes = idx;
     if (fits16) {
-        uint16_t stack_v[64];
-        std::vector<uint16_t> heap_v;
         uint16_t* dst = count <= 64 ? stack_v : (heap_v.resize(size_t(count)), heap_v.data());
         for (int i = 0; i < count; i++) dst[i] = uint16_t(idx[i]);
-        b = make_blob(kind, gfx::AttribFormat::UInt16, 1, dst, size_t(count) * 2);
-    } else {
-        b = make_blob(kind, gfx::AttribFormat::UInt32, 1, idx, size_t(count) * 4);
+        src_bytes = dst;
     }
     SubMesh* s = sub(submesh);
-    unref(s->indices);
+    MeshBlob* cur = s->indices;
+    // Byte-identical index write: keep existing blob and revision untouched.
+    if (cur && !(cur->flags & MeshBlob::kNoCpuData) && cur->kind == kind && cur->format == fmt && cur->size == bytes &&
+        s->topology == uint8_t(topology) && s->base_vertex == base_vertex &&
+        (bytes == 0 || std::memcmp(cur->data(), src_bytes, bytes) == 0)) {
+        if (calc_bounds) recalculate_bounds();
+        return;
+    }
+    if (cur) ever_mutated_ = true;
+    if (cur && cur->refs == 1 &&
+        !(cur->flags & (MeshBlob::kInterned | MeshBlob::kUploaded | MeshBlob::kNoCpuData)) &&
+        cur->kind == kind && cur->format == fmt && cur->size == bytes) {
+        if (bytes) std::memcpy(const_cast<uint8_t*>(cur->data()), src_bytes, bytes);
+        s->topology = uint8_t(topology);
+        s->base_vertex = base_vertex;
+        changed();
+        if (extra_ && !extra_->submesh_bounds.empty()) {
+            Bounds& sb = extra_->submesh_bounds[size_t(submesh)];
+            bounds_of(channel(0), vertex_count_, cur, base_vertex, sb.center, sb.extents);
+        }
+        if (calc_bounds) recalculate_bounds();
+        return;
+    }
+    MeshBlob* b = (dynamic || ever_mutated_) ? make_uninterned_blob(kind, fmt, 1, src_bytes, bytes)
+                                             : make_blob(kind, fmt, 1, src_bytes, bytes);
+    unref(cur);
     s->indices = b;
     s->topology = uint8_t(topology);
     s->base_vertex = base_vertex;
+    changed();
     if (extra_ && !extra_->submesh_bounds.empty()) {
         Bounds& sb = extra_->submesh_bounds[size_t(submesh)];
         bounds_of(channel(0), vertex_count_, b, base_vertex, sb.center, sb.extents);
@@ -821,6 +920,7 @@ void Mesh::recalculate_normals() {
 }
 
 void Mesh::clear(bool keep_layout) {
+    ever_mutated_ = true;
     changed();
     MeshBlob* all[kChannels];
     gather(all);
@@ -828,7 +928,7 @@ void Mesh::clear(bool keep_layout) {
         if (!b) continue;
         MeshBlob* old = b;
         // Clear(true) keeps each channel's format and dimension, with no vertices.
-        b = keep_layout ? make_blob(MeshBlob::Vertex, old->format, old->dim, nullptr, 0) : nullptr;
+        b = keep_layout ? make_uninterned_blob(MeshBlob::Vertex, old->format, old->dim, nullptr, 0) : nullptr;
         unref(old);
     }
     scatter(all);
@@ -938,13 +1038,15 @@ HeapBytes Mesh::native_bytes() const {
         h.add(extra_->submeshes.capacity() * sizeof(SubMesh));
         h.add(extra_->submesh_bounds.capacity() * sizeof(Bounds));
     }
-    // Device-only copies belong to this mesh alone.
+    // Uninterned and device-only copies belong to this mesh alone.
     for (int ch = 0; ch < kChannels; ch++)
         if (const MeshBlob* b = channel(ch))
-            if (!(b->flags & MeshBlob::kInterned)) h.add(sizeof(MeshBlob));
+            if (!(b->flags & MeshBlob::kInterned))
+                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(b->size)));
     for (int i = 0; i < submesh_count_; i++)
         if (const MeshBlob* b = sub(i)->indices)
-            if (!(b->flags & MeshBlob::kInterned)) h.add(sizeof(MeshBlob));
+            if (!(b->flags & MeshBlob::kInterned))
+                h.add(sizeof(MeshBlob) + ((b->flags & MeshBlob::kNoCpuData) ? 0u : size_t(b->size)));
     return h;
 }
 
