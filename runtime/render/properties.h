@@ -72,24 +72,34 @@ static_assert(sizeof(PropValue) <= 32, "PropValue must stay compact");
 class PropertySheet {
 public:
     PropertySheet() = default;
-    PropertySheet(const PropertySheet& o) : props_(o.props_), version_(1) {}
+    PropertySheet(const PropertySheet& o) : props_(o.props_), version_(1), layout_version_(1) {}
     PropertySheet& operator=(const PropertySheet& o) {
         if (this != &o) {
             props_ = o.props_;
             ++version_;
+            ++layout_version_;
         }
         return *this;
     }
-    PropertySheet(PropertySheet&& o) noexcept : props_(std::move(o.props_)), version_(1) { ++o.version_; }
+    PropertySheet(PropertySheet&& o) noexcept : props_(std::move(o.props_)), version_(1), layout_version_(1) {
+        ++o.version_;
+        ++o.layout_version_;
+    }
     PropertySheet& operator=(PropertySheet&& o) noexcept {
         if (this != &o) {
             props_ = std::move(o.props_);
             ++version_;
+            ++layout_version_;
             ++o.version_;
+            ++o.layout_version_;
         }
         return *this;
     }
 
+    size_t find_index(int32_t id) const {
+        const size_t idx = lower_bound_index(id);
+        return (idx < props_.size() && props_[idx].first == id) ? idx : SIZE_MAX;
+    }
     const PropValue* find(int32_t id) const {
         const size_t idx = lower_bound_index(id);
         return (idx < props_.size() && props_[idx].first == id) ? &props_[idx].second : nullptr;
@@ -105,6 +115,7 @@ public:
         if (!props_.empty()) {
             props_.clear();
             ++version_;
+            ++layout_version_;
         }
     }
     void shrink_to_fit() { props_.shrink_to_fit(); }
@@ -112,6 +123,9 @@ public:
     // Monotonic counter bumped whenever the sheet's entries or values change; starts at 1 so
     // caches initialized to 0 miss on first query.
     uint64_t version() const { return version_; }
+    // Monotonic counter bumped only when entry keys or value types change (insert/erase/clear/
+    // reassign/type switch). In-place value updates leave indices into all() and value types stable.
+    uint64_t layout_version() const { return layout_version_; }
     // Drops references to a texture being destroyed.
     void forget_texture(const Texture* t);
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
@@ -135,6 +149,7 @@ private:
     PropValue& find_or_add(int32_t id);
     std::vector<std::pair<int32_t, PropValue>> props_;  // sorted by property id: O(log N) lookup, compact layout
     uint64_t version_ = 1;
+    uint64_t layout_version_ = 1;
 };
 
 PropertySheet& global_properties();

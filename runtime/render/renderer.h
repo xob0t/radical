@@ -204,6 +204,10 @@ bool submit_transient_draw(const TransientDraw& draw);
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call);
+// Fast path for plain SpriteRenderer draws (no MaterialPropertyBlock, no split alpha texture,
+// no secondary textures): supplies _MainTex = main_tex, _EnableExternalAlpha = 0, _RendererColor = 1,
+// _Flip = 1 without mutating a temporary PropertySheet, using the material's compiled PassDrawPlan.
+bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call);
 
 struct CBParam;
 struct ShaderData;
