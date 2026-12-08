@@ -29,12 +29,12 @@ void set_flag(Component* c, bool& field, float v) {
 #define COLLIDER_PROP(cls, name, field)                                                     \
     anim::register_float_property(                                                          \
         int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field; }, \
-        [](Component* c, float v) { set(c, col(c)->field, v); })
+        [](Component* c, float v) { set(c, col(c)->field, v); }, true)
 
 #define COLLIDER_FLAG(cls, name, field)                                                                    \
     anim::register_float_property(                                                                         \
         int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field ? 1.0f : 0.0f; }, \
-        [](Component* c, float v) { set_flag(c, col(c)->field, v); })
+        [](Component* c, float v) { set_flag(c, col(c)->field, v); }, true)
 
 #define COMMON(cls)                                       \
     COLLIDER_PROP(cls, "m_Offset.x", offset.x);           \

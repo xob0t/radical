@@ -715,6 +715,30 @@ Object* ClipData::resolve_pptr(int32_t index) const {
     return o;
 }
 
+int32_t ClipData::resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const {
+    if (index < 0 || size_t(index) >= pptrs.size()) return 0;
+    const size_t idx = size_t(index);
+    if (idx < pptr_ptrs.size()) {
+        Object* o = pptr_ptrs[idx];
+        if (o && pptr_epochs[idx] == flush_epoch && !o->destroyed && !o->destroying &&
+            idx < pptr_ids.size() && o->instance_id == pptr_ids[idx]) {
+            return pptr_ids[idx];
+        }
+    }
+    Object* o = resolve_pptr(index);
+    if (!o || o->destroying) {
+        if (idx < pptr_ptrs.size()) pptr_ptrs[idx] = nullptr;
+        return 0;
+    }
+    if (pptr_ptrs.size() < pptrs.size()) {
+        pptr_ptrs.resize(pptrs.size(), nullptr);
+        pptr_epochs.resize(pptrs.size(), 0);
+    }
+    pptr_ptrs[idx] = o;
+    pptr_epochs[idx] = flush_epoch;
+    return o->instance_id;
+}
+
 Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
     if (binding_index >= bindings.size()) return nullptr;
     {
@@ -785,11 +809,19 @@ void ClipData::sample(float t, float* out) const {
             out[i] = 0.0f;
             continue;
         }
-        uint32_t lo = b, hi = e;
-        while (hi - lo > 1) {
-            const uint32_t mid = (lo + hi) >> 1;
-            if (seg_data[mid].time <= t) lo = mid;
-            else hi = mid;
+        uint32_t lo = b;
+        const uint32_t count = e - b;
+        if (count > 1) {
+            if (count == 2) {
+                if (seg_data[b + 1].time <= t) lo = b + 1;
+            } else {
+                uint32_t hi = e;
+                while (hi - lo > 1) {
+                    const uint32_t mid = (lo + hi) >> 1;
+                    if (seg_data[mid].time <= t) lo = mid;
+                    else hi = mid;
+                }
+            }
         }
         const Segment& s = seg_data[lo];
         if (!std::isfinite(s.time) || s.time < -1e30f) {

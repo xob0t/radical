@@ -107,6 +107,8 @@ struct ClipData {
     mutable std::mutex resolve_mutex;
     mutable std::vector<int32_t> pptr_ids;       // instance ids once resolved (0: names nothing)
     mutable std::vector<uint8_t> pptr_resolved;  // whether pptr_ids[i] has been looked up
+    mutable std::vector<Object*> pptr_ptrs;      // main-thread cached Object* validated by pptr_flush_epoch
+    mutable std::vector<uint64_t> pptr_epochs;   // graveyard_flush_epoch() when pptr_ptrs[i] was stored
     mutable std::vector<Il2CppClass*> binding_scripts;    // resolved MonoScript::script_class per binding
     mutable std::vector<uint8_t> binding_script_resolved;  // whether binding_scripts[i] has been looked up
 
@@ -117,6 +119,8 @@ struct ClipData {
     float sample_curve(uint32_t curve, float t) const;
     // The object pptrCurveMapping[index] names (loaded on first use), or null.
     Object* resolve_pptr(int32_t index) const;
+    // Fast main-thread PPtr instance_id lookup validated against `flush_epoch` (graveyard_flush_epoch()).
+    int32_t resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const;
     // The Il2CppClass* of bindings[binding_index]'s MonoScript (cached on first use), or null.
     Il2CppClass* resolve_binding_script(size_t binding_index) const;
     // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.
@@ -144,6 +148,7 @@ struct Condition {
     uint32_t param = 0;  // parameter hash
     float threshold = 0;
     float exit_time = 0;
+    mutable int32_t param_index = -2;  // -2 unresolved, -1 missing, >=0 index into ControllerData::parameters
 };
 
 // TransitionInterruptionSource.
@@ -186,6 +191,7 @@ enum BlendType : uint32_t { kBlend1D = 0, kBlendSimpleDirectional2D = 1, kBlendF
 struct BlendNode {
     uint32_t type = kBlend1D;
     uint32_t param_x = 0xffffffffu, param_y = 0xffffffffu;  // parameter hashes
+    mutable int32_t param_x_index = -2, param_y_index = -2;
     std::vector<uint32_t> children;  // node indices; empty for a leaf
     std::vector<float> thresholds;   // 1D
     std::vector<Vector2> positions;  // 2D
@@ -202,6 +208,7 @@ struct BlendTree {
 struct State {
     uint32_t name_hash = 0, path_hash = 0, full_path_hash = 0, tag_hash = 0;
     uint32_t speed_param = 0xffffffffu, time_param = 0xffffffffu, cycle_offset_param = 0xffffffffu;
+    mutable int32_t speed_param_index = -2, time_param_index = -2, cycle_offset_param_index = -2;
     float speed = 1;
     float cycle_offset = 0;
     bool loop = false;
