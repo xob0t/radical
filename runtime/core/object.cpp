@@ -252,6 +252,8 @@ std::atomic<uint64_t> g_worker_destroy_epoch{1};
 std::atomic<uint64_t> g_worker_id_epoch{1};
 std::atomic<uint64_t> g_main_destroy_epoch{1};
 std::atomic<uint64_t> g_main_id_epoch{1};
+std::atomic<uint64_t> g_live_classes_generation{1};
+std::atomic<uint64_t> g_managed_class_epoch{1};
 
 struct ObjectThreadCache {
     static constexpr size_t kLiveSize = 512;
@@ -692,8 +694,10 @@ void Object::register_object() {
 
     // Commit point (noexcept): publish count and registered_ only once all allocations succeeded.
     creation = g_next_creation.fetch_add(1, std::memory_order_acq_rel);
+    const bool became_nonempty = cv.empty();
     class_index = uint32_t(cv.size());
     cv.push_back(this);
+    if (became_nonempty) g_live_classes_generation.fetch_add(1, std::memory_order_release);
     record_class_delta_locked(class_id, this, true);
     generation_of(class_id).fetch_add(1, std::memory_order_release);
     g_live_count++;
@@ -792,6 +796,7 @@ void Object::begin_destroy() {
             c[idx] = last;
             last->class_index = idx;
             c.pop_back();
+            if (c.empty()) g_live_classes_generation.fetch_add(1, std::memory_order_release);
         }
         record_class_delta_locked(class_id, this, false);
         generation_of(class_id).fetch_add(1, std::memory_order_release);
@@ -1451,6 +1456,22 @@ ObjectSnapshot all_objects() {
     }
     return ObjectSnapshot(std::move(out), true, on_main);
 }
+
+ObjectSnapshot snapshot_guard() {
+    const bool on_main = profile::on_main();
+    {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        g_active_snapshots++;
+        current_snapshot_depth(on_main)++;
+    }
+    return ObjectSnapshot({}, true, on_main);
+}
+
+void bump_managed_class_epoch() noexcept { g_managed_class_epoch.fetch_add(1, std::memory_order_release); }
+
+uint64_t managed_class_epoch() noexcept { return g_managed_class_epoch.load(std::memory_order_acquire); }
+
+uint64_t live_classes_generation() noexcept { return g_live_classes_generation.load(std::memory_order_acquire); }
 
 size_t live_object_count() {
     std::lock_guard<std::mutex> lock(g_objects_mutex);
