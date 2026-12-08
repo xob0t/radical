@@ -1176,7 +1176,10 @@ AnimationClip::~AnimationClip() {
     if (!retired_) detach_animation_clip(this);
 }
 
-void RuntimeAnimatorController::on_retire() { detach_animator_controller(this); }
+void RuntimeAnimatorController::on_retire() {
+    detach_animator_controller(this);
+    binding_plan.reset();
+}
 
 RuntimeAnimatorController::~RuntimeAnimatorController() {
     begin_destroy();

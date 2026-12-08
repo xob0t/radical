@@ -27,13 +27,17 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
-#include "player/player.h"
 #include "animation/timeline.h"
+#include "assets/asset_objects.h"
+#include "assets/assets.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
+#include "player/player.h"
 #include "render/line.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 using namespace radical;
 
@@ -2153,6 +2157,406 @@ int main() {
         delete clip_ov;
         delete clip1;
         delete clip0;
+    }
+
+    // 24. Review regressions for compiled binding plan, bind-time hierarchy/renderer snapshots,
+    //     unresolved script retry on Rebind, registered getter target invalidation, runtime pool isolation,
+    //     and controller plan lifetime.
+    {
+        auto pos_binding = [](const char* path) {
+            anim::Binding b;
+            b.path = h(path);
+            b.type_id = 4;
+            b.attribute = anim::kTransformPosition;
+            b.curves = 3;
+            return b;
+        };
+        auto prop_binding = [](const char* path, int32_t type, const char* attribute) {
+            anim::Binding b;
+            b.path = h(path);
+            b.type_id = type;
+            b.attribute = h(attribute);
+            return b;
+        };
+        auto one_state = [](std::initializer_list<AnimationClip*> clips) {
+            anim::StateMachine machine;
+            machine.states = {state("Loop", 0)};
+            return make_ctrl(clips, {}, {machine}, {anim::Layer{}});
+        };
+
+        // 24a. Late override clip binds against the bind-time hierarchy snapshot (before rename/add).
+        {
+            auto* base_clip = make_clip("base", 1, true, std::make_shared<anim::ClipData>());
+            auto* ctrl24 = one_state({base_clip});
+            auto* a24 = make_animator("late override", ctrl24);
+            auto* root24 = a24->game_object->transform();
+            auto* original = make_go("original", root24)->transform();
+            anim::update_one(a24, 0.1f);
+            original->game_object->name = "renamed";
+            auto* replacement = make_go("original", root24)->transform();
+            auto* late = make_go("late", root24)->transform();
+
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding("original"), pos_binding("late")};
+            data->bindings[1].first_curve = 3;
+            data->constants = {5, 0, 0, 7, 0, 0};
+            auto* clip = make_clip("override", 1, true, data);
+            auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov->base_controller = ctrl24;
+            ov->overrides = {{base_clip, clip}};
+            anim::set_controller(a24, ov);
+            anim::update_one(a24, 0.1f);
+            expect(near(original->local_position.x, 5) && near(replacement->local_position.x, 0) &&
+                       near(late->local_position.x, 0),
+                   "repro #362: late override uses the hierarchy from the original bind");
+            anim::rebind(a24);
+            anim::update_one(a24, 0.1f);
+            expect(near(original->local_position.x, 0) && near(replacement->local_position.x, 5) &&
+                       near(late->local_position.x, 7),
+                   "repro #362: explicit rebind observes the new hierarchy");
+            retire_object(a24);
+            retire_object(late->game_object);
+            retire_object(replacement->game_object);
+            retire_object(original->game_object);
+            retire_object(root24->game_object);
+            retire_object(ov);
+            retire_object(ctrl24);
+            retire_object(clip);
+            retire_object(base_clip);
+            flush_graveyard();
+        }
+
+        // 24b. Renderer added after initial AlwaysAnimate bind is not picked up on culling_mode switch until Rebind.
+        {
+            auto* clip = make_clip("culling", 1, true, std::make_shared<anim::ClipData>());
+            auto* ctrl24 = one_state({clip});
+            auto* a24 = make_animator("late renderer", ctrl24);
+            auto* cam_go = make_go("camera24", nullptr);
+            auto* camera = new Camera();
+            cam_go->add_component(camera);
+            auto* renderer_go = make_go("renderer", a24->game_object->transform());
+            anim::update_one(a24, 0.1f);
+            anim::StateInfo before{}, after{};
+            anim::state_info(a24, 0, false, &before);
+            renderer_go->add_component(new render::SpriteRenderer());
+            a24->culling_mode = 2;
+            anim::update_one(a24, 0.2f);
+            anim::state_info(a24, 0, false, &after);
+            expect(near(before.normalized_time, after.normalized_time),
+                   "repro #362: culling uses the renderer list from the original bind");
+            retire_object(camera);
+            retire_object(cam_go);
+            retire_object(a24);
+            retire_object(renderer_go);
+            retire_object(ctrl24);
+            retire_object(clip);
+            flush_graveyard();
+        }
+
+        // 24c. Animator.Rebind() retries a MonoScript PPtr that was initially unresolved.
+        {
+            std::vector<uint8_t> metadata;
+            auto u32 = [&](uint32_t x) {
+                for (int i = 0; i != 4; ++i) metadata.push_back(uint8_t(x >> (8 * i)));
+            };
+            const char version[] = "6000.0.60f1";
+            metadata.insert(metadata.end(), version, version + sizeof version);
+            u32(5);
+            metadata.push_back(0);
+            u32(1);
+            u32(115);  // MonoScript
+            metadata.insert(metadata.end(), {0, 255, 255});
+            metadata.resize(metadata.size() + 16, 0);
+            u32(1);
+            while (metadata.size() % 4) metadata.push_back(0);
+            u32(1); u32(0);
+            u32(0); u32(4); u32(0);
+            u32(0); u32(0); metadata.push_back(0);
+            const uint32_t offset = uint32_t(metadata.size()) + 20;
+            std::vector<uint8_t> bytes;
+            for (uint32_t n : {uint32_t(metadata.size()), offset + 4, 17u, offset})
+                for (int i = 3; i >= 0; --i) bytes.push_back(uint8_t(n >> (8 * i)));
+            bytes.resize(20, 0);
+            bytes.insert(bytes.end(), metadata.begin(), metadata.end());
+            bytes.resize(offset + 4, 0);
+            auto file = serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(bytes)),
+                                                        "level99", nullptr);
+            expect(file != nullptr, "repro #362: synthetic scene file opened");
+            if (file) {
+                file->release_object_table();
+                static int script_tag = 0;
+                static float script_val = 0;
+                script_val = 0;
+                auto* klass = reinterpret_cast<Il2CppClass*>(&script_tag);
+                anim::register_float_property(114, "m_ReviewScript",
+                                              +[](Component*) { return script_val; },
+                                              +[](Component*, float v) { script_val = v; });
+                auto data = std::make_shared<anim::ClipData>();
+                data->file = file.get();
+                data->bindings = {prop_binding("script", 114, "m_ReviewScript")};
+                data->bindings[0].script_path_id = 1;
+                data->constants = {42};
+                auto* clip = make_clip("uses late MonoScript", 1, true, data);
+                auto* ctrl24 = one_state({clip});
+                auto* a24 = make_animator("late script", ctrl24);
+                auto* go = make_go("script", a24->game_object->transform());
+                auto* behaviour = new MonoBehaviour();
+                behaviour->managed_class.store(klass);
+                go->add_component(behaviour);
+                anim::update_one(a24, 0.1f);
+                expect(near(script_val, 0), "repro #362: initial missing MonoScript leaves the property alone");
+                expect(file->ensure_object_table(), "repro #362: synthetic scene table reopened");
+                assets::SceneLoadScope scope(file.get());
+                auto* script = new MonoScript();
+                script->name = "LateScript";
+                script->script_class = klass;
+                assets::adopt({file.get(), file->find(1)}, script);
+                expect(data->resolve(0, 1) == script, "repro #362: reopened script reference resolves");
+                anim::rebind(a24);
+                anim::update_one(a24, 0.1f);
+                expect(near(script_val, 42), "repro #362: explicit rebind retries an initially unresolved script");
+                retire_object(behaviour);
+                retire_object(go);
+                retire_object(a24);
+                retire_object(ctrl24);
+                retire_object(clip);
+                assets::forget_object(script);
+                retire_object(script);
+                flush_graveyard();
+            }
+        }
+
+        // 24d. Reused write target retired by a registered getter whose value compares equal.
+        {
+            static bool retire_on_get = false;
+            static render::SpriteRenderer* replacement_sr = nullptr;
+            retire_on_get = false;
+            replacement_sr = nullptr;
+            anim::register_float_property(212, "m_ReviewProbe",
+                                          +[](Component* c) {
+                                              if (retire_on_get) {
+                                                  retire_on_get = false;
+                                                  const int32_t id = c->instance_id;
+                                                  retire_object(c);
+                                                  expect(set_instance_id(replacement_sr, id),
+                                                         "repro #362: replacement acquired old target ID");
+                                              }
+                                              return 1.0f;
+                                          },
+                                          +[](Component*, float) {});
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {prop_binding("", 212, "m_ReviewProbe"), prop_binding("", 212, "m_Color.a")};
+            data->bindings[1].first_curve = 1;
+            data->constants = {1, 0.25f};
+            auto* clip = make_clip("consecutive slots", 1, true, data);
+            auto* ctrl24 = one_state({clip});
+            auto* a24 = make_animator("target reuse", ctrl24);
+            auto* original = new render::SpriteRenderer();
+            a24->game_object->add_component(original);
+            anim::update_one(a24, 0.1f);
+            original->color.a = 0.75f;
+            replacement_sr = new render::SpriteRenderer();
+            a24->game_object->add_component(replacement_sr);
+            replacement_sr->color.a = 1.0f;
+            retire_on_get = true;
+            anim::update_one(a24, 0.1f);
+            expect(near(original->color.a, 0.75f) && near(replacement_sr->color.a, 0.25f),
+                   "repro #362: each slot resolves current target after a registered getter");
+            retire_object(replacement_sr);
+            retire_object(a24);
+            retire_object(ctrl24);
+            retire_object(clip);
+            flush_graveyard();
+        }
+
+        // 24e. Real CRC32 path collision (first depth-first wins) + clip unload/repopulate + per-clip PPtrs.
+        {
+            const char* a_name = "15794922237263109850";
+            const char* b_name = "16677473087683584034";
+            expect(h(a_name) == h(b_name), "repro #362: test names share a real CRC32 collision");
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding(b_name), pos_binding("Missing")};
+            data->bindings[1].first_curve = 3;
+            data->constants = {3, 0, 0, 5, 0, 0};
+            auto* clip = make_clip("collision", 1, true, data);
+            auto* ctrl24 = one_state({clip});
+            auto* a24 = make_animator("collision", ctrl24);
+            auto* root24 = a24->game_object->transform();
+            auto* first = make_go(a_name, root24)->transform();
+            auto* second = make_go(b_name, root24)->transform();
+            anim::update_one(a24, 0.1f);
+            expect(near(first->local_position.x, 3) && near(second->local_position.x, 0),
+                   "repro #362: first depth-first path wins CRC collision");
+            auto* late = make_go("Missing", root24)->transform();
+            anim::update_one(a24, 0.1f);
+            expect(near(late->local_position.x, 0), "repro #362: existing clip keeps unbound path until rebind");
+            anim::rebind(a24);
+            anim::update_one(a24, 0.1f);
+            expect(near(late->local_position.x, 5), "repro #362: rebind resolves formerly missing path");
+            retire_object(a24);
+            retire_object(late->game_object);
+            retire_object(second->game_object);
+            retire_object(first->game_object);
+            retire_object(root24->game_object);
+            retire_object(ctrl24);
+            retire_object(clip);
+            flush_graveyard();
+        }
+
+        // 24f. Clip unload and repopulate in controller->clips.
+        {
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding("original")};
+            data->constants = {3, 0, 0};
+            auto* clip = make_clip("old clip", 1, true, data);
+            auto* ctrl24 = one_state({clip});
+            auto* a24 = make_animator("clip reload", ctrl24);
+            auto* root24 = a24->game_object->transform();
+            auto* original = make_go("original", root24)->transform();
+            auto* replacement = make_go("replacement", root24)->transform();
+            anim::update_one(a24, 0.1f);
+            expect(near(original->local_position.x, 3), "repro #362: original clip binds");
+            retire_object(clip);
+            flush_graveyard();
+            expect(ctrl24->clips[0] == nullptr, "repro #362: clip destruction clears controller entry");
+            anim::rebind(a24);
+            anim::update_one(a24, 0.1f);
+            expect(near(original->local_position.x, 0), "repro #362: rebind after unload clears old clip writes");
+            auto replacement_data = std::make_shared<anim::ClipData>();
+            replacement_data->bindings = {pos_binding("replacement")};
+            replacement_data->constants = {7, 0, 0};
+            auto* repl_clip = make_clip("replacement clip", 1, true, replacement_data);
+            ctrl24->clips[0] = repl_clip;
+            anim::update_one(a24, 0.1f);
+            expect(near(replacement->local_position.x, 7), "repro #362: new clip binds lazily after load");
+            anim::rebind(a24);
+            anim::update_one(a24, 0.1f);
+            expect(near(replacement->local_position.x, 7), "repro #362: rebind uses replacement clip");
+            retire_object(a24);
+            retire_object(replacement->game_object);
+            retire_object(original->game_object);
+            retire_object(root24->game_object);
+            retire_object(ctrl24);
+            retire_object(repl_clip);
+            flush_graveyard();
+        }
+
+        // 24g. Shared slot preserves per-clip PPtr mapping and first_curve.
+        {
+            auto* first = new render::Sprite();
+            auto* second = new render::Sprite();
+            auto make_pptr_clip = [&](const char* name, render::Sprite* sprite, uint32_t first_curve) {
+                auto data = std::make_shared<anim::ClipData>();
+                auto b = prop_binding("rendered child", 212, "m_Sprite");
+                b.custom_type = anim::kCustomSpriteRenderer;
+                b.is_pptr = true;
+                b.first_curve = first_curve;
+                data->bindings = {b};
+                data->constants.resize(first_curve + 1, 0);
+                data->pptrs.resize(1);
+                data->pptr_ids = {sprite->instance_id};
+                data->pptr_resolved = {1};
+                return make_clip(name, 1, true, data);
+            };
+            auto* c0 = make_pptr_clip("first PPtr", first, 0);
+            auto* c1 = make_pptr_clip("second PPtr", second, 1);
+            anim::StateMachine machine;
+            auto initial = state("First", 0);
+            initial.transitions = {go_to(1, {when("Swap")})};
+            machine.states = {initial, state("Second", 1)};
+            auto* ctrl24 = make_ctrl({c0, c1}, {param("Swap", anim::kParamBool)}, {machine}, {anim::Layer{}});
+            auto* a24 = make_animator("PPtr bindings", ctrl24);
+            auto* sr24 = new render::SpriteRenderer();
+            auto* child24 = make_go("rendered child", a24->game_object->transform());
+            child24->add_component(sr24);
+            anim::update_one(a24, 0.1f);
+            expect(sr24->sprite == first, "repro #362: first clip resolves its own object curve");
+            anim::set_bool(a24, int32_t(h("Swap")), true);
+            anim::update_one(a24, 0.1f);
+            expect(sr24->sprite == second, "repro #362: shared slot preserves second clip PPtr and curve index");
+            retire_object(a24);
+            retire_object(sr24);
+            retire_object(child24);
+            retire_object(ctrl24);
+            retire_object(c1);
+            retire_object(c0);
+            retire_object(second);
+            retire_object(first);
+            flush_graveyard();
+        }
+
+        // 24h. Runtime pool isolation + destroyed controller frees its cached binding plan.
+        {
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding("target")};
+            data->constants = {5, 0, 0};
+            auto* clip = make_clip("pool clip", 1, true, data);
+            auto* empty_clip = make_clip("empty", 1, true, std::make_shared<anim::ClipData>());
+            anim::StateMachine machine;
+            machine.states = {state("Loop", 0), state("Empty", 1)};
+            anim::Layer other_layer;
+            other_layer.default_weight = 0.2f;
+            auto p = param("Float", anim::kParamFloat);
+            p.default_float = 0.3f;
+            auto n = param("Int", anim::kParamInt);
+            n.default_int = 7;
+            auto* ctrl24 = make_ctrl({clip, empty_clip},
+                                     {p, n, param("Bool", anim::kParamBool), param("Trigger", anim::kParamTrigger)},
+                                     {machine}, {anim::Layer{}, other_layer});
+            auto* donor = make_animator("pool donor", ctrl24);
+            auto* source = make_go("target", donor->game_object->transform())->transform();
+            source->local_position.x = 2;
+            anim::update_one(donor, 0.35f);
+            std::weak_ptr<const void> plan_weak = ctrl24->binding_plan;
+            expect(!plan_weak.expired(), "repro #362: controller binding plan is cached while controller lives");
+            anim::set_float(donor, int32_t(h("Float")), 8);
+            anim::set_int(donor, int32_t(h("Int")), 9);
+            anim::set_bool(donor, int32_t(h("Bool")), true);
+            anim::set_trigger(donor, int32_t(h("Trigger")), true);
+            anim::set_layer_weight(donor, 1, 0.8f);
+            donor->keep_state_on_disable = true;
+            player::set_active(donor->game_object, false);
+            step(1, 0.1f);
+            anim::StateInfo timing{};
+            anim::state_info(donor, 0, false, &timing);
+            expect(donor->runtime && near(timing.normalized_time, 0.35f) && near(anim::layer_weight(donor, 1), 0.8f) &&
+                       near(anim::get_float(donor, int32_t(h("Float"))), 8),
+                   "repro #362: keep state preserves donor runtime, time, weights and parameters");
+            player::set_active(donor->game_object, true);
+            anim::update_one(donor, 0.1f);
+            donor->keep_state_on_disable = false;
+            donor->write_defaults_on_disable = true;
+            const void* donor_rt = donor->runtime.get();
+            player::set_active(donor->game_object, false);
+            step(1, 0.1f);
+            expect(!donor->runtime, "repro #362: deactivated donor releases its runtime");
+            retire_object(donor);
+            retire_object(source->game_object);
+            flush_graveyard();
+
+            auto* receiver = make_animator("pool receiver", ctrl24);
+            expect(receiver->runtime.get() == donor_rt, "repro #362: receiver reuses pooled runtime");
+            auto* target = make_go("target", receiver->game_object->transform())->transform();
+            target->local_position.x = 11;
+            anim::state_info(receiver, 0, false, &timing);
+            expect(near(timing.normalized_time, 0) && near(anim::layer_weight(receiver, 1), 0.2f) &&
+                       near(anim::get_float(receiver, int32_t(h("Float"))), 0.3f) &&
+                       anim::get_int(receiver, int32_t(h("Int"))) == 7 &&
+                       !anim::get_bool(receiver, int32_t(h("Bool"))) && !anim::get_bool(receiver, int32_t(h("Trigger"))),
+                   "repro #362: receiver starts with clean defaults after donor is destroyed");
+            anim::update_one(receiver, 0.1f);
+            anim::write_defaults(receiver);
+            expect(near(target->local_position.x, 11), "repro #362: receiver captures its own write-defaults value");
+
+            retire_object(receiver);
+            retire_object(target->game_object);
+            retire_object(ctrl24);
+            flush_graveyard();
+            expect(plan_weak.expired(), "repro #362: destroyed controller releases its cached binding plan");
+            retire_object(empty_clip);
+            retire_object(clip);
+            flush_graveyard();
+        }
     }
 
     delete move;

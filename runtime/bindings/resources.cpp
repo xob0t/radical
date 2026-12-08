@@ -257,6 +257,8 @@ struct ClassGroupCache {
                 }
             }
             promote_untyped();
+            if (class_id == ClassID::Placeholder && !untyped.empty() && bind_ep != last_bind_epoch)
+                untyped_dirty = true;
             refresh_untyped_engine_classes_guarded();
             initialized = true;
             last_gen = batch.generation;

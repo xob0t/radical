@@ -733,8 +733,11 @@ Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
         binding_script_resolved.resize(bindings.size(), 0);
     }
     if (!binding_script_resolved[binding_index]) {
-        binding_scripts[binding_index] = sk;
-        binding_script_resolved[binding_index] = 1;
+        if (sk) {
+            binding_scripts[binding_index] = sk;
+            binding_script_resolved[binding_index] = 1;
+        }
+        return sk;
     }
     return binding_scripts[binding_index];
 }

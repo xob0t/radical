@@ -542,6 +542,7 @@ public:
 namespace anim {
 struct ClipData;
 struct ControllerData;
+struct CompiledControllerBindings;
 struct AnimatorRuntime;
 struct TimelineRuntime;
 }  // namespace anim
@@ -570,6 +571,8 @@ public:
     // Layers, state machines and parameters (animation/data.h); null for an override controller.
     std::shared_ptr<const anim::ControllerData> data;
     std::vector<AnimationClip*> clips;
+    // Cached deduplicated binding plan built on demand by animation/animator.cpp; cleared on retire.
+    mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
 
     // For AnimatorOverrideController (ClassID 221):
     RuntimeAnimatorController* base_controller = nullptr;

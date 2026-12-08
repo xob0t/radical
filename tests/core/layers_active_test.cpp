@@ -482,6 +482,36 @@ int main() {
             flush_graveyard();
         }
 
+        // REVIEW REPRO (PR #362): untyped Placeholder retype concurrent with removing a typed Placeholder
+        // (both class_generation and managed_class_epoch advance together).
+        {
+            static int tag_rx = 0, tag_ry = 0, tag_rother = 0;
+            auto* rx = reinterpret_cast<Il2CppClass*>(&tag_rx);
+            auto* ry = reinterpret_cast<Il2CppClass*>(&tag_ry);
+            auto* rother = reinterpret_cast<Il2CppClass*>(&tag_rother);
+            Il2CppClass* prev_obj = managed::classes.object;
+            managed::classes.object = rx;
+            expect(assets::engine_class(900011) == rx, "repro #362: engine_class stub X");
+            managed::classes.object = ry;
+            expect(assets::engine_class(900012) == ry, "repro #362: engine_class stub Y");
+            managed::classes.object = prev_obj;
+
+            auto* p = new Placeholder();
+            p->serialized_class_id = 900011;
+            auto* typed = new Placeholder();
+            typed->managed_class.store(rother, std::memory_order_release);
+            expect(bindings::find_objects_of_type_for_test(ry).empty(), "repro #362: warm cache before retype");
+            expect(bindings::find_objects_of_type_for_test(ry).empty(), "repro #362: warm query for target class");
+            retire_object(typed);
+            p->serialized_class_id = 900012;
+            std::vector<Object*> found = bindings::find_objects_of_type_for_test(ry);
+            std::vector<Object*> again = bindings::find_objects_of_type_for_test(ry);
+            expect(found.size() == 1 && found[0] == p && again == found,
+                   "repro #362: placeholder retype stays visible when generation and bind epoch change together");
+            retire_object(p);
+            flush_graveyard();
+        }
+
         managed::classes.mono_behaviour = prev_mb_cls;
         managed::classes.scriptable_object = prev_so_cls;
         il2cpp::il2cpp_class_get_flags = prev_get_flags;
