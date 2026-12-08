@@ -187,6 +187,11 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
 
 void close() { g.reset(); }
 
+const std::string& digest() {
+    static const std::string kEmpty;
+    return g ? g->digest : kEmpty;
+}
+
 bool approved_readable(const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset) {
     const long i = g ? g->manifest.find(file, path_id) : -1;
     if (i < 0 || !asset.is_readable) return false;

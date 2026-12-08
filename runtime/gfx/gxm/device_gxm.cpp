@@ -90,6 +90,7 @@ struct Allocation {
 
 // TEST-ONLY (gxm::cap_cdram_blocks_for_tests): the kernel memory the CDRAM heap's blocks may hold, 0 for no cap.
 size_t g_cdram_block_cap = 0;
+bool g_common_dialog_active = false;
 
 class VitaBlockBackend final : public gxm::BlockBackend {
 public:
@@ -2485,7 +2486,8 @@ void GxmDevice::present(int vsync) {
         return;
     }
     // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
-    if (trophy::is_setup_running()) {
+    const bool trophy_dialog = trophy::is_setup_running();
+    if (trophy_dialog || g_common_dialog_active) {
         SceCommonDialogUpdateParam up{};
         up.renderTarget.colorFormat = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
         up.renderTarget.surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
@@ -2496,7 +2498,7 @@ void GxmDevice::present(int vsync) {
         up.renderTarget.depthSurfaceData = display_depth_data_;
         up.displaySyncObject = display_sync_[back_];
         sceCommonDialogUpdate(&up);
-        trophy::poll_setup();
+        if (trophy_dialog) trophy::poll_setup();
     }
     sceGxmPadHeartbeat(&display_surface_[back_], display_sync_[back_]);
     DisplayData dd{display_data_[back_], vsync};
@@ -2818,6 +2820,8 @@ double take_gpu_wait_seconds() {
     g_gpu_wait = 0;
     return w;
 }
+
+void set_common_dialog_active(bool active) { g_common_dialog_active = active; }
 
 void pack_rgba4444(const uint8_t* rgba, size_t pixels, uint16_t* out) {
     for (size_t i = 0; i < pixels; i++, rgba += 4) {

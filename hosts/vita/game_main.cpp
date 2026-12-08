@@ -77,6 +77,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/appmgr.h>
+#include <psp2/message_dialog.h>
 #include <psp2/power.h>
 
 #include "../../runtime/dn2cpp/gc/vita_gc_profile.h"
@@ -98,6 +99,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/data_pack_check.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/platform.h"
@@ -170,6 +172,7 @@ struct Config {
     std::string short_title;
     std::string trophy_comm_id;
     std::string data;
+    std::string data_stage_sha256;
     std::string schemas = "ux0:radical-data/typetrees";
     bool schemas_given = false;  // a configuration file named them
     std::string platform;
@@ -178,6 +181,7 @@ struct Config {
     std::string texture_pack;
     std::string texture_pack_sha256;
     std::string texture_subst;
+    std::string texture_subst_sha256;
     std::string texture_budget = "auto";
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
@@ -187,6 +191,7 @@ struct Config {
 };
 
 Config g_config;
+bool g_has_run_txt = false;
 std::string g_out;  // ux0:data/radical-game/<ID>
 std::string g_report_path;
 int g_rc = 0;
@@ -212,6 +217,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "short_title") c.short_title = value;
         else if (key == "trophy_comm_id") c.trophy_comm_id = value;
         else if (key == "data") c.data = value;
+        else if (key == "data_stage_sha256") c.data_stage_sha256 = value;
         else if (key == "schemas") c.schemas = value, c.schemas_given = true;
         else if (key == "platform") c.platform = value;
         else if (key == "cg_programs") c.cg_programs = value;
@@ -219,6 +225,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "texture_pack") c.texture_pack = value;
         else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
         else if (key == "texture_subst") c.texture_subst = value;
+        else if (key == "texture_subst_sha256") c.texture_subst_sha256 = value;
         else if (key == "texture_budget") c.texture_budget = value;
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
@@ -980,6 +987,11 @@ bool open_texture_pack() {
         RERROR("host", "texture_pack_sha256 '%s': expected 64 lower-case hex digits", digest.c_str());
         return false;
     }
+    if (!digest.empty() && data_pack_check::allow_mismatch_env()) {
+        RWARN("host", "RADICAL_ALLOW_DATA_MISMATCH=1: bypassing texture_pack_sha256 check (%s...)",
+              digest.substr(0, 16).c_str());
+        digest.clear();
+    }
     // Sizes are checked before they become bytes: 4096 MiB is 2^32, 0 in this 32-bit size_t.
     const uint64_t max = tb::max_mib();
     uint64_t budget_mib = 0, reserve_mib = tb::kDefaultReserveMiB;
@@ -1221,6 +1233,56 @@ bool staged_folder(const std::string& p) {
     return true;
 }
 
+// True for an interactive player launch from LiveArea (no run.txt, no frame limit, no test script/call harness).
+bool is_interactive_launch() {
+    if (g_has_run_txt || g_config.frames > 0) return false;
+    if (const char* e = std::getenv("RADICAL_INPUT_SCRIPT"); e && *e) return false;
+    if (const char* e = kTestControls ? std::getenv("RADICAL_TEST_CALLS") : nullptr; e && *e) return false;
+    return true;
+}
+
+// Presents a native Vita OK message dialog for boot-time errors when launched interactively by a player.
+// Automated runs (run.txt, --frames, input scripts, test calls) skip the modal dialog so they never hang.
+void show_boot_error_dialog(const std::string& message) {
+    if (!is_interactive_launch()) return;
+    gfx::Device* dev = gfx::device();
+    if (!dev) return;
+
+    std::string text = message;
+    if (text.size() > 500) text.resize(500);
+
+    SceMsgDialogParam param;
+    sceMsgDialogParamInit(&param);
+    param.mode = SCE_MSG_DIALOG_MODE_USER_MSG;
+    SceMsgDialogUserMessageParam msg_param{};
+    msg_param.buttonType = SCE_MSG_DIALOG_BUTTON_TYPE_OK;
+    msg_param.msg = reinterpret_cast<const SceChar8*>(text.c_str());
+    param.userMsgParam = &msg_param;
+
+    const int init_r = sceMsgDialogInit(&param);
+    if (init_r < 0) {
+        RWARN("host", "sceMsgDialogInit failed: 0x%08X", unsigned(init_r));
+        return;
+    }
+    gfx::gxm::set_common_dialog_active(true);
+    const float bg[4] = {0.06f, 0.06f, 0.08f, 1.0f};
+    while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
+        dev->set_render_target(nullptr, nullptr);
+        dev->set_viewport({0, 0, 960, 544});
+        dev->set_scissor({0, 0, 960, 544});
+        dev->clear(true, bg, false, 1.0f, false, 0);
+        dev->present(1);
+    }
+    sceMsgDialogTerm();
+    gfx::gxm::set_common_dialog_active(false);
+}
+
+int fail_data_check(const std::string& detail) {
+    RERROR("host", "%s (%s)", data_pack_check::kMismatchHeadline, detail.c_str());
+    show_boot_error_dialog(data_pack_check::format_player_error(detail));
+    return 1;
+}
+
 int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
@@ -1361,8 +1423,7 @@ int run_game() {
             opened = assets::open(g_config.data, g_config.schemas);
         }
         if (!opened) {
-            RERROR("host", "game data not readable at %s (stage it with the game port's tool)", g_config.data.c_str());
-            return 1;
+            return fail_data_check("game data not readable at " + g_config.data);
         }
         RLOG("host", "asset database open in %.0f ms", (platform::now() - t0) * 1000);
         // Before any texture loads: a listed texture is read from the pack, never from its own data.
@@ -1374,9 +1435,25 @@ int run_game() {
             subst_ok = render::texture_subst::open_for_data(g_config.data, subst);
         }
         if (!subst_ok) {
-            RERROR("host", "the texture substitution pack can't be opened (stage the data with the game port's tool, or "
-                   "set texture_subst none with data that has its textures' bytes)");
-            return 1;
+            return fail_data_check("texture substitution pack failed to open for " + g_config.data);
+        }
+        {
+            data_pack_check::Expect expect;
+            expect.data_dir = g_config.data;
+            expect.stage_sha256 = g_config.data_stage_sha256;
+            if (const char* e = std::getenv("RADICAL_DATA_STAGE_SHA256")) expect.stage_sha256 = e;
+            expect.texture_subst_sha256 = g_config.texture_subst_sha256;
+            if (const char* e = std::getenv("RADICAL_TEXTURE_SUBST_SHA256")) expect.texture_subst_sha256 = e;
+            expect.actual_texture_subst_sha256 = render::texture_subst::digest();
+            expect.allow_mismatch = data_pack_check::allow_mismatch_env();
+            const data_pack_check::Result check = data_pack_check::verify(expect);
+            if (!check.ok) {
+                return fail_data_check(check.detail);
+            }
+            if (check.bypassed) {
+                RWARN("host", "RADICAL_ALLOW_DATA_MISMATCH=1: continuing despite staged data mismatch (%s)",
+                      check.detail.c_str());
+            }
         }
         log_memory("texture substitution pack");
     }
@@ -1467,7 +1544,9 @@ int run_game() {
             profile::Scope timed(profile::counter("host: texture pack open"));
             pack_ok = open_texture_pack();
         }
-        if (!pack_ok) return 1;
+        if (!pack_ok) {
+            return fail_data_check("texture pack failed to open or did not match expected SHA-256");
+        }
         log_memory("texture pack");
         add_heap_columns();
 
@@ -1552,7 +1631,7 @@ int main() {
     platform::make_dir("ux0:data/radical-game");
     g_out = "ux0:data/radical-game/" + safe_component(g_config.title_id);
     platform::make_dir(g_out);
-    read_config((g_out + "/run.txt").c_str(), g_config);
+    g_has_run_txt = read_config((g_out + "/run.txt").c_str(), g_config);
     // The engine's variables come from app0:radical-game.txt (pack defaults) followed by run.txt (user/test overrides);
     // there is no shell. Applying in order with overwrite=1 means run.txt (and later lines) always win over pack defaults.
     setenv("RADICAL_RENDER_PROBE_DIR", g_out.c_str(), 1);

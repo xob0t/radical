@@ -91,13 +91,17 @@ class Assembly:
 
 class Vita:
     def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None,
-                 cg_programs=None, cg_files=(), env=None):
+                 cg_programs=None, cg_files=(), env=None, data_stage_sha256=None, texture_subst_sha256=None,
+                 texture_pack_sha256=None):
         self.title_id = title_id        # the VPK's title ID, four capital letters and five digits
         self.title = title              # the VPK's name (param.sfo TITLE, and default STITLE)
         self.short_title = short_title  # optional param.sfo STITLE (home-screen bubble label), or None
         self.data = data                # where the port stages the game's data folder on the Vita (ux0:...)
         self.platform = platform        # Application.platform there: one of VITA_PLATFORMS
         self.texture_pack = texture_pack  # the texture pack's manifest on the Vita (ux0:.../manifest.bin), or None
+        self.data_stage_sha256 = data_stage_sha256            # optional pinned .radical-stage SHA-256
+        self.texture_subst_sha256 = texture_subst_sha256      # optional pinned texture substitution manifest SHA-256
+        self.texture_pack_sha256 = texture_pack_sha256        # optional pinned texture pack manifest SHA-256
         # The GC the game shipped with: Unity's incremental time slice in ms, 0 for none (its GC stops the world), or
         # None for the vpk stage's default (tools/recovered/vita.py)
         self.gc_time_slice_ms = gc_time_slice_ms
@@ -633,7 +637,8 @@ def load(path, env=None):
                                 f"(missing {', '.join(missing_pins)})")
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
-                  ["short_title", "texture_pack", "gc_time_slice_ms", "cg_programs", "env"])
+                  ["short_title", "texture_pack", "texture_pack_sha256", "texture_subst_sha256",
+                   "data_stage_sha256", "gc_time_slice_ms", "cg_programs", "env"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -669,8 +674,20 @@ def load(path, env=None):
             cg = _path(pack, _str(v, "cg_programs", "vita"), env, "vita.cg_programs")
             cg_files = cg_program_files(cg)
         vita_env = validate_vita_env(v["env"]) if "env" in v else {}
-        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files,
-                         env=vita_env)
+        def _opt_sha256(field):
+            if field not in v:
+                return None
+            val = _str(v, field, "vita").lower()
+            if not HEX64.fullmatch(val):
+                raise PackError(f"vita.{field}: {val!r} is not 64 hex digits")
+            return val
+        pack.vita = Vita(
+            tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files,
+            env=vita_env,
+            data_stage_sha256=_opt_sha256("data_stage_sha256"),
+            texture_subst_sha256=_opt_sha256("texture_subst_sha256"),
+            texture_pack_sha256=_opt_sha256("texture_pack_sha256"),
+        )
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)

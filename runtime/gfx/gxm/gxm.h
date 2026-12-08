@@ -142,6 +142,9 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
 // device rejected.
 bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out,
              bool recompile = false);
+// Enables sceCommonDialogUpdate() during present() for host-owned OS dialogs (e.g., SceMsgDialog on boot errors).
+void set_common_dialog_active(bool active);
+
 // The writable cache file compile() reads and writes for these inputs (for tests).
 std::string cache_path(Stage stage, const std::string& source, const std::vector<std::string>& defines);
 

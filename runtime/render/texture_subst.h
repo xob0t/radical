@@ -33,6 +33,9 @@ constexpr const char* kRequiredName = "radical-textures.required";
 bool open_for_data(const std::string& data_dir, const std::string& explicit_path);
 void close();
 
+// Lower-case hex SHA-256 of the open manifest, or empty when no substitution pack is open.
+const std::string& digest();
+
 // Whether the pack lists the readable asset (file, path ID), already read as `asset`, as one the port approved (the
 // manifest's kApprovedReadable), and the asset's fields are the ones the pack was made from. The port declares the
 // game never reads or writes its pixels on the CPU. The texture stays readable until load() uses its stored texels,
