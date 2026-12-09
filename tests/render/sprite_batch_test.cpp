@@ -116,6 +116,8 @@ struct CountingDevice final : gfx::Device {
     int last_stream_count = 0;
     int last_attrib_count = 0;
     uint32_t last_stream0_stride = 0;
+    gfx::Buffer* last_stream0_buf = nullptr;
+    uint32_t last_stream0_offset = 0;
     uint32_t last_index_count = 0;
     std::vector<gfx::ProgramInput> next_vs_inputs;
 
@@ -217,6 +219,8 @@ struct CountingDevice final : gfx::Device {
         last_stream_count = c.stream_count;
         last_attrib_count = c.attrib_count;
         last_stream0_stride = c.stream_count > 0 ? c.streams[0].stride : 0;
+        last_stream0_buf = c.stream_count > 0 ? c.streams[0].buffer : nullptr;
+        last_stream0_offset = c.stream_count > 0 ? c.streams[0].offset : 0;
         last_index_count = c.index_count;
         drawn_ps_tex0.push_back(last_ps_tex[0]);
     }
@@ -4034,9 +4038,12 @@ int main() {
         //   17e: cross-canvas OverlayCompositeCache merging, mutation fallback, and retirement cleanup
         //   17f: parented overlay & camera Canvas::update_rect_transform fast-skip + direct mutation repair
         //   17g: UI.Mask (kHasPop) in-place transform update without cache rebuild or premature promotion
+        //   17h: GpuCache packed-layout key (equal-stride & different-stride shader switch after promotion)
+        //   17i: parent RectTransform resize & layout mutation breaks update_rect_transform fast-skip
+        //   17j: TMP _VertexOffsetX/Y and non-canonical shader reorder barriers + symmetric in-place watch
         {
             auto make_ui_shader = [&](const char* name, bool with_vs_inputs, bool zwrite_on = false,
-                                      bool with_stencil_prop = false) -> Shader* {
+                                      bool with_stencil_prop = false, bool canonical_xform = true) -> Shader* {
                 if (with_vs_inputs) {
                     dev.next_vs_inputs = {
                         {gfx::Semantic::Position, 0},
@@ -4052,6 +4059,7 @@ int main() {
                 sh->data->name = name;
                 ProgramVariant vs;
                 vs.materialized = true;
+                vs.canonical_object_transform = canonical_xform;
                 vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
                 ProgramVariant ps;
                 ps.materialized = true;
@@ -4481,6 +4489,273 @@ int main() {
 
                 for (Object* o : std::vector<Object*>{s_cr, s_rt, s_go, ch_cr, ch_rt, ch_go, m_cr, m_rt, m_go, canvas,
                                                       c_rt, c_go})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17h: GpuCache packed-layout key: switching shader/material after promotion (both equal-stride
+            // different channels and different-stride) releases & repacks VB instead of reusing stale bytes
+            // or latching single_gpu_synced against a mismatched promoted buffer.
+            {
+                auto make_custom_inputs_shader = [&](const char* name, std::vector<gfx::ProgramInput> inputs) -> Shader* {
+                    dev.next_vs_inputs = std::move(inputs);
+                    auto* sh = new Shader();
+                    sh->name = name;
+                    sh->data = std::make_unique<ShaderData>();
+                    sh->data->name = name;
+                    ProgramVariant vs;
+                    vs.materialized = true;
+                    vs.canonical_object_transform = true;
+                    vs.program =
+                        std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                    dev.next_vs_inputs.clear();
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program =
+                        std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    TexBinding main_tb;
+                    main_tb.prop = property_id("_MainTex");
+                    main_tb.name = "_MainTex";
+                    main_tb.slot = 0;
+                    main_tb.sampler_slot = -1;
+                    main_tb.dim = 2;
+                    ps.textures.push_back(std::move(main_tb));
+                    ShaderPass pass;
+                    pass.type = 0;
+                    pass.state.zwrite = {0.0f, -1};
+                    pass.vs.variants.push_back(std::move(vs));
+                    pass.ps.variants.push_back(std::move(ps));
+                    SubShader sub;
+                    sub.passes.push_back(std::move(pass));
+                    sh->data->subshaders.push_back(std::move(sub));
+                    return sh;
+                };
+
+                Shader* sh_uv0 = make_custom_inputs_shader("TestUI_UV0", {
+                    {gfx::Semantic::Position, 0}, {gfx::Semantic::Color, 0}, {gfx::Semantic::TexCoord, 0},
+                });
+                Shader* sh_uv1 = make_custom_inputs_shader("TestUI_UV1", {
+                    {gfx::Semantic::Position, 0}, {gfx::Semantic::Color, 0}, {gfx::Semantic::TexCoord, 1},
+                });
+                Shader* sh_norm_uv0 = make_custom_inputs_shader("TestUI_NormUV0", {
+                    {gfx::Semantic::Position, 0}, {gfx::Semantic::Normal, 0}, {gfx::Semantic::Color, 0},
+                    {gfx::Semantic::TexCoord, 0},
+                });
+
+                Material* mat_sw = new Material();
+                mat_sw->shader = sh_uv0;
+
+                // Distinct channel payloads: UV0=(0.1,0.2), UV1=(0.7,0.8), Normal=(0.25,0.5,-0.75).
+                Mesh* q_dist = new Mesh();
+                const Vector3 verts[4] = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+                const Vector3 norms[4] = {{0.25f, 0.5f, -0.75f}, {0.25f, 0.5f, -0.75f},
+                                          {0.25f, 0.5f, -0.75f}, {0.25f, 0.5f, -0.75f}};
+                const uint8_t cols[16] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                          255, 255, 255, 255, 255, 255, 255, 255};
+                const Vector2 uv0s[4] = {{0.1f, 0.2f}, {0.1f, 0.2f}, {0.1f, 0.2f}, {0.1f, 0.2f}};
+                const Vector2 uv1s[4] = {{0.7f, 0.8f}, {0.7f, 0.8f}, {0.7f, 0.8f}, {0.7f, 0.8f}};
+                const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+                q_dist->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+                q_dist->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(norms), 4);
+                q_dist->set_channel(3, gfx::AttribFormat::UNorm8, 4, cols, 4);
+                q_dist->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv0s), 4);
+                q_dist->set_channel(5, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv1s), 4);
+                q_dist->set_submesh_count(1);
+                q_dist->set_indices(0, 0, inds, 6, false, 0);
+
+                auto read_last_vb_float = [&](uint32_t byte_off) -> float {
+                    if (!dev.last_stream0_buf) return -999.0f;
+                    const auto* cb = static_cast<const CountingBuffer*>(dev.last_stream0_buf);
+                    const size_t at = size_t(dev.last_stream0_offset) + byte_off;
+                    if (at + 4 > cb->data.size()) return -999.0f;
+                    float v = 0.0f;
+                    std::memcpy(&v, cb->data.data() + at, 4);
+                    return v;
+                };
+
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_sw, t1, q_dist, {0, 0});
+                (void)g_rt;
+
+                // Frames 1-2: build & promote 36B UV0 layout.
+                draw_canvas_tree(canvas, true, ~0u);
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.last_stream0_stride, 36u, "17h: initial promoted layout is 36B (pos+color+uv0)");
+                expect_near(read_last_vb_float(28), 0.1f, 1e-4f, "17h: promoted UV0 buffer has u=0.1");
+                expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: UV0 VB is promoted");
+
+                // Equal-stride switch (36B UV0 -> 36B UV1): must release old VB and pack UV1 (0.7, 0.8).
+                mat_sw->shader = sh_uv1;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.last_stream0_stride, 36u, "17h: equal-stride UV1 switch keeps 36B stride");
+                expect_near(read_last_vb_float(28), 0.7f, 1e-4f, "17h: equal-stride UV1 switch repacks u=0.7");
+                expect_near(read_last_vb_float(32), 0.8f, 1e-4f, "17h: equal-stride UV1 switch repacks v=0.8");
+                // Replay promotes UV1 VB; subsequent replay uses promoted UV1 VB with 0 writes.
+                draw_canvas_tree(canvas, true, ~0u);
+                expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: UV1 VB re-promoted");
+                const int w_uv1 = dev.write_buffer_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.write_buffer_calls, w_uv1, "17h: re-promoted UV1 replays with 0 buffer writes");
+                expect_near(read_last_vb_float(28), 0.7f, 1e-4f, "17h: re-promoted UV1 still draws u=0.7");
+
+                // Different-stride switch (36B UV1 -> 48B Normal+UV0): must release 36B VB, never latch
+                // single_gpu_synced against stale 36B buffer, and re-promote at 48B.
+                mat_sw->shader = sh_norm_uv0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.last_stream0_stride, 48u, "17h: different-stride switch uses 48B stride");
+                expect_near(read_last_vb_float(28), 0.25f, 1e-4f, "17h: 48B switch packs normal.x=0.25");
+                expect_near(read_last_vb_float(40), 0.1f, 1e-4f, "17h: 48B switch packs uv0.u=0.1");
+                expect(cr->data()->gpu_cache && !cr->data()->gpu_cache->vb.valid(),
+                       "17h: stale 36B promoted VB released on different-stride switch");
+
+                draw_canvas_tree(canvas, true, ~0u);
+                expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: 48B VB promoted on replay 1");
+                expect_eq(cr->data()->gpu_cache->vb_stride, 48u, "17h: promoted GpuCache records 48B stride");
+                const int w_48 = dev.write_buffer_calls;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.write_buffer_calls, w_48, "17h: promoted 48B VB replays with 0 buffer writes");
+                expect_near(read_last_vb_float(28), 0.25f, 1e-4f, "17h: promoted 48B replay draws normal.x=0.25");
+                expect_near(read_last_vb_float(40), 0.1f, 1e-4f, "17h: promoted 48B replay draws uv0.u=0.1");
+
+                for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go, q_dist, mat_sw, sh_uv0,
+                                                      sh_uv1, sh_norm_uv0})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17i: parent RectTransform resize and layout mutations break update_rect_transform fast-skip
+            // for both overlay canvases and camera canvases.
+            {
+                player::state.screen_width = 960;
+                player::state.screen_height = 544;
+
+                // Root overlay canvas parented under a RectTransform: resizing parent shifts canvas world
+                // position via anchor_pivot_in_parent(); update_rect_transform must detect it and re-center.
+                auto* parent_go = new GameObject();
+                auto* parent_rt = new RectTransform();
+                parent_go->add_component(parent_rt);
+                parent_rt->size_delta = {100.0f, 100.0f};
+                parent_rt->pivot = {0.5f, 0.5f};
+
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                c_rt->set_parent(parent_rt, false);
+                canvas->update_rect_transform(false);
+                expect_near(c_rt->position().x, 480.0f, 1e-3f, "17i: overlay canvas initially centered at x=480");
+                const uint64_t ver1 = c_rt->transform_version;
+                canvas->update_rect_transform(false);
+                expect_eq(c_rt->transform_version, ver1, "17i: unchanged RectTransform parent hits fast-skip");
+
+                // Resize parent RectTransform (even without bumping transform_change_generation).
+                parent_rt->size_delta = {300.0f, 200.0f};
+                expect_near(c_rt->position().x, 380.0f, 1e-3f,
+                            "17i: parent RectTransform resize shifts child world X before re-drive");
+                canvas->update_rect_transform(false);
+                expect(c_rt->transform_version != ver1, "17i: parent RectTransform resize breaks overlay fast-skip");
+                expect_near(c_rt->position().x, 480.0f, 1e-3f,
+                            "17i: overlay canvas re-centers world X=480 after parent resize");
+                expect_near(c_rt->position().y, 272.0f, 1e-3f,
+                            "17i: overlay canvas re-centers world Y=272 after parent resize");
+
+                // Direct anchored_position mutation on the canvas itself also breaks fast-skip.
+                const uint64_t ver2 = c_rt->transform_version;
+                c_rt->anchored_position.x += 25.0f;
+                canvas->update_rect_transform(false);
+                expect(c_rt->transform_version != ver2, "17i: direct canvas anchored_position breaks fast-skip");
+                expect_near(c_rt->position().x, 480.0f, 1e-3f,
+                            "17i: overlay canvas restores world X=480 after anchored_position mutation");
+
+                // Camera canvas parented under a RectTransform: resizing parent must also break fast-skip
+                // even when transform_change_generation() did not bump.
+                auto* cam_go = new GameObject();
+                auto* cam_t = new Transform();
+                cam_go->add_component(cam_t);
+                cam_t->local_position = {0, 0, -10};
+                auto* cam = new Camera();
+                cam_go->add_component(cam);
+                cam->orthographic = true;
+                cam->orthographic_size = 5.0f;
+
+                auto [cc_go, cc_rt, cam_canvas] = make_overlay_canvas(0);
+                cam_canvas->render_mode = 1;
+                cam_canvas->world_camera = cam;
+                cam_canvas->plane_distance = 10.0f;
+                cc_rt->set_parent(parent_rt, false);
+                cam_canvas->update_rect_transform(false);
+                expect_near(cc_rt->position().x, 0.0f, 1e-3f, "17i: camera canvas initially centered at x=0");
+                const uint64_t cver1 = cc_rt->transform_version;
+                cam_canvas->update_rect_transform(false);
+                expect_eq(cc_rt->transform_version, cver1, "17i: unchanged camera canvas hits fast-skip");
+
+                parent_rt->size_delta = {500.0f, 200.0f};
+                cam_canvas->update_rect_transform(false);
+                expect(cc_rt->transform_version != cver1, "17i: parent RectTransform resize breaks camera fast-skip");
+                expect_near(cc_rt->position().x, 0.0f, 1e-3f,
+                            "17i: camera canvas re-centers world X=0 after parent resize");
+
+                for (Object* o : std::vector<Object*>{cam_canvas, cc_rt, cc_go, cam, cam_t, cam_go, canvas, c_rt, c_go,
+                                                      parent_rt, parent_go})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17j: shader-displaced UI reorder barriers: TMP _VertexOffsetX/Y non-zero acts as a barrier
+            // (watched symmetrically for 0 <-> non-0 mutations), and non-canonical custom shaders are barriers.
+            {
+                Shader* sh_tmp = make_ui_shader("TextMeshPro/Mobile/Distance Field", true, false, false, false);
+                Shader* sh_custom_wave = make_ui_shader("Custom/WaveDisplaceUI", true, false, false, false);
+                Material* mat_tmp = new Material();
+                mat_tmp->shader = sh_tmp;
+                Material* mat_wave = new Material();
+                mat_wave->shader = sh_custom_wave;
+
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [a_go, a_rt, a_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {0, 0});
+                auto [b_go, b_rt, b_cr] = add_ui_cr(c_rt, mat_tmp, t2, q_vis, {50, 0});
+                auto [d_go, d_rt, d_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {100, 0});
+                (void)a_rt; (void)b_rt; (void)d_rt;
+
+                // With _VertexOffsetX/Y == 0, TMP text is safe to reorder across -> A+D merge to 2 draws.
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17j: initial TMP build draws in DFS order");
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17j: zero-offset TMP allows disjoint A+D batching (2 draws)");
+
+                // Mutating _VertexOffsetX to 50 shifts B over D: must invalidate cache and make B a barrier!
+                mat_tmp->props.set_float(property_id("_VertexOffsetX"), 50.0f);
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17j: non-zero TMP _VertexOffsetX invalidates cache and rebuilds (3 draws)");
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17j: non-zero TMP _VertexOffsetX stays a reorder barrier on replay (3 draws)");
+                expect(dev.drawn_ps_tex0.size() == 3 && dev.drawn_ps_tex0[0] == t1->gpu() &&
+                           dev.drawn_ps_tex0[1] == t2->gpu() && dev.drawn_ps_tex0[2] == t1->gpu(),
+                       "17j: non-zero TMP _VertexOffsetX preserves exact [A, B, D] painter order");
+
+                // Resetting _VertexOffsetX back to 0 re-enables batching back to 2 draws.
+                mat_tmp->props.set_float(property_id("_VertexOffsetX"), 0.0f);
+                draw_canvas_tree(canvas, true, ~0u);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17j: resetting TMP _VertexOffsetX=0 restores A+D batching (2 draws)");
+
+                // Non-canonical custom shader on B is always a reorder barrier (stays 3 draws in [A, B, D] order).
+                b_cr->ensure_data().materials[0] = mat_wave;
+                draw_canvas_tree(canvas, true, ~0u);
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17j: non-canonical custom shader acts as reorder barrier (3 draws)");
+                expect(dev.drawn_ps_tex0.size() == 3 && dev.drawn_ps_tex0[0] == t1->gpu() &&
+                           dev.drawn_ps_tex0[1] == t2->gpu() && dev.drawn_ps_tex0[2] == t1->gpu(),
+                       "17j: non-canonical custom shader preserves exact [A, B, D] painter order");
+
+                for (Object* o : std::vector<Object*>{a_cr, a_rt, a_go, b_cr, b_rt, b_go, d_cr, d_rt, d_go, canvas,
+                                                      c_rt, c_go, mat_tmp, mat_wave, sh_tmp, sh_custom_wave})
                     retire_object(o);
                 flush_graveyard();
             }

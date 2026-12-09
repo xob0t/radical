@@ -723,10 +723,13 @@ struct CanvasDrawCache {
         bool check_stencil_op = false;
         bool check_depth_stencil_write = false;
         bool writes_depth_or_stencil = false;
+        bool check_vertex_offset = false;
         uint64_t mat_props_ver = 0;
         Texture* main_tex = nullptr;
         int32_t main_tex_format = -1;
         float stencil_op = 0.0f;
+        float vertex_offset_x = 0.0f;
+        float vertex_offset_y = 0.0f;
     };
     struct MergedItem {
         const CanvasRenderer* cr = nullptr;
@@ -1239,6 +1242,14 @@ void append_cr_to_interleaved_batch(CanvasBatch& batch, const CanvasRenderer* cr
     append_cr_to_interleaved_buffers(batch.layout, batch.verts, batch.indices, cr, to_canvas, eff_a, base_v);
 }
 
+inline uint16_t packed_layout_channel_mask(const CanvasInterleavedLayout& lay) {
+    uint16_t mask = uint16_t((1u << 0) | (1u << 3));
+    for (int i = 0; i < lay.extra_count; ++i) {
+        if (lay.extras[i].ch < 16) mask |= uint16_t(1u << lay.extras[i].ch);
+    }
+    return mask;
+}
+
 bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRenderer::Data* d,
                                        const Matrix4& to_canvas, const Matrix4& canvas_to_world, float eff_a,
                                        Material* mat, const PropertySheet* overrides,
@@ -1254,12 +1265,15 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     }
     const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
     const int32_t vc = d->mesh_data.vertex_count;
+    const uint16_t lay_ch_mask = packed_layout_channel_mask(lay);
     if (!d->gpu_cache) d->gpu_cache = std::make_unique<CanvasRenderer::Data::GpuCache>();
     CanvasRenderer::Data::GpuCache& gc = *d->gpu_cache;
     if (gc.dev != dev) gc.release_all();
     gc.dev = dev;
 
     const bool same_state = gc.has_state && gc.mesh_version == d->mesh_version &&
+                            gc.vb_vertex_count == uint32_t(vc) && gc.vb_stride == lay.vertex_stride &&
+                            gc.vb_channel_mask == lay_ch_mask &&
                             std::memcmp(gc.to_canvas.m, to_canvas.m, sizeof(to_canvas.m)) == 0 &&
                             std::memcmp(&gc.color, &cr->color, sizeof(Color)) == 0 &&
                             std::memcmp(&gc.eff_a, &eff_a, sizeof(float)) == 0;
@@ -1269,9 +1283,8 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     gfx::Buffer* vb_buf = nullptr;
     uint32_t vb_off = 0;
 
-    // 1. Fast path: both VB and IB are already promoted for this exact state.
-    if (same_state && gc.vb.valid() && gc.ib.valid() && gc.vb_vertex_count == uint32_t(vc) &&
-        gc.vb_stride == lay.vertex_stride) {
+    // 1. Fast path: both VB and IB are already promoted for this exact state and packed layout.
+    if (same_state && gc.vb.valid() && gc.ib.valid()) {
         vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
         vb_off = gc.vb.offset;
         ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
@@ -1300,6 +1313,7 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
                         gc.vb_bytes = uint32_t(vbytes);
                         gc.vb_stride = lay.vertex_stride;
                         gc.vb_vertex_count = uint32_t(vc);
+                        gc.vb_channel_mask = lay_ch_mask;
                         vb_buf = geometry::buffer(gfx::BufferKind::Vertex, gc.vb.page);
                         vb_off = gc.vb.offset;
                         ib_buf = geometry::buffer(gfx::BufferKind::Index, gc.ib.page);
@@ -1314,14 +1328,18 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
                 ib_off = gc.ib.offset;
             }
         } else {
-            // First draw or state changed: keep IB only if mesh_version is unchanged (e.g. animating transform/alpha);
-            // animated SetMesh never enters promotion and stays on the transient ring for both VB and IB.
+            // First draw or state/layout changed: keep IB only if mesh_version is unchanged (e.g. animating
+            // transform/alpha or switching material/shader); animated SetMesh never enters promotion and stays
+            // on the transient ring for both VB and IB.
             if (gc.vb.valid()) gc.release_vb();
             if (gc.ib.valid() && gc.mesh_version != d->mesh_version) gc.release_ib();
             gc.mesh_version = d->mesh_version;
             gc.to_canvas = to_canvas;
             gc.color = cr->color;
             gc.eff_a = eff_a;
+            gc.vb_stride = lay.vertex_stride;
+            gc.vb_vertex_count = uint32_t(vc);
+            gc.vb_channel_mask = lay_ch_mask;
             gc.has_state = true;
             gc.promote_tried = false;
             if (gc.ib.valid()) {
@@ -1361,7 +1379,8 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
 }
 
 void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_main_tex,
-                             bool check_stencil_op = false, bool check_depth_stencil_write = false) {
+                             bool check_stencil_op = false, bool check_depth_stencil_write = false,
+                             bool check_vertex_offset = false) {
     if (!mat || mat->is_destroyed()) return;
     auto read_st_op = [](Material* m) -> float {
         const PropValue* pv = m->props.find(ui_props().stencil_op);
@@ -1388,6 +1407,11 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
                 wm.writes_depth_or_stencil = material_writes_depth_or_stencil(mat, false);
                 wm.mat_props_ver = mat->props.version();
             }
+            if (check_vertex_offset && !wm.check_vertex_offset) {
+                wm.check_vertex_offset = true;
+                material_vertex_offset(mat, wm.vertex_offset_x, wm.vertex_offset_y);
+                wm.mat_props_ver = mat->props.version();
+            }
             return;
         }
     }
@@ -1400,7 +1424,9 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
     wm.check_main_tex = check_main_tex;
     wm.check_stencil_op = check_stencil_op;
     wm.check_depth_stencil_write = check_depth_stencil_write;
-    if (check_main_tex || check_stencil_op || check_depth_stencil_write) wm.mat_props_ver = mat->props.version();
+    wm.check_vertex_offset = check_vertex_offset;
+    if (check_main_tex || check_stencil_op || check_depth_stencil_write || check_vertex_offset)
+        wm.mat_props_ver = mat->props.version();
     if (check_main_tex) {
         Texture* mt = nullptr;
         if (const PropValue* pv = mat->props.find(ui_props().main_tex))
@@ -1410,6 +1436,7 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
     }
     if (check_stencil_op) wm.stencil_op = read_st_op(mat);
     if (check_depth_stencil_write) wm.writes_depth_or_stencil = material_writes_depth_or_stencil(mat, false);
+    if (check_vertex_offset) material_vertex_offset(mat, wm.vertex_offset_x, wm.vertex_offset_y);
     cache.materials.push_back(wm);
 }
 
@@ -1630,9 +1657,11 @@ void append_draw_to_merged(CanvasDrawCache::CachedDraw& dst, CanvasDrawCache::Ca
 // fewer MergedBatch draw calls and grouping same-shader draws together to reduce shader switches.
 // Preserves exact painter's order for every pair whose padded 2D canvas AABBs overlap.
 void optimize_draw_list_by_aabb(std::vector<CanvasDrawCache::CachedDraw>& draws,
-                                std::vector<CanvasDrawCache::ReorderGuard>* out_guards, bool* out_reordered) {
+                                std::vector<CanvasDrawCache::ReorderGuard>* out_guards, bool* out_reordered,
+                                std::vector<Material*>* out_watch_voff_mats = nullptr) {
     if (out_guards) out_guards->clear();
     if (out_reordered) *out_reordered = false;
+    if (out_watch_voff_mats) out_watch_voff_mats->clear();
     if (draws.size() < 2 || !draw_batching_enabled()) return;
 
     using CachedDraw = CanvasDrawCache::CachedDraw;
@@ -1652,8 +1681,11 @@ void optimize_draw_list_by_aabb(std::vector<CanvasDrawCache::CachedDraw>& draws,
             continue;
         }
         const std::vector<std::string>* extra_kw = d.has_rect_clipping ? &kClipRectKeyword : nullptr;
+        bool watch_voff = false;
+        const bool may_displace = material_may_displace_ui_vertices(d.mat, extra_kw, &watch_voff);
+        if (watch_voff && out_watch_voff_mats) out_watch_voff_mats->push_back(d.mat);
         if (!material_allows_geometry_batching(d.mat, extra_kw, false) ||
-            material_writes_depth_or_stencil(d.mat, false) ||
+            material_writes_depth_or_stencil(d.mat, false) || may_displace ||
             !compute_cached_draw_aabb_and_vc(d, boxes[i], vcs[i])) {
             is_barrier[i] = 1;
             continue;
@@ -1845,7 +1877,11 @@ void optimize_draw_list_by_aabb(std::vector<CanvasDrawCache::CachedDraw>& draws,
 
 void optimize_canvas_draws(CanvasDrawCache& cache) {
     if (!cache.is_overlay || cache.draws.size() < 2) return;
-    optimize_draw_list_by_aabb(cache.draws, &cache.reorder_guards, &cache.has_reordered_draws);
+    std::vector<Material*> watch_voff_mats;
+    optimize_draw_list_by_aabb(cache.draws, &cache.reorder_guards, &cache.has_reordered_draws, &watch_voff_mats);
+    for (Material* m : watch_voff_mats) {
+        if (m && !m->is_destroyed()) record_watched_material(cache, m, false, false, false, true);
+    }
     if (cache.has_reordered_draws) {
         for (const auto& d : cache.draws)
             if (d.mat && !d.mat->is_destroyed()) record_watched_material(cache, d.mat, false, false, true);
@@ -2249,12 +2285,18 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         }
         const ShaderData* sd = (wm.shader && !wm.shader->is_destroyed()) ? wm.shader->data.get() : nullptr;
         if (sd != wm.shader_data) return false;
-        if (wm.check_main_tex || wm.check_stencil_op || wm.check_depth_stencil_write) {
+        if (wm.check_main_tex || wm.check_stencil_op || wm.check_depth_stencil_write || wm.check_vertex_offset) {
             const uint64_t pver = wm.mat->props.version();
             if (pver != wm.mat_props_ver) {
                 if (wm.check_depth_stencil_write &&
                     material_writes_depth_or_stencil(wm.mat, false) != wm.writes_depth_or_stencil)
                     return false;
+                if (wm.check_vertex_offset) {
+                    float vx = 0.0f, vy = 0.0f;
+                    material_vertex_offset(wm.mat, vx, vy);
+                    if (!float_bits_equal(vx, wm.vertex_offset_x) || !float_bits_equal(vy, wm.vertex_offset_y))
+                        return false;
+                }
                 if (wm.check_main_tex) {
                     Texture* mt = nullptr;
                     if (const PropValue* pv = wm.mat->props.find(main_tex_prop))
@@ -2353,15 +2395,20 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
             if (d && !d->mesh_data.empty()) {
                 const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[0];
                 const int32_t vc = d->mesh_data.vertex_count;
+                const uint16_t lay_ch_mask = packed_layout_channel_mask(cmd.layout);
                 const CanvasRenderer::Data::GpuCache* gc = d->gpu_cache.get();
+                auto gc_matches_state = [&](const CanvasRenderer::Data::GpuCache* g) -> bool {
+                    return g && g->dev == dev && g->vb.valid() && g->ib.valid() && g->has_state &&
+                           g->mesh_version == d->mesh_version && g->vb_vertex_count == uint32_t(vc) &&
+                           g->vb_stride == cmd.layout.vertex_stride && g->vb_channel_mask == lay_ch_mask &&
+                           mat4_bits_equal(g->to_canvas, cmd.single_to_canvas) &&
+                           std::memcmp(&g->color, &cr->color, sizeof(Color)) == 0 &&
+                           float_bits_equal(g->eff_a, cmd.single_eff_a);
+                };
                 const bool gc_fast =
                     gc && gc->dev == dev && gc->vb.valid() && gc->ib.valid() && gc->mesh_version == d->mesh_version &&
-                    (cmd.single_gpu_synced ||
-                     (gc->has_state && gc->vb_vertex_count == uint32_t(vc) &&
-                      gc->vb_stride == cmd.layout.vertex_stride &&
-                      mat4_bits_equal(gc->to_canvas, cmd.single_to_canvas) &&
-                      std::memcmp(&gc->color, &cr->color, sizeof(Color)) == 0 &&
-                      float_bits_equal(gc->eff_a, cmd.single_eff_a)));
+                    gc->vb_stride == cmd.layout.vertex_stride && gc->vb_channel_mask == lay_ch_mask &&
+                    (cmd.single_gpu_synced || gc_matches_state(gc));
                 if (gc_fast) {
                     cmd.single_gpu_synced = true;
                     gfx::DrawCall call;
@@ -2391,8 +2438,7 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
                                                                  cmd.layout, pos_ch, ex_chs, &cmd.binding, nullptr,
                                                                  binding_ready, env_unchanged, !cmd.is_mask_pop);
                         const CanvasRenderer::Data::GpuCache* gc2 = d->gpu_cache.get();
-                        if (drew && gc2 && gc2->dev == dev && gc2->vb.valid() && gc2->ib.valid() &&
-                            gc2->mesh_version == d->mesh_version) {
+                        if (drew && gc_matches_state(gc2)) {
                             cmd.single_gpu_synced = true;
                         }
                     }
@@ -3348,6 +3394,9 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         Transform* p = start;
         for (int8_t i = 0; i < depth; ++i) {
             if (!p || p != chain[i].t || p->is_destroyed() || !trs_bits_equal(p, chain[i].trs_bits)) return false;
+            const bool is_rt = (p->class_id == ClassID::RectTransform);
+            if (is_rt != chain[i].is_rt) return false;
+            if (is_rt && !rt_bits_equal(static_cast<const RectTransform*>(p), chain[i].rt_bits)) return false;
             p = p->parent;
         }
         return p == nullptr;
@@ -3368,20 +3417,19 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
                 return;
             }
         } else if (!cam && rt->parent) {
-            if (trs_bits_equal(rt, c->driven_rt_trs) &&
+            if (trs_bits_equal(rt, c->driven_rt_trs) && rt_bits_equal(rt, c->driven_rt_bits) &&
                 chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth)) {
                 return;
             }
         } else if (cam) {
             const float cam_lens = cam->orthographic ? cam->orthographic_size : cam->field_of_view;
             if (c->driven_plane_distance == c->plane_distance && c->driven_cam_ortho == cam->orthographic &&
-                c->driven_cam_lens == cam_lens && trs_bits_equal(rt, c->driven_rt_trs)) {
+                c->driven_cam_lens == cam_lens && trs_bits_equal(rt, c->driven_rt_trs) &&
+                rt_bits_equal(rt, c->driven_rt_bits)) {
                 Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
-                if ((c->driven_parent_depth >= 0 && c->driven_cam_depth >= 0 &&
-                     chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth) &&
-                     chain_unchanged(ct, c->driven_cam_chain, c->driven_cam_depth)) ||
-                    (rt->transform_version == c->driven_rt_ver &&
-                     transform_change_generation() == c->driven_global_t_gen)) {
+                if (c->driven_parent_depth >= 0 && c->driven_cam_depth >= 0 &&
+                    chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth) &&
+                    chain_unchanged(ct, c->driven_cam_chain, c->driven_cam_depth)) {
                     return;
                 }
             }
@@ -3465,6 +3513,8 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
             if (p->is_destroyed() || n >= Canvas::kMaxDrivenAncestors) return -1;
             chain[n].t = p;
             pack_trs_bits(p, chain[n].trs_bits);
+            chain[n].is_rt = (p->class_id == ClassID::RectTransform);
+            if (chain[n].is_rt) pack_rt_bits(static_cast<const RectTransform*>(p), chain[n].rt_bits);
             ++n;
         }
         return n;
@@ -3482,6 +3532,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
     c->driven_cam_ortho = cam ? cam->orthographic : false;
     c->driven_cam_lens = cam ? (cam->orthographic ? cam->orthographic_size : cam->field_of_view) : 0.0f;
     pack_trs_bits(rt, c->driven_rt_trs);
+    pack_rt_bits(rt, c->driven_rt_bits);
     c->driven_parent_depth = capture_chain(rt->parent, c->driven_parent_chain);
     Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
     c->driven_cam_depth = cam ? capture_chain(ct, c->driven_cam_chain) : 0;
@@ -3535,8 +3586,6 @@ void CanvasRenderer::Data::GpuCache::release_vb() {
         vb = {};
     }
     vb_bytes = 0;
-    vb_stride = 0;
-    vb_vertex_count = 0;
 }
 
 void CanvasRenderer::Data::GpuCache::release_ib() {
@@ -3550,6 +3599,9 @@ void CanvasRenderer::Data::GpuCache::release_ib() {
 void CanvasRenderer::Data::GpuCache::release_all() {
     release_vb();
     release_ib();
+    vb_stride = 0;
+    vb_vertex_count = 0;
+    vb_channel_mask = 0;
     mesh_version = 0;
     has_state = false;
     promote_tried = false;
@@ -4076,7 +4128,22 @@ OverlayCompositeEntry* find_or_build_overlay_composite(const gfx::Device* dev, c
     }
     entry->mask_count = mask_offset;
 
-    optimize_draw_list_by_aabb(entry->draws, nullptr, nullptr);
+    std::vector<Material*> watch_voff_mats;
+    optimize_draw_list_by_aabb(entry->draws, nullptr, nullptr, &watch_voff_mats);
+    if (!watch_voff_mats.empty()) {
+        for (const Canvas* c : run_canvases) {
+            CanvasDrawCache& dc = *c->draw_cache;
+            for (const auto& d : dc.draws) {
+                if (!d.mat || d.mat->is_destroyed()) continue;
+                for (Material* wm : watch_voff_mats) {
+                    if (d.mat == wm) {
+                        record_watched_material(dc, d.mat, false, false, false, true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (entry->draws.size() < total_src_draws) {
         entry->valid = true;
         entry->no_gain = false;
