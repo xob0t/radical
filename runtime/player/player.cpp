@@ -4770,6 +4770,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     render::prewarm_scene_textures(rec.handle, &loaded.game_objects, &loaded.standalone_objects);
     g_post_start_shader_warmup = true;
     queue_post_start_prewarm(rec.handle, loaded.game_objects);
+    timing::note_scene_load();
     return rec.handle;
 }
 

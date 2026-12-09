@@ -42,6 +42,10 @@ double frame_work_seconds();
 // After the player was suspended: the next frame's delta counts from now, so the time spent
 // suspended doesn't become catch-up time (realtimeSinceStartup still includes it, as in Unity).
 void resume();
+// Marks that a synchronous scene load ran during the current frame so the next real-time frame's
+// unscaled delta is capped to one nominal frame (matching Unity's off-thread LoadSceneAsync and
+// preventing unscaled scene-entry fade-outs/timers from completing in a single frame).
+void note_scene_load();
 bool deterministic();
 double realtime_since_startup();
 // The swap interval for the present: vSyncCount, or 0 when the loop paces itself (deterministic time, or a window
