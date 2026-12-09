@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 #include "test_env.h"
 #include "player/player.h"
@@ -48,6 +49,20 @@ int main() {
     std::snprintf(what, sizeof(what), "the loop paces it at vSyncCount / refresh: %d frames in %.1f ms (period %.2f ms)",
                   frames, took * 1000, period * 1000);
     expect(took >= frames * period * 0.8 && took < frames * period * 3 + 0.05, what);
+
+    // A synchronous scene load on the previous frame caps the next real-time frame's unscaled delta
+    // to one nominal frame so unscaled scene-entry transitions don't complete in one frame.
+    state.fixed_delta_time = 0.02f;
+    player::timing::note_scene_load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    player::timing::begin_frame(frames + 1);
+    expect(state.unscaled_delta_time <= 0.0205f && state.unscaled_delta_time >= 0.0195f,
+           "note_scene_load caps the next real-time frame's unscaled delta to one nominal frame");
+    // The cap applies only once; a subsequent slow frame reports its real unscaled delta.
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    player::timing::begin_frame(frames + 2);
+    expect(state.unscaled_delta_time >= 0.06f,
+           "subsequent real-time frame without note_scene_load keeps its real unscaled delta");
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;

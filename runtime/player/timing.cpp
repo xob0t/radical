@@ -29,6 +29,7 @@ double g_frame_start = 0;         // real time the current frame started
 double g_next_deadline = 0;       // targetFrameRate pacing
 float g_frame_time_scale = 1.0f;  // state.time_scale sampled at advance_frame_time
 double g_frame_fixed_elapsed = 0; // fixed-time advance already executed in the current frame
+bool g_scene_loaded = false;      // synchronous scene load ran on the previous frame
 
 // Stats for the log: real frame times over a window.
 int g_stat_frames = 0;
@@ -83,6 +84,8 @@ int present_interval() {
 
 void begin_frame(int frame) {
     if (!g_inited) init();
+    const bool had_scene_load = g_scene_loaded;
+    g_scene_loaded = false;
     double t = now();
     float dt;
     if (frame == 0) {
@@ -104,6 +107,13 @@ void begin_frame(int frame) {
         dt = float(g_fixed_step);
     } else {
         dt = float(t - g_frame_start);
+        if (had_scene_load) {
+            const float nominal = (assets::is_open() && assets::settings().fixed_delta_time >= 0.001)
+                                      ? float(assets::settings().fixed_delta_time)
+                                      : (state.fixed_delta_time > 0.0f ? state.fixed_delta_time : (1.0f / 60.0f));
+            const float cap = std::clamp(nominal, 1.0f / 60.0f, 1.0f / 30.0f);
+            if (dt > cap) dt = cap;
+        }
     }
     const double real_dt = t - g_frame_start;
     g_frame_start = t;
@@ -214,8 +224,11 @@ void end_frame() {
     sleep_until(g_next_deadline);
 }
 
+void note_scene_load() { g_scene_loaded = true; }
+
 void resume() {
     if (!g_inited) init();
+    g_scene_loaded = false;
     double t = now();
     g_frame_start = t;
     g_next_deadline = t;
