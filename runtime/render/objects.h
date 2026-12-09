@@ -99,6 +99,12 @@ public:
         }
     }
 
+    // Resources.UnloadAsset: frees the device copy and the CPU pixels of a texture that is still its asset's data (a
+    // serialized source no script has changed), so the next use reads and uploads it again, as Unity reloads an
+    // unloaded asset. The object, its size and every reference to it stay. False, with nothing changed, for a texture
+    // with no asset to come back from (made at run time, or changed by a script), a texture pack stand-in, or one a
+    // pass being drawn holds.
+    bool unload_asset_data();
     gfx::Texture* gpu() override;
     // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
     // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture

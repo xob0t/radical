@@ -17,6 +17,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "render/texture_pack.h"
 #include "bindings/marshal.h"
 #include "scripting/gc.h"
@@ -524,9 +525,19 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Typ
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.IntPtr)", void, resources_unload_asset,
               (intptr_t asset)) {
-    // Unity frees the asset's data and reloads it on next use. Ours stays loaded.
+    // Unity frees the asset's data and reloads it on next use. A texture does the same here (its device copy and pixels
+    // go; the next use reads it again); other assets stay loaded.
+    Object* o = object_from_ptr(asset);
+    if (o && o->class_id == ClassID::Texture2D) {
+        auto* t = static_cast<render::Texture2D*>(o);
+        if (t->unload_asset_data()) {
+            RLOG_ONCE_KEY("resources", uint64_t(uintptr_t(t)), "Resources.UnloadAsset(%s): texture unloaded (logged once each)",
+                          t->name.c_str());
+            return;
+        }
+    }
     RLOG_ONCE("resources", "Resources.UnloadAsset(%s): assets stay loaded (logged once)",
-              object_from_ptr(asset) ? object_from_ptr(asset)->effective_name().c_str() : "null");
+              o ? o->effective_name().c_str() : "null");
 }
 
 RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, resources_unload_unused, ()) {

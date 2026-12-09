@@ -589,6 +589,25 @@ void Texture2D::sampled_size(int& w, int& h) const {
     h = std::max(1, height >> level);
 }
 
+bool Texture2D::unload_asset_data() {
+    if (is_destroyed() || !source || pack_source >= 0) return false;
+    if (tex && texture_pending_draw(tex.get())) return false;
+    if (!tex && pixels.empty() && !source_loaded) return true;  // nothing loaded yet
+    tex.reset();
+    std::vector<uint8_t>().swap(pixels);
+    source_loaded = false;
+    stored_width = stored_height = stored_mips = 0;
+    pixels_level = 0;
+    pixels_have_mips = false;
+    dirty = true;
+    upload_failed_frame = INT64_MIN;
+    upload_origin = UploadOrigin::Game;
+    prewarm_from_inactive = false;
+    prewarm_scene_handle = 0;
+    bump_texture_state_generation();
+    return true;
+}
+
 gfx::Texture* Texture2D::gpu() { return gpu_upload(false, false); }
 
 gfx::Texture* Texture2D::prewarm_gpu() { return gpu_upload(true, true); }
