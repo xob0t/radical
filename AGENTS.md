@@ -24,6 +24,7 @@ The user works on this PC while agents run.
 - **Strict bar on `Radical.*` custom icalls:** Prefer standard Unity APIs. Any new `Radical.*` hook must justify why standard Unity APIs or a port-level replacement cannot solve it (ideally needed by 2+ games).
 - **Zero game-specific leaks in `radical`:** No game class names, paths, save allowlists, shader names, or hardcoded color-space assumptions inside `runtime/` or `hosts/`.
 - **Real-console testing discipline:** Never run exhaustive shader-compilation sweeps on a real console; run bulk shader compilation on PC / Vita3K and reserve the console for real game frame-time, memory, and audio checks.
+- **Fix the cause, not the instance:** find a bug's root cause and fix the whole class of bug, usually generically in the engine or in a generic port mechanism, and check how widespread it is (other clips, scenes, games). Patch a single instance only when the systemic fix would do more harm than good (gameplay risk, Unity divergence, performance) or would be far too complicated for what it buys, and say why in the PR.
 - **Single Vita AOT backend:** `dn2cpp` is the Vita's only AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`). On PC, the `GameAssembly.dll` loader runs both a game's shipped Windows IL2CPP binary (the reference) and `dn2cpp`'s PC x64 builds.
 
 ## Content
