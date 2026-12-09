@@ -402,7 +402,16 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                 auto* pd = static_cast<PlayableDirector*>(o);
                 enqueue(pd->playable_asset());
                 for (const auto& sb : pd->scene_bindings) {
-                    enqueue_inactive_subtree(find_object(sb.value_id));
+                    Object* target = find_object(sb.value_id);
+                    // Timeline tracks (e.g. AnimationTrack -> Animator) commonly bind a component on an
+                    // inactive actor rather than the GameObject itself. That component may already be
+                    // marked visited by the inactive-component pass and wouldn't walk sibling renderers
+                    // or children, so normalize bound components to their owning GameObject.
+                    if (target && !target->is_destroyed() && target->is_component()) {
+                        auto* comp = static_cast<Component*>(target);
+                        if (comp->game_object) target = comp->game_object;
+                    }
+                    enqueue_inactive_subtree(target);
                 }
                 break;
             }
