@@ -228,6 +228,18 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 // _Flip = 1 without mutating a temporary PropertySheet, using the material's compiled PassDrawPlan.
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
                               bool world_is_identity = false);
+struct SpriteSecondaryTexRef {
+    int32_t prop_id = 0;
+    Texture* texture = nullptr;
+};
+// Fast path for SpriteRenderer draws that carry a MaterialPropertyBlock, split alpha texture, and/or
+// sprite secondary textures: executes through the material's compiled PassDrawPlan when eligible
+// (skipping PropertySheet copy, bind_stage_direct, and unchanged CB/state work; falling back cleanly
+// when draw plans are disabled or multi-pass).
+bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Texture* alpha_tex,
+                                       const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
+                                       const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
+                                       bool world_is_identity = false);
 // Fast path for plain ParticleSystemRenderer draws (no MaterialPropertyBlock): uses the material's compiled
 // PassDrawPlan with identity world transform, _RendererColor/_Flip defaulting to (1,1,1,1) when absent from
 // `material`, and optional Sprites-mode texture-sheet `_MainTex` override (`override_tex`).

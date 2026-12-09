@@ -380,6 +380,7 @@ public:
         size_t mat_kw_count = 0;
         int32_t shader_id = 0;
         int32_t single_pass_index = -1;
+        int32_t grab_pass_index = -1;  // preceding GrabPass index when device grabs (-1 when none / no-op)
         bool camera_pass_only = false;
         bool valid_single_pass = false;
         bool batch_checked = false;

@@ -99,10 +99,14 @@ private:
 
 struct CountingDevice final : gfx::Device {
     int write_buffer_calls = 0;
+    int create_buffer_calls = 0;
+    size_t max_created_dedicated_vb = 0;
     int draw_calls = 0;
+    uint64_t last_ps_cb0_version = 0;
     int fail_create_buffer_at = 0;
     int fail_write_buffer_at = 0;
     bool fences_complete = true;
+    bool supports_grabs = false;
     bool recycle_large_vertex_ring = false;
     std::vector<uint8_t> last_vs_cb0;
     std::vector<uint8_t> last_ps_cb0;
@@ -113,6 +117,8 @@ struct CountingDevice final : gfx::Device {
     int last_attrib_count = 0;
     uint32_t last_stream0_stride = 0;
     uint32_t last_index_count = 0;
+
+    bool grabs() const override { return supports_grabs; }
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
         if (gfx::take_injected_texture_failure()) return nullptr;
@@ -125,6 +131,11 @@ struct CountingDevice final : gfx::Device {
     std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                gfx::BufferUsage usage) override {
         if (fail_create_buffer_at > 0 && --fail_create_buffer_at == 0) return nullptr;
+        ++create_buffer_calls;
+        if (kind == gfx::BufferKind::Vertex && usage == gfx::BufferUsage::Static && size > (256u << 10) &&
+            size < (1u << 20)) {
+            if (size > max_created_dedicated_vb) max_created_dedicated_vb = size;
+        }
         const size_t aligned = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
         if (recycle_large_vertex_ring && kind == gfx::BufferKind::Vertex && aligned >= (1u << 20)) {
             auto b = std::make_unique<RecycledRingBuffer>();
@@ -182,8 +193,16 @@ struct CountingDevice final : gfx::Device {
         if (slot == 0 && data && size) {
             const auto* bytes = static_cast<const uint8_t*>(data);
             if (stage == gfx::Stage::Vertex) last_vs_cb0.assign(bytes, bytes + size);
-            else if (stage == gfx::Stage::Fragment) last_ps_cb0.assign(bytes, bytes + size);
+            else if (stage == gfx::Stage::Fragment) {
+                last_ps_cb0_version = 0;
+                last_ps_cb0.assign(bytes, bytes + size);
+            }
         }
+    }
+    void set_constants_versioned(gfx::Stage stage, int slot, const void* data, size_t size,
+                                 uint64_t version) override {
+        set_constants(stage, slot, data, size);
+        if (stage == gfx::Stage::Fragment && slot == 0) last_ps_cb0_version = version;
     }
     void set_texture(gfx::Stage stage, int slot, gfx::Texture* tex) override {
         if (stage == gfx::Stage::Fragment && slot >= 0 && slot < 4) last_ps_tex[slot] = tex;
@@ -3513,6 +3532,495 @@ int main() {
                 retire_object(g);
             }
             for (Object* o : std::vector<Object*>{mat0, mat1, tx0, tx1, sh}) retire_object(o);
+            flush_graveyard();
+        }
+
+        // 16. GrabPass batching on !grabs(), override PassDrawPlan, masked batching, and static chunking/cooldown.
+        {
+            clear_static_sprite_batches();
+            set_sprite_static_batch_for_test(1);
+            set_sprite_extended_batch_for_test(1);
+
+            auto make_cam16 = []() {
+                auto* go = new GameObject();
+                auto* t = new Transform();
+                t->local_position = {0, 0, -10};
+                go->add_component(t);
+                auto* cam = new Camera();
+                cam->orthographic = true;
+                cam->orthographic_size = 10.0f;
+                cam->near_clip = 0.1f;
+                cam->far_clip = 100.0f;
+                cam->culling_mask = 1u << 0;
+                go->add_component(cam);
+                set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+                return std::pair<GameObject*, Camera*>{go, cam};
+            };
+
+            auto [cam_go16, cam16] = make_cam16();
+            Texture2D* tex16 = make_1x1_rgba_texture(200);
+            Texture2D* alpha16 = make_1x1_rgba_texture(128);
+            Texture2D* extra16 = new Texture2D();
+            extra16->width = 2;
+            extra16->height = 4;
+            extra16->texture_format = 4;
+            extra16->pixels.assign(2 * 4 * 4, 255);
+            extra16->dirty = true;
+
+            auto make_canonical_vs16 = [&]() {
+                ProgramVariant vs;
+                vs.materialized = true;
+                vs.canonical_object_transform = true;
+                vs.canonical_object_transform_with_flip = true;
+                vs.canonical_transform_order[0] = 1;
+                vs.canonical_transform_order[1] = 0;
+                vs.canonical_transform_order[2] = 2;
+                vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                CBLayout cb;
+                cb.slot = 0;
+                cb.size = 128;
+                CBParam p_o2w;
+                p_o2w.name = "unity_ObjectToWorld";
+                p_o2w.prop = property_id("unity_ObjectToWorld");
+                p_o2w.offset = 0;
+                p_o2w.rows = 4;
+                p_o2w.columns = 4;
+                p_o2w.matrix = true;
+                cb.params.push_back(p_o2w);
+                CBParam p_mvp;
+                p_mvp.name = "UNITY_MATRIX_MVP";
+                p_mvp.prop = property_id("UNITY_MATRIX_MVP");
+                p_mvp.offset = 64;
+                p_mvp.rows = 4;
+                p_mvp.columns = 4;
+                p_mvp.matrix = true;
+                cb.params.push_back(p_mvp);
+                vs.cbs.push_back(std::move(cb));
+                return vs;
+            };
+
+            // 16a. GrabPass shader: on !dev.grabs() (Vita/GXM) GrabPass is skipped so PassDrawPlan and
+            // CPU-transform batching activate; on dev.grabs() (PC D3D11) sprites stay unbatched.
+            {
+                auto* sh_grab = new Shader();
+                sh_grab->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                ShaderPass grab_pass;
+                grab_pass.type = 2;  // GrabPass
+                grab_pass.grab_name = "_GrabTexture";
+                sub.passes.push_back(std::move(grab_pass));
+
+                ShaderPass draw_pass;
+                draw_pass.type = 0;
+                draw_pass.vs.variants.push_back(make_canonical_vs16());
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    TexBinding tb;
+                    tb.prop = property_id("_MainTex");
+                    tb.name = "_MainTex";
+                    tb.slot = 0;
+                    ps.textures.push_back(tb);
+                    draw_pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(draw_pass));
+                sh_grab->data->subshaders.push_back(std::move(sub));
+
+                auto* mat_grab = new Material();
+                mat_grab->shader = sh_grab;
+                mat_grab->render_queue = 3000;
+                Sprite* sp_grab = make_quad_sprite(tex16);
+                sp_grab->recompute_bounds();
+
+                auto make_sr16 = [&](float x) {
+                    auto* go = new GameObject();
+                    auto* t = new Transform();
+                    t->local_position = {x, 0, 0};
+                    go->add_component(t);
+                    auto* sr = make_sprite_renderer(go, sp_grab, mat_grab);
+                    sr->sorting_order = 1;
+                    return std::pair<GameObject*, SpriteRenderer*>{go, sr};
+                };
+                auto [g0, sr0] = make_sr16(-3.0f);
+                auto [g1, sr1] = make_sr16(0.0f);
+                auto [g2, sr2] = make_sr16(3.0f);
+
+                dev.supports_grabs = false;
+                dev.draw_calls = 0;
+                expect(material_allows_cpu_transform_batching(mat_grab, true, true),
+                       "16a: GrabPass material allows CPU-transform batching when !dev.grabs()");
+                render_camera_scene_components(cam16, 200);
+                expect_eq(dev.draw_calls, 1, "16a: 3 GrabPass sprites batch into 1 draw when !dev.grabs()");
+
+                dev.supports_grabs = true;
+                mat_grab->touch_keywords();  // rebuild PassCache under grabs()==true
+                clear_static_sprite_batches();
+                dev.draw_calls = 0;
+                expect(!material_allows_cpu_transform_batching(mat_grab, true, true),
+                       "16a: GrabPass material disables CPU-transform batching when dev.grabs()");
+                render_camera_scene_components(cam16, 201);
+                expect_eq(dev.draw_calls, 3, "16a: 3 GrabPass sprites stay unbatched (3 draws) when dev.grabs()");
+                dev.supports_grabs = false;
+
+                for (Object* o : std::initializer_list<Object*>{sr0, sr1, sr2, g0, g1, g2, sp_grab, mat_grab, sh_grab})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 16b. Override PassDrawPlan: unreferenced secondary texture hits zero-reupload plain plan;
+            // active MPB uniform + texture + derived _TexelSize + state override patches cleanly without
+            // mutating the material's base PassDrawPlan; split-alpha batching binds _AlphaTex + _EnableExternalAlpha.
+            {
+                auto* sh_ovr = new Shader();
+                sh_ovr->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                ShaderPass pass;
+                pass.state.src = {5.0f, property_id("_SrcBlend")};  // default SrcAlpha (5)
+                pass.vs.variants.push_back(make_canonical_vs16());
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    CBLayout cb;
+                    cb.slot = 0;
+                    cb.size = 64;
+                    CBParam p_col;
+                    p_col.prop = property_id("_Color");
+                    p_col.name = "_Color";
+                    p_col.offset = 0;
+                    p_col.rows = 4;
+                    p_col.columns = 1;
+                    p_col.type = 0;
+                    cb.params.push_back(p_col);
+                    CBParam p_texel;
+                    p_texel.prop = property_id("_ExtraTex_TexelSize");
+                    p_texel.name = "_ExtraTex_TexelSize";
+                    p_texel.offset = 16;
+                    p_texel.rows = 4;
+                    p_texel.columns = 1;
+                    p_texel.type = 0;
+                    cb.params.push_back(p_texel);
+                    CBParam p_ext_alpha;
+                    p_ext_alpha.prop = property_id("_EnableExternalAlpha");
+                    p_ext_alpha.name = "_EnableExternalAlpha";
+                    p_ext_alpha.offset = 32;
+                    p_ext_alpha.rows = 1;
+                    p_ext_alpha.columns = 1;
+                    p_ext_alpha.type = 0;
+                    cb.params.push_back(p_ext_alpha);
+                    ps.cbs.push_back(cb);
+
+                    TexBinding tb0;
+                    tb0.prop = property_id("_MainTex");
+                    tb0.name = "_MainTex";
+                    tb0.slot = 0;
+                    ps.textures.push_back(tb0);
+                    TexBinding tb1;
+                    tb1.prop = property_id("_ExtraTex");
+                    tb1.name = "_ExtraTex";
+                    tb1.slot = 1;
+                    ps.textures.push_back(tb1);
+                    TexBinding tb2;
+                    tb2.prop = property_id("_AlphaTex");
+                    tb2.name = "_AlphaTex";
+                    tb2.slot = 2;
+                    ps.textures.push_back(tb2);
+                    pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(pass));
+                sh_ovr->data->subshaders.push_back(std::move(sub));
+
+                auto* mat_ovr = new Material();
+                mat_ovr->shader = sh_ovr;
+                mat_ovr->render_queue = 3000;
+                const float base_col[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+                mat_ovr->props.set_vector(property_id("_Color"), base_col);
+                mat_ovr->props.set_float(property_id("_SrcBlend"), 5.0f);
+
+                Sprite* sp_sec = make_quad_sprite(tex16);
+                sp_sec->secondary_textures.push_back({"_UnusedSecondary", extra16});
+                sp_sec->recompute_bounds();
+
+                auto* go_sec = new GameObject();
+                auto* t_sec = new Transform();
+                go_sec->add_component(t_sec);
+                auto* sr_sec = make_sprite_renderer(go_sec, sp_sec, mat_ovr);
+                sr_sec->sorting_order = 1;
+
+                // First draw warms PassDrawPlan; second draw with unreferenced secondary texture must reuse
+                // the same versioned PS CB0 without rebuilding or calling unversioned set_constants.
+                dev.last_ps_cb0_version = 0;
+                render_camera_scene_components(cam16, 210);
+                const uint64_t ver1 = dev.last_ps_cb0_version;
+                expect(ver1 != 0, "16b: unreferenced secondary texture uses versioned PassDrawPlan PS CB0");
+                render_camera_scene_components(cam16, 211);
+                expect_eq(dev.last_ps_cb0_version, ver1,
+                          "16b: unreferenced secondary texture preserves identical PS CB0 version across draws");
+
+                // Active MPB overrides _Color, _ExtraTex (dirty 2x4 texture -> _ExtraTex_TexelSize), and _SrcBlend.
+                const float ovr_col[4] = {0.9f, 0.1f, 0.2f, 0.8f};
+                sr_sec->edit_property_block().set_vector(property_id("_Color"), ovr_col);
+                sr_sec->edit_property_block().set_texture(property_id("_ExtraTex"), extra16);
+                sr_sec->edit_property_block().set_float(property_id("_SrcBlend"), 1.0f);  // One (1)
+                dev.draw_calls = 0;
+                render_camera_scene_components(cam16, 212);
+                expect_eq(dev.draw_calls, 1, "16b: MPB sprite draws once via override PassDrawPlan");
+                expect(dev.last_ps_cb0.size() >= 36, "16b: PS CB0 uploaded");
+                float got_col[4] = {}, got_texel[4] = {};
+                std::memcpy(got_col, dev.last_ps_cb0.data(), 16);
+                std::memcpy(got_texel, dev.last_ps_cb0.data() + 16, 16);
+                expect_near(got_col[0], 0.9f, 1e-4f, "16b: MPB _Color.r patched into PS CB0");
+                expect_near(got_col[3], 0.8f, 1e-4f, "16b: MPB _Color.a patched into PS CB0");
+                expect_near(got_texel[0], 0.5f, 1e-4f, "16b: MPB dirty _ExtraTex_TexelSize.x == 1/2");
+                expect_near(got_texel[1], 0.25f, 1e-4f, "16b: MPB dirty _ExtraTex_TexelSize.y == 1/4");
+                expect_near(got_texel[2], 2.0f, 1e-4f, "16b: MPB dirty _ExtraTex_TexelSize.z == 2");
+                expect_near(got_texel[3], 4.0f, 1e-4f, "16b: MPB dirty _ExtraTex_TexelSize.w == 4");
+                expect_eq(int(dev.last_state.blend.src), 1, "16b: MPB state prop _SrcBlend applied");
+
+                // Clearing MPB restores base material _Color and _SrcBlend (base PassDrawPlan was not mutated).
+                sr_sec->clear_property_block();
+                render_camera_scene_components(cam16, 213);
+                std::memcpy(got_col, dev.last_ps_cb0.data(), 16);
+                expect_near(got_col[0], 0.25f, 1e-4f, "16b: base material _Color.r preserved after MPB draw");
+                expect_eq(int(dev.last_state.blend.src), 5, "16b: base material _SrcBlend preserved after MPB draw");
+
+                // Split-alpha batching through submit_sprite_draw_with_overrides.
+                sr_sec->enabled = false;
+                Sprite* sp_alpha = make_quad_sprite(tex16, alpha16);
+                sp_alpha->recompute_bounds();
+                auto* ga0 = new GameObject();
+                auto* ta0 = new Transform();
+                ta0->local_position = {-2, 0, 0};
+                ga0->add_component(ta0);
+                auto* sra0 = make_sprite_renderer(ga0, sp_alpha, mat_ovr);
+                auto* ga1 = new GameObject();
+                auto* ta1 = new Transform();
+                ta1->local_position = {2, 0, 0};
+                ga1->add_component(ta1);
+                auto* sra1 = make_sprite_renderer(ga1, sp_alpha, mat_ovr);
+
+                dev.draw_calls = 0;
+                render_camera_scene_components(cam16, 214);
+                expect_eq(dev.draw_calls, 1, "16b: 2 split-alpha sprites batch into 1 draw via override PassDrawPlan");
+                float ext_alpha = 0.0f;
+                std::memcpy(&ext_alpha, dev.last_ps_cb0.data() + 32, 4);
+                expect_near(ext_alpha, 1.0f, 1e-4f, "16b: split-alpha batch sets _EnableExternalAlpha == 1");
+                expect(dev.last_ps_tex[2] != nullptr, "16b: split-alpha batch binds _AlphaTex on slot 2");
+
+                for (Object* o :
+                     std::initializer_list<Object*>{sr_sec, go_sec, sra0, ga0, sra1, ga1, sp_sec, sp_alpha, mat_ovr, sh_ovr})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 16c. Masked sprite early-skip (invisible VisibleInsideMask does zero draws/uploads) and
+            // consecutive masked sprites with identical resolved stencil batch into 1 draw call.
+            {
+                auto* sh_m = new Shader();
+                sh_m->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                ShaderPass pass;
+                pass.vs.variants.push_back(make_canonical_vs16());
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    TexBinding tb;
+                    tb.prop = property_id("_MainTex");
+                    tb.name = "_MainTex";
+                    tb.slot = 0;
+                    ps.textures.push_back(tb);
+                    pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(pass));
+                sh_m->data->subshaders.push_back(std::move(sub));
+
+                auto* mat_m = new Material();
+                mat_m->shader = sh_m;
+                mat_m->render_queue = 3000;
+                Sprite* sp_m = make_quad_sprite(tex16);
+                sp_m->recompute_bounds();
+
+                auto make_masked_sr = [&](float x, int32_t interaction, int32_t order, bool flip_x) {
+                    auto* go = new GameObject();
+                    auto* t = new Transform();
+                    t->local_position = {x, 0, 0};
+                    go->add_component(t);
+                    auto* sr = make_sprite_renderer(go, sp_m, mat_m);
+                    sr->mask_interaction = interaction;
+                    sr->sorting_order = order;
+                    sr->flip_x = flip_x;
+                    return std::pair<GameObject*, SpriteRenderer*>{go, sr};
+                };
+
+                // No SpriteMask in scene: VisibleInsideMask sprite is invisible -> 0 draws, 0 transient writes even when flipped.
+                auto [gm0, srm0] = make_masked_sr(-3.0f, 1, 5, true);
+                auto [gm1, srm1] = make_masked_sr(0.0f, 1, 5, false);
+                auto [gm2, srm2] = make_masked_sr(3.0f, 1, 5, false);
+                dev.draw_calls = 0;
+                dev.write_buffer_calls = 0;
+                render_camera_scene_components(cam16, 220);
+                expect_eq(dev.draw_calls, 0, "16c: invisible VisibleInsideMask sprites emit 0 draws");
+                expect_eq(dev.write_buffer_calls, 0, "16c: early mask skip avoids transient buffer uploads");
+
+                // Add a covering SpriteMask: 3 consecutive VisibleInsideMask sprites batch into 1 draw (+1 mask draw).
+                auto* mask_go = new GameObject();
+                auto* mask_t = new Transform();
+                mask_go->add_component(mask_t);
+                auto* sm = new SpriteMask();
+                mask_go->add_component(sm);
+                sm->sprite = sp_m;
+                sm->enabled = true;
+                sm->is_custom_range_active = false;
+
+                dev.draw_calls = 0;
+                dev.last_index_count = 0;
+                render_camera_scene_components(cam16, 221);
+                // 3 matching VisibleInsideMask sprites batch into 1 draw (draw_sprite_mask has no built-in Sprites/Default shader in unit tests).
+                expect_eq(dev.draw_calls, 1, "16c: 3 matching VisibleInsideMask sprites batch into 1 draw");
+                expect_eq(dev.last_index_count, 18u, "16c: 3 masked sprites batched into 18 indices");
+                expect(dev.last_state.stencil.enabled, "16c: batched masked draw has stencil enabled");
+                expect_eq(int(dev.last_state.stencil.front.comp), 6, "16c: VisibleInsideMask uses NotEqual (6)");
+
+                // Changing the 3rd sprite to VisibleOutsideMask (2) splits the batch (+1 draw with Equal (3)).
+                srm2->mask_interaction = 2;
+                dev.draw_calls = 0;
+                dev.last_index_count = 0;
+                render_camera_scene_components(cam16, 222);
+                expect_eq(dev.draw_calls, 2, "16c: mismatched mask interaction splits batch (2 inside + 1 outside)");
+                expect_eq(dev.last_index_count, 6u, "16c: trailing VisibleOutsideMask sprite draws 6 indices");
+                expect_eq(int(dev.last_state.stencil.front.comp), 3, "16c: VisibleOutsideMask uses Equal (3)");
+
+                for (Object* o :
+                     std::initializer_list<Object*>{srm0, gm0, srm1, gm1, srm2, gm2, sm, mask_go, sp_m, mat_m, sh_m})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 16d. High-vertex static batch chunking <= 240 KiB VB (zero dedicated buffer allocs) & moving cooldown.
+            {
+                clear_static_sprite_batches();
+                auto* sh_s = new Shader();
+                sh_s->data = std::make_shared<ShaderData>();
+                SubShader sub;
+                ShaderPass pass;
+                pass.vs.variants.push_back(make_canonical_vs16());
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    TexBinding tb;
+                    tb.prop = property_id("_MainTex");
+                    tb.name = "_MainTex";
+                    tb.slot = 0;
+                    ps.textures.push_back(tb);
+                    pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(pass));
+                sh_s->data->subshaders.push_back(std::move(sub));
+
+                auto* mat_s = new Material();
+                mat_s->shader = sh_s;
+                mat_s->render_queue = 3000;
+
+                // 1024-vertex sprite: 8 mixed-color sprites = 8 * 1024 * 36 = 294,912 B (> 240 KiB chunk cap),
+                // so static chunking splits into [6 sprites = 221 KiB VB] + [2 sprites = 74 KiB VB], both
+                // staying inside shared 1 MiB geometry_pool pages with zero dedicated buffer allocations.
+                auto* sp_big = new Sprite();
+                sp_big->texture = tex16;
+                sp_big->positions.reserve(1024);
+                sp_big->uvs.reserve(1024);
+                for (int k = 0; k < 1024; ++k) {
+                    const float a = float(k) * (6.2831853f / 1024.0f);
+                    sp_big->positions.push_back({std::cos(a) * 0.5f, std::sin(a) * 0.5f, 0.0f});
+                    sp_big->uvs.push_back({0.5f, 0.5f});
+                }
+                for (uint16_t k = 1; k + 1 < 1024; ++k) {
+                    sp_big->indices.push_back(0);
+                    sp_big->indices.push_back(k);
+                    sp_big->indices.push_back(uint16_t(k + 1));
+                }
+                sp_big->recompute_bounds();
+
+                std::vector<GameObject*> big_gos;
+                std::vector<SpriteRenderer*> big_srs;
+                for (int k = 0; k < 8; ++k) {
+                    auto* go = new GameObject();
+                    auto* t = new Transform();
+                    t->local_position = {float(k) * 0.5f - 2.0f, 0.0f, 0.0f};
+                    go->add_component(t);
+                    auto* sr = make_sprite_renderer(go, sp_big, mat_s);
+                    sr->color = {0.2f + 0.08f * float(k), 0.5f, 0.8f, 1.0f};
+                    sr->sorting_order = 10;
+                    big_gos.push_back(go);
+                    big_srs.push_back(sr);
+                }
+
+                const int saved_fc = player::state.frame_count;
+                dev.max_created_dedicated_vb = 0;
+                for (int f = 300; f < 304; ++f) {
+                    player::state.frame_count = f;
+                    dev.draw_calls = 0;
+                    render_camera_scene_components(cam16, f);
+                }
+                expect_eq(dev.draw_calls, 2, "16d: 8 tinted 1024-vert sprites promote into 2 static chunks on frame 4");
+                expect_eq(dev.max_created_dedicated_vb, size_t(0),
+                          "16d: chunked static VBs stay <= 240 KiB (zero dedicated geometry_pool buffers)");
+
+                player::state.frame_count = 304;
+                dev.draw_calls = 0;
+                dev.write_buffer_calls = 0;
+                render_camera_scene_components(cam16, 304);
+                expect_eq(dev.draw_calls, 2, "16d: frame 5 hits both cached static chunks");
+                expect_eq(dev.write_buffer_calls, 0, "16d: frame 5 cached static chunks perform zero buffer writes");
+
+                // Moving-run cooldown: continuously moving run skips snapshots during cooldown, then promotes once still.
+                for (auto* sr : big_srs) sr->enabled = false;
+                Sprite* sp_q = make_quad_sprite(tex16);
+                sp_q->recompute_bounds();
+                auto* gmv0 = new GameObject();
+                auto* tmv0 = new Transform();
+                gmv0->add_component(tmv0);
+                auto* srmv0 = make_sprite_renderer(gmv0, sp_q, mat_s);
+                auto* gmv1 = new GameObject();
+                auto* tmv1 = new Transform();
+                tmv1->local_position = {2.0f, 0.0f, 0.0f};
+                gmv1->add_component(tmv1);
+                auto* srmv1 = make_sprite_renderer(gmv1, sp_q, mat_s);
+
+                for (int f = 310; f < 316; ++f) {
+                    tmv0->set_local_position({float(f - 310) * 0.1f, 0.0f, 0.0f});
+                    player::state.frame_count = f;
+                    dev.draw_calls = 0;
+                    render_camera_scene_components(cam16, f);
+                    expect_eq(dev.draw_calls, 1, "16d: moving quad run stays dynamically batched in 1 draw");
+                }
+                // Hold still: cooldown expires within <= 5 frames, re-snapshots, and promotes on the next static frame.
+                for (int f = 316; f < 323; ++f) {
+                    player::state.frame_count = f;
+                    dev.draw_calls = 0;
+                    dev.write_buffer_calls = 0;
+                    render_camera_scene_components(cam16, f);
+                }
+                expect_eq(dev.draw_calls, 1, "16d: previously moving run still draws in 1 call once static");
+                expect_eq(dev.write_buffer_calls, 0, "16d: moving run exits cooldown and promotes once static");
+
+                player::state.frame_count = saved_fc;
+                for (size_t k = 0; k < big_gos.size(); ++k) {
+                    retire_object(big_srs[k]);
+                    retire_object(big_gos[k]);
+                }
+                for (Object* o : std::initializer_list<Object*>{srmv0, gmv0, srmv1, gmv1, sp_q, sp_big, mat_s, sh_s})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            clear_static_sprite_batches();
+            set_sprite_static_batch_for_test(-1);
+            set_sprite_extended_batch_for_test(-1);
+            for (Object* o : std::initializer_list<Object*>{cam16, cam_go16, tex16, alpha16, extra16})
+                retire_object(o);
             flush_graveyard();
         }
 
