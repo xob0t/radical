@@ -79,6 +79,14 @@ double read_env_slow_ms() {
 
 }  // namespace
 
+bool icalls_timed() {
+    static const bool timed = [] {
+        const char* v = std::getenv("RADICAL_PROFILE_ICALLS");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    return timed;
+}
+
 namespace detail {
 
 bool read_env_enabled() {

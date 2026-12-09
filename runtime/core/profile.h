@@ -37,6 +37,10 @@ bool read_env_enabled();
 bool on_main_slow();
 }  // namespace detail
 
+// Whether the profile times each icall under its own name (RADICAL_PROFILE_ICALLS, default 1). The wrapper costs a
+// few microseconds a call on the PS Vita, so a frame of a thousand icalls reads several ms slower than it runs; with
+// RADICAL_PROFILE_ICALLS=0 icalls are bound directly and their time counts in their callers' (the scripts') self time.
+bool icalls_timed();
 // Whether RADICAL_PROFILE is 1. Before set_main_thread() runs this reads the environment directly
 // (so early calls before a host's setenv loop don't latch false); set_main_thread() latches the
 // value for the rest of the run so hot-path checks are a single atomic load.

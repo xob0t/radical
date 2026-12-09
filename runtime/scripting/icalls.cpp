@@ -355,7 +355,7 @@ bool bind_all() {
                         ic.kind = Kind::Implemented;
                         Registration* r = it->second;
                         target = r->fn;
-                        if (profile::enabled() && r->timed && r->counter) {
+                        if (profile::enabled() && profile::icalls_timed() && r->timed && r->counter) {
                             if (!*r->counter) *r->counter = profile::counter(r->name);
                             target = r->timed;
                         }
