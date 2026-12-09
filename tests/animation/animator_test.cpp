@@ -3314,6 +3314,390 @@ int main() {
         }
     }
 
+    // 28. Discrete activation/enable pulse recovery (m_IsActive / m_Enabled shorter than one frame step).
+    {
+        const anim::DiscretePulseMode saved_mode = anim::discrete_pulse_mode();
+        auto finalize_ctrl = [](RuntimeAnimatorController* c) {
+            std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
+        };
+
+        static GameObject* g_pulse_watch_go = nullptr;
+        static std::vector<std::string>* g_pulse_log = nullptr;
+        static bool g_pulse_hook_installed = false;
+        if (!g_pulse_hook_installed) {
+            g_pulse_hook_installed = true;
+            add_game_object_activity_hook([](GameObject* go) {
+                if (g_pulse_watch_go && go == g_pulse_watch_go && g_pulse_log)
+                    g_pulse_log->push_back(go->active_self() ? "GO:ON" : "GO:OFF");
+            });
+        }
+        std::vector<std::string> pulse_log;
+        g_pulse_log = &pulse_log;
+
+        auto make_active_binding = [](const char* path, uint32_t curve) {
+            anim::Binding b;
+            b.path = path[0] ? h(path) : 0;
+            b.attribute = h("m_IsActive");
+            b.type_id = 1;
+            b.curves = 1;
+            b.first_curve = curve;
+            return b;
+        };
+        auto make_enabled_binding = [](const char* path, int32_t type_id, uint32_t curve) {
+            anim::Binding b;
+            b.path = path[0] ? h(path) : 0;
+            b.attribute = h("m_Enabled");
+            b.type_id = type_id;
+            b.curves = 1;
+            b.first_curve = curve;
+            return b;
+        };
+
+        // 28a: t=0 entry ON-pulse [0, 0.0167) with dt=0.02 (and AnimationEvent ordering).
+        {
+            auto d_atk = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_atk, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_atk->bindings = {make_active_binding("Sound", 0)};
+            anim::Event ev;
+            ev.time = 0.01f;
+            ev.function = "OnSwingEvent";
+            ev.message_options = 1;
+            d_atk->events.push_back(ev);
+            auto* c_atk = make_clip("Atk", 0.4f, false, d_atk);
+
+            auto d_idle = std::make_shared<anim::ClipData>();
+            auto* c_idle = make_clip("Idle", 1.0f, true, d_idle);
+
+            anim::StateMachine sm;
+            sm.states = {state("Idle", 0), state("Atk", 1)};
+            auto* pctrl = make_ctrl({c_idle, c_atk}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(pctrl);
+
+            auto* proot = make_go("pulse-root", nullptr);
+            auto* snd = make_go("Sound", proot->transform());
+            auto* snd_obs = new render::SpriteRenderer();
+            snd->add_component(snd_obs);
+            player::set_active(snd, false);
+            auto* panim = new Animator();
+            panim->controller = pctrl;
+            proot->add_component(panim);
+            panim->ensure_initialized();
+
+            g_pulse_watch_go = snd;
+            g_log_target = proot;
+
+            // Off mode: dt=0.02 skips [0, 0.0167).
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Off);
+            pulse_log.clear();
+            anim::play(panim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.02f);
+            expect(!snd->active_self() && pulse_log.empty(),
+                   "pulse 28a: Off mode skips t=0 16.7ms m_IsActive pulse at dt=20ms");
+
+            // EntryOnly mode: dt=0.02 activates on frame 0 (before AnimationEvent), deactivates on frame 1.
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            pulse_log.clear();
+            g_event_log.clear();
+            anim::play(panim, int32_t(h("Idle")), 0, 0.0f, false);
+            step(1, 0.02f);
+            pulse_log.clear();
+            g_event_log.clear();
+            anim::set_event_observer_for_test([](GameObject* go, const anim::Event& e) {
+                on_event(go, e);
+                if (g_pulse_log && g_log_target && go == g_log_target) g_pulse_log->push_back("EV:" + e.function);
+            });
+            anim::play(panim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool f0_active = snd->active_self();
+            step(1, 0.02f);
+            const bool f1_inactive = !snd->active_self();
+            anim::set_event_observer_for_test(on_event);
+            expect(f0_active && f1_inactive && pulse_log.size() == 3 && pulse_log[0] == "GO:ON" &&
+                       pulse_log[1] == "EV:OnSwingEvent" && pulse_log[2] == "GO:OFF",
+                   "pulse 28a: EntryOnly activates t=0 pulse before AnimationEvent and deactivates on next frame");
+
+            // 60+ fps (dt=0.01): hits pulse naturally without double-firing.
+            pulse_log.clear();
+            anim::play(panim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.01f);
+            step(1, 0.01f);
+            expect(pulse_log.size() == 2 && pulse_log[0] == "GO:ON" && pulse_log[1] == "GO:OFF",
+                   "pulse 28a: dt=10ms hits t=0 pulse naturally once with no double fire");
+
+            // Single huge step jumping all the way past clip end (clamped t=0.4): still deactivates on frame 1
+            // (verifies single-clip same-pose cache is invalidated when a pulse fires).
+            pulse_log.clear();
+            anim::play(panim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.5f);
+            const bool clamp_f0 = snd->active_self();
+            step(1, 0.05f);
+            const bool clamp_f1 = !snd->active_self();
+            expect(clamp_f0 && clamp_f1 && pulse_log.size() == 2 && pulse_log[0] == "GO:ON" && pulse_log[1] == "GO:OFF",
+                   "pulse 28a: single-clip cache invalidated so clamped-end pulse deactivates on next frame");
+
+            g_pulse_watch_go = nullptr;
+            g_log_target = nullptr;
+            retire_object(panim);
+            retire_object(snd_obs);
+            retire_object(snd);
+            retire_object(proot);
+            retire_object(pctrl);
+            retire_object(c_atk);
+            retire_object(c_idle);
+            flush_graveyard();
+        }
+
+        // 28b + 28c: Mid-clip ON-pulse (m_IsActive + Behaviour/Renderer m_Enabled) and mid-clip OFF-pulse (1->0->1).
+        {
+            auto d_mid = std::make_shared<anim::ClipData>();
+            // curve 0: m_IsActive ON-pulse [0.20, 0.2167)
+            add_streamed_curve(*d_mid, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            // curve 1: Behaviour m_Enabled ON-pulse [0.20, 0.2167)
+            add_streamed_curve(*d_mid, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            // curve 2: Renderer m_Enabled ON-pulse [0.20, 0.2167)
+            add_streamed_curve(*d_mid, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            // curve 3: m_IsActive OFF-pulse 1 -> 0 -> 1 at [0.40, 0.4167)
+            add_streamed_curve(*d_mid, {{0.0f, 1.0f}, {0.40f, 0.0f}, {0.4167f, 1.0f}}, false);
+            d_mid->bindings = {
+                make_active_binding("OnPulse", 0),
+                make_enabled_binding("Beh", 20, 1),     // Camera (Behaviour)
+                make_enabled_binding("Ren", 212, 2),    // SpriteRenderer (Renderer)
+                make_active_binding("OffPulse", 3),
+            };
+            auto* c_mid = make_clip("Mid", 1.0f, false, d_mid);
+
+            anim::StateMachine sm;
+            sm.states = {state("Mid", 0)};
+            auto* mctrl = make_ctrl({c_mid}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(mctrl);
+
+            auto* mroot = make_go("mid-root", nullptr);
+            auto* on_go = make_go("OnPulse", mroot->transform());
+            player::set_active(on_go, false);
+            auto* beh_go = make_go("Beh", mroot->transform());
+            auto* beh = new Camera();
+            beh->enabled = false;
+            beh_go->add_component(beh);
+            auto* ren_go = make_go("Ren", mroot->transform());
+            auto* ren = new render::SpriteRenderer();
+            ren->enabled = false;
+            ren_go->add_component(ren);
+            auto* off_go = make_go("OffPulse", mroot->transform());
+            auto* off_obs = new render::SpriteRenderer();
+            off_go->add_component(off_obs);
+            player::set_active(off_go, false);
+
+            auto* manim = new Animator();
+            manim->controller = mctrl;
+            mroot->add_component(manim);
+            manim->ensure_initialized();
+
+            // EntryOnly: mid-clip pulses are skipped (Unity 6 parity).
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
+            step(1, 0.18f);
+            g_pulse_watch_go = off_go;
+            pulse_log.clear();
+            step(1, 0.05f);  // 0.18 -> 0.23 jumps over [0.20, 0.2167)
+            expect(!on_go->active_self() && !beh->enabled && !ren->enabled,
+                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (matches Unity 6)");
+            step(1, 0.15f);  // 0.23 -> 0.38
+            pulse_log.clear();
+            step(1, 0.05f);  // 0.38 -> 0.43 jumps over OFF-pulse [0.40, 0.4167)
+            expect(off_go->active_self() && pulse_log.empty(),
+                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (matches Unity 6)");
+
+            // Always: mid-clip ON-pulses activate for 1 frame then deactivate; mid-clip OFF-pulse toggles OFF->ON.
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
+            anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
+            step(1, 0.18f);
+            step(1, 0.05f);  // 0.18 -> 0.23
+            const bool on_frame = on_go->active_self() && beh->enabled && ren->enabled;
+            step(1, 0.05f);  // 0.23 -> 0.28
+            const bool off_next = !on_go->active_self() && !beh->enabled && !ren->enabled;
+            expect(on_frame && off_next,
+                   "pulse 28b: Always recovers mid-clip m_IsActive/Behaviour/Renderer ON-pulses for 1 frame");
+
+            step(1, 0.10f);  // 0.28 -> 0.38
+            pulse_log.clear();
+            step(1, 0.05f);  // 0.38 -> 0.43 jumps over [0.40, 0.4167)
+            expect(off_go->active_self() && pulse_log.size() == 2 && pulse_log[0] == "GO:OFF" &&
+                       pulse_log[1] == "GO:ON",
+                   "pulse 28c: Always retriggers mid-clip 1->0->1 OFF-pulse via OnDisable then OnEnable");
+
+            g_pulse_watch_go = nullptr;
+            retire_object(manim);
+            retire_object(off_obs);
+            retire_object(off_go);
+            retire_object(ren);
+            retire_object(ren_go);
+            retire_object(beh);
+            retire_object(beh_go);
+            retire_object(on_go);
+            retire_object(mroot);
+            retire_object(mctrl);
+            retire_object(c_mid);
+            flush_graveyard();
+        }
+
+        // 28d: Blend tree (dominant clip with t=0 pulse) + 28f: transition to write_defaults=false cleans up pulse.
+        {
+            auto d_bt0 = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_bt0, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_bt0->bindings = {make_active_binding("Swing", 0)};
+            auto* c_bt0 = make_clip("BT0", 0.4f, false, d_bt0);
+
+            auto d_bt1 = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_bt1, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_bt1->bindings = {make_active_binding("Swing", 0)};
+            auto* c_bt1 = make_clip("BT1", 0.4f, false, d_bt1);
+
+            auto d_nowd = std::make_shared<anim::ClipData>();
+            auto* c_nowd = make_clip("NoWD", 1.0f, true, d_nowd);
+
+            anim::State st_bt;
+            st_bt.name_hash = h("BlendAtk");
+            st_bt.full_path_hash = h("Base Layer.BlendAtk");
+            st_bt.blend_tree_index = {0};
+            anim::BlendTree bt;
+            anim::BlendNode root_n;
+            root_n.type = anim::kBlend1D;
+            root_n.param_x = h("Dir");
+            root_n.children = {1, 2};
+            root_n.thresholds = {0.0f, 1.0f};
+            anim::BlendNode l0;
+            l0.clip_index = 0;
+            anim::BlendNode l1;
+            l1.clip_index = 1;
+            bt.nodes = {root_n, l0, l1};
+            st_bt.blend_trees.push_back(bt);
+
+            anim::State st_nowd = state("NoWD", 2);
+            st_nowd.write_defaults = false;
+
+            anim::StateMachine sm;
+            sm.states = {st_nowd, st_bt};
+            auto* bctrl = make_ctrl({c_bt0, c_bt1, c_nowd}, {param("Dir", anim::kParamFloat)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(bctrl);
+
+            auto* broot = make_go("bt-root", nullptr);
+            auto* swing = make_go("Swing", broot->transform());
+            player::set_active(swing, false);
+            auto* banim = new Animator();
+            banim->controller = bctrl;
+            broot->add_component(banim);
+            banim->ensure_initialized();
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            anim::set_float(banim, int32_t(h("Dir")), 0.3f);
+            anim::play(banim, int32_t(h("BlendAtk")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool bt_f0 = swing->active_self();
+            // Switch immediately to write_defaults=false state that does not animate Swing: pending_pulse_off must
+            // still turn Swing off on this next evaluation.
+            anim::play(banim, int32_t(h("NoWD")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool bt_f1_off = !swing->active_self();
+            expect(bt_f0 && bt_f1_off,
+                   "pulse 28d/f: blend-tree t=0 pulse activates and pending_pulse_off deactivates under write_defaults=false");
+
+            retire_object(banim);
+            retire_object(swing);
+            retire_object(broot);
+            retire_object(bctrl);
+            retire_object(c_nowd);
+            retire_object(c_bt1);
+            retire_object(c_bt0);
+            flush_graveyard();
+        }
+
+        // 28e: Looping clip seam-spanning run [0.9, 1.0) U [0.0, 0.1) must not false-fire across normal wrap,
+        // and must recover when a huge step jumps over the entire [0.9, 1.1) run.
+        {
+            auto d_loop = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_loop, {{0.0f, 1.0f}, {0.1f, 0.0f}, {0.9f, 1.0f}}, false);
+            d_loop->bindings = {make_active_binding("Seam", 0)};
+            auto* c_loop = make_clip("SeamLoop", 1.0f, true, d_loop);
+
+            anim::StateMachine sm;
+            sm.states = {state("SeamLoop", 0)};
+            auto* lctrl = make_ctrl({c_loop}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(lctrl);
+
+            auto* lroot = make_go("loop-root", nullptr);
+            auto* seam = make_go("Seam", lroot->transform());
+            player::set_active(seam, false);
+            auto* lanim = new Animator();
+            lanim->controller = lctrl;
+            lroot->add_component(lanim);
+            lanim->ensure_initialized();
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
+            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.95f, false);
+            step(1, 0.0f);  // t=0.95 -> ON
+            const bool at_95 = seam->active_self();
+            step(1, 0.17f);  // 0.95 -> 1.12 (wrapped 0.12 -> OFF; must NOT falsely treat [0,0.1) as missed)
+            const bool at_112 = !seam->active_self();
+            // Now step to 0.85 (OFF), then huge step 0.27 -> 1.12 jumping completely over [0.9, 1.1).
+            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.85f, false);
+            step(1, 0.0f);
+            step(1, 0.27f);  // 0.85 -> 1.12 jumps over entire [0.9, 1.1)
+            const bool jumped_on = seam->active_self();
+            step(1, 0.05f);  // 1.12 -> 1.17 -> OFF
+            const bool jumped_off = !seam->active_self();
+            expect(at_95 && at_112 && jumped_on && jumped_off,
+                   "pulse 28e: looping seam-spanning run avoids false trigger on normal wrap and recovers when jumped");
+
+            retire_object(lanim);
+            retire_object(seam);
+            retire_object(lroot);
+            retire_object(lctrl);
+            retire_object(c_loop);
+            flush_graveyard();
+        }
+
+        // 28g: Timeline AnimationTrack missed mid-clip ON-pulse.
+        {
+            auto d_tl = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_tl, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            d_tl->bindings = {make_active_binding("Cue", 0)};
+            auto* c_tl = make_clip("TlCue", 1.0f, false, d_tl);
+
+            auto* troot = make_go("tl-pulse-root", nullptr);
+            auto* cue = make_go("Cue", troot->transform());
+            player::set_active(cue, false);
+            auto* tanim = new Animator();
+            troot->add_component(tanim);
+            tanim->ensure_initialized();
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
+            anim::TimelineSample s0{c_tl->instance_id, 0.18f, 1.0f, 0.0f, 0.18f, false, true, true};
+            anim::set_timeline_pose(tanim, 9991, {{s0}});
+            anim::apply_timeline_now(tanim);
+            const bool tl_before = !cue->active_self();
+            anim::TimelineSample s1{c_tl->instance_id, 0.23f, 1.0f, 0.18f, 0.23f, false, true, false};
+            anim::set_timeline_pose(tanim, 9991, {{s1}});
+            anim::apply_timeline_now(tanim);
+            const bool tl_hit = cue->active_self();
+            anim::TimelineSample s2{c_tl->instance_id, 0.28f, 1.0f, 0.23f, 0.28f, false, true, false};
+            anim::set_timeline_pose(tanim, 9991, {{s2}});
+            anim::apply_timeline_now(tanim);
+            const bool tl_after = !cue->active_self();
+            expect(tl_before && tl_hit && tl_after,
+                   "pulse 28g: Timeline AnimationTrack recovers missed mid-clip pulse for 1 frame");
+
+            anim::release_timeline(tanim, 9991);
+            retire_object(tanim);
+            retire_object(cue);
+            retire_object(troot);
+            retire_object(c_tl);
+            flush_graveyard();
+        }
+
+        g_pulse_log = nullptr;
+        anim::set_discrete_pulse_mode(saved_mode);
+    }
+
     delete move;
     delete a;
     delete ctrl;

@@ -131,6 +131,8 @@ struct SlotBlend {
     uint32_t layer_stamp = 0;
     float out[4] = {0, 0, 0, 0};
     int32_t out_obj = 0;
+    uint8_t layer_pulse = 0;  // kPulseNone / kPulseOn / kPulseOffRetrigger
+    uint8_t out_pulse = 0;
 };
 
 struct Contribution {
@@ -405,9 +407,17 @@ struct AnimatorRuntime {
     uint32_t last_single_out_stamp = 0;
     uint64_t last_single_pptr_epoch = 0;
     bool last_single_has_pptr = false;
+    // Slots activated transiently by a missed ON-pulse on the previous evaluation, so a subsequent frame
+    // transitioning to a write_defaults=false state that leaves them unanimated still deactivates them.
+    std::vector<int32_t> pending_pulse_off;
 
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
+};
+
+struct PendingPulse {
+    uint32_t binding_index = 0;
+    uint8_t pulse = 0;
 };
 
 // Shared per-evaluation scratch buffers pooled across all Animators so each AnimatorRuntime does not retain
@@ -422,6 +432,9 @@ struct EvalScratch {
     std::vector<PendingEvent> events;
     std::vector<int32_t> touched;
     std::vector<int32_t> applied_scripts;
+    std::vector<PendingPulse> pulses;
+    std::vector<int32_t> prev_pending_pulse_off;
+    std::vector<int32_t> next_pending_pulse_off;
 };
 
 constexpr size_t kMaxPooledEvalScratch = 4;
@@ -458,6 +471,40 @@ inline int32_t round_pptr_index(float f) { return f >= 0.0f ? int32_t(f + 0.5f) 
 uint64_t prop_key(int32_t class_id, uint32_t attr) { return (uint64_t(uint32_t(class_id)) << 32) | attr; }
 
 EventObserver g_event_observer = nullptr;
+
+constexpr uint8_t kPulseNone = 0;
+constexpr uint8_t kPulseOn = 1;            // missed 0->1->0: activate this frame, deactivate next evaluation
+constexpr uint8_t kPulseOffRetrigger = 2;  // missed 1->0->1: if currently active, deactivate then reactivate
+
+inline bool is_activation_kind(Kind k) {
+    return k == Kind::Active || k == Kind::BehaviourEnabled || k == Kind::RendererEnabled;
+}
+
+// 0: uninitialized (read RADICAL_ANIM_PRESERVE_PULSES or platform default), else 1 + uint8_t(DiscretePulseMode).
+std::atomic<uint8_t> g_discrete_pulse_mode{0};
+
+DiscretePulseMode resolve_discrete_pulse_mode() {
+    const uint8_t raw = g_discrete_pulse_mode.load(std::memory_order_acquire);
+    if (raw != 0) return static_cast<DiscretePulseMode>(raw - 1);
+#ifdef __vita__
+    DiscretePulseMode def = DiscretePulseMode::Always;
+#else
+    DiscretePulseMode def = DiscretePulseMode::EntryOnly;
+#endif
+    if (const char* e = std::getenv("RADICAL_ANIM_PRESERVE_PULSES"); e && *e) {
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0)
+            def = DiscretePulseMode::Off;
+        else if (std::strcmp(e, "entry") == 0 || std::strcmp(e, "ENTRY") == 0)
+            def = DiscretePulseMode::EntryOnly;
+        else if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
+                 std::strcmp(e, "always") == 0 || std::strcmp(e, "ALWAYS") == 0)
+            def = DiscretePulseMode::Always;
+    }
+    uint8_t expected = 0;
+    const uint8_t want = uint8_t(def) + 1;
+    if (g_discrete_pulse_mode.compare_exchange_strong(expected, want, std::memory_order_acq_rel)) return def;
+    return static_cast<DiscretePulseMode>(expected - 1);
+}
 
 const uint32_t kIsActive = crc32("m_IsActive", 10);
 const uint32_t kEnabled = crc32("m_Enabled", 9);
@@ -2101,6 +2148,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.renderers.clear();
     rt.renderer_ptrs.clear();
     rt.renderer_ptrs_epoch = 0;
+    rt.pending_pulse_off.clear();
     invalidate_single_cache(rt);
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root || !controller_live(a)) return;
@@ -2323,6 +2371,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->renderer_ptrs.clear();
             rt->renderer_ptrs_epoch = 0;
             rt->stamp = 0;
+            rt->pending_pulse_off.clear();
             invalidate_single_cache(*rt);
             rt->delta_position = {0, 0, 0};
             rt->velocity = {0, 0, 0};
@@ -2540,6 +2589,68 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
 }
 
+// Finds discrete m_IsActive / m_Enabled pulses completely skipped over during [prev_nt, nt] whose value differs
+// from the curve's sampled value at `nt`. Results are emitted in ascending binding_index order (deduplicated).
+void collect_missed_pulses(const ClipData& d, float prev_nt, float nt, float cycle_offset, float length, bool loop,
+                           bool fresh, DiscretePulseMode mode, const float* vals, std::vector<PendingPulse>& out) {
+    out.clear();
+    if (mode == DiscretePulseMode::Off || length <= 0.0f || !d.has_pulses()) return;
+    float lo = prev_nt + cycle_offset, hi = nt + cycle_offset;
+    if (!loop) {
+        lo = std::clamp(lo, 0.0f, 1.0f);
+        hi = std::clamp(hi, 0.0f, 1.0f);
+    }
+    if (lo == hi) return;
+    const bool forward = hi > lo;
+    const bool entry_only = mode == DiscretePulseMode::EntryOnly;
+    if (entry_only && !fresh) return;
+    const float inv_len = 1.0f / length;
+    const size_t nbind = d.bindings.size();
+    for (const DiscretePulse& p : d.pulses) {
+        const uint32_t bi = p.binding_index;
+        if (bi >= nbind) continue;
+        const bool cur_on = vals[d.bindings[bi].first_curve] > 0.5f;
+        if (p.value == cur_on) continue;  // current sample already matches the pulse's state
+        const float p0 = p.t_start * inv_len;
+        const float p1 = p.t_end * inv_len;
+        bool missed = false;
+        if (!loop) {
+            if (forward) {
+                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi >= p1)
+                                    : ((fresh ? (lo < p1) : (lo < p0)) && hi >= p1);
+            } else {
+                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi < p0)
+                                    : ((fresh ? (lo >= p0) : (lo >= p1)) && hi < p0);
+            }
+        } else if (forward) {
+            const float k0 = std::floor(lo);
+            const float k1 = std::min(std::floor(hi) + 1.0f, k0 + 5.0f);
+            for (float k = k0; k <= k1; k += 1.0f) {
+                const float a = k + p0, b = k + p1;
+                if (entry_only ? (fresh && lo >= a && lo < b && hi >= b)
+                               : ((fresh ? (lo < b) : (lo < a)) && hi >= b)) {
+                    missed = true;
+                    break;
+                }
+            }
+        } else {
+            const float k0 = std::floor(lo) + 1.0f;
+            const float k1 = std::max(std::floor(hi), k0 - 5.0f);
+            for (float k = k0; k >= k1; k -= 1.0f) {
+                const float a = k + p0, b = k + p1;
+                if (entry_only ? (fresh && lo >= a && lo < b && hi < a)
+                               : ((fresh ? (lo >= a) : (lo >= b)) && hi < a)) {
+                    missed = true;
+                    break;
+                }
+            }
+        }
+        if (missed && (out.empty() || out.back().binding_index != bi)) {
+            out.push_back({bi, p.value ? kPulseOn : kPulseOffRetrigger});
+        }
+    }
+}
+
 // Adds w * v into acc (a quaternion on the hemisphere of what acc holds so far, when `some` is set).
 void add_weighted(const Slot& s, float* acc, bool some, const float* v, float w) {
     if (s.kind == Kind::Rotation && some) {
@@ -2553,7 +2664,7 @@ void add_weighted(const Slot& s, float* acc, bool some, const float* v, float w)
 
 // `ref`: the clip's reference pose for an additive layer (null otherwise).
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
-                bool discrete_obj, int32_t obj, uint8_t state) {
+                bool discrete_obj, int32_t obj, uint8_t state, uint8_t pulse = kPulseNone) {
     if (sb.layer_stamp != stamp) {
         sb.layer_stamp = stamp;
         sb.acc[0] = sb.acc[1] = sb.acc[2] = sb.acc[3] = 0;
@@ -2562,16 +2673,22 @@ void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, co
         sb.w_state[0] = sb.w_state[1] = 0;
         sb.obj = 0;
         sb.obj_w = -1;
+        sb.layer_pulse = kPulseNone;
     }
     if (state < 2) sb.w_state[state] += w;
     if (discrete_obj || s.discrete) {
         if (w > sb.obj_w) {
             sb.obj_w = w;
             sb.obj = obj;
+            sb.layer_pulse = pulse;
             std::memcpy(sb.acc, v, sizeof(float) * s.width);
         }
         sb.w += w;
         return;
+    }
+    if (is_activation_kind(s.kind) && w > sb.obj_w) {
+        sb.obj_w = w;
+        sb.layer_pulse = pulse;
     }
     add_weighted(s, sb.acc, sb.w > 0, v, w);
     if (ref) add_weighted(s, sb.ref_acc, sb.w > 0, ref, w);
@@ -2819,6 +2936,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
     const bool track_hold = rt->data->needs_hold_tracking;
+    const DiscretePulseMode pulse_mode = resolve_discrete_pulse_mode();
+    bool frame_has_pulse = false;
     uint32_t out_stamp = 0;
     LayerMotions& motions = scope.scratch->motions;
     std::vector<float>& values = scope.scratch->values;
@@ -2826,6 +2945,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     std::vector<PendingEvent>& events = scope.scratch->events;
     events.clear();
     std::vector<int32_t>& touched = scope.scratch->touched;
+    std::vector<PendingPulse>& pending_pulses = scope.scratch->pulses;
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
 
@@ -2943,9 +3063,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                     const float t = clip->loop_time ? frac(nt + total_offset) * clip->length
                                                     : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
+                    const bool may_cross_pulse =
+                        pulse_mode != DiscretePulseMode::Off && d.has_pulses() &&
+                        (mr->cur.fresh ||
+                         (pulse_mode == DiscretePulseMode::Always && prev_nt != nt &&
+                          (clip->loop_time ||
+                           (std::min(prev_nt, nt) + total_offset < 1.0f &&
+                            std::max(prev_nt, nt) + total_offset > 0.0f))));
                     const uint64_t cur_retire_ep = object_retire_epoch();
-                    if (rt->last_single_clip == clip && rt->last_single_data == &d && rt->last_single_t == t &&
-                        rt->last_single_wd == base_wd && rt->last_single_out_stamp == rt->stamp &&
+                    if (!may_cross_pulse && rt->last_single_clip == clip && rt->last_single_data == &d &&
+                        rt->last_single_t == t && rt->last_single_wd == base_wd &&
+                        rt->last_single_out_stamp == rt->stamp &&
                         (!rt->last_single_has_pptr || rt->last_single_pptr_epoch == cur_retire_ep)) {
                         out_stamp = rt->last_single_out_stamp;
                     } else {
@@ -2999,13 +3127,31 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
                             s.out_stamp = out_stamp;
                         }
-                        rt->last_single_clip = clip;
-                        rt->last_single_data = &d;
-                        rt->last_single_t = t;
-                        rt->last_single_wd = base_wd;
-                        rt->last_single_out_stamp = out_stamp;
-                        rt->last_single_has_pptr = had_pptr;
-                        rt->last_single_pptr_epoch = had_pptr ? object_retire_epoch() : cur_retire_ep;
+                        if (may_cross_pulse) {
+                            collect_missed_pulses(d, prev_nt, nt, total_offset, clip->length, clip->loop_time,
+                                                  mr->cur.fresh, pulse_mode, vals, pending_pulses);
+                            for (const PendingPulse& pp : pending_pulses) {
+                                if (pp.binding_index >= nbind) continue;
+                                const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
+                                                                : map_data[pp.binding_index];
+                                if (si < 0 || !is_activation_kind(slot_data[size_t(si)].kind)) continue;
+                                SlotBlend& sb = blend_data[size_t(si)];
+                                if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
+                                sb.out_pulse = pp.pulse;
+                                frame_has_pulse = true;
+                            }
+                        }
+                        if (frame_has_pulse) {
+                            invalidate_single_cache(*rt);
+                        } else {
+                            rt->last_single_clip = clip;
+                            rt->last_single_data = &d;
+                            rt->last_single_t = t;
+                            rt->last_single_wd = base_wd;
+                            rt->last_single_out_stamp = out_stamp;
+                            rt->last_single_has_pptr = had_pptr;
+                            rt->last_single_pptr_epoch = had_pptr ? object_retire_epoch() : cur_retire_ep;
+                        }
                     }
                 } else {
                     if (clip && clip->data && a->fire_events && !clip->data->events.empty()) {
@@ -3085,6 +3231,20 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         if (track_hold) set_hold(s, sb, v, obj);
                         s.out_stamp = out_stamp;
                     }
+                    if (pulse_mode != DiscretePulseMode::Off && d.has_pulses()) {
+                        collect_missed_pulses(d, c.prev_nt, c.nt, c.cycle_offset, c.length, c.loop, c.fresh,
+                                              pulse_mode, values.data(), pending_pulses);
+                        for (const PendingPulse& pp : pending_pulses) {
+                            if (pp.binding_index >= nbind) continue;
+                            const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
+                                                            : map_data[pp.binding_index];
+                            if (si < 0 || !is_activation_kind(rt->slots[size_t(si)].kind)) continue;
+                            SlotBlend& sb = rt->slot_blends[size_t(si)];
+                            if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
+                            sb.out_pulse = pp.pulse;
+                            frame_has_pulse = true;
+                        }
+                    }
                 }
                 break;
             }
@@ -3110,7 +3270,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 d.sample(0.0f, ref_values.data());
             }
             const size_t nbind = std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
+            collect_missed_pulses(d, c.prev_nt, c.nt, c.cycle_offset, c.length, c.loop, c.fresh, pulse_mode,
+                                  values.data(), pending_pulses);
+            size_t pi = 0;
             for (size_t bi = 0; bi < nbind; bi++) {
+                uint8_t bpulse = kPulseNone;
+                if (pi < pending_pulses.size() && pending_pulses[pi].binding_index == bi)
+                    bpulse = pending_pulses[pi++].pulse;
                 const int32_t si =
                     compiled_map ? rt->compiled_unique_slots[size_t((*compiled_map)[bi])] : (*direct_slots)[bi];
                 if (si < 0) continue;
@@ -3125,6 +3291,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
+                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
                 float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
                 auto value_of = [&](const std::vector<float>& vals, float* out) {
@@ -3141,12 +3308,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     obj = d.resolve_pptr_id_fast(int32_t(std::lround(values[b.first_curve])), flush_epoch);
                 } else {
                     value_of(values, v);
+                    if (bpulse == kPulseOn) v[0] = 1.0f;
                     if (additive) value_of(ref_values, ref);
                 }
                 SlotBlend& sb = rt->slot_blends[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
                 accumulate(s, sb, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, c.weight, b.is_pptr, obj,
-                           c.state);
+                           c.state, bpulse);
             }
         }
         // This layer's values over the layers below.
@@ -3177,20 +3345,24 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
             float lv[4], ref[4];
             int32_t lobj = sb.obj;
+            uint8_t lpulse = sb.layer_pulse;
             if (s.discrete) {
                 std::memcpy(lv, sb.acc, sizeof lv);
                 if (wd_rest > sb.w) {
                     std::memcpy(lv, s.def, sizeof lv);
                     lobj = s.def_obj;
+                    lpulse = kPulseNone;
                 }
                 std::memcpy(ref, lv, sizeof ref);
             } else {
                 layer_value(sb.acc, lv);
                 if (additive) layer_value(sb.ref_acc, ref);
+                if (!is_activation_kind(s.kind) || wd_rest > sb.w || lv[0] <= 0.5f) lpulse = kPulseNone;
             }
             const bool below = s.out_stamp == out_stamp;
             float base[4];
             int32_t base_obj;
+            const uint8_t base_pulse = below ? sb.out_pulse : kPulseNone;
             if (below) {
                 std::memcpy(base, sb.out, sizeof base);
                 base_obj = sb.out_obj;
@@ -3200,15 +3372,24 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
             }
-            if (l == 0) set_hold(s, sb, lv, lobj);
+            if (l == 0) {
+                if (lpulse == kPulseOn) {
+                    const float off_v[4] = {0, 0, 0, 0};
+                    set_hold(s, sb, off_v, lobj);
+                } else {
+                    set_hold(s, sb, lv, lobj);
+                }
+            }
             float res[4];
             int32_t res_obj = lobj;
+            uint8_t res_pulse = lpulse;
             if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
                 std::memcpy(res, lv, sizeof res);
             } else if (additive) {
                 if (s.discrete) {
                     std::memcpy(res, base, sizeof res);
                     res_obj = lw >= 0.5f ? lobj : base_obj;
+                    res_pulse = lw >= 0.5f ? lpulse : base_pulse;
                 } else if (s.kind == Kind::Rotation) {
                     // base * (inverse(reference) * value), the difference scaled by the weight from identity.
                     const Quaternion r{-ref[0], -ref[1], -ref[2], ref[3]};
@@ -3230,10 +3411,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - base[i]) * lw;
                 }
-                if (s.discrete) res_obj = lw >= 0.5f ? lobj : base_obj;
+                if (s.discrete) {
+                    res_obj = lw >= 0.5f ? lobj : base_obj;
+                    res_pulse = lw >= 0.5f ? lpulse : base_pulse;
+                } else if (is_activation_kind(s.kind)) {
+                    res_pulse = res[0] > 0.5f ? (lw >= 0.5f ? lpulse : base_pulse) : kPulseNone;
+                }
             }
             std::memcpy(sb.out, res, sizeof res);
             sb.out_obj = res_obj;
+            sb.out_pulse = res_pulse;
+            if (res_pulse != kPulseNone) frame_has_pulse = true;
             s.out_stamp = out_stamp;
         }
     }
@@ -3254,6 +3442,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     if (write) {
         std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
         applied_scripts.clear();
+        std::vector<int32_t>& prev_pending_off = scope.scratch->prev_pending_pulse_off;
+        std::vector<int32_t>& next_pending_off = scope.scratch->next_pending_pulse_off;
+        prev_pending_off.clear();
+        next_pending_off.clear();
+        if (!rt->pending_pulse_off.empty()) prev_pending_off.swap(rt->pending_pulse_off);
+        const bool had_pending_off = !prev_pending_off.empty();
         Object* last_wrap_obj = nullptr;
         Il2CppObject* last_wrap = nullptr;
         const size_t nslots = rt->slots.size();
@@ -3263,19 +3457,47 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             Slot& s = slot_data[si];
             if (s.kind == Kind::Root) continue;
             const bool animated = s.out_stamp == out_stamp;
-            if (!animated && base_wd <= 0.0f) continue;
+            bool force_pulse_off = false;
+            if (!animated && base_wd <= 0.0f) {
+                if (!had_pending_off) continue;
+                for (int32_t psi : prev_pending_off) {
+                    if (psi == int32_t(si)) {
+                        force_pulse_off = true;
+                        break;
+                    }
+                }
+                if (!force_pulse_off) continue;
+            }
             Object* o = slot_target_fast(s, flush_epoch);
-            if (!o) continue;
-            float v_buf[4];
+            if (!o) {
+                if (frame_has_pulse && animated) blend_data[si].out_pulse = kPulseNone;
+                continue;
+            }
+            float v_buf[4] = {0, 0, 0, 0};
             const float* v = nullptr;
             int32_t obj = 0;
+            uint8_t slot_pulse = kPulseNone;
             if (animated) {
                 SlotBlend& sb = blend_data[si];
                 v = sb.out;
                 obj = sb.out_obj;
+                if (frame_has_pulse) {
+                    slot_pulse = sb.out_pulse;
+                    sb.out_pulse = kPulseNone;
+                }
                 if (track_hold) {
                     std::memcpy(sb.wrote, v, sizeof sb.wrote);
                     sb.wrote_obj = obj;
+                    sb.has_wrote = true;
+                    s.wrote_is_def = false;
+                }
+                if (slot_pulse == kPulseOn) next_pending_off.push_back(int32_t(si));
+            } else if (force_pulse_off) {
+                v = v_buf;  // {0, 0, 0, 0}: finish previous frame's transient ON-pulse
+                if (track_hold) {
+                    SlotBlend& sb = blend_data[si];
+                    std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                    sb.wrote_obj = 0;
                     sb.has_wrote = true;
                     s.wrote_is_def = false;
                 }
@@ -3302,6 +3524,34 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             const Kind kind = s.kind;
             const Property* prop = s.prop;
             const int32_t target = s.target;
+            // Missed OFF-pulse (1->0->1): if target is already active/enabled, deactivate first so OnDisable -> OnEnable fire.
+            if (slot_pulse == kPulseOffRetrigger && v[0] > 0.5f) {
+                bool pre_toggled = false;
+                if (kind == Kind::Active) {
+                    auto* go = static_cast<GameObject*>(o);
+                    if (go->active_self()) {
+                        player::set_active(go, false);
+                        pre_toggled = true;
+                    }
+                } else if (kind == Kind::BehaviourEnabled) {
+                    auto* b = static_cast<Behaviour*>(o);
+                    if (b->enabled) {
+                        player::set_behaviour_enabled(b, false);
+                        pre_toggled = true;
+                    }
+                }
+                if (pre_toggled) {
+                    ran_scripts = true;
+                    if (!still_ours()) return true;
+                    flush_epoch = graveyard_flush_epoch();
+                    last_wrap_obj = nullptr;
+                    last_wrap = nullptr;
+                    slot_data = rt->slots.data();
+                    blend_data = rt->slot_blends.data();
+                    o = slot_target_fast(slot_data[si], flush_epoch);
+                    if (!o) continue;
+                }
+            }
             Il2CppObject* pre_wrap = nullptr;
             if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) {
                 if (o == last_wrap_obj) {
@@ -3312,7 +3562,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     last_wrap = pre_wrap;
                 }
             }
-            const bool changed = write_slot(s, o, v, obj, pre_wrap);
+            const bool changed = write_slot(slot_data[si], o, v, obj, pre_wrap);
             // Non-pure registered getters/setters may invoke arbitrary callbacks even when the value compares equal.
             if (kind == Kind::Registered && (!prop || !prop->pure)) {
                 flush_epoch = graveyard_flush_epoch();
@@ -3328,9 +3578,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     flush_epoch = graveyard_flush_epoch();
                     last_wrap_obj = nullptr;
                     last_wrap = nullptr;
+                    slot_data = rt->slots.data();
+                    blend_data = rt->slot_blends.data();
                 }
             }
         }
+        if (!next_pending_off.empty()) rt->pending_pulse_off.swap(next_pending_off);
         // Scripts whose fields were animated hear OnDidApplyAnimationProperties (uGUI's Graphic redraws).
         if (!applied_scripts.empty()) {
             if (applied_scripts.size() > 1) {
@@ -3348,6 +3601,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 }
             }
         }
+    } else if (frame_has_pulse) {
+        for (SlotBlend& sb : rt->slot_blends) sb.out_pulse = kPulseNone;
     }
 
     // OnAnimatorMove, or the motion applied to the Transform.
@@ -3578,8 +3833,11 @@ void apply_timeline(Animator* a) {
     }
 
     const uint32_t out_stamp = ++rt.stamp;
+    const DiscretePulseMode pulse_mode = resolve_discrete_pulse_mode();
+    bool frame_has_pulse = false;
     std::vector<float>& values = scope.scratch->values;
     std::vector<int32_t>& touched = scope.scratch->touched;
+    std::vector<PendingPulse>& pending_pulses = scope.scratch->pulses;
     for (const std::vector<TimelineSample>& layer : tl->layers) {
         const uint32_t layer_stamp = ++rt.stamp;
         touched.clear();
@@ -3679,11 +3937,22 @@ void apply_timeline(Animator* a) {
                 root_pos = {smp.offset_pos.x + r.x, smp.offset_pos.y + r.y, smp.offset_pos.z + r.z};
                 root_rot = smp.offset_rot * root_rot;
             }
+            if (smp.has_interval) {
+                collect_missed_pulses(d, smp.prev_nt, smp.cur_nt, 0.0f, clip->length, smp.loops, smp.fresh, pulse_mode,
+                                      values.data(), pending_pulses);
+            } else {
+                pending_pulses.clear();
+            }
+            size_t pi = 0;
             for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
+                uint8_t bpulse = kPulseNone;
+                if (pi < pending_pulses.size() && pending_pulses[pi].binding_index == bi)
+                    bpulse = pending_pulses[pi++].pulse;
                 const int32_t si = cs->second[bi];
                 if (si < 0) continue;
                 Slot& s = rt.slots[size_t(si)];
                 if (s.kind == Kind::Root) continue;
+                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
                 const Binding& b = d.bindings[bi];
                 float v[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
@@ -3697,11 +3966,12 @@ void apply_timeline(Animator* a) {
                     v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
                 } else {
                     for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
+                    if (bpulse == kPulseOn) v[0] = 1.0f;
                     if (s.kind == Kind::Rotation) normalize_quat(v);
                 }
                 SlotBlend& sb = rt.slot_blends[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
-                accumulate(s, sb, layer_stamp, v, nullptr, smp.weight, b.is_pptr, obj, 0);
+                accumulate(s, sb, layer_stamp, v, nullptr, smp.weight, b.is_pptr, obj, 0, bpulse);
             }
             if (root_ps >= 0) {
                 Slot& s = rt.slots[size_t(root_ps)];
@@ -3724,7 +3994,9 @@ void apply_timeline(Animator* a) {
             SlotBlend& sb = rt.slot_blends[size_t(si)];
             float base[4];
             int32_t base_obj;
-            if (s.out_stamp == out_stamp) {
+            const bool below = s.out_stamp == out_stamp;
+            const uint8_t base_pulse = below ? sb.out_pulse : kPulseNone;
+            if (below) {
                 std::memcpy(base, sb.out, sizeof base);
                 base_obj = sb.out_obj;
             } else {
@@ -3734,11 +4006,13 @@ void apply_timeline(Animator* a) {
             const float w = std::min(1.0f, sb.w);
             float res[4];
             int32_t res_obj = base_obj;
+            uint8_t res_pulse = base_pulse;
             if (s.discrete) {
                 std::memcpy(res, base, sizeof res);
                 if (w >= 0.5f) {
                     std::memcpy(res, sb.acc, sizeof res);
                     res_obj = sb.obj;
+                    res_pulse = sb.layer_pulse;
                 }
             } else {
                 float lv[4];
@@ -3752,9 +4026,13 @@ void apply_timeline(Animator* a) {
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - base[i]) * w;
                 }
+                res_pulse = (is_activation_kind(s.kind) && res[0] > 0.5f) ? (w >= 0.5f ? sb.layer_pulse : base_pulse)
+                                                                          : kPulseNone;
             }
             std::memcpy(sb.out, res, sizeof res);
             sb.out_obj = res_obj;
+            sb.out_pulse = res_pulse;
+            if (res_pulse != kPulseNone) frame_has_pulse = true;
             s.out_stamp = out_stamp;
         }
     }
@@ -3765,17 +4043,43 @@ void apply_timeline(Animator* a) {
     for (size_t si = 0; si < rt.slots.size(); si++) {
         Slot& s = rt.slots[si];
         if (s.kind == Kind::Root) continue;
+        const bool animated = s.out_stamp == out_stamp;
+        SlotBlend& sb = rt.slot_blends[si];
+        uint8_t slot_pulse = kPulseNone;
+        if (frame_has_pulse && animated) {
+            slot_pulse = sb.out_pulse;
+            sb.out_pulse = kPulseNone;
+        }
         Object* o = slot_target(s);
         if (!o) continue;
-        const bool animated = s.out_stamp == out_stamp;
-        const SlotBlend& sb = rt.slot_blends[si];
         float v[4];
         std::memcpy(v, animated ? sb.out : s.def, sizeof v);
         const int32_t obj = animated ? sb.out_obj : s.def_obj;
         const Kind kind = s.kind;
         const Property* prop = s.prop;
         const int32_t target = s.target;
-        const bool changed = write_slot(s, o, v, obj);
+        if (slot_pulse == kPulseOffRetrigger && v[0] > 0.5f) {
+            bool pre_toggled = false;
+            if (kind == Kind::Active) {
+                auto* go = static_cast<GameObject*>(o);
+                if (go->active_self()) {
+                    player::set_active(go, false);
+                    pre_toggled = true;
+                }
+            } else if (kind == Kind::BehaviourEnabled) {
+                auto* b = static_cast<Behaviour*>(o);
+                if (b->enabled) {
+                    player::set_behaviour_enabled(b, false);
+                    pre_toggled = true;
+                }
+            }
+            if (pre_toggled) {
+                if (!still_ours()) return;
+                o = slot_target(rt.slots[si]);
+                if (!o) continue;
+            }
+        }
+        const bool changed = write_slot(rt.slots[si], o, v, obj);
         if (changed) {
             if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
             if (slot_may_run_scripts(kind, prop) && !still_ours()) return;
@@ -4593,6 +4897,12 @@ void register_float_field(int32_t class_id, const char* attribute, uint32_t byte
                                                                                   true};
     g_registered_props_version.fetch_add(1, std::memory_order_release);
 }
+
+void set_discrete_pulse_mode(DiscretePulseMode mode) {
+    g_discrete_pulse_mode.store(uint8_t(mode) + 1, std::memory_order_release);
+}
+
+DiscretePulseMode discrete_pulse_mode() { return resolve_discrete_pulse_mode(); }
 
 void set_event_observer_for_test(EventObserver observer) { g_event_observer = observer; }
 

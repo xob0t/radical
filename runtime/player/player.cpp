@@ -1601,7 +1601,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
 // The pose of each Animator the director's AnimationTracks drive at time t: every track bound to it, in track
 // order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
 // (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
-void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
+void evaluate_animation_tracks(PlayableDirector* pd, double prev_time, double t, bool sync) {
     const int32_t pd_id = pd->instance_id;
     const bool at_end = pd->duration > 0.0 && t >= pd->duration;
     std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
@@ -1618,6 +1618,7 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                 auto* clip = dynamic_cast<AnimationClip*>(find_object(c.clip_id));
                 if (!clip || clip->length <= 0.0f) continue;
                 const double len = clip->length;
+                const double raw_local = local;
                 // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
                 const bool loops = c.loop == 1 || (c.loop == 0 && clip->loop_time);
                 if (loops) {
@@ -1627,6 +1628,17 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                     local = std::clamp(local, 0.0, len);
                 }
                 anim::TimelineSample smp{c.clip_id, float(local), w};
+                if (prev_time >= 0.0 && prev_time <= t) {
+                    const bool just_entered = prev_time < c.start && t >= c.start;
+                    const double prev_raw =
+                        just_entered ? c.clip_in
+                                     : std::max(0.0, prev_time - c.start) * c.time_scale + c.clip_in;
+                    smp.prev_nt = float(prev_raw / len);
+                    smp.cur_nt = float(raw_local / len);
+                    smp.loops = loops;
+                    smp.has_interval = true;
+                    smp.fresh = just_entered;
+                }
                 smp.root_offset = c.root_offset;
                 smp.remove_start = c.remove_start;
                 smp.offset_pos = c.offset_pos;
@@ -1771,7 +1783,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         pd = live_director(pd_id);
         if (!pd || pd->destroying) return;
     }
-    evaluate_animation_tracks(pd, cur_time, sync);
+    evaluate_animation_tracks(pd, prev_time, cur_time, sync);
 }
 
 // Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.

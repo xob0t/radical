@@ -50,6 +50,15 @@ void update_mode_changed(Animator* a);
 size_t active_animator_index_size();
 size_t active_fixed_animator_count();
 
+// How the Animator handles discrete m_IsActive / m_Enabled pulses shorter than one frame step:
+//   Off       - sample only at the end of the step;
+//   EntryOnly - preserve pulses active at the start of a freshly entered state (matches Unity 6's t=0 entry sample);
+//   Always    - also preserve mid-clip pulses crossed entirely within a frame step (default on PS Vita).
+// Overridable via RADICAL_ANIM_PRESERVE_PULSES=0|off|entry|1|on|always when not set explicitly.
+enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1, Always = 2 };
+void set_discrete_pulse_mode(DiscretePulseMode mode);
+DiscretePulseMode discrete_pulse_mode();
+
 // ---- state control ----
 
 // Animator.Play / PlayInFixedTime: `time` is normalized (or seconds when fixed_time), -inf keeps the current time
@@ -150,6 +159,12 @@ struct TimelineSample {
     int32_t clip_id = 0;
     float time = 0;
     float weight = 1;
+    // Optional interval for discrete pulse recovery on Timeline AnimationTracks (normalized unwrapped times).
+    float prev_nt = 0;
+    float cur_nt = 0;
+    bool loops = false;
+    bool has_interval = false;
+    bool fresh = false;
     // Timeline's root transform offsets (AnimationOffsetPlayable) on a track that applies transform offsets: the
     // root's animated local position and rotation become offset_pos + offset_rot * value, after (remove_start) the
     // clip's first-frame root pose is taken out. Only the root's own Transform curves (path "") are affected, so a

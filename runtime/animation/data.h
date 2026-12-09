@@ -80,6 +80,15 @@ struct Event {
     int32_t message_options = 0;  // SendMessageOptions: 0 RequireReceiver, 1 DontRequireReceiver
 };
 
+// A bounded boolean interval on an m_IsActive / m_Enabled curve, precomputed at clip load time so the Animator can
+// detect pulses completely jumped over by a large dt without scanning segments on the hot path.
+struct DiscretePulse {
+    uint32_t binding_index = 0;  // index into ClipData::bindings
+    float t_start = 0.0f;        // clip-local start time (may be negative on a looping clip's seam-spanning run)
+    float t_end = 0.0f;          // clip-local end time in (0, length] where the curve flips to !value
+    bool value = true;           // true: ON-pulse (1 in [t_start, t_end), 0 at t_end); false: OFF-pulse (0 then 1)
+};
+
 struct ClipData {
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
@@ -95,6 +104,8 @@ struct ClipData {
     std::vector<float> constants;
     std::vector<Binding> bindings;
     std::vector<Event> events;
+    mutable std::vector<DiscretePulse> pulses;
+    mutable bool pulses_built = false;
     bool has_root_curve = false;  // a position curve on the Animator's own Transform (generic root motion)
     int32_t root_binding = -1;
 
@@ -126,6 +137,13 @@ struct ClipData {
     Il2CppClass* resolve_binding_script(size_t binding_index) const;
     // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.
     Object* resolve(int32_t file_id, int64_t path_id) const;
+    // Precomputes `pulses` from the clip's m_IsActive / m_Enabled curves. Called at load time (and lazily for
+    // in-memory test clips).
+    void build_pulses() const;
+    bool has_pulses() const {
+        if (!pulses_built) build_pulses();
+        return !pulses.empty();
+    }
 };
 
 // ---- AnimatorController ------------------------------------------------------------------------------------
