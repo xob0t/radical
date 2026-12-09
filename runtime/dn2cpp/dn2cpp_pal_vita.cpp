@@ -11,8 +11,10 @@
 #include <cstring>
 #include <ctime>
 #include <malloc.h>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #ifdef __vita__
 #include <psp2/io/fcntl.h>
@@ -20,9 +22,70 @@
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+
+#include "win32_shim_logic.h"
+
+extern "C" int radical_io_open(const char* path, int flags, int mode, int held) __attribute__((weak));
+extern "C" int radical_io_close(int fd, int held) __attribute__((weak));
+extern "C" int radical_vita_stat_cache_get_kind(const char* path) __attribute__((weak));
+extern "C" uint64_t radical_vita_stat_cache_generation() __attribute__((weak));
+extern "C" void radical_vita_stat_cache_put_stat(uint64_t expected_gen, const char* path, int kind, int64_t size,
+                                                 int64_t ctime_ft, int64_t atime_ft, int64_t mtime_ft)
+    __attribute__((weak));
+extern "C" uint64_t radical_vita_stat_cache_invalidate(const char* path) __attribute__((weak));
+extern "C" void radical_vita_stat_cache_commit_kind(uint64_t expected_gen, const char* path, int kind)
+    __attribute__((weak));
+extern "C" int radical_profile_is_enabled() __attribute__((weak));
+extern "C" void* radical_profile_get_counter(const char* name) __attribute__((weak));
+extern "C" void radical_profile_scope_enter(void* counter, void* token, size_t token_size) __attribute__((weak));
+extern "C" void radical_profile_scope_leave(void* token) __attribute__((weak));
 #endif
 
 namespace {
+
+#ifdef __vita__
+struct PalProfileScope {
+    alignas(8) unsigned char token_[64];
+    bool active_ = false;
+    explicit PalProfileScope(void* (*get_counter)()) {
+        if (!radical_profile_is_enabled || !radical_profile_is_enabled()) return;
+        void* c = get_counter();
+        if (!c || !radical_profile_scope_enter) return;
+        radical_profile_scope_enter(c, token_, sizeof(token_));
+        active_ = true;
+    }
+    ~PalProfileScope() {
+        if (active_ && radical_profile_scope_leave) radical_profile_scope_leave(token_);
+    }
+    PalProfileScope(const PalProfileScope&) = delete;
+    PalProfileScope& operator=(const PalProfileScope&) = delete;
+};
+
+#define PAL_PROFILE_SCOPE(var_name, counter_name)                                                  \
+    PalProfileScope var_name([]() -> void* {                                                       \
+        static void* c = radical_profile_get_counter ? radical_profile_get_counter(counter_name)   \
+                                                     : nullptr;                                    \
+        return c;                                                                                  \
+    })
+
+int sce_rc_to_errno(int rc) {
+    switch (static_cast<uint32_t>(rc) & 0xFFFFu) {
+        case 2: return ENOENT;
+        case 12: return ENOMEM;
+        case 13: return EACCES;
+        case 17: return EEXIST;
+        case 20: return ENOTDIR;
+        case 21: return EISDIR;
+        case 22: return EINVAL;
+        case 24: return EMFILE;
+        case 28: return ENOSPC;
+        case 30: return EROFS;
+        default: return EIO;
+    }
+}
+#else
+#define PAL_PROFILE_SCOPE(var_name, counter_name) ((void)0)
+#endif
 
 // UTF-8 codec matching dn2cpp's POSIX/WASM ANSI contract (UTF-8 is the narrow encoding).
 int32_t utf16_to_utf8_impl(const char16_t* src, int32_t srcLen, char* buf, int32_t bufSize) {
@@ -118,15 +181,21 @@ char* dn2cpp_pal_getcwd(char* buf, size_t size) {
 }
 
 int dn2cpp_pal_unlink(const char* path) {
+    PAL_PROFILE_SCOPE(prof_ul, "win32io: pal_unlink");
     if (!path) {
         errno = EINVAL;
         return -1;
     }
 #ifdef __vita__
+    uint64_t gen = radical_vita_stat_cache_invalidate ? radical_vita_stat_cache_invalidate(path) : 0;
     int rc = sceIoRemove(path);
     if (rc < 0) {
-        errno = (rc == static_cast<int>(0x80010002)) ? ENOENT : EIO;
+        if (radical_vita_stat_cache_invalidate) radical_vita_stat_cache_invalidate(path);
+        errno = sce_rc_to_errno(rc);
         return -1;
+    }
+    if (radical_vita_stat_cache_commit_kind) {
+        radical_vita_stat_cache_commit_kind(gen, path, DN2CPP_PAL_PATH_MISSING);
     }
     return 0;
 #else
@@ -145,17 +214,182 @@ int dn2cpp_pal_chdir(const char* path) {
 int dn2cpp_pal_path_kind(const char* path) {
     if (!path || !*path) return DN2CPP_PAL_PATH_MISSING;
 #ifdef __vita__
+    if (radical_vita_stat_cache_get_kind) {
+        int cached = radical_vita_stat_cache_get_kind(path);
+        if (cached >= 0) return cached;
+    }
+    PAL_PROFILE_SCOPE(prof_pk, "win32io: pal_path_kind");
+    uint64_t gen = radical_vita_stat_cache_generation ? radical_vita_stat_cache_generation() : 0;
     SceIoStat st{};
-    if (sceIoGetstat(path, &st) < 0) return DN2CPP_PAL_PATH_MISSING;
-    if (SCE_S_ISDIR(st.st_mode)) return DN2CPP_PAL_PATH_DIR;
-    if (SCE_S_ISREG(st.st_mode)) return DN2CPP_PAL_PATH_FILE;
-    return DN2CPP_PAL_PATH_OTHER;
+    int rc = sceIoGetstat(path, &st);
+    if (rc < 0) {
+        if (radical_vita_stat_cache_put_stat && sce_rc_to_errno(rc) == ENOENT) {
+            radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_MISSING, 0, 0, 0, 0);
+        }
+        return DN2CPP_PAL_PATH_MISSING;
+    }
+    int kind = DN2CPP_PAL_PATH_OTHER;
+    if (SCE_S_ISDIR(st.st_mode)) kind = DN2CPP_PAL_PATH_DIR;
+    else if (SCE_S_ISREG(st.st_mode)) kind = DN2CPP_PAL_PATH_FILE;
+    if (radical_vita_stat_cache_put_stat) {
+        int64_t sz = (kind != DN2CPP_PAL_PATH_DIR && st.st_size > 0) ? static_cast<int64_t>(st.st_size) : 0;
+        radical_vita_stat_cache_put_stat(gen, path, kind, sz,
+                                         radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
+                                         radical::win32shim::sce_datetime_to_filetime(st.st_atime),
+                                         radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
+    }
+    return kind;
 #else
     struct stat st{};
     if (::stat(path, &st) != 0) return DN2CPP_PAL_PATH_MISSING;
     if (S_ISDIR(st.st_mode)) return DN2CPP_PAL_PATH_DIR;
     if (S_ISREG(st.st_mode)) return DN2CPP_PAL_PATH_FILE;
     return DN2CPP_PAL_PATH_OTHER;
+#endif
+}
+
+// Direct sceIo whole-file write/read for System.IO.File.{WriteAllText,WriteAllBytes,ReadAllText,ReadAllBytes}
+// on PS Vita. Bypasses vitasdk newlib's _open_r (__realpath + __is_dir + sceIoDopen) and 1 KiB BUFSIZ stdio
+// chunking so a file is opened once, transferred in a single sceIoWrite/sceIoRead, and closed once without
+// per-write sync. Returns 0 on success or a POSIX errno value on failure.
+int dn2cpp_pal_write_file(const char* path, const void* data, size_t count) {
+    PAL_PROFILE_SCOPE(prof_wf, "win32io: pal_write_file");
+    if (!path || !*path) return EINVAL;
+#ifdef __vita__
+    uint64_t gen = radical_vita_stat_cache_invalidate ? radical_vita_stat_cache_invalidate(path) : 0;
+    const int flags = SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC;
+    int fd = -1;
+    {
+        PAL_PROFILE_SCOPE(prof_op, "win32io: pal_write.open");
+        fd = radical_io_open ? radical_io_open(path, flags, 0777, 1) : sceIoOpen(path, flags, 0777);
+    }
+    if (fd < 0) return sce_rc_to_errno(fd);
+
+    int err = 0;
+    if (count > 0) {
+        PAL_PROFILE_SCOPE(prof_wr, "win32io: pal_write.write");
+        const auto* ptr = static_cast<const uint8_t*>(data);
+        size_t pos = 0;
+        while (pos < count) {
+            int rc = sceIoWrite(fd, ptr + pos, static_cast<SceSize>(count - pos));
+            if (rc < 0) {
+                err = sce_rc_to_errno(rc);
+                break;
+            }
+            if (rc == 0) {
+                err = EIO;
+                break;
+            }
+            pos += static_cast<size_t>(rc);
+        }
+    }
+
+    int close_rc = 0;
+    {
+        PAL_PROFILE_SCOPE(prof_cl, "win32io: pal_write.close");
+        close_rc = radical_io_close ? radical_io_close(fd, 1) : sceIoClose(fd);
+    }
+    if (close_rc < 0 && err == 0) err = sce_rc_to_errno(close_rc);
+    if (err == 0) {
+        if (radical_vita_stat_cache_commit_kind) {
+            radical_vita_stat_cache_commit_kind(gen, path, DN2CPP_PAL_PATH_FILE);
+        }
+    } else if (radical_vita_stat_cache_invalidate) {
+        radical_vita_stat_cache_invalidate(path);
+    }
+    return err;
+#else
+    std::FILE* fp = std::fopen(path, "wb");
+    if (!fp) return errno ? errno : EIO;
+    int err = 0;
+    if (count > 0 && std::fwrite(data, 1, count, fp) != count) err = errno ? errno : EIO;
+    if (std::fclose(fp) != 0 && err == 0) err = errno ? errno : EIO;
+    return err;
+#endif
+}
+
+int dn2cpp_pal_read_file(const char* path, std::string& out) {
+    PAL_PROFILE_SCOPE(prof_rf, "win32io: pal_read_file");
+    out.clear();
+    if (!path || !*path) return EINVAL;
+#ifdef __vita__
+    uint64_t gen = radical_vita_stat_cache_generation ? radical_vita_stat_cache_generation() : 0;
+    int fd = radical_io_open ? radical_io_open(path, SCE_O_RDONLY, 0, 1) : sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return sce_rc_to_errno(fd);
+
+    int err = 0;
+    SceIoStat st{};
+    bool sized = false;
+    if (sceIoGetstatByFd(fd, &st) >= 0) {
+        if (SCE_S_ISDIR(st.st_mode)) {
+            if (radical_vita_stat_cache_put_stat) {
+                radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_DIR, 0,
+                                                 radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
+                                                 radical::win32shim::sce_datetime_to_filetime(st.st_atime),
+                                                 radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
+            }
+            if (radical_io_close) radical_io_close(fd, 1);
+            else sceIoClose(fd);
+            return EISDIR;
+        }
+        if (radical_vita_stat_cache_put_stat && SCE_S_ISREG(st.st_mode)) {
+            int64_t sz = st.st_size > 0 ? static_cast<int64_t>(st.st_size) : 0;
+            radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_FILE, sz,
+                                             radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
+                                             radical::win32shim::sce_datetime_to_filetime(st.st_atime),
+                                             radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
+        }
+        if (st.st_size > 0) {
+            sized = true;
+            const size_t expected = static_cast<size_t>(st.st_size);
+            out.resize(expected);
+            size_t pos = 0;
+            while (pos < expected) {
+                int rc = sceIoRead(fd, out.data() + pos, static_cast<SceSize>(expected - pos));
+                if (rc < 0) {
+                    err = sce_rc_to_errno(rc);
+                    break;
+                }
+                if (rc == 0) break;
+                pos += static_cast<size_t>(rc);
+            }
+            out.resize(pos);
+        }
+    }
+    if (err == 0 && (!sized || !out.empty())) {
+        // Probe for trailing bytes (if the file grew or st_size was 0/unavailable) without allocating 64 KiB for empty/exact reads.
+        char probe[1024];
+        int prc = sceIoRead(fd, probe, sizeof(probe));
+        if (prc < 0) {
+            err = sce_rc_to_errno(prc);
+        } else if (prc > 0) {
+            out.append(probe, static_cast<size_t>(prc));
+            std::vector<char> chunk(65536);
+            while (true) {
+                int rc = sceIoRead(fd, chunk.data(), static_cast<SceSize>(chunk.size()));
+                if (rc < 0) {
+                    err = sce_rc_to_errno(rc);
+                    break;
+                }
+                if (rc == 0) break;
+                out.append(chunk.data(), static_cast<size_t>(rc));
+            }
+        }
+    }
+    if (radical_io_close) radical_io_close(fd, 1);
+    else sceIoClose(fd);
+    if (err != 0) out.clear();
+    return err;
+#else
+    std::FILE* fp = std::fopen(path, "rb");
+    if (!fp) return errno ? errno : EIO;
+    std::vector<char> chunk(65536);
+    size_t n = 0;
+    while ((n = std::fread(chunk.data(), 1, chunk.size(), fp)) > 0) out.append(chunk.data(), n);
+    int err = std::ferror(fp) ? (errno ? errno : EIO) : 0;
+    std::fclose(fp);
+    if (err != 0) out.clear();
+    return err;
 #endif
 }
 

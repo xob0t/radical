@@ -712,6 +712,213 @@ void test_replace() {
                    fs.data("ux0:data/save.bak") == "older",
                "backup stuck untouched");
     }
+    {
+        // Aside removal failure reports aside_left = true so the clean-directory tracker invalidates.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.fail_remove.push_back("ux0:data/save.radical-replace");
+        bool aside_left = false;
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", &aside_left), ws::kErrSuccess,
+                  "replace succeeds even if aside removal fails");
+        expect(aside_left, "failed aside removal sets aside_left=true");
+        expect(fs.data("ux0:data/save") == "new", "new save installed");
+    }
+}
+
+void test_clean_replace_dir_tracker() {
+    ws::CleanReplaceDirTracker tracker;
+    expect(!tracker.is_clean("ux0:data/save1"), "fresh dir not marked clean");
+    tracker.mark_clean("ux0:data/save1/");
+    expect(tracker.is_clean("ux0:data/save1"), "trailing slash normalized");
+    expect(tracker.is_clean("ux0:/data/save1"), "device slash canonicalised in clean tracker");
+    expect(tracker.is_clean("UX0:/DATA\\SAVE1//"), "case and slash variants match in clean tracker");
+    tracker.invalidate("ux0:/data/save1");
+    expect(!tracker.is_clean("ux0:data/save1"), "invalidating ux0:/ form evicts ux0: form");
+
+    tracker.mark_clean("ux0:");
+    expect(tracker.is_clean("ux0:/"), "device root normalized");
+    tracker.clear();
+    expect_eq(tracker.size(), size_t(0), "clear empties tracker");
+
+    // recover_replace_path reports dir_clean_out = true when parent has zero .radical-replace* entries.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/slot.sav", "ok");
+        bool dir_clean = false;
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing", &dir_clean), "missing slot returns false");
+        expect(dir_clean, "clean parent reports dir_clean_out=true");
+
+        fs.add_file("ux0:data/other.radical-replace", "leftover");
+        dir_clean = true;
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing", &dir_clean), "unrelated aside still returns false");
+        expect(!dir_clean, "parent with unrelated aside reports dir_clean_out=false");
+    }
+
+    // delete_file with skip_aside_scan=true skips directory enumeration when caller knows dir is clean.
+    {
+        struct CountingDirFs : FakeFs {
+            int list_calls = 0;
+            bool list_dir(const std::string& dir, std::vector<ws::DirEntry>& out) {
+                ++list_calls;
+                return FakeFs::list_dir(dir, out);
+            }
+        };
+        CountingDirFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/tmp.sav", "data");
+        expect_eq(ws::delete_file(fs, "ux0:data/tmp.sav", true), ws::kErrSuccess, "delete_file clean fast path");
+        expect_eq(fs.list_calls, 0, "skip_aside_scan issues 0 list_dir calls");
+        expect(!fs.has("ux0:data/tmp.sav"), "file deleted");
+    }
+}
+
+void test_stat_cache_and_fast_paths() {
+    // 1. Key normalization & device-path canonicalisation (ux0:data/x == ux0:/data/x).
+    expect(ws::normalize_path_key("UX0:data\\Save1//Slot.sav/") == "ux0:/data/save1/slot.sav",
+           "normalize_path_key lowercases, converts slashes, collapses repeats, canonicalises device prefix");
+    expect(ws::normalize_path_key("ux0:data/x") == ws::normalize_path_key("ux0:/data/x"),
+           "ux0:data/x and ux0:/data/x map to the same key");
+    expect(ws::normalize_dir_key("ux0:data/x") == ws::normalize_dir_key("ux0:/data/x"),
+           "normalize_dir_key canonicalises ux0:data/x and ux0:/data/x identically");
+    expect(ws::normalize_path_key("ux0:") == "ux0:/", "normalize_path_key preserves device root");
+    expect(ws::normalize_path_key("ux0:/") == "ux0:/", "normalize_path_key keeps ux0:/");
+    expect(ws::normalize_path_key("ux0:///") == "ux0:/", "normalize_path_key collapses device root slashes");
+
+    // 2. Generation-checked inserts, commits, device-alias invalidation, rejected-commit
+    //    eviction, subtree invalidation, and bounded size.
+    {
+        ws::StatCache cache(8);
+        const uint64_t g0 = cache.generation();
+        ws::CachedStat st;
+        st.kind = ws::CachedPathKind::File;
+        st.size = 1234;
+        st.write_time = 9999;
+        st.has_attrs = true;
+        expect(cache.put_stat_if_unchanged(g0, "ux0:data/save1/slot.sav", st), "put_stat succeeds at current gen");
+        ws::CachedStat out;
+        expect(cache.get("UX0:/DATA/SAVE1/SLOT.SAV", out) && out.kind == ws::CachedPathKind::File &&
+                   out.size == 1234 && out.has_attrs,
+               "stat cache lookup matches across ux0: vs ux0:/ and case");
+
+        // Invalidating with ux0:/ form evicts entry cached under ux0: form.
+        const uint64_t g_stale_probe = cache.generation();
+        const uint64_t g_mut = cache.invalidate("ux0:/data/save1/slot.sav");
+        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate(ux0:/) evicts ux0: entry");
+        expect(cache.commit_kind(g_mut, "ux0:data/save1/slot.sav", ws::CachedPathKind::File),
+               "commit_kind succeeds at post-invalidate gen");
+        expect(cache.get("ux0:/data/save1/slot.sav", out) && out.kind == ws::CachedPathKind::File && !out.has_attrs,
+               "commit_kind(File) sets has_attrs=false so GetFileAttributesExW still refreshes timestamps");
+
+        ws::CachedStat stale_miss;
+        stale_miss.kind = ws::CachedPathKind::Missing;
+        stale_miss.has_attrs = true;
+        expect(!cache.put_stat_if_unchanged(g_stale_probe, "ux0:data/save1/slot.sav", stale_miss),
+               "stale pre-mutation probe rejected");
+        expect(!cache.put_stat_if_unchanged(g_mut, "ux0:data/save1/slot.sav", stale_miss),
+               "mid-mutation probe rejected after commit_kind advances generation");
+        expect(cache.is_known_file("ux0:/data/save1/slot.sav"), "committed file entry remains intact");
+
+        // Rejected generation-token commit MUST evict any cached entry for the path (never leave stale).
+        const uint64_t g_writer_a = cache.invalidate("ux0:data/save1/slot.sav");
+        const uint64_t g_writer_b = cache.invalidate("ux0:data/other.sav");
+        expect(cache.put_stat_if_unchanged(g_writer_b, "ux0:/data/save1/slot.sav", stale_miss),
+               "interleaved probe populates entry at writer_b generation");
+        expect(cache.get("ux0:data/save1/slot.sav", out), "interleaved entry present before rejected commit");
+        expect(!cache.commit_kind(g_writer_a, "ux0:data/save1/slot.sav", ws::CachedPathKind::File),
+               "commit_kind rejects mismatched generation token");
+        expect(!cache.get("ux0:/data/save1/slot.sav", out),
+               "rejected commit_kind evicts entry so stale data never remains");
+        expect(!cache.put_stat_if_unchanged(g_writer_b, "ux0:data/save1/slot.sav", stale_miss),
+               "rejected commit_kind also advances generation");
+
+        // Tree invalidation matches across ux0: vs ux0:/ and preserves siblings.
+        const uint64_t g1 = cache.generation();
+        ws::CachedStat dir_st;
+        dir_st.kind = ws::CachedPathKind::Dir;
+        dir_st.has_attrs = true;
+        cache.put_stat_if_unchanged(g1, "ux0:/data/save1", dir_st);
+        cache.put_stat_if_unchanged(g1, "ux0:/data/save1/slot.sav", st);
+        cache.put_stat_if_unchanged(g1, "ux0:data/save1/sub/deep.sav", st);
+        cache.put_stat_if_unchanged(g1, "ux0:data/save2/slot.sav", st);
+        cache.invalidate_tree("ux0:data/save1");
+        expect(!cache.get("ux0:/data/save1", out), "invalidate_tree(ux0:) removes ux0:/ dir");
+        expect(!cache.get("ux0:/data/save1/slot.sav", out), "invalidate_tree(ux0:) removes ux0:/ descendant");
+        expect(!cache.get("ux0:data/save1/sub/deep.sav", out), "invalidate_tree removes nested descendant");
+        expect(cache.is_known_file("ux0:/data/save2/slot.sav"), "invalidate_tree keeps sibling dir");
+
+        // Device-root tree invalidation evicts entries cached under either ux0: or ux0:/.
+        cache.invalidate_tree("ux0:");
+        expect(!cache.get("ux0:data/save2/slot.sav", out), "invalidate_tree(ux0:) evicts device subtree");
+
+        // Bounded capacity clears cleanly on overflow.
+        ws::StatCache small_cache(4);
+        const uint64_t g2 = small_cache.generation();
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/a", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/b", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/c", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/d", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/e", st);
+        expect(small_cache.size() <= 4, "stat cache stays within capacity bound");
+    }
+
+    // 3. replace_file with known_target_file + known_repl_file skips both upfront stats while
+    //    keeping crash-safe parking, reporting aside_used, and exact Win32 rollback on ENOENT.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.reset_counts();
+        std::string aside_used;
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", nullptr, true, true, &aside_used), 0u,
+                  "known-file replace succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file replace issues 0 stat calls");
+        expect_eq(fs.rename_calls, 2, "known-file replace still uses crash-safe 2-rename parking");
+        expect_eq(fs.remove_calls, 1, "known-file replace removes parked file");
+        expect(aside_used == "ux0:data/save.radical-replace", "replace_file reports exact parked aside path");
+        expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl"), "known-file replace installed new data");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/repl", "new");
+        expect_eq(ws::replace_file(fs, "ux0:data/missing", "ux0:data/repl", "", nullptr, true, true), 2u,
+                  "stale known_target_file ENOENT maps to ERROR_FILE_NOT_FOUND");
+        expect(fs.data("ux0:data/repl") == "new", "stale known_target_file keeps repl untouched");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/missing_repl", "", nullptr, true, true), 2u,
+                  "stale known_repl_file ENOENT rolls back target and returns ERROR_FILE_NOT_FOUND");
+        expect(fs.data("ux0:data/save") == "old" && fs.count() == size_t(2),
+               "stale known_repl_file restores target with no leftover aside");
+    }
+
+    // 4. move_file overwrite and delete_file with known-file hints issue 0 stat calls.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/a", "new");
+        fs.add_file("ux0:data/b", "old");
+        fs.reset_counts();
+        std::string aside_used;
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting, nullptr, true, true,
+                                &aside_used),
+                  0u, "known-file move overwrite succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file move overwrite issues 0 stat calls");
+        expect(aside_used == "ux0:data/b.radical-replace", "move_file overwrite reports parked aside path");
+        expect(fs.data("ux0:data/b") == "new" && !fs.has("ux0:data/a"), "known-file move overwrite result");
+
+        fs.reset_counts();
+        expect_eq(ws::delete_file(fs, "ux0:data/b", true, true), 0u, "known-file delete succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file delete issues 0 stat calls");
+        expect(!fs.has("ux0:data/b"), "known-file delete removed file");
+    }
 }
 
 }  // namespace
@@ -725,6 +932,8 @@ int main() {
     test_move();
     test_replace();
     test_recover_replace_leftovers();
+    test_clean_replace_dir_tracker();
+    test_stat_cache_and_fast_paths();
     if (failed) {
         std::fprintf(stderr, "%d check(s) failed\n", failed);
         return 1;

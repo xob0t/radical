@@ -8,6 +8,12 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+
+extern "C" uint64_t radical_vita_stat_cache_invalidate(const char* path) __attribute__((weak));
+#endif
 
 #include "core/log.h"
 #include "player/player.h"
@@ -97,24 +103,91 @@ bool save() {
     const std::string& path = player::state.prefs_path;
     if (path.empty()) return false;
     std::string tmp = path + ".tmp";
+    std::string out;
+    out.reserve(g_prefs.size() * 32);
+    char num[64];
+    for (const auto& kv : g_prefs) {
+        const Pref& p = kv.second;
+        std::string key = encode(kv.first);
+        if (p.type == 'i') {
+            int n = std::snprintf(num, sizeof num, "%d\n", p.i);
+            out += "i ";
+            out += key;
+            out += ' ';
+            if (n > 0) out.append(num, size_t(n));
+        } else if (p.type == 'f') {
+            int n = std::snprintf(num, sizeof num, "%.9g\n", double(p.f));
+            out += "f ";
+            out += key;
+            out += ' ';
+            if (n > 0) out.append(num, size_t(n));
+        } else {
+            out += "s ";
+            out += key;
+            out += ' ';
+            out += encode(p.s);
+            out += '\n';
+        }
+    }
+#ifdef __vita__
+    if (radical_vita_stat_cache_invalidate) {
+        radical_vita_stat_cache_invalidate(tmp.c_str());
+        radical_vita_stat_cache_invalidate(path.c_str());
+    }
+    SceUID fd = sceIoOpen(tmp.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) {
+        RERROR("prefs", "cannot write %s", tmp.c_str());
+        return false;
+    }
+    size_t pos = 0;
+    bool write_ok = true;
+    while (pos < out.size()) {
+        int rc = sceIoWrite(fd, out.data() + pos, SceSize(out.size() - pos));
+        if (rc <= 0) {
+            write_ok = false;
+            break;
+        }
+        pos += size_t(rc);
+    }
+    int close_rc = sceIoClose(fd);
+    if (!write_ok || close_rc < 0) {
+        sceIoRemove(tmp.c_str());
+        if (radical_vita_stat_cache_invalidate) radical_vita_stat_cache_invalidate(tmp.c_str());
+        RERROR("prefs", "cannot write %s", tmp.c_str());
+        return false;
+    }
+    sceIoRemove(path.c_str());
+    if (sceIoRename(tmp.c_str(), path.c_str()) < 0) {
+        if (radical_vita_stat_cache_invalidate) {
+            radical_vita_stat_cache_invalidate(tmp.c_str());
+            radical_vita_stat_cache_invalidate(path.c_str());
+        }
+        RERROR("prefs", "cannot replace %s", path.c_str());
+        return false;
+    }
+    if (radical_vita_stat_cache_invalidate) {
+        radical_vita_stat_cache_invalidate(tmp.c_str());
+        radical_vita_stat_cache_invalidate(path.c_str());
+    }
+#else
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) {
         RERROR("prefs", "cannot write %s", tmp.c_str());
         return false;
     }
-    for (const auto& kv : g_prefs) {
-        const Pref& p = kv.second;
-        std::string key = encode(kv.first);
-        if (p.type == 'i') std::fprintf(f, "i %s %d\n", key.c_str(), p.i);
-        else if (p.type == 'f') std::fprintf(f, "f %s %.9g\n", key.c_str(), double(p.f));
-        else std::fprintf(f, "s %s %s\n", key.c_str(), encode(p.s).c_str());
+    bool write_ok = out.empty() || std::fwrite(out.data(), 1, out.size(), f) == out.size();
+    bool close_ok = std::fclose(f) == 0;
+    if (!write_ok || !close_ok) {
+        std::remove(tmp.c_str());
+        RERROR("prefs", "cannot write %s", tmp.c_str());
+        return false;
     }
-    std::fclose(f);
     std::remove(path.c_str());
     if (std::rename(tmp.c_str(), path.c_str()) != 0) {
         RERROR("prefs", "cannot replace %s", path.c_str());
         return false;
     }
+#endif
     g_dirty = false;
     return true;
 }

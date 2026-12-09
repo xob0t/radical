@@ -1279,7 +1279,7 @@ index 60f8c66..a5fb1cb 100644
  }
  
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-index 1680e56..36c20cb 100644
+index 1680e56..f8716f8 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
 @@ -80,7 +80,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
@@ -1481,6 +1481,87 @@ index 1680e56..36c20cb 100644
  }
  #endif // _WIN32
  
+@@ -616,9 +717,20 @@ void dn2cpp_file_delete(Dn2CppString* path)
+     }
+ }
+ 
++#if defined(__vita__)
++int dn2cpp_pal_write_file(const char* path, const void* data, size_t count);
++int dn2cpp_pal_read_file(const char* path, std::string& out);
++#endif
++
+ // Slurp the whole file into `out`.
+ static void dn2cpp_file_read_all(Dn2CppString* path, std::string& out)
+ {
++#if defined(__vita__)
++    std::string utf8 = dn2cpp_path_to_utf8(path, "path");
++    int err = dn2cpp_pal_read_file(utf8.c_str(), out);
++    if (err != 0) dn2cpp_file_throw_open_failure(err, path);
++    return;
++#endif
+     // A read-only open of a directory succeeds on POSIX; .NET refuses it.
+     if (dn2cpp_file_path_kind(path) == DN2CPP_PAL_PATH_DIR)
+         dn2cpp_throw_sr1(&dn2cpp_unauthorized_access_exception_type,
+@@ -708,6 +820,46 @@ static void dn2cpp_file_write_and_close(Dn2CppFile& fp, Dn2CppString* path, cons
+ void dn2cpp_file_write_all_text(Dn2CppString* path, Dn2CppString* contents)
+ {
+     dn2cpp_file_open_path(path);
++#if defined(__vita__)
++    {
++        // .NET: UTF-8, no BOM. null contents writes an empty file.
++        // Single-pass ASCII fast path avoids scanning large save payloads twice.
++        std::string utf8;
++        if (contents != nullptr && contents->length > 0)
++        {
++            const int32_t len = contents->length;
++            utf8.resize(static_cast<size_t>(len));
++            bool allAscii = true;
++            for (int32_t i = 0; i < len; ++i)
++            {
++                char16_t ch = contents->chars[i];
++                if (ch >= 0x80)
++                {
++                    allAscii = false;
++                    break;
++                }
++                utf8[static_cast<size_t>(i)] = static_cast<char>(ch);
++            }
++            if (!allAscii)
++            {
++                int32_t n = dn2cpp_string_to_utf8(contents, nullptr, 0);
++                if (n > 0)
++                {
++                    utf8.resize(static_cast<size_t>(n));
++                    dn2cpp_string_to_utf8(contents, utf8.data(), n);
++                }
++                else
++                {
++                    utf8.clear();
++                }
++            }
++        }
++        std::string utf8Path = dn2cpp_path_to_utf8(path, "path");
++        int err = dn2cpp_pal_write_file(utf8Path.c_str(), utf8.data(), utf8.size());
++        if (err != 0) dn2cpp_file_throw_open_failure(err, path);
++        return;
++    }
++#endif
+     Dn2CppFile fp = dn2cpp_file_open_write(path);
+     // .NET: UTF-8, no BOM. null contents writes an empty file.
+     std::string utf8;
+@@ -728,6 +880,12 @@ void dn2cpp_file_write_all_bytes(Dn2CppString* path, Dn2CppArrayN* bytes)
+     // .NET checks the bytes before the path.
+     if (bytes == nullptr) dn2cpp_throw_argument_null_param("bytes");
+     dn2cpp_file_open_path(path);
++#if defined(__vita__)
++    std::string utf8Path = dn2cpp_path_to_utf8(path, "path");
++    int err = dn2cpp_pal_write_file(utf8Path.c_str(), bytes->data, static_cast<size_t>(bytes->length));
++    if (err != 0) dn2cpp_file_throw_open_failure(err, path);
++    return;
++#endif
+     Dn2CppFile fp = dn2cpp_file_open_write(path);
+     dn2cpp_file_write_and_close(fp, path, bytes->data, static_cast<size_t>(bytes->length));
+ }
 diff --git a/runtime/core/intrinsics/dn2cpp_system_math.cpp b/runtime/core/intrinsics/dn2cpp_system_math.cpp
 index 7aca11e..4fc1bcf 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_math.cpp
