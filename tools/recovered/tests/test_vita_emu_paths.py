@@ -149,6 +149,28 @@ class VitaEmuPaths(unittest.TestCase):
             runcfg = t.extractfile("meta/run.txt").read().decode()
         self.assertIn("env RADICAL_DATA=ux0:radical-data/game/Data\n", runcfg)
         self.assertIn("env RADICAL_SCHEMAS=ux0:radical-data/game/typetrees\n", runcfg)
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=English\n", runcfg)
+
+    def test_system_language_override_and_disable(self):
+        record = WORK / "ssh.lang"
+        (self.fake_bin / "ssh").write_text(
+            f"#!/bin/sh\ncat > '{record.as_posix()}.stdin'\nexit 77\n",
+            newline="\n")
+        import io
+        import tarfile
+
+        def read_runcfg(*envs, extra=()):
+            r = self.run_emu("ux0:radical-data/game/Data", *envs, _extra=extra, _allow_ssh=True)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            with tarfile.open(fileobj=io.BytesIO((WORK / "ssh.lang.stdin").read_bytes())) as t:
+                return t.extractfile("meta/run.txt").read().decode()
+
+        self.assertNotIn("RADICAL_SYSTEM_LANGUAGE", read_runcfg(extra=("--no-system-language",)))
+        self.assertNotIn("RADICAL_SYSTEM_LANGUAGE", read_runcfg(extra=("--system-language", "none")))
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=Japanese\n", read_runcfg(extra=("--system-language", "Japanese")))
+        runcfg_env = read_runcfg("RADICAL_SYSTEM_LANGUAGE=Russian")
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=Russian\n", runcfg_env)
+        self.assertEqual(runcfg_env.count("RADICAL_SYSTEM_LANGUAGE="), 1)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `R
 - `output_dir(path)`: `path` resolved. It exits unless the path is inside the work folder, and not the work folder itself.
 - `fresh_dir(path)`: empties and recreates a folder, but only one these tools made. Each carries the `.radical-coverage-output` marker, so a mistyped `--out` can't remove anything else.
 - `set_work(path)`: the work folder those two allow. It is Radical's `work/` by default. A port's script passes its own `work/`.
-- `child_env(**extra)`: a clean environment. Every inherited `RADICAL_*` variable is dropped. Then `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` and `RADICAL_FIXED_DT=1` are set, plus only the `RADICAL_*` variables the caller names. It refuses a visible window or speaker audio.
+- `child_env(**extra)`: a clean environment. Every inherited `RADICAL_*` variable is dropped. Then `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null`, `RADICAL_FIXED_DT=1` and `RADICAL_SYSTEM_LANGUAGE=English` are set, plus only the `RADICAL_*` variables the caller names (passing `None` drops a default). It refuses a visible window or speaker audio.
 - `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None, steam_appid=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md). `steam_appid`, if given, is passed as `--steam-appid` for an un-stubbed Steam binary.
 - `EXE` and `SCHEMAS`: Radical's `build/radical.exe` and `work/typetrees`.
 
@@ -22,6 +22,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | Variable | What it does | Where |
 | --- | --- | --- |
 | `RADICAL_INPUT_SCRIPT=<file>` | scripted keys, pads, mouse, touch, text, focus and close, by frame | `runtime/input/script.cpp` (format at the top) |
+| `RADICAL_SYSTEM_LANGUAGE=<name>` | pins `Application.systemLanguage` to a Unity `SystemLanguage` enum name (case-insensitive, e.g. `English`, `Japanese`, `Russian`) so automated test runs and before/after screenshots do not vary by host/console UI language; unset or empty uses the platform language (stored player choices such as `PlayerPrefs` still win over it, as in Unity) | `runtime/core/language.h`, `runtime/bindings/application.cpp` |
 | `RADICAL_RENDER_SHOT=<a,b,..>` with `RADICAL_RENDER_PROBE_DIR=<dir>` | back-buffer and camera-target PNGs at those frames: `shot-<frame>-backbuffer.png` and, per camera with a target texture, `shot-<frame>-rt-<camera GameObject>.png` | `runtime/render/probe.cpp` |
 | `RADICAL_ANIM_TRACE=1` | logs each Animator's binding to the scene (clips, bindings bound, properties, root motion); bindings it can't animate are logged once per kind either way | `runtime/animation/animator.cpp` |
 | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |

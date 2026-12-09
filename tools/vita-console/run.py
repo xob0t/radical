@@ -2,14 +2,15 @@
 tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine probes).
 
     python -I tools/vita-console/run.py --host <ip> game --vpk <file> --out <dir> [--frames N] [--seconds S]
-        [--env RADICAL_NAME=value]... [--input <script>] [--clear-saves] [--real-saves] [--clear-real-saves]
-        [--save-backup-dir <dir>] [--keep-cache]
+        [--env RADICAL_NAME=value]... [--input <script>] [--system-language LANG | --no-system-language]
+        [--clear-saves] [--real-saves] [--clear-real-saves] [--save-backup-dir <dir>] [--keep-cache]
         [--deploy auto|full|none] [--no-install] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
     python -I tools/vita-console/run.py --host <ip>[,<ip2>...] ab --vpk <file> --out <dir>
         --env-a RADICAL_NAME=value [--env-a ...] --env-b RADICAL_NAME=value [--env-b ...]
         [--env RADICAL_NAME=value ...] [--label-a A] [--label-b B] [--frames N] [--seconds S]
-        [--input <script>] [--clear-saves] [--real-saves] [--save-backup-dir <dir>] [--keep-cache]
+        [--input <script>] [--system-language LANG | --no-system-language]
+        [--clear-saves] [--real-saves] [--save-backup-dir <dir>] [--keep-cache]
         [--deploy auto|full|none] [--no-install]
         [--order auto|abba|baab|ab|ba] [--pairs 2] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
@@ -113,6 +114,41 @@ STAGE_HASH_SMALL_BYTES = 4096        # always content-hash tiny staged files aga
 CLEANUP_WAIT_SECONDS = 45.0          # wait for worker quit/run.txt cleanup + lock release before escalating to kill
 NON_READY_WAIT_SECONDS = 3.0         # grace period for a worker that may have just acquired its lock
 LOCK_NOT_TAKEN = 75
+DEFAULT_SYSTEM_LANGUAGE = "English"
+# UnityEngine.SystemLanguage names (runtime/core/language.h).
+UNITY_SYSTEM_LANGUAGES = (
+    "Afrikaans", "Arabic", "Basque", "Belarusian", "Bulgarian", "Catalan", "Chinese", "Czech",
+    "Danish", "Dutch", "English", "Estonian", "Faroese", "Finnish", "French", "German",
+    "Greek", "Hebrew", "Hungarian", "Icelandic", "Indonesian", "Italian", "Japanese",
+    "Korean", "Latvian", "Lithuanian", "Norwegian", "Polish", "Portuguese", "Romanian",
+    "Russian", "SerboCroatian", "Slovak", "Slovenian", "Spanish", "Swedish", "Thai",
+    "Turkish", "Ukrainian", "Vietnamese", "ChineseSimplified", "ChineseTraditional", "Hindi",
+    "Unknown",
+)
+_SYSTEM_LANGUAGE_BY_LOWER = {name.lower(): name for name in UNITY_SYSTEM_LANGUAGES}
+
+
+def resolve_system_language(env_list, system_language=DEFAULT_SYSTEM_LANGUAGE, no_system_language=False):
+    """Returns the canonical Unity SystemLanguage name to inject into run.txt as RADICAL_SYSTEM_LANGUAGE, or None
+    when disabled (--no-system-language / 'none' / 'system' / 'off' / '') or when the caller already passed an
+    explicit RADICAL_SYSTEM_LANGUAGE=... in --env/--env-a/--env-b."""
+    if no_system_language:
+        chosen = None
+    else:
+        raw = (system_language or "").strip()
+        low = raw.lower()
+        if low in ("", "none", "system", "off"):
+            chosen = None
+        else:
+            chosen = _SYSTEM_LANGUAGE_BY_LOWER.get(low)
+            if chosen is None:
+                raise ValueError(
+                    f"invalid --system-language {system_language!r}: expected a Unity SystemLanguage name "
+                    "(e.g. English, Japanese, Russian) or 'none'/'system'"
+                )
+    if any(e.startswith("RADICAL_SYSTEM_LANGUAGE=") for e in (env_list or ())):
+        return None
+    return chosen
 
 
 @dataclass
@@ -1696,6 +1732,13 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
             flush=True,
         )
         lines.append("clear_saves 1")  # the host empties ux0:data/radical/<product>, the folder it resolves
+    pinned_lang = resolve_system_language(
+        a.env,
+        getattr(a, "system_language", DEFAULT_SYSTEM_LANGUAGE),
+        bool(getattr(a, "no_system_language", False)),
+    )
+    if pinned_lang:
+        lines.append(f"env RADICAL_SYSTEM_LANGUAGE={pinned_lang}")
     lines += [f"env {e}" for e in a.env]
     own_pack_sha = any(e.startswith("RADICAL_TEXTURE_PACK_SHA256=") for e in a.env)
     if pack_digest is not None and not own_pack_sha:
@@ -1762,10 +1805,12 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         wall_s=secs,
         fetch_s=fetch_s,
     )
+    eff_lang = pinned_lang or _env_list_to_dict(a.env).get("RADICAL_SYSTEM_LANGUAGE") or None
     (dest / "timings.json").write_text(json.dumps({
         "host": c.host,
         "title": title,
         "run_id": run_id,
+        "system_language": eff_lang,
         "save_root": save_mode.sandbox_root or REAL_SAVES_ROOT,
         "save_sandboxed": not save_mode.use_real,
         "save_backup": backup_info,
@@ -2340,7 +2385,10 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
         pack_digest = pack_digest_a if state == "A" else pack_digest_b
         run_args = argparse.Namespace(
             vpk=a.vpk, out=str(host_out), frames=a.frames, seconds=a.seconds,
-            env=state_env, input=a.input, clear_saves=a.clear_saves, real_saves=real_saves,
+            env=state_env, input=a.input,
+            system_language=getattr(a, "system_language", DEFAULT_SYSTEM_LANGUAGE),
+            no_system_language=bool(getattr(a, "no_system_language", False)),
+            clear_saves=a.clear_saves, real_saves=real_saves,
             clear_real_saves=False, save_backup_dir=getattr(a, "save_backup_dir", None),
             keep_cache=a.keep_cache,
             no_install=True, deploy="none", window=a.window, window_marker=a.window_marker,
@@ -2773,6 +2821,8 @@ def run_ab(hosts, a):
             "label_a": a.label_a,
             "label_b": a.label_b,
             "input": str(Path(a.input).resolve()) if a.input else None,
+            "system_language": getattr(a, "system_language", DEFAULT_SYSTEM_LANGUAGE),
+            "no_system_language": bool(getattr(a, "no_system_language", False)),
             "clear_saves": a.clear_saves,
             "real_saves": real_saves,
             "save_backup_dir": backup_root,
@@ -2956,6 +3006,11 @@ def main(argv=None):
     g.add_argument("--frames", type=int)
     g.add_argument("--env", action="append", default=[])
     g.add_argument("--input")
+    g.add_argument("--system-language", default=DEFAULT_SYSTEM_LANGUAGE,
+                   help="pin Application.systemLanguage via RADICAL_SYSTEM_LANGUAGE (default: English; "
+                        "pass 'none' or 'system' to use the console's own language)")
+    g.add_argument("--no-system-language", action="store_true",
+                   help="do not set RADICAL_SYSTEM_LANGUAGE; use the console's own system language")
     g.add_argument("--clear-saves", action="store_true",
                    help="clear the sandboxed save folder before launch (never touches ux0:data/radical)")
     g.add_argument("--real-saves", action="store_true",
@@ -2982,6 +3037,11 @@ def main(argv=None):
     ab.add_argument("--label-a", default="A")
     ab.add_argument("--label-b", default="B")
     ab.add_argument("--input")
+    ab.add_argument("--system-language", default=DEFAULT_SYSTEM_LANGUAGE,
+                    help="pin Application.systemLanguage via RADICAL_SYSTEM_LANGUAGE (default: English; "
+                         "pass 'none' or 'system' to use the console's own language)")
+    ab.add_argument("--no-system-language", action="store_true",
+                    help="do not set RADICAL_SYSTEM_LANGUAGE; use the console's own system language")
     ab.add_argument("--clear-saves", action="store_true",
                     help="clear the sandboxed save folder before each run (never touches ux0:data/radical)")
     ab.add_argument("--real-saves", action="store_true",
@@ -3036,6 +3096,11 @@ def main(argv=None):
     _validate_env_list(getattr(a, "env", []), "--env")
     _validate_env_list(getattr(a, "env_a", []), "--env-a")
     _validate_env_list(getattr(a, "env_b", []), "--env-b")
+    if a.what in ("game", "ab"):
+        try:
+            resolve_system_language([], a.system_language, a.no_system_language)
+        except ValueError as e:
+            sys.exit(str(e))
 
     if a.what == "_ab-worker":
         a.host = hosts[0]

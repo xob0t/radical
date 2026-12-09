@@ -29,4 +29,22 @@ SystemLanguage from_vita_lang(int32_t lang);
 // "C" and "POSIX" map to English; unrecognized or empty strings map to Unknown.
 SystemLanguage from_posix_locale(const char* locale);
 
+// Canonical UnityEngine.SystemLanguage enum name (e.g. "English", "Russian", "ChineseSimplified", "Unknown").
+const char* name(SystemLanguage lang);
+
+// Parses a UnityEngine.SystemLanguage enum name (case-insensitive, surrounding ASCII whitespace ignored).
+// Returns false on null, empty, or unrecognized strings.
+bool from_name(const char* s, SystemLanguage& out);
+
+// Applies an optional RADICAL_SYSTEM_LANGUAGE value on top of the platform language:
+//   - null / empty / whitespace-only -> platform_lang (overridden=false, invalid=false)
+//   - valid SystemLanguage name -> parsed language (overridden=true, invalid=false)
+//   - unrecognized non-empty value -> platform_lang (overridden=false, invalid=true)
+SystemLanguage resolve_override(const char* env_value, SystemLanguage platform_lang,
+                                bool* overridden = nullptr, bool* invalid = nullptr);
+
+// Reads RADICAL_SYSTEM_LANGUAGE from the environment and calls resolve_override().
+SystemLanguage resolve_system_language(SystemLanguage platform_lang,
+                                       bool* overridden = nullptr, bool* invalid = nullptr);
+
 }  // namespace radical::language

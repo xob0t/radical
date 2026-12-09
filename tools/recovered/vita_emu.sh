@@ -2,7 +2,8 @@
 # Radical's one Vita3K runner: runs a VPK headless in Vita3K on the Vita host and fetches what it wrote. Two kinds of VPK:
 #
 #   bash tools/recovered/vita_emu.sh --vpk <file> --out <dir> [--instance 44] [--seconds 120] [--frames N]
-#                                    [--env NAME=VALUE]... [--input <script>] [--clear-saves] [--keep-cache]
+#                                    [--env NAME=VALUE]... [--input <script>] [--system-language LANG | --no-system-language]
+#                                    [--clear-saves] [--keep-cache]
 #                                    [--shots 3] [--stage-request <ux0 file> --stage-lock <name>]
 #   bash tools/recovered/vita_emu.sh --probes --vpk <file> --out <dir> [--instance 42] [--seconds 90] [--keep-cache]
 #                                    [--data NAME] [--results NAME] [--shots 3]
@@ -80,6 +81,8 @@ RESULTS=
 CG_JOBS=
 STAGE_REQ=
 STAGE_LOCK=
+SYSTEM_LANGUAGE="English"
+NO_SYSTEM_LANGUAGE=
 ENVS=()
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -101,6 +104,8 @@ while [ $# -gt 0 ]; do
     --shots) SHOTS="$2"; shift 2 ;;
     --env) ENVS+=("$2"); shift 2 ;;
     --input) INPUT="$2"; shift 2 ;;
+    --system-language) SYSTEM_LANGUAGE="$2"; NO_SYSTEM_LANGUAGE=; shift 2 ;;
+    --no-system-language) NO_SYSTEM_LANGUAGE=1; shift ;;
     --keep-cache) KEEP_CACHE=1; shift ;;
     --clear-saves) CLEAR_SAVES=1; shift ;;
     --probes) PROBES=1; shift ;;
@@ -117,8 +122,9 @@ if [ -n "$PROBES" ]; then
   N=${N:-42}; SECS=${SECS:-90}
   OWNER_TAG='radical vita-engine probes'
   HOLDER='radical: vita-engine probes'
-  [ -z "$FRAMES$INPUT$CLEAR_SAVES$STAGE_REQ$STAGE_LOCK" ] && [ ${#ENVS[@]} -eq 0 ] ||
-    { echo "--frames, --env, --input, --clear-saves and --stage-request are for a game VPK, not --probes" >&2; exit 2; }
+  [ -z "$FRAMES$INPUT$CLEAR_SAVES$STAGE_REQ$STAGE_LOCK$NO_SYSTEM_LANGUAGE" ] && [ ${#ENVS[@]} -eq 0 ] &&
+    [ "$SYSTEM_LANGUAGE" = "English" ] ||
+    { echo "--frames, --env, --input, --system-language, --clear-saves and --stage-request are for a game VPK, not --probes" >&2; exit 2; }
   [ -z "$DATA_NAME" ] || [[ "$DATA_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--data takes a plain name" >&2; exit 2; }
   [ -z "$RESULTS" ] || [[ "$RESULTS" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--results takes a plain name" >&2; exit 2; }
 else
@@ -171,6 +177,13 @@ for e in "${ENVS[@]}"; do
   case "$e" in RADICAL_RUN_ID=*|RADICAL_INPUT_SCRIPT=*)
     echo "--env ${e%%=*} is this script's (see --input)" >&2; exit 2 ;; esac
 done
+if [ -z "$PROBES" ] && [ -z "$NO_SYSTEM_LANGUAGE" ]; then
+  case "${SYSTEM_LANGUAGE,,}" in
+    ""|none|system|off) SYSTEM_LANGUAGE="" ;;
+    *) [[ "$SYSTEM_LANGUAGE" =~ ^[A-Za-z]+$ ]] ||
+         { echo "--system-language takes a Unity SystemLanguage name (e.g. English) or none/system, not $SYSTEM_LANGUAGE" >&2; exit 2; } ;;
+  esac
+fi
 VPK=$(cd "$(dirname "$VPK")" && pwd)/$(basename "$VPK")
 [ -z "$INPUT" ] || INPUT=$(cd "$(dirname "$INPUT")" && pwd)/$(basename "$INPUT")
 mkdir -p "$OUTDIR"
@@ -297,6 +310,13 @@ if [ -z "$PROBES" ]; then
   RUNCFG="# tools/recovered/vita_emu.sh, run $RUN_ID"$'\n'
   [ -n "$FRAMES" ] && RUNCFG+="frames $FRAMES"$'\n'
   [ -z "$CLEAR_SAVES" ] || RUNCFG+="clear_saves 1"$'\n'
+  HAS_SYS_LANG=0
+  for e in "${ENVS[@]}"; do
+    case "$e" in RADICAL_SYSTEM_LANGUAGE=*) HAS_SYS_LANG=1 ;; esac
+  done
+  if [ "$HAS_SYS_LANG" = 0 ] && [ -z "$NO_SYSTEM_LANGUAGE" ] && [ -n "$SYSTEM_LANGUAGE" ]; then
+    RUNCFG+="env RADICAL_SYSTEM_LANGUAGE=$SYSTEM_LANGUAGE"$'\n'
+  fi
   for e in "${ENVS[@]}"; do
     RUNCFG+="env $e"$'\n'
   done

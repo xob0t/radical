@@ -2590,6 +2590,110 @@ class ConsoleSaveSafety(Quick):
         self.assertEqual(info_m["products"], ["ManualGame"])
         self.assertEqual(c.files["ux0:data/radical/ManualGame/SettingData.json"], b'{"manual":1}')
 
+    def test_system_language_pinning_default_override_and_disable(self):
+        # Pure resolver checks: default English, canonical case, disable via none/system/flag, explicit --env wins.
+        self.assertEqual(run.resolve_system_language([]), "English")
+        self.assertEqual(run.resolve_system_language([], "japanese"), "Japanese")
+        self.assertEqual(run.resolve_system_language([], "chinesesimplified"), "ChineseSimplified")
+        self.assertIsNone(run.resolve_system_language([], "none"))
+        self.assertIsNone(run.resolve_system_language([], "system"))
+        self.assertIsNone(run.resolve_system_language([], "off"))
+        self.assertIsNone(run.resolve_system_language([], "English", no_system_language=True))
+        self.assertIsNone(run.resolve_system_language(["RADICAL_SYSTEM_LANGUAGE=Russian"], "English"))
+        with self.assertRaises(ValueError):
+            run.resolve_system_language([], "Klingon")
+        with self.assertRaises(SystemExit) as e:
+            run.main(["--host", HOST, "game", "--vpk", str(self.vpk), "--out", str(self.out),
+                      "--system-language", "Klingon"])
+        self.assertIn("--system-language", str(e.exception))
+
+        # Integration with run_game and _run_ab_on_console: default pins English, --no-system-language omits it,
+        # and explicit --env / --env-b overrides it.
+        def run_once(out_name, **kwargs):
+            c = self._console_with_real_saves()
+            out_dir = self.work / "vita" / out_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            seen = {}
+
+            def fake(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+                d = f"ux0:data/radical-game/{title}"
+                rtxt = con.files[f"{d}/run.txt"].decode("utf-8")
+                seen["run.txt"] = rtxt
+                rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+                con.files[f"{d}/radical.log"] = (
+                    f"I host     env RADICAL_RUN_ID={rid}\n"
+                    "I host     persistentDataPath ux0:data/radical-test/DEMO00001/DemoGame (there); "
+                    "temporaryCachePath ux0:data/radical-test/DEMO00001/DemoGame/temp (there); "
+                    "dataPath ux0:radical-data/demo/Data (there)\n"
+                    "I host     RESULT exit 0\n"
+                ).encode()
+                con.files[f"{d}/icall-report.txt"] = b"Frames completed: 10\n"
+                return b"RESULT exit 0", 1.0, "ended"
+
+            with mock.patch.object(run, "launch_and_wait", side_effect=fake), \
+                    mock.patch.object(run.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = run.run_game(c, self._game_args(out=str(out_dir), **kwargs))
+            self.assertEqual(rc, 0)
+            return seen["run.txt"]
+
+        r_default = run_once("lang-default")
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=English\n", r_default)
+
+        r_ja = run_once("lang-ja", system_language="japanese")
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=Japanese\n", r_ja)
+
+        r_off = run_once("lang-off", no_system_language=True)
+        self.assertNotIn("RADICAL_SYSTEM_LANGUAGE", r_off)
+
+        r_none = run_once("lang-none", system_language="none")
+        self.assertNotIn("RADICAL_SYSTEM_LANGUAGE", r_none)
+
+        r_env = run_once("lang-env", env=["RADICAL_SYSTEM_LANGUAGE=Russian"])
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=Russian\n", r_env)
+        self.assertEqual(r_env.count("RADICAL_SYSTEM_LANGUAGE="), 1)
+
+        # In `ab`, default pins English on both states, while per-state --env-b wins for B only.
+        c_ab = self._console_with_real_saves()
+        meta = run.inspect_vpk(self.vpk)
+        ab_seen = []
+
+        def fake_ab(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            d = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{d}/run.txt"].decode("utf-8")
+            ab_seen.append(rtxt)
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files[f"{d}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     persistentDataPath ux0:data/radical-test/DEMO00001/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical-test/DEMO00001/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            rows = ["frame\twork_ms\thost_ms"] + [f"{f}\t20.0\t0.0" for f in range(20)]
+            con.files[f"{d}/frames.tsv"] = ("\n".join(rows) + "\n").encode()
+            con.files[f"{d}/icall-report.txt"] = b"Frames completed: 20\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        ab_args = argparse.Namespace(
+            vpk=str(self.vpk), frames=20, seconds=60,
+            env=[], env_a=[], env_b=["RADICAL_SYSTEM_LANGUAGE=French"],
+            label_a="A", label_b="B", input=None,
+            system_language="English", no_system_language=False,
+            clear_saves=False, real_saves=False, save_backup_dir=None, keep_cache=True,
+            no_install=False, deploy="auto", window="10-19",
+            window_marker=run.DEFAULT_WINDOW_MARKER, stall_ms=50.0,
+            expect_build_id=None, expect_data_sha=None, expect_shader_sha=None, allow_data_diff=False,
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_ab), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c_ab, meta, ab_args, ["A", "B"], self.out / "ab-lang")
+        self.assertTrue(all(r["rc"] == 0 for r in res["runs"]))
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=English\n", ab_seen[0])
+        self.assertIn("env RADICAL_SYSTEM_LANGUAGE=French\n", ab_seen[1])
+        self.assertEqual(ab_seen[1].count("RADICAL_SYSTEM_LANGUAGE="), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

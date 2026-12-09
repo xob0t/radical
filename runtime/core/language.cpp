@@ -2,10 +2,37 @@
 #include "core/language.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 namespace radical::language {
+
+namespace {
+
+const char* const kNames[] = {
+    "Afrikaans", "Arabic", "Basque", "Belarusian", "Bulgarian", "Catalan", "Chinese", "Czech",
+    "Danish", "Dutch", "English", "Estonian", "Faroese", "Finnish", "French", "German",
+    "Greek", "Hebrew", "Hungarian", "Icelandic", "Indonesian", "Italian", "Japanese",
+    "Korean", "Latvian", "Lithuanian", "Norwegian", "Polish", "Portuguese", "Romanian",
+    "Russian", "SerboCroatian", "Slovak", "Slovenian", "Spanish", "Swedish", "Thai",
+    "Turkish", "Ukrainian", "Vietnamese", "ChineseSimplified", "ChineseTraditional", "Hindi",
+    "Unknown",
+};
+
+static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(Unknown) + 1,
+              "kNames out of sync with SystemLanguage");
+
+bool iequals_ascii(const char* a, size_t n, const char* b) {
+    if (std::strlen(b) != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
 
 SystemLanguage from_windows_langid(uint16_t langid) {
     const unsigned primary = langid & 0x3ff, sub = langid >> 10;
@@ -130,6 +157,47 @@ SystemLanguage from_posix_locale(const char* locale) {
         if (lang == e.code) return e.lang;
     }
     return Unknown;
+}
+
+const char* name(SystemLanguage lang) {
+    const int32_t idx = int32_t(lang);
+    if (idx < 0 || idx > int32_t(Unknown)) return kNames[Unknown];
+    return kNames[idx];
+}
+
+bool from_name(const char* s, SystemLanguage& out) {
+    if (!s) return false;
+    while (*s && std::isspace(static_cast<unsigned char>(*s))) s++;
+    size_t len = std::strlen(s);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(s[len - 1]))) len--;
+    if (len == 0) return false;
+    for (int32_t i = 0; i <= int32_t(Unknown); i++) {
+        if (iequals_ascii(s, len, kNames[i])) {
+            out = static_cast<SystemLanguage>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+SystemLanguage resolve_override(const char* env_value, SystemLanguage platform_lang, bool* overridden, bool* invalid) {
+    if (overridden) *overridden = false;
+    if (invalid) *invalid = false;
+    if (!env_value) return platform_lang;
+    const char* p = env_value;
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) p++;
+    if (!*p) return platform_lang;
+    SystemLanguage parsed = Unknown;
+    if (from_name(p, parsed)) {
+        if (overridden) *overridden = true;
+        return parsed;
+    }
+    if (invalid) *invalid = true;
+    return platform_lang;
+}
+
+SystemLanguage resolve_system_language(SystemLanguage platform_lang, bool* overridden, bool* invalid) {
+    return resolve_override(std::getenv("RADICAL_SYSTEM_LANGUAGE"), platform_lang, overridden, invalid);
 }
 
 }  // namespace radical::language

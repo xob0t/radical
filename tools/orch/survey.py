@@ -477,6 +477,7 @@ def build_radical_invocation(
     # Always enforce headless hidden window and null audio regardless of config env.
     env_overrides["RADICAL_WINDOW"] = "hidden"
     env_overrides["RADICAL_AUDIO"] = "null"
+    env_overrides.setdefault("RADICAL_SYSTEM_LANGUAGE", "English")
     return argv, env_overrides
 
 
