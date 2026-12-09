@@ -65,6 +65,14 @@ void test_f32_to_f16_and_probe() {
     CHECK(f32_to_f16(100000.0f) == 0x7C00u);
     CHECK(f32_to_f16(-100000.0f) == 0xFC00u);
     CHECK(f32_to_f16(1e-10f) == 0x0000u);
+    // Subnormal boundary around 2^-25 (half the smallest F16 subnormal), both signs.
+    CHECK(f32_to_f16(0x1.0p-25f) == 0x0000u);   // exact tie rounds to even (zero)
+    CHECK(f32_to_f16(-0x1.0p-25f) == 0x8000u);
+    CHECK(f32_to_f16(0x1.8p-25f) == 0x0001u);
+    CHECK(f32_to_f16(-0x1.8p-25f) == 0x8001u);
+    CHECK(f32_to_f16(0x1.fffffep-26f) == 0x0000u);
+    CHECK(f32_to_f16(0x1.0p-24f) == 0x0001u);
+    CHECK(f32_to_f16(0x1.8p-24f) == 0x0002u);   // tie between 1 and 2 rounds to even
 
     int off = probe_direct_f16_uniform(32, 4, [](void* dst, unsigned count, const float* src) {
         auto* out = static_cast<uint16_t*>(static_cast<void*>(static_cast<uint8_t*>(dst) + 8));

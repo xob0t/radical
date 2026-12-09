@@ -57,7 +57,8 @@ inline uint16_t f32_to_f16(float f) {
     }
     const int32_t unbiased = int32_t(exp) - 127;
     if (unbiased > 15) return uint16_t(sign | 0x7C00u);  // Overflow -> Inf
-    if (unbiased < -24) return uint16_t(sign);           // Underflow -> +/-0
+    // 2^-25 is half the smallest subnormal: values above it round up to 0x0001.
+    if (unbiased < -25) return uint16_t(sign);           // Underflow -> +/-0
     if (unbiased < -14) {
         // Subnormal half-float
         const uint32_t m = mant | 0x00800000u;
