@@ -192,6 +192,13 @@ uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::st
 // True when any active pass of `mat` writes depth (`ZWrite On`), writes stencil (`write_mask != 0` and any
 // non-Keep stencil op), or is a non-normal pass (e.g. GrabPass). Returns true conservatively when unknown.
 bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only = false);
+// True when `mat`'s vertex shader may displace vertices away from their CPU mesh positions
+// (e.g. TextMeshPro with non-zero _VertexOffsetX/Y, vertex-texture sampling, time-driven VS, or
+// non-canonical custom VS). Sets `*out_watch_vertex_offset = true` when _VertexOffsetX/Y was inspected.
+bool material_may_displace_ui_vertices(const Material* mat, const std::vector<std::string>* extra_keywords = nullptr,
+                                       bool* out_watch_vertex_offset = nullptr);
+// Reads resolved float values of _VertexOffsetX and _VertexOffsetY from `mat` (falling back to shader defaults).
+void material_vertex_offset(const Material* mat, float& out_x, float& out_y);
 // True when `m` is axis-aligned (diagonal 3x3, bottom row 0 0 0 1, finite entries), so
 // CPU vertex transform matches GPU mul(unity_ObjectToWorld, float4(p, 1)) bit-for-bit.
 bool is_cpu_exact_matrix(const Matrix4& m);

@@ -3756,6 +3756,66 @@ bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only
     return false;
 }
 
+void material_vertex_offset(const Material* mat, float& out_x, float& out_y) {
+    out_x = 0.0f;
+    out_y = 0.0f;
+    if (!mat || mat->is_destroyed()) return;
+    static const int32_t kPropX = property_id("_VertexOffsetX");
+    static const int32_t kPropY = property_id("_VertexOffsetY");
+    const ShaderData* sd = (mat->shader && !mat->shader->is_destroyed()) ? mat->shader->data.get() : nullptr;
+    auto read_float = [&](int32_t prop) -> float {
+        if (const PropValue* pv = mat->props.find(prop)) return pv->as_float();
+        if (sd) {
+            if (const ShaderProperty* sp = sd->property(prop)) return sp->def[0];
+        }
+        return 0.0f;
+    };
+    out_x = read_float(kPropX);
+    out_y = read_float(kPropY);
+}
+
+bool material_may_displace_ui_vertices(const Material* mat, const std::vector<std::string>* extra_keywords,
+                                       bool* out_watch_vertex_offset) {
+    if (out_watch_vertex_offset) *out_watch_vertex_offset = false;
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return true;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return true;
+    const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, extra_keywords, false, false);
+    if (!pc || !pc->valid_single_pass || !pc->vs) return true;
+    if (!pc->vs->textures.empty()) return true;
+
+    static const int32_t kPropVOffX = property_id("_VertexOffsetX");
+    static const int32_t kPropVOffY = property_id("_VertexOffsetY");
+    static const int32_t kPropTime = property_id("_Time");
+    static const int32_t kPropSinTime = property_id("_SinTime");
+    static const int32_t kPropCosTime = property_id("_CosTime");
+
+    bool vs_reads_voff = false;
+    for (const CBLayout& cb : pc->vs->cbs) {
+        for (const CBParam& cp : cb.params) {
+            if (cp.prop == kPropTime || cp.prop == kPropSinTime || cp.prop == kPropCosTime) return true;
+            if (cp.prop == kPropVOffX || cp.prop == kPropVOffY) vs_reads_voff = true;
+        }
+    }
+
+    const std::string& sname = !sd.name.empty() ? sd.name : mat->shader->name;
+    const bool is_tmp = (sname.rfind("TextMeshPro/", 0) == 0);
+    if (is_tmp || vs_reads_voff) {
+        if (out_watch_vertex_offset) *out_watch_vertex_offset = true;
+        float vx = 0.0f, vy = 0.0f;
+        material_vertex_offset(mat, vx, vy);
+        if (vx != 0.0f || vy != 0.0f) return true;
+        return !is_tmp;
+    }
+
+    if (pc->vs->canonical_object_transform) return false;
+    if (sname == "UI/Default" || sname == "UI/DefaultETC1" || sname == "UI/Default Font" || sname == "Sprites/Default") {
+        return false;
+    }
+    return true;
+}
+
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset) {
     if (!data || !bytes) return false;

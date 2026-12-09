@@ -54,8 +54,10 @@ public:
     struct DrivenAncestor {
         const Transform* t = nullptr;
         uint32_t trs_bits[10]{};
+        uint32_t rt_bits[10]{};
+        bool is_rt = false;
     };
-    static constexpr int kMaxDrivenAncestors = 4;
+    static constexpr int kMaxDrivenAncestors = 8;
     float last_driven_w = -1.0f;
     float last_driven_h = -1.0f;
     const RectTransform* driven_rt = nullptr;
@@ -68,6 +70,7 @@ public:
     float driven_plane_distance = 0.0f;
     float driven_cam_lens = 0.0f;
     uint32_t driven_rt_trs[10]{};
+    uint32_t driven_rt_bits[10]{};
     DrivenAncestor driven_parent_chain[kMaxDrivenAncestors]{};
     DrivenAncestor driven_cam_chain[kMaxDrivenAncestors]{};
     int8_t driven_parent_depth = -1;  // -1: deeper than kMaxDrivenAncestors
@@ -175,6 +178,7 @@ public:
             uint32_t vb_bytes = 0;
             uint32_t vb_stride = 0;
             uint32_t vb_vertex_count = 0;
+            uint16_t vb_channel_mask = 0;
             bool has_state = false;
             bool promote_tried = false;
 
