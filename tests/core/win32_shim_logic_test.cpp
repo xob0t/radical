@@ -732,9 +732,10 @@ void test_clean_replace_dir_tracker() {
     expect(!tracker.is_clean("ux0:data/save1"), "fresh dir not marked clean");
     tracker.mark_clean("ux0:data/save1/");
     expect(tracker.is_clean("ux0:data/save1"), "trailing slash normalized");
-    expect(tracker.is_clean("UX0:DATA/SAVE1"), "case-insensitive dir key");
-    tracker.invalidate("ux0:data/save1");
-    expect(!tracker.is_clean("ux0:data/save1"), "invalidated dir no longer clean");
+    expect(tracker.is_clean("ux0:/data/save1"), "device slash canonicalised in clean tracker");
+    expect(tracker.is_clean("UX0:/DATA\\SAVE1//"), "case and slash variants match in clean tracker");
+    tracker.invalidate("ux0:/data/save1");
+    expect(!tracker.is_clean("ux0:data/save1"), "invalidating ux0:/ form evicts ux0: form");
 
     tracker.mark_clean("ux0:");
     expect(tracker.is_clean("ux0:/"), "device root normalized");
@@ -774,133 +775,22 @@ void test_clean_replace_dir_tracker() {
     }
 }
 
-void test_write_buffer() {
-    struct FakeSink {
-        std::string data;
-        size_t pos = 0;
-        int write_calls = 0;
-        int pwrite_calls = 0;
-        size_t max_chunk = 0;  // 0 = unlimited; >0 simulates short writes
-        int fail_after_calls = -1;
-        int fail_rc = int(0x8001001Cu);  // ENOSPC
-
-        int write(const void* p, size_t len) {
-            ++write_calls;
-            if (fail_after_calls >= 0 && (write_calls + pwrite_calls) > fail_after_calls) return fail_rc;
-            size_t n = (max_chunk > 0 && len > max_chunk) ? max_chunk : len;
-            if (pos + n > data.size()) data.resize(pos + n, '\0');
-            std::memcpy(data.data() + pos, p, n);
-            pos += n;
-            return static_cast<int>(n);
-        }
-        int pwrite(const void* p, size_t len, int64_t off) {
-            ++pwrite_calls;
-            if (fail_after_calls >= 0 && (write_calls + pwrite_calls) > fail_after_calls) return fail_rc;
-            size_t n = (max_chunk > 0 && len > max_chunk) ? max_chunk : len;
-            size_t uoff = static_cast<size_t>(off);
-            if (uoff + n > data.size()) data.resize(uoff + n, '\0');
-            std::memcpy(data.data() + uoff, p, n);
-            return static_cast<int>(n);
-        }
-    };
-
-    // 1. Many small sequential writes coalesce into 1 underlying write on flush.
-    {
-        FakeSink sink;
-        ws::WriteBuffer wb(true, 4096);
-        std::string expected;
-        for (int i = 0; i < 64; ++i) {
-            std::string chunk = "line-" + std::to_string(i) + "\n";
-            size_t out = 0;
-            expect_eq(wb.write(sink, chunk.data(), chunk.size(), false, 0, &out), 0, "small write ok");
-            expect_eq(out, chunk.size(), "small write reports full byte count");
-            expected += chunk;
-        }
-        expect(wb.dirty(), "buffer dirty before flush");
-        expect_eq(sink.write_calls, 0, "zero syscalls while fitting in buffer");
-        expect_eq(wb.flush(sink), 0, "flush ok");
-        expect(!wb.dirty(), "clean after flush");
-        expect_eq(sink.write_calls, 1, "64 small writes coalesced into 1 syscall");
-        expect(sink.data == expected, "byte-identical flushed payload");
-    }
-
-    // 2. Buffer overflow flushes automatically and handles large writes directly.
-    {
-        FakeSink sink;
-        ws::WriteBuffer wb(true, 64);
-        std::string a(40, 'a'), b(40, 'b'), big(128, 'c');
-        size_t out = 0;
-        expect_eq(wb.write(sink, a.data(), a.size(), false, 0, &out), 0, "write a");
-        expect_eq(sink.write_calls, 0, "a buffered");
-        expect_eq(wb.write(sink, b.data(), b.size(), false, 0, &out), 0, "write b triggers flush of a");
-        expect_eq(sink.write_calls, 1, "a flushed before buffering b");
-        expect_eq(wb.write(sink, big.data(), big.size(), false, 0, &out), 0, "big write flushes b and writes directly");
-        expect_eq(sink.write_calls, 3, "b flushed + big written directly");
-        expect(!wb.dirty(), "clean after direct big write");
-        expect(sink.data == a + b + big, "byte-identical combined payload");
-    }
-
-    // 3. Contiguous overlapped pwrites coalesce; non-contiguous offset flushes first.
-    {
-        FakeSink sink;
-        ws::WriteBuffer wb(true, 1024);
-        size_t out = 0;
-        expect_eq(wb.write(sink, "hello ", 6, true, 10, &out), 0, "pwrite 1");
-        expect_eq(wb.write(sink, "world", 5, true, 16, &out), 0, "contiguous pwrite 2");
-        expect_eq(sink.pwrite_calls, 0, "contiguous pwrites buffered together");
-        expect_eq(wb.write(sink, "XYZ", 3, true, 2, &out), 0, "discontiguous pwrite flushes previous");
-        expect_eq(sink.pwrite_calls, 1, "previous range flushed in 1 pwrite");
-        expect_eq(wb.flush(sink), 0, "final flush");
-        expect_eq(sink.pwrite_calls, 2, "second range flushed in 1 pwrite");
-        expect(sink.data.substr(2, 3) == "XYZ" && sink.data.substr(10, 11) == "hello world",
-               "positioned writes landed at exact offsets");
-    }
-
-    // 4. Write-through (disabled buffering) writes immediately with zero buffering.
-    {
-        FakeSink sink;
-        ws::WriteBuffer wb(false, 4096);
-        size_t out = 0;
-        expect_eq(wb.write(sink, "abc", 3, false, 0, &out), 0, "unbuffered write 1");
-        expect_eq(wb.write(sink, "def", 3, false, 0, &out), 0, "unbuffered write 2");
-        expect(!wb.dirty(), "unbuffered never dirty");
-        expect_eq(sink.write_calls, 2, "unbuffered issues 1 syscall per write");
-        expect(sink.data == "abcdef", "unbuffered payload exact");
-    }
-
-    // 5. Short-write retry loop and error propagation.
-    {
-        FakeSink sink;
-        sink.max_chunk = 5;
-        ws::WriteBuffer wb(true, 1024);
-        std::string payload = "0123456789abcdef";
-        size_t out = 0;
-        expect_eq(wb.write(sink, payload.data(), payload.size(), false, 0, &out), 0, "buffer short-write payload");
-        expect_eq(wb.flush(sink), 0, "flush retries short writes to completion");
-        expect_eq(sink.write_calls, 4, "16 bytes in 5-byte chunks = 4 writes");
-        expect(sink.data == payload, "short-write payload intact");
-    }
-    {
-        FakeSink sink;
-        sink.fail_after_calls = 0;
-        ws::WriteBuffer wb(true, 1024);
-        size_t out = 0;
-        expect_eq(wb.write(sink, "abc", 3, false, 0, &out), 0, "buffered before error");
-        int rc = wb.flush(sink);
-        expect(rc < 0 && ws::sce_err_to_win32(rc) == ws::kErrDiskFull, "flush propagates ENOSPC");
-    }
-}
-
 void test_stat_cache_and_fast_paths() {
-    // 1. Key normalization.
-    expect(ws::normalize_path_key("UX0:data\\Save1//Slot.sav/") == "ux0:data/save1/slot.sav",
-           "normalize_path_key lowercases, converts slashes, collapses repeats");
+    // 1. Key normalization & device-path canonicalisation (ux0:data/x == ux0:/data/x).
+    expect(ws::normalize_path_key("UX0:data\\Save1//Slot.sav/") == "ux0:/data/save1/slot.sav",
+           "normalize_path_key lowercases, converts slashes, collapses repeats, canonicalises device prefix");
+    expect(ws::normalize_path_key("ux0:data/x") == ws::normalize_path_key("ux0:/data/x"),
+           "ux0:data/x and ux0:/data/x map to the same key");
+    expect(ws::normalize_dir_key("ux0:data/x") == ws::normalize_dir_key("ux0:/data/x"),
+           "normalize_dir_key canonicalises ux0:data/x and ux0:/data/x identically");
     expect(ws::normalize_path_key("ux0:") == "ux0:/", "normalize_path_key preserves device root");
     expect(ws::normalize_path_key("ux0:/") == "ux0:/", "normalize_path_key keeps ux0:/");
+    expect(ws::normalize_path_key("ux0:///") == "ux0:/", "normalize_path_key collapses device root slashes");
 
-    // 2. Generation-checked inserts, commits, tree invalidation, and bounded size.
+    // 2. Generation-checked inserts, commits, device-alias invalidation, rejected-commit
+    //    eviction, subtree invalidation, and bounded size.
     {
-        ws::StatCache cache(4);
+        ws::StatCache cache(8);
         const uint64_t g0 = cache.generation();
         ws::CachedStat st;
         st.kind = ws::CachedPathKind::File;
@@ -909,17 +799,17 @@ void test_stat_cache_and_fast_paths() {
         st.has_attrs = true;
         expect(cache.put_stat_if_unchanged(g0, "ux0:data/save1/slot.sav", st), "put_stat succeeds at current gen");
         ws::CachedStat out;
-        expect(cache.get("UX0:DATA/SAVE1/SLOT.SAV", out) && out.kind == ws::CachedPathKind::File &&
+        expect(cache.get("UX0:/DATA/SAVE1/SLOT.SAV", out) && out.kind == ws::CachedPathKind::File &&
                    out.size == 1234 && out.has_attrs,
-               "stat cache lookup is case-insensitive and returns full attrs");
+               "stat cache lookup matches across ux0: vs ux0:/ and case");
 
-        // Concurrent mutation invalidates path and bumps generation so an in-flight probe cannot poison it.
+        // Invalidating with ux0:/ form evicts entry cached under ux0: form.
         const uint64_t g_stale_probe = cache.generation();
-        const uint64_t g_mut = cache.invalidate("ux0:data/save1/slot.sav");
-        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate evicts path");
+        const uint64_t g_mut = cache.invalidate("ux0:/data/save1/slot.sav");
+        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate(ux0:/) evicts ux0: entry");
         expect(cache.commit_kind(g_mut, "ux0:data/save1/slot.sav", ws::CachedPathKind::File),
                "commit_kind succeeds at post-invalidate gen");
-        expect(cache.get("ux0:data/save1/slot.sav", out) && out.kind == ws::CachedPathKind::File && !out.has_attrs,
+        expect(cache.get("ux0:/data/save1/slot.sav", out) && out.kind == ws::CachedPathKind::File && !out.has_attrs,
                "commit_kind(File) sets has_attrs=false so GetFileAttributesExW still refreshes timestamps");
 
         ws::CachedStat stale_miss;
@@ -929,42 +819,66 @@ void test_stat_cache_and_fast_paths() {
                "stale pre-mutation probe rejected");
         expect(!cache.put_stat_if_unchanged(g_mut, "ux0:data/save1/slot.sav", stale_miss),
                "mid-mutation probe rejected after commit_kind advances generation");
-        expect(cache.is_known_file("ux0:data/save1/slot.sav"), "committed file entry remains intact");
+        expect(cache.is_known_file("ux0:/data/save1/slot.sav"), "committed file entry remains intact");
 
-        // Tree invalidation removes dir + descendants while preserving siblings.
+        // Rejected generation-token commit MUST evict any cached entry for the path (never leave stale).
+        const uint64_t g_writer_a = cache.invalidate("ux0:data/save1/slot.sav");
+        const uint64_t g_writer_b = cache.invalidate("ux0:data/other.sav");
+        expect(cache.put_stat_if_unchanged(g_writer_b, "ux0:/data/save1/slot.sav", stale_miss),
+               "interleaved probe populates entry at writer_b generation");
+        expect(cache.get("ux0:data/save1/slot.sav", out), "interleaved entry present before rejected commit");
+        expect(!cache.commit_kind(g_writer_a, "ux0:data/save1/slot.sav", ws::CachedPathKind::File),
+               "commit_kind rejects mismatched generation token");
+        expect(!cache.get("ux0:/data/save1/slot.sav", out),
+               "rejected commit_kind evicts entry so stale data never remains");
+        expect(!cache.put_stat_if_unchanged(g_writer_b, "ux0:data/save1/slot.sav", stale_miss),
+               "rejected commit_kind also advances generation");
+
+        // Tree invalidation matches across ux0: vs ux0:/ and preserves siblings.
         const uint64_t g1 = cache.generation();
         ws::CachedStat dir_st;
         dir_st.kind = ws::CachedPathKind::Dir;
         dir_st.has_attrs = true;
-        cache.put_stat_if_unchanged(g1, "ux0:data/save1", dir_st);
+        cache.put_stat_if_unchanged(g1, "ux0:/data/save1", dir_st);
+        cache.put_stat_if_unchanged(g1, "ux0:/data/save1/slot.sav", st);
+        cache.put_stat_if_unchanged(g1, "ux0:data/save1/sub/deep.sav", st);
         cache.put_stat_if_unchanged(g1, "ux0:data/save2/slot.sav", st);
         cache.invalidate_tree("ux0:data/save1");
-        expect(!cache.get("ux0:data/save1", out), "invalidate_tree removes dir");
-        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate_tree removes descendant");
-        expect(cache.is_known_file("ux0:data/save2/slot.sav"), "invalidate_tree keeps sibling dir");
+        expect(!cache.get("ux0:/data/save1", out), "invalidate_tree(ux0:) removes ux0:/ dir");
+        expect(!cache.get("ux0:/data/save1/slot.sav", out), "invalidate_tree(ux0:) removes ux0:/ descendant");
+        expect(!cache.get("ux0:data/save1/sub/deep.sav", out), "invalidate_tree removes nested descendant");
+        expect(cache.is_known_file("ux0:/data/save2/slot.sav"), "invalidate_tree keeps sibling dir");
+
+        // Device-root tree invalidation evicts entries cached under either ux0: or ux0:/.
+        cache.invalidate_tree("ux0:");
+        expect(!cache.get("ux0:data/save2/slot.sav", out), "invalidate_tree(ux0:) evicts device subtree");
 
         // Bounded capacity clears cleanly on overflow.
-        const uint64_t g2 = cache.generation();
-        cache.put_stat_if_unchanged(g2, "ux0:data/a", st);
-        cache.put_stat_if_unchanged(g2, "ux0:data/b", st);
-        cache.put_stat_if_unchanged(g2, "ux0:data/c", st);
-        cache.put_stat_if_unchanged(g2, "ux0:data/d", st);
-        expect(cache.size() <= 4, "stat cache stays within capacity bound");
+        ws::StatCache small_cache(4);
+        const uint64_t g2 = small_cache.generation();
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/a", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/b", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/c", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/d", st);
+        small_cache.put_stat_if_unchanged(g2, "ux0:data/e", st);
+        expect(small_cache.size() <= 4, "stat cache stays within capacity bound");
     }
 
     // 3. replace_file with known_target_file + known_repl_file skips both upfront stats while
-    //    keeping crash-safe parking and exact Win32 error rollback on unexpected ENOENT.
+    //    keeping crash-safe parking, reporting aside_used, and exact Win32 rollback on ENOENT.
     {
         FakeFs fs;
         fs.add_dir("ux0:data");
         fs.add_file("ux0:data/save", "old");
         fs.add_file("ux0:data/repl", "new");
         fs.reset_counts();
-        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", nullptr, true, true), 0u,
+        std::string aside_used;
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", nullptr, true, true, &aside_used), 0u,
                   "known-file replace succeeds");
         expect_eq(fs.stat_calls, 0, "known-file replace issues 0 stat calls");
         expect_eq(fs.rename_calls, 2, "known-file replace still uses crash-safe 2-rename parking");
         expect_eq(fs.remove_calls, 1, "known-file replace removes parked file");
+        expect(aside_used == "ux0:data/save.radical-replace", "replace_file reports exact parked aside path");
         expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl"), "known-file replace installed new data");
     }
     {
@@ -992,9 +906,12 @@ void test_stat_cache_and_fast_paths() {
         fs.add_file("ux0:data/a", "new");
         fs.add_file("ux0:data/b", "old");
         fs.reset_counts();
-        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting, nullptr, true, true), 0u,
-                  "known-file move overwrite succeeds");
+        std::string aside_used;
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting, nullptr, true, true,
+                                &aside_used),
+                  0u, "known-file move overwrite succeeds");
         expect_eq(fs.stat_calls, 0, "known-file move overwrite issues 0 stat calls");
+        expect(aside_used == "ux0:data/b.radical-replace", "move_file overwrite reports parked aside path");
         expect(fs.data("ux0:data/b") == "new" && !fs.has("ux0:data/a"), "known-file move overwrite result");
 
         fs.reset_counts();
@@ -1016,7 +933,6 @@ int main() {
     test_replace();
     test_recover_replace_leftovers();
     test_clean_replace_dir_tracker();
-    test_write_buffer();
     test_stat_cache_and_fast_paths();
     if (failed) {
         std::fprintf(stderr, "%d check(s) failed\n", failed);

@@ -1,6 +1,6 @@
 // Platform-independent pieces of the PS Vita Win32/NT shim (dn2cpp_win32_vita_shim.cpp):
 // error mapping, wildcard matching, FILETIME conversion, FILE_FULL_DIR_INFORMATION packing,
-// write buffering, clean-directory tracking, and the MoveFileEx / ReplaceFile sequences over an
+// stat caching, clean-directory tracking, and the MoveFileEx / ReplaceFile sequences over an
 // abstract filesystem. Header-only so tests/core/win32_shim_logic_test.cpp runs them on the PC
 // host against a fake filesystem. MIT License.
 #pragma once
@@ -708,8 +708,9 @@ int rename_aside(Fs& fs, const std::string& path, std::string& aside_out) {
 // parked under a sibling name, `src` renamed into place, and restored if that rename fails.
 template <class Fs>
 uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint32_t flags, bool* aside_left = nullptr,
-                   bool known_src_file = false, bool known_dst_file = false) {
+                   bool known_src_file = false, bool known_dst_file = false, std::string* aside_used = nullptr) {
     if (aside_left) *aside_left = false;
+    if (aside_used) aside_used->clear();
     if (src.empty() || dst.empty()) return kErrInvalidParam;
     if (equal_ci(src, dst)) {
         if (!known_src_file) {
@@ -762,6 +763,7 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
     std::string aside;
     int rc = rename_aside(fs, dst, aside);
     if (rc < 0) return sce_err_to_win32(rc);
+    if (aside_used) *aside_used = aside;
     rc = fs.rename(src, dst);
     if (rc < 0) {
         if (fs.rename(aside, dst) < 0 && aside_left) *aside_left = true;
@@ -781,8 +783,10 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
 // upfront stat checks are skipped while keeping identical crash-safe parking and error rollback.
 template <class Fs>
 uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl, const std::string& backup,
-                      bool* aside_left = nullptr, bool known_target_file = false, bool known_repl_file = false) {
+                      bool* aside_left = nullptr, bool known_target_file = false, bool known_repl_file = false,
+                      std::string* aside_used = nullptr) {
     if (aside_left) *aside_left = false;
+    if (aside_used) aside_used->clear();
     if (target.empty() || repl.empty()) return kErrInvalidParam;
     if (!known_repl_file) {
         bool is_dir = false;
@@ -816,6 +820,7 @@ uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl
             if (known_target_file && sce_errno(arc) == kSceEnoent) return lookup_error(fs, target, arc);
             return kErrUnableToRemoveReplaced;
         }
+        if (aside_used) *aside_used = aside;
     }
     int rrc = fs.rename(repl, target);
     if (rrc < 0) {
@@ -830,19 +835,39 @@ uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl
     return kErrSuccess;
 }
 
+// --- Path canonicalisation for caches & clean-directory tracking ----------------------------
+//
+// Canonicalises Vita paths case-insensitively with forward slashes, collapsed repeated slashes,
+// stripped trailing slashes, and an explicit slash after device prefixes so "ux0:data/x" and
+// "ux0:/data/x" map to the exact same key ("ux0:/data/x", and "ux0:" -> "ux0:/").
+
+inline std::string normalize_path_key(const std::string& path) {
+    std::string k;
+    k.reserve(path.size() + 1);
+    for (unsigned char c : path) {
+        char ch = (c == '\\') ? '/' : static_cast<char>(ascii_lower(c));
+        // Collapse repeated slashes (e.g. "ux0:/a//b" -> "ux0:/a/b").
+        if (ch == '/' && !k.empty() && k.back() == '/') continue;
+        k.push_back(ch);
+    }
+    const size_t colon = k.find(':');
+    const size_t first_slash = k.find('/');
+    if (colon != std::string::npos && colon > 0 && (first_slash == std::string::npos || colon < first_slash)) {
+        if (colon + 1 == k.size() || k[colon + 1] != '/') {
+            k.insert(colon + 1, 1, '/');
+        }
+    }
+    while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
+    return k;
+}
+
+inline std::string normalize_dir_key(const std::string& dir) { return normalize_path_key(dir); }
+
 // --- Clean-directory tracker for `.radical-replace*` recovery -------------------------------
 //
 // Avoids repeated directory scans (sceIoDopen + sceIoDread) on ENOENT lookups and DeleteFileW
 // once a directory has been verified free of `.radical-replace*` leftovers (by startup sweep,
-// directory enumeration, CreateDirectoryW, or a prior ENOENT scan). Paths are normalized
-// case-insensitively with trailing slashes stripped (preserving device roots like "ux0:/").
-
-inline std::string normalize_dir_key(const std::string& dir) {
-    std::string k = ascii_lower_str(dir);
-    while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
-    if (!k.empty() && k.back() == ':') k.push_back('/');
-    return k;
-}
+// directory enumeration, CreateDirectoryW, or a prior ENOENT scan).
 
 inline bool has_replace_aside(const std::vector<DirEntry>& entries) {
     std::string dummy;
@@ -880,9 +905,9 @@ private:
 // GetFileAttributesExW, ReplaceFileW, MoveFileExW, DeleteFileW, and CreateDirectoryW.
 //
 // Generation counter makes lock-free syscall probing race-free: every mutation invalidates the
-// path and increments `generation_` BEFORE the syscall, and post-syscall inserts/updates only
-// apply if `generation_` still matches (with post-mutation commits advancing `generation_` so
-// concurrent probes that ran mid-mutation cannot poison the cache with transient ENOENT).
+// path and increments `generation_` BEFORE the syscall, and on completion always invalidates
+// the path (only filling the cache when `generation_` still matches, advancing `generation_`
+// so concurrent probes that ran mid-mutation cannot poison the cache with transient ENOENT).
 
 enum class CachedPathKind : uint8_t {
     Missing = 0,  // matches DN2CPP_PAL_PATH_MISSING
@@ -899,20 +924,6 @@ struct CachedStat {
     int64_t write_time = 0;
     bool has_attrs = false;     // true when size + FILETIMEs are populated (or kind == Missing)
 };
-
-inline std::string normalize_path_key(const std::string& path) {
-    std::string k;
-    k.reserve(path.size());
-    for (unsigned char c : path) {
-        char ch = (c == '\\') ? '/' : static_cast<char>(ascii_lower(c));
-        // Collapse repeated slashes (e.g. "ux0:/a//b" -> "ux0:/a/b").
-        if (ch == '/' && !k.empty() && k.back() == '/') continue;
-        k.push_back(ch);
-    }
-    while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
-    if (!k.empty() && k.back() == ':') k.push_back('/');
-    return k;
-}
 
 class StatCache {
 public:
@@ -949,7 +960,7 @@ public:
         return true;
     }
 
-    // Invalidates `path` before a mutating syscall and returns the new generation token.
+    // Invalidates `path` and returns the new generation token.
     uint64_t invalidate(const std::string& path) {
         ++generation_;
         if (!path.empty()) entries_.erase(normalize_path_key(path));
@@ -973,15 +984,22 @@ public:
         return generation_;
     }
 
-    // Commits a known kind after a successful mutation. Advances `generation_` when applied so
-    // any concurrent probe that ran mid-mutation cannot overwrite the committed state.
+    // Finishes a successful mutation: always invalidates `path` and advances `generation_`,
+    // only populating `kind` when `expected_gen` still matches (never leaving a stale entry
+    // on token mismatch).
     bool commit_kind(uint64_t expected_gen, const std::string& path, CachedPathKind kind) {
-        if (path.empty() || expected_gen != generation_) return false;
+        if (path.empty()) return false;
+        const bool match = (expected_gen == generation_);
         ++generation_;
+        std::string key = normalize_path_key(path);
+        if (!match) {
+            entries_.erase(key);
+            return false;
+        }
         CachedStat st;
         st.kind = kind;
         st.has_attrs = (kind == CachedPathKind::Missing);
-        insert_bounded(normalize_path_key(path), st);
+        insert_bounded(std::move(key), st);
         return true;
     }
 
@@ -1005,132 +1023,6 @@ private:
     size_t max_entries_;
     uint64_t generation_ = 1;
     std::unordered_map<std::string, CachedStat> entries_;
-};
-
-// --- Per-handle write buffer ----------------------------------------------------------------
-//
-// Coalesces small sequential or contiguous-overlapped WriteFile calls into a single underlying
-// write syscall (flushed on buffer-full, discontinuity, ReadFile, stat/truncate, FlushFileBuffers,
-// or CloseHandle — never adding per-write sync). Lazily allocates storage only on first write.
-//
-// Sink provides:
-//   int write(const void* data, size_t len);                  // >= 0 bytes written, < 0 SCE error
-//   int pwrite(const void* data, size_t len, int64_t offset); // >= 0 bytes written, < 0 SCE error
-
-constexpr size_t kDefaultWriteBufCapacity = 256 * 1024;
-
-class WriteBuffer {
-public:
-    explicit WriteBuffer(bool enabled = true, size_t capacity = kDefaultWriteBufCapacity)
-        : enabled_(enabled), capacity_(capacity ? capacity : kDefaultWriteBufCapacity) {}
-
-    bool enabled() const { return enabled_; }
-    bool dirty() const { return !buf_.empty(); }
-    size_t buffered_bytes() const { return buf_.size(); }
-
-    template <class Sink>
-    int flush(Sink& sink) {
-        if (buf_.empty()) return 0;
-        const size_t total = buf_.size();
-        size_t written = 0;
-        int rc = write_all(sink, buf_.data(), total, has_offset_, base_offset_, &written);
-        if (rc < 0) {
-            if (written > 0 && written < total) {
-                buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(written));
-                if (has_offset_) base_offset_ += static_cast<int64_t>(written);
-            } else if (written >= total) {
-                clear_state();
-            }
-            return rc;
-        }
-        clear_state();
-        return 0;
-    }
-
-    template <class Sink>
-    int write(Sink& sink, const void* data, size_t len, bool positioned, int64_t offset, size_t* out_written) {
-        if (out_written) *out_written = 0;
-        if (len == 0) return 0;
-        if (!enabled_) {
-            size_t done = 0;
-            int rc = write_all(sink, static_cast<const uint8_t*>(data), len, positioned, offset, &done);
-            if (rc < 0) return rc;
-            if (out_written) *out_written = done;
-            return 0;
-        }
-
-        const auto* bytes = static_cast<const uint8_t*>(data);
-        const bool mode_mismatch = !buf_.empty() && (has_offset_ != positioned ||
-                                                     (positioned && offset != base_offset_ + static_cast<int64_t>(buf_.size())));
-        if (mode_mismatch) {
-            int rc = flush(sink);
-            if (rc < 0) return rc;
-        }
-
-        if (buf_.empty() && len >= capacity_) {
-            size_t done = 0;
-            int rc = write_all(sink, bytes, len, positioned, offset, &done);
-            if (rc < 0) return rc;
-            if (out_written) *out_written = done;
-            return 0;
-        }
-
-        if (buf_.size() + len > capacity_) {
-            int rc = flush(sink);
-            if (rc < 0) return rc;
-            if (len >= capacity_) {
-                size_t done = 0;
-                int wrc = write_all(sink, bytes, len, positioned, offset, &done);
-                if (wrc < 0) return wrc;
-                if (out_written) *out_written = done;
-                return 0;
-            }
-        }
-
-        if (buf_.empty()) {
-            has_offset_ = positioned;
-            base_offset_ = positioned ? offset : 0;
-        }
-        buf_.insert(buf_.end(), bytes, bytes + len);
-        if (out_written) *out_written = len;
-        return 0;
-    }
-
-    void discard() { clear_state(); }
-
-private:
-    void clear_state() {
-        buf_.clear();
-        has_offset_ = false;
-        base_offset_ = 0;
-    }
-
-    template <class Sink>
-    static int write_all(Sink& sink, const uint8_t* ptr, size_t len, bool positioned, int64_t offset,
-                         size_t* out_written) {
-        size_t pos = 0;
-        while (pos < len) {
-            int rc = positioned ? sink.pwrite(ptr + pos, len - pos, offset + static_cast<int64_t>(pos))
-                                : sink.write(ptr + pos, len - pos);
-            if (rc < 0) {
-                if (out_written) *out_written = pos;
-                return rc;
-            }
-            if (rc == 0) {
-                if (out_written) *out_written = pos;
-                return kSceErrIo;
-            }
-            pos += static_cast<size_t>(rc);
-        }
-        if (out_written) *out_written = pos;
-        return 0;
-    }
-
-    bool enabled_ = true;
-    size_t capacity_ = kDefaultWriteBufCapacity;
-    std::vector<uint8_t> buf_;
-    bool has_offset_ = false;
-    int64_t base_offset_ = 0;
 };
 
 }  // namespace radical::win32shim

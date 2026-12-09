@@ -71,19 +71,14 @@ thread_local uint32_t g_last_error = 0;
 
 struct FdEntry {
     std::mutex mu;
-    int fd = -1;
     bool writable = false;
-    bool counted_dirty = false;
     std::string path;
-    WriteBuffer wbuf;
 
-    explicit FdEntry(int f, bool buffer_writes, bool is_writable = false, std::string p = {})
-        : fd(f), writable(is_writable), path(std::move(p)), wbuf(buffer_writes) {}
+    explicit FdEntry(bool is_writable = false, std::string p = {}) : writable(is_writable), path(std::move(p)) {}
 };
 
 std::mutex g_fd_table_mu;
 std::unordered_map<int, std::shared_ptr<FdEntry>> g_fd_entries;
-std::atomic<int32_t> g_dirty_write_fds{0};
 
 // Leaf lock guarding g_stat_cache: never calls sceIo* or acquires any other lock while held.
 std::mutex g_stat_cache_mu;
@@ -125,11 +120,14 @@ uint64_t stat_cache_invalidate_two(const std::string& a, const std::string& b) {
     return g_stat_cache.invalidate(b);
 }
 
-uint64_t stat_cache_invalidate_three(const std::string& a, const std::string& b, const std::string& c) {
+uint64_t stat_cache_invalidate_many(const std::string& a, const std::string& b, const std::string& c = {},
+                                    const std::string& d = {}) {
     std::lock_guard<std::mutex> lk(g_stat_cache_mu);
     g_stat_cache.invalidate(a);
     g_stat_cache.invalidate(b);
-    return c.empty() ? g_stat_cache.generation() : g_stat_cache.invalidate(c);
+    if (!c.empty()) g_stat_cache.invalidate(c);
+    if (!d.empty()) g_stat_cache.invalidate(d);
+    return g_stat_cache.generation();
 }
 
 uint64_t stat_cache_invalidate_tree(const std::string& dir) {
@@ -143,17 +141,25 @@ void stat_cache_commit_kind(uint64_t expected_gen, const std::string& path, Cach
 }
 
 void stat_cache_commit_move_or_replace(uint64_t expected_gen, const std::string& removed_src,
-                                       const std::string& written_dst, const std::string& backup_dst = {}) {
+                                       const std::string& written_dst, const std::string& backup_dst = {},
+                                       const std::string& aside_used = {}) {
     std::lock_guard<std::mutex> lk(g_stat_cache_mu);
-    if (expected_gen != g_stat_cache.generation()) return;
-    uint64_t gen = expected_gen;
+    const bool match = (expected_gen == g_stat_cache.generation());
+    // Always invalidate all affected paths (source, target, backup, and any parked aside) on
+    // completion, and only repopulate when the generation token still matches.
+    g_stat_cache.invalidate(removed_src);
+    g_stat_cache.invalidate(written_dst);
+    if (!backup_dst.empty()) g_stat_cache.invalidate(backup_dst);
+    if (!aside_used.empty()) g_stat_cache.invalidate(aside_used);
+    if (!match) return;
+    uint64_t gen = g_stat_cache.generation();
     if (g_stat_cache.commit_kind(gen, removed_src, CachedPathKind::Missing)) gen = g_stat_cache.generation();
     if (g_stat_cache.commit_kind(gen, written_dst, CachedPathKind::File)) gen = g_stat_cache.generation();
     if (!backup_dst.empty()) g_stat_cache.commit_kind(gen, backup_dst, CachedPathKind::File);
 }
 
-std::shared_ptr<FdEntry> register_fd_entry(int fd, bool buffer_writes, bool is_writable, std::string path) {
-    auto e = std::make_shared<FdEntry>(fd, buffer_writes, is_writable, std::move(path));
+std::shared_ptr<FdEntry> register_fd_entry(int fd, bool is_writable, std::string path) {
+    auto e = std::make_shared<FdEntry>(is_writable, std::move(path));
     std::lock_guard<std::mutex> lk(g_fd_table_mu);
     g_fd_entries[fd] = e;
     return e;
@@ -162,7 +168,7 @@ std::shared_ptr<FdEntry> register_fd_entry(int fd, bool buffer_writes, bool is_w
 std::shared_ptr<FdEntry> get_fd_entry(int fd) {
     std::lock_guard<std::mutex> lk(g_fd_table_mu);
     auto& e = g_fd_entries[fd];
-    if (!e) e = std::make_shared<FdEntry>(fd, false);
+    if (!e) e = std::make_shared<FdEntry>(false);
     return e;
 }
 
@@ -170,59 +176,6 @@ void erase_fd_entry(int fd) {
     std::lock_guard<std::mutex> lk(g_fd_table_mu);
     g_fd_entries.erase(fd);
 }
-
-void update_dirty_flag_locked(FdEntry& e) {
-    const bool now_dirty = e.wbuf.dirty();
-    if (now_dirty && !e.counted_dirty) {
-        e.counted_dirty = true;
-        g_dirty_write_fds.fetch_add(1, std::memory_order_release);
-    } else if (!now_dirty && e.counted_dirty) {
-        e.counted_dirty = false;
-        g_dirty_write_fds.fetch_sub(1, std::memory_order_release);
-    }
-}
-
-#ifdef __vita__
-struct VitaFdSink {
-    int fd;
-    int write(const void* data, size_t len) {
-        WIN32_PROFILE_SCOPE(prof_swr, "win32io: sceIoWrite");
-        return sceIoWrite(fd, data, static_cast<SceSize>(len));
-    }
-    int pwrite(const void* data, size_t len, int64_t offset) {
-        WIN32_PROFILE_SCOPE(prof_pwr, "win32io: sceIoPwrite");
-        return sceIoPwrite(fd, data, static_cast<SceSize>(len), static_cast<SceOff>(offset));
-    }
-};
-
-int flush_fd_entry_locked(FdEntry& e) {
-    if (!e.wbuf.dirty()) return 0;
-    if (!e.path.empty()) stat_cache_invalidate(e.path);
-    VitaFdSink sink{e.fd};
-    int rc = e.wbuf.flush(sink);
-    update_dirty_flag_locked(e);
-    if (!e.path.empty()) stat_cache_invalidate(e.path);
-    return rc;
-}
-
-void flush_all_dirty_write_fds() {
-    if (g_dirty_write_fds.load(std::memory_order_acquire) == 0) return;
-    std::vector<std::shared_ptr<FdEntry>> snapshot;
-    {
-        std::lock_guard<std::mutex> lk(g_fd_table_mu);
-        snapshot.reserve(g_fd_entries.size());
-        for (const auto& kv : g_fd_entries) {
-            if (kv.second) snapshot.push_back(kv.second);
-        }
-    }
-    for (const auto& e : snapshot) {
-        std::lock_guard<std::mutex> lk(e->mu);
-        if (e->fd >= 0 && e->wbuf.dirty()) (void)flush_fd_entry_locked(*e);
-    }
-}
-#else
-void flush_all_dirty_write_fds() {}
-#endif
 
 // dn2cpp's dn2cpp_pinvoke_capture_last_error reads errno off Windows, and CoreLib compares the
 // captured value with Win32 codes, so errno carries the Win32 code too, as in SetLastError.
@@ -792,11 +745,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     constexpr uint32_t kFileWriteData = 0x0002u;
     constexpr uint32_t kFileAppendData = 0x0004u;
     constexpr uint32_t kFileFlagBackupSemantics = 0x02000000u;
-    constexpr uint32_t kFileFlagNoBuffering = 0x20000000u;
-    constexpr uint32_t kFileFlagWriteThrough = 0x80000000u;
     const uint32_t acc = static_cast<uint32_t>(desired_access);
-
-    flush_all_dirty_write_fds();
 
     // A directory opens only with FILE_FLAG_BACKUP_SEMANTICS (FileSystemEnumerator's root handle);
     // without it sceIoOpen fails on the directory, as CreateFileW does.
@@ -890,9 +839,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
             g_clean_dirs.invalidate(parent_dir(path));
         }
     }
-    const bool buffer_writes =
-        want_w && ((static_cast<uint32_t>(flags_and_attrs) & (kFileFlagWriteThrough | kFileFlagNoBuffering)) == 0);
-    register_fd_entry(fd, buffer_writes, may_create_or_modify, std::move(path));
+    register_fd_entry(fd, may_create_or_modify, std::move(path));
     set_win_err(kErrSuccess);
     return fd_to_handle(fd);
 #else
@@ -922,27 +869,14 @@ int32_t CloseHandle(intptr_t handle) {
     auto entry = get_fd_entry(fd);
     std::lock_guard<std::mutex> lk(entry->mu);
 #ifdef __vita__
-    int flush_rc = flush_fd_entry_locked(*entry);
-    if (entry->wbuf.dirty()) {
-        entry->wbuf.discard();
-        update_dirty_flag_locked(*entry);
-    }
     int rc = radical_io_close ? radical_io_close(fd, 1) : sceIoClose(fd);
     if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
-    entry->fd = -1;
     erase_fd_entry(fd);
-    if (flush_rc < 0) {
-        set_win_err(sce_err_to_win32(flush_rc));
-        return 0;
-    }
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
     }
 #else
-    entry->wbuf.discard();
-    update_dirty_flag_locked(*entry);
-    entry->fd = -1;
     erase_fd_entry(fd);
 #endif
     set_win_err(kErrSuccess);
@@ -960,11 +894,6 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
     std::lock_guard<std::mutex> lk(entry->mu);
-    int flush_rc = flush_fd_entry_locked(*entry);
-    if (flush_rc < 0) {
-        set_win_err(sce_err_to_win32(flush_rc));
-        return 0;
-    }
     int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
@@ -1005,27 +934,27 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
     std::lock_guard<std::mutex> lk(entry->mu);
-    bool positioned = false;
-    int64_t off = 0;
+    if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
+    int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
-        off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
+        int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
         if (off < 0) {
             set_win_err(kErrNegativeSeek);
             return 0;
         }
-        positioned = true;
+        WIN32_PROFILE_SCOPE(prof_pwr, "win32io: sceIoPwrite");
+        rc = sceIoPwrite(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
+    } else {
+        WIN32_PROFILE_SCOPE(prof_swr, "win32io: sceIoWrite");
+        rc = sceIoWrite(fd, buffer, static_cast<SceSize>(num_bytes));
     }
-    VitaFdSink sink{fd};
-    size_t done = 0;
-    int rc = entry->wbuf.write(sink, buffer, static_cast<size_t>(num_bytes), positioned, off, &done);
-    update_dirty_flag_locked(*entry);
     if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
     }
-    if (bytes_written) *static_cast<int32_t*>(bytes_written) = static_cast<int32_t>(done);
+    if (bytes_written) *static_cast<int32_t*>(bytes_written) = rc;
     set_win_err(kErrSuccess);
     return 1;
 #else
@@ -1045,12 +974,7 @@ int32_t FlushFileBuffers(intptr_t handle) {
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
     std::lock_guard<std::mutex> lk(entry->mu);
-    int rc = flush_fd_entry_locked(*entry);
-    if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc));
-        return 0;
-    }
-    rc = sceIoSyncByFd(fd, 0);
+    int rc = sceIoSyncByFd(fd, 0);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
@@ -1071,7 +995,6 @@ int32_t DeleteFileW(void* file_name) {
         return 0;
     }
 #ifdef __vita__
-    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
     VitaFs fs;
     const bool skip_aside_scan = g_clean_dirs.is_clean(parent_dir(path));
@@ -1079,6 +1002,7 @@ int32_t DeleteFileW(void* file_name) {
     const uint64_t gen = stat_cache_invalidate(path);
     uint32_t err = ws::delete_file(fs, path, skip_aside_scan, known_file);
     if (err == kErrSuccess) stat_cache_commit_kind(gen, path, CachedPathKind::Missing);
+    else stat_cache_invalidate(path);
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
 #else
@@ -1123,11 +1047,6 @@ int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* 
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
     std::lock_guard<std::mutex> lk(entry->mu);
-    int flush_rc = flush_fd_entry_locked(*entry);
-    if (flush_rc < 0) {
-        set_win_err(sce_err_to_win32(flush_rc));
-        return 0;
-    }
     SceIoStat io_st{};
     int rc = sceIoGetstatByFd(fd, &io_st);
     if (rc < 0) {
@@ -1167,11 +1086,6 @@ int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* in
         }
         auto entry = get_fd_entry(fd);
         std::lock_guard<std::mutex> lk(entry->mu);
-        int flush_rc = flush_fd_entry_locked(*entry);
-        if (flush_rc < 0) {
-            set_win_err(sce_err_to_win32(flush_rc));
-            return 0;
-        }
         SceIoStat io_st{};
         io_st.st_size = static_cast<SceOff>(new_len);
         if (!entry->path.empty()) stat_cache_invalidate(entry->path);
@@ -1300,7 +1214,6 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
         return 0;
     }
 #ifdef __vita__
-    flush_all_dirty_write_fds();
     auto fill_from_cached = [&](const CachedStat& cs) {
         auto* dst = static_cast<WinFileAttributeData*>(file_info);
         std::memset(dst, 0, sizeof(*dst));
@@ -1385,7 +1298,6 @@ int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
     std::string src = utf16_path_to_vita_utf8(existing_name);
     std::string dst = utf16_path_to_vita_utf8(new_name);
 #ifdef __vita__
-    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
     ReplaceSeqGuard seq_guard;
     VitaFs fs;
@@ -1395,23 +1307,26 @@ int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
     const uint64_t gen = known_src_dir ? (stat_cache_invalidate_tree(src), stat_cache_invalidate_tree(dst))
                                        : stat_cache_invalidate_two(src, dst);
     bool aside_left = false;
-    uint32_t err = ws::move_file(fs, src, dst, flags, &aside_left, known_src_file, known_dst_file);
-    if (aside_left) {
-        g_clean_dirs.invalidate(parent_dir(dst));
-    } else if (err == kErrSuccess) {
+    std::string aside_used;
+    uint32_t err = ws::move_file(fs, src, dst, flags, &aside_left, known_src_file, known_dst_file, &aside_used);
+    if (aside_left) g_clean_dirs.invalidate(parent_dir(dst));
+    if (err == kErrSuccess) {
         std::string dummy_base;
         if (ws::parse_replace_aside(dst, dummy_base)) g_clean_dirs.invalidate(parent_dir(dst));
         if (known_src_file) {
-            stat_cache_commit_move_or_replace(gen, src, dst);
+            stat_cache_commit_move_or_replace(gen, src, dst, {}, aside_used);
         } else {
             // May have renamed a directory: invalidate cached subtrees and clean-dir keys.
             stat_cache_invalidate_tree(src);
             stat_cache_invalidate_tree(dst);
+            if (!aside_used.empty()) stat_cache_invalidate(aside_used);
             bool is_dir = false;
             if (g_clean_dirs.size() > 0 && g_clean_dirs.is_clean(src) && fs.stat(dst, &is_dir) >= 0 && is_dir) {
                 g_clean_dirs.clear();
             }
         }
+    } else {
+        stat_cache_invalidate_many(src, dst, aside_used);
     }
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
@@ -1432,20 +1347,21 @@ int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_n
     std::string repl = utf16_path_to_vita_utf8(replacement_name);
     std::string backup = utf16_path_to_vita_utf8(backup_name);
 #ifdef __vita__
-    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
     ReplaceSeqGuard seq_guard;
     VitaFs fs;
     const bool known_target_file = stat_cache_is_known_file(target);
     const bool known_repl_file = stat_cache_is_known_file(repl);
-    const uint64_t gen = stat_cache_invalidate_three(target, repl, backup);
+    const uint64_t gen = stat_cache_invalidate_many(target, repl, backup);
     bool aside_left = false;
-    uint32_t err = ws::replace_file(fs, target, repl, backup, &aside_left, known_target_file, known_repl_file);
+    std::string aside_used;
+    uint32_t err =
+        ws::replace_file(fs, target, repl, backup, &aside_left, known_target_file, known_repl_file, &aside_used);
     if (aside_left) g_clean_dirs.invalidate(parent_dir(target));
     if (err == kErrSuccess) {
-        stat_cache_commit_move_or_replace(gen, repl, target, backup);
+        stat_cache_commit_move_or_replace(gen, repl, target, backup, aside_used);
     } else {
-        stat_cache_invalidate_three(target, repl, backup);
+        stat_cache_invalidate_many(target, repl, backup, aside_used);
     }
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
@@ -1774,8 +1690,6 @@ size_t radical_win32_recover_replace_tree(const char* root) {
     return 0;
 #endif
 }
-
-void radical_win32_flush_dirty_writes() { flush_all_dirty_write_fds(); }
 
 int radical_vita_stat_cache_get_kind(const char* path) {
     if (!path || !*path) return -1;

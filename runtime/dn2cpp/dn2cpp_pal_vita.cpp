@@ -27,7 +27,6 @@
 
 extern "C" int radical_io_open(const char* path, int flags, int mode, int held) __attribute__((weak));
 extern "C" int radical_io_close(int fd, int held) __attribute__((weak));
-extern "C" void radical_win32_flush_dirty_writes() __attribute__((weak));
 extern "C" int radical_vita_stat_cache_get_kind(const char* path) __attribute__((weak));
 extern "C" uint64_t radical_vita_stat_cache_generation() __attribute__((weak));
 extern "C" void radical_vita_stat_cache_put_stat(uint64_t expected_gen, const char* path, int kind, int64_t size,
@@ -188,10 +187,10 @@ int dn2cpp_pal_unlink(const char* path) {
         return -1;
     }
 #ifdef __vita__
-    if (radical_win32_flush_dirty_writes) radical_win32_flush_dirty_writes();
     uint64_t gen = radical_vita_stat_cache_invalidate ? radical_vita_stat_cache_invalidate(path) : 0;
     int rc = sceIoRemove(path);
     if (rc < 0) {
+        if (radical_vita_stat_cache_invalidate) radical_vita_stat_cache_invalidate(path);
         errno = sce_rc_to_errno(rc);
         return -1;
     }
@@ -215,7 +214,6 @@ int dn2cpp_pal_chdir(const char* path) {
 int dn2cpp_pal_path_kind(const char* path) {
     if (!path || !*path) return DN2CPP_PAL_PATH_MISSING;
 #ifdef __vita__
-    if (radical_win32_flush_dirty_writes) radical_win32_flush_dirty_writes();
     if (radical_vita_stat_cache_get_kind) {
         int cached = radical_vita_stat_cache_get_kind(path);
         if (cached >= 0) return cached;
@@ -258,7 +256,6 @@ int dn2cpp_pal_write_file(const char* path, const void* data, size_t count) {
     PAL_PROFILE_SCOPE(prof_wf, "win32io: pal_write_file");
     if (!path || !*path) return EINVAL;
 #ifdef __vita__
-    if (radical_win32_flush_dirty_writes) radical_win32_flush_dirty_writes();
     uint64_t gen = radical_vita_stat_cache_invalidate ? radical_vita_stat_cache_invalidate(path) : 0;
     const int flags = SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC;
     int fd = -1;
@@ -316,7 +313,6 @@ int dn2cpp_pal_read_file(const char* path, std::string& out) {
     out.clear();
     if (!path || !*path) return EINVAL;
 #ifdef __vita__
-    if (radical_win32_flush_dirty_writes) radical_win32_flush_dirty_writes();
     uint64_t gen = radical_vita_stat_cache_generation ? radical_vita_stat_cache_generation() : 0;
     int fd = radical_io_open ? radical_io_open(path, SCE_O_RDONLY, 0, 1) : sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return sce_rc_to_errno(fd);
