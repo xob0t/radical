@@ -130,8 +130,6 @@ struct Il2CppClass {
     std::atomic<bool> fields_loaded{false};
     std::atomic<bool> methods_loaded{false};
     std::atomic<uint8_t> sz_array_kind{0};
-    std::atomic<bool> cctor_done{false};
-    std::atomic<uint32_t> cctor_depth{0};
     std::vector<FieldInfo> fields;
     std::vector<MethodInfo> methods;
 };
@@ -1611,16 +1609,21 @@ bool is_boxed_as(const void* obj, const Dn2CppTypeInfo* ti) {
 }
 using Dn2CppInvoker = Dn2CppObject* (*)(Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
 
+inline bool class_cctor_is_done(const Il2CppClass* klass) {
+    if (!klass || !klass->desc || !klass->desc->cctor_ensure) return true;
+    // Only trust dn2cpp's own completion flag (released by dn2cpp_cctor_run_once after the body returns normally).
+    // A normal return from cctor_ensure() alone does not prove completion: a recursive re-entry from an in-flight
+    // initializer started outside the bridge also returns normally and may later fail.
+    return klass->desc->cctor_done &&
+           klass->desc->cctor_done->load(std::memory_order_acquire) != 0;
+}
+
 inline void ensure_class_cctor(Il2CppClass* klass) {
     if (!klass || !klass->desc || !klass->desc->cctor_ensure) return;
-    if (klass->cctor_done.load(std::memory_order_acquire)) return;
-    const uint32_t prev = klass->cctor_depth.fetch_add(1, std::memory_order_relaxed);
-    struct DepthGuard {
-        Il2CppClass* k;
-        ~DepthGuard() { k->cctor_depth.fetch_sub(1, std::memory_order_relaxed); }
-    } guard{klass};
+    if (klass->desc->cctor_done &&
+        klass->desc->cctor_done->load(std::memory_order_acquire) != 0)
+        return;
     klass->desc->cctor_ensure();
-    if (prev == 0) klass->cctor_done.store(true, std::memory_order_release);
 }
 
 [[gnu::noinline, gnu::cold]] Il2CppObject* runtime_invoke_slow(const MethodInfo* method, void* obj, void** params,
@@ -1680,10 +1683,7 @@ inline void ensure_class_cctor(Il2CppClass* klass) {
 
 RADICAL_DN2CPP_EXPORT void* radical_method_direct_void0(const MethodInfo* method) {
     if (!method || !method->desc || !method->desc->invoker || !method->desc->direct_void0) return nullptr;
-    if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure &&
-        !method->klass->cctor_done.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
+    if (!class_cctor_is_done(method->klass)) return nullptr;
     return method->desc->invoker;
 }
 

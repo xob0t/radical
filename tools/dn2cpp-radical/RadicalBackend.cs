@@ -1841,9 +1841,15 @@ internal sealed class RadicalBackend : IEmitBackend
                 }
 
                 string cctorExpr = "nullptr";
+                string cctorDoneExpr = "nullptr";
                 var cctorMethod = cls.Methods.FirstOrDefault(x => x.Name == ".cctor");
                 if (cctorMethod is not null && emitter.InitializerGuard(cctorMethod) is { } guard)
+                {
                     cctorExpr = $"&{guard}";
+                    // InvalidStaticCctor emits an always-throwing __ensure() with no __done flag.
+                    if (guard.EndsWith("__ensure", StringComparison.Ordinal) && cls.InvalidStaticCctor is null)
+                        cctorDoneExpr = $"&{guard[..^"__ensure".Length]}__done";
+                }
 
                 string instSizeExpr = "static_cast<int32_t>(sizeof(Dn2CppObject))";
                 string valSizeExpr = "0";
@@ -1898,7 +1904,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 string cvar = $"_rad_cls_{cid}";
                 cu.AppendLine($"{shared} RadicalClassDesc {cvar} = {{");
                 cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(il2cppName)}, {clrFullExpr},");
-                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, &{byvalVar}, {enumBaseExpr}, {fieldsVar}, {methodsVar}, {cctorExpr},");
+                cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, &{byvalVar}, {enumBaseExpr}, {fieldsVar}, {methodsVar}, {cctorExpr}, {cctorDoneExpr},");
                 cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {ilFlags}u, {fieldRows.Count}u, {methodRows.Count}u, static_cast<uint16_t>({valAlignExpr}), {asmIdx16}u,");
                 cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}");
                 cu.AppendLine("};");

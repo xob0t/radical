@@ -628,9 +628,12 @@ int main() {
             s_direct_last_self = self;
             if (s_direct_throw) throw Dn2CppException{reinterpret_cast<Dn2CppObject*>(&s_thrown_ex)};
         };
+        static std::atomic<int8_t> s_cctor_done{0};
         auto cctor_fn = []() {
+            if (s_cctor_done.load(std::memory_order_acquire)) return;
             s_cctor_calls++;
             if (s_cctor_throw) throw Dn2CppException{reinterpret_cast<Dn2CppObject*>(&s_thrown_ex)};
+            s_cctor_done.store(1, std::memory_order_release);
         };
         void (*direct_ptr)(Dn2CppObject*) = direct_body;
         void (*cctor_ptr)() = cctor_fn;
@@ -648,6 +651,7 @@ int main() {
         cdesc_no_cctor.ti = &ref_ti;
         cdesc_no_cctor.name = "DirectTicker";
         cdesc_no_cctor.cctor_ensure = nullptr;
+        cdesc_no_cctor.cctor_done = nullptr;
         Il2CppClass k_no_cctor{};
         k_no_cctor.desc = &cdesc_no_cctor;
         k_no_cctor.ti = &ref_ti;
@@ -682,11 +686,13 @@ int main() {
         expect(rt_ex == nullptr && rt_res == nullptr && s_direct_calls == 3,
                "il2cpp_runtime_invoke dispatches direct_void0 methods directly");
 
-        // 9b. Pending .cctor: stays null until cctor succeeds; throwing cctor does not mark cctor_done.
+        // 9b. Pending .cctor with generated completion flag: stays null until dn2cpp releases cctor_done.
+        s_cctor_done.store(0, std::memory_order_relaxed);
         RadicalClassDesc cdesc_cctor{};
         cdesc_cctor.ti = &ref_ti;
         cdesc_cctor.name = "CctorTicker";
         cdesc_cctor.cctor_ensure = cctor_ptr;
+        cdesc_cctor.cctor_done = &s_cctor_done;
         Il2CppClass k_cctor{};
         k_cctor.desc = &cdesc_cctor;
         k_cctor.ti = &ref_ti;
@@ -701,19 +707,95 @@ int main() {
         il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
         expect(rt_ex == reinterpret_cast<Il2CppException*>(&s_thrown_ex) && s_cctor_calls == 1 &&
                    radical_method_direct_void0(&mi_cctor) == nullptr,
-               "throwing .cctor leaves cctor_done false and keeps radical_method_direct_void0 null");
+               "throwing .cctor leaves cctor_done zero and keeps radical_method_direct_void0 null");
 
         s_cctor_throw = false;
         rt_ex = nullptr;
         il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
         expect(rt_ex == nullptr && s_cctor_calls == 2 && s_direct_calls == 4 &&
                    radical_method_direct_void0(&mi_cctor) == reinterpret_cast<void*>(direct_ptr),
-               "successful .cctor marks cctor_done and unlocks radical_method_direct_void0");
+               "released cctor_done unlocks radical_method_direct_void0");
 
-        // Subsequent il2cpp_runtime_invoke skips cctor_ensure() once cctor_done is set.
+        // Subsequent il2cpp_runtime_invoke skips cctor_ensure() once the real cctor_done flag is released.
         il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
         expect(rt_ex == nullptr && s_cctor_calls == 2 && s_direct_calls == 5,
-               "cached cctor_done avoids repeating cctor_ensure on subsequent invokes");
+               "released cctor_done avoids repeating cctor_ensure on subsequent invokes");
+
+        // 9c. External .cctor (started outside the bridge) re-enters the bridge while still running,
+        // then throws: recursive guard returns normally without latching done, so bridge must NOT
+        // mark completion and later invokes must keep hitting the guard and re-throwing the failure.
+        static std::atomic<int8_t> s_ext_done{0};
+        static bool s_ext_in_flight = false;
+        static bool s_ext_failed = false;
+        static int s_ext_guard_calls = 0;
+        static Dn2CppObject s_ext_type_init_ex{&dn2cpp_object_type};
+        auto ext_ensure = []() {
+            s_ext_guard_calls++;
+            if (s_ext_done.load(std::memory_order_acquire)) return;
+            if (s_ext_failed) throw Dn2CppException{&s_ext_type_init_ex};
+            if (s_ext_in_flight) return;  // recursive entry on initializing thread sees partial state
+        };
+        RadicalClassDesc cdesc_ext{};
+        cdesc_ext.ti = &ref_ti;
+        cdesc_ext.name = "ReentrantFailTicker";
+        cdesc_ext.cctor_ensure = ext_ensure;
+        cdesc_ext.cctor_done = &s_ext_done;
+        Il2CppClass k_ext{};
+        k_ext.desc = &cdesc_ext;
+        k_ext.ti = &ref_ti;
+        MethodInfo mi_ext{&mdesc_direct, &k_ext};
+
+        // Simulate generated managed call site starting .cctor outside the bridge.
+        s_ext_done.store(0, std::memory_order_relaxed);
+        s_ext_in_flight = true;
+        s_ext_failed = false;
+        s_ext_guard_calls = 0;
+        int calls_before_reentry = s_direct_calls;
+
+        // Inside the in-flight .cctor, managed code re-enters the bridge (e.g. AddComponent<T>() / Awake).
+        il2cpp_runtime_class_init(&k_ext);
+        rt_ex = nullptr;
+        il2cpp_runtime_invoke(&mi_ext, &inst, nullptr, &rt_ex);
+        expect(rt_ex == nullptr && s_direct_calls == calls_before_reentry + 1 && s_ext_guard_calls == 2,
+               "re-entering bridge during in-flight external .cctor returns normally from recursive guard");
+        expect(radical_method_direct_void0(&mi_ext) == nullptr,
+               "re-entering bridge during in-flight external .cctor does not unlock direct_void0");
+
+        // Now the outer .cctor throws and records failure without releasing s_ext_done.
+        s_ext_in_flight = false;
+        s_ext_failed = true;
+
+        expect(radical_method_direct_void0(&mi_ext) == nullptr,
+               "failed external .cctor keeps radical_method_direct_void0 null");
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            rt_ex = nullptr;
+            il2cpp_runtime_invoke(&mi_ext, &inst, nullptr, &rt_ex);
+            expect(rt_ex == reinterpret_cast<Il2CppException*>(&s_ext_type_init_ex) &&
+                       s_direct_calls == calls_before_reentry + 1 &&
+                       s_ext_guard_calls == 3 + attempt,
+                   "later invokes after failed external .cctor keep calling guard and re-throwing failure");
+        }
+
+        // 9d. Guard without a completion flag (cctor_done == nullptr, e.g. InvalidStaticCctor):
+        // never caches completion and never unlocks direct_void0.
+        static int s_noflag_calls = 0;
+        auto noflag_ensure = []() { s_noflag_calls++; };
+        RadicalClassDesc cdesc_noflag{};
+        cdesc_noflag.ti = &ref_ti;
+        cdesc_noflag.name = "NoFlagCctorTicker";
+        cdesc_noflag.cctor_ensure = noflag_ensure;
+        cdesc_noflag.cctor_done = nullptr;
+        Il2CppClass k_noflag{};
+        k_noflag.desc = &cdesc_noflag;
+        k_noflag.ti = &ref_ti;
+        MethodInfo mi_noflag{&mdesc_direct, &k_noflag};
+
+        s_noflag_calls = 0;
+        rt_ex = nullptr;
+        il2cpp_runtime_invoke(&mi_noflag, &inst, nullptr, &rt_ex);
+        il2cpp_runtime_invoke(&mi_noflag, &inst, nullptr, &rt_ex);
+        expect(rt_ex == nullptr && s_noflag_calls == 2 && radical_method_direct_void0(&mi_noflag) == nullptr,
+               "cctor_ensure without cctor_done flag is never cached and never unlocks direct_void0");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
