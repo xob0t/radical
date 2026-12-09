@@ -45,11 +45,14 @@
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //     env NAME=VALUE          default environment variables from the pack's vita.env (applied in order via
 //                             setenv(..., 1), so later lines in radical-game.txt and any env line in run.txt win)
-//   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
-//                             it): the same keys, plus
-//     clear_saves 1           empty the game's save folder (ux0:data/radical/<product>, as resolved below) before the
-//                             game starts; only that folder, never another game's (tools/vita-console/run.py
-//                             --clear-saves). It logs "saves cleared: <folder> ..." or fails the run.
+//   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh and
+//                             tools/vita-console/run.py write it): the same keys, plus
+//     save_root <dir>         redirect saves (persistentDataPath, PlayerPrefs, temporaryCachePath) to a sandbox root
+//                             inside ux0:data/radical-test (or <out>/sandbox) so test runs never touch real saves
+//                             under ux0:data/radical/. RADICAL_SAVE_ROOT in run.txt wins over save_root.
+//     clear_saves 1           empty the game's resolved save folder (<save_root>/<product>, or ux0:data/radical/<product>
+//                             when unsandboxed) before the game starts; only that folder, never another game's. It logs
+//                             "saves cleared: <folder> ..." or fails the run.
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
@@ -61,7 +64,8 @@
 // Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
 // draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
 // screenshots RADICAL_RENDER_SHOT asks for. Saves (persistentDataPath, PlayerPrefs) go to ux0:data/radical/<product>,
-// as docs/plan.md says; a run with RADICAL_TEST_CALLS saves to <out>/sandbox/<product>, the harness's sandbox.
+// as docs/plan.md says; a run with save_root / RADICAL_SAVE_ROOT saves to <save_root>/<product>, and a run with
+// RADICAL_TEST_CALLS saves to <out>/sandbox/<product>, the harness's sandbox.
 //
 // Managed code runs on its own pthread with a 4 MiB stack: the kernel's main thread stack is small and fixed, and
 // every thread must come from the sceKernelCreateThread wrap (runtime/dn2cpp/gc/vita_platform.inc), the program's
@@ -187,6 +191,7 @@ struct Config {
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
     int frames = 0;
     bool clear_saves = false;
+    std::string save_root;
     std::vector<std::string> env;
 };
 
@@ -203,7 +208,7 @@ std::string trim(const std::string& s) {
 
 // "key value" lines into the config; returns false if the file isn't there. Errors go to the emulator's log, since
 // the log file can't be opened before the config names its folder.
-bool read_config(const char* path, Config& c) {
+bool read_config(const char* path, Config& c, bool is_run_txt = false) {
     std::FILE* f = std::fopen(path, "r");
     if (!f) return false;
     char line[1024];
@@ -230,7 +235,8 @@ bool read_config(const char* path, Config& c) {
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
-        else if (key == "clear_saves") c.clear_saves = value == "1";
+        else if (is_run_txt && key == "clear_saves") c.clear_saves = value == "1";
+        else if (is_run_txt && key == "save_root") c.save_root = value;
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
     }
@@ -1233,6 +1239,46 @@ bool staged_folder(const std::string& p) {
     return true;
 }
 
+bool valid_sandbox_save_root(const std::string& p) {
+    if (p == g_out + "/sandbox") return true;
+    static const std::string kTestRoot = "ux0:data/radical-test";
+    if (p == kTestRoot) return true;
+    if (p.size() <= kTestRoot.size() + 1 || p.compare(0, kTestRoot.size(), kTestRoot) != 0 ||
+        p[kTestRoot.size()] != '/') {
+        return false;
+    }
+    size_t i = kTestRoot.size() + 1;
+    while (i < p.size()) {
+        size_t j = p.find('/', i);
+        if (j == std::string::npos) j = p.size();
+        const std::string part = p.substr(i, j - i);
+        if (part.empty() || part == "." || part == "..") return false;
+        for (char c : part)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') return false;
+        if (j == p.size()) break;
+        i = j + 1;
+        if (i == p.size()) return false;
+    }
+    return true;
+}
+
+bool make_dirs_vita(const std::string& path) {
+    const size_t colon = path.find(':');
+    if (colon == std::string::npos) return platform::make_dir(path);
+    size_t pos = colon + 1;
+    while (pos < path.size()) {
+        size_t slash = path.find('/', pos);
+        if (slash == std::string::npos) slash = path.size();
+        if (slash > pos) {
+            const std::string sub = path.substr(0, slash);
+            if (!platform::make_dir(sub)) return false;
+        }
+        if (slash == path.size()) break;
+        pos = slash + 1;
+    }
+    return dir_exists(path);
+}
+
 // True for an interactive player launch from LiveArea (no run.txt, no frame limit, no test script/call harness).
 bool is_interactive_launch() {
     if (g_has_run_txt || g_config.frames > 0) return false;
@@ -1494,14 +1540,37 @@ int run_game() {
     }
 
     // Unity's rule on the Vita, as docs/plan.md has it: ux0:data/radical/<product>.
-    // A run with the TEST-ONLY call harness (RADICAL_TEST_CALLS, runtime/player/test_calls.h) saves into its own
-    // <out>/sandbox instead, the folder the harness requires, so its calls never touch the player's saves.
+    // Automated runs (tools/vita-console/run.py) redirect saves to a sandbox root via run.txt's save_root or
+    // RADICAL_SAVE_ROOT (inside ux0:data/radical-test or <out>/sandbox) so they never touch or wipe real player saves.
+    // A run with the TEST-ONLY call harness (RADICAL_TEST_CALLS, runtime/player/test_calls.h) requires <out>/sandbox.
     const char* test_calls = kTestControls ? std::getenv("RADICAL_TEST_CALLS") : nullptr;
-    const bool sandboxed = test_calls && *test_calls;
-    const std::string base = sandboxed ? g_out + "/sandbox" : std::string("ux0:data/radical");
+    const bool has_test_calls = test_calls && *test_calls;
+    std::string save_root = g_has_run_txt ? g_config.save_root : std::string();
+    if (g_has_run_txt) {
+        if (const char* e = std::getenv("RADICAL_SAVE_ROOT"); e && *e) save_root = e;
+    }
+    std::string base = "ux0:data/radical";
+    if (has_test_calls) {
+        if (!save_root.empty() && save_root != g_out + "/sandbox") {
+            RERROR("host", "save_root %s conflicts with RADICAL_TEST_CALLS (must be %s/sandbox)", save_root.c_str(),
+                   g_out.c_str());
+            return 1;
+        }
+        base = g_out + "/sandbox";
+    } else if (!save_root.empty()) {
+        if (!valid_sandbox_save_root(save_root)) {
+            RERROR("host", "save_root %s is not inside ux0:data/radical-test or %s/sandbox", save_root.c_str(),
+                   g_out.c_str());
+            return 1;
+        }
+        base = save_root;
+    }
     const std::string product = safe_component(settings.product_name.empty() ? g_config.title_id : settings.product_name);
     const std::string persistent = base + "/" + product;
-    platform::make_dir(base);
+    if (!make_dirs_vita(base)) {
+        RERROR("host", "could not create save root %s", base.c_str());
+        return 1;
+    }
     if (g_config.clear_saves) {
         // run.txt's clear_saves: this game's folder only. safe_component makes product one name, never "." or "..".
         unsigned files = 0, dirs = 0;
@@ -1632,7 +1701,7 @@ int main() {
     platform::make_dir("ux0:data/radical-game");
     g_out = "ux0:data/radical-game/" + safe_component(g_config.title_id);
     platform::make_dir(g_out);
-    g_has_run_txt = read_config((g_out + "/run.txt").c_str(), g_config);
+    g_has_run_txt = read_config((g_out + "/run.txt").c_str(), g_config, true);
     // The engine's variables come from app0:radical-game.txt (pack defaults) followed by run.txt (user/test overrides);
     // there is no shell. Applying in order with overwrite=1 means run.txt (and later lines) always win over pack defaults.
     setenv("RADICAL_RENDER_PROBE_DIR", g_out.c_str(), 1);
