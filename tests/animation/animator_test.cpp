@@ -3369,6 +3369,8 @@ int main() {
         auto* root28 = make_go("entry-root", nullptr);
         auto* child = make_go("ChildX", root28->transform());
         auto* snd = make_go("Sound", root28->transform());
+        auto* snd_obs = new render::SpriteRenderer();  // the activity hook reports objects with a component
+        snd->add_component(snd_obs);
         player::set_active(snd, false);
         auto* a28 = new Animator();
         a28->controller = ctrl28;
@@ -3455,6 +3457,7 @@ int main() {
         g_entry_log = nullptr;
         g_log_target = nullptr;
         retire_object(a28);
+        retire_object(snd_obs);
         retire_object(snd);
         retire_object(child);
         retire_object(root28);
