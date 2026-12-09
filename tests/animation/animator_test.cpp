@@ -3492,7 +3492,7 @@ int main() {
             mroot->add_component(manim);
             manim->ensure_initialized();
 
-            // EntryOnly: mid-clip pulses are skipped (Unity 6 parity).
+            // EntryOnly: mid-clip pulses a long step jumps over are skipped, as Unity samples only the step end.
             anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
             anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
             step(1, 0.18f);
@@ -3500,12 +3500,12 @@ int main() {
             pulse_log.clear();
             step(1, 0.05f);  // 0.18 -> 0.23 jumps over [0.20, 0.2167)
             expect(!on_go->active_self() && !beh->enabled && !ren->enabled,
-                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (matches Unity 6)");
+                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (a long step skips them, as in Unity)");
             step(1, 0.15f);  // 0.23 -> 0.38
             pulse_log.clear();
             step(1, 0.05f);  // 0.38 -> 0.43 jumps over OFF-pulse [0.40, 0.4167)
             expect(off_go->active_self() && pulse_log.empty(),
-                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (matches Unity 6)");
+                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (a long step skips them, as in Unity)");
 
             // Always: mid-clip ON-pulses activate for 1 frame then deactivate; mid-clip OFF-pulse toggles OFF->ON.
             anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
