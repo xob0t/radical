@@ -2559,6 +2559,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         return a->depth < b->depth;
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
+    if (dev) dev->set_depth_stencil_transient(nullptr, true);
     if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
@@ -2596,6 +2597,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             g_current = nullptr;
             touch_gl();
             {
+                if (dev && dev->gpu_profiling()) dev->gpu_set_pass_label("FinalResolve");
                 gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
                 blit(screen_accum, nullptr, nullptr, -1);
             }
@@ -2738,6 +2740,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
+        if (dev && scene && scene->temporary && scene->depth)
+            dev->set_depth_stencil_transient(scene->depth.get(), true);
         // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
         // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
         set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
@@ -2746,6 +2750,9 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         g_gl.world = Matrix4::identity();
         touch_gl();
         if (dev) {
+            if (dev->gpu_profiling())
+                dev->gpu_set_pass_label(cam->game_object && !cam->game_object->name.empty() ? cam->game_object->name.c_str()
+                                                                                            : "Camera");
             gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
             int cf = cam->clear_flags;
@@ -2818,6 +2825,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 g_active = in;
                 bind_device_target(in);
                 if (hooks.image_effect) {
+                    if (dev && dev->gpu_profiling()) dev->gpu_set_pass_label("PostProcess");
                     gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
                     hooks.image_effect(cam, i, in, out);
                 }
@@ -2862,11 +2870,15 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     if (dev) {
         static profile::Counter* const c_overlay = profile::counter("render: overlay_canvases");
         profile::Scope sc_ov(c_overlay);
+        if (dev->gpu_profiling()) dev->gpu_set_pass_label("UiCanvas");
         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
         render_overlay_canvases();
     }
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
-    if (dev && dev->gpu_profiling()) dev->gpu_frame_end();
+    if (dev && dev->gpu_profiling()) {
+        dev->gpu_set_pass_label(nullptr);
+        dev->gpu_frame_end();
+    }
     capture_render_shots(cams);
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
     if (dev) {
@@ -3402,6 +3414,9 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
 
 void release_temporary(RenderTexture* rt) {
     if (!rt || !rt->temporary) return;
+    if (rt->depth) {
+        if (gfx::Device* dev = gfx::existing_device()) dev->discard_depth_stencil(rt->depth.get());
+    }
     rt->temporary_in_use = false;
     rt->temporary_last_used = g_frame;
 }

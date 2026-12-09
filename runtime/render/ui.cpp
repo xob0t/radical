@@ -390,6 +390,36 @@ Material* make_builtin_material(const char* shader_name, const char* fallback_sh
     return m;
 }
 
+// True when the mesh carries a 4-component vertex COLOR channel whose alpha is 0 on every vertex.
+// Matches Unity's CanvasRenderer.cullTransparentMesh behavior (which skips drawing meshes whose
+// vertex colors are all transparent even when CanvasRenderer.color.a == 1).
+bool canvas_mesh_all_alpha_zero(const CanvasMesh& mesh) {
+    if (mesh.vertex_count <= 0) return false;
+    const CanvasMesh::Channel* col = mesh.find_channel(3);
+    if (!col || col->dim < 4 || col->data.empty()) return false;
+    const int32_t vc = mesh.vertex_count;
+    const size_t dim = col->dim;
+    if (col->format == gfx::AttribFormat::UNorm8) {
+        if (col->data.size() < size_t(vc) * dim) return false;
+        const uint8_t* p = col->data.data();
+        for (int32_t i = 0; i < vc; i++)
+            if (p[size_t(i) * dim + 3u] != 0) return false;
+        return true;
+    }
+    if (col->format == gfx::AttribFormat::Float32) {
+        const size_t elem = dim * 4u;
+        if (col->data.size() < size_t(vc) * elem) return false;
+        const uint8_t* p = col->data.data();
+        for (int32_t i = 0; i < vc; i++) {
+            float a = 0.0f;
+            std::memcpy(&a, p + size_t(i) * elem + 12u, 4u);
+            if (!(a <= 0.0f)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Read float4 vertex color from a CanvasMesh color channel (UNorm8 or Float32).
 void read_color(const CanvasMesh::Channel* ch, int32_t i, float out[4]) {
     if (!ch || ch->dim < 3 || ch->data.empty()) {
@@ -416,7 +446,7 @@ void read_color(const CanvasMesh::Channel* ch, int32_t i, float out[4]) {
 }
 
 struct UIPropIds {
-    int32_t main_tex, alpha_tex, tex_sample_add, clip_rect, ui_soft_x, ui_soft_y, gui_ztest;
+    int32_t main_tex, alpha_tex, tex_sample_add, clip_rect, ui_soft_x, ui_soft_y, gui_ztest, stencil_op;
     UIPropIds() {
         main_tex = property_id("_MainTex");
         alpha_tex = property_id("_AlphaTex");
@@ -425,11 +455,30 @@ struct UIPropIds {
         ui_soft_x = property_id("_UIMaskSoftnessX");
         ui_soft_y = property_id("_UIMaskSoftnessY");
         gui_ztest = property_id("unity_GUIZTestMode");
+        stencil_op = property_id("_StencilOp");
     }
 };
+
 const UIPropIds& ui_props() {
     static UIPropIds p;
     return p;
+}
+
+// Vertex-alpha-zero culling is strictly equivalent to drawing only when every submesh material uses
+// Unity's standard UI/Default (or UI/DefaultETC1) alpha-blended shader with no stencil write
+// (_StencilOp == 0). Custom UI shaders (e.g. particle/multiply/overlay shaders) may ignore vertex
+// alpha or use non-zero destination blends and must not be skipped on vertex alpha alone.
+bool can_cull_zero_vertex_alpha(const std::vector<Material*>& mats) {
+    if (mats.empty()) return false;
+    const int32_t st_op = ui_props().stencil_op;
+    for (Material* m : mats) {
+        if (!m || m->is_destroyed()) return false;
+        Shader* s = m->shader;
+        if (!s || s->is_destroyed()) return false;
+        if (s->name != "UI/Default" && s->name != "UI/DefaultETC1") return false;
+        if (const PropValue* pv = m->props.find(st_op); pv && pv->as_float() != 0.0f) return false;
+    }
+    return true;
 }
 
 inline Matrix4 mul_affine_ui(const Matrix4& a, const Matrix4& b) {
@@ -1563,6 +1612,9 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
                 }
             }
             if (d->mesh_version != wr.mesh_version) {
+                if (cr->cull_transparent_mesh && !cr->has_pop_instruction && cr->mesh_all_alpha_zero &&
+                    can_cull_zero_vertex_alpha(d->materials))
+                    return false;
                 if (wr.single_draw_idx >= 0) {
                     auto& cmd = cache.draws[size_t(wr.single_draw_idx)];
                     if (d->mesh_data.empty() || d->mesh_data.submeshes.size() != 1) return false;
@@ -1973,7 +2025,10 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     if (mats.empty()) return false;
 
     const float eff_a = cr->color.a * inherited_alpha;
-    if (!pop_pass && cr->cull_transparent_mesh && eff_a <= 0.0f) return false;
+    if (!pop_pass && cr->cull_transparent_mesh &&
+        (eff_a <= 0.0f ||
+         (!cr->has_pop_instruction && cr->mesh_all_alpha_zero && can_cull_zero_vertex_alpha(mats))))
+        return false;
 
     const CanvasMesh::Channel* pos_ch = valid_canvas_position_channel(d->mesh_data);
     if (!pos_ch) return false;
@@ -2850,6 +2905,7 @@ CanvasRenderer::~CanvasRenderer() {
 void CanvasRenderer::set_mesh(Mesh* m) {
     Mesh* live = (m && !m->is_destroyed()) ? m : nullptr;
     if (!live) {
+        mesh_all_alpha_zero = false;
         if (data_) {
             const bool had_mesh = (data_->source_mesh != nullptr || !data_->mesh_data.empty());
             data_->source_mesh = nullptr;
@@ -2870,6 +2926,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
     d.source_mesh = live;
     d.mesh_data.source_mesh_rev = rev32;
     if (live->vertex_count() <= 0 || live->submesh_count() <= 0) {
+        mesh_all_alpha_zero = false;
         if (!d.mesh_data.empty()) {
             d.mesh_data.clear();
             d.mesh_data.source_mesh_rev = rev32;
@@ -2961,6 +3018,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
     }
 
     if (changed) {
+        mesh_all_alpha_zero = canvas_mesh_all_alpha_zero(d.mesh_data);
         d.mesh_version = next_canvas_mesh_version();
         if (d.gpu_cache) d.gpu_cache->release_all();
     }
@@ -2968,6 +3026,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
 
 void CanvasRenderer::clear() {
     has_pop_instruction = false;
+    mesh_all_alpha_zero = false;
     if (data_) {
         if (!has_rect_clipping && data_->clipping_softness.x == 0 && data_->clipping_softness.y == 0) {
             data_.reset();

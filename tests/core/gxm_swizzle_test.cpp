@@ -97,14 +97,16 @@ int main() {
         {1, 16},    {16, 1},    {2, 32},    {32, 2},    {4, 32},    {32, 4},
         {8, 64},    {64, 8},    {16, 128},  {128, 16},  {8, 256},   {256, 8},
     };
-    const size_t elems[] = {8, 16, 4, 2};
+    const size_t elems[] = {8, 16, 4, 2, 1};
     for (size_t elem : elems) {
         for (const auto& s : sizes) {
             check_case(s[0], s[1], elem, 0);
             if (s[0] <= 64 && s[1] <= 64) check_case(s[0], s[1], elem, elem * 3);
         }
     }
-    // 1024x1024 blocks for the tiled 8- and 16-byte paths (BC1 / BC3).
+    // Common Vita texture dimensions: 1024x32 RGBA8 LUT, 1024x1024 A8/BC1/BC3.
+    check_case(1024, 32, 4, 0);
+    check_case(1024, 1024, 1, 0);
     check_case(1024, 1024, 8, 0);
     check_case(1024, 1024, 16, 0);
     // Non-power-of-two guard (6x6 previously overran the 16-element small-square stack buffer).
