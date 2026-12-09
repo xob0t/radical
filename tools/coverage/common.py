@@ -6,8 +6,9 @@ write, what they may delete, and the environment every radical.exe they start ge
 - A folder is deleted only if it carries MARKER, the file these tools write into every folder they
   create, so a mistyped --out can't remove anything else.
 - Child processes get a clean environment: every RADICAL_* variable from the caller's shell is
-  dropped, then RADICAL_WINDOW=hidden, RADICAL_AUDIO=null (or the wav: the caller passes) and
-  RADICAL_FIXED_DT=1 are set explicitly, plus only the variables the caller names.
+  dropped, then RADICAL_WINDOW=hidden, RADICAL_AUDIO=null (or the wav: the caller passes),
+  RADICAL_FIXED_DT=1 and RADICAL_SYSTEM_LANGUAGE=English are set explicitly, plus only the variables
+  the caller names (passing None drops a default).
 """
 
 import os
@@ -53,11 +54,19 @@ def fresh_dir(path):
 
 def child_env(**extra):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RADICAL_")}
-    env.update({"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_FIXED_DT": "1"})
+    env.update({
+        "RADICAL_WINDOW": "hidden",
+        "RADICAL_AUDIO": "null",
+        "RADICAL_FIXED_DT": "1",
+        "RADICAL_SYSTEM_LANGUAGE": "English",
+    })
     for k, v in extra.items():
         if not k.startswith("RADICAL_"):
             raise ValueError(k)
-        env[k] = str(v)
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = str(v)
     audio = env["RADICAL_AUDIO"]
     if env["RADICAL_WINDOW"] != "hidden" or not (audio == "null" or audio.startswith("wav:")):
         raise ValueError("children run hidden, with null or wav: audio")

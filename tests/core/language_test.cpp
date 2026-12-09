@@ -2,9 +2,11 @@
 // Vita's system language parameter. Built on PC with the engine (radical_language_test); run with
 // `ctest --test-dir build` or directly. Exit 0 when every check passes.
 #include <cstdio>
+#include <cstring>
 
 #include "core/language.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 using namespace radical::language;
 
@@ -86,6 +88,72 @@ int main() {
     check("posix empty", from_posix_locale(""), Unknown);
     check("posix null", from_posix_locale(nullptr), Unknown);
     check("posix unknown", from_posix_locale("zz_ZZ"), Unknown);
+
+    // Name table round-trip for every Unity SystemLanguage value (0..Unknown).
+    for (int i = 0; i <= int(Unknown); i++) {
+        const auto lang = static_cast<SystemLanguage>(i);
+        const char* nm = name(lang);
+        TEST_CHECK(nm && *nm, "name(lang) is non-empty");
+        SystemLanguage parsed = Unknown;
+        TEST_CHECK(from_name(nm, parsed), "from_name(name(lang)) succeeds");
+        check(nm, parsed, lang);
+    }
+    TEST_CHECK(std::strcmp(name(English), "English") == 0, "name(English)");
+    TEST_CHECK(std::strcmp(name(Russian), "Russian") == 0, "name(Russian)");
+    TEST_CHECK(std::strcmp(name(ChineseSimplified), "ChineseSimplified") == 0, "name(ChineseSimplified)");
+    TEST_CHECK(std::strcmp(name(static_cast<SystemLanguage>(-1)), "Unknown") == 0, "name(-1) is Unknown");
+    TEST_CHECK(std::strcmp(name(static_cast<SystemLanguage>(99)), "Unknown") == 0, "name(99) is Unknown");
+
+    // Case-insensitive and trimmed parsing.
+    SystemLanguage parsed = Unknown;
+    TEST_CHECK(from_name("english", parsed) && parsed == English, "from_name lowercase english");
+    TEST_CHECK(from_name("RUSSIAN", parsed) && parsed == Russian, "from_name uppercase RUSSIAN");
+    TEST_CHECK(from_name("  ChineseTraditional\t ", parsed) && parsed == ChineseTraditional, "from_name trimmed");
+    TEST_CHECK(from_name("unknown", parsed) && parsed == Unknown, "from_name Unknown");
+
+    // Invalid names are rejected without modifying out.
+    parsed = Japanese;
+    for (const char* bad : {static_cast<const char*>(nullptr), "", "   ", "en", "en_US", "10", "none", "system",
+                            "Klingon", "English UK"}) {
+        TEST_CHECK(!from_name(bad, parsed), "from_name rejects invalid input");
+        check("out preserved on failure", parsed, Japanese);
+    }
+
+    // Pure override resolution.
+    bool overridden = false, invalid = false;
+    check("override null -> platform", resolve_override(nullptr, Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && !invalid, "override null flags");
+    check("override empty -> platform", resolve_override("", Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && !invalid, "override empty flags");
+    check("override whitespace -> platform", resolve_override(" \t ", Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && !invalid, "override whitespace flags");
+    check("override English over Russian", resolve_override("English", Russian, &overridden, &invalid), English);
+    TEST_CHECK(overridden && !invalid, "override valid flags");
+    check("override Unknown over English", resolve_override("Unknown", English, &overridden, &invalid), Unknown);
+    TEST_CHECK(overridden && !invalid, "override Unknown flags");
+    check("override invalid -> platform", resolve_override("Klingon", Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && invalid, "override invalid flags");
+
+    // Environment-variable resolution (RADICAL_SYSTEM_LANGUAGE).
+    radical::test::set_env("RADICAL_SYSTEM_LANGUAGE", "");
+    check("env unset -> platform", resolve_system_language(Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && !invalid, "env unset flags");
+
+    radical::test::set_env("RADICAL_SYSTEM_LANGUAGE", "English");
+    check("env English -> English", resolve_system_language(Russian, &overridden, &invalid), English);
+    TEST_CHECK(overridden && !invalid, "env English flags");
+
+    radical::test::set_env("RADICAL_SYSTEM_LANGUAGE", "japanese");
+    check("env japanese -> Japanese", resolve_system_language(English, &overridden, &invalid), Japanese);
+    TEST_CHECK(overridden && !invalid, "env japanese flags");
+
+    radical::test::set_env("RADICAL_SYSTEM_LANGUAGE", "NotALanguage");
+    check("env invalid -> platform", resolve_system_language(German, &overridden, &invalid), German);
+    TEST_CHECK(!overridden && invalid, "env invalid flags");
+
+    radical::test::set_env("RADICAL_SYSTEM_LANGUAGE", "");
+    check("env cleared -> platform", resolve_system_language(Russian, &overridden, &invalid), Russian);
+    TEST_CHECK(!overridden && !invalid, "env cleared flags");
 
     return radical::test::summary("language");
 }

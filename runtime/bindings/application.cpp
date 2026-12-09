@@ -1,6 +1,8 @@
 // Application, QualitySettings, Time and Debug output. Screen and Cursor are in screen.cpp.
+#include <cstdlib>
 #include <cstring>
 
+#include "core/language.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "gfx/device.h"
@@ -33,10 +35,27 @@ RADICAL_ICALL("UnityEngine.Application::get_isEditor()", bool, application_get_i
 
 RADICAL_ICALL("UnityEngine.Application::get_isBatchMode()", bool, application_get_is_batch_mode, ()) { return false; }
 
-// The user's language, as Unity's players report it (core/language.h). T2D's Utils.systemLanguageStandalone picks
-// its text from this; with Steam taken out, systemLanguageSteam forwards to it too (xob0t/t2d-radical: recovered/passes/Platform.cs).
+// The user's language, as Unity's players report it (core/language.h). RADICAL_SYSTEM_LANGUAGE=<SystemLanguage name>
+// overrides the platform value for deterministic test runs.
 RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, application_get_system_language, ()) {
-    return platform::system_language();
+    const language::SystemLanguage plat = static_cast<language::SystemLanguage>(platform::system_language());
+    bool overridden = false, invalid = false;
+    const language::SystemLanguage eff = language::resolve_system_language(plat, &overridden, &invalid);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        if (overridden) {
+            RLOG("app", "Application.systemLanguage = %s (RADICAL_SYSTEM_LANGUAGE override; platform=%s)",
+                 language::name(eff), language::name(plat));
+        } else if (invalid) {
+            const char* raw = std::getenv("RADICAL_SYSTEM_LANGUAGE");
+            RWARN("app", "RADICAL_SYSTEM_LANGUAGE='%s' is not a Unity SystemLanguage name; using platform %s",
+                  raw ? raw : "", language::name(plat));
+        } else {
+            RLOG("app", "Application.systemLanguage = %s (platform)", language::name(eff));
+        }
+    }
+    return int32_t(eff);
 }
 
 RADICAL_ICALL("UnityEngine.Application::get_unityVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,

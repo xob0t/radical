@@ -176,6 +176,7 @@ class SurveyToolTest(unittest.TestCase):
                 self.assertEqual(env_ov["RADICAL_WINDOW"], "hidden")
                 self.assertEqual(env_ov["RADICAL_AUDIO"], "null")
                 self.assertEqual(env_ov["RADICAL_FIXED_DT"], "50")
+                self.assertEqual(env_ov["RADICAL_SYSTEM_LANGUAGE"], "English")
                 self.assertTrue(env_ov["PORT_DATA"].endswith("data"))
                 self.assertIn("--frames", argv)
                 self.assertIn("--schemas", argv)
