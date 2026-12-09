@@ -3416,6 +3416,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 we = cc.we;
                 pivot_wp = cc.pivot_wp;
                 has_extents = cc.has_extents;
+                // Validated this pass (the slow checks above when the graveyard moved, the sprite by its creation and
+                // bounds version when the bounds epoch moved): stamp the epochs, so the next pass takes the fast path
+                // again. Without this only a bounds recompute stamped them, and once anything was destroyed (most
+                // frames of a fight) every sprite whose bounds held still re-ran the slow checks on every pass.
+                cc.graveyard_epoch = gy_epoch;
+                cc.sprite_bounds_epoch = sb_epoch;
             } else {
                 if (sp->is_destroyed()) continue;
                 Vector3 lc, le;
