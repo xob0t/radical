@@ -65,6 +65,12 @@ public:
     bool driven_cam_ortho = false;
     bool driven_valid = false;
 
+    // Cached root_canvas() for nested canvases, invalidated on reparent, Canvas class change, or graveyard flush.
+    mutable Canvas* cached_root_ = nullptr;
+    mutable uint64_t cached_root_reparent_gen_ = 0;
+    mutable uint64_t cached_root_canvas_gen_ = 0;
+    mutable uint64_t cached_root_gy_epoch_ = 0;
+
     // Lazily allocated cache of built UI batches & GPU buffers for unchanged canvas subtrees.
     mutable std::unique_ptr<CanvasDrawCache> draw_cache;
 
@@ -217,6 +223,8 @@ void prepare_canvases();
 void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask);
 // O(1) check whether any Canvas is currently active.
 bool has_active_canvases();
+// O(1) lock-free check whether any active Canvas may match `culling_mask`.
+bool has_active_canvases_in_mask(uint32_t culling_mask);
 // Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)
 // that should draw in `cam`.
 void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out);

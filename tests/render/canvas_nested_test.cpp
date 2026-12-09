@@ -70,6 +70,14 @@ int main() {
     expect(deep.canvas->effective_render_mode() == 2,
            "a canvas under it follows its new root");
 
+    // Reparenting under a new root canvas invalidates cached root_canvas().
+    Node root2 = canvas_node(nullptr, 1, other);
+    nested.rt->set_parent(root2.rt, false);
+    expect(nested.canvas->effective_render_mode() == 1 && nested.canvas->effective_world_camera() == other,
+           "reparenting a nested canvas under another root updates cached root_canvas()");
+    expect(deep.canvas->effective_render_mode() == 1 && deep.canvas->effective_world_camera() == other,
+           "a deeper nested canvas follows the reparented ancestor's new root");
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

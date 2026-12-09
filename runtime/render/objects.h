@@ -353,7 +353,10 @@ public:
     void touch_keywords() { ++keywords_version; }
     // Fills properties the material doesn't have yet with the shader's defaults.
     void apply_shader_defaults();
-    int queue() const;
+    int queue() const {
+        if (render_queue >= 0) return render_queue;
+        return shader && shader->data ? shader->data->render_queue : 2000;
+    }
     // Content hash of shader and properties (UnityEngine.Material.ComputeCRC), cached across
     // calls until the shader or PropertySheet version changes.
     int32_t compute_crc() const;

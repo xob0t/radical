@@ -255,17 +255,45 @@ struct ActiveCanvasTable {
         remove_locked(c);
     }
 
+    std::atomic<uint64_t> mask_ver{0};
+    std::atomic<uint64_t> mask_layer_gen{~uint64_t(0)};
+    std::atomic<uint32_t> mask_layers{0};
+
     uint64_t current_version() const { return version.load(std::memory_order_acquire); }
+
+    bool empty_in_mask(uint32_t culling_mask) const {
+        if (count.load(std::memory_order_acquire) == 0) return true;
+        const uint64_t v = version.load(std::memory_order_acquire);
+        const uint64_t lg = layer_generation();
+        if (mask_ver.load(std::memory_order_acquire) == v && mask_layer_gen.load(std::memory_order_acquire) == lg) {
+            return (mask_layers.load(std::memory_order_relaxed) & culling_mask) == 0;
+        }
+        return false;
+    }
 
     std::shared_ptr<const std::vector<Canvas*>> snapshot() {
         std::lock_guard<std::mutex> lock(mutex);
         const uint64_t v = version.load(std::memory_order_relaxed);
-        if (sorted_version != v) {
+        const uint64_t lg = layer_generation();
+        const bool need_sort = (sorted_version != v);
+        if (need_sort) {
             auto next = std::make_shared<std::vector<Canvas*>>(entries);
             std::sort(next->begin(), next->end(),
                       [](const Canvas* a, const Canvas* b) { return a->creation < b->creation; });
             sorted_cache = std::move(next);
             sorted_version = v;
+        }
+        if (need_sort || mask_ver.load(std::memory_order_relaxed) != v ||
+            mask_layer_gen.load(std::memory_order_relaxed) != lg) {
+            uint32_t lm = 0;
+            if (sorted_cache) {
+                for (Canvas* c : *sorted_cache) {
+                    if (c && !c->is_destroyed() && c->game_object) lm |= (1u << (c->game_object->layer & 31));
+                }
+            }
+            mask_layers.store(lm, std::memory_order_relaxed);
+            mask_layer_gen.store(lg, std::memory_order_relaxed);
+            mask_ver.store(v, std::memory_order_release);
         }
         return sorted_cache;
     }
@@ -2540,6 +2568,7 @@ void Canvas::on_retire() {
     driven_parent = nullptr;
     driven_cam = nullptr;
     driven_valid = false;
+    cached_root_ = nullptr;
     enable_order = 0;
     notify_ui_structure_changed();
     Behaviour::on_retire();  // unlinks from game_object->components
@@ -2560,6 +2589,13 @@ Canvas* Canvas::root_canvas() const {
     const Canvas* best = this;
     Transform* t = game_object ? game_object->transform() : nullptr;
     if (!t || !t->parent) return const_cast<Canvas*>(best);
+    const uint64_t rgen = transform_reparent_generation();
+    const uint64_t cgen = class_generation(ClassID::Canvas);
+    const uint64_t gy = graveyard_flush_epoch();
+    if (cached_root_ && cached_root_reparent_gen_ == rgen && cached_root_canvas_gen_ == cgen &&
+        cached_root_gy_epoch_ == gy && !cached_root_->is_destroyed()) {
+        return cached_root_;
+    }
     for (Transform* p = t->parent; p && !p->is_destroyed(); p = p->parent) {
         if (!p->game_object || p->game_object->is_destroyed()) continue;
         for (Component* c : p->game_object->components) {
@@ -2569,7 +2605,11 @@ Canvas* Canvas::root_canvas() const {
             }
         }
     }
-    return const_cast<Canvas*>(best);
+    cached_root_ = const_cast<Canvas*>(best);
+    cached_root_reparent_gen_ = rgen;
+    cached_root_canvas_gen_ = cgen;
+    cached_root_gy_epoch_ = gy;
+    return cached_root_;
 }
 
 Rect Canvas::pixel_rect() const {
@@ -3029,14 +3069,19 @@ bool has_active_canvases() {
     return g_active_canvases.count.load(std::memory_order_acquire) != 0;
 }
 
+bool has_active_canvases_in_mask(uint32_t culling_mask) {
+    ensure_canvas_hooks();
+    return !g_active_canvases.empty_in_mask(culling_mask);
+}
+
 void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out) {
     out.clear();
     if (!cam || cam->is_destroyed()) return;
     ensure_canvas_hooks();
-    if (g_active_canvases.count.load(std::memory_order_acquire) == 0) return;
+    const uint32_t mask = cam->culling_mask;
+    if (g_active_canvases.empty_in_mask(mask)) return;
     const auto active = g_active_canvases.snapshot();
     if (active->empty()) return;
-    const uint32_t mask = cam->culling_mask;
     for (Canvas* c : *active) {
         if (!live_active_canvas(c)) continue;
         GameObject* go = c->game_object;

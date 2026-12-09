@@ -140,6 +140,7 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (t->parent) bump_transform_reparent_generation();
     if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
@@ -165,6 +166,7 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (t->parent) bump_transform_reparent_generation();
     if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);

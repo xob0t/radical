@@ -2711,8 +2711,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 if (it != p->children.end()) *it = rt;
                 rt->parent = p;
                 old->parent = nullptr;
+                bump_transform_reparent_generation();
             }
             rt->children = std::move(old->children);
+            if (!rt->children.empty()) bump_transform_reparent_generation();
             for (Transform* ch : rt->children)
                 if (ch) ch->parent = rt;
             rt->game_object = go;
@@ -3417,6 +3419,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             dst_ch->parent = dst_t;
             dst_t->children.push_back(dst_ch);
         }
+        if (!dst_t->children.empty()) bump_transform_reparent_generation();
     }
 
     auto* new_root_go = static_cast<GameObject*>(clone_map.find_or_null(root_go));
@@ -3427,6 +3430,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 new_root_t->parent = parent;
                 parent->children.push_back(new_root_t);
                 parent->bump_subtree_structure();
+                bump_transform_reparent_generation();
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
                     notify_ui_structure_changed_for(parent->game_object);
                 new_root_t->set_position(*pos);

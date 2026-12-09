@@ -54,11 +54,6 @@ void Material::apply_shader_defaults() {
     }
 }
 
-int Material::queue() const {
-    if (render_queue >= 0) return render_queue;
-    return shader && shader->data ? shader->data->render_queue : 2000;
-}
-
 int32_t Material::compute_crc() const {
     const int32_t shader_id = shader ? shader->instance_id : 0;
     const uint64_t ver = props.version();
