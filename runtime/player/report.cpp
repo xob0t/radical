@@ -13,13 +13,6 @@
 
 namespace radical::report {
 
-struct MessageSlot {
-    std::string name;
-    int order = -1;  // assigned on first note_message_begin()
-    int calls = 0;
-    int threw = 0;
-};
-
 namespace {
 
 std::deque<MessageSlot> g_message_slots;
@@ -61,17 +54,8 @@ MessageSlot* message_slot(const std::string& what) {
     return slot;
 }
 
-const char* message_slot_name(const MessageSlot* slot) { return slot ? slot->name.c_str() : ""; }
-
-void note_message_begin(MessageSlot* slot) {
+[[gnu::noinline, gnu::cold]] void assign_message_order(MessageSlot* slot) {
     if (slot && slot->order < 0) slot->order = g_next_message_order++;
-}
-
-void note_message(MessageSlot* slot, bool ok) {
-    if (!slot) return;
-    if (slot->order < 0) slot->order = g_next_message_order++;
-    slot->calls++;
-    if (!ok) slot->threw++;
 }
 
 void note_message_begin(const std::string& what) { note_message_begin(message_slot(what)); }

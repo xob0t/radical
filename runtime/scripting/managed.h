@@ -1,6 +1,7 @@
 // Helpers over the IL2CPP API: class lookup, names, strings, wrappers, invocation.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -112,6 +113,14 @@ bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vect
 // The managed wrapper of a native object, creating one (without running a constructor, as
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);
+namespace detail {
+extern std::atomic<uint32_t> g_wrapper_rebind_gen;
+}
+// Bumped whenever an existing live object's bound wrapper is replaced (rebind) or demoted (unload probe).
+// A live (!destroyed) native object's cached wrapper pointer stays valid and strongly rooted while this is unchanged.
+inline uint32_t wrapper_rebind_generation() {
+    return detail::g_wrapper_rebind_gen.load(std::memory_order_relaxed);
+}
 // What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject). The handle is made
 // at the object's first return and kept alive for the native object's lifetime (never freed on rebind).
 intptr_t return_object(Object* native);
@@ -137,6 +146,8 @@ size_t object_header_size();
 // (message and managed stack); all are counted for the report. Returns false on exception.
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
             Il2CppObject** result = nullptr);
+// Logs and records a managed exception returned by a direct backend invocation (same format/dedup as invoke()).
+void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what);
 
 // Tracks nesting depth of managed callbacks on the current thread so graveyard flushes only run
 // at top-level safe points (never while a native call frame above a managed callback may still

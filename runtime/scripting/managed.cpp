@@ -17,6 +17,10 @@ namespace radical::managed {
 
 Classes classes;
 
+namespace detail {
+std::atomic<uint32_t> g_wrapper_rebind_gen{0};
+}  // namespace detail
+
 namespace {
 
 FieldInfo* g_cached_ptr_field = nullptr;
@@ -540,6 +544,9 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
                         g_handles_made++;
                     }
                 }
+                if (old_wrapper && old_wrapper != wrapper) {
+                    detail::g_wrapper_rebind_gen.fetch_add(1, std::memory_order_release);
+                }
                 Il2CppClass* prev_class = native->managed_class.exchange(klass, std::memory_order_acq_rel);
                 if (prev_class && prev_class != klass) reclassified = true;
                 const bool full = held_by_handle(native);
@@ -648,6 +655,7 @@ struct WeakProbe {
             il2cpp::il2cpp_gchandle_free(weak);
         }
     }
+    if (!probes_out.empty()) detail::g_wrapper_rebind_gen.fetch_add(1, std::memory_order_release);
     for (void* h : strong_to_free) il2cpp::il2cpp_gchandle_free(h);
 }
 
@@ -853,6 +861,7 @@ std::string exception_stack_trace(Il2CppException* exc) {
 namespace {
 int g_main_dispatch_depth = 0;
 thread_local int t_dispatch_depth = 0;
+}  // namespace
 
 [[gnu::noinline, gnu::cold]] void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what) {
     char message[4096] = {0};
@@ -888,7 +897,6 @@ thread_local int t_dispatch_depth = 0;
         inner = next;
     }
 }
-}  // namespace
 
 int dispatch_depth() { return profile::on_main() ? g_main_dispatch_depth : t_dispatch_depth; }
 DispatchScope::DispatchScope() : on_main_(profile::on_main()) {

@@ -16,6 +16,7 @@
 // name. Without it, the implementation is bound directly and nothing is timed.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -111,7 +112,11 @@ uint64_t set_phase(const std::string& phase);
 // The same without a std::string (hot paths: phase text formatted into a stack buffer).
 uint64_t set_phase(const char* phase, size_t size);
 // Monotonically incremented on every set_phase(), so loops can skip restoring the phase when unchanged.
-uint64_t phase_generation();
+// Uses a 32-bit relaxed atomic so 32-bit ARM hot loops compile to a single ldr without barriers or 64-bit ldrexd.
+namespace detail {
+extern std::atomic<uint32_t> g_phase_gen;
+}
+inline uint64_t phase_generation() { return detail::g_phase_gen.load(std::memory_order_relaxed); }
 std::string current_phase();
 void current_phase_copy(char* out, size_t size);
 // Allocation-free RAII guard that captures the current phase on the stack and restores it on scope exit.

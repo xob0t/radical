@@ -1764,6 +1764,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
 
                     string invPtrExpr = "nullptr";
+                    bool directVoid0 = false;
                     // A closed generic over reference types runs its shared owner's body
                     // (UnityEvent<Node, Node> runs UnityEvent<__Canon, __Canon>'s): when the
                     // closed method has none of its own, the row takes the owner's, as long as
@@ -1775,14 +1776,25 @@ internal sealed class RadicalBackend : IEmitBackend
                     if (CanEmitTypedInvoker(emitter, bodyOf))
                     {
                         string sym = emitter.RequireDefinedBodySymbol(bodyOf, "radical method table");
-                        if (!invokerOf.TryGetValue(sym, out string? invName))
+                        if (!bodyOf.IsStatic && !bodyOf.DeclaringClass.IsValueType
+                            && bodyOf.Signature.ParameterTypes.Length == 0 && bodyOf.Signature.ReturnType.IsVoid)
                         {
-                            invName = NameFor("_rad_inv_", sym);
-                            invokerOf[sym] = invName;
-                            invokers.Add((invName, sym, bodyOf));
-                            if (!split) EmitTypedInvoker(sb, invName, sym, bodyOf, local: true);
+                            // Zero-arg void instance method on a reference type: its C++ body already has
+                            // ABI-compatible signature void(Dn2CppObject*), so store it directly without a thunk.
+                            invPtrExpr = $"reinterpret_cast<void*>(&{sym})";
+                            directVoid0 = true;
                         }
-                        invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
+                        else
+                        {
+                            if (!invokerOf.TryGetValue(sym, out string? invName))
+                            {
+                                invName = NameFor("_rad_inv_", sym);
+                                invokerOf[sym] = invName;
+                                invokers.Add((invName, sym, bodyOf));
+                                if (!split) EmitTypedInvoker(sb, invName, sym, bodyOf, local: true);
+                            }
+                            invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
+                        }
                     }
 
                     ushort mParamCount = CheckedU16(pc, $"RadicalMethodDesc.param_count ({il2cppName}.{m.Name})");
@@ -1790,7 +1802,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     ushort mIflags = CheckedU16((int)m.ImplAttributes, $"RadicalMethodDesc.iflags ({il2cppName}.{m.Name})");
                     methodRows.Add(
                         $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, &{rtd}, {ptdVar}, {invPtrExpr}, " +
-                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")} }}");
+                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")}, {(directVoid0 ? "1u" : "0u")} }}");
                     mLocalIdx++;
                 }
 

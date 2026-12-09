@@ -96,6 +96,9 @@ struct FakeMethod {
     FakeClass* owner = nullptr;
     std::vector<const FakeType*> params;
     std::function<Il2CppObject*(void* self, void** args)> impl;
+    bool direct_void0 = false;
+    bool cctor_done = true;
+    Il2CppException* throw_on_direct = nullptr;
 };
 struct FakeField {
     const char* name = "";
@@ -153,6 +156,10 @@ FakeClass g_ue_audio_listener;
 FakeClass g_ticker_no_enable;
 FakeClass g_ticker_with_enable;
 FakeClass g_controller_script;
+FakeClass g_direct_ticker;
+FakeClass g_direct_thrower;
+FakeClass g_direct_lazy_cctor;
+int g_fake_exception_obj = 0;
 
 void register_class(FakeClass& c, const char* ns, const char* name, const char* img, FakeClass* parent) {
     c.ns = ns;
@@ -211,6 +218,19 @@ MonoBehaviour* g_mut_destroy = nullptr;
 MonoBehaviour* g_mut_survivor = nullptr;
 GameObject* g_mut_spawn_go = nullptr;
 MonoBehaviour* g_mut_spawned = nullptr;
+
+// Scenario 5: direct_void0 fast path, exception isolation, ScriptExecutionOrder, lazy cctor promotion,
+// mid-Update SetActive(false), and live wrapper rebind.
+MonoBehaviour* g_dir_early_seo = nullptr;
+MonoBehaviour* g_dir_throw = nullptr;
+MonoBehaviour* g_dir_after_throw = nullptr;
+MonoBehaviour* g_dir_setactive_victim = nullptr;
+MonoBehaviour* g_dir_rebind = nullptr;
+MonoBehaviour* g_dir_lazy = nullptr;
+int g_direct_invoke_calls = 0;
+int g_runtime_invoke_lazy_calls = 0;
+int g_direct_invoke_lazy_calls = 0;
+std::vector<std::string> g_rebind_seen;
 
 GameObject* make_go(const char* name, bool active = true) {
     auto* go = new GameObject();
@@ -274,6 +294,17 @@ void on_scene_loaded(int32_t) {
     g_mut_destroy = attach_ticker("MutDestroy", g_ticker_no_enable, true);
     g_mut_survivor = attach_ticker("MutSurvivor", g_ticker_no_enable, true);
     g_mut_spawn_go = make_go("MutSpawned", true);
+
+    // Scenario 5: ScriptExecutionOrder + direct_void0 + exception isolation + SetActive(false) + rebind + lazy cctor.
+    g_dir_throw = attach_ticker("DirThrow", g_direct_thrower, true);
+    g_dir_after_throw = attach_ticker("DirAfterThrow", g_direct_ticker, true);
+    g_dir_setactive_victim = attach_ticker("DirVictim", g_direct_ticker, true);
+    g_dir_rebind = attach_ticker("DirRebind", g_direct_ticker, true);
+    g_dir_lazy = attach_ticker("DirLazy", g_direct_lazy_cctor, true);
+    // Created AFTER DirThrow/DirAfterThrow, but negative execution_order must run it FIRST.
+    g_dir_early_seo = attach_ticker("DirSeoEarly", g_direct_ticker, true);
+    g_dir_early_seo->execution_order = -10;
+    g_dir_after_throw->execution_order = 5;
 }
 
 void on_controller_fixed_update() {
@@ -293,6 +324,10 @@ void on_controller_fixed_update() {
     if (f == 3) {
         player::set_behaviour_enabled(g_no_en_b, true);
         player::set_behaviour_enabled(g_with_en_b, true);
+        // Scenario 5: rebind g_dir_rebind's live wrapper to a brand-new managed object.
+        Il2CppObject* fresh = il2cpp::il2cpp_object_new(as_il2cpp(&g_direct_ticker));
+        g_wrapper_label[fresh] = "DirRebindNew";
+        managed::bind_wrapper(g_dir_rebind, fresh);
     }
 }
 
@@ -379,6 +414,35 @@ void install_fake_runtime() {
         on_controller_fixed_update();
         return nullptr;
     });
+
+    register_class(g_direct_ticker, "Game", "DirectTicker", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_direct_ticker, "Update", [](void* self, void**) -> Il2CppObject* {
+        const std::string lbl = label_of(self);
+        log_phase(g_update_log, self);
+        if (lbl == "DirRebind" || lbl == "DirRebindNew") g_rebind_seen.push_back(lbl);
+        // On frame 2, DirSeoEarly deactivates DirVictim's GameObject mid-Update; DirVictim must be skipped immediately.
+        if (player::state.frame_count == 2 && lbl == "DirSeoEarly") {
+            player::set_active(g_dir_setactive_victim->game_object, false);
+        }
+        return nullptr;
+    });
+    g_direct_ticker.methods.back().direct_void0 = true;
+
+    register_class(g_direct_thrower, "Game", "DirectThrower", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_direct_thrower, "Update", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_update_log, self);
+        return nullptr;
+    });
+    g_direct_thrower.methods.back().direct_void0 = true;
+    g_direct_thrower.methods.back().throw_on_direct = reinterpret_cast<Il2CppException*>(&g_fake_exception_obj);
+
+    register_class(g_direct_lazy_cctor, "Game", "DirectLazyCctor", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+    add_method(g_direct_lazy_cctor, "Update", [](void* self, void**) -> Il2CppObject* {
+        log_phase(g_update_log, self);
+        return nullptr;
+    });
+    g_direct_lazy_cctor.methods.back().direct_void0 = true;
+    g_direct_lazy_cctor.methods.back().cctor_done = false;
 
     il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* {
         static int d = 0;
@@ -497,11 +561,33 @@ void install_fake_runtime() {
         const size_t idx = reinterpret_cast<size_t>(h);
         if (idx > 0 && idx <= g_gc_handles.size()) g_gc_handles[idx - 1] = nullptr;
     };
+    il2cpp::il2cpp_format_exception = [](const Il2CppException*, char* buf, int sz) {
+        if (buf && sz > 0) std::snprintf(buf, size_t(sz), "SyntheticException");
+    };
+    il2cpp::il2cpp_format_stack_trace = [](const Il2CppException*, char* buf, int sz) {
+        if (buf && sz > 0) buf[0] = '\0';
+    };
     il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args,
                                        Il2CppException** exc) -> Il2CppObject* {
         if (exc) *exc = nullptr;
-        const FakeMethod* fm = as_method(m);
+        auto* fm = const_cast<FakeMethod*>(as_method(m));
+        if (fm && fm->owner == &g_direct_lazy_cctor) {
+            g_runtime_invoke_lazy_calls++;
+            fm->cctor_done = true;
+        }
         return (fm && fm->impl) ? fm->impl(obj, args) : nullptr;
+    };
+    il2cpp::radical_method_direct_void0 = [](const MethodInfo* m) -> void* {
+        const FakeMethod* fm = as_method(m);
+        if (!fm || !fm->direct_void0 || !fm->cctor_done) return nullptr;
+        return const_cast<FakeMethod*>(fm);
+    };
+    il2cpp::radical_invoke_direct_void0 = [](void* fn, Il2CppObject* self) -> Il2CppException* {
+        const auto* fm = static_cast<const FakeMethod*>(fn);
+        g_direct_invoke_calls++;
+        if (fm->owner == &g_direct_lazy_cctor) g_direct_invoke_lazy_calls++;
+        if (fm->impl) fm->impl(self, nullptr);
+        return fm->throw_on_direct;
     };
 
     expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
@@ -590,6 +676,29 @@ int main() {
               "frame 5 mid-dispatch re-enable and spawn converge to sorted order in FixedUpdate");
     expect_eq(join(filter_prefix(g_late_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
               "frame 5 mid-dispatch re-enable and spawn converge to sorted order in LateUpdate");
+
+    // 5. Direct void0 dispatch, ScriptExecutionOrder, exception isolation, SetActive(false) mid-Update,
+    // lazy cctor promotion, and wrapper rebind invalidation.
+    expect(g_direct_invoke_calls > 0, "direct_void0 fast path invoked Update callbacks directly");
+    // Frame 0: DirSeoEarly (-10) runs before default-order DirThrow/DirVictim/DirRebind/DirLazy, and DirAfterThrow (+5)
+    // still runs AFTER DirThrow throws an exception!
+    expect_eq(join(filter_prefix(g_update_log[0], "Dir")),
+              std::string("DirSeoEarly,DirThrow,DirVictim,DirRebind,DirLazy,DirAfterThrow"),
+              "frame 0 direct_void0 preserves ScriptExecutionOrder and continues past throwing Update");
+    // Frame 2: DirSeoEarly calls SetActive(false) on DirVictim mid-Update -> DirVictim skipped in same frame.
+    expect_eq(join(filter_prefix(g_update_log[2], "Dir")),
+              std::string("DirSeoEarly,DirThrow,DirRebind,DirLazy,DirAfterThrow"),
+              "frame 2 mid-Update SetActive(false) skips deactivated sibling immediately");
+    // Frame 3+: DirRebind was rebound in frame 3 FixedUpdate -> must receive new wrapper on frame 3+.
+    expect_eq(join(filter_prefix(g_update_log[3], "Dir")),
+              std::string("DirSeoEarly,DirThrow,DirRebindNew,DirLazy,DirAfterThrow"),
+              "frame 3 wrapper rebind invalidates cached DispatchEntry::wrapper");
+    expect_eq(g_runtime_invoke_lazy_calls, 1,
+              "lazy-cctor direct_void0 script runs first call through il2cpp_runtime_invoke");
+    expect_eq(g_direct_invoke_lazy_calls, kFrames - 1,
+              "lazy-cctor direct_void0 script promotes to direct invoke on all subsequent frames");
+    expect(!managed::exceptions().empty() && managed::exceptions()[0].count == kFrames,
+           "exceptions thrown on direct_void0 path are recorded every frame");
 
     return radical::test::summary("tick_dispatch");
 }

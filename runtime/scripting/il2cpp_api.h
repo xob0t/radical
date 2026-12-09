@@ -192,7 +192,12 @@ enum Il2CppTypeEnum : int {
     /* 1 warning), such as a failed array type check; a shipped libil2cpp has none                */ \
     X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)           \
     /* optional backend hook (dn2cpp): set Boehm GC_rate (returns previous rate; <=0 queries only) */ \
-    X(int32_t, radical_gc_set_rate, (int32_t rate), false)
+    X(int32_t, radical_gc_set_rate, (int32_t rate), false)                                           \
+    /* optional backend hooks (dn2cpp): direct void(self) entry point for zero-arg reference-type */ \
+    /* instance methods whose .cctor has already completed, plus a minimal try/catch caller for   */ \
+    /* the already-registered main thread (returns any thrown Il2CppException*, else nullptr)      */ \
+    X(void*, radical_method_direct_void0, (const MethodInfo* method), false)                         \
+    X(Il2CppException*, radical_invoke_direct_void0, (void* fn, Il2CppObject* self), false)
 
 namespace il2cpp {
 
