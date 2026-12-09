@@ -984,6 +984,11 @@ void end_record() {
         path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "profile.tsv";
         if (profile::write_tsv(path.c_str())) RLOG("profile", "every counter: %s", path.c_str());
         else RWARN("profile", "couldn't write %s", path.c_str());
+        if (profile::window_set()) {
+            const std::string wpath = path.substr(0, path.size() - 4) + "-window.tsv";
+            if (profile::write_window_tsv(wpath.c_str())) RLOG("profile", "frame window counters: %s", wpath.c_str());
+            else RWARN("profile", "couldn't write %s", wpath.c_str());
+        }
     }
     finish_gpu_profile();
     if (!g_record.is_open() && !g_record.failed()) return;

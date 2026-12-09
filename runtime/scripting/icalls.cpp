@@ -293,6 +293,7 @@ std::string current_phase() {
 }
 
 bool bind_all() {
+    const bool time_icalls = profile::time_icalls();
     std::map<std::string, Registration*> by_name;
     for (Registration* r = g_registrations; r; r = r->next) {
         if (by_name.count(r->name)) RWARN("icalls", "implementation registered twice: %s", r->name);
@@ -355,7 +356,7 @@ bool bind_all() {
                         ic.kind = Kind::Implemented;
                         Registration* r = it->second;
                         target = r->fn;
-                        if (profile::enabled() && r->timed && r->counter) {
+                        if (profile::enabled() && r->timed && r->counter && time_icalls) {
                             if (!*r->counter) *r->counter = profile::counter(r->name);
                             target = r->timed;
                         }

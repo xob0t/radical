@@ -22,6 +22,8 @@ struct Counter {
     Counter* next = nullptr;
     // The current frame's share (frame_end), kept on the main thread alone.
     uint64_t frame_serial = 0, frame_calls = 0, frame_total_ns = 0, frame_self_ns = 0;
+    // The frame window's sums (RADICAL_PROFILE_WINDOW), kept on the main thread alone.
+    uint64_t window_calls = 0, window_total_ns = 0, window_self_ns = 0;
 };
 
 namespace detail {
@@ -133,5 +135,14 @@ void frame_begin();
 double frame_end(int frame, double work_ms, int top = 12);
 // Writes every counter as a TSV (name, calls, total ms, self ms); false if it can't.
 bool write_tsv(const char* path);
+// RADICAL_PROFILE_WINDOW=FIRST-LAST: the frames whose shares frame_end sums (frames over
+// RADICAL_PROFILE_WINDOW_MAX_MS, default 100, are left out as load stalls). Whether a window was
+// given; write_window_tsv writes its counters (name, calls, total ms, self ms, per-frame self ms) and
+// logs the top `top` by self time with the window's work and its untimed rest.
+bool window_set();
+bool write_window_tsv(const char* path, int top = 40);
+// RADICAL_PROFILE_ICALLS=0: icalls are bound directly even with the profile on (their time falls into
+// the calling scope), so script-heavy frames aren't inflated by the per-icall timer.
+bool time_icalls();
 
 }  // namespace radical::profile

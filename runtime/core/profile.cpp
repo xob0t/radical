@@ -64,6 +64,24 @@ uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
+// RADICAL_PROFILE_WINDOW (frame_end): the window, its frames, their work and their timed time.
+int g_window_lo = -1, g_window_hi = -1;
+double g_window_max_ms = 100.0;
+int g_window_frames = 0, g_window_skipped = 0;
+double g_window_work_ms = 0, g_window_covered_ms = 0;
+
+void read_env_window() {
+    const char* v = std::getenv("RADICAL_PROFILE_WINDOW");
+    int lo = -1, hi = -1;
+    if (v && std::sscanf(v, "%d-%d", &lo, &hi) == 2 && lo >= 0 && hi >= lo) {
+        g_window_lo = lo;
+        g_window_hi = hi;
+    }
+    const char* m = std::getenv("RADICAL_PROFILE_WINDOW_MAX_MS");
+    const double ms = m ? std::atof(m) : 0.0;
+    if (ms > 0) g_window_max_ms = ms;
+}
+
 // RADICAL_PROFILE_TOP: how many counters a slow frame's profile lists (default: the caller's, 12).
 int read_env_top() {
     const char* v = std::getenv("RADICAL_PROFILE_TOP");
@@ -131,6 +149,7 @@ void set_main_thread() {
     g_started_ms = platform::process_age_ms();
     detail::g_enabled.store(on, std::memory_order_relaxed);
     g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);
+    read_env_window();
     detail::g_main_set.store(true, std::memory_order_release);
     if (on) {
         RLOG("profile", "on (RADICAL_PROFILE=1): this thread's icalls, asset loads and engine phases are timed from here, "
@@ -246,6 +265,20 @@ double frame_end(int frame, double work_ms, int top) {
                  g_frame_counters.size() - size_t(top));
     }
     const double covered_ms = double(g_frame_covered_ns) * 1e-6;
+    if (g_window_lo >= 0 && frame >= g_window_lo && frame <= g_window_hi) {
+        if (work_ms > g_window_max_ms) {
+            g_window_skipped++;
+        } else {
+            g_window_frames++;
+            g_window_work_ms += work_ms;
+            g_window_covered_ms += covered_ms;
+            for (Counter* c : g_frame_counters) {
+                c->window_calls += c->frame_calls;
+                c->window_total_ns += c->frame_total_ns;
+                c->window_self_ns += c->frame_self_ns;
+            }
+        }
+    }
     g_frame_serial++;
     g_frame_counters.clear();
     g_frame_covered_ns = 0;
@@ -352,6 +385,40 @@ void log(const char* when, int top) {
             RLOG("profile", "  %9.1f ms total %9.1f ms self %9llu calls  (%zu more scripts)", s_rest_total, s_rest_self,
                  (unsigned long long)s_rest_calls, scripts.size() - size_t(script_top));
     }
+}
+
+bool window_set() { return enabled() && g_window_lo >= 0; }
+
+bool time_icalls() {
+    const char* v = std::getenv("RADICAL_PROFILE_ICALLS");
+    return !(v && std::strcmp(v, "0") == 0);
+}
+
+bool write_window_tsv(const char* path, int top) {
+    if (!window_set()) return false;
+    std::vector<Counter*> all;
+    for (Counter* c = g_counters.load(); c; c = c->next)
+        if (c->window_calls) all.push_back(c);
+    std::sort(all.begin(), all.end(), [](Counter* a, Counter* b) { return a->window_self_ns > b->window_self_ns; });
+    const double n = g_window_frames > 0 ? double(g_window_frames) : 1.0;
+    RLOG("profile", "window frames %d-%d: %d frames (%d over %.0f ms left out); work %.2f ms/frame, %.2f ms/frame in timed "
+         "scopes, %.2f ms/frame outside them (the game's own code, the collector, untimed engine work); by self time:",
+         g_window_lo, g_window_hi, g_window_frames, g_window_skipped, g_window_max_ms, g_window_work_ms / n,
+         g_window_covered_ms / n, (g_window_work_ms - g_window_covered_ms) / n);
+    for (size_t i = 0; i < all.size() && int(i) < top; i++) {
+        const Counter* c = all[i];
+        RLOG("profile", "  %7.3f ms/f self %7.3f ms/f total %8.1f calls/f  %s", double(c->window_self_ns) * 1e-6 / n,
+             double(c->window_total_ns) * 1e-6 / n, double(c->window_calls) / n, c->name);
+    }
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    std::fprintf(f, "# frames %d-%d: %d frames, %d left out; work_ms_per_frame %.3f covered_ms_per_frame %.3f\n", g_window_lo,
+                 g_window_hi, g_window_frames, g_window_skipped, g_window_work_ms / n, g_window_covered_ms / n);
+    std::fprintf(f, "name\tcalls\ttotal_ms\tself_ms\tself_ms_per_frame\n");
+    for (const Counter* c : all)
+        std::fprintf(f, "%s\t%llu\t%.3f\t%.3f\t%.4f\n", c->name, (unsigned long long)c->window_calls,
+                     double(c->window_total_ns) * 1e-6, double(c->window_self_ns) * 1e-6, double(c->window_self_ns) * 1e-6 / n);
+    return std::fclose(f) == 0;
 }
 
 bool write_tsv(const char* path) {
