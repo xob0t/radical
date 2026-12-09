@@ -103,6 +103,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     struct QueueItem {
         Object* obj = nullptr;
         bool from_inactive = false;
+        bool walk_inactive_subtree = false;
     };
     std::vector<QueueItem> queue;
     queue.reserve(roots.size() * 2 + 64);
@@ -121,13 +122,12 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     // title backgrounds or closed menus, so on inactive non-prefab scene GameObjects we only prewarm
     // Animators, ParticleSystems/ParticleSystemRenderers, Tilemaps, and referenced prefab assets —
     // e.g. inactive boss/enemy actors and pooled attack VFX waiting for SetActive(true)).
-    auto is_full_scope = [&](const Object* o) -> bool {
+    auto is_in_scene_scope = [&](const Object* o) -> bool {
         if (!o || o->is_destroyed()) return false;
         if (scope_scene_handle <= 0) return true;
         if (o->class_id == ClassID::GameObject) {
             const auto* go = static_cast<const GameObject*>(o);
             if (go->persistent_asset) return true;
-            if (!go->active_in_hierarchy()) return false;
             return go->scene_handle == scope_scene_handle || root_set.count(go) != 0;
         }
         if (o->is_component()) {
@@ -135,8 +135,21 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             if (!c->game_object) return true;
             if (c->game_object->is_destroyed()) return false;
             if (c->game_object->persistent_asset) return true;
-            if (!c->game_object->active_in_hierarchy()) return false;
             return c->game_object->scene_handle == scope_scene_handle || root_set.count(c->game_object) != 0;
+        }
+        return true;
+    };
+
+    auto is_full_scope = [&](const Object* o) -> bool {
+        if (!is_in_scene_scope(o)) return false;
+        if (scope_scene_handle <= 0) return true;
+        if (o->class_id == ClassID::GameObject) {
+            const auto* go = static_cast<const GameObject*>(o);
+            return go->persistent_asset || go->active_in_hierarchy();
+        }
+        if (o->is_component()) {
+            const auto* c = static_cast<const Component*>(o);
+            return !c->game_object || c->game_object->persistent_asset || c->game_object->active_in_hierarchy();
         }
         return true;
     };
@@ -149,15 +162,16 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     };
 
     bool current_from_inactive = false;
+    bool current_walk_inactive_subtree = false;
     auto enqueue = [&](Object* o) {
         if (!is_full_scope(o)) return;
         if (!current_from_inactive) {
             if (visited_active.insert(o).second) {
                 visited.insert(o);
-                queue.push_back({o, false});
+                queue.push_back({o, false, false});
             }
         } else {
-            if (visited.insert(o).second) queue.push_back({o, true});
+            if (visited.insert(o).second) queue.push_back({o, true, false});
         }
     };
 
@@ -165,7 +179,19 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     // GameObject is currently inactive (e.g. a boss/enemy or pooled VFX child waiting for SetActive).
     auto enqueue_inactive_component = [&](Object* o) {
         if (!o || o->is_destroyed()) return;
-        if (visited.insert(o).second) queue.push_back({o, true});
+        if (visited.insert(o).second) queue.push_back({o, true, false});
+    };
+
+    // Enqueues an inactive scene GameObject or component explicitly bound by an active
+    // PlayableDirector (e.g. an ActivationTrack-controlled cutscene/dialogue UI subtree),
+    // walking its scene-scoped GameObject/component hierarchy as speculative inactive textures.
+    auto enqueue_inactive_subtree = [&](Object* o) {
+        if (!is_in_scene_scope(o)) return;
+        if (is_full_scope(o)) {
+            enqueue(o);
+            return;
+        }
+        if (visited.insert(o).second) queue.push_back({o, true, true});
     };
 
     auto enqueue_sheet = [&](const PropertySheet& sheet) {
@@ -201,6 +227,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     while (head < queue.size()) {
         Object* o = queue[head].obj;
         current_from_inactive = queue[head].from_inactive;
+        current_walk_inactive_subtree = queue[head].walk_inactive_subtree;
         head++;
         if (!o || o->is_destroyed()) continue;
         stats.objects_visited++;
@@ -223,10 +250,16 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             }
             case ClassID::GameObject: {
                 auto* go = static_cast<GameObject*>(o);
-                for (Component* c : go->components) enqueue(c);
+                for (Component* c : go->components) {
+                    if (current_walk_inactive_subtree) enqueue_inactive_subtree(c);
+                    else enqueue(c);
+                }
                 if (Transform* tr = go->transform()) {
                     for (Transform* child : tr->children) {
-                        if (child && !child->is_destroyed() && child->game_object) enqueue(child->game_object);
+                        if (child && !child->is_destroyed() && child->game_object) {
+                            if (current_walk_inactive_subtree) enqueue_inactive_subtree(child->game_object);
+                            else enqueue(child->game_object);
+                        }
                     }
                 }
                 break;
@@ -234,7 +267,10 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             case ClassID::Transform:
             case ClassID::RectTransform: {
                 auto* tr = static_cast<Transform*>(o);
-                if (tr->game_object) enqueue(tr->game_object);
+                if (tr->game_object) {
+                    if (current_walk_inactive_subtree) enqueue_inactive_subtree(tr->game_object);
+                    else enqueue(tr->game_object);
+                }
                 break;
             }
             case ClassID::Sprite: {
@@ -365,6 +401,9 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             case ClassID::PlayableDirector: {
                 auto* pd = static_cast<PlayableDirector*>(o);
                 enqueue(pd->playable_asset());
+                for (const auto& sb : pd->scene_bindings) {
+                    enqueue_inactive_subtree(find_object(sb.value_id));
+                }
                 break;
             }
             case ClassID::MonoBehaviour: {
