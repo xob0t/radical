@@ -712,6 +712,296 @@ void test_replace() {
                    fs.data("ux0:data/save.bak") == "older",
                "backup stuck untouched");
     }
+    {
+        // Aside removal failure reports aside_left = true so the clean-directory tracker invalidates.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.fail_remove.push_back("ux0:data/save.radical-replace");
+        bool aside_left = false;
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", &aside_left), ws::kErrSuccess,
+                  "replace succeeds even if aside removal fails");
+        expect(aside_left, "failed aside removal sets aside_left=true");
+        expect(fs.data("ux0:data/save") == "new", "new save installed");
+    }
+}
+
+void test_clean_replace_dir_tracker() {
+    ws::CleanReplaceDirTracker tracker;
+    expect(!tracker.is_clean("ux0:data/save1"), "fresh dir not marked clean");
+    tracker.mark_clean("ux0:data/save1/");
+    expect(tracker.is_clean("ux0:data/save1"), "trailing slash normalized");
+    expect(tracker.is_clean("UX0:DATA/SAVE1"), "case-insensitive dir key");
+    tracker.invalidate("ux0:data/save1");
+    expect(!tracker.is_clean("ux0:data/save1"), "invalidated dir no longer clean");
+
+    tracker.mark_clean("ux0:");
+    expect(tracker.is_clean("ux0:/"), "device root normalized");
+    tracker.clear();
+    expect_eq(tracker.size(), size_t(0), "clear empties tracker");
+
+    // recover_replace_path reports dir_clean_out = true when parent has zero .radical-replace* entries.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/slot.sav", "ok");
+        bool dir_clean = false;
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing", &dir_clean), "missing slot returns false");
+        expect(dir_clean, "clean parent reports dir_clean_out=true");
+
+        fs.add_file("ux0:data/other.radical-replace", "leftover");
+        dir_clean = true;
+        expect(!ws::recover_replace_path(fs, "ux0:data/missing", &dir_clean), "unrelated aside still returns false");
+        expect(!dir_clean, "parent with unrelated aside reports dir_clean_out=false");
+    }
+
+    // delete_file with skip_aside_scan=true skips directory enumeration when caller knows dir is clean.
+    {
+        struct CountingDirFs : FakeFs {
+            int list_calls = 0;
+            bool list_dir(const std::string& dir, std::vector<ws::DirEntry>& out) {
+                ++list_calls;
+                return FakeFs::list_dir(dir, out);
+            }
+        };
+        CountingDirFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/tmp.sav", "data");
+        expect_eq(ws::delete_file(fs, "ux0:data/tmp.sav", true), ws::kErrSuccess, "delete_file clean fast path");
+        expect_eq(fs.list_calls, 0, "skip_aside_scan issues 0 list_dir calls");
+        expect(!fs.has("ux0:data/tmp.sav"), "file deleted");
+    }
+}
+
+void test_write_buffer() {
+    struct FakeSink {
+        std::string data;
+        size_t pos = 0;
+        int write_calls = 0;
+        int pwrite_calls = 0;
+        size_t max_chunk = 0;  // 0 = unlimited; >0 simulates short writes
+        int fail_after_calls = -1;
+        int fail_rc = int(0x8001001Cu);  // ENOSPC
+
+        int write(const void* p, size_t len) {
+            ++write_calls;
+            if (fail_after_calls >= 0 && (write_calls + pwrite_calls) > fail_after_calls) return fail_rc;
+            size_t n = (max_chunk > 0 && len > max_chunk) ? max_chunk : len;
+            if (pos + n > data.size()) data.resize(pos + n, '\0');
+            std::memcpy(data.data() + pos, p, n);
+            pos += n;
+            return static_cast<int>(n);
+        }
+        int pwrite(const void* p, size_t len, int64_t off) {
+            ++pwrite_calls;
+            if (fail_after_calls >= 0 && (write_calls + pwrite_calls) > fail_after_calls) return fail_rc;
+            size_t n = (max_chunk > 0 && len > max_chunk) ? max_chunk : len;
+            size_t uoff = static_cast<size_t>(off);
+            if (uoff + n > data.size()) data.resize(uoff + n, '\0');
+            std::memcpy(data.data() + uoff, p, n);
+            return static_cast<int>(n);
+        }
+    };
+
+    // 1. Many small sequential writes coalesce into 1 underlying write on flush.
+    {
+        FakeSink sink;
+        ws::WriteBuffer wb(true, 4096);
+        std::string expected;
+        for (int i = 0; i < 64; ++i) {
+            std::string chunk = "line-" + std::to_string(i) + "\n";
+            size_t out = 0;
+            expect_eq(wb.write(sink, chunk.data(), chunk.size(), false, 0, &out), 0, "small write ok");
+            expect_eq(out, chunk.size(), "small write reports full byte count");
+            expected += chunk;
+        }
+        expect(wb.dirty(), "buffer dirty before flush");
+        expect_eq(sink.write_calls, 0, "zero syscalls while fitting in buffer");
+        expect_eq(wb.flush(sink), 0, "flush ok");
+        expect(!wb.dirty(), "clean after flush");
+        expect_eq(sink.write_calls, 1, "64 small writes coalesced into 1 syscall");
+        expect(sink.data == expected, "byte-identical flushed payload");
+    }
+
+    // 2. Buffer overflow flushes automatically and handles large writes directly.
+    {
+        FakeSink sink;
+        ws::WriteBuffer wb(true, 64);
+        std::string a(40, 'a'), b(40, 'b'), big(128, 'c');
+        size_t out = 0;
+        expect_eq(wb.write(sink, a.data(), a.size(), false, 0, &out), 0, "write a");
+        expect_eq(sink.write_calls, 0, "a buffered");
+        expect_eq(wb.write(sink, b.data(), b.size(), false, 0, &out), 0, "write b triggers flush of a");
+        expect_eq(sink.write_calls, 1, "a flushed before buffering b");
+        expect_eq(wb.write(sink, big.data(), big.size(), false, 0, &out), 0, "big write flushes b and writes directly");
+        expect_eq(sink.write_calls, 3, "b flushed + big written directly");
+        expect(!wb.dirty(), "clean after direct big write");
+        expect(sink.data == a + b + big, "byte-identical combined payload");
+    }
+
+    // 3. Contiguous overlapped pwrites coalesce; non-contiguous offset flushes first.
+    {
+        FakeSink sink;
+        ws::WriteBuffer wb(true, 1024);
+        size_t out = 0;
+        expect_eq(wb.write(sink, "hello ", 6, true, 10, &out), 0, "pwrite 1");
+        expect_eq(wb.write(sink, "world", 5, true, 16, &out), 0, "contiguous pwrite 2");
+        expect_eq(sink.pwrite_calls, 0, "contiguous pwrites buffered together");
+        expect_eq(wb.write(sink, "XYZ", 3, true, 2, &out), 0, "discontiguous pwrite flushes previous");
+        expect_eq(sink.pwrite_calls, 1, "previous range flushed in 1 pwrite");
+        expect_eq(wb.flush(sink), 0, "final flush");
+        expect_eq(sink.pwrite_calls, 2, "second range flushed in 1 pwrite");
+        expect(sink.data.substr(2, 3) == "XYZ" && sink.data.substr(10, 11) == "hello world",
+               "positioned writes landed at exact offsets");
+    }
+
+    // 4. Write-through (disabled buffering) writes immediately with zero buffering.
+    {
+        FakeSink sink;
+        ws::WriteBuffer wb(false, 4096);
+        size_t out = 0;
+        expect_eq(wb.write(sink, "abc", 3, false, 0, &out), 0, "unbuffered write 1");
+        expect_eq(wb.write(sink, "def", 3, false, 0, &out), 0, "unbuffered write 2");
+        expect(!wb.dirty(), "unbuffered never dirty");
+        expect_eq(sink.write_calls, 2, "unbuffered issues 1 syscall per write");
+        expect(sink.data == "abcdef", "unbuffered payload exact");
+    }
+
+    // 5. Short-write retry loop and error propagation.
+    {
+        FakeSink sink;
+        sink.max_chunk = 5;
+        ws::WriteBuffer wb(true, 1024);
+        std::string payload = "0123456789abcdef";
+        size_t out = 0;
+        expect_eq(wb.write(sink, payload.data(), payload.size(), false, 0, &out), 0, "buffer short-write payload");
+        expect_eq(wb.flush(sink), 0, "flush retries short writes to completion");
+        expect_eq(sink.write_calls, 4, "16 bytes in 5-byte chunks = 4 writes");
+        expect(sink.data == payload, "short-write payload intact");
+    }
+    {
+        FakeSink sink;
+        sink.fail_after_calls = 0;
+        ws::WriteBuffer wb(true, 1024);
+        size_t out = 0;
+        expect_eq(wb.write(sink, "abc", 3, false, 0, &out), 0, "buffered before error");
+        int rc = wb.flush(sink);
+        expect(rc < 0 && ws::sce_err_to_win32(rc) == ws::kErrDiskFull, "flush propagates ENOSPC");
+    }
+}
+
+void test_stat_cache_and_fast_paths() {
+    // 1. Key normalization.
+    expect(ws::normalize_path_key("UX0:data\\Save1//Slot.sav/") == "ux0:data/save1/slot.sav",
+           "normalize_path_key lowercases, converts slashes, collapses repeats");
+    expect(ws::normalize_path_key("ux0:") == "ux0:/", "normalize_path_key preserves device root");
+    expect(ws::normalize_path_key("ux0:/") == "ux0:/", "normalize_path_key keeps ux0:/");
+
+    // 2. Generation-checked inserts, commits, tree invalidation, and bounded size.
+    {
+        ws::StatCache cache(4);
+        const uint64_t g0 = cache.generation();
+        ws::CachedStat st;
+        st.kind = ws::CachedPathKind::File;
+        st.size = 1234;
+        st.write_time = 9999;
+        st.has_attrs = true;
+        expect(cache.put_stat_if_unchanged(g0, "ux0:data/save1/slot.sav", st), "put_stat succeeds at current gen");
+        ws::CachedStat out;
+        expect(cache.get("UX0:DATA/SAVE1/SLOT.SAV", out) && out.kind == ws::CachedPathKind::File &&
+                   out.size == 1234 && out.has_attrs,
+               "stat cache lookup is case-insensitive and returns full attrs");
+
+        // Concurrent mutation invalidates path and bumps generation so an in-flight probe cannot poison it.
+        const uint64_t g_stale_probe = cache.generation();
+        const uint64_t g_mut = cache.invalidate("ux0:data/save1/slot.sav");
+        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate evicts path");
+        expect(cache.commit_kind(g_mut, "ux0:data/save1/slot.sav", ws::CachedPathKind::File),
+               "commit_kind succeeds at post-invalidate gen");
+        expect(cache.get("ux0:data/save1/slot.sav", out) && out.kind == ws::CachedPathKind::File && !out.has_attrs,
+               "commit_kind(File) sets has_attrs=false so GetFileAttributesExW still refreshes timestamps");
+
+        ws::CachedStat stale_miss;
+        stale_miss.kind = ws::CachedPathKind::Missing;
+        stale_miss.has_attrs = true;
+        expect(!cache.put_stat_if_unchanged(g_stale_probe, "ux0:data/save1/slot.sav", stale_miss),
+               "stale pre-mutation probe rejected");
+        expect(!cache.put_stat_if_unchanged(g_mut, "ux0:data/save1/slot.sav", stale_miss),
+               "mid-mutation probe rejected after commit_kind advances generation");
+        expect(cache.is_known_file("ux0:data/save1/slot.sav"), "committed file entry remains intact");
+
+        // Tree invalidation removes dir + descendants while preserving siblings.
+        const uint64_t g1 = cache.generation();
+        ws::CachedStat dir_st;
+        dir_st.kind = ws::CachedPathKind::Dir;
+        dir_st.has_attrs = true;
+        cache.put_stat_if_unchanged(g1, "ux0:data/save1", dir_st);
+        cache.put_stat_if_unchanged(g1, "ux0:data/save2/slot.sav", st);
+        cache.invalidate_tree("ux0:data/save1");
+        expect(!cache.get("ux0:data/save1", out), "invalidate_tree removes dir");
+        expect(!cache.get("ux0:data/save1/slot.sav", out), "invalidate_tree removes descendant");
+        expect(cache.is_known_file("ux0:data/save2/slot.sav"), "invalidate_tree keeps sibling dir");
+
+        // Bounded capacity clears cleanly on overflow.
+        const uint64_t g2 = cache.generation();
+        cache.put_stat_if_unchanged(g2, "ux0:data/a", st);
+        cache.put_stat_if_unchanged(g2, "ux0:data/b", st);
+        cache.put_stat_if_unchanged(g2, "ux0:data/c", st);
+        cache.put_stat_if_unchanged(g2, "ux0:data/d", st);
+        expect(cache.size() <= 4, "stat cache stays within capacity bound");
+    }
+
+    // 3. replace_file with known_target_file + known_repl_file skips both upfront stats while
+    //    keeping crash-safe parking and exact Win32 error rollback on unexpected ENOENT.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.reset_counts();
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "", nullptr, true, true), 0u,
+                  "known-file replace succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file replace issues 0 stat calls");
+        expect_eq(fs.rename_calls, 2, "known-file replace still uses crash-safe 2-rename parking");
+        expect_eq(fs.remove_calls, 1, "known-file replace removes parked file");
+        expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl"), "known-file replace installed new data");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/repl", "new");
+        expect_eq(ws::replace_file(fs, "ux0:data/missing", "ux0:data/repl", "", nullptr, true, true), 2u,
+                  "stale known_target_file ENOENT maps to ERROR_FILE_NOT_FOUND");
+        expect(fs.data("ux0:data/repl") == "new", "stale known_target_file keeps repl untouched");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/missing_repl", "", nullptr, true, true), 2u,
+                  "stale known_repl_file ENOENT rolls back target and returns ERROR_FILE_NOT_FOUND");
+        expect(fs.data("ux0:data/save") == "old" && fs.count() == size_t(2),
+               "stale known_repl_file restores target with no leftover aside");
+    }
+
+    // 4. move_file overwrite and delete_file with known-file hints issue 0 stat calls.
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/a", "new");
+        fs.add_file("ux0:data/b", "old");
+        fs.reset_counts();
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting, nullptr, true, true), 0u,
+                  "known-file move overwrite succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file move overwrite issues 0 stat calls");
+        expect(fs.data("ux0:data/b") == "new" && !fs.has("ux0:data/a"), "known-file move overwrite result");
+
+        fs.reset_counts();
+        expect_eq(ws::delete_file(fs, "ux0:data/b", true, true), 0u, "known-file delete succeeds");
+        expect_eq(fs.stat_calls, 0, "known-file delete issues 0 stat calls");
+        expect(!fs.has("ux0:data/b"), "known-file delete removed file");
+    }
 }
 
 }  // namespace
@@ -725,6 +1015,9 @@ int main() {
     test_move();
     test_replace();
     test_recover_replace_leftovers();
+    test_clean_replace_dir_tracker();
+    test_write_buffer();
+    test_stat_cache_and_fast_paths();
     if (failed) {
         std::fprintf(stderr, "%d check(s) failed\n", failed);
         return 1;

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -357,3 +358,40 @@ bool write_tsv(const char* path) {
 }
 
 }  // namespace radical::profile
+
+namespace {
+struct CProfileScopeToken {
+    alignas(radical::profile::Scope) unsigned char storage[sizeof(radical::profile::Scope)];
+    bool active;
+};
+static_assert(sizeof(CProfileScopeToken) <= 64, "CProfileScopeToken exceeds 64-byte ABI buffer");
+}  // namespace
+
+extern "C" {
+
+int radical_profile_is_enabled() {
+    return (radical::profile::enabled() && radical::profile::on_main()) ? 1 : 0;
+}
+
+void* radical_profile_get_counter(const char* name) {
+    return name ? static_cast<void*>(radical::profile::counter(name)) : nullptr;
+}
+
+void radical_profile_scope_enter(void* counter, void* token, size_t token_size) {
+    if (!token || token_size < sizeof(CProfileScopeToken)) return;
+    auto* t = static_cast<CProfileScopeToken*>(token);
+    t->active = false;
+    if (!counter) return;
+    new (t->storage) radical::profile::Scope(static_cast<radical::profile::Counter*>(counter));
+    t->active = true;
+}
+
+void radical_profile_scope_leave(void* token) {
+    if (!token) return;
+    auto* t = static_cast<CProfileScopeToken*>(token);
+    if (!t->active) return;
+    reinterpret_cast<radical::profile::Scope*>(t->storage)->~Scope();
+    t->active = false;
+}
+
+}  // extern "C"

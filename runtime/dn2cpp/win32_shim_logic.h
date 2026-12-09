@@ -1,8 +1,8 @@
 // Platform-independent pieces of the PS Vita Win32/NT shim (dn2cpp_win32_vita_shim.cpp):
 // error mapping, wildcard matching, FILETIME conversion, FILE_FULL_DIR_INFORMATION packing,
-// and the MoveFileEx / ReplaceFile sequences over an abstract filesystem. Header-only so
-// tests/core/win32_shim_logic_test.cpp runs them on the PC host against a fake filesystem.
-// MIT License.
+// write buffering, clean-directory tracking, and the MoveFileEx / ReplaceFile sequences over an
+// abstract filesystem. Header-only so tests/core/win32_shim_logic_test.cpp runs them on the PC
+// host against a fake filesystem. MIT License.
 #pragma once
 
 #include <algorithm>
@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -80,7 +81,9 @@ constexpr uint32_t kMoveFileReplaceExisting = 0x1u;
 
 // POSIX errno values carried in the low 16 bits of SCE_ERROR_ERRNO_* (0x8001xxxx).
 constexpr int kSceEnoent = 2;
+constexpr int kSceEio = 5;
 constexpr int kSceEexist = 17;
+constexpr int kSceErrIo = static_cast<int>(0x80010005u);
 
 inline int sce_errno(int rc) { return static_cast<int>(static_cast<uint32_t>(rc) & 0xFFFFu); }
 
@@ -493,7 +496,8 @@ RecoverStats recover_replace_dir(Fs& fs, const std::string& dir, std::vector<Dir
 // highest-ranked leftover (e.g. `-last`, `2`, `1`, ``) when stacked leftovers exist and cleaning
 // older/stale ones without touching unrelated files. Returns true iff `path` was restored.
 template <class Fs>
-bool recover_replace_path(Fs& fs, const std::string& path) {
+bool recover_replace_path(Fs& fs, const std::string& path, bool* dir_clean_out = nullptr) {
+    if (dir_clean_out) *dir_clean_out = false;
     if (path.empty()) return false;
     std::string dummy;
     if (parse_replace_aside(path, dummy)) return false;
@@ -502,12 +506,19 @@ bool recover_replace_path(Fs& fs, const std::string& path) {
     if (parent.empty() || name.empty()) return false;
     std::vector<DirEntry> entries;
     if (!fs.list_dir(parent, entries)) return false;
+    bool any_aside_in_dir = false;
     std::vector<DirEntry> target_entries;
     for (DirEntry& de : entries) {
         std::string base;
-        if (equal_ci(de.name, name) || (!de.is_dir && parse_replace_aside(de.name, base) && equal_ci(base, name))) {
+        const bool is_aside = !de.is_dir && parse_replace_aside(de.name, base);
+        if (is_aside) any_aside_in_dir = true;
+        if (equal_ci(de.name, name) || (is_aside && equal_ci(base, name))) {
             target_entries.push_back(std::move(de));
         }
+    }
+    if (!any_aside_in_dir) {
+        if (dir_clean_out) *dir_clean_out = true;
+        return false;
     }
     return recover_replace_dir(fs, parent, target_entries).restored > 0;
 }
@@ -539,18 +550,27 @@ size_t remove_replace_asides(Fs& fs, const std::string& path) {
 // `<path>.radical-replace*` parking leftovers so a deliberately deleted file cannot come back from
 // a stale aside on a subsequent lookup or startup sweep.
 template <class Fs>
-uint32_t delete_file(Fs& fs, const std::string& path) {
+uint32_t delete_file(Fs& fs, const std::string& path, bool skip_aside_scan = false, bool known_file = false) {
     if (path.empty()) return kErrPathNotFound;
+    if (known_file) {
+        int rc = fs.remove(path);
+        if (rc >= 0) {
+            if (!skip_aside_scan) remove_replace_asides(fs, path);
+            return kErrSuccess;
+        }
+        if (!skip_aside_scan && sce_errno(rc) == kSceEnoent && remove_replace_asides(fs, path) > 0) return kErrSuccess;
+        return lookup_error(fs, path, rc);
+    }
     bool is_dir = false;
     int rc = fs.stat(path, &is_dir);
     if (rc >= 0 && is_dir) return kErrAccessDenied;
     if (rc >= 0) {
         rc = fs.remove(path);
         if (rc < 0) return lookup_error(fs, path, rc);
-        remove_replace_asides(fs, path);
+        if (!skip_aside_scan) remove_replace_asides(fs, path);
         return kErrSuccess;
     }
-    if (sce_errno(rc) == kSceEnoent && remove_replace_asides(fs, path) > 0) return kErrSuccess;
+    if (!skip_aside_scan && sce_errno(rc) == kSceEnoent && remove_replace_asides(fs, path) > 0) return kErrSuccess;
     return lookup_error(fs, path, rc);
 }
 
@@ -687,14 +707,18 @@ int rename_aside(Fs& fs, const std::string& path, std::string& aside_out) {
 // is replaced only with MOVEFILE_REPLACE_EXISTING and only after `src` is known to exist: it is
 // parked under a sibling name, `src` renamed into place, and restored if that rename fails.
 template <class Fs>
-uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint32_t flags) {
+uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint32_t flags, bool* aside_left = nullptr,
+                   bool known_src_file = false, bool known_dst_file = false) {
+    if (aside_left) *aside_left = false;
     if (src.empty() || dst.empty()) return kErrInvalidParam;
     if (equal_ci(src, dst)) {
-        bool src_dir = false;
-        int rc = fs.stat(src, &src_dir);
-        if (rc < 0) return lookup_error(fs, src, rc);
+        if (!known_src_file) {
+            bool src_dir = false;
+            int rc = fs.stat(src, &src_dir);
+            if (rc < 0) return lookup_error(fs, src, rc);
+        }
         if (src == dst) return kErrSuccess;
-        rc = fs.rename(src, dst);  // case-only rename
+        int rc = fs.rename(src, dst);  // case-only rename
         return rc < 0 ? sce_err_to_win32(rc) : kErrSuccess;
     }
 
@@ -707,13 +731,19 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
         int rc = fs.rename(src, dst);
         if (rc >= 0) return kErrSuccess;
 
-        int src_rc = fs.stat(src, &src_dir);
-        if (src_rc < 0) return lookup_error(fs, src, src_rc);
-        if (sce_errno(rc) != kSceEexist) return lookup_error(fs, dst, rc);
+        if (!known_src_file || sce_errno(rc) != kSceEexist) {
+            int src_rc = fs.stat(src, &src_dir);
+            if (src_rc < 0) return lookup_error(fs, src, src_rc);
+            if (sce_errno(rc) != kSceEexist) return lookup_error(fs, dst, rc);
+        }
 
         if (!(flags & kMoveFileReplaceExisting)) return kErrAlreadyExists;
-        int drc = fs.stat(dst, &dst_dir);
-        if (drc >= 0 && (dst_dir || src_dir)) return kErrAccessDenied;
+        if (!known_dst_file) {
+            int drc = fs.stat(dst, &dst_dir);
+            if (drc >= 0 && (dst_dir || src_dir)) return kErrAccessDenied;
+        } else if (src_dir) {
+            return kErrAccessDenied;
+        }
     } else {
         // Non-ux0: mount points are not assumed to refuse overwriting on rename; stat both ends
         // first so MOVEFILE_REPLACE_EXISTING=0 and directory checks cannot be bypassed.
@@ -734,10 +764,10 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
     if (rc < 0) return sce_err_to_win32(rc);
     rc = fs.rename(src, dst);
     if (rc < 0) {
-        fs.rename(aside, dst);
+        if (fs.rename(aside, dst) < 0 && aside_left) *aside_left = true;
         return sce_err_to_win32(rc);
     }
-    fs.remove(aside);
+    if (fs.remove(aside) < 0 && aside_left) *aside_left = true;
     return kErrSuccess;
 }
 
@@ -747,16 +777,25 @@ uint32_t move_file(Fs& fs, const std::string& src, const std::string& dst, uint3
 // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves it under the backup (or parking) name.
 // Note: Vita's ux0: sceIoRename rejects overwriting an existing file with EEXIST (0x80010011),
 // so parking `target` before moving `repl` into place is required for crash safety.
+// When `known_target_file` / `known_repl_file` are true (from a coherent stat cache), the
+// upfront stat checks are skipped while keeping identical crash-safe parking and error rollback.
 template <class Fs>
-uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl, const std::string& backup) {
+uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl, const std::string& backup,
+                      bool* aside_left = nullptr, bool known_target_file = false, bool known_repl_file = false) {
+    if (aside_left) *aside_left = false;
     if (target.empty() || repl.empty()) return kErrInvalidParam;
-    bool is_dir = false;
-    int rc = fs.stat(repl, &is_dir);
-    if (rc < 0) return lookup_error(fs, repl, rc);
-    if (is_dir) return kErrAccessDenied;
-    rc = fs.stat(target, &is_dir);
-    if (rc < 0) return lookup_error(fs, target, rc);
-    if (is_dir) return kErrAccessDenied;
+    if (!known_repl_file) {
+        bool is_dir = false;
+        int rc = fs.stat(repl, &is_dir);
+        if (rc < 0) return lookup_error(fs, repl, rc);
+        if (is_dir) return kErrAccessDenied;
+    }
+    if (!known_target_file) {
+        bool is_dir = false;
+        int rc = fs.stat(target, &is_dir);
+        if (rc < 0) return lookup_error(fs, target, rc);
+        if (is_dir) return kErrAccessDenied;
+    }
     if (equal_ci(target, repl)) return kErrSharingViolation;
 
     std::string aside;
@@ -765,17 +804,333 @@ uint32_t replace_file(Fs& fs, const std::string& target, const std::string& repl
         // Remove any prior backup directly (ENOENT is fine; a directory or locked file fails).
         int rrc = fs.remove(backup);
         if (rrc < 0 && sce_errno(rrc) != kSceEnoent) return kErrUnableToRemoveReplaced;
-        if (fs.rename(target, backup) < 0) return kErrUnableToRemoveReplaced;
+        int mrc = fs.rename(target, backup);
+        if (mrc < 0) {
+            if (known_target_file && sce_errno(mrc) == kSceEnoent) return lookup_error(fs, target, mrc);
+            return kErrUnableToRemoveReplaced;
+        }
         aside = backup;
     } else {
-        if (rename_aside(fs, target, aside) < 0) return kErrUnableToRemoveReplaced;
+        int arc = rename_aside(fs, target, aside);
+        if (arc < 0) {
+            if (known_target_file && sce_errno(arc) == kSceEnoent) return lookup_error(fs, target, arc);
+            return kErrUnableToRemoveReplaced;
+        }
     }
-    if (fs.rename(repl, target) < 0) {
-        if (fs.rename(aside, target) >= 0) return kErrUnableToMoveReplacement;
+    int rrc = fs.rename(repl, target);
+    if (rrc < 0) {
+        if (fs.rename(aside, target) >= 0) {
+            if (known_repl_file && sce_errno(rrc) == kSceEnoent) return lookup_error(fs, repl, rrc);
+            return kErrUnableToMoveReplacement;
+        }
+        if (backup.empty() && aside_left) *aside_left = true;
         return kErrUnableToMoveReplacement2;
     }
-    if (backup.empty()) fs.remove(aside);
+    if (backup.empty() && fs.remove(aside) < 0 && aside_left) *aside_left = true;
     return kErrSuccess;
 }
+
+// --- Clean-directory tracker for `.radical-replace*` recovery -------------------------------
+//
+// Avoids repeated directory scans (sceIoDopen + sceIoDread) on ENOENT lookups and DeleteFileW
+// once a directory has been verified free of `.radical-replace*` leftovers (by startup sweep,
+// directory enumeration, CreateDirectoryW, or a prior ENOENT scan). Paths are normalized
+// case-insensitively with trailing slashes stripped (preserving device roots like "ux0:/").
+
+inline std::string normalize_dir_key(const std::string& dir) {
+    std::string k = ascii_lower_str(dir);
+    while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
+    if (!k.empty() && k.back() == ':') k.push_back('/');
+    return k;
+}
+
+inline bool has_replace_aside(const std::vector<DirEntry>& entries) {
+    std::string dummy;
+    for (const DirEntry& de : entries) {
+        if (!de.is_dir && parse_replace_aside(de.name, dummy)) return true;
+    }
+    return false;
+}
+
+class CleanReplaceDirTracker {
+public:
+    bool is_clean(const std::string& dir) const {
+        if (dir.empty()) return false;
+        return clean_.count(normalize_dir_key(dir)) != 0;
+    }
+    void mark_clean(const std::string& dir) {
+        if (dir.empty()) return;
+        clean_.insert(normalize_dir_key(dir));
+    }
+    void invalidate(const std::string& dir) {
+        if (dir.empty()) return;
+        clean_.erase(normalize_dir_key(dir));
+    }
+    void clear() { clean_.clear(); }
+    size_t size() const { return clean_.size(); }
+
+private:
+    std::unordered_set<std::string> clean_;
+};
+
+// --- Coherent path-kind and stat cache ------------------------------------------------------
+//
+// Caches path existence/kind (Missing/File/Dir/Other) and optional full stat metadata (size +
+// FILETIMEs) to eliminate redundant sceIoGetstat calls across File.Exists, Directory.Exists,
+// GetFileAttributesExW, ReplaceFileW, MoveFileExW, DeleteFileW, and CreateDirectoryW.
+//
+// Generation counter makes lock-free syscall probing race-free: every mutation invalidates the
+// path and increments `generation_` BEFORE the syscall, and post-syscall inserts/updates only
+// apply if `generation_` still matches (with post-mutation commits advancing `generation_` so
+// concurrent probes that ran mid-mutation cannot poison the cache with transient ENOENT).
+
+enum class CachedPathKind : uint8_t {
+    Missing = 0,  // matches DN2CPP_PAL_PATH_MISSING
+    File = 1,     // matches DN2CPP_PAL_PATH_FILE
+    Dir = 2,      // matches DN2CPP_PAL_PATH_DIR
+    Other = 3,    // matches DN2CPP_PAL_PATH_OTHER
+};
+
+struct CachedStat {
+    CachedPathKind kind = CachedPathKind::Missing;
+    int64_t size = 0;
+    int64_t creation_time = 0;  // FILETIME
+    int64_t access_time = 0;
+    int64_t write_time = 0;
+    bool has_attrs = false;     // true when size + FILETIMEs are populated (or kind == Missing)
+};
+
+inline std::string normalize_path_key(const std::string& path) {
+    std::string k;
+    k.reserve(path.size());
+    for (unsigned char c : path) {
+        char ch = (c == '\\') ? '/' : static_cast<char>(ascii_lower(c));
+        // Collapse repeated slashes (e.g. "ux0:/a//b" -> "ux0:/a/b").
+        if (ch == '/' && !k.empty() && k.back() == '/') continue;
+        k.push_back(ch);
+    }
+    while (k.size() > 1 && k.back() == '/' && k[k.size() - 2] != ':') k.pop_back();
+    if (!k.empty() && k.back() == ':') k.push_back('/');
+    return k;
+}
+
+class StatCache {
+public:
+    static constexpr size_t kDefaultMaxEntries = 512;
+
+    explicit StatCache(size_t max_entries = kDefaultMaxEntries)
+        : max_entries_(max_entries ? max_entries : kDefaultMaxEntries) {}
+
+    uint64_t generation() const { return generation_; }
+    size_t size() const { return entries_.size(); }
+
+    bool get(const std::string& path, CachedStat& out) const {
+        if (path.empty()) return false;
+        auto it = entries_.find(normalize_path_key(path));
+        if (it == entries_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    bool is_known_file(const std::string& path) const {
+        CachedStat st;
+        return get(path, st) && st.kind == CachedPathKind::File;
+    }
+
+    bool is_known_dir(const std::string& path) const {
+        CachedStat st;
+        return get(path, st) && st.kind == CachedPathKind::Dir;
+    }
+
+    // Stores a read-only probe result if no mutation happened since `expected_gen`.
+    bool put_stat_if_unchanged(uint64_t expected_gen, const std::string& path, const CachedStat& st) {
+        if (path.empty() || expected_gen != generation_) return false;
+        insert_bounded(normalize_path_key(path), st);
+        return true;
+    }
+
+    // Invalidates `path` before a mutating syscall and returns the new generation token.
+    uint64_t invalidate(const std::string& path) {
+        ++generation_;
+        if (!path.empty()) entries_.erase(normalize_path_key(path));
+        return generation_;
+    }
+
+    // Invalidates `dir` and all cached descendants under `dir/`.
+    uint64_t invalidate_tree(const std::string& dir) {
+        ++generation_;
+        if (dir.empty()) return generation_;
+        const std::string key = normalize_path_key(dir);
+        const std::string prefix = (!key.empty() && key.back() == '/') ? key : (key + "/");
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->first == key ||
+                (it->first.size() > prefix.size() && it->first.compare(0, prefix.size(), prefix) == 0)) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return generation_;
+    }
+
+    // Commits a known kind after a successful mutation. Advances `generation_` when applied so
+    // any concurrent probe that ran mid-mutation cannot overwrite the committed state.
+    bool commit_kind(uint64_t expected_gen, const std::string& path, CachedPathKind kind) {
+        if (path.empty() || expected_gen != generation_) return false;
+        ++generation_;
+        CachedStat st;
+        st.kind = kind;
+        st.has_attrs = (kind == CachedPathKind::Missing);
+        insert_bounded(normalize_path_key(path), st);
+        return true;
+    }
+
+    uint64_t clear() {
+        ++generation_;
+        entries_.clear();
+        return generation_;
+    }
+
+private:
+    void insert_bounded(std::string key, const CachedStat& st) {
+        auto it = entries_.find(key);
+        if (it != entries_.end()) {
+            it->second = st;
+            return;
+        }
+        if (entries_.size() >= max_entries_) entries_.clear();
+        entries_.emplace(std::move(key), st);
+    }
+
+    size_t max_entries_;
+    uint64_t generation_ = 1;
+    std::unordered_map<std::string, CachedStat> entries_;
+};
+
+// --- Per-handle write buffer ----------------------------------------------------------------
+//
+// Coalesces small sequential or contiguous-overlapped WriteFile calls into a single underlying
+// write syscall (flushed on buffer-full, discontinuity, ReadFile, stat/truncate, FlushFileBuffers,
+// or CloseHandle — never adding per-write sync). Lazily allocates storage only on first write.
+//
+// Sink provides:
+//   int write(const void* data, size_t len);                  // >= 0 bytes written, < 0 SCE error
+//   int pwrite(const void* data, size_t len, int64_t offset); // >= 0 bytes written, < 0 SCE error
+
+constexpr size_t kDefaultWriteBufCapacity = 256 * 1024;
+
+class WriteBuffer {
+public:
+    explicit WriteBuffer(bool enabled = true, size_t capacity = kDefaultWriteBufCapacity)
+        : enabled_(enabled), capacity_(capacity ? capacity : kDefaultWriteBufCapacity) {}
+
+    bool enabled() const { return enabled_; }
+    bool dirty() const { return !buf_.empty(); }
+    size_t buffered_bytes() const { return buf_.size(); }
+
+    template <class Sink>
+    int flush(Sink& sink) {
+        if (buf_.empty()) return 0;
+        const size_t total = buf_.size();
+        size_t written = 0;
+        int rc = write_all(sink, buf_.data(), total, has_offset_, base_offset_, &written);
+        if (rc < 0) {
+            if (written > 0 && written < total) {
+                buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(written));
+                if (has_offset_) base_offset_ += static_cast<int64_t>(written);
+            } else if (written >= total) {
+                clear_state();
+            }
+            return rc;
+        }
+        clear_state();
+        return 0;
+    }
+
+    template <class Sink>
+    int write(Sink& sink, const void* data, size_t len, bool positioned, int64_t offset, size_t* out_written) {
+        if (out_written) *out_written = 0;
+        if (len == 0) return 0;
+        if (!enabled_) {
+            size_t done = 0;
+            int rc = write_all(sink, static_cast<const uint8_t*>(data), len, positioned, offset, &done);
+            if (rc < 0) return rc;
+            if (out_written) *out_written = done;
+            return 0;
+        }
+
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        const bool mode_mismatch = !buf_.empty() && (has_offset_ != positioned ||
+                                                     (positioned && offset != base_offset_ + static_cast<int64_t>(buf_.size())));
+        if (mode_mismatch) {
+            int rc = flush(sink);
+            if (rc < 0) return rc;
+        }
+
+        if (buf_.empty() && len >= capacity_) {
+            size_t done = 0;
+            int rc = write_all(sink, bytes, len, positioned, offset, &done);
+            if (rc < 0) return rc;
+            if (out_written) *out_written = done;
+            return 0;
+        }
+
+        if (buf_.size() + len > capacity_) {
+            int rc = flush(sink);
+            if (rc < 0) return rc;
+            if (len >= capacity_) {
+                size_t done = 0;
+                int wrc = write_all(sink, bytes, len, positioned, offset, &done);
+                if (wrc < 0) return wrc;
+                if (out_written) *out_written = done;
+                return 0;
+            }
+        }
+
+        if (buf_.empty()) {
+            has_offset_ = positioned;
+            base_offset_ = positioned ? offset : 0;
+        }
+        buf_.insert(buf_.end(), bytes, bytes + len);
+        if (out_written) *out_written = len;
+        return 0;
+    }
+
+    void discard() { clear_state(); }
+
+private:
+    void clear_state() {
+        buf_.clear();
+        has_offset_ = false;
+        base_offset_ = 0;
+    }
+
+    template <class Sink>
+    static int write_all(Sink& sink, const uint8_t* ptr, size_t len, bool positioned, int64_t offset,
+                         size_t* out_written) {
+        size_t pos = 0;
+        while (pos < len) {
+            int rc = positioned ? sink.pwrite(ptr + pos, len - pos, offset + static_cast<int64_t>(pos))
+                                : sink.write(ptr + pos, len - pos);
+            if (rc < 0) {
+                if (out_written) *out_written = pos;
+                return rc;
+            }
+            if (rc == 0) {
+                if (out_written) *out_written = pos;
+                return kSceErrIo;
+            }
+            pos += static_cast<size_t>(rc);
+        }
+        if (out_written) *out_written = pos;
+        return 0;
+    }
+
+    bool enabled_ = true;
+    size_t capacity_ = kDefaultWriteBufCapacity;
+    std::vector<uint8_t> buf_;
+    bool has_offset_ = false;
+    int64_t base_offset_ = 0;
+};
 
 }  // namespace radical::win32shim

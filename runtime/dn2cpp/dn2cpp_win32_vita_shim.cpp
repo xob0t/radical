@@ -2,6 +2,7 @@
 // transpiling on a Windows host SDK (CreateFileW, ReadFile, WriteFile,
 // QueryPerformanceCounter, etc.), backed directly by vitasdk sceIo and
 // sceKernelGetProcessTimeWide(). MIT License.
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -27,29 +28,201 @@
 // descriptors and the loader's pool keeps some, so the game's own files open through it. Weak, for a link without it.
 extern "C" int radical_io_open(const char* path, int flags, int mode, int held) __attribute__((weak));
 extern "C" int radical_io_close(int fd, int held) __attribute__((weak));
+extern "C" int radical_profile_is_enabled() __attribute__((weak));
+extern "C" void* radical_profile_get_counter(const char* name) __attribute__((weak));
+extern "C" void radical_profile_scope_enter(void* counter, void* token, size_t token_size) __attribute__((weak));
+extern "C" void radical_profile_scope_leave(void* token) __attribute__((weak));
 #endif
 
 namespace {
+
+#ifdef __vita__
+struct Win32ProfileScope {
+    alignas(8) unsigned char token_[64];
+    bool active_ = false;
+    explicit Win32ProfileScope(void* (*get_counter)()) {
+        if (!radical_profile_is_enabled || !radical_profile_is_enabled()) return;
+        void* c = get_counter();
+        if (!c || !radical_profile_scope_enter) return;
+        radical_profile_scope_enter(c, token_, sizeof(token_));
+        active_ = true;
+    }
+    ~Win32ProfileScope() {
+        if (active_ && radical_profile_scope_leave) radical_profile_scope_leave(token_);
+    }
+    Win32ProfileScope(const Win32ProfileScope&) = delete;
+    Win32ProfileScope& operator=(const Win32ProfileScope&) = delete;
+};
+
+#define WIN32_PROFILE_SCOPE(var_name, counter_name)                                                \
+    Win32ProfileScope var_name([]() -> void* {                                                     \
+        static void* c = radical_profile_get_counter ? radical_profile_get_counter(counter_name)   \
+                                                     : nullptr;                                    \
+        return c;                                                                                  \
+    })
+#else
+#define WIN32_PROFILE_SCOPE(var_name, counter_name) ((void)0)
+#endif
 
 namespace ws = radical::win32shim;
 using namespace radical::win32shim;
 
 thread_local uint32_t g_last_error = 0;
 
+struct FdEntry {
+    std::mutex mu;
+    int fd = -1;
+    bool writable = false;
+    bool counted_dirty = false;
+    std::string path;
+    WriteBuffer wbuf;
+
+    explicit FdEntry(int f, bool buffer_writes, bool is_writable = false, std::string p = {})
+        : fd(f), writable(is_writable), path(std::move(p)), wbuf(buffer_writes) {}
+};
+
 std::mutex g_fd_table_mu;
-std::unordered_map<int, std::shared_ptr<std::mutex>> g_fd_mutexes;
+std::unordered_map<int, std::shared_ptr<FdEntry>> g_fd_entries;
+std::atomic<int32_t> g_dirty_write_fds{0};
 
-std::shared_ptr<std::mutex> get_fd_mutex(int fd) {
-    std::lock_guard<std::mutex> lk(g_fd_table_mu);
-    auto& m = g_fd_mutexes[fd];
-    if (!m) m = std::make_shared<std::mutex>();
-    return m;
+// Leaf lock guarding g_stat_cache: never calls sceIo* or acquires any other lock while held.
+std::mutex g_stat_cache_mu;
+StatCache g_stat_cache;
+
+uint64_t stat_cache_generation() {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.generation();
 }
 
-void erase_fd_mutex(int fd) {
-    std::lock_guard<std::mutex> lk(g_fd_table_mu);
-    g_fd_mutexes.erase(fd);
+bool stat_cache_get(const std::string& path, CachedStat& out) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.get(path, out);
 }
+
+bool stat_cache_is_known_file(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.is_known_file(path);
+}
+
+bool stat_cache_is_known_dir(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.is_known_dir(path);
+}
+
+void stat_cache_put_stat(uint64_t expected_gen, const std::string& path, const CachedStat& st) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    g_stat_cache.put_stat_if_unchanged(expected_gen, path, st);
+}
+
+uint64_t stat_cache_invalidate(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.invalidate(path);
+}
+
+uint64_t stat_cache_invalidate_two(const std::string& a, const std::string& b) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    g_stat_cache.invalidate(a);
+    return g_stat_cache.invalidate(b);
+}
+
+uint64_t stat_cache_invalidate_three(const std::string& a, const std::string& b, const std::string& c) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    g_stat_cache.invalidate(a);
+    g_stat_cache.invalidate(b);
+    return c.empty() ? g_stat_cache.generation() : g_stat_cache.invalidate(c);
+}
+
+uint64_t stat_cache_invalidate_tree(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.invalidate_tree(dir);
+}
+
+void stat_cache_commit_kind(uint64_t expected_gen, const std::string& path, CachedPathKind kind) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    g_stat_cache.commit_kind(expected_gen, path, kind);
+}
+
+void stat_cache_commit_move_or_replace(uint64_t expected_gen, const std::string& removed_src,
+                                       const std::string& written_dst, const std::string& backup_dst = {}) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    if (expected_gen != g_stat_cache.generation()) return;
+    uint64_t gen = expected_gen;
+    if (g_stat_cache.commit_kind(gen, removed_src, CachedPathKind::Missing)) gen = g_stat_cache.generation();
+    if (g_stat_cache.commit_kind(gen, written_dst, CachedPathKind::File)) gen = g_stat_cache.generation();
+    if (!backup_dst.empty()) g_stat_cache.commit_kind(gen, backup_dst, CachedPathKind::File);
+}
+
+std::shared_ptr<FdEntry> register_fd_entry(int fd, bool buffer_writes, bool is_writable, std::string path) {
+    auto e = std::make_shared<FdEntry>(fd, buffer_writes, is_writable, std::move(path));
+    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    g_fd_entries[fd] = e;
+    return e;
+}
+
+std::shared_ptr<FdEntry> get_fd_entry(int fd) {
+    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    auto& e = g_fd_entries[fd];
+    if (!e) e = std::make_shared<FdEntry>(fd, false);
+    return e;
+}
+
+void erase_fd_entry(int fd) {
+    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    g_fd_entries.erase(fd);
+}
+
+void update_dirty_flag_locked(FdEntry& e) {
+    const bool now_dirty = e.wbuf.dirty();
+    if (now_dirty && !e.counted_dirty) {
+        e.counted_dirty = true;
+        g_dirty_write_fds.fetch_add(1, std::memory_order_release);
+    } else if (!now_dirty && e.counted_dirty) {
+        e.counted_dirty = false;
+        g_dirty_write_fds.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+#ifdef __vita__
+struct VitaFdSink {
+    int fd;
+    int write(const void* data, size_t len) {
+        WIN32_PROFILE_SCOPE(prof_swr, "win32io: sceIoWrite");
+        return sceIoWrite(fd, data, static_cast<SceSize>(len));
+    }
+    int pwrite(const void* data, size_t len, int64_t offset) {
+        WIN32_PROFILE_SCOPE(prof_pwr, "win32io: sceIoPwrite");
+        return sceIoPwrite(fd, data, static_cast<SceSize>(len), static_cast<SceOff>(offset));
+    }
+};
+
+int flush_fd_entry_locked(FdEntry& e) {
+    if (!e.wbuf.dirty()) return 0;
+    if (!e.path.empty()) stat_cache_invalidate(e.path);
+    VitaFdSink sink{e.fd};
+    int rc = e.wbuf.flush(sink);
+    update_dirty_flag_locked(e);
+    if (!e.path.empty()) stat_cache_invalidate(e.path);
+    return rc;
+}
+
+void flush_all_dirty_write_fds() {
+    if (g_dirty_write_fds.load(std::memory_order_acquire) == 0) return;
+    std::vector<std::shared_ptr<FdEntry>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(g_fd_table_mu);
+        snapshot.reserve(g_fd_entries.size());
+        for (const auto& kv : g_fd_entries) {
+            if (kv.second) snapshot.push_back(kv.second);
+        }
+    }
+    for (const auto& e : snapshot) {
+        std::lock_guard<std::mutex> lk(e->mu);
+        if (e->fd >= 0 && e->wbuf.dirty()) (void)flush_fd_entry_locked(*e);
+    }
+}
+#else
+void flush_all_dirty_write_fds() {}
+#endif
 
 // dn2cpp's dn2cpp_pinvoke_capture_last_error reads errno off Windows, and CoreLib compares the
 // captured value with Win32 codes, so errno carries the Win32 code too, as in SetLastError.
@@ -230,8 +403,20 @@ void fill_dir_entry_times(DirEntry& de, const SceIoStat& st) {
 // a parked `.radical-replace*` file while another thread is mid-replace. Leaf lock: only calls
 // sceIo* while held (never acquires g_fd_table_mu, g_dir_mu, g_find_mu, or fd_pool locks).
 std::mutex g_replace_mu;
+CleanReplaceDirTracker g_clean_dirs;  // guarded by g_replace_mu
+// Monotonic seqlock counter around MoveFileExW / ReplaceFileW: odd while a replace is in flight,
+// even when idle. Allows ENOENT lookups in known-clean directories to skip directory scans safely.
+std::atomic<uint64_t> g_replace_seq{0};
+
+struct ReplaceSeqGuard {
+    ReplaceSeqGuard() { g_replace_seq.fetch_add(1, std::memory_order_acq_rel); }
+    ~ReplaceSeqGuard() { g_replace_seq.fetch_add(1, std::memory_order_release); }
+    ReplaceSeqGuard(const ReplaceSeqGuard&) = delete;
+    ReplaceSeqGuard& operator=(const ReplaceSeqGuard&) = delete;
+};
 
 bool read_dir_entries_raw(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+    WIN32_PROFILE_SCOPE(prof_dir, "win32io: sceIoDopen+Dread");
     out.clear();
     SceUID dfd = sceIoDopen(path.c_str());
     if (dfd < 0) {
@@ -255,16 +440,54 @@ bool read_dir_entries_raw(const std::string& path, std::vector<DirEntry>& out, i
     return true;
 }
 
+CachedStat make_cached_stat_from_sce(const SceIoStat& st) {
+    CachedStat cs;
+    if (SCE_S_ISDIR(st.st_mode)) cs.kind = CachedPathKind::Dir;
+    else if (SCE_S_ISREG(st.st_mode)) cs.kind = CachedPathKind::File;
+    else cs.kind = CachedPathKind::Other;
+    cs.size = (cs.kind != CachedPathKind::Dir && st.st_size > 0) ? static_cast<int64_t>(st.st_size) : 0;
+    cs.creation_time = sce_datetime_to_filetime(st.st_ctime);
+    cs.access_time = sce_datetime_to_filetime(st.st_atime);
+    cs.write_time = sce_datetime_to_filetime(st.st_mtime);
+    cs.has_attrs = true;
+    return cs;
+}
+
 // The sceIo filesystem for ws::move_file / ws::replace_file / ws::delete_file / recovery.
 struct VitaFs {
+    bool use_cache = true;
     int stat(const std::string& path, bool* is_dir) {
+        if (use_cache) {
+            CachedStat cs;
+            if (stat_cache_get(path, cs)) {
+                if (cs.kind == CachedPathKind::Missing) return static_cast<int>(0x80010002u);  // ENOENT
+                *is_dir = (cs.kind == CachedPathKind::Dir);
+                return 0;
+            }
+        }
+        WIN32_PROFILE_SCOPE(prof_st, "win32io: VitaFs.stat");
+        const uint64_t gen = stat_cache_generation();
         SceIoStat st{};
         int rc = sceIoGetstat(path.c_str(), &st);
-        if (rc >= 0) *is_dir = SCE_S_ISDIR(st.st_mode) != 0;
+        if (rc >= 0) {
+            *is_dir = SCE_S_ISDIR(st.st_mode) != 0;
+            stat_cache_put_stat(gen, path, make_cached_stat_from_sce(st));
+        } else if (sce_errno(rc) == kSceEnoent) {
+            CachedStat miss;
+            miss.kind = CachedPathKind::Missing;
+            miss.has_attrs = true;
+            stat_cache_put_stat(gen, path, miss);
+        }
         return rc;
     }
-    int remove(const std::string& path) { return sceIoRemove(path.c_str()); }
-    int rename(const std::string& from, const std::string& to) { return sceIoRename(from.c_str(), to.c_str()); }
+    int remove(const std::string& path) {
+        WIN32_PROFILE_SCOPE(prof_rm, "win32io: VitaFs.remove");
+        return sceIoRemove(path.c_str());
+    }
+    int rename(const std::string& from, const std::string& to) {
+        WIN32_PROFILE_SCOPE(prof_rn, "win32io: VitaFs.rename");
+        return sceIoRename(from.c_str(), to.c_str());
+    }
     bool list_dir(const std::string& dir, std::vector<DirEntry>& out) { return read_dir_entries_raw(dir, out); }
 };
 #endif
@@ -277,8 +500,10 @@ bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, i
     if (!read_dir_entries_raw(path, out, sce_rc)) return false;
     // Recover or clean any interrupted `.radical-replace*` parking files in this directory
     // (0 syscalls when no `.radical-replace*` entry is present).
-    VitaFs fs;
-    ws::recover_replace_dir(fs, path, out);
+    VitaFs fs{false};
+    RecoverStats rs = ws::recover_replace_dir(fs, path, out);
+    if (rs.restored > 0 || rs.removed > 0) stat_cache_invalidate_tree(path);
+    if (!ws::has_replace_aside(out)) g_clean_dirs.mark_clean(path);
     return true;
 #else
     (void)path;
@@ -551,6 +776,7 @@ uint32_t GetLongPathNameW(void* short_path, void* long_path, uint32_t buffer_len
 
 intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode, void* sec_attrs,
                      int32_t creation_disp, int32_t flags_and_attrs, intptr_t template_file) {
+    WIN32_PROFILE_SCOPE(prof_cf, "win32io: CreateFileW");
     (void)share_mode;
     (void)sec_attrs;
     (void)template_file;
@@ -566,7 +792,11 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     constexpr uint32_t kFileWriteData = 0x0002u;
     constexpr uint32_t kFileAppendData = 0x0004u;
     constexpr uint32_t kFileFlagBackupSemantics = 0x02000000u;
+    constexpr uint32_t kFileFlagNoBuffering = 0x20000000u;
+    constexpr uint32_t kFileFlagWriteThrough = 0x80000000u;
     const uint32_t acc = static_cast<uint32_t>(desired_access);
+
+    flush_all_dirty_write_fds();
 
     // A directory opens only with FILE_FLAG_BACKUP_SEMANTICS (FileSystemEnumerator's root handle);
     // without it sceIoOpen fails on the directory, as CreateFileW does.
@@ -608,18 +838,38 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     }
     if (acc & kFileAppendData) flags |= SCE_O_APPEND;
 
-    int fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+    const uint64_t seq_before = g_replace_seq.load(std::memory_order_acquire);
+    const bool may_create_or_modify = want_w || (flags & (SCE_O_CREAT | SCE_O_TRUNC)) != 0;
+    if (may_create_or_modify) stat_cache_invalidate(path);
+    int fd = -1;
+    {
+        WIN32_PROFILE_SCOPE(prof_open, "win32io: sceIoOpen");
+        fd = radical_io_open ? radical_io_open(path.c_str(), flags, 0777, 1) : sceIoOpen(path.c_str(), flags, 0777);
+    }
     if (fd < 0 && sce_errno(fd) == kSceEnoent &&
         (creation_disp == 3 /* OPEN_EXISTING */ || creation_disp == 5 /* TRUNCATE_EXISTING */)) {
+        const uint64_t seq_after = g_replace_seq.load(std::memory_order_acquire);
+        const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
         bool retry = false;
         {
             std::lock_guard<std::mutex> lk(g_replace_mu);
-            bool exists_dir = false;
-            if (fs.stat(path, &exists_dir) >= 0) {
-                // A concurrent move_file/replace_file finished installing `path` while we waited.
-                retry = true;
-            } else if (ws::recover_replace_path(fs, path)) {
-                retry = true;
+            const std::string parent = parent_dir(path);
+            if (replace_raced || !g_clean_dirs.is_clean(parent)) {
+                WIN32_PROFILE_SCOPE(prof_rec, "win32io: CreateFileW.recover");
+                VitaFs raw_fs{false};
+                bool exists_dir = false;
+                if (raw_fs.stat(path, &exists_dir) >= 0) {
+                    // A concurrent move_file/replace_file finished installing `path` while we waited.
+                    retry = true;
+                } else {
+                    bool dir_clean = false;
+                    if (ws::recover_replace_path(raw_fs, path, &dir_clean)) {
+                        stat_cache_invalidate(path);
+                        retry = true;
+                    } else if (dir_clean) {
+                        g_clean_dirs.mark_clean(parent);
+                    }
+                }
             }
         }
         if (retry) {
@@ -632,6 +882,17 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
         set_win_err(err);
         return -1;
     }
+    if (may_create_or_modify) stat_cache_invalidate(path);
+    if (want_w) {
+        std::string dummy_base;
+        if (ws::parse_replace_aside(path, dummy_base)) {
+            std::lock_guard<std::mutex> lk(g_replace_mu);
+            g_clean_dirs.invalidate(parent_dir(path));
+        }
+    }
+    const bool buffer_writes =
+        want_w && ((static_cast<uint32_t>(flags_and_attrs) & (kFileFlagWriteThrough | kFileFlagNoBuffering)) == 0);
+    register_fd_entry(fd, buffer_writes, may_create_or_modify, std::move(path));
     set_win_err(kErrSuccess);
     return fd_to_handle(fd);
 #else
@@ -644,6 +905,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
 }
 
 int32_t CloseHandle(intptr_t handle) {
+    WIN32_PROFILE_SCOPE(prof_cl, "win32io: CloseHandle");
     if (is_dir_handle(handle)) {
         if (!close_dir_handle(handle)) {
             set_win_err(kErrInvalidHandle);
@@ -657,23 +919,38 @@ int32_t CloseHandle(intptr_t handle) {
         set_win_err(kErrInvalidHandle);
         return 0;
     }
-    auto mu = get_fd_mutex(fd);
-    std::lock_guard<std::mutex> lk(*mu);
+    auto entry = get_fd_entry(fd);
+    std::lock_guard<std::mutex> lk(entry->mu);
 #ifdef __vita__
+    int flush_rc = flush_fd_entry_locked(*entry);
+    if (entry->wbuf.dirty()) {
+        entry->wbuf.discard();
+        update_dirty_flag_locked(*entry);
+    }
     int rc = radical_io_close ? radical_io_close(fd, 1) : sceIoClose(fd);
-    erase_fd_mutex(fd);
+    if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
+    entry->fd = -1;
+    erase_fd_entry(fd);
+    if (flush_rc < 0) {
+        set_win_err(sce_err_to_win32(flush_rc));
+        return 0;
+    }
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
     }
 #else
-    erase_fd_mutex(fd);
+    entry->wbuf.discard();
+    update_dirty_flag_locked(*entry);
+    entry->fd = -1;
+    erase_fd_entry(fd);
 #endif
     set_win_err(kErrSuccess);
     return 1;
 }
 
 int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_read, void* overlapped) {
+    WIN32_PROFILE_SCOPE(prof_rd, "win32io: ReadFile");
     int fd = file_fd(handle);
     if (fd < 0) return 0;
     if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
@@ -681,8 +958,13 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
         return 0;
     }
 #ifdef __vita__
-    auto mu = get_fd_mutex(fd);
-    std::lock_guard<std::mutex> lk(*mu);
+    auto entry = get_fd_entry(fd);
+    std::lock_guard<std::mutex> lk(entry->mu);
+    int flush_rc = flush_fd_entry_locked(*entry);
+    if (flush_rc < 0) {
+        set_win_err(sce_err_to_win32(flush_rc));
+        return 0;
+    }
     int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
@@ -713,6 +995,7 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
 }
 
 int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_written, void* overlapped) {
+    WIN32_PROFILE_SCOPE(prof_wr, "win32io: WriteFile");
     int fd = file_fd(handle);
     if (fd < 0) return 0;
     if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
@@ -720,25 +1003,29 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
         return 0;
     }
 #ifdef __vita__
-    auto mu = get_fd_mutex(fd);
-    std::lock_guard<std::mutex> lk(*mu);
-    int rc = 0;
+    auto entry = get_fd_entry(fd);
+    std::lock_guard<std::mutex> lk(entry->mu);
+    bool positioned = false;
+    int64_t off = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
-        int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
+        off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
         if (off < 0) {
             set_win_err(kErrNegativeSeek);
             return 0;
         }
-        rc = sceIoPwrite(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
-    } else {
-        rc = sceIoWrite(fd, buffer, static_cast<SceSize>(num_bytes));
+        positioned = true;
     }
+    VitaFdSink sink{fd};
+    size_t done = 0;
+    int rc = entry->wbuf.write(sink, buffer, static_cast<size_t>(num_bytes), positioned, off, &done);
+    update_dirty_flag_locked(*entry);
+    if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
     }
-    if (bytes_written) *static_cast<int32_t*>(bytes_written) = rc;
+    if (bytes_written) *static_cast<int32_t*>(bytes_written) = static_cast<int32_t>(done);
     set_win_err(kErrSuccess);
     return 1;
 #else
@@ -752,12 +1039,18 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
 }
 
 int32_t FlushFileBuffers(intptr_t handle) {
+    WIN32_PROFILE_SCOPE(prof_fl, "win32io: FlushFileBuffers");
     int fd = file_fd(handle);
     if (fd < 0) return 0;
 #ifdef __vita__
-    auto mu = get_fd_mutex(fd);
-    std::lock_guard<std::mutex> lk(*mu);
-    int rc = sceIoSyncByFd(fd, 0);
+    auto entry = get_fd_entry(fd);
+    std::lock_guard<std::mutex> lk(entry->mu);
+    int rc = flush_fd_entry_locked(*entry);
+    if (rc < 0) {
+        set_win_err(sce_err_to_win32(rc));
+        return 0;
+    }
+    rc = sceIoSyncByFd(fd, 0);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
         return 0;
@@ -771,15 +1064,21 @@ int32_t FlushFileBuffers(intptr_t handle) {
 }
 
 int32_t DeleteFileW(void* file_name) {
+    WIN32_PROFILE_SCOPE(prof_del, "win32io: DeleteFileW");
     std::string path = utf16_path_to_vita_utf8(file_name);
     if (path.empty()) {
         set_win_err(kErrPathNotFound);
         return 0;
     }
 #ifdef __vita__
+    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
     VitaFs fs;
-    uint32_t err = ws::delete_file(fs, path);
+    const bool skip_aside_scan = g_clean_dirs.is_clean(parent_dir(path));
+    const bool known_file = stat_cache_is_known_file(path);
+    const uint64_t gen = stat_cache_invalidate(path);
+    uint32_t err = ws::delete_file(fs, path, skip_aside_scan, known_file);
+    if (err == kErrSuccess) stat_cache_commit_kind(gen, path, CachedPathKind::Missing);
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
 #else
@@ -822,8 +1121,13 @@ int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* 
     int fd = file_fd(handle);
     if (fd < 0) return 0;
 #ifdef __vita__
-    auto mu = get_fd_mutex(fd);
-    std::lock_guard<std::mutex> lk(*mu);
+    auto entry = get_fd_entry(fd);
+    std::lock_guard<std::mutex> lk(entry->mu);
+    int flush_rc = flush_fd_entry_locked(*entry);
+    if (flush_rc < 0) {
+        set_win_err(sce_err_to_win32(flush_rc));
+        return 0;
+    }
     SceIoStat io_st{};
     int rc = sceIoGetstatByFd(fd, &io_st);
     if (rc < 0) {
@@ -861,11 +1165,18 @@ int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* in
             set_win_err(kErrInvalidParam);
             return 0;
         }
-        auto mu = get_fd_mutex(fd);
-        std::lock_guard<std::mutex> lk(*mu);
+        auto entry = get_fd_entry(fd);
+        std::lock_guard<std::mutex> lk(entry->mu);
+        int flush_rc = flush_fd_entry_locked(*entry);
+        if (flush_rc < 0) {
+            set_win_err(sce_err_to_win32(flush_rc));
+            return 0;
+        }
         SceIoStat io_st{};
         io_st.st_size = static_cast<SceOff>(new_len);
+        if (!entry->path.empty()) stat_cache_invalidate(entry->path);
         int rc = sceIoChstatByFd(fd, &io_st, SCE_CST_SIZE);
+        if (!entry->path.empty()) stat_cache_invalidate(entry->path);
         if (rc < 0) {
             set_win_err(sce_err_to_win32(rc));
             return 0;
@@ -914,11 +1225,21 @@ int32_t CreateDirectoryW(void* path_name, void* sec_attrs) {
         return 0;
     }
 #ifdef __vita__
+    if (stat_cache_is_known_dir(path)) {
+        set_win_err(kErrAlreadyExists);
+        return 0;
+    }
+    const uint64_t gen = stat_cache_invalidate(path);
     int rc = sceIoMkdir(path.c_str(), 0777);
     if (rc < 0) {
         VitaFs fs;
         set_win_err(lookup_error(fs, path, rc));  // EEXIST -> ERROR_ALREADY_EXISTS, missing parent -> 3
         return 0;
+    }
+    stat_cache_commit_kind(gen, path, CachedPathKind::Dir);
+    {
+        std::lock_guard<std::mutex> lk(g_replace_mu);
+        g_clean_dirs.mark_clean(path);
     }
     set_win_err(kErrSuccess);
     return 1;
@@ -935,7 +1256,8 @@ int32_t RemoveDirectoryW(void* path_name) {
         return 0;
     }
 #ifdef __vita__
-    VitaFs fs;
+    const uint64_t gen = stat_cache_invalidate_tree(path);
+    VitaFs fs{false};
     bool is_dir = false;
     int rc = fs.stat(path, &is_dir);
     if (rc >= 0 && !is_dir) {
@@ -946,6 +1268,11 @@ int32_t RemoveDirectoryW(void* path_name) {
     if (rc < 0) {
         set_win_err(lookup_error(fs, path, rc));
         return 0;
+    }
+    stat_cache_commit_kind(gen, path, CachedPathKind::Missing);
+    {
+        std::lock_guard<std::mutex> lk(g_replace_mu);
+        g_clean_dirs.invalidate(path);
     }
     set_win_err(kErrSuccess);
     return 1;
@@ -962,6 +1289,7 @@ int32_t DeleteVolumeMountPointW(void* mount_point) {
 }
 
 int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_info) {
+    WIN32_PROFILE_SCOPE(prof_attr, "win32io: GetFileAttributesExW");
     if (!file_name || !file_info || info_level != 0 /* GetFileExInfoStandard */) {
         set_win_err(kErrInvalidParam);
         return 0;
@@ -972,32 +1300,79 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
         return 0;
     }
 #ifdef __vita__
+    flush_all_dirty_write_fds();
+    auto fill_from_cached = [&](const CachedStat& cs) {
+        auto* dst = static_cast<WinFileAttributeData*>(file_info);
+        std::memset(dst, 0, sizeof(*dst));
+        const bool is_dir = (cs.kind == CachedPathKind::Dir);
+        dst->file_attributes = static_cast<int32_t>(is_dir ? kFileAttrDirectory : kFileAttrNormal);
+        put_filetime(dst->creation_time, cs.creation_time);
+        put_filetime(dst->last_access_time, cs.access_time);
+        put_filetime(dst->last_write_time, cs.write_time);
+        uint64_t sz = (!is_dir && cs.size > 0) ? static_cast<uint64_t>(cs.size) : 0ULL;
+        dst->file_size_low = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
+        dst->file_size_high = static_cast<uint32_t>(sz >> 32);
+        set_win_err(kErrSuccess);
+    };
+
+    const uint64_t seq_before = g_replace_seq.load(std::memory_order_acquire);
+    CachedStat cached;
+    if (stat_cache_get(path, cached) && cached.has_attrs) {
+        if (cached.kind != CachedPathKind::Missing) {
+            fill_from_cached(cached);
+            return 1;
+        }
+        const uint64_t seq_after = g_replace_seq.load(std::memory_order_acquire);
+        const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
+        bool clean = false;
+        if (!replace_raced) {
+            std::lock_guard<std::mutex> lk(g_replace_mu);
+            clean = g_clean_dirs.is_clean(parent_dir(path));
+        }
+        if (clean) {
+            VitaFs fs;
+            set_win_err(lookup_error(fs, path, static_cast<int>(0x80010002u)));
+            return 0;
+        }
+    }
+
+    const uint64_t stat_gen = stat_cache_generation();
     SceIoStat st{};
     int rc = sceIoGetstat(path.c_str(), &st);
     if (rc < 0 && sce_errno(rc) == kSceEnoent) {
+        const uint64_t seq_after = g_replace_seq.load(std::memory_order_acquire);
+        const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
         std::lock_guard<std::mutex> lk(g_replace_mu);
-        rc = sceIoGetstat(path.c_str(), &st);
-        if (rc < 0 && sce_errno(rc) == kSceEnoent) {
-            VitaFs fs;
-            if (ws::recover_replace_path(fs, path)) rc = sceIoGetstat(path.c_str(), &st);
+        const std::string parent = parent_dir(path);
+        if (replace_raced || !g_clean_dirs.is_clean(parent)) {
+            WIN32_PROFILE_SCOPE(prof_rec, "win32io: GetFileAttributesExW.recover");
+            rc = sceIoGetstat(path.c_str(), &st);
+            if (rc < 0 && sce_errno(rc) == kSceEnoent) {
+                VitaFs raw_fs{false};
+                bool dir_clean = false;
+                if (ws::recover_replace_path(raw_fs, path, &dir_clean)) {
+                    stat_cache_invalidate(path);
+                    rc = sceIoGetstat(path.c_str(), &st);
+                } else if (dir_clean) {
+                    g_clean_dirs.mark_clean(parent);
+                }
+            }
         }
     }
     if (rc < 0) {
+        if (sce_errno(rc) == kSceEnoent) {
+            CachedStat miss;
+            miss.kind = CachedPathKind::Missing;
+            miss.has_attrs = true;
+            stat_cache_put_stat(stat_gen, path, miss);
+        }
         VitaFs fs;
         set_win_err(lookup_error(fs, path, rc));
         return 0;
     }
-    auto* dst = static_cast<WinFileAttributeData*>(file_info);
-    std::memset(dst, 0, sizeof(*dst));
-    const bool is_dir = SCE_S_ISDIR(st.st_mode) != 0;
-    dst->file_attributes = static_cast<int32_t>(is_dir ? kFileAttrDirectory : kFileAttrNormal);
-    put_filetime(dst->creation_time, sce_datetime_to_filetime(st.st_ctime));
-    put_filetime(dst->last_access_time, sce_datetime_to_filetime(st.st_atime));
-    put_filetime(dst->last_write_time, sce_datetime_to_filetime(st.st_mtime));
-    uint64_t sz = (!is_dir && st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
-    dst->file_size_low = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
-    dst->file_size_high = static_cast<uint32_t>(sz >> 32);
-    set_win_err(kErrSuccess);
+    CachedStat fresh = make_cached_stat_from_sce(st);
+    stat_cache_put_stat(stat_gen, path, fresh);
+    fill_from_cached(fresh);
     return 1;
 #else
     set_win_err(kErrNotSupported);
@@ -1006,12 +1381,38 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
 }
 
 int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
+    WIN32_PROFILE_SCOPE(prof_mv, "win32io: MoveFileExW");
     std::string src = utf16_path_to_vita_utf8(existing_name);
     std::string dst = utf16_path_to_vita_utf8(new_name);
 #ifdef __vita__
+    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
+    ReplaceSeqGuard seq_guard;
     VitaFs fs;
-    uint32_t err = ws::move_file(fs, src, dst, flags);
+    const bool known_src_file = stat_cache_is_known_file(src);
+    const bool known_dst_file = stat_cache_is_known_file(dst);
+    const bool known_src_dir = stat_cache_is_known_dir(src);
+    const uint64_t gen = known_src_dir ? (stat_cache_invalidate_tree(src), stat_cache_invalidate_tree(dst))
+                                       : stat_cache_invalidate_two(src, dst);
+    bool aside_left = false;
+    uint32_t err = ws::move_file(fs, src, dst, flags, &aside_left, known_src_file, known_dst_file);
+    if (aside_left) {
+        g_clean_dirs.invalidate(parent_dir(dst));
+    } else if (err == kErrSuccess) {
+        std::string dummy_base;
+        if (ws::parse_replace_aside(dst, dummy_base)) g_clean_dirs.invalidate(parent_dir(dst));
+        if (known_src_file) {
+            stat_cache_commit_move_or_replace(gen, src, dst);
+        } else {
+            // May have renamed a directory: invalidate cached subtrees and clean-dir keys.
+            stat_cache_invalidate_tree(src);
+            stat_cache_invalidate_tree(dst);
+            bool is_dir = false;
+            if (g_clean_dirs.size() > 0 && g_clean_dirs.is_clean(src) && fs.stat(dst, &is_dir) >= 0 && is_dir) {
+                g_clean_dirs.clear();
+            }
+        }
+    }
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
 #else
@@ -1023,6 +1424,7 @@ int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
 
 int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_name, int32_t flags, intptr_t exclude,
                      intptr_t reserved) {
+    WIN32_PROFILE_SCOPE(prof_rep, "win32io: ReplaceFileW");
     (void)flags;  // REPLACEFILE_IGNORE_MERGE_ERRORS: there is no metadata to merge
     (void)exclude;
     (void)reserved;
@@ -1030,9 +1432,21 @@ int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_n
     std::string repl = utf16_path_to_vita_utf8(replacement_name);
     std::string backup = utf16_path_to_vita_utf8(backup_name);
 #ifdef __vita__
+    flush_all_dirty_write_fds();
     std::lock_guard<std::mutex> lk(g_replace_mu);
+    ReplaceSeqGuard seq_guard;
     VitaFs fs;
-    uint32_t err = ws::replace_file(fs, target, repl, backup);
+    const bool known_target_file = stat_cache_is_known_file(target);
+    const bool known_repl_file = stat_cache_is_known_file(repl);
+    const uint64_t gen = stat_cache_invalidate_three(target, repl, backup);
+    bool aside_left = false;
+    uint32_t err = ws::replace_file(fs, target, repl, backup, &aside_left, known_target_file, known_repl_file);
+    if (aside_left) g_clean_dirs.invalidate(parent_dir(target));
+    if (err == kErrSuccess) {
+        stat_cache_commit_move_or_replace(gen, repl, target, backup);
+    } else {
+        stat_cache_invalidate_three(target, repl, backup);
+    }
     set_win_err(err);
     return err == kErrSuccess ? 1 : 0;
 #else
@@ -1043,6 +1457,7 @@ int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_n
 
 intptr_t FindFirstFileExW(void* file_name, uint32_t info_level, void* find_data, uint32_t search_op,
                           intptr_t search_filter, int32_t additional_flags) {
+    WIN32_PROFILE_SCOPE(prof_ff, "win32io: FindFirstFileExW");
     (void)info_level;
     (void)search_op;
     (void)search_filter;
@@ -1189,6 +1604,7 @@ uint32_t NtCreateFile(void* file_handle, uint32_t desired_access, void* object_a
 int32_t NtQueryDirectoryFile(intptr_t file_handle, intptr_t event, intptr_t apc_routine, intptr_t apc_context,
                              void* io_status_block, intptr_t file_info_buf, uint32_t length, uint32_t info_class,
                              uint8_t return_single_entry, void* file_name, uint8_t restart_scan) {
+    WIN32_PROFILE_SCOPE(prof_qd, "win32io: NtQueryDirectoryFile");
     (void)event;
     (void)apc_routine;
     (void)apc_context;
@@ -1341,7 +1757,10 @@ size_t radical_win32_recover_replace_tree(const char* root) {
         {
             std::lock_guard<std::mutex> lk(g_replace_mu);
             if (!read_dir_entries_raw(cur.dir, entries)) continue;
-            rs = ws::recover_replace_dir(fs, cur.dir, entries);
+            VitaFs raw_fs{false};
+            rs = ws::recover_replace_dir(raw_fs, cur.dir, entries);
+            if (rs.restored > 0 || rs.removed > 0) stat_cache_invalidate_tree(cur.dir);
+            if (!ws::has_replace_aside(entries)) g_clean_dirs.mark_clean(cur.dir);
         }
         total += rs.restored + rs.removed;
         if (cur.depth < kMaxDepth) {
@@ -1354,6 +1773,39 @@ size_t radical_win32_recover_replace_tree(const char* root) {
 #else
     return 0;
 #endif
+}
+
+void radical_win32_flush_dirty_writes() { flush_all_dirty_write_fds(); }
+
+int radical_vita_stat_cache_get_kind(const char* path) {
+    if (!path || !*path) return -1;
+    CachedStat cs;
+    if (!stat_cache_get(path, cs)) return -1;
+    return static_cast<int>(cs.kind);
+}
+
+uint64_t radical_vita_stat_cache_generation() { return stat_cache_generation(); }
+
+void radical_vita_stat_cache_put_stat(uint64_t expected_gen, const char* path, int kind, int64_t size, int64_t ctime_ft,
+                                      int64_t atime_ft, int64_t mtime_ft) {
+    if (!path || !*path || kind < 0 || kind > 3) return;
+    CachedStat cs;
+    cs.kind = static_cast<CachedPathKind>(kind);
+    cs.size = size;
+    cs.creation_time = ctime_ft;
+    cs.access_time = atime_ft;
+    cs.write_time = mtime_ft;
+    cs.has_attrs = true;
+    stat_cache_put_stat(expected_gen, path, cs);
+}
+
+uint64_t radical_vita_stat_cache_invalidate(const char* path) {
+    return stat_cache_invalidate(path ? std::string(path) : std::string());
+}
+
+void radical_vita_stat_cache_commit_kind(uint64_t expected_gen, const char* path, int kind) {
+    if (!path || !*path || kind < 0 || kind > 3) return;
+    stat_cache_commit_kind(expected_gen, path, static_cast<CachedPathKind>(kind));
 }
 
 }  // extern "C"
