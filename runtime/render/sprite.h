@@ -23,6 +23,7 @@ public:
     struct SecondaryTexture {
         std::string name;
         Texture2D* texture = nullptr;
+        mutable int32_t prop_id = 0;  // lazily cached property_id(name)
     };
 
     Texture2D* texture = nullptr;
