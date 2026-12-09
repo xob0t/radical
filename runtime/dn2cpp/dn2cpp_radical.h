@@ -102,6 +102,7 @@ struct RadicalClassDesc {
     const RadicalFieldDesc* fields;
     const RadicalMethodDesc* methods;
     void (*cctor_ensure)();
+    const std::atomic<int8_t>* cctor_done;  // dn2cpp's own X__done flag (released only after .cctor finishes), or nullptr
     int32_t instance_size;
     int32_t value_size;
     uint32_t il_flags;           // ECMA-335 TypeAttributes
@@ -119,7 +120,7 @@ static_assert(sizeof(void*) == 4 || sizeof(void*) == 8, "Unexpected pointer widt
 static_assert(sizeof(RadicalTypeDesc) == (sizeof(void*) == 4 ? 16u : 32u));
 static_assert(sizeof(RadicalFieldDesc) == (sizeof(void*) == 4 ? 24u : 40u));
 static_assert(sizeof(RadicalMethodDesc) == (sizeof(void*) == 4 ? 24u : 40u));
-static_assert(sizeof(RadicalClassDesc) == (sizeof(void*) == 4 ? 76u : 128u));
+static_assert(sizeof(RadicalClassDesc) == (sizeof(void*) == 4 ? 80u : 136u));
 
 struct RadicalAssemblyDesc {
     const char* assembly_name;   // e.g. "Assembly-CSharp"
