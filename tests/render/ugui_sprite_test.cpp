@@ -646,6 +646,43 @@ void test_mesh_and_canvas_renderer_reuse() {
     cr->set_mesh(nullptr);
     expect(cr->data()->mesh_version == mv2, "CanvasRenderer::set_mesh(nullptr) on empty renderer is a no-op");
 
+    // 6. CanvasRenderer::mesh_all_alpha_zero tracks 4-component vertex COLOR channels (UNorm8 and Float32).
+    m->clear(false);
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v_a), 4);
+    m->set_indices(0, 0, i_a, 6, false, 0);
+    cr->set_mesh(m);
+    expect(!cr->mesh_all_alpha_zero, "CanvasMesh without COLOR channel is not all_alpha_zero");
+
+    const uint8_t c_zero8[16] = {255, 128, 64, 0, 255, 255, 255, 0, 0, 0, 0, 0, 10, 20, 30, 0};
+    m->set_channel(3, gfx::AttribFormat::UNorm8, 4, c_zero8, 4);
+    cr->set_mesh(m);
+    expect(cr->mesh_all_alpha_zero, "CanvasMesh with UNorm8 all-zero alpha sets mesh_all_alpha_zero");
+
+    uint8_t c_one8[16];
+    std::memcpy(c_one8, c_zero8, sizeof(c_one8));
+    c_one8[11] = 1;
+    m->set_channel(3, gfx::AttribFormat::UNorm8, 4, c_one8, 4);
+    cr->set_mesh(m);
+    expect(!cr->mesh_all_alpha_zero, "CanvasMesh with any non-zero UNorm8 alpha clears mesh_all_alpha_zero");
+
+    const float c_zerof[16] = {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0};
+    m->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(c_zerof), 4);
+    cr->set_mesh(m);
+    expect(cr->mesh_all_alpha_zero, "CanvasMesh with Float32 all-zero alpha sets mesh_all_alpha_zero");
+
+    float c_onef[16];
+    std::memcpy(c_onef, c_zerof, sizeof(c_onef));
+    c_onef[7] = 0.25f;
+    m->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(c_onef), 4);
+    cr->set_mesh(m);
+    expect(!cr->mesh_all_alpha_zero, "CanvasMesh with any positive Float32 alpha clears mesh_all_alpha_zero");
+
+    m->set_channel(3, gfx::AttribFormat::UNorm8, 4, c_zero8, 4);
+    cr->set_mesh(m);
+    expect(cr->mesh_all_alpha_zero, "CanvasMesh re-sets mesh_all_alpha_zero when fading back to 0");
+    cr->set_mesh(nullptr);
+    expect(!cr->mesh_all_alpha_zero, "CanvasRenderer::set_mesh(nullptr) resets mesh_all_alpha_zero");
+
     retire_object(m);
     retire_object(go);
     flush_graveyard();

@@ -118,6 +118,15 @@ inline void swizzle_blocks(uint8_t* dst, const uint8_t* src, uint32_t w, uint32_
     const bool pot = (w & (w - 1u)) == 0 && (h & (h - 1u)) == 0;
     if (pot) {
         switch (elem_bytes) {
+            case 1:
+                detail::swizzle_tiled_fixed<1>(dst, src, w, h, src_pitch);
+                return;
+            case 2:
+                detail::swizzle_tiled_fixed<2>(dst, src, w, h, src_pitch);
+                return;
+            case 4:
+                detail::swizzle_tiled_fixed<4>(dst, src, w, h, src_pitch);
+                return;
             case 8:
                 detail::swizzle_tiled_fixed<8>(dst, src, w, h, src_pitch);
                 return;

@@ -164,6 +164,7 @@ class Program {
 public:
     virtual ~Program() = default;
     Stage stage = Stage::Vertex;
+    std::string debug_name;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
 };
@@ -339,6 +340,10 @@ public:
     virtual void set_scissor(const Viewport& v) = 0;
     // Clears inside the viewport (colour), or all of the depth target.
     virtual void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) = 0;
+    // Hint for tile-based GPUs (sceGxm): depth/stencil contents of `depth` (null: back buffer's) are
+    // dead after the current pass (e.g. at present() or release_temporary()) so the next scene on it
+    // does not force-load stale depth/stencil tiles. Backends that always keep depth/stencil ignore it.
+    virtual void discard_depth_stencil(Texture* /*depth*/) {}
     // Constants for one slot (constant buffer register), copied at the call.
     virtual void set_constants(Stage stage, int slot, const void* data, size_t size) = 0;
     // Versioned variant of set_constants: when content_version != 0, it uniquely identifies the
@@ -404,6 +409,7 @@ public:
     virtual void gpu_frame_begin(int /*frame*/) {}
     virtual void gpu_stage_begin(GpuStage /*stage*/) {}
     virtual void gpu_stage_end(GpuStage /*stage*/) {}
+    virtual void gpu_set_pass_label(const char* /*label*/) {}
     virtual void gpu_frame_end() {}
     virtual void gpu_collect_timings(std::vector<GpuFrameTiming>& /*out*/, bool /*flush*/ = false) {}
     virtual uint64_t gpu_ring_skipped() const { return 0; }

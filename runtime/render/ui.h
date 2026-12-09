@@ -197,6 +197,7 @@ public:
     bool has_pop_instruction = false;
     bool has_rect_clipping = false;
     bool has_moved = false;
+    bool mesh_all_alpha_zero = false;  // cached from mesh_data's 4-component COLOR channel; fits padding before data_
     std::unique_ptr<Data> data_;
 
     const Data* data() const { return data_.get(); }
