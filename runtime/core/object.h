@@ -100,6 +100,13 @@ void set_object_destroy_hook(ObjectDestroyHook hook);
 
 class GameObject;
 
+// Monotonic epochs for AnimatorBindCache and PPtr/target invalidation (defined in object.cpp).
+uint64_t object_retire_epoch() noexcept;
+uint64_t instance_id_change_epoch() noexcept;
+uint64_t compact_name_rename_epoch() noexcept;
+uint64_t compact_name_any_write_epoch() noexcept;
+void note_compact_name_write(bool was_nonempty) noexcept;
+
 // Compact interned nullable string for Object::name: 1 pointer (8 B x64 / 4 B ARMv7), zero
 // heap allocations when empty (attached Components share their GameObject's name), and ref-counted
 // deduplication across objects so repeated scene/prefab names share one allocation.
@@ -116,18 +123,22 @@ public:
     CompactName(const CompactName& o) : entry_(intern_retain(o.entry_)) {}
     CompactName& operator=(const CompactName& o) {
         if (this != &o) {
+            const bool had = entry_ != nullptr;
             Entry* next = intern_retain(o.entry_);
             intern_release(entry_);
             entry_ = next;
+            if (had || entry_ != nullptr) note_compact_name_write(had);
         }
         return *this;
     }
     CompactName(CompactName&& o) noexcept : entry_(o.entry_) { o.entry_ = nullptr; }
     CompactName& operator=(CompactName&& o) noexcept {
         if (this != &o) {
+            const bool had = entry_ != nullptr;
             intern_release(entry_);
             entry_ = o.entry_;
             o.entry_ = nullptr;
+            if (had || entry_ != nullptr) note_compact_name_write(had);
         }
         return *this;
     }
@@ -166,8 +177,11 @@ public:
     int compare(std::string_view s) const { return view().compare(s); }
 
     void clear() {
-        intern_release(entry_);
-        entry_ = nullptr;
+        if (entry_) {
+            intern_release(entry_);
+            entry_ = nullptr;
+            note_compact_name_write(true);
+        }
     }
     const void* pool_key() const { return entry_; }
     size_t heap_bytes() const { return entry_ ? (offsetof(Entry, data) + size_t(entry_->len) + 1) : 0; }
@@ -188,8 +202,14 @@ private:
     static void intern_release(Entry* e);
     void assign(const char* s, size_t n) {
         Entry* next = intern_acquire(s, n);
+        if (next == entry_) {
+            intern_release(next);
+            return;
+        }
+        const bool had = entry_ != nullptr;
         intern_release(entry_);
         entry_ = next;
+        note_compact_name_write(had);
     }
     Entry* entry_ = nullptr;
 };
@@ -375,6 +395,15 @@ public:
     void set_parent(Transform* new_parent, bool world_position_stays = true);
     bool is_child_of(const Transform* ancestor) const;
 
+    // Monotonic per-subtree structural version bumped when children, components, sibling order,
+    // or descendant names/destroying flags change under this Transform.
+    uint32_t subtree_structure_version = 1;
+    void bump_subtree_structure() noexcept {
+        for (Transform* cur = this; cur; cur = cur->parent) {
+            if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;
+        }
+    }
+
 protected:
     Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
@@ -557,6 +586,7 @@ namespace anim {
 struct ClipData;
 struct ControllerData;
 struct CompiledControllerBindings;
+struct AnimatorBindCache;
 struct AnimatorRuntime;
 struct TimelineRuntime;
 }  // namespace anim
@@ -625,6 +655,9 @@ public:
     // The playing state: parameters, layer states, bindings to the scene (animation/animator.cpp). Made on first
     // use and dropped when the controller changes or is destroyed.
     std::shared_ptr<anim::AnimatorRuntime> runtime;
+    // Structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles, validated against
+    // root->subtree_structure_version, controller binding_plan, and global epochs.
+    std::shared_ptr<anim::AnimatorBindCache> bind_cache;
     // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator.cpp), while one does.
     std::shared_ptr<anim::TimelineRuntime> timeline;
     // What they drove when the director let go of an Animator with a controller: the controller writes those

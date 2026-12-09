@@ -188,6 +188,9 @@ using FloatGetter = float (*)(Component* c);
 using FloatSetter = void (*)(Component* c, float v);
 void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set,
                              bool pure = false);
+// Direct float-member registration (byte offset from Object*): avoids indirect getter/setter calls on hot
+// built-in float properties like SpriteRenderer.m_Color, CanvasGroup.m_Alpha, and Camera fields.
+void register_float_field(int32_t class_id, const char* attribute, uint32_t byte_offset);
 
 // TEST-ONLY: sees every animation event as it fires (before it is sent to the scripts), with the receiving
 // GameObject. Runs even when no managed runtime is loaded.

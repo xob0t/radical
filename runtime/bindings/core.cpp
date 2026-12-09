@@ -809,6 +809,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetSiblingIndex_Injected(System.IntPtr,Sys
     if (index < 0) index = 0;
     if (size_t(index) > kids.size()) index = int32_t(kids.size());
     kids.insert(kids.begin() + index, t);
+    t->parent->bump_subtree_structure();
     if ((t->parent->game_object && t->parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (t->game_object && t->game_object->has_activity_observer(GameObject::kObserverUi))) {
         notify_ui_structure_changed_for(t->parent->game_object ? t->parent->game_object : t->game_object);

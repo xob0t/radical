@@ -66,6 +66,7 @@ enum class Kind : uint8_t {
     Active,
     BehaviourEnabled,
     RendererEnabled,
+    FloatField,  // direct float member at byte offset `offset` from Object*
     Registered,
     Material,
     Sprite,
@@ -78,8 +79,10 @@ enum class Kind : uint8_t {
 enum class VType : uint8_t { F32, F64, I32, U32, I16, U16, I8, U8, Bool };
 
 struct Property {
-    FloatGetter get;
-    FloatSetter set;
+    FloatGetter get = nullptr;
+    FloatSetter set = nullptr;
+    uint32_t field_offset = 0;
+    bool is_field = false;
     bool pure = false;  // true for built-in C++ field accessors that never run scripts or retire objects
 };
 
@@ -100,8 +103,10 @@ struct Slot {
     const Property* prop = nullptr;       // Registered
     Il2CppClass* field_class = nullptr;   // ManagedObject: the field's declared class
     int32_t prop_id = -1;                 // Material
-    uint32_t offset = 0;                  // ManagedValue / ManagedObject
+    uint32_t offset = 0;                  // FloatField / ManagedValue / ManagedObject
     uint32_t index = 0;                   // MaterialRef
+    uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
+    uint8_t key_custom_type = 0;          // SlotKey custom_type
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -249,13 +254,18 @@ struct SlotKeyTable {
     }
 };
 
-// Controller-wide deduplicated binding plan shared by all Animators using a non-override
-// RuntimeAnimatorController: collapses identical (path, type, attribute, custom_type, flags, script)
-// bindings across all clips once, so pooled Animator reactivations bind only unique entries and
-// resolve only the Transform paths the controller actually animates.
+// Controller-wide deduplicated binding plan shared by all Animators using a RuntimeAnimatorController
+// (including AnimatorOverrideController): collapses identical (path, type, attribute, custom_type, flags,
+// script) bindings across all clips once, caches resolved clip pointers and flat clip_index -> unique maps,
+// and resolves only the Transform paths the controller actually animates.
 struct CompiledControllerBindings {
+    struct OverrideChainSig {
+        const RuntimeAnimatorController* ctrl = nullptr;
+        std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+    };
     struct ClipSig {
-        AnimationClip* raw_clip = nullptr;
+        AnimationClip* base_raw_clip = nullptr;  // pre-override slot in owner->clips
+        AnimationClip* raw_clip = nullptr;       // resolved clip pointer (post-override)
         bool live = false;
         int32_t instance_id = 0;
         const ClipData* data = nullptr;
@@ -268,21 +278,73 @@ struct CompiledControllerBindings {
     };
 
     const ControllerData* data = nullptr;
+    const RuntimeAnimatorController* owner = nullptr;  // controller that owns `data` and `clips`
+    bool is_override = false;
+    bool has_material_bindings = false;
     uint64_t clip_gen = 0;
+    uint64_t ctrl_retire_epoch = 0;
+    std::vector<OverrideChainSig> chain_sigs;
     std::vector<ClipSig> clip_sigs;
+    std::vector<AnimationClip*> resolved_clips;              // indexed by clip_index (live clip or null)
+    std::vector<std::vector<int32_t>> clip_index_to_unique;  // indexed by clip_index -> unique indices
     std::vector<UniqueBinding> unique;
     std::vector<uint32_t> unique_paths;  // sorted ascending, non-zero path hashes
     uint64_t path_bloom0 = 0;
     uint64_t path_bloom1 = 0;
-    std::vector<std::pair<size_t, size_t>> unresolved_scripts;  // (clip_index, binding_index) that returned null
+    std::vector<std::pair<size_t, size_t>> unresolved_scripts;         // (clip_index, binding_index) that returned null
     std::unordered_map<int32_t, std::vector<int32_t>> clip_to_unique;  // clip instance_id -> index into unique
 };
 
-struct AnimatorRuntime {
-    struct PathEntry {
-        uint32_t hash = 0;
-        int32_t transform_id = 0;
+struct AnimatorRuntimePathEntry {
+    uint32_t hash = 0;
+    int32_t transform_id = 0;
+};
+
+// Per-Animator structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles.
+// Validated in O(1) against root->subtree_structure_version, controller binding plan, and global epochs so
+// pooled GameObject reactivations refresh only bound slot defaults without re-walking the hierarchy or
+// re-hashing child paths.
+struct AnimatorBindCache {
+    struct SlotTemplate {
+        Kind kind = Kind::Position;
+        uint8_t width = 1;
+        bool discrete = false;
+        int8_t comp = -1;
+        VType vtype = VType::F32;
+        int32_t target = 0;
+        Object* target_ptr = nullptr;
+        const Property* prop = nullptr;
+        Il2CppClass* field_class = nullptr;
+        int32_t prop_id = -1;
+        uint32_t offset = 0;
+        uint32_t index = 0;
+        uint32_t key_attr = 0;
+        uint8_t key_custom_type = 0;
     };
+    int32_t controller_id = 0;
+    std::shared_ptr<const CompiledControllerBindings> plan;
+    int32_t root_transform_id = 0;
+    uint32_t root_subtree_version = 0;
+    uint64_t id_change_epoch = 0;
+    uint64_t managed_class_ep = 0;
+    mutable uint64_t name_epoch = 0;
+    uint64_t registered_props_ver = 0;
+    bool has_empty_child_name = false;
+    bool apply_root_motion = false;
+    bool has_on_animator_move = false;
+    bool root_motion = false;
+
+    std::vector<SlotTemplate> slots;
+    std::vector<int32_t> compiled_unique_slots;
+    std::vector<int32_t> renderers;
+    std::vector<AnimatorRuntimePathEntry> path_snapshot;
+    // Retained child (GameObject*, CompactName) pairs for ABA-free pointer-equality verification if an
+    // unrelated object rename bumped the global CompactName epoch while subtree_structure_version held.
+    std::vector<std::pair<GameObject*, CompactName>> child_names;
+};
+
+struct AnimatorRuntime {
+    using PathEntry = AnimatorRuntimePathEntry;
     std::shared_ptr<const ControllerData> data;
     int32_t controller_id = 0;
     std::vector<MachineRuntime> machines;
@@ -294,6 +356,7 @@ struct AnimatorRuntime {
 
     bool bound = false;
     bool paths_full = false;
+    bool slot_keys_built = false;
     bool evaluating = false;  // evaluate() is running: scripts it calls can't start another on the same runtime
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
@@ -301,6 +364,7 @@ struct AnimatorRuntime {
     std::vector<Slot> slots;
     std::vector<SlotBlend> slot_blends;
     std::shared_ptr<const CompiledControllerBindings> compiled_plan;
+    std::shared_ptr<const AnimatorBindCache> bind_cache_ref;         // shares renderers/path_snapshot on cache hit
     std::vector<int32_t> compiled_unique_slots;                      // compiled_plan->unique index -> slot index (-1 none)
     std::unordered_map<int32_t, std::vector<int32_t>> clip_slots;    // fallback/override clip id -> slot per binding
     // Per-instance 1-entry cache for clip_to_unique / clip_slots lookup (hits ~98% of frames).
@@ -309,6 +373,7 @@ struct AnimatorRuntime {
     const std::vector<int32_t>* last_direct_slots = nullptr;
     // Cached live controller & clip pointers validated against graveyard_flush_epoch() (main thread only).
     RuntimeAnimatorController* cached_controller = nullptr;
+    RuntimeAnimatorController* cached_data_owner = nullptr;
     uint64_t cached_controller_epoch = 0;
     struct ClipCacheEntry {
         AnimationClip* clip = nullptr;
@@ -331,6 +396,15 @@ struct AnimatorRuntime {
     std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (graveyard_flush_epoch)
     uint64_t renderer_ptrs_epoch = 0;
     uint32_t stamp = 0;
+
+    // Single-layer, single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
+    const AnimationClip* last_single_clip = nullptr;
+    const ClipData* last_single_data = nullptr;
+    float last_single_t = -1e30f;
+    float last_single_wd = -1.0f;
+    uint32_t last_single_out_stamp = 0;
+    uint64_t last_single_pptr_epoch = 0;
+    bool last_single_has_pptr = false;
 
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
@@ -374,6 +448,12 @@ std::unordered_map<uint64_t, Property>& properties() {
     static std::unordered_map<uint64_t, Property> p;
     return p;
 }
+
+std::atomic<uint64_t> g_registered_props_version{1};
+
+inline void invalidate_single_cache(AnimatorRuntime& rt) { rt.last_single_clip = nullptr; }
+
+inline int32_t round_pptr_index(float f) { return f >= 0.0f ? int32_t(f + 0.5f) : int32_t(f - 0.5f); }
 
 uint64_t prop_key(int32_t class_id, uint32_t attr) { return (uint64_t(uint32_t(class_id)) << 32) | attr; }
 
@@ -707,6 +787,17 @@ AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, Animator
                 return raw;
             }
             return nullptr;
+        }
+    } else if (rt && rt->compiled_plan && ctrl->binding_plan.get() == rt->compiled_plan.get()) {
+        const CompiledControllerBindings* plan = rt->compiled_plan.get();
+        if (plan->is_override && plan->clip_gen == class_generation(ClassID::AnimationClip) &&
+            plan->ctrl_retire_epoch == object_retire_epoch() && plan->chain_sigs.size() == 2 &&
+            plan->chain_sigs[0].ctrl == ctrl && ctrl->base_controller == plan->chain_sigs[1].ctrl &&
+            ctrl->overrides == plan->chain_sigs[0].overrides && plan->owner == ctrl->base_controller &&
+            plan->owner->overrides.empty() && clip_index < plan->resolved_clips.size() &&
+            clip_index < plan->owner->clips.size() &&
+            plan->owner->clips[clip_index] == plan->clip_sigs[clip_index].base_raw_clip) {
+            return plan->resolved_clips[clip_index];
         }
     }
     return ctrl->resolve_clip(clip_index);
@@ -1120,11 +1211,14 @@ void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
 }
 
 // Single-pass bind-time DFS: captures renderers, full bind-time path snapshot (for any late override clips),
-// and directly resolves the controller's wanted Transform paths without building an unordered_map or std::strings.
+// child name references (for ABA-free bind-cache validation), and directly resolves the controller's wanted
+// Transform paths without building an unordered_map or std::strings.
 void collect_bind_hierarchy(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
                             const std::vector<uint32_t>& wanted, uint64_t bloom0, uint64_t bloom1,
                             Transform** resolved, std::vector<AnimatorRuntime::PathEntry>& path_snapshot,
-                            std::vector<int32_t>& renderers, int depth) {
+                            std::vector<int32_t>& renderers,
+                            std::vector<std::pair<GameObject*, CompactName>>& child_names,
+                            bool& has_empty_child_name, int depth) {
     if (!t || depth > 64 || !t->game_object) return;
     for (Component* comp : t->game_object->components)
         if (comp && is_renderer(comp)) renderers.push_back(comp->instance_id);
@@ -1135,6 +1229,8 @@ void collect_bind_hierarchy(Transform* t, uint32_t prefix_crc, bool prefix_nonem
             continue;
         }
         const std::string_view name = c->game_object->name.view();
+        if (name.empty()) has_empty_child_name = true;
+        child_names.emplace_back(c->game_object, c->game_object->name);
         uint32_t crc = prefix_crc;
         if (prefix_nonempty) crc = crc32_update(crc, "/", 1);
         if (!name.empty()) crc = crc32_update(crc, name.data(), name.size());
@@ -1148,15 +1244,27 @@ void collect_bind_hierarchy(Transform* t, uint32_t prefix_crc, bool prefix_nonem
             }
         }
         collect_bind_hierarchy(c, crc, prefix_nonempty || !name.empty(), wanted, bloom0, bloom1,
-                               resolved, path_snapshot, renderers, depth + 1);
+                               resolved, path_snapshot, renderers, child_names, has_empty_child_name, depth + 1);
     }
 }
 
+void ensure_slot_keys_built(AnimatorRuntime& rt) {
+    if (rt.slot_keys_built) return;
+    rt.slot_keys.clear();
+    for (size_t i = 0; i < rt.slots.size(); i++) {
+        const Slot& s = rt.slots[i];
+        rt.slot_keys.emplace(SlotKey{s.target, s.key_attr, uint8_t(s.kind), s.key_custom_type, 0}, int32_t(i));
+    }
+    rt.slot_keys_built = true;
+}
+
 void materialize_path_snapshot(AnimatorRuntime& rt) {
+    ensure_slot_keys_built(rt);
     if (rt.paths_full) return;
+    const auto& snap = rt.bind_cache_ref ? rt.bind_cache_ref->path_snapshot : rt.path_snapshot;
     rt.paths.clear();
-    rt.paths.reserve(rt.path_snapshot.size());
-    for (const AnimatorRuntime::PathEntry& pe : rt.path_snapshot)
+    rt.paths.reserve(snap.size());
+    for (const AnimatorRuntime::PathEntry& pe : snap)
         rt.paths.emplace(pe.hash, pe.transform_id);  // first-seen bind-time sibling wins
     rt.paths_full = true;
 }
@@ -1304,7 +1412,8 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
     switch (s.kind) {
         case Kind::Position:
         case Kind::Root: {
-            const Vector3 p = static_cast<Transform*>(o)->effective_local_position();
+            auto* t = static_cast<Transform*>(o);
+            const Vector3 p = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
             v[0] = p.x, v[1] = p.y, v[2] = p.z;
             break;
         }
@@ -1321,6 +1430,9 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
         case Kind::Active: v[0] = static_cast<GameObject*>(o)->active_self() ? 1.0f : 0.0f; break;
         case Kind::BehaviourEnabled: v[0] = static_cast<Behaviour*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::RendererEnabled: v[0] = static_cast<render::Renderer*>(o)->enabled ? 1.0f : 0.0f; break;
+        case Kind::FloatField:
+            v[0] = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(o) + s.offset);
+            break;
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;
         case Kind::Material: {
             auto* r = static_cast<render::Renderer*>(o);
@@ -1385,6 +1497,13 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
     switch (s.kind) {
         case Kind::Position: {
             auto* t = static_cast<Transform*>(o);
+            if (t->class_id == ClassID::Transform) {
+                const Vector3& p = t->local_position;
+                if (p.x == v[0] && p.y == v[1] && p.z == v[2]) return false;
+                t->local_position = {v[0], v[1], v[2]};
+                t->mark_transform_changed();
+                return true;
+            }
             const Vector3 p = t->effective_local_position();
             if (p.x == v[0] && p.y == v[1] && p.z == v[2]) return false;
             t->set_local_position({v[0], v[1], v[2]});
@@ -1425,6 +1544,12 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const bool on = v[0] > 0.5f;
             if (r->enabled == on) return false;
             r->enabled = on;
+            return true;
+        }
+        case Kind::FloatField: {
+            float& f = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(o) + s.offset);
+            if (f == v[0]) return false;
+            f = v[0];
             return true;
         }
         case Kind::Registered: {
@@ -1696,11 +1821,27 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                    (dynamic_cast<Behaviour*>(comp) || is_renderer(comp))) {
             s.kind = is_renderer(comp) ? Kind::RendererEnabled : Kind::BehaviourEnabled;
         } else if (auto it = properties().find(prop_key(cid, b.attribute)); it != properties().end()) {
-            s.kind = Kind::Registered;
-            s.prop = &it->second;
-        } else if (is_renderer(comp) && properties().count(prop_key(25, b.attribute))) {
-            s.kind = Kind::Registered;
-            s.prop = &properties().find(prop_key(25, b.attribute))->second;
+            if (it->second.is_field) {
+                s.kind = Kind::FloatField;
+                s.offset = it->second.field_offset;
+            } else {
+                s.kind = Kind::Registered;
+                s.prop = &it->second;
+            }
+        } else if (is_renderer(comp)) {
+            auto& props = properties();
+            if (auto it2 = props.find(prop_key(25, b.attribute)); it2 != props.end()) {
+                if (it2->second.is_field) {
+                    s.kind = Kind::FloatField;
+                    s.offset = it2->second.field_offset;
+                } else {
+                    s.kind = Kind::Registered;
+                    s.prop = &it2->second;
+                }
+            } else {
+                log_unbound(b, "a property this engine doesn't animate");
+                return -1;
+            }
         } else if (comp->class_id == ClassID::MonoBehaviour) {
             const auto& fields = fields_of(comp->managed_class.load());
             auto it = fields.find(b.attribute);
@@ -1721,6 +1862,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     s.target = target->instance_id;
     s.target_ptr = target;
     s.target_flush_epoch = graveyard_flush_epoch();
+    s.key_attr = attr;
+    s.key_custom_type = b.custom_type;
     const SlotKey key{s.target, attr, uint8_t(s.kind), b.custom_type, 0};
     const int32_t existing = rt.slot_keys.find(key);
     if (existing >= 0) return existing;
@@ -1776,19 +1919,65 @@ struct UniqueBindingKeyHash {
 
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl) {
     if (!ctrl) return nullptr;
-    if (ctrl->base_controller || !ctrl->overrides.empty() || !ctrl->data || ctrl->clips.empty()) {
+    // Walk the controller / override chain (up to depth 8) to find the owner of `data` and `clips`.
+    const RuntimeAnimatorController* chain[8];
+    int chain_len = 0;
+    const RuntimeAnimatorController* cur = ctrl;
+    const RuntimeAnimatorController* owner = nullptr;
+    while (cur && chain_len < 8) {
+        chain[chain_len++] = cur;
+        if (cur->data) {
+            owner = cur;
+            break;
+        }
+        cur = (cur->base_controller && object_from_ptr(reinterpret_cast<intptr_t>(cur->base_controller)))
+                  ? cur->base_controller
+                  : nullptr;
+    }
+    if (!owner || !owner->data || owner->clips.empty()) {
         ctrl->binding_plan.reset();
         return nullptr;
     }
+    const bool is_override = (owner != ctrl) || !ctrl->overrides.empty();
     const uint64_t cur_clip_gen = class_generation(ClassID::AnimationClip);
+    const uint64_t cur_retire_epoch = object_retire_epoch();
+
+    auto apply_overrides = [&](AnimationClip* raw) -> AnimationClip* {
+        if (!raw || !is_override) return raw;
+        for (int ci = chain_len - 1; ci >= 0; ci--) {
+            for (const auto& ov : chain[ci]->overrides) {
+                if (ov.first == raw && ov.second) {
+                    raw = ov.second;
+                    break;
+                }
+            }
+        }
+        return raw;
+    };
+
     if (CompiledControllerBindings* cached = ctrl->binding_plan.get()) {
-        bool match = cached->data == ctrl->data.get() && cached->clip_sigs.size() == ctrl->clips.size();
+        bool match = cached->data == owner->data.get() && cached->owner == owner &&
+                     cached->is_override == is_override && cached->clip_sigs.size() == owner->clips.size();
+        if (match && is_override) {
+            if (int(cached->chain_sigs.size()) != chain_len) {
+                match = false;
+            } else {
+                for (int i = 0; i < chain_len; i++) {
+                    if (cached->chain_sigs[size_t(i)].ctrl != chain[i] ||
+                        cached->chain_sigs[size_t(i)].overrides != chain[i]->overrides) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+        }
         if (match) {
             const bool gen_changed = cached->clip_gen != cur_clip_gen;
-            for (size_t i = 0; i < ctrl->clips.size(); i++) {
-                AnimationClip* raw = ctrl->clips[i];
+            for (size_t i = 0; i < owner->clips.size(); i++) {
+                AnimationClip* base_raw = owner->clips[i];
+                AnimationClip* raw = apply_overrides(base_raw);
                 const auto& sig = cached->clip_sigs[i];
-                if (raw != sig.raw_clip) {
+                if (base_raw != sig.base_raw_clip || raw != sig.raw_clip) {
                     match = false;
                     break;
                 }
@@ -1809,7 +1998,8 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             }
             if (match && !cached->unresolved_scripts.empty()) {
                 for (const auto& [ci, bi] : cached->unresolved_scripts) {
-                    if (ctrl->clips[ci]->data->resolve_binding_script(bi) != nullptr) {
+                    AnimationClip* raw = cached->resolved_clips[ci];
+                    if (raw && raw->data && raw->data->resolve_binding_script(bi) != nullptr) {
                         match = false;
                         break;
                     }
@@ -1817,28 +2007,47 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             }
             if (match) {
                 if (gen_changed) cached->clip_gen = cur_clip_gen;
+                cached->ctrl_retire_epoch = cur_retire_epoch;
                 return ctrl->binding_plan;
             }
         }
     }
 
     auto plan = std::make_shared<CompiledControllerBindings>();
-    plan->data = ctrl->data.get();
+    plan->data = owner->data.get();
+    plan->owner = owner;
+    plan->is_override = is_override;
     plan->clip_gen = cur_clip_gen;
-    plan->clip_sigs.reserve(ctrl->clips.size());
+    plan->ctrl_retire_epoch = cur_retire_epoch;
+    if (is_override) {
+        plan->chain_sigs.reserve(size_t(chain_len));
+        for (int i = 0; i < chain_len; i++) plan->chain_sigs.push_back({chain[i], chain[i]->overrides});
+    }
+    const size_t nclips = owner->clips.size();
+    plan->clip_sigs.reserve(nclips);
+    plan->resolved_clips.assign(nclips, nullptr);
+    plan->clip_index_to_unique.resize(nclips);
 
     std::unordered_map<UniqueBindingKey, int32_t, UniqueBindingKeyHash> seen;
-    for (size_t ci = 0; ci < ctrl->clips.size(); ci++) {
-        AnimationClip* raw = ctrl->clips[ci];
+    for (size_t ci = 0; ci < nclips; ci++) {
+        AnimationClip* base_raw = owner->clips[ci];
+        AnimationClip* raw = apply_overrides(base_raw);
         const bool live = raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr;
         const ClipData* cd = live ? raw->data.get() : nullptr;
-        plan->clip_sigs.push_back({raw, live, live ? raw->instance_id : 0, cd, cd ? cd->bindings.size() : 0});
-        if (!live || !cd) continue;
-        if (plan->clip_to_unique.count(raw->instance_id)) continue;
+        plan->clip_sigs.push_back({base_raw, raw, live, live ? raw->instance_id : 0, cd, cd ? cd->bindings.size() : 0});
+        if (!live) continue;
+        plan->resolved_clips[ci] = raw;
+        if (!cd) continue;
+        auto existing = plan->clip_to_unique.find(raw->instance_id);
+        if (existing != plan->clip_to_unique.end()) {
+            plan->clip_index_to_unique[ci] = existing->second;
+            continue;
+        }
         std::vector<int32_t> map;
         map.reserve(cd->bindings.size());
         for (size_t bi = 0; bi < cd->bindings.size(); bi++) {
             const Binding& b = cd->bindings[bi];
+            if (b.custom_type == kCustomRendererMaterial) plan->has_material_bindings = true;
             Il2CppClass* sk = b.type_id == 114 ? cd->resolve_binding_script(bi) : nullptr;
             if (b.type_id == 114 && !sk) plan->unresolved_scripts.emplace_back(ci, bi);
             const UniqueBindingKey uk{b.path, b.attribute, b.type_id, sk, b.custom_type,
@@ -1850,6 +2059,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             }
             map.push_back(uit->second);
         }
+        plan->clip_index_to_unique[ci] = map;
         plan->clip_to_unique.emplace(raw->instance_id, std::move(map));
     }
 
@@ -1874,10 +2084,12 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
 void bind(Animator* a, AnimatorRuntime& rt) {
     rt.bound = true;
     rt.paths_full = false;
+    rt.slot_keys_built = false;
     rt.slots.clear();
     rt.slot_blends.clear();
     rt.slot_keys.clear();
     rt.compiled_plan.reset();
+    rt.bind_cache_ref.reset();
     rt.compiled_unique_slots.clear();
     rt.clip_slots.clear();
     rt.last_clip_id = 0;
@@ -1889,12 +2101,80 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.renderers.clear();
     rt.renderer_ptrs.clear();
     rt.renderer_ptrs_epoch = 0;
+    invalidate_single_cache(rt);
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root || !controller_live(a)) return;
+
+    auto plan = compiled_controller_bindings(a->controller);
+    const uint64_t cur_id_ep = instance_id_change_epoch();
+    const uint64_t cur_mc_ep = managed_class_epoch();
+    const uint64_t cur_props_ver = g_registered_props_version.load(std::memory_order_relaxed);
+    const uint64_t cur_flush_ep = graveyard_flush_epoch();
+
+    // Fast path: reuse per-Animator structural bind cache across pooled SetActive(false)/SetActive(true) cycles
+    // when hierarchy structure, controller plan, and global epochs are unchanged.
+    if (plan && !plan->has_material_bindings && a->bind_cache) {
+        const AnimatorBindCache& bc = *a->bind_cache;
+        if (bc.controller_id == a->controller->instance_id && bc.plan.get() == plan.get() &&
+            bc.root_transform_id == root->instance_id && bc.root_subtree_version == root->subtree_structure_version &&
+            bc.id_change_epoch == cur_id_ep && bc.managed_class_ep == cur_mc_ep &&
+            bc.registered_props_ver == cur_props_ver && bc.apply_root_motion == a->apply_root_motion) {
+            const uint64_t cur_name_ep =
+                bc.has_empty_child_name ? compact_name_any_write_epoch() : compact_name_rename_epoch();
+            bool names_ok = (bc.name_epoch == cur_name_ep);
+            if (!names_ok) {
+                // Global CompactName epoch moved (possibly an unrelated object): verify this subtree's child
+                // names in O(children) via ABA-free interned Entry* comparison before invalidating the cache.
+                names_ok = true;
+                for (const auto& [go, saved_name] : bc.child_names) {
+                    if (!go || go->destroyed || go->name.pool_key() != saved_name.pool_key()) {
+                        names_ok = false;
+                        break;
+                    }
+                }
+                if (names_ok) bc.name_epoch = cur_name_ep;
+            }
+            if (names_ok) {
+                rt.has_on_animator_move = bc.has_on_animator_move;
+                rt.root_motion = bc.root_motion;
+                rt.compiled_plan = bc.plan;
+                rt.bind_cache_ref = a->bind_cache;
+                rt.compiled_unique_slots = bc.compiled_unique_slots;
+                const size_t nslots = bc.slots.size();
+                rt.slots.resize(nslots);
+                rt.slot_blends.assign(nslots, SlotBlend{});
+                for (size_t i = 0; i < nslots; i++) {
+                    const AnimatorBindCache::SlotTemplate& st = bc.slots[i];
+                    Slot& s = rt.slots[i];
+                    s = Slot{};
+                    s.kind = st.kind;
+                    s.width = st.width;
+                    s.discrete = st.discrete;
+                    s.comp = st.comp;
+                    s.vtype = st.vtype;
+                    s.target = st.target;
+                    s.target_ptr = st.target_ptr;
+                    s.target_flush_epoch = cur_flush_ep;
+                    s.prop = st.prop;
+                    s.field_class = st.field_class;
+                    s.prop_id = st.prop_id;
+                    s.offset = st.offset;
+                    s.index = st.index;
+                    s.key_attr = st.key_attr;
+                    s.key_custom_type = st.key_custom_type;
+                    if (s.target_ptr && !s.target_ptr->destroyed && !s.target_ptr->destroying)
+                        read_slot(s, s.target_ptr, s.def, &s.def_obj);
+                }
+                return;
+            }
+        }
+    }
+
     rt.has_on_animator_move = go_has_on_animator_move(a->game_object);
     rt.root_motion = a->apply_root_motion || rt.has_on_animator_move;
+    rt.slot_keys_built = true;
 
-    if (auto plan = compiled_controller_bindings(a->controller)) {
+    if (plan) {
         const size_t npaths = plan->unique_paths.size();
         Transform* stack_paths[64];
         std::vector<Transform*> heap_paths;
@@ -1905,15 +2185,48 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         } else if (npaths > 0) {
             std::memset(stack_paths, 0, sizeof(Transform*) * npaths);
         }
+        bool has_empty_child_name = false;
+        std::vector<std::pair<GameObject*, CompactName>> child_names;
         collect_bind_hierarchy(root, 0xffffffffu, false, plan->unique_paths, plan->path_bloom0,
-                               plan->path_bloom1, resolved, rt.path_snapshot, rt.renderers, 0);
+                               plan->path_bloom1, resolved, rt.path_snapshot, rt.renderers, child_names,
+                               has_empty_child_name, 0);
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
             Transform* t = ub.path_index < 0 ? root : resolved[size_t(ub.path_index)];
             rt.compiled_unique_slots.push_back(t ? bind_one_resolved(rt, t, ub.binding, ub.script_class) : -1);
         }
-        rt.compiled_plan = std::move(plan);
+        rt.compiled_plan = plan;
+
+        if (!plan->has_material_bindings) {
+            auto bc = std::make_shared<AnimatorBindCache>();
+            bc->controller_id = a->controller->instance_id;
+            bc->plan = std::move(plan);
+            bc->root_transform_id = root->instance_id;
+            bc->root_subtree_version = root->subtree_structure_version;
+            bc->id_change_epoch = cur_id_ep;
+            bc->managed_class_ep = cur_mc_ep;
+            bc->has_empty_child_name = has_empty_child_name;
+            bc->name_epoch = has_empty_child_name ? compact_name_any_write_epoch() : compact_name_rename_epoch();
+            bc->registered_props_ver = cur_props_ver;
+            bc->apply_root_motion = a->apply_root_motion;
+            bc->has_on_animator_move = rt.has_on_animator_move;
+            bc->root_motion = rt.root_motion;
+            bc->slots.reserve(rt.slots.size());
+            for (const Slot& s : rt.slots) {
+                bc->slots.push_back({s.kind, s.width, s.discrete, s.comp, s.vtype, s.target, s.target_ptr,
+                                     s.prop, s.field_class, s.prop_id, s.offset, s.index, s.key_attr,
+                                     s.key_custom_type});
+            }
+            bc->compiled_unique_slots = rt.compiled_unique_slots;
+            bc->renderers = rt.renderers;
+            bc->path_snapshot = rt.path_snapshot;
+            bc->child_names = std::move(child_names);
+            a->bind_cache = std::move(bc);
+        } else {
+            a->bind_cache.reset();
+        }
     } else {
+        a->bind_cache.reset();
         collect_renderers(root, rt.renderers, 0);
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
         rt.paths_full = true;
@@ -1983,18 +2296,21 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->fired_triggers.clear();
             rt->bound = false;
             rt->paths_full = false;
+            rt->slot_keys_built = false;
             rt->root_motion = false;
             rt->has_on_animator_move = false;
             rt->was_active = false;
             rt->slots.clear();
             rt->slot_blends.clear();
             rt->compiled_plan.reset();
+            rt->bind_cache_ref.reset();
             rt->compiled_unique_slots.clear();
             rt->clip_slots.clear();
             rt->last_clip_id = 0;
             rt->last_compiled_map = nullptr;
             rt->last_direct_slots = nullptr;
             rt->cached_controller = nullptr;
+            rt->cached_data_owner = nullptr;
             rt->cached_controller_epoch = 0;
             rt->clip_cache.clear();
             rt->root_clips.clear();
@@ -2007,6 +2323,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->renderer_ptrs.clear();
             rt->renderer_ptrs_epoch = 0;
             rt->stamp = 0;
+            invalidate_single_cache(*rt);
             rt->delta_position = {0, 0, 0};
             rt->velocity = {0, 0, 0};
             pool.push_back(std::move(rt));
@@ -2053,9 +2370,14 @@ AnimatorRuntime* runtime_fast(Animator* a, uint64_t flush_epoch) {
     AnimatorRuntime* rt = a->runtime.get();
     if (rt && flush_epoch != 0 && a->controller && a->controller == rt->cached_controller &&
         rt->cached_controller_epoch == flush_epoch && !a->controller->destroyed && !a->controller->destroying &&
-        a->controller->data && rt->data.get() == a->controller->data.get() &&
         rt->controller_id == a->controller->instance_id) {
-        return rt;
+        if (a->controller->data) {
+            if (rt->data.get() == a->controller->data.get()) return rt;
+        } else if (rt->cached_data_owner && a->controller->base_controller == rt->cached_data_owner &&
+                   !rt->cached_data_owner->destroyed && !rt->cached_data_owner->destroying &&
+                   rt->cached_data_owner->data && rt->data.get() == rt->cached_data_owner->data.get()) {
+            return rt;
+        }
     }
     if (!controller_live(a)) {
         if (a->runtime) drop_runtime(a->runtime);
@@ -2069,9 +2391,18 @@ AnimatorRuntime* runtime_fast(Animator* a, uint64_t flush_epoch) {
         init_runtime(a);
         rt = a->runtime.get();
     }
-    if (rt && flush_epoch != 0 && a->controller && a->controller->data) {
-        rt->cached_controller = a->controller;
-        rt->cached_controller_epoch = flush_epoch;
+    if (rt && flush_epoch != 0 && a->controller) {
+        if (a->controller->data) {
+            rt->cached_controller = a->controller;
+            rt->cached_data_owner = nullptr;
+            rt->cached_controller_epoch = flush_epoch;
+        } else if (a->controller->base_controller &&
+                   object_from_ptr(reinterpret_cast<intptr_t>(a->controller->base_controller)) &&
+                   a->controller->base_controller->data) {
+            rt->cached_controller = a->controller;
+            rt->cached_data_owner = a->controller->base_controller;
+            rt->cached_controller_epoch = flush_epoch;
+        }
     }
     return rt;
 }
@@ -2289,7 +2620,8 @@ bool renderer_visible(Object* o, const std::vector<Camera*>& cams) {
 }
 
 bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_epoch) {
-    if (rt.renderers.empty()) return false;
+    const std::vector<int32_t>& rends = rt.bind_cache_ref ? rt.bind_cache_ref->renderers : rt.renderers;
+    if (rends.empty()) return false;
     std::vector<Camera*> local_cams;
     const std::vector<Camera*>* cams = nullptr;
     if (cache) {
@@ -2307,27 +2639,27 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
     }
     if (cams->empty()) return false;
     if (flush_epoch != 0 && rt.renderer_ptrs_epoch != flush_epoch) {
-        rt.renderer_ptrs.assign(rt.renderers.size(), nullptr);
-        for (size_t i = 0; i < rt.renderers.size(); i++) {
-            Object* o = find_object(rt.renderers[i]);
+        rt.renderer_ptrs.assign(rends.size(), nullptr);
+        for (size_t i = 0; i < rends.size(); i++) {
+            Object* o = find_object(rends[i]);
             if (o && !o->destroying) rt.renderer_ptrs[i] = o;
         }
         rt.renderer_ptrs_epoch = flush_epoch;
     }
-    if (flush_epoch != 0 && rt.renderer_ptrs.size() == rt.renderers.size()) {
-        for (size_t i = 0; i < rt.renderers.size(); i++) {
+    if (flush_epoch != 0 && rt.renderer_ptrs.size() == rends.size()) {
+        for (size_t i = 0; i < rends.size(); i++) {
             Object* o = rt.renderer_ptrs[i];
-            if (o && !o->destroyed && !o->destroying && o->instance_id == rt.renderers[i]) {
+            if (o && !o->destroyed && !o->destroying && o->instance_id == rends[i]) {
                 if (renderer_visible(o, *cams)) return true;
             } else if (o) {
-                Object* fresh = find_object(rt.renderers[i]);
+                Object* fresh = find_object(rends[i]);
                 rt.renderer_ptrs[i] = (fresh && !fresh->destroying) ? fresh : nullptr;
                 if (rt.renderer_ptrs[i] && renderer_visible(rt.renderer_ptrs[i], *cams)) return true;
             }
         }
         return false;
     }
-    for (int32_t id : rt.renderers) {
+    for (int32_t id : rends) {
         Object* o = find_object(id);
         if (o && !o->destroying && renderer_visible(o, *cams)) return true;
     }
@@ -2486,7 +2818,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
-    const uint32_t out_stamp = ++rt->stamp;
+    const bool track_hold = rt->data->needs_hold_tracking;
+    uint32_t out_stamp = 0;
     LayerMotions& motions = scope.scratch->motions;
     std::vector<float>& values = scope.scratch->values;
     std::vector<float>& ref_values = scope.scratch->ref_values;
@@ -2496,9 +2829,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
 
-    auto lookup_clip_slots = [&](const Contribution& c, const std::vector<int32_t>*& compiled_map,
+    auto lookup_clip_slots = [&](const AnimationClip* clip, const ClipData& d, uint32_t clip_index,
+                                 const std::vector<int32_t>*& compiled_map,
                                  const std::vector<int32_t>*& direct_slots) {
-        const int32_t cid = c.clip->instance_id;
+        const int32_t cid = clip->instance_id;
         if (cid == rt->last_clip_id && (rt->last_compiled_map || rt->last_direct_slots)) {
             compiled_map = rt->last_compiled_map;
             direct_slots = rt->last_direct_slots;
@@ -2507,8 +2841,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         compiled_map = nullptr;
         direct_slots = nullptr;
         if (rt->compiled_plan) {
-            auto pit = rt->compiled_plan->clip_to_unique.find(cid);
-            if (pit != rt->compiled_plan->clip_to_unique.end()) compiled_map = &pit->second;
+            if (clip_index < rt->compiled_plan->resolved_clips.size() &&
+                rt->compiled_plan->resolved_clips[clip_index] == clip) {
+                compiled_map = &rt->compiled_plan->clip_index_to_unique[clip_index];
+            } else {
+                auto pit = rt->compiled_plan->clip_to_unique.find(cid);
+                if (pit != rt->compiled_plan->clip_to_unique.end()) compiled_map = &pit->second;
+            }
         }
         if (!compiled_map) {
             auto cs = rt->clip_slots.find(cid);
@@ -2516,9 +2855,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 // A clip not seen at bind time (an override set later): bind against the bind-time path snapshot.
                 materialize_path_snapshot(*rt);
                 std::vector<int32_t> per;
-                per.reserve(c.data->bindings.size());
-                for (size_t bi = 0; bi < c.data->bindings.size(); bi++)
-                    per.push_back(bind_one(a, *rt, *c.data, bi, c.data->bindings[bi]));
+                per.reserve(d.bindings.size());
+                for (size_t bi = 0; bi < d.bindings.size(); bi++)
+                    per.push_back(bind_one(a, *rt, d, bi, d.bindings[bi]));
                 cs = rt->clip_slots.emplace(cid, std::move(per)).first;
             }
             direct_slots = &cs->second;
@@ -2528,14 +2867,176 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         rt->last_direct_slots = direct_slots;
     };
 
-    for (size_t l = 0; l < nlayers; l++) {
+    // Fast path: single-layer, non-transitioning, single-leaf state without root motion.
+    // Bypasses gather()/LayerMotions and skips ClipData::sample() + binding loop when (clip, t, wd) matches
+    // the previous evaluation.
+    bool used_single_fast_path = false;
+    if (nlayers == 1 && !rt->root_motion) {
+        const StateMachine* sm = machine_of(*rt, 0);
+        const MachineRuntime* mr = machine_rt(*rt, 0);
+        if (sm && mr && !mr->in_transition) {
+            const State* cur_st = state_at(*sm, mr->cur.state);
+            const uint32_t motion_set = rt->data->layers[0].motion_set;
+            const BlendTree* tree = cur_st ? cur_st->tree(motion_set) : nullptr;
+            if (!tree || tree->nodes.empty() || tree->nodes[0].children.empty()) {
+                used_single_fast_path = true;
+                base_wd = (cur_st ? cur_st->write_defaults : true) ? 1.0f : 0.0f;
+                if (a->fire_events && !mr->dropped.empty()) {
+                    for (const Playing& dp : mr->dropped) {
+                        const State* dst = state_at(*sm, dp.state);
+                        const BlendTree* dtree = dst ? dst->tree(motion_set) : nullptr;
+                        if (!dtree || dtree->nodes.empty()) continue;
+                        float doff = dst->cycle_offset;
+                        if (dst->cycle_offset_param != 0xffffffffu && dst->cycle_offset_param != 0)
+                            doff = param_float_at(*rt, resolve_param_index(*rt->data, dst->cycle_offset_param,
+                                                                           dst->cycle_offset_param_index));
+                        const float ddir = state_clip_dir(*dst);
+                        if (dtree->nodes[0].children.empty()) {
+                            const BlendNode& dl = dtree->nodes[0];
+                            AnimationClip* dc =
+                                resolve_clip_fast(a->controller, rt, dl.clip_index, flush_epoch);
+                            if (dc && dc->data && !dc->data->events.empty()) {
+                                const Contribution dcon{dc, dc->data.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
+                                                        dp.fresh, dc->loop_time, dc->length, doff + dl.cycle_offset, 2,
+                                                        true};
+                                collect_events(a, dcon, events);
+                            }
+                        } else {
+                            scope.scratch->leaves.clear();
+                            collect_leaves(*rt, *dtree, 0, 1.0f, 0, scope.scratch->leaves);
+                            for (const Leaf& dl : scope.scratch->leaves) {
+                                AnimationClip* dc =
+                                    resolve_clip_fast(a->controller, rt, dl.clip_index, flush_epoch);
+                                if (dc && dc->data && dl.weight > 0.0f && !dc->data->events.empty()) {
+                                    const Contribution dcon{dc, dc->data.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
+                                                            dp.fresh, dc->loop_time, dc->length,
+                                                            doff + dl.cycle_offset, 2, true};
+                                    collect_events(a, dcon, events);
+                                }
+                            }
+                        }
+                    }
+                }
+                AnimationClip* clip = nullptr;
+                uint32_t clip_index = 0xffffffffu;
+                float leaf_cycle_offset = 0.0f;
+                if (tree && !tree->nodes.empty()) {
+                    const BlendNode& leaf = tree->nodes[0];
+                    clip_index = leaf.clip_index;
+                    leaf_cycle_offset = leaf.cycle_offset;
+                    clip = resolve_clip_fast(a->controller, rt, clip_index, flush_epoch);
+                }
+                if (clip && clip->data && !clip->data->bindings.empty()) {
+                    const ClipData& d = *clip->data;
+                    float offset = cur_st->cycle_offset;
+                    if (cur_st->cycle_offset_param != 0xffffffffu && cur_st->cycle_offset_param != 0)
+                        offset = param_float_at(*rt, resolve_param_index(*rt->data, cur_st->cycle_offset_param,
+                                                                         cur_st->cycle_offset_param_index));
+                    const float dir = state_clip_dir(*cur_st);
+                    const float prev_nt = dir * mr->cur.prev;
+                    const float nt = dir * mr->cur.time;
+                    const float total_offset = offset + leaf_cycle_offset;
+                    if (a->fire_events && !d.events.empty()) {
+                        const Contribution con{clip, &d, 1.0f, prev_nt, nt, mr->cur.fresh, clip->loop_time,
+                                               clip->length, total_offset, 0, false};
+                        collect_events(a, con, events);
+                    }
+                    const float t = clip->loop_time ? frac(nt + total_offset) * clip->length
+                                                    : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
+                    const uint64_t cur_retire_ep = object_retire_epoch();
+                    if (rt->last_single_clip == clip && rt->last_single_data == &d && rt->last_single_t == t &&
+                        rt->last_single_wd == base_wd && rt->last_single_out_stamp == rt->stamp &&
+                        (!rt->last_single_has_pptr || rt->last_single_pptr_epoch == cur_retire_ep)) {
+                        out_stamp = rt->last_single_out_stamp;
+                    } else {
+                        out_stamp = ++rt->stamp;
+                        const std::vector<int32_t>* compiled_map = nullptr;
+                        const std::vector<int32_t>* direct_slots = nullptr;
+                        lookup_clip_slots(clip, d, clip_index, compiled_map, direct_slots);
+                        values.resize(d.curve_count());
+                        d.sample(t, values.data());
+                        const float* vals = values.data();
+                        const size_t nbind =
+                            std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
+                        const int32_t* unique_slots = compiled_map ? rt->compiled_unique_slots.data() : nullptr;
+                        const int32_t* map_data = compiled_map ? compiled_map->data() : direct_slots->data();
+                        Slot* slot_data = rt->slots.data();
+                        SlotBlend* blend_data = rt->slot_blends.data();
+                        bool had_pptr = false;
+                        for (size_t bi = 0; bi < nbind; bi++) {
+                            const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
+                            if (si < 0) continue;
+                            Slot& s = slot_data[size_t(si)];
+                            if (s.kind == Kind::Root) continue;
+                            SlotBlend& sb = blend_data[size_t(si)];
+                            const Binding& b = d.bindings[bi];
+                            if (b.is_pptr) {
+                                had_pptr = true;
+                                sb.out[0] = sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
+                                sb.out_obj = d.resolve_pptr_id_fast(round_pptr_index(vals[b.first_curve]), flush_epoch);
+                            } else {
+                                sb.out_obj = 0;
+                                if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
+                                    const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
+                                                                       vals[b.first_curve + 2]);
+                                    sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
+                                } else {
+                                    sb.out[0] = vals[b.first_curve];
+                                    if (b.curves == 3) {
+                                        sb.out[1] = vals[b.first_curve + 1];
+                                        sb.out[2] = vals[b.first_curve + 2];
+                                        sb.out[3] = 0.0f;
+                                    } else if (b.curves == 4) {
+                                        sb.out[1] = vals[b.first_curve + 1];
+                                        sb.out[2] = vals[b.first_curve + 2];
+                                        sb.out[3] = vals[b.first_curve + 3];
+                                        if (s.kind == Kind::Rotation) normalize_quat(sb.out);
+                                    } else {
+                                        sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
+                                    }
+                                }
+                            }
+                            if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
+                            s.out_stamp = out_stamp;
+                        }
+                        rt->last_single_clip = clip;
+                        rt->last_single_data = &d;
+                        rt->last_single_t = t;
+                        rt->last_single_wd = base_wd;
+                        rt->last_single_out_stamp = out_stamp;
+                        rt->last_single_has_pptr = had_pptr;
+                        rt->last_single_pptr_epoch = had_pptr ? object_retire_epoch() : cur_retire_ep;
+                    }
+                } else {
+                    if (clip && clip->data && a->fire_events && !clip->data->events.empty()) {
+                        float offset = cur_st->cycle_offset;
+                        if (cur_st->cycle_offset_param != 0xffffffffu && cur_st->cycle_offset_param != 0)
+                            offset = param_float_at(*rt, resolve_param_index(*rt->data, cur_st->cycle_offset_param,
+                                                                             cur_st->cycle_offset_param_index));
+                        const float dir = state_clip_dir(*cur_st);
+                        const Contribution con{clip, clip->data.get(), 1.0f, dir * mr->cur.prev, dir * mr->cur.time,
+                                               mr->cur.fresh, clip->loop_time, clip->length, offset + leaf_cycle_offset,
+                                               0, false};
+                        collect_events(a, con, events);
+                    }
+                    out_stamp = ++rt->stamp;
+                    invalidate_single_cache(*rt);
+                }
+            }
+        }
+    }
+
+    if (!used_single_fast_path) {
+        out_stamp = ++rt->stamp;
+        invalidate_single_cache(*rt);
+    }
+
+    for (size_t l = 0; !used_single_fast_path && l < nlayers; l++) {
         const float lw = rt->layer_weights[l];
         gather(a, *rt, int32_t(l), motions, scope.scratch->leaves, flush_epoch);
         if (l == 0) base_wd = motions.wd_weight;
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
-        // Fast path: single-layer, single full-weight clip (no transition/blend-tree mix).
-        // Writes sampled values straight into SlotBlend::out/hold without intermediate accumulation or
-        // a second pass over `touched`.
+        // Fast path: single-layer, single full-weight clip (e.g. root motion).
         if (nlayers == 1 && motions.list.size() == 1 && composes) {
             const Contribution& c = motions.list[0];
             if (!c.events_only && c.weight == 1.0f && motions.state_weight[0] == 1.0f &&
@@ -2543,7 +3044,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (a->fire_events) collect_events(a, c, events);
                 const std::vector<int32_t>* compiled_map = nullptr;
                 const std::vector<int32_t>* direct_slots = nullptr;
-                lookup_clip_slots(c, compiled_map, direct_slots);
+                lookup_clip_slots(c.clip, *c.data, 0xffffffffu, compiled_map, direct_slots);
                 const ClipData& d = *c.data;
                 if (!d.bindings.empty()) {
                     values.resize(d.curve_count());
@@ -2570,7 +3071,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         float v[4] = {0, 0, 0, 0};
                         int32_t obj = 0;
                         if (b.is_pptr) {
-                            obj = d.resolve_pptr_id_fast(int32_t(std::lround(values[b.first_curve])), flush_epoch);
+                            obj = d.resolve_pptr_id_fast(round_pptr_index(values[b.first_curve]), flush_epoch);
                         } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
                             const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
                                                                values[b.first_curve + 2]);
@@ -2581,7 +3082,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         }
                         std::memcpy(sb.out, v, sizeof sb.out);
                         sb.out_obj = obj;
-                        set_hold(s, sb, v, obj);
+                        if (track_hold) set_hold(s, sb, v, obj);
                         s.out_stamp = out_stamp;
                     }
                 }
@@ -2595,7 +3096,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (c.events_only || !composes) continue;
             const std::vector<int32_t>* compiled_map = nullptr;
             const std::vector<int32_t>* direct_slots = nullptr;
-            lookup_clip_slots(c, compiled_map, direct_slots);
+            lookup_clip_slots(c.clip, *c.data, 0xffffffffu, compiled_map, direct_slots);
             const ClipData& d = *c.data;
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
@@ -2772,14 +3273,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 SlotBlend& sb = blend_data[si];
                 v = sb.out;
                 obj = sb.out_obj;
-                std::memcpy(sb.wrote, v, sizeof sb.wrote);
-                sb.wrote_obj = obj;
-                sb.has_wrote = true;
-                s.wrote_is_def = false;
+                if (track_hold) {
+                    std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                    sb.wrote_obj = obj;
+                    sb.has_wrote = true;
+                    s.wrote_is_def = false;
+                }
             } else if (base_wd >= 1.0f) {
                 v = s.def;
                 obj = s.def_obj;
-                if (!s.wrote_is_def) {
+                if (track_hold && !s.wrote_is_def) {
                     SlotBlend& sb = blend_data[si];
                     set_hold(s, sb, s.def, s.def_obj);
                     std::memcpy(sb.wrote, s.def, sizeof sb.wrote);
@@ -3068,6 +3571,7 @@ void apply_timeline(Animator* a) {
     if (!rt.bound) {
         rt.bound = true;
         rt.root_motion = false;
+        rt.slot_keys_built = true;
         rt.paths.clear();
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
         rt.paths_full = true;
@@ -3410,7 +3914,8 @@ struct ActiveAnimatorTable {
 
     uint64_t insert_version_relaxed() const { return insert_version.load(std::memory_order_acquire); }
 
-    std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_insert_version) {
+    std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_insert_version,
+                                                           uint64_t* out_version = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         const uint64_t v = version.load(std::memory_order_relaxed);
         if (sorted_version != v) {
@@ -3421,6 +3926,7 @@ struct ActiveAnimatorTable {
             sorted_version = v;
         }
         out_insert_version = insert_version.load(std::memory_order_relaxed);
+        if (out_version) *out_version = sorted_version;
         return sorted_cache;
     }
 
@@ -3480,8 +3986,16 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     ensure_animator_hooks();
     if (which == 1 && g_active_animators.fixed_count() == 0) return;
     const uint32_t start_creation = next_object_creation();
-    uint64_t snap_insert_ver = 0;
-    std::shared_ptr<const std::vector<Animator*>> anims = g_active_animators.snapshot(snap_insert_ver);
+    // Main-thread snapshot cache: avoids mutex lock when ActiveAnimatorTable::version is unchanged.
+    static std::shared_ptr<const std::vector<Animator*>> s_snap;
+    static uint64_t s_snap_ver = ~uint64_t(0);
+    static uint64_t s_snap_insert_ver = 0;
+    const uint64_t cur_ver = g_active_animators.version.load(std::memory_order_acquire);
+    if (s_snap_ver != cur_ver || !s_snap) {
+        s_snap = g_active_animators.snapshot(s_snap_insert_ver, &s_snap_ver);
+    }
+    uint64_t snap_insert_ver = s_snap_insert_ver;
+    std::shared_ptr<const std::vector<Animator*>> anims = s_snap;
     if (anims->empty()) return;
     static CullingCache s_culling;
     s_culling.valid = false;
@@ -3534,7 +4048,9 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         // note_inactive evictions after SetActive(false) on a subtree) only shrink entries for the
         // next frame, avoiding O(N^2 log N) re-copy/re-sort passes.
         if (g_active_animators.insert_version_relaxed() != snap_insert_ver) {
-            anims = g_active_animators.snapshot(snap_insert_ver);
+            s_snap = g_active_animators.snapshot(s_snap_insert_ver, &s_snap_ver);
+            snap_insert_ver = s_snap_insert_ver;
+            anims = s_snap;
             if (have_last) {
                 auto it = std::upper_bound(anims->begin(), anims->end(), last_creation,
                                            [](uint32_t c, const Animator* x) { return c < x->creation; });
@@ -3780,6 +4296,7 @@ void release_timeline(Animator* a, int32_t director_id) {
 
 void rebind(Animator* a) {
     if (!a) return;
+    a->bind_cache.reset();
     const int32_t id = a->instance_id;
     write_defaults(a);
     if (find_object(id) == a) reset(a);
@@ -3794,8 +4311,17 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
         // parameters carry over, as in Unity. The new controller's clips bind as they first play.
         a->controller = c;
         rt->controller_id = c->instance_id;
+        rt->cached_controller = nullptr;
+        rt->cached_data_owner = nullptr;
+        rt->cached_controller_epoch = 0;
+        rt->clip_cache.clear();
+        rt->last_clip_id = 0;
+        rt->last_compiled_map = nullptr;
+        rt->last_direct_slots = nullptr;
+        invalidate_single_cache(*rt);
         return;
     }
+    a->bind_cache.reset();
     const int32_t id = a->instance_id;
     write_defaults(a);
     if (find_object(id) != a) return;
@@ -4040,6 +4566,7 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
             if (s.def_obj != 0) visit(s.def_obj, ctx);
             if (i < rt.slot_blends.size()) {
                 const SlotBlend& sb = rt.slot_blends[i];
+                if (s.out_stamp != 0 && sb.out_obj != 0) visit(sb.out_obj, ctx);
                 if (sb.hold_valid && sb.hold_obj != 0) visit(sb.hold_obj, ctx);
                 if (sb.has_wrote && sb.wrote_obj != 0) visit(sb.wrote_obj, ctx);
             }
@@ -4057,7 +4584,14 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
 }
 
 void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set, bool pure) {
-    properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {get, set, pure};
+    properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {get, set, 0, false, pure};
+    g_registered_props_version.fetch_add(1, std::memory_order_release);
+}
+
+void register_float_field(int32_t class_id, const char* attribute, uint32_t byte_offset) {
+    properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {nullptr, nullptr, byte_offset, true,
+                                                                                  true};
+    g_registered_props_version.fetch_add(1, std::memory_order_release);
 }
 
 void set_event_observer_for_test(EventObserver observer) { g_event_observer = observer; }

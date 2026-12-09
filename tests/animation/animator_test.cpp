@@ -35,6 +35,7 @@
 #include "player/player.h"
 #include "render/line.h"
 #include "render/sprite.h"
+#include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -2955,6 +2956,360 @@ int main() {
             retire_object(anim_x_clip);
             retire_object(cam);
             retire_object(cam_go);
+            flush_graveyard();
+        }
+    }
+
+    // 27. Per-Animator bind cache, override compiled plan, single-clip same-(clip, t) cache, FloatField, finalize().
+    {
+        auto pos_binding = [&](const char* path) {
+            anim::Binding b;
+            b.path = path && *path ? h(path) : 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            return b;
+        };
+        auto prop_binding = [&](const char* path, int32_t type_id, const char* attr) {
+            anim::Binding b;
+            b.path = path && *path ? h(path) : 0;
+            b.attribute = h(attr);
+            b.type_id = type_id;
+            b.curves = 1;
+            return b;
+        };
+        auto finalize_ctrl = [](RuntimeAnimatorController* c) {
+            std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
+        };
+
+        // 27a & 27b: AnimatorBindCache hits across SetActive cycles, root reparent, and unrelated renames while
+        // refreshing defaults, and invalidates on subtree structural mutations.
+        {
+            auto d_move = std::make_shared<anim::ClipData>();
+            auto b_col_a = prop_binding("part", 212, "m_Color.a");
+            b_col_a.first_curve = 3;
+            d_move->bindings = {pos_binding("part"), b_col_a};
+            d_move->constants = {10.0f, 0.0f, 0.0f, 0.25f};
+            auto* c_move = make_clip("bc-move", 1.0f, true, d_move);
+
+            auto d_idle = std::make_shared<anim::ClipData>();
+            d_idle->bindings = {prop_binding("part", 212, "m_Color.r")};
+            d_idle->constants = {0.5f};
+            auto* c_idle = make_clip("bc-idle", 1.0f, true, d_idle);
+
+            anim::StateMachine sm;
+            auto s0 = state("Move", 0);
+            s0.transitions = {go_to(1, {when("Idle")})};
+            sm.states = {s0, state("Idle", 1)};
+            auto* bc_ctrl = make_ctrl({c_move, c_idle}, {param("Idle", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(bc_ctrl);
+            expect(!bc_ctrl->data->needs_hold_tracking, "finalize: single-layer all-wd=true disables hold tracking");
+
+            auto* pool_parent = make_go("pool-parent", nullptr);
+            auto* unrelated = make_go("unrelated-orig", nullptr);
+            auto* bc_root = make_go("bc-root", nullptr);
+            auto* bc_part = make_go("part", bc_root->transform());
+            auto* bc_sr = new render::SpriteRenderer();
+            bc_sr->color = {1.0f, 1.0f, 1.0f, 0.8f};
+            bc_part->add_component(bc_sr);
+            auto* bc_anim = new Animator();
+            bc_anim->controller = bc_ctrl;
+            bc_root->add_component(bc_anim);
+            bc_anim->ensure_initialized();
+
+            step(1, 0.05f);
+            const void* cache_ptr0 = bc_anim->bind_cache.get();
+            expect(cache_ptr0 != nullptr && near(bc_part->transform()->local_position.x, 10.0f) &&
+                       near(bc_sr->color.a, 0.25f),
+                   "bind_cache: populated on first bind and drives FloatField + Position");
+
+            // Deactivate, reparent root to pool container, rename unrelated object, mutate scene defaults, reactivate:
+            // must STILL hit the exact same bind_cache AND capture the fresh scene defaults!
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            expect(!bc_anim->runtime && bc_anim->bind_cache.get() == cache_ptr0,
+                   "bind_cache: survives pooled SetActive(false) while runtime drops");
+            bc_root->transform()->set_parent(pool_parent->transform());
+            unrelated->name = "unrelated-renamed";
+            bc_part->transform()->local_position.x = 3.5f;
+            bc_sr->color.a = 0.9f;
+            player::set_active(bc_root, true);
+            anim::set_bool(bc_anim, int32_t(h("Idle")), true);
+            step(1, 0.05f);
+            expect(bc_anim->bind_cache.get() == cache_ptr0,
+                   "bind_cache: survives root reparent and unrelated object rename");
+            expect(near(bc_part->transform()->local_position.x, 3.5f) && near(bc_sr->color.a, 0.9f) &&
+                       near(bc_sr->color.r, 0.5f),
+                   "bind_cache: hit captures fresh modified scene defaults for wd=1 slots");
+
+            // Invalidation on direct child rename (CompactName overwrite) and new matching child.
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            bc_part->name = "renamed";
+            auto* bc_part2 = make_go("part", bc_root->transform());
+            auto* bc_sr2 = new render::SpriteRenderer();
+            bc_sr2->color.a = 0.7f;
+            bc_part2->add_component(bc_sr2);
+            player::set_active(bc_root, true);
+            step(1, 0.05f);
+            const void* cache_ptr1 = bc_anim->bind_cache.get();
+            expect(cache_ptr1 != nullptr && cache_ptr1 != cache_ptr0 &&
+                       near(bc_part2->transform()->local_position.x, 10.0f) && near(bc_sr2->color.a, 0.25f),
+                   "bind_cache: invalidated by child rename and add_child, binds new matching child");
+
+            // Invalidation on direct rename of an empty-named child.
+            auto* bc_empty = make_go("", bc_root->transform());
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            player::set_active(bc_root, true);
+            step(1, 0.05f);
+            const void* cache_ptr2 = bc_anim->bind_cache.get();
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            bc_empty->name = "later_named";
+            player::set_active(bc_root, true);
+            step(1, 0.05f);
+            const void* cache_ptr3 = bc_anim->bind_cache.get();
+            expect(cache_ptr3 != nullptr && cache_ptr3 != cache_ptr2,
+                   "bind_cache: invalidated by direct CompactName write on empty-named child");
+
+            // Invalidation on reparenting a child out of the subtree.
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            bc_part2->transform()->set_parent(nullptr);
+            player::set_active(bc_root, true);
+            step(1, 0.05f);
+            const void* cache_ptr4 = bc_anim->bind_cache.get();
+            expect(cache_ptr4 != nullptr && cache_ptr4 != cache_ptr3,
+                   "bind_cache: invalidated when child is reparented");
+            bc_part2->transform()->set_parent(bc_root->transform());
+
+            // Invalidation on apply_root_motion toggle and anim::rebind().
+            player::set_active(bc_root, false);
+            step(1, 0.05f);
+            bc_anim->apply_root_motion = true;
+            player::set_active(bc_root, true);
+            step(1, 0.05f);
+            const void* cache_ptr5 = bc_anim->bind_cache.get();
+            expect(cache_ptr5 != nullptr && cache_ptr5 != cache_ptr4,
+                   "bind_cache: invalidated on apply_root_motion toggle");
+            bc_anim->apply_root_motion = false;
+            anim::rebind(bc_anim);
+            expect(!bc_anim->bind_cache, "bind_cache: anim::rebind() clears cached bind");
+            step(1, 0.05f);
+
+            // Invalidation on retiring the controller.
+            retire_object(bc_ctrl);
+            expect(!bc_anim->bind_cache && bc_anim->controller == nullptr,
+                   "bind_cache: retiring controller clears Animator::bind_cache");
+
+            retire_object(bc_anim);
+            retire_object(bc_sr2);
+            retire_object(bc_part2);
+            retire_object(bc_empty);
+            retire_object(bc_sr);
+            retire_object(bc_part);
+            retire_object(bc_root);
+            retire_object(unrelated);
+            retire_object(pool_parent);
+            retire_object(c_idle);
+            retire_object(c_move);
+            flush_graveyard();
+        }
+
+        // 27c: AnimatorOverrideController compiled plan + live override mutation + controller swap.
+        {
+            auto d0 = std::make_shared<anim::ClipData>();
+            d0->bindings = {pos_binding("leaf")};
+            d0->constants = {1.0f, 0.0f, 0.0f};
+            auto* c0 = make_clip("ov-base", 1.0f, true, d0);
+
+            auto d1 = std::make_shared<anim::ClipData>();
+            d1->bindings = {pos_binding("leaf")};
+            d1->constants = {2.0f, 0.0f, 0.0f};
+            auto* c1 = make_clip("ov-alt1", 1.0f, true, d1);
+
+            auto d2 = std::make_shared<anim::ClipData>();
+            d2->bindings = {pos_binding("leaf")};
+            d2->constants = {3.0f, 0.0f, 0.0f};
+            auto* c2 = make_clip("ov-alt2", 1.0f, true, d2);
+
+            anim::StateMachine sm;
+            sm.states = {state("Play", 0)};
+            auto* base_ctrl = make_ctrl({c0}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(base_ctrl);
+
+            auto* ov_ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov_ctrl->base_controller = base_ctrl;
+            ov_ctrl->overrides = {{c0, c1}};
+
+            auto* ov_root = make_go("ov-root", nullptr);
+            auto* ov_leaf = make_go("leaf", ov_root->transform())->transform();
+            auto* ov_anim = new Animator();
+            ov_anim->controller = ov_ctrl;
+            ov_root->add_component(ov_anim);
+            ov_anim->ensure_initialized();
+
+            step(1, 0.05f);
+            expect(ov_ctrl->binding_plan != nullptr && near(ov_leaf->local_position.x, 2.0f),
+                   "override plan: compiles binding plan and plays overridden clip");
+
+            // Live mutation of overrides while Animator stays active must switch immediately.
+            ov_ctrl->overrides = {{c0, c2}};
+            step(1, 0.05f);
+            expect(near(ov_leaf->local_position.x, 3.0f),
+                   "override plan: live override mutation switches clip immediately");
+
+            // Swapping controller back to base via set_controller preserves runtime and plays base clip.
+            anim::set_controller(ov_anim, base_ctrl);
+            step(1, 0.05f);
+            expect(near(ov_leaf->local_position.x, 1.0f),
+                   "override plan: set_controller back to base plays base clip");
+
+            retire_object(ov_anim);
+            retire_object(ov_leaf->game_object);
+            retire_object(ov_root);
+            retire_object(ov_ctrl);
+            retire_object(base_ctrl);
+            retire_object(c2);
+            retire_object(c1);
+            retire_object(c0);
+            flush_graveyard();
+        }
+
+        // 27d: Single-clip same-(clip, t) cache, external mutation overwrite, PPtr retirement, wd=false hold.
+        {
+            auto* sp_live = new render::Sprite();
+            auto d_clamp = std::make_shared<anim::ClipData>();
+            auto b_sp = prop_binding("viz", 212, "m_Sprite");
+            b_sp.custom_type = anim::kCustomSpriteRenderer;
+            b_sp.is_pptr = true;
+            b_sp.first_curve = 0;
+            auto b_x = pos_binding("viz");
+            b_x.first_curve = 1;
+            d_clamp->bindings = {b_sp, b_x};
+            d_clamp->constants = {0.0f, 4.0f, 0.0f, 0.0f};
+            d_clamp->pptrs.resize(1);
+            d_clamp->pptr_ids = {sp_live->instance_id};
+            d_clamp->pptr_resolved = {1};
+            auto* c_clamp = make_clip("sc-clamp", 0.1f, false, d_clamp);
+
+            auto d_other = std::make_shared<anim::ClipData>();
+            d_other->bindings = {prop_binding("viz", 212, "m_Color.g")};
+            d_other->constants = {0.2f};
+            auto* c_other = make_clip("sc-other", 1.0f, true, d_other);
+
+            anim::StateMachine sm;
+            auto st_clamp = state("Clamp", 0);
+            st_clamp.write_defaults = true;
+            st_clamp.transitions = {go_to(1, {when("NoWD")})};
+            auto st_nowd = state("NoWD", 1);
+            st_nowd.write_defaults = false;
+            sm.states = {st_clamp, st_nowd};
+            auto* sc_ctrl = make_ctrl({c_clamp, c_other}, {param("NoWD", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(sc_ctrl);
+            expect(sc_ctrl->data->needs_hold_tracking, "finalize: state with write_defaults=false enables hold tracking");
+
+            auto* sc_root = make_go("sc-root", nullptr);
+            auto* sc_viz = make_go("viz", sc_root->transform());
+            auto* sc_sr = new render::SpriteRenderer();
+            sc_sr->color = {1.0f, 0.8f, 1.0f, 1.0f};
+            sc_viz->add_component(sc_sr);
+            auto* sc_anim = new Animator();
+            sc_anim->controller = sc_ctrl;
+            sc_root->add_component(sc_anim);
+            sc_anim->ensure_initialized();
+
+            // Advance past end of non-looping clip so t clamps at 0.1 on every subsequent frame.
+            step(3, 0.05f);
+            expect(near(sc_viz->transform()->local_position.x, 4.0f) && sc_sr->sprite == sp_live &&
+                       near(sc_sr->color.g, 0.8f),
+                   "single-clip cache: initial clamped pose writes position, sprite, and default color.g");
+
+            // External script mutates both animated slot and wd=1 slot: same-(clip, t) hit must still overwrite both!
+            sc_viz->transform()->local_position.x = 99.0f;
+            sc_sr->color.g = 0.1f;
+            step(1, 0.05f);
+            expect(near(sc_viz->transform()->local_position.x, 4.0f) && near(sc_sr->color.g, 0.8f),
+                   "single-clip cache: same-(clip, t) still overwrites external edits on animated and wd=1 slots");
+
+            // Retiring the Sprite while (clip, t) is unchanged must invalidate cache and clear sprite immediately.
+            retire_object(sp_live);
+            flush_graveyard();
+            step(1, 0.05f);
+            expect(sc_sr->sprite == nullptr,
+                   "single-clip cache: PPtr retirement invalidates cache and clears SpriteRenderer");
+
+            // Transition to wd=false state: un-animated position.x must NOT reset to default (stays 4.0).
+            anim::set_bool(sc_anim, int32_t(h("NoWD")), true);
+            step(1, 0.05f);
+            expect(near(sc_viz->transform()->local_position.x, 4.0f) && near(sc_sr->color.g, 0.2f),
+                   "single-clip cache: write_defaults=false leaves un-animated slots untouched");
+
+            retire_object(sc_anim);
+            retire_object(sc_sr);
+            retire_object(sc_viz);
+            retire_object(sc_root);
+            retire_object(sc_ctrl);
+            retire_object(c_other);
+            retire_object(c_clamp);
+            flush_graveyard();
+        }
+
+        // 27e: Kind::FloatField direct read/write across CanvasGroup, Camera, and SpriteRenderer.m_Size.
+        {
+            auto d_ff = std::make_shared<anim::ClipData>();
+            auto b_cg = prop_binding("ui", 225, "m_Alpha");
+            b_cg.first_curve = 0;
+            auto b_cam = prop_binding("cam", 20, "orthographic size");
+            b_cam.first_curve = 1;
+            auto b_sx = prop_binding("sr", 212, "m_Size.x");
+            b_sx.first_curve = 2;
+            d_ff->bindings = {b_cg, b_cam, b_sx};
+            d_ff->constants = {0.42f, 7.5f, 3.25f};
+            auto* c_ff = make_clip("ff-clip", 1.0f, true, d_ff);
+
+            anim::StateMachine sm;
+            sm.states = {state("FF", 0)};
+            auto* ff_ctrl = make_ctrl({c_ff}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(ff_ctrl);
+
+            auto* ff_root = make_go("ff-root", nullptr);
+            auto* ui_go = make_go("ui", ff_root->transform());
+            auto* cg = new render::CanvasGroup();
+            cg->alpha = 0.9f;
+            ui_go->add_component(cg);
+            auto* cam_go = make_go("cam", ff_root->transform());
+            auto* cam = new Camera();
+            cam->orthographic_size = 5.0f;
+            cam_go->add_component(cam);
+            auto* sr_go = make_go("sr", ff_root->transform());
+            auto* sr_ff = new render::SpriteRenderer();
+            sr_ff->size = {1.0f, 2.0f};
+            sr_go->add_component(sr_ff);
+
+            auto* ff_anim = new Animator();
+            ff_anim->controller = ff_ctrl;
+            ff_root->add_component(ff_anim);
+            ff_anim->ensure_initialized();
+
+            step(1, 0.05f);
+            expect(near(cg->alpha, 0.42f) && near(cam->orthographic_size, 7.5f) && near(sr_ff->size.x, 3.25f),
+                   "FloatField: drives CanvasGroup.m_Alpha, Camera.orthographic size, and SpriteRenderer.m_Size.x");
+            anim::write_defaults(ff_anim);
+            expect(near(cg->alpha, 0.9f) && near(cam->orthographic_size, 5.0f) && near(sr_ff->size.x, 1.0f),
+                   "FloatField: write_defaults restores exact pre-bind values");
+
+            retire_object(ff_anim);
+            retire_object(sr_ff);
+            retire_object(sr_go);
+            retire_object(cam);
+            retire_object(cam_go);
+            retire_object(cg);
+            retire_object(ui_go);
+            retire_object(ff_root);
+            retire_object(ff_ctrl);
+            retire_object(c_ff);
             flush_graveyard();
         }
     }

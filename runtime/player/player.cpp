@@ -2718,6 +2718,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+            rt->bump_subtree_structure();
             if (go->has_activity_observer(GameObject::kObserverUi) ||
                 (rt->parent && rt->parent->game_object &&
                  rt->parent->game_object->has_activity_observer(GameObject::kObserverUi))) {
@@ -2730,6 +2731,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         } else {
             rt->game_object = go;
             go->components.insert(go->components.begin(), rt);
+            rt->bump_subtree_structure();
             go->refresh_active_in_hierarchy(true);
         }
         return rt;
@@ -3424,6 +3426,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             if (pos && rot) {
                 new_root_t->parent = parent;
                 parent->children.push_back(new_root_t);
+                parent->bump_subtree_structure();
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
                     notify_ui_structure_changed_for(parent->game_object);
                 new_root_t->set_position(*pos);
@@ -3554,6 +3557,7 @@ void destroy_immediate(Object* obj) {
         for (GameObject* g : tree) {
             if (!g || g->destroying) continue;
             g->destroying = true;
+            if (Transform* tr = g->transform()) tr->bump_subtree_structure();
             tree_ids.push_back(g->instance_id);
             for (Component* c : g->components) {
                 if (!c || c->destroyed) continue;
@@ -3590,6 +3594,9 @@ void destroy_immediate(Object* obj) {
     }
     if (auto* c = dynamic_cast<Component*>(obj)) {
         c->destroying = true;
+        if (c->game_object) {
+            if (Transform* tr = c->game_object->transform()) tr->bump_subtree_structure();
+        }
         if (c->class_id == ClassID::MonoBehaviour) disable_and_destroy_script(static_cast<MonoBehaviour*>(c));
         if (c->class_id == ClassID::PlayableDirector) director_destroyed(static_cast<PlayableDirector*>(c));
         retire(c);

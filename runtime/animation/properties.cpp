@@ -32,6 +32,14 @@ using render::SpriteRenderer;
 #define PROP(cls, name, get_expr, set_stmt)                                          \
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
                             [](Component* c, float v) { set_stmt; }, true)
+// Byte offset of a float member relative to Object* (accounts for base-class subobject offsets; used for direct
+// Kind::FloatField access in animator.cpp).
+#define FIELD_OFF(Type, expr)                                                                             \
+    uint32_t(reinterpret_cast<const uint8_t*>(&static_cast<const Type*>(reinterpret_cast<const Object*>(  \
+                                                  uintptr_t(0x10000)))                                    \
+                                                   ->expr) -                                              \
+             reinterpret_cast<const uint8_t*>(reinterpret_cast<const Object*>(uintptr_t(0x10000))))
+#define FIELD(cls, name, Type, expr) register_float_field(cls, name, FIELD_OFF(Type, expr))
 
 // Gradient key i, channel ch (0-2 the colour key's r, g, b; 3 the alpha key), of a LineRenderer or TrailRenderer.
 template <int I, int CH>
@@ -75,19 +83,17 @@ void register_gradient_keys() {
 
 const bool g_registered = [] {
     // SpriteRenderer (212).
-    PROP(212, "m_Color.r", SR(c)->color.r, SR(c)->color.r = v);
-    PROP(212, "m_Color.g", SR(c)->color.g, SR(c)->color.g = v);
-    PROP(212, "m_Color.b", SR(c)->color.b, SR(c)->color.b = v);
-    PROP(212, "m_Color.a", SR(c)->color.a, SR(c)->color.a = v);
+    FIELD(212, "m_Color.r", SpriteRenderer, color.r);
+    FIELD(212, "m_Color.g", SpriteRenderer, color.g);
+    FIELD(212, "m_Color.b", SpriteRenderer, color.b);
+    FIELD(212, "m_Color.a", SpriteRenderer, color.a);
     // SpriteShapeRenderer (1971053207).
-#define SSR(c) static_cast<render::SpriteShapeRenderer*>(c)
-    PROP(1971053207, "m_Color.r", SSR(c)->color.r, SSR(c)->color.r = v);
-    PROP(1971053207, "m_Color.g", SSR(c)->color.g, SSR(c)->color.g = v);
-    PROP(1971053207, "m_Color.b", SSR(c)->color.b, SSR(c)->color.b = v);
-    PROP(1971053207, "m_Color.a", SSR(c)->color.a, SSR(c)->color.a = v);
-#undef SSR
-    PROP(212, "m_Size.x", SR(c)->size.x, SR(c)->size.x = v);
-    PROP(212, "m_Size.y", SR(c)->size.y, SR(c)->size.y = v);
+    FIELD(1971053207, "m_Color.r", render::SpriteShapeRenderer, color.r);
+    FIELD(1971053207, "m_Color.g", render::SpriteShapeRenderer, color.g);
+    FIELD(1971053207, "m_Color.b", render::SpriteShapeRenderer, color.b);
+    FIELD(1971053207, "m_Color.a", render::SpriteShapeRenderer, color.a);
+    FIELD(212, "m_Size.x", SpriteRenderer, size.x);
+    FIELD(212, "m_Size.y", SpriteRenderer, size.y);
     PROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->flip_x = v > 0.5f);
     PROP(212, "m_FlipY", SR(c)->flip_y ? 1.0f : 0.0f, SR(c)->flip_y = v > 0.5f);
     PROP(212, "m_DrawMode", float(SR(c)->draw_mode), SR(c)->draw_mode = int32_t(v + 0.5f));
@@ -96,9 +102,9 @@ const bool g_registered = [] {
     PROP(25, "m_SortingLayerID", float(R(c)->sorting_layer_id), R(c)->sorting_layer_id = int32_t(v));
     PROP(25, "m_MaskInteraction", float(R(c)->mask_interaction), R(c)->mask_interaction = int32_t(v + 0.5f));
     // SpriteMask (331).
-    PROP(331, "m_MaskAlphaCutoff", static_cast<SpriteMask*>(c)->alpha_cutoff, static_cast<SpriteMask*>(c)->alpha_cutoff = v);
+    FIELD(331, "m_MaskAlphaCutoff", SpriteMask, alpha_cutoff);
     // CanvasGroup (225).
-    PROP(225, "m_Alpha", CG(c)->alpha, CG(c)->alpha = v);
+    FIELD(225, "m_Alpha", CanvasGroup, alpha);
     PROP(225, "m_Interactable", CG(c)->interactable ? 1.0f : 0.0f, CG(c)->interactable = v > 0.5f);
     PROP(225, "m_BlocksRaycasts", CG(c)->blocks_raycasts ? 1.0f : 0.0f, CG(c)->blocks_raycasts = v > 0.5f);
     PROP(225, "m_IgnoreParentGroups", CG(c)->ignore_parent_groups ? 1.0f : 0.0f, CG(c)->ignore_parent_groups = v > 0.5f);
@@ -129,10 +135,10 @@ const bool g_registered = [] {
     // Witch's meteorite clip animates the trail's width; Faye's 0_Attack4 its emitting.
 #define LR(c) static_cast<render::LineRenderer*>(c)
 #define TR(c) static_cast<render::TrailRenderer*>(c)
-    PROP(120, "m_Parameters.widthMultiplier", LR(c)->width_multiplier, LR(c)->width_multiplier = v);
-    PROP(96, "m_Parameters.widthMultiplier", TR(c)->width_multiplier, TR(c)->width_multiplier = v);
-    PROP(96, "m_Time", TR(c)->time, TR(c)->time = v);
-    PROP(96, "m_MinVertexDistance", TR(c)->min_vertex_distance, TR(c)->min_vertex_distance = v);
+    FIELD(120, "m_Parameters.widthMultiplier", render::LineRenderer, width_multiplier);
+    FIELD(96, "m_Parameters.widthMultiplier", render::TrailRenderer, width_multiplier);
+    FIELD(96, "m_Time", render::TrailRenderer, time);
+    FIELD(96, "m_MinVertexDistance", render::TrailRenderer, min_vertex_distance);
     PROP(96, "m_Emitting", TR(c)->emitting ? 1.0f : 0.0f, TR(c)->emitting = v > 0.5f);
     PROP(96, "m_Autodestruct", TR(c)->autodestruct ? 1.0f : 0.0f, TR(c)->autodestruct = v > 0.5f);
     // The colour gradient's keys, m_Parameters.colorGradient.key<i>.r/g/b (colour keys) and .a (alpha keys), as Unity
@@ -142,12 +148,12 @@ const bool g_registered = [] {
 #undef LR
 #undef TR
     // Camera (20).
-    PROP(20, "orthographic size", CAM(c)->orthographic_size, CAM(c)->orthographic_size = v);
-    PROP(20, "field of view", CAM(c)->field_of_view, CAM(c)->field_of_view = v);
-    PROP(20, "m_BackGroundColor.r", CAM(c)->background.r, CAM(c)->background.r = v);
-    PROP(20, "m_BackGroundColor.g", CAM(c)->background.g, CAM(c)->background.g = v);
-    PROP(20, "m_BackGroundColor.b", CAM(c)->background.b, CAM(c)->background.b = v);
-    PROP(20, "m_BackGroundColor.a", CAM(c)->background.a, CAM(c)->background.a = v);
+    FIELD(20, "orthographic size", Camera, orthographic_size);
+    FIELD(20, "field of view", Camera, field_of_view);
+    FIELD(20, "m_BackGroundColor.r", Camera, background.r);
+    FIELD(20, "m_BackGroundColor.g", Camera, background.g);
+    FIELD(20, "m_BackGroundColor.b", Camera, background.b);
+    FIELD(20, "m_BackGroundColor.a", Camera, background.a);
     return true;
 }();
 

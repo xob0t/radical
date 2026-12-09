@@ -85,6 +85,7 @@ struct ClipData {
     bool loop_time = false;
     // Curve index space: [streamed continuous][streamed discrete][dense][constant], in binding order.
     uint32_t streamed_count = 0;  // continuous + discrete
+    uint32_t continuous_streamed_count = 0xffffffffu;  // 0xffffffffu: treat all streamed_count as continuous
     std::vector<uint32_t> seg_begin;  // per streamed curve, into segs; seg_begin[streamed_count] = segs.size()
     std::vector<Segment> segs;
     uint32_t dense_count = 0;
@@ -249,6 +250,9 @@ struct ControllerData {
     std::vector<StateMachine> state_machines;
     std::vector<Parameter> parameters;
     std::unordered_map<uint32_t, std::string> names;  // m_TOS: hash -> name (state paths, layers, parameters)
+    bool needs_hold_tracking = true;  // false iff single-layer and every state has write_defaults == true
+
+    void finalize();
 
     const Parameter* parameter(uint32_t hash) const {
         for (const Parameter& p : parameters)

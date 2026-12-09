@@ -260,6 +260,10 @@ PointerSet g_live;
 //   destroy or re-ID.
 std::atomic<uint64_t> g_main_destroy_epoch{1};
 std::atomic<uint64_t> g_main_id_epoch{1};
+std::atomic<uint64_t> g_object_retire_epoch{1};
+std::atomic<uint64_t> g_instance_id_change_epoch{1};
+std::atomic<uint64_t> g_compact_name_rename_epoch{1};
+std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
 std::atomic<uint64_t> g_live_classes_generation{1};
 std::atomic<uint64_t> g_managed_class_epoch{1};
 
@@ -660,11 +664,20 @@ const CompactName& Object::effective_name() const {
 void Object::set_effective_name(std::string_view n) {
     if (is_component()) {
         if (GameObject* go = static_cast<Component*>(this)->game_object) {
-            go->name = n;
+            if (go->name != n) {
+                go->name = n;
+                if (Transform* t = go->transform(); t && t->parent) t->parent->bump_subtree_structure();
+            }
             return;
         }
     }
-    name = n;
+    if (name != n) {
+        name = n;
+        if (class_id == ClassID::GameObject) {
+            if (Transform* t = static_cast<GameObject*>(this)->transform(); t && t->parent)
+                t->parent->bump_subtree_structure();
+        }
+    }
 }
 
 namespace {
@@ -872,6 +885,7 @@ void Object::begin_destroy() {
         g_live_count--;
         if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
+        g_object_retire_epoch.fetch_add(1, std::memory_order_release);
         if (on_main) {
             evict_main_live(this);
             evict_main_id(instance_id);
@@ -1145,6 +1159,7 @@ void GameObject::set_active_self(bool active) {
 void Component::unlink_component() {
     if (game_object) {
         GameObject* old_go = game_object;
+        if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
@@ -1167,6 +1182,7 @@ Component::~Component() {
 
 void Transform::unlink_transform() {
     Transform* old_parent = parent;
+    bump_subtree_structure();
     const bool ui_touched =
         (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi));
@@ -1214,6 +1230,7 @@ Transform::~Transform() {
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
+    if (tr) tr->bump_subtree_structure();
     const uint8_t prev_mask = activity_observer_mask_;
     const bool notify_obs = prev_mask != 0;
     if (prev_mask & kObserverUi) {
@@ -1252,12 +1269,14 @@ Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : n
 void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
 
 void Animator::on_retire() {
+    bind_cache.reset();
     const bool had_go = game_object != nullptr;
     Component::on_retire();
     if (!had_go) notify_component_attach(this);
 }
 
 Animator::~Animator() {
+    bind_cache.reset();
     destroying = true;
     destroyed = true;
     begin_destroy();
@@ -1289,6 +1308,7 @@ void detach_animator_controller(RuntimeAnimatorController* ctrl) {
         if (a->controller == ctrl) {
             a->controller = nullptr;
             a->runtime.reset();
+            a->bind_cache.reset();
         }
     }
     for (Object* o : objects_of_class_raw(ClassID::AnimatorOverrideController)) {
@@ -1338,6 +1358,10 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
     c->game_object = this;
     components.push_back(c);
+    if (old_go) {
+        if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
+    }
+    if (Transform* tr = transform()) tr->bump_subtree_structure();
     if (c->class_id == ClassID::Canvas) {
         if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
             notify_ui_structure_changed();
@@ -1486,9 +1510,11 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
     }
+    if (old_parent) old_parent->bump_subtree_structure();
     parent = new_parent;
     if (parent) {
         parent->children.push_back(this);
+        parent->bump_subtree_structure();
         if (parent->game_object && parent->game_object->scene_handle != 0) {
             const int32_t target_scene = parent->game_object->scene_handle;
             auto propagate = [&](auto&& self, Transform* t) -> void {
@@ -1770,6 +1796,15 @@ void note_object_reclassified(Object* o) noexcept {
     generation_of(cid).fetch_add(1, std::memory_order_release);
 }
 
+uint64_t object_retire_epoch() noexcept { return g_object_retire_epoch.load(std::memory_order_acquire); }
+uint64_t instance_id_change_epoch() noexcept { return g_instance_id_change_epoch.load(std::memory_order_acquire); }
+uint64_t compact_name_rename_epoch() noexcept { return g_compact_name_rename_epoch.load(std::memory_order_acquire); }
+uint64_t compact_name_any_write_epoch() noexcept { return g_compact_name_any_write_epoch.load(std::memory_order_acquire); }
+void note_compact_name_write(bool was_nonempty) noexcept {
+    g_compact_name_any_write_epoch.fetch_add(1, std::memory_order_release);
+    if (was_nonempty) g_compact_name_rename_epoch.fetch_add(1, std::memory_order_release);
+}
+
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
     if (profile::on_main()) {
@@ -1811,6 +1846,8 @@ bool set_instance_id(Object* o, int32_t instance_id) {
     if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
     // Commit point (noexcept).
     o->instance_id = instance_id;
+    g_object_retire_epoch.fetch_add(1, std::memory_order_release);
+    g_instance_id_change_epoch.fetch_add(1, std::memory_order_release);
     if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     if (on_main) {
         evict_main_id(old_id);

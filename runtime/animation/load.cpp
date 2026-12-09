@@ -218,6 +218,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     d->stop = r.stop_time;
     d->loop_time = r.loop_time;
     d->streamed_count = r.streamed_curves + r.discrete_curves;
+    d->continuous_streamed_count = r.streamed_curves;
     bool ok = decode_streamed(r.streamed, d->streamed_count, *d, r.name);
     d->dense_count = r.dense_curves;
     d->dense_frames = r.dense_frames;
@@ -625,6 +626,7 @@ Object* load_animator_controller(ser::ObjectHandle h) {
         }
         d->state_machines.push_back(std::move(sm));
     }
+    d->finalize();
     ctrl->data = std::move(d);
     return ctrl;
 }
@@ -674,6 +676,40 @@ const bool g_registered =
      assets::register_factory(ClassID::AnimatorOverrideController, load_animator_override_controller), true);
 
 }  // namespace
+
+void ControllerData::finalize() {
+    auto resolve_conds = [&](std::vector<Condition>& cs) {
+        for (Condition& c : cs) {
+            c.param_index = (c.mode == kExitTime) ? -1 : parameter_index(c.param);
+        }
+    };
+    bool all_wd = true;
+    for (StateMachine& sm : state_machines) {
+        for (Transition& t : sm.any_state) resolve_conds(t.conditions);
+        for (Selector& sel : sm.selectors) {
+            for (SelectorTransition& t : sel.transitions) resolve_conds(t.conditions);
+        }
+        for (State& st : sm.states) {
+            if (!st.write_defaults) all_wd = false;
+            st.speed_param_index =
+                (st.speed_param != 0xffffffffu && st.speed_param != 0) ? parameter_index(st.speed_param) : -1;
+            st.time_param_index =
+                (st.time_param != 0xffffffffu && st.time_param != 0) ? parameter_index(st.time_param) : -1;
+            st.cycle_offset_param_index =
+                (st.cycle_offset_param != 0xffffffffu && st.cycle_offset_param != 0)
+                    ? parameter_index(st.cycle_offset_param)
+                    : -1;
+            for (Transition& t : st.transitions) resolve_conds(t.conditions);
+            for (BlendTree& bt : st.blend_trees) {
+                for (BlendNode& bn : bt.nodes) {
+                    bn.param_x_index = (bn.param_x != 0xffffffffu) ? parameter_index(bn.param_x) : -1;
+                    bn.param_y_index = (bn.param_y != 0xffffffffu) ? parameter_index(bn.param_y) : -1;
+                }
+            }
+        }
+    }
+    needs_hold_tracking = layers.size() > 1 || !all_wd;
+}
 
 Object* ClipData::resolve(int32_t file_id, int64_t path_id) const {
     if (!file || path_id == 0) return nullptr;
@@ -800,10 +836,11 @@ float ClipData::sample_curve(uint32_t curve, float t) const {
 }
 
 void ClipData::sample(float t, float* out) const {
-    // 1. Streamed curves.
+    // 1. Streamed curves: continuous [0, cont_end), then discrete [cont_end, streamed_count).
     const Segment* seg_data = segs.data();
     const uint32_t* sb = seg_begin.data();
-    for (uint32_t i = 0; i < streamed_count; i++) {
+    const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
+    for (uint32_t i = 0; i < cont_end; i++) {
         const uint32_t b = sb[i], e = sb[i + 1];
         if (b == e) {
             out[i] = 0.0f;
@@ -824,12 +861,34 @@ void ClipData::sample(float t, float* out) const {
             }
         }
         const Segment& s = seg_data[lo];
-        if (!std::isfinite(s.time) || s.time < -1e30f) {
+        if (!(s.time > -1e30f) || s.time > 1e30f) {
             out[i] = s.d;
         } else {
             const float dt = t - s.time;
             out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
         }
+    }
+    for (uint32_t i = cont_end; i < streamed_count; i++) {
+        const uint32_t b = sb[i], e = sb[i + 1];
+        if (b == e) {
+            out[i] = 0.0f;
+            continue;
+        }
+        uint32_t lo = b;
+        const uint32_t count = e - b;
+        if (count > 1) {
+            if (count == 2) {
+                if (seg_data[b + 1].time <= t) lo = b + 1;
+            } else {
+                uint32_t hi = e;
+                while (hi - lo > 1) {
+                    const uint32_t mid = (lo + hi) >> 1;
+                    if (seg_data[mid].time <= t) lo = mid;
+                    else hi = mid;
+                }
+            }
+        }
+        out[i] = seg_data[lo].d;
     }
     // 2. Dense curves: compute frame indices and blend weight once for all curves.
     float* out_d = out + streamed_count;
