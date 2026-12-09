@@ -1114,4 +1114,48 @@ private:
     std::unordered_set<std::string> complete_dirs_;
 };
 
+// --- Directory listings -------------------------------------------------------------------------
+//
+// A listing is the folder's whole content only when the stream reached its end: a read error midway leaves a partial
+// listing, which must not be cached as complete (a missing name would then read as "no such file": a save slot as empty).
+
+enum class DirListResult {
+    Ok,          // reached the end: `out` is every entry
+    TooMany,     // stopped at `max_entries`; `out` is cleared
+    ReadFailed,  // a read failed midway: `out` holds the entries read before it, not the folder's whole content
+};
+
+// Drains a directory stream. `next(DirEntry&)` returns > 0 for an entry, 0 at the end, < 0 for an error (stored in
+// `*err`). "." and ".." are skipped. `max_entries` 0: no limit.
+template <class Next>
+DirListResult drain_dir_entries(Next&& next, std::vector<DirEntry>& out, size_t max_entries = 0, int* err = nullptr) {
+    out.clear();
+    while (true) {
+        DirEntry de;
+        const int r = next(de);
+        if (r == 0) return DirListResult::Ok;
+        if (r < 0) {
+            if (err) *err = r;
+            return DirListResult::ReadFailed;
+        }
+        if (de.name == "." || de.name == "..") continue;
+        if (max_entries > 0 && out.size() >= max_entries) {
+            out.clear();
+            return DirListResult::TooMany;
+        }
+        out.push_back(std::move(de));
+    }
+}
+
+// Caches a listing in `cache` (and, when `clean_dirs` is given and no `.radical-replace*` file is listed, marks the folder
+// clean) only when it is the folder's whole content. Returns whether it seeded the cache.
+inline bool seed_from_listing(StatCache& cache, uint64_t expected_gen, const std::string& dir,
+                              const std::vector<DirEntry>& entries, DirListResult result,
+                              CleanReplaceDirTracker* clean_dirs = nullptr) {
+    if (result != DirListResult::Ok) return false;
+    const bool clean = !has_replace_aside(entries);
+    if (clean && clean_dirs) clean_dirs->mark_clean(dir);
+    return cache.seed_dir_listing(expected_gen, dir, entries, clean);
+}
+
 }  // namespace radical::win32shim
