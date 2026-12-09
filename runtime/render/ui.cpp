@@ -50,24 +50,49 @@ float compute_inherited_alpha(const GameObject* go) {
 }
 
 // Walks ancestors looking for the MethodInfo of OnRectTransformDimensionsChange (cached per class).
-const MethodInfo* dimensions_change_method(Il2CppClass* klass) {
-    static std::unordered_map<Il2CppClass*, const MethodInfo*> cache;
+// UnityEngine.EventSystems.UIBehaviour's base virtual is an empty stub; classes that do not override it are skipped.
+struct DimensionsMethodEntry {
+    const MethodInfo* method = nullptr;
+    std::string phase;
+};
+
+const DimensionsMethodEntry& dimensions_change_entry(Il2CppClass* klass) {
+    static std::unordered_map<Il2CppClass*, DimensionsMethodEntry> cache;
     auto it = cache.find(klass);
     if (it != cache.end()) return it->second;
-    const MethodInfo* found = nullptr;
+    DimensionsMethodEntry entry;
     for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
+        if (il2cpp::il2cpp_class_get_name && il2cpp::il2cpp_class_get_namespace) {
+            const char* cname = il2cpp::il2cpp_class_get_name(k);
+            const char* ns = il2cpp::il2cpp_class_get_namespace(k);
+            if (cname && ns && std::strcmp(cname, "UIBehaviour") == 0 &&
+                std::strcmp(ns, "UnityEngine.EventSystems") == 0)
+                break;
+        }
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (il2cpp::il2cpp_method_get_param_count(m) == 0 && il2cpp::il2cpp_method_is_instance(m) &&
                 std::strcmp(il2cpp::il2cpp_method_get_name(m), "OnRectTransformDimensionsChange") == 0) {
-                found = m;
+                entry.method = m;
                 break;
             }
         }
-        if (found) break;
+        if (entry.method) break;
     }
-    cache.emplace(klass, found);
-    return found;
+    if (entry.method) entry.phase = managed::class_full_name(klass) + ".OnRectTransformDimensionsChange";
+    return cache.emplace(klass, std::move(entry)).first->second;
+}
+
+// RectTransforms an Animator resized this pass, with their rects from before its first write (rect_transform_animated).
+std::vector<std::pair<int32_t, Rect>> g_animated_rects;
+
+DimensionsChangeObserver g_dimensions_observer = nullptr;
+
+inline bool wants_dimensions_change(MonoBehaviour* mb) {
+    if (!mb->enabled) return false;
+    if (g_dimensions_observer) return true;
+    Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
+    return k && dimensions_change_entry(k).method != nullptr;
 }
 
 void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
@@ -75,7 +100,7 @@ void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (mb->enabled) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
+            if (wants_dimensions_change(mb)) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
         }
     }
     Transform* t = go->transform();
@@ -98,7 +123,7 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_r
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (mb->enabled) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
+            if (wants_dimensions_change(mb)) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
         }
     }
     if (!resized) return;
@@ -109,11 +134,6 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_r
                                (crt->anchor_max.y - crt->anchor_min.y) * dh, true, out);
     }
 }
-
-// RectTransforms an Animator resized this pass, with their rects from before its first write (rect_transform_animated).
-std::vector<std::pair<int32_t, Rect>> g_animated_rects;
-
-DimensionsChangeObserver g_dimensions_observer = nullptr;
 
 void send_dimensions_change(const std::vector<int32_t>& ids) {
     if (ids.empty()) return;
@@ -126,13 +146,12 @@ void send_dimensions_change(const std::vector<int32_t>& ids) {
         if (g_dimensions_observer) g_dimensions_observer(id);
         Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
         if (!k) continue;
-        const MethodInfo* m = dimensions_change_method(k);
-        if (!m) continue;
+        const DimensionsMethodEntry& entry = dimensions_change_entry(k);
+        if (!entry.method) continue;
         Il2CppObject* wrapper = managed::wrapper_of(mb);
         if (!wrapper) continue;
-        std::string what = managed::class_full_name(k) + ".OnRectTransformDimensionsChange";
-        icalls::set_phase(what);
-        managed::invoke(m, wrapper, nullptr, what.c_str());
+        icalls::set_phase(entry.phase);
+        managed::invoke(entry.method, wrapper, nullptr, entry.phase.c_str());
     }
     icalls::set_phase(prev_phase);
 }

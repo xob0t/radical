@@ -509,13 +509,19 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
 }
 
 bool Texture2D::is_readable() {
-    if (readable && source && !source_loaded) {
+    if (readable && source && !source_loaded &&
+        texture_subst::is_approved_readable_listed(source.file->name(), source.path_id)) {
         serialize::AssetDatabase& db = assets::db();
         ScopedObjectTable table(db, source.file);
         serialize::ObjectHandle h = db.find(source.file, source.path_id);
         serialize::unity::Texture2D t;
-        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
-            load_source();
+        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) {
+            source_loaded = true;
+            auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
+            if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) !=
+                texture_subst::Load::Loaded)
+                load_source_pixels(db, t);
+        }
     }
     return readable;
 }
@@ -567,12 +573,13 @@ void Texture2D::sampled_size(int& w, int& h) const {
     if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.path_id, w, h)) {
         if (!readable) return;
         // A readable asset is substituted only when the pack approves it (texture_subst.h).
-        serialize::AssetDatabase& db = assets::db();
-        ScopedObjectTable table(db, source.file);
-        serialize::ObjectHandle h = db.find(source.file, source.path_id);
-        serialize::unity::Texture2D t;
-        if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t))
-            return;
+        if (texture_subst::is_approved_readable_listed(source.file->name(), source.path_id)) {
+            serialize::AssetDatabase& db = assets::db();
+            ScopedObjectTable table(db, source.file);
+            serialize::ObjectHandle h = db.find(source.file, source.path_id);
+            serialize::unity::Texture2D t;
+            if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) return;
+        }
     }
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
     // that fits the device (gpu()).

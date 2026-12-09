@@ -1,6 +1,6 @@
 // Host tests for the PS Vita Win32 shim's platform-independent logic (runtime/dn2cpp/win32_shim_logic.h):
 // wildcard matching, find-path splitting, NTSTATUS mapping, FILETIME conversion, directory-info packing,
-// and MoveFileEx / ReplaceFile over a fake sceIo-like filesystem.
+// MoveFileEx / ReplaceFile over a fake sceIo-like filesystem, and directory listings seeding the stat cache.
 #include <atomic>
 #include <cstdio>
 #include <map>
@@ -923,6 +923,75 @@ void test_stat_cache_and_fast_paths() {
 
 }  // namespace
 
+// Directory listings and the stat cache: a folder listed whole answers lookups of absent names as missing; a listing
+// a read error cut short is never cached, so a save it didn't reach is stat'ed, not reported missing.
+void test_dir_listing_seeding() {
+    struct Stream {
+        std::vector<std::string> names;
+        size_t fail_at = size_t(-1);  // index whose read fails
+        size_t i = 0;
+        int operator()(ws::DirEntry& de) {
+            if (i == fail_at) return int(0x80010005u);  // EIO
+            if (i >= names.size()) return 0;
+            de.name = names[i++];
+            de.size = 93;
+            return 1;
+        }
+    };
+    const std::vector<std::string> slot = {".", "..", "Flags.json", "GameData.json"};
+    const std::string dir = "ux0:data/radical-test/Release/save1";
+
+    // Whole listing: cached, the folder is complete, siblings known, absent names missing.
+    {
+        Stream s{slot};
+        std::vector<ws::DirEntry> out;
+        const ws::DirListResult r = ws::drain_dir_entries(s, out);
+        expect(r == ws::DirListResult::Ok && out.size() == 2, "a whole listing is Ok with . and .. skipped");
+        ws::StatCache cache;
+        ws::CleanReplaceDirTracker clean;
+        expect(ws::seed_from_listing(cache, cache.generation(), dir, out, r, &clean), "a whole listing is cached");
+        ws::CachedStat st;
+        expect(cache.get(dir + "/GameData.json", st) && st.kind == ws::CachedPathKind::File && st.size == 93,
+               "a listed file is known with its size");
+        expect(cache.get(dir + "/Other.json", st) && st.kind == ws::CachedPathKind::Missing,
+               "an absent name in a whole listing is missing");
+        expect(clean.is_clean(dir), "a whole listing with no parking file marks the folder clean");
+    }
+
+    // A read error before GameData.json: partial entries, ReadFailed, nothing cached, the folder not marked.
+    {
+        Stream s{slot, 3};
+        std::vector<ws::DirEntry> out;
+        int err = 0;
+        const ws::DirListResult r = ws::drain_dir_entries(s, out, 0, &err);
+        expect(r == ws::DirListResult::ReadFailed, "a read error midway is ReadFailed, not the end");
+        expect(err == int(0x80010005u), "the read error is reported");
+        expect(out.size() == 1 && out[0].name == "Flags.json", "the entries read before the error are kept");
+        ws::StatCache cache;
+        ws::CleanReplaceDirTracker clean;
+        expect(!ws::seed_from_listing(cache, cache.generation(), dir, out, r, &clean),
+               "a listing cut short by a read error is not cached");
+        ws::CachedStat st;
+        expect(!cache.get(dir + "/GameData.json", st), "the save the listing didn't reach is unknown, not missing");
+        expect(!cache.get(dir + "/Flags.json", st), "nothing of a partial listing is cached");
+        expect(!clean.is_clean(dir), "a partial listing doesn't mark the folder clean");
+    }
+
+    // An error on the first read and a too-long folder: nothing cached either.
+    {
+        Stream s{slot, 0};
+        std::vector<ws::DirEntry> out;
+        expect(ws::drain_dir_entries(s, out) == ws::DirListResult::ReadFailed && out.empty(),
+               "an error on the first read is ReadFailed");
+        Stream big{{"a", "b", "c"}};
+        expect(ws::drain_dir_entries(big, out, 2) == ws::DirListResult::TooMany && out.empty(),
+               "a folder over the limit is TooMany, its entries dropped");
+        ws::StatCache cache;
+        expect(!ws::seed_from_listing(cache, cache.generation(), dir, out, ws::DirListResult::TooMany),
+               "a TooMany listing is not cached");
+    }
+}
+
 int main() {
     test_wildcards();
     test_split_find_path();
@@ -934,6 +1003,7 @@ int main() {
     test_recover_replace_leftovers();
     test_clean_replace_dir_tracker();
     test_stat_cache_and_fast_paths();
+    test_dir_listing_seeding();
     if (failed) {
         std::fprintf(stderr, "%d check(s) failed\n", failed);
         return 1;

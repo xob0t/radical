@@ -64,6 +64,13 @@ uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
+// RADICAL_PROFILE_TOP: how many counters a slow frame's profile lists (default: the caller's, 12).
+int read_env_top() {
+    const char* v = std::getenv("RADICAL_PROFILE_TOP");
+    const int n = v ? std::atoi(v) : 0;
+    return n > 0 ? n : 0;
+}
+
 double read_env_slow_ms() {
     const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
     const double ms = v ? std::atof(v) : 0.0;
@@ -210,6 +217,8 @@ void frame_begin() {
 
 double frame_end(int frame, double work_ms, int top) {
     if (!enabled() || !on_main()) return 0;
+    static const int env_top = read_env_top();
+    if (env_top > 0) top = env_top;
     const double slow_ms = g_slow_ms.load(std::memory_order_relaxed);
     // Frame 0 (start-up, and the scopes before it) is in the "frame 0 end" profile.
     if (frame > 0 && work_ms >= slow_ms && g_slow_frames_logged < 200) {
