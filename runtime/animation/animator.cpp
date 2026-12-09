@@ -41,7 +41,9 @@ struct Playing {
     // where it is, and the state advances from the step after. Unity applies Play() and CrossFade() at the
     // Animator's next update without moving the entered state (measured on Rubinite: a Play()-entered state reads
     // t = 0 on its entry frame and k * dt after; a CrossFadeInFixedTime destination reads t = 0 while the blend
-    // already reads dt / duration).
+    // already reads dt / duration). Not set for the other ways in, which Unity advances on their first update
+    // and Radical already matches: a default state entered when the Animator starts (reads dt), a controller
+    // transition's destination (its offset plus the part of the step after the exit time).
     bool hold_entry = false;
 };
 
