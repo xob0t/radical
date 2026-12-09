@@ -52,7 +52,8 @@ size_t active_fixed_animator_count();
 
 // How the Animator handles discrete m_IsActive / m_Enabled pulses shorter than one frame step:
 //   Off       - sample only at the end of the step;
-//   EntryOnly - preserve pulses active at the start of a freshly entered state (matches Unity 6's t=0 entry sample);
+//   EntryOnly - (PC default) replay pulses that start at a freshly entered state's entry time, where its entry-time AnimationEvents
+//               fire too (the Animator otherwise first samples the entry time plus dt);
 //   Always    - also preserve mid-clip pulses crossed entirely within a frame step (default on PS Vita).
 // Overridable via RADICAL_ANIM_PRESERVE_PULSES=0|off|entry|1|on|always when not set explicitly.
 enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1, Always = 2 };
