@@ -1146,6 +1146,203 @@ void test_anim_snapshot_cache() {
     set_tilemap_anim_cache_for_test(-1);
 }
 
+void test_secondary_texture_batching_and_16_frame_cache() {
+    TransientRingTestDevice fake;
+    set_device_for_test(&fake);
+
+    Material* mat = make_dummy_material(&fake);
+    auto* tex_main = new Texture2D();
+    auto* tex_sec1 = new Texture2D();
+    auto* tex_sec2 = new Texture2D();
+
+    // 1. Distinct sprites sharing identical (name, texture) secondary textures collapse into a single draw in both
+    //    Chunk mode and Individual mode, while mismatched texture/name/presence stay in separate draws.
+    {
+        set_tilemap_anim_cache_for_test(0);
+        Sprite* s_a1 = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        Sprite* s_a2 = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        Sprite* s_b = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        Sprite* s_name = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        Sprite* s_none = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        s_a1->secondary_textures.push_back({"_SecondTex", tex_sec1});
+        s_a2->secondary_textures.push_back({"_SecondTex", tex_sec1});
+        s_b->secondary_textures.push_back({"_SecondTex", tex_sec2});
+        s_name->secondary_textures.push_back({"_OtherTex", tex_sec1});
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites = {s_a1, s_a2, s_b, s_name, s_none};
+        // Two tiles using distinct sprites s_a1 and s_a2 with the same secondary texture binding.
+        auto& c0 = tm->cell({0, 0, 0}); c0.sprite = 0; c0.color = 0; c0.matrix = 0;
+        auto& c1 = tm->cell({1, 0, 0}); c1.sprite = 1; c1.color = 0; c1.matrix = 0;
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 1 && fake.draws[0].indices.size() == 12,
+               "secondary textures: distinct sprites with matching secondary texture batch into 1 chunk draw");
+
+        // Individual mode: same two tiles also batch into 1 draw.
+        const uint32_t pair_tiles[2] = {0, 1};
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, pair_tiles, 2);
+        expect(fake.draws.size() == 1 && fake.draws[0].indices.size() == 12,
+               "secondary textures: distinct sprites with matching secondary texture batch into 1 individual draw");
+
+        // Add tiles with different secondary texture, different property name, and no secondary texture:
+        // must produce 4 distinct draws (never merge secondary-textured run with non-secondary-textured tile).
+        auto& c2 = tm->cell({2, 0, 0}); c2.sprite = 2; c2.color = 0; c2.matrix = 0;
+        auto& c3 = tm->cell({3, 0, 0}); c3.sprite = 3; c3.color = 0; c3.matrix = 0;
+        auto& c4 = tm->cell({4, 0, 0}); c4.sprite = 4; c4.color = 0; c4.matrix = 0;
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, nullptr, 0);
+        expect(fake.draws.size() == 4,
+               "secondary textures: mismatched texture, name, or empty secondary list split into 4 distinct chunk draws");
+
+        const uint32_t all_tiles[5] = {0, 1, 2, 3, 4};
+        fake.draws.clear();
+        draw_tilemap(nullptr, r, all_tiles, 5);
+        expect(fake.draws.size() == 4,
+               "secondary textures: mismatched texture, name, or empty secondary list split into 4 distinct individual draws");
+
+        retire_object(go);
+        retire_object(s_a1);
+        retire_object(s_a2);
+        retire_object(s_b);
+        retire_object(s_name);
+        retire_object(s_none);
+        flush_graveyard();
+    }
+
+    // 2. Animated tiles with identical secondary textures across frames patch in place (anim_rebuilds == 0),
+    //    and fall back to RebuildAnim when a later frame switches to a different secondary texture.
+    {
+        set_tilemap_anim_cache_for_test(0);
+        Sprite* sf0 = make_sized_quad_sprite(tex_main, 1.0f, 1.0f);
+        Sprite* sf1 = make_sized_quad_sprite(tex_main, 0.8f, 0.8f);
+        Sprite* sf2 = make_sized_quad_sprite(tex_main, 0.6f, 0.6f);
+        sf0->secondary_textures.push_back({"_SecondTex", tex_sec1});
+        sf1->secondary_textures.push_back({"_SecondTex", tex_sec1});
+        sf2->secondary_textures.push_back({"_SecondTex", tex_sec2});
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        tm->sprites.push_back(sf0);
+        auto& st_cell = tm->cell({0, 0, 0}); st_cell.sprite = 0; st_cell.color = 0; st_cell.matrix = 0;
+
+        Tilemap::CellData cd;
+        cd.sprite = sf0;
+        cd.animated = true;
+        cd.anim.sprites = {sf0, sf1, sf2};
+        cd.anim.speed = 1.0f;
+        tm->set_cell({1, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        player::state.time = 0.0;
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const uint64_t bufs_f0 = fake.buffers_created;
+        const uint64_t writes_f0 = fake.write_buffer_calls;
+
+        // Frame 1: same secondary texture -> in-place patch, 0 anim rebuilds, 0 new buffers.
+        player::state.time = 1.0;
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const TilemapCacheStats st1 = tilemap_cache_stats(r);
+        expect(st1.anim_rebuilds == 0 && fake.buffers_created == bufs_f0 && fake.write_buffer_calls == writes_f0 + 1,
+               "secondary textures: animated frame with matching secondary texture patches in place without rebuild");
+
+        // Frame 2: secondary texture changes tex_sec1 -> tex_sec2 -> triggers RebuildAnim.
+        player::state.time = 2.0;
+        draw_tilemap(nullptr, r, nullptr, 0);
+        const TilemapCacheStats st2 = tilemap_cache_stats(r);
+        expect(st2.anim_rebuilds == 1 && st2.static_uploads == 1,
+               "secondary textures: animated frame changing secondary texture rebuilds only the anim layer");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        retire_object(sf0);
+        retire_object(sf1);
+        retire_object(sf2);
+        flush_graveyard();
+    }
+
+    // 3. 16-frame animated tilemap (exceeding old kMaxSnapshotsPerChunk = 12) stays cached with 0 misses on cycle 2.
+    {
+        set_tilemap_anim_cache_for_test(1);
+        set_tilemap_anim_cache_budget_for_test(0);
+        std::vector<Sprite*> frames;
+        frames.reserve(16);
+        for (int i = 0; i < 16; i++) {
+            Sprite* sp = make_sized_quad_sprite(tex_main, 0.5f + 0.02f * float(i), 0.5f + 0.02f * float(i));
+            sp->secondary_textures.push_back({"_SecondTex", tex_sec1});
+            frames.push_back(sp);
+        }
+
+        auto* go = new GameObject();
+        go->add_component(new Transform());
+        auto* tm = new Tilemap();
+        tm->tile_anchor = {0, 0, 0};
+        tm->matrices.push_back(Matrix4::identity());
+        tm->colors.push_back({1, 1, 1, 1});
+        Tilemap::CellData cd;
+        cd.sprite = frames[0];
+        cd.animated = true;
+        cd.anim.sprites = frames;
+        cd.anim.speed = 1.0f;
+        tm->set_cell({0, 0, 0}, nullptr, cd);
+        go->add_component(tm);
+        auto* r = new TilemapRenderer();
+        r->set_shared_material(0, mat);
+        go->add_component(r);
+
+        for (int i = 0; i < 16; i++) {
+            player::state.time = double(i);
+            draw_tilemap(nullptr, r, nullptr, 0);
+        }
+        const TilemapCacheStats warm = tilemap_cache_stats(r);
+        const uint64_t bufs_warm = fake.buffers_created;
+        expect(warm.anim_snapshots == 16 && warm.anim_rebuilds == 0,
+               "snapshot cache: 16-frame animated chunk caches all 16 snapshots with 0 anim rebuilds");
+
+        for (int i = 16; i < 32; i++) {
+            player::state.time = double(i);
+            draw_tilemap(nullptr, r, nullptr, 0);
+        }
+        const TilemapCacheStats after = tilemap_cache_stats(r);
+        expect(after.builds == warm.builds && after.anim_uploads == warm.anim_uploads &&
+                   fake.buffers_created == bufs_warm,
+               "snapshot cache: 16-frame cycle hits cache 100% on second loop with 0 builds/uploads/allocs");
+
+        player::state.time = 0.0;
+        retire_object(go);
+        for (Sprite* sp : frames) retire_object(sp);
+        flush_graveyard();
+    }
+
+    retire_object(mat->shader);
+    retire_object(mat);
+    retire_object(tex_main);
+    retire_object(tex_sec1);
+    retire_object(tex_sec2);
+    flush_graveyard();
+    set_device_for_test(nullptr);
+    set_tilemap_anim_cache_budget_for_test(0);
+    set_tilemap_anim_cache_for_test(-1);
+}
+
 void test_cell_index_stress() {
     Tilemap::CellIndex idx;
     idx.reserve(1000);
@@ -1194,6 +1391,7 @@ int main() {
     test_individual_order();
     test_gpu_cache_and_patch_invariants();
     test_anim_snapshot_cache();
+    test_secondary_texture_batching_and_16_frame_cache();
     test_cell_index_stress();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

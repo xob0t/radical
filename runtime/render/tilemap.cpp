@@ -47,8 +47,8 @@ Color mul(const Color& a, const Color& b) { return {a.r * b.r, a.g * b.g, a.b * 
 
 bool same_matrix(const Matrix4& a, const Matrix4& b) { return std::memcmp(a.m, b.m, sizeof a.m) == 0; }
 
-constexpr size_t kMaxSnapshotAnims = 16;
-constexpr size_t kMaxSnapshotsPerChunk = 12;
+constexpr size_t kMaxSnapshotAnims = 32;
+constexpr size_t kMaxSnapshotsPerChunk = 32;
 constexpr size_t kDefaultSnapshotGpuBudget = 6 * 1024 * 1024;  // 6 MiB across all tilemap renderers
 
 int g_tilemap_anim_cache_override = -1;  // -1 = env (default on), 0 = off, 1 = on
@@ -467,9 +467,10 @@ struct TilemapRenderer::Cache {
         int32_t frame = -1;
         uint32_t first_vert = 0;
         uint16_t unique_slot = 0xffffu;  // index into Chunk::unique_anims when !has_shifted_anim
-        bool patchable = false;          // true only when built from a standard quad without secondary textures
+        bool patchable = false;          // true when built from a standard quad (secondary textures must match on patch)
         Texture2D* tex = nullptr;
         Texture2D* alpha = nullptr;
+        const Sprite* sec_sprite = nullptr;  // non-null when the slot's sprite carries live secondary textures
     };
     struct ChunkAnimRef {
         uint32_t anim_idx = Tilemap::kNone;
@@ -651,6 +652,34 @@ float tilemap_margin(const Tilemap& tm) {
     return (reach * scale + shift) * std::max(1.0f, max_scale(tm.orientation_matrix)) + 1e-3f;
 }
 
+bool has_live_secondary_textures(const Sprite* sp) {
+    if (!sp || sp->is_destroyed() || sp->secondary_textures.empty()) return false;
+    for (const Sprite::SecondaryTexture& st : sp->secondary_textures) {
+        if (!st.name.empty() && st.texture && !st.texture->is_destroyed()) return true;
+    }
+    return false;
+}
+
+bool same_secondary_textures(const Sprite* a, const Sprite* b) {
+    if (a == b) return true;
+    const bool a_live = has_live_secondary_textures(a);
+    const bool b_live = has_live_secondary_textures(b);
+    if (!a_live && !b_live) return true;
+    if (a_live != b_live) return false;
+    size_t ia = 0, ib = 0;
+    const auto& va = a->secondary_textures;
+    const auto& vb = b->secondary_textures;
+    while (true) {
+        while (ia < va.size() && (va[ia].name.empty() || !va[ia].texture || va[ia].texture->is_destroyed())) ia++;
+        while (ib < vb.size() && (vb[ib].name.empty() || !vb[ib].texture || vb[ib].texture->is_destroyed())) ib++;
+        if (ia == va.size() && ib == vb.size()) return true;
+        if (ia == va.size() || ib == vb.size()) return false;
+        if (va[ia].texture != vb[ib].texture || va[ia].name != vb[ib].name) return false;
+        ia++;
+        ib++;
+    }
+}
+
 // Appends a tile's sprite geometry (in the tilemap's local space) and extends the last run or starts one.
 void append_tile(const Tilemap& tm, const Vector3& center, const Tilemap::Tile& t, Sprite* sp,
                  std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<Color>& col,
@@ -661,7 +690,7 @@ void append_tile(const Tilemap& tm, const Vector3& center, const Tilemap::Tile& 
     Texture2D* alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
     // A run's indices are 16-bit, relative to its first vertex.
     if (runs.empty() || runs.back().texture != tex || runs.back().alpha != alpha ||
-        (!sp->secondary_textures.empty() && runs.back().sprite != sp) || runs.back().vertex_count + vn > 0xffffu) {
+        !same_secondary_textures(runs.back().sprite, sp) || runs.back().vertex_count + vn > 0xffffu) {
         Cache::Run r;
         r.texture = tex;
         r.alpha = alpha;
@@ -986,7 +1015,8 @@ bool emit_tile_layer(const Cache& c, const std::vector<ResolvedTile>& items, boo
             const ResolvedTile& r = items[ri];
             size_t bi = 0;
             for (; bi < bcount; bi++) {
-                if (buckets[bi].tex == r.tex && buckets[bi].alpha == r.alpha && buckets[bi].sec_key == r.sec_key)
+                if (buckets[bi].tex == r.tex && buckets[bi].alpha == r.alpha &&
+                    same_secondary_textures(buckets[bi].sec_key, r.sec_key))
                     break;
             }
             if (bi == bcount) {
@@ -1022,7 +1052,7 @@ bool emit_tile_layer(const Cache& c, const std::vector<ResolvedTile>& items, boo
         const size_t vn = sp->positions.size();
         const size_t in = sp->indices.size();
         if (runs.empty() || runs.back().texture != r.tex || runs.back().alpha != r.alpha ||
-            (r.sec_key && runs.back().sprite != sp) || runs.back().vertex_count + vn > 0xffffu) {
+            !same_secondary_textures(runs.back().sprite, sp) || runs.back().vertex_count + vn > 0xffffu) {
             Cache::Run run;
             run.texture = r.tex;
             run.alpha = r.alpha;
@@ -1069,9 +1099,10 @@ bool emit_tile_layer(const Cache& c, const std::vector<ResolvedTile>& items, boo
             slot.frame = r.anim_frame;
             slot.first_vert = first_vert;
             slot.unique_slot = r.unique_slot;
-            slot.patchable = is_standard_quad(sp) && sp->secondary_textures.empty();
+            slot.patchable = is_standard_quad(sp);
             slot.tex = r.tex;
             slot.alpha = r.alpha;
+            slot.sec_sprite = r.sec_key;
             anim_slots_out->push_back(slot);
         }
     }
@@ -1209,7 +1240,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.sprite = sp;
         r.tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
         r.alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
-        r.sec_key = sp->secondary_textures.empty() ? nullptr : sp;
+        r.sec_key = has_live_secondary_textures(sp) ? sp : nullptr;
         r.anim_frame = af;
         r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
@@ -1394,7 +1425,7 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.sprite = sp;
         r.tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
         r.alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
-        r.sec_key = sp->secondary_textures.empty() ? nullptr : sp;
+        r.sec_key = has_live_secondary_textures(sp) ? sp : nullptr;
         r.anim_frame = af;
         r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
@@ -1536,7 +1567,7 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
         }
 
         if (!changed) continue;
-        if (!valid_sp || !s.patchable || !is_standard_quad(sp) || !sp->secondary_textures.empty()) {
+        if (!valid_sp || !s.patchable || !is_standard_quad(sp) || !same_secondary_textures(s.sec_sprite, sp)) {
             if (ch.split) {
                 needs_anim_rebuild = true;
                 continue;
@@ -2001,7 +2032,7 @@ void submit_chunk_run(const TilemapRenderer* r, Material* mat, const Matrix4& wo
     call.topology = gfx::Topology::Triangles;
 
     if (tilemap_anim_cache_enabled() && !r->property_block_if_any() && !run.alpha &&
-        (!run.sprite || run.sprite->secondary_textures.empty())) {
+        !has_live_secondary_textures(run.sprite)) {
         Texture* main_tex = run.texture ? static_cast<Texture*>(run.texture) : static_cast<Texture*>(white_texture());
         submit_plain_sprite_draw(mat, main_tex, world, call);
         return;
