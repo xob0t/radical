@@ -3540,6 +3540,66 @@ int main() {
             flush_graveyard();
         }
 
+        // 28h: entry OFF->ON restart pulse (0 for one frame from t=0, then 1), the commonest authored pattern: an
+        // emitter left active by the previous play must still hear OnDisable -> OnEnable when the state is re-entered.
+        {
+            auto d_rs = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_rs, {{0.0f, 0.0f}, {0.0167f, 1.0f}}, false);
+            d_rs->bindings = {make_active_binding("Emitter", 0)};
+            auto* c_rs = make_clip("Restart", 0.5f, false, d_rs);
+
+            anim::StateMachine sm;
+            sm.states = {state("Restart", 0)};
+            auto* rctrl = make_ctrl({c_rs}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(rctrl);
+
+            auto* rroot = make_go("restart-root", nullptr);
+            auto* em = make_go("Emitter", rroot->transform());
+            auto* em_obs = new render::SpriteRenderer();
+            em->add_component(em_obs);
+            auto* ranim = new Animator();
+            ranim->controller = rctrl;
+            rroot->add_component(ranim);
+            ranim->ensure_initialized();
+            g_pulse_watch_go = em;
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Off);
+            anim::play(ranim, int32_t(h("Restart")), 0, 0.0f, false);
+            step(1, 0.1f);  // settle: active
+            pulse_log.clear();
+            anim::play(ranim, int32_t(h("Restart")), 0, 0.0f, false);
+            step(1, 0.02f);
+            expect(em->active_self() && pulse_log.empty(),
+                   "pulse 28h: Off mode never restarts an active emitter at dt=20ms");
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            pulse_log.clear();
+            anim::play(ranim, int32_t(h("Restart")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool entry_restart = em->active_self() && pulse_log.size() == 2 && pulse_log[0] == "GO:OFF" &&
+                                       pulse_log[1] == "GO:ON";
+            pulse_log.clear();
+            step(1, 0.02f);
+            expect(entry_restart && em->active_self() && pulse_log.empty(),
+                   "pulse 28h: EntryOnly restarts the emitter once on entry at dt=20ms");
+
+            pulse_log.clear();
+            anim::play(ranim, int32_t(h("Restart")), 0, 0.0f, false);
+            step(1, 0.01f);
+            step(1, 0.01f);
+            expect(em->active_self() && pulse_log.size() == 2 && pulse_log[0] == "GO:OFF" && pulse_log[1] == "GO:ON",
+                   "pulse 28h: dt=10ms samples the restart naturally, once");
+
+            g_pulse_watch_go = nullptr;
+            retire_object(ranim);
+            retire_object(em_obs);
+            retire_object(em);
+            retire_object(rroot);
+            retire_object(rctrl);
+            retire_object(c_rs);
+            flush_graveyard();
+        }
+
         // 28d: Blend tree (dominant clip with t=0 pulse) + 28f: transition to write_defaults=false cleans up pulse.
         {
             auto d_bt0 = std::make_shared<anim::ClipData>();
