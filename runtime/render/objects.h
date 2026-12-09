@@ -240,6 +240,7 @@ public:
                                           // TexCoord0..7, BlendWeight, BlendIndices
 
     int vertex_count() const { return vertex_count_; }
+    uint16_t channel_mask() const { return channel_mask_; }
     bool has_channel(int ch) const { return ch >= 0 && ch < kChannels && ((channel_mask_ >> ch) & 1); }
     // The channel's blob (its format, dimension and, while readable, its data); null if absent.
     const MeshBlob* channel(int ch) const;
@@ -389,6 +390,7 @@ public:
         bool allows_geom_batch = false;
         bool drawable_pass_checked = false;
         bool has_drawable_pass = false;
+        uint16_t vs_channel_mask = 0xffffu;
         uint8_t cpu_xform_order[3] = {1, 0, 2};
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_sprite;

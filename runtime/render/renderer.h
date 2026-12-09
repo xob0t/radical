@@ -185,6 +185,13 @@ bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pas
 // already share the same world matrix (e.g. uGUI CanvasRenderers transformed into root Canvas space).
 bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords = nullptr,
                                        bool camera_pass_only = false);
+// Bitmask of Mesh channel indices (0=pos, 1=normal, 2=tangent, 3=color, 4..11=texcoord0..7, 12..13=blend)
+// declared as vertex inputs by `mat`'s single drawable pass, or 0xffff when unknown / multi-pass.
+uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::string>* extra_keywords = nullptr,
+                                  bool camera_pass_only = false);
+// True when any active pass of `mat` writes depth (`ZWrite On`), writes stencil (`write_mask != 0` and any
+// non-Keep stencil op), or is a non-normal pass (e.g. GrabPass). Returns true conservatively when unknown.
+bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only = false);
 // True when `m` is axis-aligned (diagonal 3x3, bottom row 0 0 0 1, finite entries), so
 // CPU vertex transform matches GPU mul(unity_ObjectToWorld, float4(p, 1)) bit-for-bit.
 bool is_cpu_exact_matrix(const Matrix4& m);
@@ -370,9 +377,22 @@ bool cached_draw_binding_ready(const CachedDrawBinding& binding, const Material*
 // Caller must pass non-null `override_props` whenever `cached_draw_binding_ready` returned false.
 // When `prevalidated` is true, the caller has just confirmed `cached_draw_binding_ready(...) == true`
 // with no intervening state mutations, avoiding a redundant second validation pass.
+// When `env_unchanged` is true (only valid when `prevalidated` is true and `!binding.reads_camera_params`),
+// the caller guarantees `world`, view/projection matrices, and target dimensions are identical to the
+// last submission of `binding`, avoiding redundant 3x64B matrix comparisons per draw.
 bool submit_draw_call_cached(CachedDrawBinding& binding, Material* material, const PropertySheet* override_props,
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
-                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated = false);
+                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated = false,
+                             bool env_unchanged = false);
+// Snapshots and compares the current GL view/projection matrices and render target dimensions.
+struct RenderEnvKey {
+    Matrix4 view = Matrix4::identity();
+    Matrix4 proj = Matrix4::identity();
+    int target_w = 0;
+    int target_h = 0;
+    bool valid = false;
+};
+bool check_and_update_render_env_key(RenderEnvKey& key);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);

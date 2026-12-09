@@ -51,6 +51,11 @@ public:
 
     // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange,
     // plus cached inputs for fast no-op skip across prepare_canvases()'s three passes.
+    struct DrivenAncestor {
+        const Transform* t = nullptr;
+        uint32_t trs_bits[10]{};
+    };
+    static constexpr int kMaxDrivenAncestors = 4;
     float last_driven_w = -1.0f;
     float last_driven_h = -1.0f;
     const RectTransform* driven_rt = nullptr;
@@ -62,6 +67,11 @@ public:
     float driven_sf = -1.0f;
     float driven_plane_distance = 0.0f;
     float driven_cam_lens = 0.0f;
+    uint32_t driven_rt_trs[10]{};
+    DrivenAncestor driven_parent_chain[kMaxDrivenAncestors]{};
+    DrivenAncestor driven_cam_chain[kMaxDrivenAncestors]{};
+    int8_t driven_parent_depth = -1;  // -1: deeper than kMaxDrivenAncestors
+    int8_t driven_cam_depth = -1;
     bool driven_cam_ortho = false;
     bool driven_valid = false;
 
@@ -198,6 +208,7 @@ public:
     bool has_rect_clipping = false;
     bool has_moved = false;
     bool mesh_all_alpha_zero = false;  // cached from mesh_data's 4-component COLOR channel; fits padding before data_
+    bool mesh_all_collapsed = false;   // cached from mesh_data Float32 positions (zero-area); fits padding before data_
     std::unique_ptr<Data> data_;
 
     const Data* data() const { return data_.get(); }
