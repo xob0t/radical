@@ -3572,8 +3572,12 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.allows_cpu_xform = false;
         pc.allows_sprite_cpu_xform = false;
         pc.allows_geom_batch = false;
+        pc.drawable_pass_checked = false;
+        pc.has_drawable_pass = false;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
+        pc.plan_particle.reset();
+        pc.plan_particle_tex.reset();
 
         int drawn = 0;
         int only_idx = -1;
@@ -3973,17 +3977,30 @@ bool plan_global_deps_match(const Material::PassDrawPlan& plan) {
     return true;
 }
 
+enum class DrawPlanKind : uint8_t { Direct, PlainSprite, PlainParticle, PlainParticleTex };
+
 void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material, const ShaderData& sd,
                           const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
-                          bool plain_sprite) {
+                          DrawPlanKind kind) {
     ensure_param_meta(vs);
     ensure_param_meta(ps);
     plan = Material::PassDrawPlan{};
 
+    const bool plain_sprite = (kind == DrawPlanKind::PlainSprite);
+    const bool plain_particle = (kind == DrawPlanKind::PlainParticle || kind == DrawPlanKind::PlainParticleTex);
+    const bool override_main_tex = (kind == DrawPlanKind::PlainSprite || kind == DrawPlanKind::PlainParticleTex);
     const PlainSpriteIds& sids = plain_sprite_ids();
     const PropertySheet& mprops = material->props;
     const auto& mall = mprops.all();
     const PropertySheet& gprops = global_properties();
+    const bool particle_need_rc = plain_particle && (mprops.find_index(sids.renderer_color) == SIZE_MAX);
+    const bool particle_need_fl = plain_particle && (mprops.find_index(sids.flip) == SIZE_MAX);
+    auto is_particle_override = [&](int32_t prop) {
+        if (override_main_tex && prop == sids.main_tex) return true;
+        if (particle_need_rc && prop == sids.renderer_color) return true;
+        if (particle_need_fl && prop == sids.flip) return true;
+        return false;
+    };
     const Props state_props{plain_sprite ? &sids.state_sheet : nullptr, &mprops, &sd, nullptr};
 
     auto add_stage = [&](gfx::Stage stage, const ProgramVariant& v) {
@@ -4023,8 +4040,8 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     }
                     continue;
                 }
-                if (plain_sprite && sids.is_override(cp.prop)) {
-                    if (cp.prop == sids.enable_ext_alpha) {
+                if ((plain_sprite && sids.is_override(cp.prop)) || (plain_particle && is_particle_override(cp.prop))) {
+                    if (plain_sprite && cp.prop == sids.enable_ext_alpha) {
                         const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                         write_fast_vec(cp, zero, dst, sz);
                     } else if (cp.prop == sids.renderer_color || cp.prop == sids.flip) {
@@ -4049,7 +4066,8 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                 }
                 const uint8_t dk = cp.derived_kind;
                 if (dk != Derived::None) {
-                    if (plain_sprite && sids.is_override(cp.derived_base)) {
+                    if ((plain_sprite && sids.is_override(cp.derived_base)) ||
+                        (plain_particle && is_particle_override(cp.derived_base))) {
                         if (cp.derived_base == sids.main_tex) {
                             if (dk == Derived::ST || dk == Derived::HDR) {
                                 const float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
@@ -4103,9 +4121,10 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
 
         for (const TexBinding& tb : v.textures) {
-            if (plain_sprite && sids.is_override(tb.prop)) {
-                const auto kind = (tb.prop == sids.main_tex) ? Material::PassDrawPlan::TexPlan::SpriteMain
-                                                             : Material::PassDrawPlan::TexPlan::DefaultOnly;
+            if ((plain_sprite && sids.is_override(tb.prop)) || (plain_particle && is_particle_override(tb.prop))) {
+                const auto kind = (override_main_tex && tb.prop == sids.main_tex)
+                                      ? Material::PassDrawPlan::TexPlan::SpriteMain
+                                      : Material::PassDrawPlan::TexPlan::DefaultOnly;
                 plan.textures.push_back({kind, stage, tb.slot, tb.sampler_slot, -1, tb.prop, nullptr});
                 continue;
             }
@@ -4186,9 +4205,13 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
 }
 
 void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderData& sd, const ShaderPass& pass,
-                            Material::PassCache& pc, bool plain_sprite, Texture* sprite_main_tex, const Matrix4& world,
+                            Material::PassCache& pc, DrawPlanKind kind, Texture* sprite_main_tex, const Matrix4& world,
                             const gfx::DrawCall& call, bool world_is_identity = false) {
-    auto& plan_ptr = plain_sprite ? pc.plan_sprite : pc.plan_direct;
+    const bool plain_sprite = (kind == DrawPlanKind::PlainSprite);
+    auto& plan_ptr = (kind == DrawPlanKind::PlainSprite)      ? pc.plan_sprite
+                     : (kind == DrawPlanKind::PlainParticle)  ? pc.plan_particle
+                     : (kind == DrawPlanKind::PlainParticleTex) ? pc.plan_particle_tex
+                                                                : pc.plan_direct;
     const uint64_t mat_lver = material->props.layout_version();
     const uint64_t gp_ver = global_properties().version();
     bool need_build = !plan_ptr || plan_ptr->mat_layout_ver != mat_lver;
@@ -4201,7 +4224,7 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
     }
     if (need_build) {
         if (!plan_ptr) plan_ptr.reset(new Material::PassDrawPlan());
-        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, plain_sprite);
+        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, kind);
     }
 
     Material::PassDrawPlan& plan = *plan_ptr;
@@ -4407,8 +4430,8 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
         pc && pc->valid_single_pass) {
         if (pc->programs.vs && pc->programs.ps) {
             if (!override_props && draw_plan_enabled()) {
-                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc, false,
-                                       nullptr, world, call);
+                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
+                                       DrawPlanKind::Direct, nullptr, world, call);
             } else {
                 Props props{override_props, &material->props, &sd, nullptr};
                 DrawEnv env = make_env(world);
@@ -4441,8 +4464,8 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->programs.vs && pc->programs.ps) {
-                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc, true,
-                                       main_tex, world, call, world_is_identity);
+                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
+                                       DrawPlanKind::PlainSprite, main_tex, world, call, world_is_identity);
             }
             return true;
         }
@@ -4462,6 +4485,113 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
     const bool ok = submit_draw_call(material, &plain_overrides, nullptr, world, true, call);
     plain_overrides.set_texture(plain_sprite_ids().main_tex, nullptr);
     return ok;
+}
+
+bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call) {
+    gfx::Device* dev = device();
+    if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || call.index_count == 0)
+        return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    if (draw_plan_enabled()) {
+        if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
+            pc && pc->valid_single_pass) {
+            if (pc->programs.vs && pc->programs.ps) {
+                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
+                                       override_tex ? DrawPlanKind::PlainParticleTex : DrawPlanKind::PlainParticle,
+                                       override_tex, Matrix4::identity(), call, true);
+            }
+            return true;
+        }
+    }
+    const PlainSpriteIds& sids = plain_sprite_ids();
+    const bool need_rc = !material->props.find(sids.renderer_color);
+    const bool need_fl = !material->props.find(sids.flip);
+    static PropertySheet plain_no_tex;
+    static bool plain_no_tex_ready = false;
+    static PropertySheet plain_with_tex;
+    static bool plain_with_tex_ready = false;
+    static PropertySheet overrides;
+    const PropertySheet* override_ptr = nullptr;
+    bool clear_tex_slot = false;
+    if (need_rc && need_fl) {
+        if (!override_tex) {
+            if (!plain_no_tex_ready) {
+                plain_no_tex_ready = true;
+                const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                plain_no_tex.set_vector(sids.renderer_color, one);
+                plain_no_tex.set_vector(sids.flip, one);
+            }
+            override_ptr = &plain_no_tex;
+        } else {
+            if (!plain_with_tex_ready) {
+                plain_with_tex_ready = true;
+                const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                plain_with_tex.set_texture(sids.main_tex, nullptr);
+                plain_with_tex.set_vector(sids.renderer_color, one);
+                plain_with_tex.set_vector(sids.flip, one);
+            }
+            plain_with_tex.set_texture(sids.main_tex, override_tex);
+            override_ptr = &plain_with_tex;
+            clear_tex_slot = true;
+        }
+    } else if (override_tex || need_rc || need_fl) {
+        overrides.clear();
+        if (override_tex) overrides.set_texture(sids.main_tex, override_tex);
+        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (need_rc) overrides.set_vector(sids.renderer_color, one);
+        if (need_fl) overrides.set_vector(sids.flip, one);
+        override_ptr = &overrides;
+    }
+    const bool ok = submit_draw_call(material, override_ptr, nullptr, Matrix4::identity(), true, call);
+    if (clear_tex_slot) plain_with_tex.set_texture(sids.main_tex, nullptr);
+    return ok;
+}
+
+bool material_has_drawable_pass(Material* material, bool camera_pass_only) {
+    gfx::Device* dev = device();
+    if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data)
+        return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, camera_pass_only, false);
+    if (pc) {
+        if (!pc->drawable_pass_checked) {
+            pc->drawable_pass_checked = true;
+            if (pc->valid_single_pass) {
+                pc->has_drawable_pass = (pc->programs.vs != nullptr && pc->programs.ps != nullptr);
+            } else {
+                bool any = false;
+                const std::vector<std::string>* kws = merge_keywords(material->keywords, nullptr);
+                for (const ShaderPass& pass : sub->passes) {
+                    if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+                    if (pass.type == 2) {
+                        if (dev->grabs()) {
+                            any = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (pass.type != 0) continue;
+                    const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
+                    const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
+                    if (!vs || !ps) continue;
+                    const PairPrograms pp = pair_programs(*vs, *ps);
+                    if (pp.vs && pp.ps) {
+                        any = true;
+                        break;
+                    }
+                }
+                pc->has_drawable_pass = any;
+            }
+        }
+        return pc->has_drawable_pass;
+    }
+    return true;
 }
 
 namespace {

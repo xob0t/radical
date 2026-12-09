@@ -1523,6 +1523,8 @@ int main() {
             int vertex_writes = 0;
             std::vector<uint32_t> draw_index_counts;
             std::vector<int> draw_stream_counts;
+            std::vector<uint32_t> draw_strides;
+            std::vector<gfx::AttribFormat> draw_color_formats;
             std::vector<gfx::Buffer*> draw_index_buffers;
 
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
@@ -1574,6 +1576,12 @@ int main() {
                 draw_calls++;
                 draw_index_counts.push_back(call.index_count);
                 draw_stream_counts.push_back(call.stream_count);
+                draw_strides.push_back(call.stream_count > 0 ? call.streams[0].stride : 0u);
+                gfx::AttribFormat cf = gfx::AttribFormat::Float32;
+                for (int i = 0; i < call.attrib_count; ++i) {
+                    if (call.attribs[i].semantic == gfx::Semantic::Color) cf = call.attribs[i].format;
+                }
+                draw_color_formats.push_back(cf);
                 draw_index_buffers.push_back(call.index_buffer);
             }
             void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
@@ -1647,9 +1655,11 @@ int main() {
         expect(k1.ok && k2.ok && k1.mat == k2.mat && k1.override_tex == k2.override_tex,
                "matching ParticleSystemRenderers produce identical ParticleBatchKey");
 
-        // Mask interaction, MPB, and Mesh mode reject batching.
+        // Mask interaction is part of the batch key; MPB and Mesh mode reject batching.
         r3->mask_interaction = 1;
-        expect(!particle_batch_key(r3).ok, "masked ParticleSystemRenderer rejects batching");
+        const ParticleBatchKey km = particle_batch_key(r3);
+        expect(km.ok && km.mask_interaction == 1 && km.mask_interaction != k1.mask_interaction,
+               "masked ParticleSystemRenderer records mask_interaction in ParticleBatchKey");
         r3->mask_interaction = 0;
         r3->edit_property_block().set_float(render::property_id("_Custom"), 1.0f);
         expect(!particle_batch_key(r3).ok, "non-empty MaterialPropertyBlock rejects batching");
@@ -1658,20 +1668,92 @@ int main() {
         expect(!particle_batch_key(r3).ok, "Mesh render mode rejects batching");
         r3->render_mode = 0;
 
-        // 3 consecutive compatible systems merge into 1 single-stream draw call of (3+4+5)*6 = 72 indices.
+        // 3 consecutive compatible systems merge into 1 single-stream draw call of (3+4+5)*6 = 72 indices,
+        // using compact 24-byte UNorm8 vertices when no color-over-lifetime/speed multiplier is active.
         render::set_render_matrices(render::camera_world_to_camera(cam), render::camera_projection(cam),
                                     render::Matrix4::identity());
         render::render_camera_scene_components(cam, 100);
         expect(dev.draw_calls == 1 && dev.draw_index_counts.size() == 1 && dev.draw_index_counts[0] == 72u &&
-                   dev.draw_stream_counts[0] == 1,
-               "3 consecutive compatible ParticleSystemRenderers merge into 1 single-stream draw call");
+                   dev.draw_stream_counts[0] == 1 && dev.draw_strides[0] == 24u &&
+                   dev.draw_color_formats[0] == gfx::AttribFormat::UNorm8,
+               "3 consecutive compatible ParticleSystemRenderers merge into 1 compact 24B UNorm8 draw call");
+
+        // Enabling ColorModule on one system in the batch selects 36-byte Float32 vertices for exact precision.
+        system_of(r2)->edit().color.ensure().enabled = true;
+        dev.draw_calls = 0;
+        dev.draw_strides.clear();
+        dev.draw_color_formats.clear();
+        render::render_camera_scene_components(cam, 1001);
+        expect(dev.draw_calls == 1 && dev.draw_strides[0] == 36u &&
+                   dev.draw_color_formats[0] == gfx::AttribFormat::Float32,
+               "ColorModule active in batch uses exact 36B Float32 color stream");
+        system_of(r2)->edit().color.ensure().enabled = false;
+
+        // Matching mask_interaction (VisibleOutsideMask=2) batches into 1 draw call; mismatched mask_interaction splits.
+        r1->mask_interaction = 2;
+        r2->mask_interaction = 2;
+        r3->mask_interaction = 2;
+        dev.draw_calls = 0;
+        dev.draw_index_counts.clear();
+        render::render_camera_scene_components(cam, 1002);
+        expect(dev.draw_calls == 1 && dev.draw_index_counts.size() == 1 && dev.draw_index_counts[0] == 72u,
+               "consecutive masked ParticleSystemRenderers with identical stencil merge into 1 draw call");
+        r2->mask_interaction = 0;
+        dev.draw_calls = 0;
+        dev.draw_index_counts.clear();
+        render::render_camera_scene_components(cam, 1003);
+        expect(dev.draw_calls == 3 && dev.draw_index_counts.size() == 3 && dev.draw_index_counts[0] == 18u &&
+                   dev.draw_index_counts[1] == 24u && dev.draw_index_counts[2] == 30u,
+               "mismatched mask_interaction in middle splits particle batch into 3 draw calls");
+        r1->mask_interaction = 0;
+        r3->mask_interaction = 0;
 
         // Repeat render reuses the shared static quad index buffer (0 extra index buffer writes).
+        dev.draw_calls = 0;
+        dev.draw_index_buffers.clear();
+        render::render_camera_scene_components(cam, 1004);
         const int ib_writes_after_first = dev.index_writes;
         gfx::Buffer* ib0 = dev.draw_index_buffers[0];
         render::render_camera_scene_components(cam, 101);
         expect(dev.draw_calls == 2 && dev.index_writes == ib_writes_after_first && dev.draw_index_buffers[1] == ib0,
                "repeat particle draw reuses shared static quad index buffer with 0 index uploads");
+
+        // Undrawable shader (GrabPass on non-grab device + no compiled VS/PS) skips CPU build and vertex uploads.
+        auto* sh_nodraw = new render::Shader();
+        sh_nodraw->data = std::make_shared<render::ShaderData>();
+        {
+            render::SubShader sub;
+            render::ShaderPass grab_pass;
+            grab_pass.type = 2;
+            render::ShaderPass draw_pass;
+            draw_pass.type = 0;
+            render::ProgramVariant vs_empty;
+            vs_empty.materialized = true;
+            render::ProgramVariant ps_empty;
+            ps_empty.materialized = true;
+            draw_pass.vs.variants.push_back(std::move(vs_empty));
+            draw_pass.ps.variants.push_back(std::move(ps_empty));
+            sub.passes.push_back(std::move(grab_pass));
+            sub.passes.push_back(std::move(draw_pass));
+            sh_nodraw->data->subshaders.push_back(std::move(sub));
+        }
+        auto* mat_nodraw = new render::Material();
+        mat_nodraw->shader = sh_nodraw;
+        expect(!render::material_has_drawable_pass(mat_nodraw, true),
+               "material_has_drawable_pass returns false for GrabPass+uncompiled shader on non-grab device");
+        r1->set_shared_material(0, mat_nodraw);
+        r2->set_shared_material(0, mat_nodraw);
+        r3->set_shared_material(0, mat_nodraw);
+        const int vw_before_nodraw = dev.vertex_writes;
+        dev.draw_calls = 0;
+        render::render_camera_scene_components(cam, 1005);
+        expect(dev.draw_calls == 0 && dev.vertex_writes == vw_before_nodraw,
+               "undrawable particle shader performs 0 draws and 0 vertex ring uploads");
+        r1->set_shared_material(0, mat_a);
+        r2->set_shared_material(0, mat_a);
+        r3->set_shared_material(0, mat_a);
+        retire_object(mat_nodraw);
+        retire_object(sh_nodraw);
 
         // Changing the middle system's material splits into 3 separate draw calls (18, 24, 30 indices).
         r2->set_shared_material(0, mat_b);
@@ -2067,6 +2149,133 @@ int main() {
             }
             flush_graveyard();
         }
+    }
+
+    // --- Fast-path parity: simple_no_mods step, NoiseModule negative floor, sprite-sheet cache invalidation ---------
+    {
+        // 1. simple_no_mods non-spawning step matches full path (same RNG progression, accum, and particle positions).
+        GameObject* ga = make_go("fast_step_a", {1.5f, -2.5f, 0.0f});
+        auto* psa = new ParticleSystem();
+        ga->add_component(psa);
+        psa->edit().main.auto_random_seed = false;
+        psa->edit().main.random_seed = 4242u;
+        psa->edit().main.duration = 5.0f;
+        psa->edit().main.start_lifetime = MinMaxCurve(2.0f);
+        psa->edit().main.start_speed = MinMaxCurve(3.0f);
+        psa->edit().emission.rate_over_time = MinMaxCurve(4.0f);  // spawns every ~12.5 steps at dt=0.02
+
+        GameObject* gb = make_go("fast_step_b", {1.5f, -2.5f, 0.0f});
+        auto* psb = new ParticleSystem();
+        gb->add_component(psb);
+        psb->edit() = psa->cfg();
+        // Force gb onto the general path via an enabled no-op VelocityModule (linear 0, speed_mod 1).
+        psb->edit().velocity.ensure().enabled = true;
+
+        play(psa);
+        play(psb);
+        for (int i = 0; i < 60; ++i) {
+            step(psa, 0.02f);
+            step(psb, 0.02f);
+        }
+        const bool fast_eq =
+            psa->particles.size() == psb->particles.size() && !psa->particles.empty() &&
+            std::memcmp(psa->particles.data(), psb->particles.data(), psa->particles.size() * sizeof(Particle)) == 0 &&
+            psa->rng.x == psb->rng.x && psa->rng.y == psb->rng.y && psa->rng.z == psb->rng.z &&
+            psa->rng.w == psb->rng.w && psa->time == psb->time && psa->rate_accum == psb->rate_accum;
+        expect(fast_eq, "simple_no_mods step_impl fast path matches general path bit-for-bit across non-spawning steps");
+
+        // 2. NoiseModule fast_floor_i32 on negative, integer, and fractional coordinates.
+        GameObject* gn = make_go("noise_neg", {0, 0, 0});
+        auto* psn = new ParticleSystem();
+        gn->add_component(psn);
+        psn->edit().emission.enabled = false;
+        NoiseModule& nm = psn->edit().noise.ensure();
+        nm.enabled = true;
+        nm.frequency = 1.0f;
+        nm.octaves = 1;
+        nm.strength = MinMaxCurve(2.5f);
+        nm.position_amount = MinMaxCurve(1.0f);
+        const Vector3 neg_pts[4] = {{-1.0f, -1.0f, 0}, {-0.5f, -2.3f, 0}, {0.0f, -0.001f, 0}, {3.7f, -4.0f, 0}};
+        for (const Vector3& pt : neg_pts) {
+            Particle p{};
+            p.position = pt;
+            p.start_lifetime = 5.0f;
+            p.lifetime = 5.0f;
+            p.start_size = {1, 1, 1};
+            psn->particles.push_back(p);
+        }
+        sync_nonempty(psn);
+        step(psn, 0.02f);
+        bool noise_ok = psn->particles.size() == 4;
+        for (const Particle& p : psn->particles) {
+            if (!std::isfinite(p.animated_velocity.x) || !std::isfinite(p.animated_velocity.y) ||
+                (p.animated_velocity.x == 0.0f && p.animated_velocity.y == 0.0f))
+                noise_ok = false;
+        }
+        expect(noise_ok, "NoiseModule fast floor evaluates finite non-zero noise across negative and integer coords");
+
+        // 3. TextureSheetModule sprite-sheet cache invalidates on sprite_ids mutation and sprite retirement.
+        auto* tex = new render::Texture2D();
+        tex->width = 64;
+        tex->height = 64;
+        auto* sp_wide = new render::Sprite();
+        sp_wide->texture = tex;
+        sp_wide->rect = {0, 0, 64, 32};  // aspect (1, 0.5)
+        sp_wide->pivot_norm = {0.5f, 0.5f};
+        auto* sp_tall = new render::Sprite();
+        sp_tall->texture = tex;
+        sp_tall->rect = {0, 0, 32, 64};  // aspect (0.5, 1)
+        sp_tall->pivot_norm = {0.5f, 0.5f};
+        GameObject* gs = make_go("sheet_cache", {0, 0, 0});
+        auto* pss = new ParticleSystem();
+        auto* prs = new ParticleSystemRenderer();
+        gs->add_component(pss);
+        gs->add_component(prs);
+        pss->edit().main.simulation_space = 1;
+        TextureSheetModule& ts = pss->edit().texture_sheet.ensure();
+        ts.enabled = true;
+        ts.mode = 1;
+        ts.sprite_ids = {sp_wide->instance_id};
+        Particle sp_p{};
+        sp_p.position = {0, 0, 0};
+        sp_p.start_size = {2.0f, 2.0f, 2.0f};
+        sp_p.start_color = 0xffffffffu;
+        sp_p.start_lifetime = 5.0f;
+        sp_p.lifetime = 4.0f;
+        pss->particles.push_back(sp_p);
+        sync_nonempty(pss);
+        auto* mesh_cache = new render::Mesh();
+        bake_mesh(prs, nullptr, 3, mesh_cache);
+        std::vector<uint8_t> raw_pos;
+        mesh_cache->get_channel(0, gfx::AttribFormat::Float32, 3, raw_pos);
+        auto quad_span = [&](float& w, float& h) {
+            const auto* v = reinterpret_cast<const Vector3*>(raw_pos.data());
+            w = v[2].x - v[0].x;
+            h = v[2].y - v[0].y;
+        };
+        float w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0;
+        quad_span(w1, h1);
+        pss->edit().texture_sheet.ensure().sprite_ids = {sp_tall->instance_id};
+        bake_mesh(prs, nullptr, 3, mesh_cache);
+        raw_pos.clear();
+        mesh_cache->get_channel(0, gfx::AttribFormat::Float32, 3, raw_pos);
+        quad_span(w2, h2);
+        retire_object(sp_tall);
+        bake_mesh(prs, nullptr, 3, mesh_cache);
+        raw_pos.clear();
+        mesh_cache->get_channel(0, gfx::AttribFormat::Float32, 3, raw_pos);
+        quad_span(w3, h3);
+        expect(near(w1, 2.0f) && near(h1, 1.0f) && near(w2, 1.0f) && near(h2, 2.0f) && near(w3, 2.0f) && near(h3, 2.0f),
+               "TextureSheetModule sprite cache invalidates on sprite_ids edit and sprite retirement");
+
+        for (GameObject* g : {ga, gb, gn, gs}) {
+            for (Component* c : g->components) retire_object(c);
+            retire_object(g);
+        }
+        retire_object(mesh_cache);
+        retire_object(sp_wide);
+        retire_object(tex);
+        flush_graveyard();
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

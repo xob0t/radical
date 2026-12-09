@@ -28,6 +28,22 @@ Vector3 safe_inv(Vector3 s) {
 
 namespace {
 
+bool is_identity_quat(const Quaternion& q) {
+    return q.x == 0.0f && q.y == 0.0f && q.z == 0.0f;
+}
+
+bool is_one_vec3(const Vector3& v) { return v.x == 1.0f && v.y == 1.0f && v.z == 1.0f; }
+
+inline Vector3 fast_transform_pos(const Transform* t) {
+    return (!t->parent && t->class_id != ClassID::RectTransform) ? t->local_position : t->position();
+}
+inline Quaternion fast_transform_rot(const Transform* t) {
+    return (!t->parent && t->class_id != ClassID::RectTransform) ? t->local_rotation : t->rotation();
+}
+inline Vector3 fast_transform_lossy_scale(const Transform* t) {
+    return (!t->parent && t->class_id != ClassID::RectTransform) ? t->local_scale : t->lossy_scale();
+}
+
 bool is_identity_mat3(const Mat3& m) {
     return m.c0.x == 1.0f && m.c0.y == 0.0f && m.c0.z == 0.0f &&
            m.c1.x == 0.0f && m.c1.y == 1.0f && m.c1.z == 0.0f &&
@@ -39,19 +55,25 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
     const Transform* t = go ? go->transform() : nullptr;
     if (!t) return false;
     const MainModule& m = ps->cfg().main;
-    f.emitter_pos = emitter_pos_override ? *emitter_pos_override : t->position();
-    f.emitter_rot = Mat3::rotation(t->rotation());
-    f.emitter_rot_is_identity = is_identity_mat3(f.emitter_rot);
+    f.emitter_pos = emitter_pos_override ? *emitter_pos_override : fast_transform_pos(t);
+    const Quaternion erot_q = fast_transform_rot(t);
+    if (is_identity_quat(erot_q)) {
+        f.emitter_rot = Mat3();
+        f.emitter_rot_is_identity = true;
+    } else {
+        f.emitter_rot = Mat3::rotation(erot_q);
+        f.emitter_rot_is_identity = is_identity_mat3(f.emitter_rot);
+    }
     switch (m.scaling_mode) {
         case 0: {
-            const Vector3 lossy = t->lossy_scale();
+            const Vector3 lossy = fast_transform_lossy_scale(t);
             f.scale = lossy;
             f.shape_scale = lossy;
             break;  // Hierarchy
         }
         case 2:
             f.scale = {1, 1, 1};
-            f.shape_scale = t->lossy_scale();
+            f.shape_scale = fast_transform_lossy_scale(t);
             break;  // Shape
         default:
             f.scale = t->local_scale;
@@ -61,11 +83,14 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
     const Transform* custom = nullptr;
     if (m.simulation_space == 2 && m.custom_space_id) {
         Object* o = find_object(m.custom_space_id);
-        custom = dynamic_cast<Transform*>(o);
-        if (custom && custom->is_destroyed()) custom = nullptr;
+        custom = (o && !o->is_destroyed() && (o->class_id == ClassID::Transform || o->class_id == ClassID::RectTransform))
+                     ? static_cast<const Transform*>(o)
+                     : nullptr;
     }
     if (m.simulation_space == 1) {  // World
-        const Mat3 emitter_linear = f.emitter_rot * Mat3::diagonal(f.scale);
+        const bool scale_one = is_one_vec3(f.scale);
+        const Mat3 emitter_linear =
+            f.emitter_rot_is_identity ? Mat3::diagonal(f.scale) : (f.emitter_rot * Mat3::diagonal(f.scale));
         f.space_pos = {0, 0, 0};
         f.space_rot = Mat3();
         f.space_rot_inv = Mat3();
@@ -74,26 +99,43 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         f.local_to_sim = emitter_linear;
         f.world_to_sim = Mat3();
         f.space_is_identity = true;
-        f.local_to_sim_is_identity = is_identity_mat3(emitter_linear);
+        f.space_rot_is_identity = true;
+        f.space_scale_is_one = true;
+        f.local_to_sim_is_identity = (f.emitter_rot_is_identity && scale_one) || is_identity_mat3(emitter_linear);
     } else if (custom) {  // Custom: the custom Transform's position and rotation
-        const Mat3 emitter_linear = f.emitter_rot * Mat3::diagonal(f.scale);
-        f.space_pos = custom->position();
-        f.space_rot = Mat3::rotation(custom->rotation());
-        f.space_rot_inv = f.space_rot.transposed();
+        const Mat3 emitter_linear =
+            f.emitter_rot_is_identity ? Mat3::diagonal(f.scale) : (f.emitter_rot * Mat3::diagonal(f.scale));
+        f.space_pos = fast_transform_pos(custom);
+        const Quaternion cq = fast_transform_rot(custom);
+        if (is_identity_quat(cq)) {
+            f.space_rot = Mat3();
+            f.space_rot_inv = Mat3();
+            f.space_rot_is_identity = true;
+        } else {
+            f.space_rot = Mat3::rotation(cq);
+            f.space_rot_inv = f.space_rot.transposed();
+            f.space_rot_is_identity = is_identity_mat3(f.space_rot);
+        }
         f.space_scale = {1, 1, 1};
         f.inv_space_scale = {1, 1, 1};
-        f.local_to_sim = f.space_rot_inv * emitter_linear;
+        f.local_to_sim = f.space_rot_is_identity ? emitter_linear : (f.space_rot_inv * emitter_linear);
         f.world_to_sim = f.space_rot_inv;
         f.space_is_identity = false;
+        f.space_scale_is_one = true;
         f.local_to_sim_is_identity = is_identity_mat3(f.local_to_sim);
     } else {  // Local (and Custom without its Transform)
         f.space_pos = f.emitter_pos;
         f.space_rot = f.emitter_rot;
-        f.space_rot_inv = f.emitter_rot.transposed();
+        f.space_rot_inv = f.emitter_rot_is_identity ? Mat3() : f.emitter_rot.transposed();
         f.space_scale = f.scale;
-        f.inv_space_scale = safe_inv(f.scale);
+        f.space_rot_is_identity = f.emitter_rot_is_identity;
+        f.space_scale_is_one = is_one_vec3(f.scale);
+        f.inv_space_scale = f.space_scale_is_one ? Vector3{1, 1, 1} : safe_inv(f.scale);
         f.local_to_sim = Mat3();
-        f.world_to_sim = Mat3::diagonal(f.inv_space_scale) * f.space_rot_inv;
+        f.world_to_sim = (f.space_rot_is_identity && f.space_scale_is_one)
+                             ? Mat3()
+                             : (f.space_rot_is_identity ? Mat3::diagonal(f.inv_space_scale)
+                                                        : Mat3::diagonal(f.inv_space_scale) * f.space_rot_inv);
         f.space_is_identity = false;
         f.local_to_sim_is_identity = true;
     }
@@ -104,6 +146,77 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
 }  // namespace
 
 bool make_frame(const ParticleSystem* ps, Frame& f) { return make_frame_at(ps, f, nullptr); }
+
+bool make_render_frame(const ParticleSystem* ps, int32_t render_alignment, Frame& f) {
+    const GameObject* go = ps->game_object;
+    const Transform* t = go ? go->transform() : nullptr;
+    if (!t) return false;
+    const MainModule& m = ps->cfg().main;
+    switch (m.scaling_mode) {
+        case 0: f.scale = fast_transform_lossy_scale(t); break;  // Hierarchy
+        case 2: f.scale = {1, 1, 1}; break;                      // Shape
+        default: f.scale = t->local_scale; break;                // Local
+    }
+    if (m.simulation_space == 1) {  // World: skip position/space transforms; only compute emitter_rot if Local align
+        f.space_is_identity = true;
+        f.space_rot_is_identity = true;
+        f.space_scale_is_one = true;
+        if (render_alignment == 2) {
+            const Quaternion q = fast_transform_rot(t);
+            if (is_identity_quat(q)) {
+                f.emitter_rot = Mat3();
+                f.emitter_rot_is_identity = true;
+            } else {
+                f.emitter_rot = Mat3::rotation(q);
+                f.emitter_rot_is_identity = false;
+            }
+        }
+        return true;
+    }
+    const Transform* custom = nullptr;
+    if (m.simulation_space == 2 && m.custom_space_id) {
+        Object* o = find_object(m.custom_space_id);
+        custom = (o && !o->is_destroyed() && (o->class_id == ClassID::Transform || o->class_id == ClassID::RectTransform))
+                     ? static_cast<const Transform*>(o)
+                     : nullptr;
+    }
+    if (custom) {
+        f.space_is_identity = false;
+        f.space_pos = fast_transform_pos(custom);
+        const Quaternion cq = fast_transform_rot(custom);
+        if (is_identity_quat(cq)) {
+            f.space_rot_is_identity = true;
+            f.space_rot = Mat3();
+        } else {
+            f.space_rot = Mat3::rotation(cq);
+            f.space_rot_is_identity = is_identity_mat3(f.space_rot);
+        }
+        f.space_scale = {1, 1, 1};
+        f.space_scale_is_one = true;
+        if (render_alignment == 2) {
+            const Quaternion q = fast_transform_rot(t);
+            f.emitter_rot = is_identity_quat(q) ? Mat3() : Mat3::rotation(q);
+        }
+        return true;
+    }
+    // Local space.
+    f.space_is_identity = false;
+    f.space_pos = fast_transform_pos(t);
+    f.space_scale = f.scale;
+    f.space_scale_is_one = is_one_vec3(f.scale);
+    const Quaternion q = fast_transform_rot(t);
+    if (is_identity_quat(q)) {
+        f.emitter_rot = Mat3();
+        f.emitter_rot_is_identity = true;
+        f.space_rot_is_identity = true;
+    } else {
+        f.emitter_rot = Mat3::rotation(q);
+        f.emitter_rot_is_identity = is_identity_mat3(f.emitter_rot);
+        f.space_rot = f.emitter_rot;
+        f.space_rot_is_identity = f.emitter_rot_is_identity;
+    }
+    return true;
+}
 
 Vector3 world_to_sim_point(const Frame& f, Vector3 wp) {
     if (f.space_is_identity) return wp;
@@ -138,22 +251,33 @@ uint32_t next_auto_seed() {
 
 // --- Noise --------------------------------------------------------------------------------------------------------
 
-float lattice(int32_t x, int32_t y, uint32_t salt) {
-    uint32_t h = uint32_t(x) * 0x8da6b343u ^ uint32_t(y) * 0xd8163841u ^ salt * 0xcb1ab31fu;
+inline float hash_lattice(uint32_t h) {
     h ^= h >> 13;
     h *= 0x85ebca6bu;
     h ^= h >> 16;
     return float(h & 0xffffu) * (2.0f / 65535.0f) - 1.0f;
 }
 
-float value_noise(float x, float y, uint32_t salt) {
-    const float fx = std::floor(x), fy = std::floor(y);
-    const int32_t ix = int32_t(fx), iy = int32_t(fy);
-    float u = x - fx, v = y - fy;
-    u = u * u * (3 - 2 * u);
-    v = v * v * (3 - 2 * v);
-    const float a = lattice(ix, iy, salt), b = lattice(ix + 1, iy, salt);
-    const float c = lattice(ix, iy + 1, salt), d = lattice(ix + 1, iy + 1, salt);
+inline int32_t fast_floor_i32(float x) {
+    if (std::fabs(x) < 2147483520.0f) {
+        const int32_t i = int32_t(x);
+        return (float(i) > x) ? (i - 1) : i;
+    }
+    return int32_t(std::floor(x));
+}
+
+inline float value_noise(float x, float y, uint32_t salt) {
+    const int32_t ix = fast_floor_i32(x), iy = fast_floor_i32(y);
+    float u = x - float(ix), v = y - float(iy);
+    u = u * u * (3.0f - 2.0f * u);
+    v = v * v * (3.0f - 2.0f * v);
+    const uint32_t hx0 = uint32_t(ix) * 0x8da6b343u;
+    const uint32_t hx1 = uint32_t(ix + 1) * 0x8da6b343u;
+    const uint32_t s = salt * 0xcb1ab31fu;
+    const uint32_t hy0 = (uint32_t(iy) * 0xd8163841u) ^ s;
+    const uint32_t hy1 = (uint32_t(iy + 1) * 0xd8163841u) ^ s;
+    const float a = hash_lattice(hx0 ^ hy0), b = hash_lattice(hx1 ^ hy0);
+    const float c = hash_lattice(hx0 ^ hy1), d = hash_lattice(hx1 ^ hy1);
     const float ab = a + (b - a) * u;
     const float cd = c + (d - c) * u;
     return ab + (cd - ab) * v;
@@ -168,7 +292,7 @@ float fbm_norm(const NoiseModule& n, int oct) {
     return norm;
 }
 
-float fbm_precomputed(const NoiseModule& n, int oct, float norm, float x, float y, uint32_t salt) {
+inline float fbm_precomputed(const NoiseModule& n, int oct, float norm, float x, float y, uint32_t salt) {
     if (oct == 1) return value_noise(x, y, salt);
     if (!(norm > 0.0f)) return 0.0f;
     float sum = 0.0f, amp = 1.0f, freq = 1.0f;
@@ -761,8 +885,8 @@ struct PreparedUpdate {
     const RotationModule* rot = nullptr;
     const RotationBySpeedModule* rbs = nullptr;
 
-    SubTarget birth[4];
-    SubTarget death[4];
+    SubTarget* birth = nullptr;
+    SubTarget* death = nullptr;
     int n_birth = 0;
     int n_death = 0;
 
@@ -806,9 +930,12 @@ struct PreparedUpdate {
     bool noise_str_const = false;
     bool noise_stry_const = false;
     bool noise_amt_const = false;
+    bool noise_scale_const = false;
     float noise_str_val = 0.0f;
     float noise_stry_val = 0.0f;
     float noise_amt_val = 0.0f;
+    float noise_const_sx = 0.0f;
+    float noise_const_sy = 0.0f;
 
     bool rot_const = false;
     float rot_const_val = 0.0f;
@@ -820,7 +947,8 @@ struct PreparedUpdate {
     bool fast_ballistic = false;
 };
 
-void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate& pu) {
+void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate& pu,
+                    SubTarget* birth_buf, SubTarget* death_buf) {
     const SystemConfig& c = ps->cfg();
     pu.cfg = &c;
     pu.dur = std::max(c.main.duration, 1e-4f);
@@ -850,8 +978,15 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     pu.rot = (c.rotation && c.rotation.raw()->enabled) ? c.rotation.raw() : nullptr;
     pu.rbs = (c.rotation_by_speed && c.rotation_by_speed.raw()->enabled) ? c.rotation_by_speed.raw() : nullptr;
 
-    pu.n_birth = resolve_subs(ps, 0, pu.birth, 4);
-    pu.n_death = resolve_subs(ps, 2, pu.death, 4);
+    pu.birth = birth_buf;
+    pu.death = death_buf;
+    if (birth_buf && death_buf && c.sub_emitters && c.sub_emitters.raw()->enabled) {
+        pu.n_birth = resolve_subs(ps, 0, pu.birth, 4);
+        pu.n_death = resolve_subs(ps, 2, pu.death, 4);
+    } else {
+        pu.n_birth = 0;
+        pu.n_death = 0;
+    }
 
     if (pu.vel) {
         const VelocityModule& vel = *pu.vel;
@@ -936,6 +1071,9 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
         pu.noise_stry_val =
             pu.noise_stry_const ? (noise.separate_axes ? noise.strength_y.scalar : pu.noise_str_val) : 0.0f;
         pu.noise_amt_val = pu.noise_amt_const ? noise.position_amount.scalar : 0.0f;
+        pu.noise_scale_const = pu.noise_str_const && pu.noise_stry_const && pu.noise_amt_const;
+        pu.noise_const_sx = pu.noise_scale_const ? (pu.noise_str_val * pu.noise_amt_val) : 0.0f;
+        pu.noise_const_sy = pu.noise_scale_const ? (pu.noise_stry_val * pu.noise_amt_val) : 0.0f;
         pu.noise_active = !(pu.noise_amt_const && pu.noise_amt_val == 0.0f) &&
                           !(pu.noise_str_const && pu.noise_str_val == 0.0f &&
                             pu.noise_stry_const && pu.noise_stry_val == 0.0f);
@@ -1171,26 +1309,44 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         }
         if (pu.noise_active) {
             const NoiseModule& noise = *pu.noise;
-            const float strength =
-                pu.noise_str_const
-                    ? pu.noise_str_val
-                    : noise.strength.eval(t, noise.strength.needs_random() ? rand01(s, kSaltNoiseStrength) : 0.0f);
-            const float sy =
-                pu.noise_stry_const
-                    ? pu.noise_stry_val
-                    : (noise.separate_axes
-                           ? noise.strength_y.eval(
-                                 t, noise.strength_y.needs_random() ? rand01(s, kSaltNoiseStrength) : 0.0f)
-                           : strength);
-            const float amount = pu.noise_amt_const ? pu.noise_amt_val : noise.position_amount.eval(t, 0.5f);
-            if (amount != 0.0f && (strength != 0.0f || sy != 0.0f)) {
+            if (pu.noise_scale_const) {
                 const float fq = noise.frequency;
                 const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
-                if (strength != 0.0f)
-                    av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * strength * amount;
-                if (sy != 0.0f)
-                    av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) * sy *
-                            amount;
+                if (pu.noise_oct == 1) {
+                    if (pu.noise_str_val != 0.0f)
+                        av.x += value_noise(nx, ny, 17u) * pu.noise_str_val * pu.noise_amt_val;
+                    if (pu.noise_stry_val != 0.0f)
+                        av.y += value_noise(nx + 31.4f, ny + 47.2f, 29u) * pu.noise_stry_val * pu.noise_amt_val;
+                } else {
+                    if (pu.noise_str_val != 0.0f)
+                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * pu.noise_str_val *
+                                pu.noise_amt_val;
+                    if (pu.noise_stry_val != 0.0f)
+                        av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) *
+                                pu.noise_stry_val * pu.noise_amt_val;
+                }
+            } else {
+                const float strength =
+                    pu.noise_str_const
+                        ? pu.noise_str_val
+                        : noise.strength.eval(t, noise.strength.needs_random() ? rand01(s, kSaltNoiseStrength) : 0.0f);
+                const float sy =
+                    pu.noise_stry_const
+                        ? pu.noise_stry_val
+                        : (noise.separate_axes
+                               ? noise.strength_y.eval(
+                                     t, noise.strength_y.needs_random() ? rand01(s, kSaltNoiseStrength) : 0.0f)
+                               : strength);
+                const float amount = pu.noise_amt_const ? pu.noise_amt_val : noise.position_amount.eval(t, 0.5f);
+                if (amount != 0.0f && (strength != 0.0f || sy != 0.0f)) {
+                    const float fq = noise.frequency;
+                    const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
+                    if (strength != 0.0f)
+                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * strength * amount;
+                    if (sy != 0.0f)
+                        av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) * sy *
+                                amount;
+                }
             }
         }
         p.animated_velocity = av;
@@ -1412,13 +1568,19 @@ void prewarm(ParticleSystem* ps) {
         PreparedUpdate pu;
         bool update_prepared = false;
         PreparedSpawn sp;
+        std::unique_ptr<SubTarget[]> birth_buf, death_buf;
+        const bool has_subs = c.sub_emitters && c.sub_emitters.raw()->enabled;
+        if (has_subs) {
+            birth_buf = std::make_unique<SubTarget[]>(4);
+            death_buf = std::make_unique<SubTarget[]>(4);
+        }
         if (c.emission.enabled && !ps->sub_emitter && ps->burst_cycles_done.size() != c.emission.bursts.size())
             ps->burst_cycles_done.assign(c.emission.bursts.size(), 0);
 
         for (int i = start_step; i < steps; i++) {
             if (!ps->particles.empty()) {
                 if (!update_prepared) {
-                    prepare_update(ps, f, d, pu);
+                    prepare_update(ps, f, d, pu, birth_buf.get(), death_buf.get());
                     update_prepared = true;
                 }
                 update_particles_prepared(ps, f, pu);
@@ -1680,6 +1842,85 @@ namespace {
 // null to read the Transform's current position.
 void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos) {
     if (!simulated(ps) || !(dt > 0)) return;
+    const Transform* t = ps->game_object->transform();
+    if (!t) return;
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    const bool simple_no_mods =
+        m.gravity_modifier.mode == kConstant && m.gravity_modifier.scalar == 0.0f &&
+        (!c.velocity || !c.velocity.raw()->enabled) && (!c.limit_velocity || !c.limit_velocity.raw()->enabled) &&
+        (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
+        (!c.rotation || !c.rotation.raw()->enabled) &&
+        (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
+        (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+
+    if (simple_no_mods && ps->sub_instances.empty()) {
+        const Vector3 emitter_pos = step_pos ? *step_pos : fast_transform_pos(t);
+        const Vector3 prev_pos = ps->has_last_pos ? ps->last_world_pos : emitter_pos;
+        const Vector3 moved = emitter_pos - prev_pos;
+        const bool emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
+        const float distance = emitter_moved ? length(moved) : 0.0f;
+        if (m.emitter_velocity_mode == 2) ps->emitter_velocity = m.custom_emitter_velocity;
+        else if (frame_velocity) ps->emitter_velocity = *frame_velocity;
+        else ps->emitter_velocity = emitter_moved ? moved * (1.0f / dt) : Vector3{0, 0, 0};
+        ps->last_world_pos = emitter_pos;
+        ps->has_last_pos = true;
+
+        std::vector<Particle>& v = ps->particles;
+        if (!v.empty()) {
+            const float flip_rot = m.flip_rotation;
+            for (size_t i = 0; i < v.size();) {
+                Particle& p = v[i];
+                p.fresh = false;
+                p.lifetime -= dt;
+                if (!(p.lifetime > 0)) {
+                    p = v.back();
+                    v.pop_back();
+                    continue;
+                }
+                p.animated_velocity = {0, 0, 0};
+                p.position = p.position + p.velocity * dt;
+                if (p.angular_velocity != 0)
+                    p.rotation += (flipped(p, flip_rot) ? -p.angular_velocity : p.angular_velocity) * dt;
+                i++;
+            }
+            if (v.empty()) set_listed_nonempty(ps, false);
+        }
+        if (ps->playing && ps->emitting) {
+            // Only build Frame & PreparedSpawn if emission could advance and spawn; for the common
+            // non-spawning step (rate_accum < 1, no burst due, no rate_over_distance), advance clock inline.
+            const EmissionModule& e = c.emission;
+            const bool can_fast_emit =
+                !ps->sub_emitter && e.enabled && ps->delay_left <= 0.0f && e.bursts.empty() &&
+                !(distance > 0.0f) && e.rate_over_time.mode == kConstant &&
+                (ps->time + dt < std::max(m.duration, 1e-4f));
+            if (can_fast_emit) {
+                const float t0 = ps->time, t1 = t0 + dt;
+                const float span = t1 - t0;
+                const double next_accum =
+                    span > 0.0f ? (ps->rate_accum + double(std::max(0.0f, e.rate_over_time.scalar)) * span)
+                                : ps->rate_accum;
+                if (!(span > 0.0f) || int32_t(next_accum + kAccumSlack) <= 0) {
+                    if (span > 0.0f) ps->rng.next();  // match eval_with_rng(e.rate_over_time, ...) RNG draw
+                    ps->rate_accum = next_accum;
+                    ps->total_time += dt;
+                    ps->time = t1;
+                    check_finished(ps);
+                    return;
+                }
+            }
+            Frame f;
+            if (!make_frame_at(ps, f, &emitter_pos)) return;
+            f.prev_emitter_pos = prev_pos;
+            f.step_dt = dt;
+            f.emitter_moved = emitter_moved;
+            PreparedSpawn sp;
+            emit_step(ps, f, sp, dt, distance);
+        }
+        check_finished(ps);
+        return;
+    }
+
     Frame f;
     if (!make_frame_at(ps, f, step_pos)) return;
     f.prev_emitter_pos = ps->has_last_pos ? ps->last_world_pos : f.emitter_pos;
@@ -1687,7 +1928,6 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
     const Vector3 moved = f.emitter_pos - f.prev_emitter_pos;
     f.emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
     const float distance = f.emitter_moved ? length(moved) : 0.0f;
-    const MainModule& m = ps->cfg().main;
     if (m.emitter_velocity_mode == 2) ps->emitter_velocity = m.custom_emitter_velocity;
     else if (frame_velocity) ps->emitter_velocity = *frame_velocity;
     else ps->emitter_velocity = f.emitter_moved ? moved * (1.0f / dt) : Vector3{0, 0, 0};
@@ -1695,12 +1935,20 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
     ps->has_last_pos = true;
     if (!ps->particles.empty()) {
         PreparedUpdate pu;
-        prepare_update(ps, f, dt, pu);
-        update_particles_prepared(ps, f, pu);
+        if (c.sub_emitters && c.sub_emitters.raw()->enabled) {
+            SubTarget birth_buf[4], death_buf[4];
+            prepare_update(ps, f, dt, pu, birth_buf, death_buf);
+            update_particles_prepared(ps, f, pu);
+        } else {
+            prepare_update(ps, f, dt, pu, nullptr, nullptr);
+            update_particles_prepared(ps, f, pu);
+        }
     }
-    PreparedSpawn sp;
-    if (!ps->sub_instances.empty()) step_sub_instances(ps, f, sp, dt);
-    if (ps->playing && ps->emitting) emit_step(ps, f, sp, dt, distance);
+    if (!ps->sub_instances.empty() || (ps->playing && ps->emitting)) {
+        PreparedSpawn sp;
+        if (!ps->sub_instances.empty()) step_sub_instances(ps, f, sp, dt);
+        if (ps->playing && ps->emitting) emit_step(ps, f, sp, dt, distance);
+    }
     check_finished(ps);
 }
 
@@ -1781,7 +2029,7 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
         // position stepped linearly from last frame's position to this frame's across the sub-steps.
         const Transform* t = ps->game_object->transform();
-        const Vector3 pos = t ? t->position() : Vector3{0, 0, 0};
+        const Vector3 pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
         const Vector3 start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : pos;
         const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / d) : Vector3{0, 0, 0};
         ps->frame_last_pos = pos;

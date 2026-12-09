@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <type_traits>
 
 #include "core/log.h"
 #include "particles/internal.h"
@@ -35,7 +37,9 @@ int32_t prop_flip() {
 enum : uint32_t { kSaltRow = 101, kSaltStartFrame, kSaltFrameCurve, kSaltFlipX, kSaltFlipY, kSaltColorLife,
                   kSaltColorSpeed, kSaltSizeX, kSaltSizeY, kSaltSizeSpeedX, kSaltSizeSpeedY };
 
-// Interleaved particle vertex (single GPU stream; uploaded directly to transient vertex ring).
+// Interleaved particle vertices (single GPU stream; uploaded directly to transient vertex ring).
+// Systems without per-particle color modules use 24-byte ParticleVert24 (exact UNorm8 RGBA start_color);
+// systems with Color/ColorBySpeed modules and BakeMesh use 36-byte ParticleVert.
 struct ParticleVert {
     Vector3 pos;
     Color col;
@@ -46,11 +50,54 @@ static_assert(offsetof(ParticleVert, pos) == 0);
 static_assert(offsetof(ParticleVert, col) == 12);
 static_assert(offsetof(ParticleVert, uv) == 28);
 
-struct ResolvedSpriteFrame {
-    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-    float px = 0.5f, py = 0.5f;
-    float aspect_x = 1, aspect_y = 1;
+struct ParticleVert24 {
+    Vector3 pos;
+    uint32_t col;
+    Vector2 uv;
 };
+static_assert(sizeof(ParticleVert24) == 24, "ParticleVert24 must be tightly packed");
+static_assert(offsetof(ParticleVert24, pos) == 0);
+static_assert(offsetof(ParticleVert24, col) == 12);
+static_assert(offsetof(ParticleVert24, uv) == 16);
+
+// Uninitialized-storage scratch buffer for trivially copyable vertex/sort arrays: avoids std::vector::resize()'s
+// per-draw zero-fill right before every element is overwritten.
+template <class T>
+struct ScratchBuf {
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::unique_ptr<T[]> ptr;
+    size_t count = 0;
+    size_t cap = 0;
+
+    T* data() { return ptr.get(); }
+    const T* data() const { return ptr.get(); }
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    void clear() { count = 0; }
+    void ensure(size_t n) {
+        if (n <= cap) return;
+        size_t next = std::max<size_t>(64, cap * 2);
+        while (next < n) next *= 2;
+        auto fresh = std::make_unique<T[]>(next);
+        if (count > 0) std::memcpy(fresh.get(), ptr.get(), count * sizeof(T));
+        ptr = std::move(fresh);
+        cap = next;
+    }
+    void set_size_uninit(size_t n) {
+        ensure(n);
+        count = n;
+    }
+    T& operator[](size_t i) { return ptr[i]; }
+    const T& operator[](size_t i) const { return ptr[i]; }
+};
+
+bool system_uses_unorm8_color(const SystemConfig& c) {
+    // Only exact (zero quantization) when no per-particle color multiplier modifies uint32_t start_color:
+    // otherwise HDR material tints / additive stacks can amplify 1-LSB UNorm8 rounding.
+    if (c.color && c.color.raw()->enabled) return false;
+    if (c.color_by_speed && c.color_by_speed.raw()->enabled) return false;
+    return true;
+}
 
 struct PreparedGradient {
     Color colors[8];
@@ -62,6 +109,7 @@ struct PreparedGradient {
     int nc = 1, na = 1;
     bool fixed = false;
     bool const_rgb = true;
+    bool white_rgb = true;
     bool const_a = true;
 
     void init(const Gradient& g) {
@@ -75,6 +123,7 @@ struct PreparedGradient {
             if (i > 0 && (colors[i].r != colors[0].r || colors[i].g != colors[0].g || colors[i].b != colors[0].b))
                 const_rgb = false;
         }
+        white_rgb = const_rgb && colors[0].r == 1.0f && colors[0].g == 1.0f && colors[0].b == 1.0f;
         for (int i = 0; i + 1 < nc; i++) {
             const float span = color_times[i + 1] - color_times[i];
             inv_cspan[i] = span > 0.0f ? (1.0f / span) : 0.0f;
@@ -132,15 +181,31 @@ struct PreparedGradient {
         }
         return c;
     }
+
+    float eval_alpha(float t) const {
+        if (const_a || t <= alpha_times[0]) return alphas[0];
+        if (t >= alpha_times[na - 1]) return alphas[na - 1];
+        int i = 0;
+        while (i + 2 < na && alpha_times[i + 1] < t) i++;
+        if (fixed) return alphas[i + 1];
+        const float f = (t - alpha_times[i]) * inv_aspan[i];
+        return alphas[i] + (alphas[i + 1] - alphas[i]) * f;
+    }
 };
 
 constexpr size_t kMaxBatchQuads = 16383;  // 16-bit indices: 4 vertices per quad (65,532 <= 65,535)
 
+struct SortKey {
+    float first;
+    uint32_t second;
+    bool operator<(const SortKey& o) const { return first != o.first ? first < o.first : second < o.second; }
+};
+
 // Reused across draws: no allocation once warm.
 std::vector<uint16_t> g_indices;
-std::vector<std::pair<float, uint32_t>> g_keys;  // (sort key, particle index): sorted in place, no temporary buffer
-std::vector<ParticleVert> g_verts;
-std::vector<ResolvedSpriteFrame> g_sheet_frames;
+ScratchBuf<SortKey> g_keys;  // (sort key, particle index): sorted in place, no zero-init
+ScratchBuf<ParticleVert> g_verts;
+ScratchBuf<ParticleVert24> g_verts24;
 
 // Shared static quad index buffer (0,1,2, 0,2,3, ...), allocated once in render::geometry pool.
 struct QuadIndexCache {
@@ -213,10 +278,54 @@ float speed_fraction(float speed, Vector2 range) {
     return span > 0 ? std::clamp((speed - range.x) / span, 0.0f, 1.0f) : 0.0f;
 }
 
-const render::Sprite* live_sprite(int32_t id) {
+inline const render::Sprite* live_sprite(int32_t id) {
     if (!id) return nullptr;
-    auto* sp = dynamic_cast<const render::Sprite*>(find_object(id));
-    return sp && !sp->is_destroyed() ? sp : nullptr;
+    Object* o = find_object(id);
+    return (o && !o->is_destroyed() && o->class_id == ClassID::Sprite) ? static_cast<const render::Sprite*>(o) : nullptr;
+}
+
+void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
+    const uint64_t rep = object_retire_epoch();
+    const uint64_t tgen = render::texture_state_generation();
+    if (ts.cache_retire_epoch == rep && ts.cache_tex_gen == tgen && ts.cache_ids == ts.sprite_ids) return;
+    ts.cache_retire_epoch = rep;
+    ts.cache_tex_gen = tgen;
+    ts.cache_ids = ts.sprite_ids;
+    ts.cache_frames.resize(ts.sprite_ids.size());
+    ts.cache_first_sprite = nullptr;
+    float ax_hi = 0.0f, ay_hi = 0.0f;
+    float min_px = 0.5f, max_px = 0.5f, min_py = 0.5f, max_py = 0.5f;
+    bool any_missing = false;
+    for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
+        ResolvedSpriteFrame rf;
+        if (const render::Sprite* sp = live_sprite(ts.sprite_ids[i])) {
+            if (i == 0) ts.cache_first_sprite = sp;
+            const Vector4 uv = sp->outer_uvs();
+            rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
+            const float w = sp->rect.width, h = sp->rect.height;
+            if (w > 0.0f && h > 0.0f) {
+                if (w >= h) rf.aspect_y = h / w;
+                else rf.aspect_x = w / h;
+            }
+            rf.px = sp->pivot_norm.x;
+            rf.py = sp->pivot_norm.y;
+            ax_hi = std::max(ax_hi, rf.aspect_x);
+            ay_hi = std::max(ay_hi, rf.aspect_y);
+            min_px = std::min(min_px, rf.px);
+            max_px = std::max(max_px, rf.px);
+            min_py = std::min(min_py, rf.py);
+            max_py = std::max(max_py, rf.py);
+        } else {
+            any_missing = true;
+        }
+        ts.cache_frames[i] = rf;
+    }
+    ts.cache_max_ax = any_missing ? 1.0f : (ax_hi > 0.0f ? ax_hi : 1.0f);
+    ts.cache_max_ay = any_missing ? 1.0f : (ay_hi > 0.0f ? ay_hi : 1.0f);
+    ts.cache_min_px = min_px;
+    ts.cache_max_px = max_px;
+    ts.cache_min_py = min_py;
+    ts.cache_max_py = max_py;
 }
 
 struct CameraBasis {
@@ -268,7 +377,9 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
             std::floor(ts.start_frame.eval(0, ts.start_frame.needs_random() ? rand01(s, kSaltStartFrame) : 0.0f) *
                        float(frames)));
     }
-    return ((frame % frames) + frames) % frames;
+    if (uint32_t(frame) < uint32_t(frames)) return frame;
+    frame %= frames;
+    return frame < 0 ? frame + frames : frame;
 }
 
 void ParticleSystem::unlink_cached_renderer() {
@@ -366,7 +477,7 @@ bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3
         return count > 0;
     }
     Frame f;
-    if (!make_frame(ps, f)) return false;
+    if (!make_render_frame(ps, 0, f)) return false;
     for (int i = 0; i < n_idx; ++i) {
         const Vector3 wp = f.to_world(ps->particles[idxs[i]].position);
         if (std::isfinite(wp.x) && std::isfinite(wp.y) && std::isfinite(wp.z)) out[count++] = wp;
@@ -400,19 +511,7 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     };
     const SystemConfig& c = ps->cfg();
     Frame f;
-    if (c.main.simulation_space == 1) {  // World: bounds only need f.scale (skip position/rotation ancestor walks)
-        const GameObject* go = ps->game_object;
-        const Transform* t = go ? go->transform() : nullptr;
-        if (!t) return store(false);
-        switch (c.main.scaling_mode) {
-            case 0: f.scale = t->lossy_scale(); break;
-            case 2: f.scale = {1, 1, 1}; break;
-            default: f.scale = t->local_scale; break;
-        }
-        f.space_is_identity = true;
-    } else {
-        if (!make_frame(ps, f)) return store(false);
-    }
+    if (!make_render_frame(ps, 0, f)) return store(false);
     const SizeModule& size_mod = c.size.get();
     const SizeBySpeedModule& size_speed = c.size_by_speed.get();
     const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
@@ -425,26 +524,13 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     float max_ax = 1.0f, max_ay = 1.0f;
     const TextureSheetModule& ts = c.texture_sheet.get();
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
-        float ax_hi = 0.0f, ay_hi = 0.0f;
-        bool any_missing = false;
-        for (int32_t sid : ts.sprite_ids) {
-            if (const render::Sprite* sp = live_sprite(sid)) {
-                float ax = 1.0f, ay = 1.0f;
-                const float w = sp->rect.width, h = sp->rect.height;
-                if (w > 0.0f && h > 0.0f) {
-                    if (w >= h) ay = h / w;
-                    else ax = w / h;
-                }
-                ax_hi = std::max(ax_hi, ax);
-                ay_hi = std::max(ay_hi, ay);
-                reach_x = std::max(reach_x, 0.5f + std::fabs(r->pivot.x - (sp->pivot_norm.x - 0.5f)));
-                reach_y = std::max(reach_y, 0.5f + std::fabs(r->pivot.y - (sp->pivot_norm.y - 0.5f)));
-            } else {
-                any_missing = true;
-            }
-        }
-        max_ax = any_missing ? 1.0f : (ax_hi > 0.0f ? ax_hi : 1.0f);
-        max_ay = any_missing ? 1.0f : (ay_hi > 0.0f ? ay_hi : 1.0f);
+        ensure_sprite_sheet_cache(ts);
+        max_ax = ts.cache_max_ax;
+        max_ay = ts.cache_max_ay;
+        reach_x = std::max(reach_x, 0.5f + std::max(std::fabs(r->pivot.x - (ts.cache_min_px - 0.5f)),
+                                                    std::fabs(r->pivot.x - (ts.cache_max_px - 0.5f))));
+        reach_y = std::max(reach_y, 0.5f + std::max(std::fabs(r->pivot.y - (ts.cache_min_py - 0.5f)),
+                                                    std::fabs(r->pivot.y - (ts.cache_max_py - 0.5f))));
     }
 
     const float sx_scale = scx * max_ax;
@@ -542,28 +628,38 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
 
 namespace {
 
-// Appends one quad per particle (4 interleaved vertices) in world space to g_verts, facing `cam`.
+// Appends one quad per particle (4 interleaved vertices) in world space to `out_verts`, facing `cam`.
 // Returns the first sprite of a Sprites-mode texture sheet (its texture draws), or null.
-const render::Sprite* append_quads(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
-                                   const CameraBasis& cam, size_t max_count) {
+template <typename VertT>
+const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
+                                        const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts) {
+    constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
     const SystemConfig& c = ps->cfg();
     const size_t n = std::min<size_t>(ps->particles.size(), max_count);
     const bool sorted = (r->sort_mode != 0 && n > 1);
     if (sorted) {
-        g_keys.resize(n);
-        for (size_t i = 0; i < n; i++) {
-            const Particle& p = ps->particles[i];
-            float key;
-            switch (r->sort_mode) {
-                case 1: key = -length(f.to_world(p.position) - cam.pos); break;            // far first
-                case 2: key = p.start_lifetime - p.lifetime; break;                        // oldest last
-                case 3: key = p.lifetime - p.start_lifetime; break;                        // youngest last
-                default: key = -dot(f.to_world(p.position) - cam.pos, cam.forward); break; // depth: far first
-            }
-            g_keys[i] = {key, uint32_t(i)};
+        g_keys.set_size_uninit(n);
+        const Particle* const parts = ps->particles.data();
+        switch (r->sort_mode) {
+            case 1:  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
+                for (size_t i = 0; i < n; i++) {
+                    const Vector3 d = f.to_world(parts[i].position) - cam.pos;
+                    g_keys[i] = {-(d.x * d.x + d.y * d.y + d.z * d.z), uint32_t(i)};
+                }
+                break;
+            case 2:  // OldestInFront: oldest last
+                for (size_t i = 0; i < n; i++) g_keys[i] = {parts[i].start_lifetime - parts[i].lifetime, uint32_t(i)};
+                break;
+            case 3:  // YoungestInFront: youngest last
+                for (size_t i = 0; i < n; i++) g_keys[i] = {parts[i].lifetime - parts[i].start_lifetime, uint32_t(i)};
+                break;
+            default:  // Depth: far first
+                for (size_t i = 0; i < n; i++)
+                    g_keys[i] = {-dot(f.to_world(parts[i].position) - cam.pos, cam.forward), uint32_t(i)};
+                break;
         }
         // The index breaks ties, so std::sort is stable here without std::stable_sort's buffer.
-        std::sort(g_keys.begin(), g_keys.end());
+        std::sort(g_keys.data(), g_keys.data() + n);
     }
 
     // Texture sheet.
@@ -576,25 +672,28 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
                            : ts.animation_type == 1 ? tiles_x
                                                     : tiles_x * tiles_y;
     const render::Sprite* first_sprite = nullptr;
+    const ResolvedSpriteFrame* sheet_frames = nullptr;
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
-        g_sheet_frames.resize(ts.sprite_ids.size());
-        for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
-            ResolvedSpriteFrame rf;
-            if (const render::Sprite* sp = live_sprite(ts.sprite_ids[i])) {
-                if (i == 0) first_sprite = sp;
-                const Vector4 uv = sp->outer_uvs();
-                rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
-                const float w = sp->rect.width, h = sp->rect.height;
-                if (w > 0 && h > 0) {
-                    if (w >= h) rf.aspect_y = h / w;
-                    else rf.aspect_x = w / h;
-                }
-                rf.px = sp->pivot_norm.x;
-                rf.py = sp->pivot_norm.y;
-            }
-            g_sheet_frames[i] = rf;
-        }
+        ensure_sprite_sheet_cache(ts);
+        first_sprite = ts.cache_first_sprite;
+        sheet_frames = ts.cache_frames.data();
     }
+    const bool single_sprite_sheet = sheet && ts.mode == 1 && frames == 1 && sheet_frames != nullptr;
+    const float single_u0 = single_sprite_sheet ? sheet_frames[0].u0 : 0.0f;
+    const float single_v0 = single_sprite_sheet ? sheet_frames[0].v0 : 0.0f;
+    const float single_u1 = single_sprite_sheet ? sheet_frames[0].u1 : 1.0f;
+    const float single_v1 = single_sprite_sheet ? sheet_frames[0].v1 : 1.0f;
+    const float single_px = single_sprite_sheet ? sheet_frames[0].px : 0.5f;
+    const float single_py = single_sprite_sheet ? sheet_frames[0].py : 0.5f;
+    const float single_ax = single_sprite_sheet ? sheet_frames[0].aspect_x : 1.0f;
+    const float single_ay = single_sprite_sheet ? sheet_frames[0].aspect_y : 1.0f;
+    const float f_frames = float(frames);
+    const float ts_cycles = std::max(ts.cycles, 0.0f);
+    const bool ts_frame_rand = sheet && frames > 1 && ts.frame_over_time.needs_random();
+    const bool ts_start_zero = !sheet || (ts.start_frame.mode == kConstant && ts.start_frame.scalar == 0.0f);
+    const bool ts_start_const = sheet && !ts_start_zero && ts.start_frame.mode == kConstant;
+    const int32_t ts_start_const_off = ts_start_const ? int32_t(std::floor(ts.start_frame.scalar * f_frames)) : 0;
+    const bool ts_start_rand = sheet && !ts_start_zero && ts.start_frame.needs_random();
 
     const ColorModule& col_mod = c.color.get();
     const ColorBySpeedModule& col_speed = c.color_by_speed.get();
@@ -626,11 +725,14 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
     const float ortho_vh = cam.ortho ? 2.0f * cam.ortho_size : 0.0f;
     const float ortho_hi = r->max_particle_size * ortho_vh;
     const float ortho_lo = r->min_particle_size * ortho_vh;
+    const bool ortho_has_hi = cam.ortho && ortho_vh > 0.0f && r->max_particle_size > 0.0f;
+    const bool ortho_has_lo = cam.ortho && ortho_vh > 0.0f && r->min_particle_size > 0.0f;
 
     const bool flip_x_on = r->flip.x > 0.0f;
     const bool flip_y_on = r->flip.y > 0.0f;
     const bool sheet_flip_u = sheet && ts.flip_u > 0.0f;
     const bool sheet_flip_v = sheet && ts.flip_v > 0.0f;
+    const bool any_flip = flip_x_on || flip_y_on || sheet_flip_u || sheet_flip_v;
     const bool stretched = (r->render_mode == 1);
     const bool per_particle_facing = (!stretched && r->render_mode == 0 && r->render_alignment == 3 && !cam.ortho);
 
@@ -662,10 +764,13 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
                 break;
         }
     }
+    const bool xy_billboard = !stretched && !per_particle_facing &&
+                              base_right.x == 1.0f && base_right.y == 0.0f && base_right.z == 0.0f &&
+                              base_up.x == 0.0f && base_up.y == 1.0f && base_up.z == 0.0f;
 
-    const size_t base_verts = g_verts.size();
-    g_verts.resize(base_verts + n * 4);
-    ParticleVert* dst = g_verts.data() + base_verts;
+    const size_t base_verts = out_verts.size();
+    out_verts.set_size_uninit(base_verts + n * 4);
+    VertT* dst = out_verts.data() + base_verts;
 
     const Particle* const particles = ps->particles.data();
     for (size_t k = 0; k < n; k++) {
@@ -679,22 +784,7 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
             if (need_speed) speed = length(wvel);
         }
 
-        // Colour.
-        Color color = unpack(p.start_color);
-        if (col_mod.enabled) {
-            Color m;
-            if (col_mod_const) m = col_mod_const_val;
-            else if (col_mod_grad) m = col_mod_pg.eval(t);
-            else m = col_mod.gradient.eval(t, col_mod_rand ? rand01(s, kSaltColorLife) : 0.0f);
-            color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
-        }
-        if (col_speed.enabled) {
-            const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
-                                                    col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
-            color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
-        }
-
-        // Size.
+        // Size first so degenerate zero-size particles skip color/UV work.
         float sx = p.start_size.x, sy = c.main.size3d ? p.start_size.y : p.start_size.x;
         if (size_mod.enabled) {
             const float mx = size_mod.x.eval(t, size_mod_x_rand ? rand01(s, kSaltSizeX) : 0.0f);
@@ -715,35 +805,113 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
         if (!(sx > 0.0f) && !(sy > 0.0f)) continue;
         const Vector3 wp = f.to_world(p.position);
         if (has_minmax) {
-            const float vh = cam.ortho ? ortho_vh : (2.0f * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov);
-            if (vh > 0.0f) {
-                const float hi = cam.ortho ? ortho_hi : (r->max_particle_size * vh);
-                const float lo = cam.ortho ? ortho_lo : (r->min_particle_size * vh);
+            if (cam.ortho) {
                 const float m = std::max(sx, sy);
-                if (r->max_particle_size > 0.0f && m > hi && m > 0.0f) {
-                    const float inv = hi / m;
+                if (ortho_has_hi && m > ortho_hi && m > 0.0f) {
+                    const float inv = ortho_hi / m;
                     sx *= inv;
                     sy *= inv;
-                } else if (m < lo && m > 0.0f) {
-                    const float inv = lo / m;
+                } else if (ortho_has_lo && m < ortho_lo && m > 0.0f) {
+                    const float inv = ortho_lo / m;
                     sx *= inv;
                     sy *= inv;
+                }
+            } else {
+                const float vh = 2.0f * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov;
+                if (vh > 0.0f) {
+                    const float hi = r->max_particle_size * vh;
+                    const float lo = r->min_particle_size * vh;
+                    const float m = std::max(sx, sy);
+                    if (r->max_particle_size > 0.0f && m > hi && m > 0.0f) {
+                        const float inv = hi / m;
+                        sx *= inv;
+                        sy *= inv;
+                    } else if (m < lo && m > 0.0f) {
+                        const float inv = lo / m;
+                        sx *= inv;
+                        sy *= inv;
+                    }
                 }
             }
         }
 
+        // Colour.
+        decltype(VertT::col) out_col;
+        if constexpr (kPackedColor) {
+            out_col = p.start_color;
+        } else {
+            Color color = unpack(p.start_color);
+            if (col_mod.enabled) {
+                if (col_mod_grad && col_mod_pg.white_rgb) {
+                    color.a *= col_mod_pg.eval_alpha(t);
+                } else {
+                    Color m;
+                    if (col_mod_const) m = col_mod_const_val;
+                    else if (col_mod_grad) m = col_mod_pg.eval(t);
+                    else m = col_mod.gradient.eval(t, col_mod_rand ? rand01(s, kSaltColorLife) : 0.0f);
+                    color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
+                }
+            }
+            if (col_speed.enabled) {
+                const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
+                                                        col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
+                color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
+            }
+            out_col = color;
+        }
+
         // UVs: the frame's rectangle.
-        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-        float px = 0.5f, py = 0.5f;  // the quad's pivot (sprites)
-        if (sheet) {
-            const int32_t frame = frames > 1 ? sheet_frame(ts, p, t, speed, frames) : 0;
+        float u0, v0, u1, v1;
+        float px, py;  // the quad's pivot (sprites)
+        if (!sheet) {
+            u0 = 0.0f; v0 = 0.0f; u1 = 1.0f; v1 = 1.0f;
+            px = 0.5f; py = 0.5f;
+        } else if (single_sprite_sheet) {
+            u0 = single_u0; v0 = single_v0; u1 = single_u1; v1 = single_v1;
+            px = single_px; py = single_py;
+            sx *= single_ax;
+            sy *= single_ay;
+        } else {
+            int32_t frame = 0;
+            if (frames > 1) {
+                float fr = 0.0f;
+                switch (ts.time_mode) {
+                    case 1:
+                        fr = ts.frame_over_time.eval(speed_fraction(speed, ts.speed_range),
+                                                     ts_frame_rand ? rand01(s, kSaltFrameCurve) : 0.0f);
+                        break;
+                    case 2:
+                        fr = std::fmod((p.start_lifetime - p.lifetime) * ts.fps / f_frames, 1.0f);
+                        break;
+                    default: {
+                        float tt = t * ts_cycles;
+                        tt -= std::floor(tt);
+                        if (t >= 1.0f && ts_cycles > 0.0f) tt = 1.0f;
+                        fr = ts.frame_over_time.eval(tt, ts_frame_rand ? rand01(s, kSaltFrameCurve) : 0.0f);
+                        break;
+                    }
+                }
+                frame = int32_t(std::floor(fr * f_frames));
+                if (!ts_start_zero) {
+                    frame += ts_start_const
+                                 ? ts_start_const_off
+                                 : int32_t(std::floor(
+                                       ts.start_frame.eval(0.0f, ts_start_rand ? rand01(s, kSaltStartFrame) : 0.0f) *
+                                       f_frames));
+                }
+                if (uint32_t(frame) >= uint32_t(frames)) {
+                    frame %= frames;
+                    if (frame < 0) frame += frames;
+                }
+            }
             if (ts.mode == 1) {
-                const ResolvedSpriteFrame& rf = g_sheet_frames[size_t(frame)];
+                const ResolvedSpriteFrame& rf = sheet_frames[size_t(frame)];
                 u0 = rf.u0; v0 = rf.v0; u1 = rf.u1; v1 = rf.v1;
                 px = rf.px; py = rf.py;
                 sx *= rf.aspect_x;
                 sy *= rf.aspect_y;
             } else {
+                px = 0.5f; py = 0.5f;
                 int32_t col, row;
                 if (ts.animation_type == 1) {
                     col = frame;
@@ -758,13 +926,56 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
                 v1 = 1.0f - float(row) * inv_tiles_y;
                 v0 = 1.0f - float(row + 1) * inv_tiles_y;
             }
+        }
+        if (any_flip) {
             if (sheet_flip_u && rand01(s, kSaltFlipX) < ts.flip_u) std::swap(u0, u1);
             if (sheet_flip_v && rand01(s, kSaltFlipY) < ts.flip_v) std::swap(v0, v1);
+            if (flip_x_on && rand01(s, kSaltFlipX + 50) < r->flip.x) std::swap(u0, u1);
+            if (flip_y_on && rand01(s, kSaltFlipY + 50) < r->flip.y) std::swap(v0, v1);
         }
-        if (flip_x_on && rand01(s, kSaltFlipX + 50) < r->flip.x) std::swap(u0, u1);
-        if (flip_y_on && rand01(s, kSaltFlipY + 50) < r->flip.y) std::swap(v0, v1);
 
-        // The quad's axes.
+        // The quad's corners.
+        if (xy_billboard) {
+            const float ox = r->pivot.x - (px - 0.5f);
+            const float oy = r->pivot.y - (py - 0.5f);
+            const float hx = sx * 0.5f, hy = sy * 0.5f;
+            const float z = wp.z;
+            if (p.rotation == 0.0f) {
+                const float cx = (ox != 0.0f) ? (wp.x + sx * ox) : wp.x;
+                const float cy = (oy != 0.0f) ? (wp.y + sy * oy) : wp.y;
+                const float x0 = cx - hx, x1 = cx + hx;
+                const float y0 = cy - hy, y1 = cy + hy;
+                dst[0] = {{x0, y0, z}, out_col, {u0, v0}};
+                dst[1] = {{x0, y1, z}, out_col, {u0, v1}};
+                dst[2] = {{x1, y1, z}, out_col, {u1, v1}};
+                dst[3] = {{x1, y0, z}, out_col, {u1, v0}};
+            } else {
+                const float a = -p.rotation;
+                const float ca = std::cos(a), sa = std::sin(a);
+                float cx = wp.x, cy = wp.y;
+                if (ox != 0.0f) {
+                    const float d = sx * ox;
+                    cx += ca * d;
+                    cy += sa * d;
+                }
+                if (oy != 0.0f) {
+                    const float d = sy * oy;
+                    cx -= sa * d;
+                    cy += ca * d;
+                }
+                const float ax_x = ca * hx, ax_y = sa * hx;
+                const float ay_x = -sa * hy, ay_y = ca * hy;
+                const float l_x = cx - ax_x, l_y = cy - ax_y;
+                const float r_x = cx + ax_x, r_y = cy + ax_y;
+                dst[0] = {{l_x - ay_x, l_y - ay_y, z}, out_col, {u0, v0}};
+                dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {u0, v1}};
+                dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {u1, v1}};
+                dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {u1, v0}};
+            }
+            dst += 4;
+            continue;
+        }
+
         Vector3 ax, ay;
         Vector3 center = wp;
         if (stretched) {  // Stretched billboard: along the velocity on screen
@@ -808,89 +1019,63 @@ const render::Sprite* append_quads(const ParticleSystemRenderer* r, const Partic
         }
         const Vector3 c_m_ax = center - ax;
         const Vector3 c_p_ax = center + ax;
-        dst[0] = {c_m_ax - ay, color, {u0, v0}};
-        dst[1] = {c_m_ax + ay, color, {u0, v1}};
-        dst[2] = {c_p_ax + ay, color, {u1, v1}};
-        dst[3] = {c_p_ax - ay, color, {u1, v0}};
+        dst[0] = {c_m_ax - ay, out_col, {u0, v0}};
+        dst[1] = {c_m_ax + ay, out_col, {u0, v1}};
+        dst[2] = {c_p_ax + ay, out_col, {u1, v1}};
+        dst[3] = {c_p_ax - ay, out_col, {u1, v0}};
         dst += 4;
     }
-    g_verts.resize(size_t(dst - g_verts.data()));
+    out_verts.set_size_uninit(size_t(dst - out_verts.data()));
     return first_sprite;
 }
 
 void submit_particle_verts(render::Material* mat, render::Texture* override_tex, const render::PropertySheet* pb,
-                           size_t quads) {
+                           const void* verts_data, size_t vert_stride, bool packed_color, size_t quads) {
     if (quads == 0 || !mat) return;
     gfx::Buffer* vb = nullptr;
     uint32_t vb_off = 0;
     gfx::Buffer* ib = nullptr;
     uint32_t first_index = 0;
-    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, g_verts.data(), quads * 4 * sizeof(ParticleVert), vb,
-                                        vb_off) ||
+    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, verts_data, quads * 4 * vert_stride, vb, vb_off) ||
         !get_quad_index_buffer(quads, ib, first_index))
         return;
 
-    const bool has_pb = pb && !pb->all().empty();
-    const bool need_rc = !mat->props.find(prop_renderer_color());
-    const bool need_fl = !mat->props.find(prop_flip());
-
-    static render::PropertySheet plain_no_tex;
-    static bool plain_no_tex_ready = false;
-    static render::PropertySheet plain_with_tex;
-    static bool plain_with_tex_ready = false;
-    static render::PropertySheet overrides;
-
-    const render::PropertySheet* override_ptr = nullptr;
-    bool clear_tex_slot = false;
-    if (!has_pb && need_rc && need_fl) {
-        if (!override_tex) {
-            if (!plain_no_tex_ready) {
-                plain_no_tex_ready = true;
-                const float one[4] = {1, 1, 1, 1};
-                plain_no_tex.set_vector(prop_renderer_color(), one);
-                plain_no_tex.set_vector(prop_flip(), one);
-            }
-            override_ptr = &plain_no_tex;
-        } else {
-            if (!plain_with_tex_ready) {
-                plain_with_tex_ready = true;
-                const float one[4] = {1, 1, 1, 1};
-                plain_with_tex.set_texture(prop_main_tex(), nullptr);
-                plain_with_tex.set_vector(prop_renderer_color(), one);
-                plain_with_tex.set_vector(prop_flip(), one);
-            }
-            plain_with_tex.set_texture(prop_main_tex(), override_tex);
-            override_ptr = &plain_with_tex;
-            clear_tex_slot = true;
-        }
-    } else {
-        if (has_pb) overrides = *pb;
-        else overrides.clear();
-        if (!overrides.find(prop_main_tex()) && override_tex) overrides.set_texture(prop_main_tex(), override_tex);
-        const float one[4] = {1, 1, 1, 1};
-        if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
-        if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
-        override_ptr = &overrides;
-    }
-
-    static const gfx::VertexAttrib kParticleAttribs[3] = {
+    static const gfx::VertexAttrib kParticleAttribsF32[3] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
         {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 12},
         {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 28},
     };
+    static const gfx::VertexAttrib kParticleAttribsU8[3] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::UNorm8, 4, 0, 12},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 16},
+    };
     gfx::DrawCall call;
-    call.streams[0] = {vb, sizeof(ParticleVert), vb_off};
+    call.streams[0] = {vb, uint32_t(vert_stride), vb_off};
     call.stream_count = 1;
-    call.attribs = kParticleAttribs;
+    call.attribs = packed_color ? kParticleAttribsU8 : kParticleAttribsF32;
     call.attrib_count = 3;
     call.index_buffer = ib;
     call.index32 = false;
     call.first_index = first_index;
     call.index_count = uint32_t(quads * 6);
     call.topology = gfx::Topology::Triangles;
-    render::submit_draw_call(mat, override_ptr, nullptr, render::Matrix4::identity(), true, call);
 
-    if (clear_tex_slot) plain_with_tex.set_texture(prop_main_tex(), nullptr);
+    const bool has_pb = pb && !pb->all().empty();
+    if (!has_pb) {
+        render::submit_plain_particle_draw(mat, override_tex, call);
+        return;
+    }
+
+    const bool need_rc = !mat->props.find(prop_renderer_color());
+    const bool need_fl = !mat->props.find(prop_flip());
+    static render::PropertySheet overrides;
+    overrides = *pb;
+    if (!overrides.find(prop_main_tex()) && override_tex) overrides.set_texture(prop_main_tex(), override_tex);
+    const float one[4] = {1, 1, 1, 1};
+    if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
+    if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
+    render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
 }
 
 }  // namespace
@@ -899,7 +1084,6 @@ ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r) {
     ParticleBatchKey k;
     if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->render_mode == 4 || r->render_mode == 5)
         return k;
-    if (r->mask_interaction == 1 || r->mask_interaction == 2) return k;
     if (!r->game_object || r->game_object->is_destroyed() || r->persistent_asset) return k;
     if (!player::active_in_hierarchy(r->game_object)) return k;
     if (const render::PropertySheet* pb = r->property_block_if_any(); pb && !pb->all().empty()) return k;
@@ -907,14 +1091,17 @@ ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r) {
     if (!ps || ps->particles.empty()) return k;
     render::Material* mat = r->active_material(0);
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
+    if (!render::material_has_drawable_pass(mat, true)) return k;
     const TextureSheetModule& ts = ps->cfg().texture_sheet.get();
     render::Texture* override_tex = nullptr;
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
-        if (const render::Sprite* sp = live_sprite(ts.sprite_ids[0]); sp && sp->texture && !sp->texture->is_destroyed())
+        ensure_sprite_sheet_cache(ts);
+        if (const render::Sprite* sp = ts.cache_first_sprite; sp && sp->texture && !sp->texture->is_destroyed())
             override_tex = sp->texture;
     }
     k.mat = mat;
     k.override_tex = override_tex;
+    k.mask_interaction = r->mask_interaction;
     k.ok = true;
     return k;
 }
@@ -929,47 +1116,96 @@ void draw_renderer(const ParticleSystemRenderer* r) {
                    r->game_object->name.c_str());
         return;
     }
+    if (!render::material_has_drawable_pass(mat, true)) return;
     Frame f;
-    if (!make_frame(ps, f)) return;
+    if (!make_render_frame(ps, r->render_alignment, f)) return;
     const CameraBasis cam = camera_basis(render::current_camera());
-    g_verts.clear();
-    const render::Sprite* first_sprite = append_quads(r, ps, f, cam, kMaxBatchQuads);
-    const size_t quads = g_verts.size() / 4;
+    const bool use_u8 = system_uses_unorm8_color(ps->cfg());
+    const render::Sprite* first_sprite = nullptr;
+    size_t quads = 0;
+    if (use_u8) {
+        g_verts24.clear();
+        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts24);
+        quads = g_verts24.size() / 4;
+    } else {
+        g_verts.clear();
+        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts);
+        quads = g_verts.size() / 4;
+    }
     if (quads == 0) return;
     render::Texture* override_tex =
         (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
                                                                                          : nullptr;
-    submit_particle_verts(mat, override_tex, r->property_block_if_any(), quads);
+    if (use_u8) {
+        submit_particle_verts(mat, override_tex, r->property_block_if_any(), g_verts24.data(), sizeof(ParticleVert24),
+                              true, quads);
+    } else {
+        submit_particle_verts(mat, override_tex, r->property_block_if_any(), g_verts.data(), sizeof(ParticleVert), false,
+                              quads);
+    }
 }
 
-void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count) {
+void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count,
+                         const ParticleBatchKey* precomputed_key) {
     if (!list || count == 0) return;
     if (count == 1) {
         draw_renderer(list[0]);
         return;
     }
-    const ParticleBatchKey k0 = particle_batch_key(list[0]);
+    const ParticleBatchKey k0 = precomputed_key ? *precomputed_key : particle_batch_key(list[0]);
     if (!k0.ok) {
         for (size_t i = 0; i < count; i++) draw_renderer(list[i]);
         return;
     }
     const CameraBasis cam = camera_basis(render::current_camera());
+    bool all_u8 = true;
+    for (size_t i = 0; i < count; i++) {
+        const ParticleSystem* ps = system_of(list[i]);
+        if (ps && !ps->particles.empty() && !system_uses_unorm8_color(ps->cfg())) {
+            all_u8 = false;
+            break;
+        }
+    }
+    if (all_u8) {
+        g_verts24.clear();
+        for (size_t i = 0; i < count; i++) {
+            const ParticleSystemRenderer* r = list[i];
+            ParticleSystem* ps = system_of(r);
+            if (!ps || ps->particles.empty()) continue;
+            Frame f;
+            if (!make_render_frame(ps, r->render_alignment, f)) continue;
+            const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
+            if (g_verts24.size() / 4 + n > kMaxBatchQuads && !g_verts24.empty()) {
+                submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts24.data(), sizeof(ParticleVert24), true,
+                                      g_verts24.size() / 4);
+                g_verts24.clear();
+            }
+            append_quads_impl(r, ps, f, cam, n, g_verts24);
+        }
+        const size_t quads = g_verts24.size() / 4;
+        if (quads > 0) {
+            submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts24.data(), sizeof(ParticleVert24), true,
+                                  quads);
+        }
+        return;
+    }
     g_verts.clear();
     for (size_t i = 0; i < count; i++) {
         const ParticleSystemRenderer* r = list[i];
         ParticleSystem* ps = system_of(r);
         if (!ps || ps->particles.empty()) continue;
         Frame f;
-        if (!make_frame(ps, f)) continue;
+        if (!make_render_frame(ps, r->render_alignment, f)) continue;
         const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
         if (g_verts.size() / 4 + n > kMaxBatchQuads && !g_verts.empty()) {
-            submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts.size() / 4);
+            submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts.data(), sizeof(ParticleVert), false,
+                                  g_verts.size() / 4);
             g_verts.clear();
         }
-        append_quads(r, ps, f, cam, n);
+        append_quads_impl(r, ps, f, cam, n, g_verts);
     }
     const size_t quads = g_verts.size() / 4;
-    if (quads > 0) submit_particle_verts(k0.mat, k0.override_tex, nullptr, quads);
+    if (quads > 0) submit_particle_verts(k0.mat, k0.override_tex, nullptr, g_verts.data(), sizeof(ParticleVert), false, quads);
 }
 
 bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out) {
@@ -983,9 +1219,9 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
     const Transform* t = r->game_object ? r->game_object->transform() : nullptr;
     if (!t) return true;
     Frame f;
-    if (!make_frame(ps, f)) return true;
+    if (!make_render_frame(ps, r->render_alignment, f)) return true;
     g_verts.clear();
-    append_quads(r, ps, f, camera_basis(camera), kMaxBatchQuads);
+    append_quads_impl(r, ps, f, camera_basis(camera), kMaxBatchQuads, g_verts);
     const size_t nv = g_verts.size();
     if (nv == 0) return true;
     static std::vector<Vector3> pos;

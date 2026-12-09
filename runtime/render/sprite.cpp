@@ -3529,7 +3529,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
             pr->persistent_asset)
             continue;
         Material* mat = pr->active_material_0();
-        if (!mat) continue;
+        if (!mat || !material_has_drawable_pass(mat, true)) continue;
         if (frustum.valid) {
             bool known_visible = false;
             if (use_fast) {
@@ -4094,24 +4094,48 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                     if (i + 1 < list.size() && list[i + 1].kind == Drawable::ParticleR) {
                         const particles::ParticleBatchKey k0 = particles::particle_batch_key(pr0);
                         if (k0.ok && material_allows_geometry_batching(k0.mat, nullptr, true)) {
-                            const particles::ParticleBatchKey k1 = particles::particle_batch_key(
-                                static_cast<particles::ParticleSystemRenderer*>(list[i + 1].obj));
-                            if (k1.ok && k1.mat == k0.mat && k1.override_tex == k0.override_tex) {
-                                run_particles.clear();
-                                run_particles.push_back(pr0);
-                                size_t end = i + 1;
-                                while (end < list.size() && list[end].kind == Drawable::ParticleR) {
-                                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(list[end].obj);
-                                    if (end > i + 1) {
+                            const bool masked_run = (k0.mask_interaction == 1 || k0.mask_interaction == 2);
+                            StencilOverride m0{};
+                            const bool m0_shown = !masked_run || mask_test(pr0, m0);
+                            if (m0_shown) {
+                                auto face_same = [](const gfx::StencilFace& a, const gfx::StencilFace& b) {
+                                    return a.comp == b.comp && a.pass == b.pass && a.fail == b.fail && a.zfail == b.zfail;
+                                };
+                                auto stencil_same = [&](const gfx::StencilState& a, const gfx::StencilState& b) {
+                                    return a.enabled == b.enabled && a.ref == b.ref && a.read_mask == b.read_mask &&
+                                           a.write_mask == b.write_mask && face_same(a.front, b.front) &&
+                                           face_same(a.back, b.back);
+                                };
+                                auto mask_matches = [&](const particles::ParticleSystemRenderer* pr) {
+                                    if (!masked_run) return true;
+                                    StencilOverride mn{};
+                                    return mask_test(pr, mn) && stencil_same(m0.stencil, mn.stencil);
+                                };
+                                auto* pr1 = static_cast<particles::ParticleSystemRenderer*>(list[i + 1].obj);
+                                const particles::ParticleBatchKey k1 = particles::particle_batch_key(pr1);
+                                if (k1.ok && k1.mat == k0.mat && k1.override_tex == k0.override_tex &&
+                                    k1.mask_interaction == k0.mask_interaction && mask_matches(pr1)) {
+                                    run_particles.clear();
+                                    run_particles.push_back(pr0);
+                                    run_particles.push_back(pr1);
+                                    size_t end = i + 2;
+                                    while (end < list.size() && list[end].kind == Drawable::ParticleR) {
+                                        auto* pr = static_cast<particles::ParticleSystemRenderer*>(list[end].obj);
                                         const particles::ParticleBatchKey kn = particles::particle_batch_key(pr);
-                                        if (!kn.ok || kn.mat != k0.mat || kn.override_tex != k0.override_tex) break;
+                                        if (!kn.ok || kn.mat != k0.mat || kn.override_tex != k0.override_tex ||
+                                            kn.mask_interaction != k0.mask_interaction || !mask_matches(pr))
+                                            break;
+                                        run_particles.push_back(pr);
+                                        ++end;
                                     }
-                                    run_particles.push_back(pr);
-                                    ++end;
+                                    if (masked_run && m0.stencil.enabled) set_stencil_override(&m0);
+                                    particles::draw_renderer_batch(run_particles.data(), run_particles.size(), &k0);
+                                    if (masked_run && m0.stencil.enabled) set_stencil_override(nullptr);
+                                    run_particles.clear();
+                                    i = end - 1;
+                                    break;
                                 }
-                                particles::draw_renderer_batch(run_particles.data(), run_particles.size());
-                                run_particles.clear();
-                                i = end - 1;
+                            } else {
                                 break;
                             }
                         }
