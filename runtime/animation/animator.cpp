@@ -486,19 +486,10 @@ std::atomic<uint8_t> g_discrete_pulse_mode{0};
 DiscretePulseMode resolve_discrete_pulse_mode() {
     const uint8_t raw = g_discrete_pulse_mode.load(std::memory_order_acquire);
     if (raw != 0) return static_cast<DiscretePulseMode>(raw - 1);
-#ifdef __vita__
-    DiscretePulseMode def = DiscretePulseMode::Always;
-#else
     DiscretePulseMode def = DiscretePulseMode::EntryOnly;
-#endif
     if (const char* e = std::getenv("RADICAL_ANIM_PRESERVE_PULSES"); e && *e) {
         if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0)
             def = DiscretePulseMode::Off;
-        else if (std::strcmp(e, "entry") == 0 || std::strcmp(e, "ENTRY") == 0)
-            def = DiscretePulseMode::EntryOnly;
-        else if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
-                 std::strcmp(e, "always") == 0 || std::strcmp(e, "ALWAYS") == 0)
-            def = DiscretePulseMode::Always;
     }
     uint8_t expected = 0;
     const uint8_t want = uint8_t(def) + 1;
@@ -1739,77 +1730,6 @@ Object* slot_target(const Slot& s) {
     return o && !o->destroying ? o : nullptr;
 }
 
-// Managed classes whose enabling a game declares presentation-only (a sound emitter's OnEnable plays its event):
-// RADICAL_ANIM_PULSE_SCRIPTS, full class names separated by commas, read once. The engine can't tell what a script's
-// OnEnable does, so a script not named here keeps a skipped pulse skipped.
-bool pulse_script_allowed(Il2CppClass* klass) {
-    static const std::vector<std::string> names = [] {
-        std::vector<std::string> out;
-        if (const char* e = std::getenv("RADICAL_ANIM_PULSE_SCRIPTS")) {
-            std::string_view v(e);
-            while (!v.empty()) {
-                const size_t comma = v.find(',');
-                std::string_view n = v.substr(0, comma);
-                while (!n.empty() && n.front() == ' ') n.remove_prefix(1);
-                while (!n.empty() && n.back() == ' ') n.remove_suffix(1);
-                if (!n.empty()) out.emplace_back(n);
-                if (comma == std::string_view::npos) break;
-                v.remove_prefix(comma + 1);
-            }
-        }
-        return out;
-    }();
-    if (!klass || names.empty()) return false;
-    static std::unordered_map<Il2CppClass*, bool> cache;  // main thread only, like every Animator write
-    auto it = cache.find(klass);
-    if (it != cache.end()) return it->second;
-    const std::string full = managed::class_full_name(klass);
-    const bool ok = std::find(names.begin(), names.end(), full) != names.end();
-    cache.emplace(klass, ok);
-    return ok;
-}
-
-// A component whose enabling only presents: Transforms, renderers, particles, audio, and the scripts a game named.
-// Everything else (colliders, rigidbodies, joints, Animators, directors, cameras, canvases, unmodelled natives,
-// other scripts) may drive gameplay.
-bool presentation_only(const Component* c) {
-    const ClassID id = c->class_id;
-    if (id == ClassID::Transform || id == ClassID::RectTransform || id == ClassID::MeshFilter ||
-        id == ClassID::ParticleSystem || id == ClassID::AudioSource || class_is_renderer_base(id))
-        return true;
-    if (id != ClassID::MonoBehaviour) return false;
-    Il2CppObject* w = managed::bound_wrapper(c);
-    return w && pulse_script_allowed(il2cpp::il2cpp_object_get_class(w));
-}
-
-// Whether a pulse a long step skipped on this activation slot may be replayed (collect_missed_pulses). Replaying
-// can't be allowed to change gameplay, so only emitters are: every component in the target GameObject's subtree
-// (which the activation enables with it), or the enabled component itself, must be presentation_only, and a subtree
-// of bare Transforms (a state flag scripts read through activeSelf) is never replayed. A collider here would exist
-// for a whole later frame a long step skipped (a hitbox could hit where sampling the step's end wouldn't), and a
-// script's OnEnable may spawn one (a pooled projectile), so either keeps the pulse as sampled.
-// Called only on a frame that replays a pulse, so the subtree walk is off the per-frame path.
-bool pulse_replay_allowed(const Slot& s) {
-    Object* o = slot_target(s);
-    if (!o) return false;
-    if (s.kind != Kind::Active) return presentation_only(static_cast<const Component*>(o));
-    bool payload = false;
-    std::vector<GameObject*> stack{static_cast<GameObject*>(o)};
-    while (!stack.empty()) {
-        GameObject* g = stack.back();
-        stack.pop_back();
-        for (Component* c : g->components) {
-            if (!c || c->destroying) continue;
-            if (!presentation_only(c)) return false;
-            if (c->class_id != ClassID::Transform && c->class_id != ClassID::RectTransform) payload = true;
-        }
-        if (Transform* t = g->transform())
-            for (Transform* child : t->children)
-                if (child && child->game_object) stack.push_back(child->game_object);
-    }
-    return payload;
-}
-
 inline Object* slot_target_fast(Slot& s, uint64_t flush_epoch) {
     if (s.target == 0) return nullptr;
     if (s.target_ptr && s.target_flush_epoch == flush_epoch) {
@@ -2681,12 +2601,15 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
 }
 
-// Finds discrete m_IsActive / m_Enabled pulses completely skipped over during [prev_nt, nt] whose value differs
-// from the curve's sampled value at `nt`. Results are emitted in ascending binding_index order (deduplicated).
+// The m_IsActive / m_Enabled pulses a freshly entered state's first step skips: a pulse whose window holds the entry
+// time (prev_nt) that the step's end (nt) has already left, and whose state there differs from the sample at nt.
+// Unity samples a Play()-entered state at its entry time on the entry frame (measured), so these are pulses it
+// would play; Radical's first sample is the entry time plus dt. A pulse a later step jumps over is skipped, as in
+// Unity, which only samples the step's end. Results are in ascending binding_index order, one per binding.
 void collect_missed_pulses(const ClipData& d, float prev_nt, float nt, float cycle_offset, float length, bool loop,
                            bool fresh, DiscretePulseMode mode, const float* vals, std::vector<PendingPulse>& out) {
     out.clear();
-    if (mode == DiscretePulseMode::Off || length <= 0.0f || !d.has_pulses()) return;
+    if (mode == DiscretePulseMode::Off || !fresh || length <= 0.0f || !d.has_pulses()) return;
     float lo = prev_nt + cycle_offset, hi = nt + cycle_offset;
     if (!loop) {
         lo = std::clamp(lo, 0.0f, 1.0f);
@@ -2694,52 +2617,22 @@ void collect_missed_pulses(const ClipData& d, float prev_nt, float nt, float cyc
     }
     if (lo == hi) return;
     const bool forward = hi > lo;
-    const bool entry_only = mode == DiscretePulseMode::EntryOnly;
-    if (entry_only && !fresh) return;
     const float inv_len = 1.0f / length;
     const size_t nbind = d.bindings.size();
+    // A looping clip's windows repeat every cycle (a seam-spanning one starts before 0): the cycle holding lo.
+    const float k_lo = loop ? std::floor(lo) : 0.0f;
     for (const DiscretePulse& p : d.pulses) {
         const uint32_t bi = p.binding_index;
         if (bi >= nbind) continue;
         const bool cur_on = vals[d.bindings[bi].first_curve] > 0.5f;
-        if (p.value == cur_on) continue;  // current sample already matches the pulse's state
-        const float p0 = p.t_start * inv_len;
-        const float p1 = p.t_end * inv_len;
+        if (p.value == cur_on) continue;  // the sample at nt already shows the pulse's state
         bool missed = false;
-        if (!loop) {
-            if (forward) {
-                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi >= p1)
-                                    : ((fresh ? (lo < p1) : (lo < p0)) && hi >= p1);
-            } else {
-                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi < p0)
-                                    : ((fresh ? (lo >= p0) : (lo >= p1)) && hi < p0);
-            }
-        } else if (forward) {
-            const float k0 = std::floor(lo);
-            const float k1 = std::min(std::floor(hi) + 1.0f, k0 + 5.0f);
-            for (float k = k0; k <= k1; k += 1.0f) {
-                const float a = k + p0, b = k + p1;
-                if (entry_only ? (fresh && lo >= a && lo < b && hi >= b)
-                               : ((fresh ? (lo < b) : (lo < a)) && hi >= b)) {
-                    missed = true;
-                    break;
-                }
-            }
-        } else {
-            const float k0 = std::floor(lo) + 1.0f;
-            const float k1 = std::max(std::floor(hi), k0 - 5.0f);
-            for (float k = k0; k >= k1; k -= 1.0f) {
-                const float a = k + p0, b = k + p1;
-                if (entry_only ? (fresh && lo >= a && lo < b && hi < a)
-                               : ((fresh ? (lo >= a) : (lo >= b)) && hi < a)) {
-                    missed = true;
-                    break;
-                }
-            }
+        for (float k = k_lo; k <= k_lo + (loop ? 1.0f : 0.0f) && !missed; k += 1.0f) {
+            const float a = k + p.t_start * inv_len, b = k + p.t_end * inv_len;
+            missed = lo >= a && lo < b && (forward ? hi >= b : hi < a);
         }
-        if (missed && (out.empty() || out.back().binding_index != bi)) {
+        if (missed && (out.empty() || out.back().binding_index != bi))
             out.push_back({bi, p.value ? kPulseOn : kPulseOffRetrigger});
-        }
     }
 }
 
@@ -3157,12 +3050,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float t = clip->loop_time ? frac(nt + total_offset) * clip->length
                                                     : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
                     const bool may_cross_pulse =
-                        pulse_mode != DiscretePulseMode::Off && d.has_pulses() &&
-                        (mr->cur.fresh ||
-                         (pulse_mode == DiscretePulseMode::Always && prev_nt != nt &&
-                          (clip->loop_time ||
-                           (std::min(prev_nt, nt) + total_offset < 1.0f &&
-                            std::max(prev_nt, nt) + total_offset > 0.0f))));
+                        pulse_mode != DiscretePulseMode::Off && mr->cur.fresh && d.has_pulses();
                     const uint64_t cur_retire_ep = object_retire_epoch();
                     if (!may_cross_pulse && rt->last_single_clip == clip && rt->last_single_data == &d &&
                         rt->last_single_t == t && rt->last_single_wd == base_wd &&
@@ -3227,9 +3115,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (pp.binding_index >= nbind) continue;
                                 const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
                                                                 : map_data[pp.binding_index];
-                                if (si < 0 || !is_activation_kind(slot_data[size_t(si)].kind) ||
-                                    !pulse_replay_allowed(slot_data[size_t(si)]))
-                                    continue;
+                                if (si < 0 || !is_activation_kind(slot_data[size_t(si)].kind)) continue;
                                 SlotBlend& sb = blend_data[size_t(si)];
                                 if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
                                 sb.out_pulse = pp.pulse;
@@ -3333,9 +3219,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (pp.binding_index >= nbind) continue;
                             const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
                                                             : map_data[pp.binding_index];
-                            if (si < 0 || !is_activation_kind(rt->slots[size_t(si)].kind) ||
-                                !pulse_replay_allowed(rt->slots[size_t(si)]))
-                                continue;
+                            if (si < 0 || !is_activation_kind(rt->slots[size_t(si)].kind)) continue;
                             SlotBlend& sb = rt->slot_blends[size_t(si)];
                             if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
                             sb.out_pulse = pp.pulse;
@@ -3388,7 +3272,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
-                if (bpulse != kPulseNone && (!is_activation_kind(s.kind) || !pulse_replay_allowed(s))) bpulse = kPulseNone;
+                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
                 float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
                 auto value_of = [&](const std::vector<float>& vals, float* out) {
@@ -4053,7 +3937,7 @@ void apply_timeline(Animator* a) {
                 if (si < 0) continue;
                 Slot& s = rt.slots[size_t(si)];
                 if (s.kind == Kind::Root) continue;
-                if (bpulse != kPulseNone && (!is_activation_kind(s.kind) || !pulse_replay_allowed(s))) bpulse = kPulseNone;
+                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
                 const Binding& b = d.bindings[bi];
                 float v[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
