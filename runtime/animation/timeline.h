@@ -15,6 +15,15 @@ namespace radical::anim {
 bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, bool at_end, double& local,
                       float& weight);
 
+// The clip-local interval [prev_local, cur_local] the step from timeline time prev_t to t played, for replaying
+// activation pulses that step skipped. Only a step played linearly inside the clip's body ([start, end], where
+// local = (t - start) * time_scale + clip_in) has one; `fresh` when prev_t was before the clip contributed at all
+// (prev_local is then clip_in, its entry). False when either end is in pre- or post-extrapolation (Hold, Loop,
+// PingPong and Continue remap or freeze local time, so the two ends are not one forward interval of the source),
+// when time went backwards, or for a recorded infinite clip stepped from before its start.
+bool timeline_clip_interval(const PlayableDirector::AnimationClipState& c, double prev_t, double t, double& prev_local,
+                            double& cur_local, bool& fresh);
+
 // Unity's Quaternion.Euler (degrees; Z, then X, then Y).
 Quaternion euler_degrees(const Vector3& e);
 

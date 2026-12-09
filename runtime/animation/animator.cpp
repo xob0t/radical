@@ -486,19 +486,10 @@ std::atomic<uint8_t> g_discrete_pulse_mode{0};
 DiscretePulseMode resolve_discrete_pulse_mode() {
     const uint8_t raw = g_discrete_pulse_mode.load(std::memory_order_acquire);
     if (raw != 0) return static_cast<DiscretePulseMode>(raw - 1);
-#ifdef __vita__
-    DiscretePulseMode def = DiscretePulseMode::Always;
-#else
     DiscretePulseMode def = DiscretePulseMode::EntryOnly;
-#endif
     if (const char* e = std::getenv("RADICAL_ANIM_PRESERVE_PULSES"); e && *e) {
         if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0)
             def = DiscretePulseMode::Off;
-        else if (std::strcmp(e, "entry") == 0 || std::strcmp(e, "ENTRY") == 0)
-            def = DiscretePulseMode::EntryOnly;
-        else if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
-                 std::strcmp(e, "always") == 0 || std::strcmp(e, "ALWAYS") == 0)
-            def = DiscretePulseMode::Always;
     }
     uint8_t expected = 0;
     const uint8_t want = uint8_t(def) + 1;
@@ -2381,6 +2372,27 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
     }
 }
 
+// A replayed ON pulse is written OFF at the Animator's next evaluation (pending_pulse_off). When the Animator stops,
+// rebinds or swaps its runtime first, nothing would write that OFF if the state it resumes doesn't animate the
+// binding, and the target would stay on for good: write it here, before the bookkeeping goes. `rt` is a->runtime,
+// which the caller holds. False when a script the writes ran destroyed the Animator or replaced its runtime.
+bool finish_pulse_offs(Animator* a, AnimatorRuntime* rt) {
+    if (!rt || rt->pending_pulse_off.empty()) return true;
+    std::vector<int32_t> pending;
+    pending.swap(rt->pending_pulse_off);
+    const int32_t id = a->instance_id;
+    const float off[4] = {0, 0, 0, 0};
+    for (int32_t si : pending) {
+        if (si < 0 || size_t(si) >= rt->slots.size()) continue;
+        const Slot& s = rt->slots[size_t(si)];
+        if (!is_activation_kind(s.kind)) continue;
+        Object* o = slot_target(s);
+        if (!o) continue;
+        if (write_slot(s, o, off, 0) && (find_object(id) != a || a->runtime.get() != rt)) return false;
+    }
+    return true;
+}
+
 void init_runtime(Animator* a) {
     std::shared_ptr<const ControllerData> data = data_of(a->controller);
     if (!data) {
@@ -2589,12 +2601,15 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
 }
 
-// Finds discrete m_IsActive / m_Enabled pulses completely skipped over during [prev_nt, nt] whose value differs
-// from the curve's sampled value at `nt`. Results are emitted in ascending binding_index order (deduplicated).
+// The m_IsActive / m_Enabled pulses a freshly entered state's first step skips: a pulse whose window holds the entry
+// time (prev_nt) that the step's end (nt) has already left, and whose state there differs from the sample at nt.
+// Unity samples a Play()-entered state at its entry time on the entry frame (measured), so these are pulses it
+// would play; Radical's first sample is the entry time plus dt. A pulse a later step jumps over is skipped, as in
+// Unity, which only samples the step's end. Results are in ascending binding_index order, one per binding.
 void collect_missed_pulses(const ClipData& d, float prev_nt, float nt, float cycle_offset, float length, bool loop,
                            bool fresh, DiscretePulseMode mode, const float* vals, std::vector<PendingPulse>& out) {
     out.clear();
-    if (mode == DiscretePulseMode::Off || length <= 0.0f || !d.has_pulses()) return;
+    if (mode == DiscretePulseMode::Off || !fresh || length <= 0.0f || !d.has_pulses()) return;
     float lo = prev_nt + cycle_offset, hi = nt + cycle_offset;
     if (!loop) {
         lo = std::clamp(lo, 0.0f, 1.0f);
@@ -2602,52 +2617,22 @@ void collect_missed_pulses(const ClipData& d, float prev_nt, float nt, float cyc
     }
     if (lo == hi) return;
     const bool forward = hi > lo;
-    const bool entry_only = mode == DiscretePulseMode::EntryOnly;
-    if (entry_only && !fresh) return;
     const float inv_len = 1.0f / length;
     const size_t nbind = d.bindings.size();
+    // A looping clip's windows repeat every cycle (a seam-spanning one starts before 0): the cycle holding lo.
+    const float k_lo = loop ? std::floor(lo) : 0.0f;
     for (const DiscretePulse& p : d.pulses) {
         const uint32_t bi = p.binding_index;
         if (bi >= nbind) continue;
         const bool cur_on = vals[d.bindings[bi].first_curve] > 0.5f;
-        if (p.value == cur_on) continue;  // current sample already matches the pulse's state
-        const float p0 = p.t_start * inv_len;
-        const float p1 = p.t_end * inv_len;
+        if (p.value == cur_on) continue;  // the sample at nt already shows the pulse's state
         bool missed = false;
-        if (!loop) {
-            if (forward) {
-                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi >= p1)
-                                    : ((fresh ? (lo < p1) : (lo < p0)) && hi >= p1);
-            } else {
-                missed = entry_only ? (fresh && lo >= p0 && lo < p1 && hi < p0)
-                                    : ((fresh ? (lo >= p0) : (lo >= p1)) && hi < p0);
-            }
-        } else if (forward) {
-            const float k0 = std::floor(lo);
-            const float k1 = std::min(std::floor(hi) + 1.0f, k0 + 5.0f);
-            for (float k = k0; k <= k1; k += 1.0f) {
-                const float a = k + p0, b = k + p1;
-                if (entry_only ? (fresh && lo >= a && lo < b && hi >= b)
-                               : ((fresh ? (lo < b) : (lo < a)) && hi >= b)) {
-                    missed = true;
-                    break;
-                }
-            }
-        } else {
-            const float k0 = std::floor(lo) + 1.0f;
-            const float k1 = std::max(std::floor(hi), k0 - 5.0f);
-            for (float k = k0; k >= k1; k -= 1.0f) {
-                const float a = k + p0, b = k + p1;
-                if (entry_only ? (fresh && lo >= a && lo < b && hi < a)
-                               : ((fresh ? (lo >= a) : (lo >= b)) && hi < a)) {
-                    missed = true;
-                    break;
-                }
-            }
+        for (float k = k_lo; k <= k_lo + (loop ? 1.0f : 0.0f) && !missed; k += 1.0f) {
+            const float a = k + p.t_start * inv_len, b = k + p.t_end * inv_len;
+            missed = lo >= a && lo < b && (forward ? hi >= b : hi < a);
         }
-        if (missed && (out.empty() || out.back().binding_index != bi)) {
+        if (missed && (out.empty() || out.back().binding_index != bi))
             out.push_back({bi, p.value ? kPulseOn : kPulseOffRetrigger});
-        }
     }
 }
 
@@ -2911,6 +2896,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     if (!rt->bound) {
+        if (!finish_pulse_offs(a, rt)) return true;  // bind() drops the queue with the old slots
         bind(a, *rt);
         flush_epoch = graveyard_flush_epoch();
     }
@@ -3064,12 +3050,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float t = clip->loop_time ? frac(nt + total_offset) * clip->length
                                                     : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
                     const bool may_cross_pulse =
-                        pulse_mode != DiscretePulseMode::Off && d.has_pulses() &&
-                        (mr->cur.fresh ||
-                         (pulse_mode == DiscretePulseMode::Always && prev_nt != nt &&
-                          (clip->loop_time ||
-                           (std::min(prev_nt, nt) + total_offset < 1.0f &&
-                            std::max(prev_nt, nt) + total_offset > 0.0f))));
+                        pulse_mode != DiscretePulseMode::Off && mr->cur.fresh && d.has_pulses();
                     const uint64_t cur_retire_ep = object_retire_epoch();
                     if (!may_cross_pulse && rt->last_single_clip == clip && rt->last_single_data == &d &&
                         rt->last_single_t == t && rt->last_single_wd == base_wd &&
@@ -3787,6 +3768,10 @@ void note_inactive(Animator* a) {
     AnimatorRuntime* raw = a->runtime.get();
     if (!raw || !raw->was_active) return;
     raw->was_active = false;
+    if (!raw->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, raw)) return;
+    }
     if (a->write_defaults_on_disable) {
         std::shared_ptr<AnimatorRuntime> hold = a->runtime;
         AnimatorRuntime* rt = hold.get();
@@ -4535,6 +4520,10 @@ bool is_in_transition(Animator* a, int32_t layer) {
 
 void reset(Animator* a) {
     if (!a) return;
+    if (a->runtime && !a->runtime->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, hold.get())) return;
+    }
     drop_runtime(a->runtime);
     runtime(a);
 }
@@ -4602,6 +4591,10 @@ void rebind(Animator* a) {
     if (!a) return;
     a->bind_cache.reset();
     const int32_t id = a->instance_id;
+    if (a->runtime && !a->runtime->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, hold.get())) return;
+    }
     write_defaults(a);
     if (find_object(id) == a) reset(a);
 }
@@ -4627,6 +4620,7 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
     }
     a->bind_cache.reset();
     const int32_t id = a->instance_id;
+    if (!finish_pulse_offs(a, rt)) return;
     write_defaults(a);
     if (find_object(id) != a) return;
     hold.reset();

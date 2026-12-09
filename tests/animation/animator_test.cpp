@@ -3473,6 +3473,8 @@ int main() {
 
             auto* mroot = make_go("mid-root", nullptr);
             auto* on_go = make_go("OnPulse", mroot->transform());
+            auto* on_go_emitter = new render::SpriteRenderer();
+            on_go->add_component(on_go_emitter);
             player::set_active(on_go, false);
             auto* beh_go = make_go("Beh", mroot->transform());
             auto* beh = new Camera();
@@ -3492,7 +3494,7 @@ int main() {
             mroot->add_component(manim);
             manim->ensure_initialized();
 
-            // EntryOnly: mid-clip pulses a long step jumps over are skipped, as Unity samples only the step end.
+            // EntryOnly: mid-clip pulses a long step jumps over are skipped (only the step end is sampled).
             anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
             anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
             step(1, 0.18f);
@@ -3500,30 +3502,29 @@ int main() {
             pulse_log.clear();
             step(1, 0.05f);  // 0.18 -> 0.23 jumps over [0.20, 0.2167)
             expect(!on_go->active_self() && !beh->enabled && !ren->enabled,
-                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (a long step skips them, as in Unity)");
+                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (only the step end is sampled)");
             step(1, 0.15f);  // 0.23 -> 0.38
             pulse_log.clear();
             step(1, 0.05f);  // 0.38 -> 0.43 jumps over OFF-pulse [0.40, 0.4167)
             expect(off_go->active_self() && pulse_log.empty(),
-                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (a long step skips them, as in Unity)");
+                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (only the step end is sampled)");
 
-            // Always: mid-clip ON-pulses activate for 1 frame then deactivate; mid-clip OFF-pulse toggles OFF->ON.
-            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
-            anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
-            step(1, 0.18f);
-            step(1, 0.05f);  // 0.18 -> 0.23
+            // Entering the state inside a pulse (Play at normalized 0.20, then a 50 ms step) replays it, on any
+            // target: m_IsActive, a Behaviour's and a Renderer's m_Enabled.
+            anim::play(manim, int32_t(h("Mid")), 0, 0.20f, false);
+            step(1, 0.05f);  // entry 0.20 -> 0.25 left [0.20, 0.2167)
             const bool on_frame = on_go->active_self() && beh->enabled && ren->enabled;
-            step(1, 0.05f);  // 0.23 -> 0.28
+            step(1, 0.05f);  // 0.25 -> 0.30
             const bool off_next = !on_go->active_self() && !beh->enabled && !ren->enabled;
             expect(on_frame && off_next,
-                   "pulse 28b: Always recovers mid-clip m_IsActive/Behaviour/Renderer ON-pulses for 1 frame");
+                   "pulse 28b: entering inside a mid-clip ON pulse replays it on m_IsActive/Behaviour/Renderer for 1 frame");
 
-            step(1, 0.10f);  // 0.28 -> 0.38
             pulse_log.clear();
-            step(1, 0.05f);  // 0.38 -> 0.43 jumps over [0.40, 0.4167)
+            anim::play(manim, int32_t(h("Mid")), 0, 0.40f, false);
+            step(1, 0.05f);  // entry 0.40 -> 0.45 left the OFF pulse [0.40, 0.4167)
             expect(off_go->active_self() && pulse_log.size() == 2 && pulse_log[0] == "GO:OFF" &&
                        pulse_log[1] == "GO:ON",
-                   "pulse 28c: Always retriggers mid-clip 1->0->1 OFF-pulse via OnDisable then OnEnable");
+                   "pulse 28c: entering inside an OFF pulse retriggers OnDisable then OnEnable");
 
             g_pulse_watch_go = nullptr;
             retire_object(manim);
@@ -3533,6 +3534,7 @@ int main() {
             retire_object(ren_go);
             retire_object(beh);
             retire_object(beh_go);
+            retire_object(on_go_emitter);
             retire_object(on_go);
             retire_object(mroot);
             retire_object(mctrl);
@@ -3600,6 +3602,126 @@ int main() {
             flush_graveyard();
         }
 
+        // 28i: Timeline step intervals (anim::timeline_clip_interval): only a step played linearly inside the clip's
+        // body has one; extrapolated ends remap local time and must not look like a step over the source.
+        {
+            PlayableDirector::AnimationClipState c;
+            c.start = 1.0;
+            c.end = 1.3;  // trimmed: source 0.0 .. 0.3
+            c.post_mode = 1;  // Hold
+            c.post_time = 5.0;
+            double p = 0, q = 0;
+            bool fresh = true;
+            expect(anim::timeline_clip_interval(c, 1.1, 1.2, p, q, fresh) && near(float(p), 0.1f) &&
+                       near(float(q), 0.2f) && !fresh,
+                   "pulse 28i: a step inside the clip's body is its linear source interval");
+            expect(!anim::timeline_clip_interval(c, 1.48, 1.5, p, q, fresh),
+                   "pulse 28i: a step in post-extrapolation Hold has no interval (no endless replay of a later pulse)");
+            expect(!anim::timeline_clip_interval(c, 1.25, 1.5, p, q, fresh),
+                   "pulse 28i: a step leaving the body into Hold has no interval");
+            expect(anim::timeline_clip_interval(c, 0.9, 1.05, p, q, fresh) && near(float(p), 0.0f) &&
+                       near(float(q), 0.05f) && fresh,
+                   "pulse 28i: entering from before the clip (no pre-extrapolation) is a fresh entry at clip_in");
+            c.pre_mode = 1;  // Hold
+            c.pre_time = 1.0;
+            expect(!anim::timeline_clip_interval(c, 0.9, 1.05, p, q, fresh),
+                   "pulse 28i: entering from pre-extrapolation Hold has no interval (it was already sampled)");
+            expect(!anim::timeline_clip_interval(c, 1.2, 1.1, p, q, fresh),
+                   "pulse 28i: time going backwards has no interval");
+            c.post_mode = 2;  // Loop
+            expect(!anim::timeline_clip_interval(c, 1.5, 1.55, p, q, fresh),
+                   "pulse 28i: a step in post-extrapolation Loop has no interval");
+        }
+
+        // 28j: an Animator stopped (kept state or not) between a replayed ON pulse and its pending OFF still turns
+        // the target off, so it can't stay on when the state it resumes doesn't write that binding.
+        {
+            auto d_atk = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_atk, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_atk->bindings = {make_active_binding("Sound", 0)};
+            auto* c_atk = make_clip("Atk", 0.4f, false, d_atk);
+            anim::StateMachine sm;
+            sm.states = {state("Atk", 0)};
+            auto* jctrl = make_ctrl({c_atk}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(jctrl);
+
+            auto* jroot = make_go("stop-root", nullptr);
+            auto* snd = make_go("Sound", jroot->transform());
+            auto* snd_obs = new render::SpriteRenderer();
+            snd->add_component(snd_obs);
+            player::set_active(snd, false);
+            auto* janim = new Animator();
+            janim->controller = jctrl;
+            janim->write_defaults_on_disable = false;
+            jroot->add_component(janim);
+            janim->ensure_initialized();
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+
+            for (int keep = 1; keep >= 0; keep--) {
+                janim->keep_state_on_disable = keep != 0;
+                anim::play(janim, int32_t(h("Atk")), 0, 0.0f, false);
+                step(1, 0.02f);
+                const bool replayed = snd->active_self();
+                player::set_behaviour_enabled(janim, false);
+                step(1, 0.02f);  // note_inactive
+                expect(replayed && !snd->active_self(),
+                       keep ? "pulse 28j: disabling (keepAnimatorStateOnDisable) finishes the pending OFF"
+                            : "pulse 28j: disabling (state dropped) finishes the pending OFF");
+                player::set_behaviour_enabled(janim, true);
+                step(1, 0.02f);
+            }
+            anim::play(janim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool replayed = snd->active_self();
+            anim::reset(janim);
+            expect(replayed && !snd->active_self(), "pulse 28j: reset() finishes the pending OFF");
+
+            retire_object(janim);
+            retire_object(snd_obs);
+            retire_object(snd);
+            retire_object(jroot);
+            retire_object(jctrl);
+            retire_object(c_atk);
+            flush_graveyard();
+        }
+
+        // 28k: the entry replay is Unity's t = 0 sample, so it applies to any target, a hitbox included.
+        {
+            auto d_k = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_k, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_k->bindings = {make_active_binding("Hit", 0)};
+            auto* c_k = make_clip("K", 0.5f, false, d_k);
+            anim::StateMachine sm;
+            sm.states = {state("K", 0)};
+            auto* kctrl = make_ctrl({c_k}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(kctrl);
+
+            auto* kroot = make_go("k-root", nullptr);
+            auto* hit = make_go("Hit", kroot->transform());
+            auto* hit_box = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            hit->add_component(hit_box);
+            player::set_active(hit, false);
+            auto* kanim = new Animator();
+            kanim->controller = kctrl;
+            kroot->add_component(kanim);
+            kanim->ensure_initialized();
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            anim::play(kanim, int32_t(h("K")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool on = hit->active_self();
+            step(1, 0.02f);
+            expect(on && !hit->active_self(), "pulse 28k: an entry pulse on a collider target is replayed for 1 frame");
+
+            retire_object(kanim);
+            retire_object(hit_box);
+            retire_object(hit);
+            retire_object(kroot);
+            retire_object(kctrl);
+            retire_object(c_k);
+            flush_graveyard();
+        }
+
         // 28d: Blend tree (dominant clip with t=0 pulse) + 28f: transition to write_defaults=false cleans up pulse.
         {
             auto d_bt0 = std::make_shared<anim::ClipData>();
@@ -3642,6 +3764,8 @@ int main() {
 
             auto* broot = make_go("bt-root", nullptr);
             auto* swing = make_go("Swing", broot->transform());
+            auto* swing_emitter = new render::SpriteRenderer();
+            swing->add_component(swing_emitter);
             player::set_active(swing, false);
             auto* banim = new Animator();
             banim->controller = bctrl;
@@ -3662,6 +3786,7 @@ int main() {
                    "pulse 28d/f: blend-tree t=0 pulse activates and pending_pulse_off deactivates under write_defaults=false");
 
             retire_object(banim);
+            retire_object(swing_emitter);
             retire_object(swing);
             retire_object(broot);
             retire_object(bctrl);
@@ -3686,29 +3811,37 @@ int main() {
 
             auto* lroot = make_go("loop-root", nullptr);
             auto* seam = make_go("Seam", lroot->transform());
+            auto* seam_emitter = new render::SpriteRenderer();
+            seam->add_component(seam_emitter);
             player::set_active(seam, false);
             auto* lanim = new Animator();
             lanim->controller = lctrl;
             lroot->add_component(lanim);
             lanim->ensure_initialized();
 
-            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
-            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.95f, false);
-            step(1, 0.0f);  // t=0.95 -> ON
-            const bool at_95 = seam->active_self();
-            step(1, 0.17f);  // 0.95 -> 1.12 (wrapped 0.12 -> OFF; must NOT falsely treat [0,0.1) as missed)
-            const bool at_112 = !seam->active_self();
-            // Now step to 0.85 (OFF), then huge step 0.27 -> 1.12 jumping completely over [0.9, 1.1).
-            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.85f, false);
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            // Not an entry: a step jumping the whole [0.9, 1.1) run stays skipped, and a normal wrap stays quiet.
+            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.5f, false);
             step(1, 0.0f);
-            step(1, 0.27f);  // 0.85 -> 1.12 jumps over entire [0.9, 1.1)
-            const bool jumped_on = seam->active_self();
-            step(1, 0.05f);  // 1.12 -> 1.17 -> OFF
-            const bool jumped_off = !seam->active_self();
-            expect(at_95 && at_112 && jumped_on && jumped_off,
-                   "pulse 28e: looping seam-spanning run avoids false trigger on normal wrap and recovers when jumped");
+            step(1, 0.35f);  // 0.5 -> 0.85
+            step(1, 0.27f);  // 0.85 -> 1.12 jumps over [0.9, 1.1)
+            const bool jumped_skipped = !seam->active_self();
+            // An entry inside the seam-spanning run (0.95), whose first step leaves it (1.12), replays it.
+            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.95f, false);
+            step(1, 0.17f);
+            const bool entry_on = seam->active_self();
+            step(1, 0.05f);  // 1.12 -> 1.17
+            const bool entry_off = !seam->active_self();
+            // An entry at 0.05, in the run's part after the seam, also counts (the window's previous-cycle start).
+            anim::play(lanim, int32_t(h("SeamLoop")), 0, 0.05f, false);
+            step(1, 0.1f);  // 0.05 -> 0.15
+            const bool seam_on = seam->active_self();
+            step(1, 0.05f);
+            expect(jumped_skipped && entry_on && entry_off && seam_on && !seam->active_self(),
+                   "pulse 28e: a looping clip's seam-spanning run replays only on an entry inside it");
 
             retire_object(lanim);
+            retire_object(seam_emitter);
             retire_object(seam);
             retire_object(lroot);
             retire_object(lctrl);
@@ -3716,38 +3849,42 @@ int main() {
             flush_graveyard();
         }
 
-        // 28g: Timeline AnimationTrack missed mid-clip ON-pulse.
+        // 28g: Timeline AnimationTrack: a clip entered with an entry ON pulse replays it; a mid-clip pulse a step
+        // jumps over stays skipped.
         {
             auto d_tl = std::make_shared<anim::ClipData>();
-            add_streamed_curve(*d_tl, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            add_streamed_curve(*d_tl, {{0.0f, 1.0f}, {0.0167f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
             d_tl->bindings = {make_active_binding("Cue", 0)};
             auto* c_tl = make_clip("TlCue", 1.0f, false, d_tl);
 
             auto* troot = make_go("tl-pulse-root", nullptr);
             auto* cue = make_go("Cue", troot->transform());
+            auto* cue_emitter = new render::SpriteRenderer();
+            cue->add_component(cue_emitter);
             player::set_active(cue, false);
             auto* tanim = new Animator();
             troot->add_component(tanim);
             tanim->ensure_initialized();
 
-            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
-            anim::TimelineSample s0{c_tl->instance_id, 0.18f, 1.0f, 0.0f, 0.18f, false, true, true};
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+            anim::TimelineSample s0{c_tl->instance_id, 0.02f, 1.0f, 0.0f, 0.02f, false, true, true};
             anim::set_timeline_pose(tanim, 9991, {{s0}});
             anim::apply_timeline_now(tanim);
-            const bool tl_before = !cue->active_self();
-            anim::TimelineSample s1{c_tl->instance_id, 0.23f, 1.0f, 0.18f, 0.23f, false, true, false};
+            const bool tl_entry = cue->active_self();
+            anim::TimelineSample s1{c_tl->instance_id, 0.18f, 1.0f, 0.02f, 0.18f, false, true, false};
             anim::set_timeline_pose(tanim, 9991, {{s1}});
             anim::apply_timeline_now(tanim);
-            const bool tl_hit = cue->active_self();
-            anim::TimelineSample s2{c_tl->instance_id, 0.28f, 1.0f, 0.23f, 0.28f, false, true, false};
+            const bool tl_off = !cue->active_self();
+            anim::TimelineSample s2{c_tl->instance_id, 0.23f, 1.0f, 0.18f, 0.23f, false, true, false};
             anim::set_timeline_pose(tanim, 9991, {{s2}});
             anim::apply_timeline_now(tanim);
-            const bool tl_after = !cue->active_self();
-            expect(tl_before && tl_hit && tl_after,
-                   "pulse 28g: Timeline AnimationTrack recovers missed mid-clip pulse for 1 frame");
+            const bool tl_skipped = !cue->active_self();
+            expect(tl_entry && tl_off && tl_skipped,
+                   "pulse 28g: Timeline AnimationTrack replays an entry pulse, skips a jumped mid-clip one");
 
             anim::release_timeline(tanim, 9991);
             retire_object(tanim);
+            retire_object(cue_emitter);
             retire_object(cue);
             retire_object(troot);
             retire_object(c_tl);

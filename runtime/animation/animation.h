@@ -50,13 +50,16 @@ void update_mode_changed(Animator* a);
 size_t active_animator_index_size();
 size_t active_fixed_animator_count();
 
-// How the Animator handles discrete m_IsActive / m_Enabled pulses shorter than one frame step:
+// Short m_IsActive / m_Enabled pulses on a freshly entered state (clips switch an emitter on for one 60 Hz frame
+// at t = 0 so its OnEnable fires). Unity samples a Play()-entered state at its entry time on the entry frame
+// (measured on Rubinite at 50 / 30 / 20 / 16.7 ms steps); Radical's first sample is the entry time plus dt, which a
+// one-frame pulse may already have left.
 //   Off       - sample only at the end of the step;
-//   EntryOnly - (PC default) replay pulses that start at a freshly entered state's entry time, where its entry-time AnimationEvents
-//               fire too (the Animator otherwise first samples the entry time plus dt);
-//   Always    - also preserve mid-clip pulses crossed entirely within a frame step (default on PS Vita).
-// Overridable via RADICAL_ANIM_PRESERVE_PULSES=0|off|entry|1|on|always when not set explicitly.
-enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1, Always = 2 };
+//   EntryOnly - (default) replay a pulse that holds the entry time and that the first step has left: ON for that
+//               frame and OFF at the next evaluation, or OFF then ON (OnDisable, OnEnable) for an OFF pulse.
+// A pulse a later step jumps over stays skipped, as in Unity, which samples only the step's end.
+// RADICAL_ANIM_PRESERVE_PULSES=off|0 overrides when not set explicitly.
+enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1 };
 void set_discrete_pulse_mode(DiscretePulseMode mode);
 DiscretePulseMode discrete_pulse_mode();
 

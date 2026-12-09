@@ -1618,7 +1618,6 @@ void evaluate_animation_tracks(PlayableDirector* pd, double prev_time, double t,
                 auto* clip = dynamic_cast<AnimationClip*>(find_object(c.clip_id));
                 if (!clip || clip->length <= 0.0f) continue;
                 const double len = clip->length;
-                const double raw_local = local;
                 // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
                 const bool loops = c.loop == 1 || (c.loop == 0 && clip->loop_time);
                 if (loops) {
@@ -1628,16 +1627,16 @@ void evaluate_animation_tracks(PlayableDirector* pd, double prev_time, double t,
                     local = std::clamp(local, 0.0, len);
                 }
                 anim::TimelineSample smp{c.clip_id, float(local), w};
-                if (prev_time >= 0.0 && prev_time <= t) {
-                    const bool just_entered = prev_time < c.start && t >= c.start;
-                    const double prev_raw =
-                        just_entered ? c.clip_in
-                                     : std::max(0.0, prev_time - c.start) * c.time_scale + c.clip_in;
-                    smp.prev_nt = float(prev_raw / len);
-                    smp.cur_nt = float(raw_local / len);
+                // The step's interval for replaying skipped activation pulses: only one played linearly inside the
+                // clip's body; extrapolated ends (Hold, Loop, PingPong) remap local time and get none.
+                double prev_local = 0.0, cur_local = 0.0;
+                bool fresh = false;
+                if (anim::timeline_clip_interval(c, prev_time, t, prev_local, cur_local, fresh)) {
+                    smp.prev_nt = float(prev_local / len);
+                    smp.cur_nt = float(cur_local / len);
                     smp.loops = loops;
                     smp.has_interval = true;
-                    smp.fresh = just_entered;
+                    smp.fresh = fresh;
                 }
                 smp.root_offset = c.root_offset;
                 smp.remove_start = c.remove_start;
