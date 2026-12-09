@@ -3473,6 +3473,8 @@ int main() {
 
             auto* mroot = make_go("mid-root", nullptr);
             auto* on_go = make_go("OnPulse", mroot->transform());
+            auto* on_go_emitter = new render::SpriteRenderer();  // an emitter: bare Transforms are never replayed
+            on_go->add_component(on_go_emitter);
             player::set_active(on_go, false);
             auto* beh_go = make_go("Beh", mroot->transform());
             auto* beh = new Camera();
@@ -3492,7 +3494,7 @@ int main() {
             mroot->add_component(manim);
             manim->ensure_initialized();
 
-            // EntryOnly: mid-clip pulses a long step jumps over are skipped, as Unity samples only the step end.
+            // EntryOnly: mid-clip pulses a long step jumps over are skipped (only the step end is sampled).
             anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
             anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
             step(1, 0.18f);
@@ -3500,12 +3502,12 @@ int main() {
             pulse_log.clear();
             step(1, 0.05f);  // 0.18 -> 0.23 jumps over [0.20, 0.2167)
             expect(!on_go->active_self() && !beh->enabled && !ren->enabled,
-                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (a long step skips them, as in Unity)");
+                   "pulse 28b: EntryOnly skips mid-clip ON-pulses (only the step end is sampled)");
             step(1, 0.15f);  // 0.23 -> 0.38
             pulse_log.clear();
             step(1, 0.05f);  // 0.38 -> 0.43 jumps over OFF-pulse [0.40, 0.4167)
             expect(off_go->active_self() && pulse_log.empty(),
-                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (a long step skips them, as in Unity)");
+                   "pulse 28c: EntryOnly skips mid-clip OFF-pulse (only the step end is sampled)");
 
             // Always: mid-clip ON-pulses activate for 1 frame then deactivate; mid-clip OFF-pulse toggles OFF->ON.
             anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
@@ -3533,6 +3535,7 @@ int main() {
             retire_object(ren_go);
             retire_object(beh);
             retire_object(beh_go);
+            retire_object(on_go_emitter);
             retire_object(on_go);
             retire_object(mroot);
             retire_object(mctrl);
@@ -3600,6 +3603,146 @@ int main() {
             flush_graveyard();
         }
 
+        // 28i: Timeline step intervals (anim::timeline_clip_interval): only a step played linearly inside the clip's
+        // body has one; extrapolated ends remap local time and must not look like a step over the source.
+        {
+            PlayableDirector::AnimationClipState c;
+            c.start = 1.0;
+            c.end = 1.3;  // trimmed: source 0.0 .. 0.3
+            c.post_mode = 1;  // Hold
+            c.post_time = 5.0;
+            double p = 0, q = 0;
+            bool fresh = true;
+            expect(anim::timeline_clip_interval(c, 1.1, 1.2, p, q, fresh) && near(float(p), 0.1f) &&
+                       near(float(q), 0.2f) && !fresh,
+                   "pulse 28i: a step inside the clip's body is its linear source interval");
+            expect(!anim::timeline_clip_interval(c, 1.48, 1.5, p, q, fresh),
+                   "pulse 28i: a step in post-extrapolation Hold has no interval (no endless replay of a later pulse)");
+            expect(!anim::timeline_clip_interval(c, 1.25, 1.5, p, q, fresh),
+                   "pulse 28i: a step leaving the body into Hold has no interval");
+            expect(anim::timeline_clip_interval(c, 0.9, 1.05, p, q, fresh) && near(float(p), 0.0f) &&
+                       near(float(q), 0.05f) && fresh,
+                   "pulse 28i: entering from before the clip (no pre-extrapolation) is a fresh entry at clip_in");
+            c.pre_mode = 1;  // Hold
+            c.pre_time = 1.0;
+            expect(!anim::timeline_clip_interval(c, 0.9, 1.05, p, q, fresh),
+                   "pulse 28i: entering from pre-extrapolation Hold has no interval (it was already sampled)");
+            expect(!anim::timeline_clip_interval(c, 1.2, 1.1, p, q, fresh),
+                   "pulse 28i: time going backwards has no interval");
+            c.post_mode = 2;  // Loop
+            expect(!anim::timeline_clip_interval(c, 1.5, 1.55, p, q, fresh),
+                   "pulse 28i: a step in post-extrapolation Loop has no interval");
+        }
+
+        // 28j: an Animator stopped (kept state or not) between a replayed ON pulse and its pending OFF still turns
+        // the target off, so it can't stay on when the state it resumes doesn't write that binding.
+        {
+            auto d_atk = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_atk, {{0.0f, 1.0f}, {0.0167f, 0.0f}}, false);
+            d_atk->bindings = {make_active_binding("Sound", 0)};
+            auto* c_atk = make_clip("Atk", 0.4f, false, d_atk);
+            anim::StateMachine sm;
+            sm.states = {state("Atk", 0)};
+            auto* jctrl = make_ctrl({c_atk}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(jctrl);
+
+            auto* jroot = make_go("stop-root", nullptr);
+            auto* snd = make_go("Sound", jroot->transform());
+            auto* snd_obs = new render::SpriteRenderer();
+            snd->add_component(snd_obs);
+            player::set_active(snd, false);
+            auto* janim = new Animator();
+            janim->controller = jctrl;
+            janim->write_defaults_on_disable = false;
+            jroot->add_component(janim);
+            janim->ensure_initialized();
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::EntryOnly);
+
+            for (int keep = 1; keep >= 0; keep--) {
+                janim->keep_state_on_disable = keep != 0;
+                anim::play(janim, int32_t(h("Atk")), 0, 0.0f, false);
+                step(1, 0.02f);
+                const bool replayed = snd->active_self();
+                player::set_behaviour_enabled(janim, false);
+                step(1, 0.02f);  // note_inactive
+                expect(replayed && !snd->active_self(),
+                       keep ? "pulse 28j: disabling (keepAnimatorStateOnDisable) finishes the pending OFF"
+                            : "pulse 28j: disabling (state dropped) finishes the pending OFF");
+                player::set_behaviour_enabled(janim, true);
+                step(1, 0.02f);
+            }
+            anim::play(janim, int32_t(h("Atk")), 0, 0.0f, false);
+            step(1, 0.02f);
+            const bool replayed = snd->active_self();
+            anim::reset(janim);
+            expect(replayed && !snd->active_self(), "pulse 28j: reset() finishes the pending OFF");
+
+            retire_object(janim);
+            retire_object(snd_obs);
+            retire_object(snd);
+            retire_object(jroot);
+            retire_object(jctrl);
+            retire_object(c_atk);
+            flush_graveyard();
+        }
+
+        // 28k: gameplay stays as sampled: never replayed on physics (a collider here or below) or on a bare
+        // state-flag GameObject; replayed on an emitter.
+        {
+            auto d_k = std::make_shared<anim::ClipData>();
+            for (int i = 0; i < 4; i++) add_streamed_curve(*d_k, {{0.0f, 0.0f}, {0.20f, 1.0f}, {0.2167f, 0.0f}}, false);
+            d_k->bindings = {make_active_binding("Hit", 0), make_active_binding("Flag", 1),
+                             make_active_binding("Fx", 2), make_active_binding("FxHit", 3)};
+            auto* c_k = make_clip("K", 1.0f, false, d_k);
+            anim::StateMachine sm;
+            sm.states = {state("K", 0)};
+            auto* kctrl = make_ctrl({c_k}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(kctrl);
+
+            auto* kroot = make_go("k-root", nullptr);
+            auto* hit = make_go("Hit", kroot->transform());
+            auto* hit_box = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            hit->add_component(hit_box);
+            auto* flag = make_go("Flag", kroot->transform());
+            auto* fx = make_go("Fx", kroot->transform());
+            auto* fx_sr = new render::SpriteRenderer();
+            fx->add_component(fx_sr);
+            auto* fxhit = make_go("FxHit", kroot->transform());
+            auto* fxhit_sr = new render::SpriteRenderer();
+            fxhit->add_component(fxhit_sr);
+            auto* fxhit_child = make_go("Box", fxhit->transform());
+            auto* fxhit_box = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            fxhit_child->add_component(fxhit_box);
+            for (GameObject* g : {hit, flag, fx, fxhit}) player::set_active(g, false);
+            auto* kanim = new Animator();
+            kanim->controller = kctrl;
+            kroot->add_component(kanim);
+            kanim->ensure_initialized();
+
+            anim::set_discrete_pulse_mode(anim::DiscretePulseMode::Always);
+            anim::play(kanim, int32_t(h("K")), 0, 0.0f, false);
+            step(1, 0.18f);
+            step(1, 0.05f);  // 0.18 -> 0.23 jumps over [0.20, 0.2167)
+            expect(fx->active_self() && !hit->active_self() && !flag->active_self() && !fxhit->active_self(),
+                   "pulse 28k: Always replays the emitter only, not a collider, a bare flag or an emitter over a "
+                   "collider");
+
+            retire_object(kanim);
+            retire_object(fxhit_box);
+            retire_object(fxhit_child);
+            retire_object(fxhit_sr);
+            retire_object(fxhit);
+            retire_object(fx_sr);
+            retire_object(fx);
+            retire_object(flag);
+            retire_object(hit_box);
+            retire_object(hit);
+            retire_object(kroot);
+            retire_object(kctrl);
+            retire_object(c_k);
+            flush_graveyard();
+        }
+
         // 28d: Blend tree (dominant clip with t=0 pulse) + 28f: transition to write_defaults=false cleans up pulse.
         {
             auto d_bt0 = std::make_shared<anim::ClipData>();
@@ -3642,6 +3785,8 @@ int main() {
 
             auto* broot = make_go("bt-root", nullptr);
             auto* swing = make_go("Swing", broot->transform());
+            auto* swing_emitter = new render::SpriteRenderer();  // an emitter: bare Transforms are never replayed
+            swing->add_component(swing_emitter);
             player::set_active(swing, false);
             auto* banim = new Animator();
             banim->controller = bctrl;
@@ -3662,6 +3807,7 @@ int main() {
                    "pulse 28d/f: blend-tree t=0 pulse activates and pending_pulse_off deactivates under write_defaults=false");
 
             retire_object(banim);
+            retire_object(swing_emitter);
             retire_object(swing);
             retire_object(broot);
             retire_object(bctrl);
@@ -3686,6 +3832,8 @@ int main() {
 
             auto* lroot = make_go("loop-root", nullptr);
             auto* seam = make_go("Seam", lroot->transform());
+            auto* seam_emitter = new render::SpriteRenderer();  // an emitter: bare Transforms are never replayed
+            seam->add_component(seam_emitter);
             player::set_active(seam, false);
             auto* lanim = new Animator();
             lanim->controller = lctrl;
@@ -3709,6 +3857,7 @@ int main() {
                    "pulse 28e: looping seam-spanning run avoids false trigger on normal wrap and recovers when jumped");
 
             retire_object(lanim);
+            retire_object(seam_emitter);
             retire_object(seam);
             retire_object(lroot);
             retire_object(lctrl);
@@ -3725,6 +3874,8 @@ int main() {
 
             auto* troot = make_go("tl-pulse-root", nullptr);
             auto* cue = make_go("Cue", troot->transform());
+            auto* cue_emitter = new render::SpriteRenderer();  // an emitter: bare Transforms are never replayed
+            cue->add_component(cue_emitter);
             player::set_active(cue, false);
             auto* tanim = new Animator();
             troot->add_component(tanim);
@@ -3748,6 +3899,7 @@ int main() {
 
             anim::release_timeline(tanim, 9991);
             retire_object(tanim);
+            retire_object(cue_emitter);
             retire_object(cue);
             retire_object(troot);
             retire_object(c_tl);

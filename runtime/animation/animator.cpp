@@ -1739,6 +1739,50 @@ Object* slot_target(const Slot& s) {
     return o && !o->destroying ? o : nullptr;
 }
 
+// Unity class ids of physics components: 2D and 3D rigidbodies, colliders, joints, effectors, character controllers.
+bool is_physics_class(ClassID cls) {
+    switch (int32_t(cls)) {
+        case 50: case 53: case 58: case 60: case 61: case 66: case 68: case 70: case 72:  // Rigidbody2D, colliders
+        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235: case 255:  // Joint2Ds
+        case 249: case 250: case 251: case 252: case 253: case 254:  // Effector2Ds
+        case 19719996:                                                // TilemapCollider2D
+        case 54: case 56: case 64: case 65: case 135: case 136: case 143: case 146: case 154:  // 3D bodies, colliders
+        case 59: case 138: case 144: case 145: case 153:  // 3D joints
+            return true;
+        default: return false;
+    }
+}
+
+// Whether a pulse a long step skipped on this activation slot may be replayed (collect_missed_pulses). Only where
+// the activation's effect can't be gameplay timing, so replaying it never changes what a run plays out:
+// - never on physics: a replayed collider, rigidbody or joint would exist for a whole later frame a long step
+//   skipped, so a hitbox could hit (or a trigger fire) where sampling the step's end wouldn't;
+// - never on a GameObject whose whole subtree is bare Transforms: such an object is a state flag the game's scripts
+//   read through activeSelf / activeInHierarchy, so its only effect is game logic.
+// What's left is the emitters these pulses exist for: sound, particles, renderers and other OnEnable side effects.
+// Called only on a frame that replays a pulse, so the subtree walk is off the per-frame path.
+bool pulse_replay_allowed(const Slot& s) {
+    Object* o = slot_target(s);
+    if (!o) return false;
+    if (s.kind != Kind::Active) return !is_physics_class(o->class_id);
+    auto* go = static_cast<GameObject*>(o);
+    bool payload = false;
+    std::vector<GameObject*> stack{go};
+    while (!stack.empty()) {
+        GameObject* g = stack.back();
+        stack.pop_back();
+        for (Component* c : g->components) {
+            if (!c) continue;
+            if (is_physics_class(c->class_id)) return false;
+            if (c->class_id != ClassID::Transform && c->class_id != ClassID::RectTransform) payload = true;
+        }
+        if (Transform* t = g->transform())
+            for (Transform* child : t->children)
+                if (child && child->game_object) stack.push_back(child->game_object);
+    }
+    return payload;
+}
+
 inline Object* slot_target_fast(Slot& s, uint64_t flush_epoch) {
     if (s.target == 0) return nullptr;
     if (s.target_ptr && s.target_flush_epoch == flush_epoch) {
@@ -2381,6 +2425,27 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
     }
 }
 
+// A replayed ON pulse is written OFF at the Animator's next evaluation (pending_pulse_off). When the Animator stops,
+// rebinds or swaps its runtime first, nothing would write that OFF if the state it resumes doesn't animate the
+// binding, and the target would stay on for good: write it here, before the bookkeeping goes. `rt` is a->runtime,
+// which the caller holds. False when a script the writes ran destroyed the Animator or replaced its runtime.
+bool finish_pulse_offs(Animator* a, AnimatorRuntime* rt) {
+    if (!rt || rt->pending_pulse_off.empty()) return true;
+    std::vector<int32_t> pending;
+    pending.swap(rt->pending_pulse_off);
+    const int32_t id = a->instance_id;
+    const float off[4] = {0, 0, 0, 0};
+    for (int32_t si : pending) {
+        if (si < 0 || size_t(si) >= rt->slots.size()) continue;
+        const Slot& s = rt->slots[size_t(si)];
+        if (!is_activation_kind(s.kind)) continue;
+        Object* o = slot_target(s);
+        if (!o) continue;
+        if (write_slot(s, o, off, 0) && (find_object(id) != a || a->runtime.get() != rt)) return false;
+    }
+    return true;
+}
+
 void init_runtime(Animator* a) {
     std::shared_ptr<const ControllerData> data = data_of(a->controller);
     if (!data) {
@@ -2911,6 +2976,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     if (!rt->bound) {
+        if (!finish_pulse_offs(a, rt)) return true;  // bind() drops the queue with the old slots
         bind(a, *rt);
         flush_epoch = graveyard_flush_epoch();
     }
@@ -3134,7 +3200,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (pp.binding_index >= nbind) continue;
                                 const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
                                                                 : map_data[pp.binding_index];
-                                if (si < 0 || !is_activation_kind(slot_data[size_t(si)].kind)) continue;
+                                if (si < 0 || !is_activation_kind(slot_data[size_t(si)].kind) ||
+                                    !pulse_replay_allowed(slot_data[size_t(si)]))
+                                    continue;
                                 SlotBlend& sb = blend_data[size_t(si)];
                                 if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
                                 sb.out_pulse = pp.pulse;
@@ -3238,7 +3306,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (pp.binding_index >= nbind) continue;
                             const int32_t si = compiled_map ? unique_slots[size_t(map_data[pp.binding_index])]
                                                             : map_data[pp.binding_index];
-                            if (si < 0 || !is_activation_kind(rt->slots[size_t(si)].kind)) continue;
+                            if (si < 0 || !is_activation_kind(rt->slots[size_t(si)].kind) ||
+                                !pulse_replay_allowed(rt->slots[size_t(si)]))
+                                continue;
                             SlotBlend& sb = rt->slot_blends[size_t(si)];
                             if (pp.pulse == kPulseOn) sb.out[0] = 1.0f;
                             sb.out_pulse = pp.pulse;
@@ -3291,7 +3361,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
-                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
+                if (bpulse != kPulseNone && (!is_activation_kind(s.kind) || !pulse_replay_allowed(s))) bpulse = kPulseNone;
                 float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
                 auto value_of = [&](const std::vector<float>& vals, float* out) {
@@ -3787,6 +3857,10 @@ void note_inactive(Animator* a) {
     AnimatorRuntime* raw = a->runtime.get();
     if (!raw || !raw->was_active) return;
     raw->was_active = false;
+    if (!raw->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, raw)) return;
+    }
     if (a->write_defaults_on_disable) {
         std::shared_ptr<AnimatorRuntime> hold = a->runtime;
         AnimatorRuntime* rt = hold.get();
@@ -3952,7 +4026,7 @@ void apply_timeline(Animator* a) {
                 if (si < 0) continue;
                 Slot& s = rt.slots[size_t(si)];
                 if (s.kind == Kind::Root) continue;
-                if (bpulse != kPulseNone && !is_activation_kind(s.kind)) bpulse = kPulseNone;
+                if (bpulse != kPulseNone && (!is_activation_kind(s.kind) || !pulse_replay_allowed(s))) bpulse = kPulseNone;
                 const Binding& b = d.bindings[bi];
                 float v[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
@@ -4535,6 +4609,10 @@ bool is_in_transition(Animator* a, int32_t layer) {
 
 void reset(Animator* a) {
     if (!a) return;
+    if (a->runtime && !a->runtime->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, hold.get())) return;
+    }
     drop_runtime(a->runtime);
     runtime(a);
 }
@@ -4602,6 +4680,10 @@ void rebind(Animator* a) {
     if (!a) return;
     a->bind_cache.reset();
     const int32_t id = a->instance_id;
+    if (a->runtime && !a->runtime->pending_pulse_off.empty()) {
+        const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+        if (!finish_pulse_offs(a, hold.get())) return;
+    }
     write_defaults(a);
     if (find_object(id) == a) reset(a);
 }
@@ -4627,6 +4709,7 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
     }
     a->bind_cache.reset();
     const int32_t id = a->instance_id;
+    if (!finish_pulse_offs(a, rt)) return;
     write_defaults(a);
     if (find_object(id) != a) return;
     hold.reset();
