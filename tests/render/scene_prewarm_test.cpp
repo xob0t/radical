@@ -858,6 +858,94 @@ int main() {
                "director binding to a different scene_handle is NOT prewarmed");
     }
 
+    // 15. PlayableDirector scene_bindings to a Component (e.g. AnimationTrack -> Animator) on an
+    //     inactive parent GameObject normalizes to the owning GameObject so sibling renderers and
+    //     textured children are prewarmed even though the Animator was already visited by the
+    //     inactive-component pass.
+    {
+        GameObject* go_dir = make_go(15, "AnimTrackDirector");
+        auto* pd = new PlayableDirector();
+        go_dir->add_component(pd, false);
+
+        GameObject* go_actor = make_go(15, "BoundInactiveActor");
+        go_actor->set_active_self(false);
+        auto* anim_actor = new Animator();
+        go_actor->add_component(anim_actor, false);
+        auto* ctrl_actor = new RuntimeAnimatorController(ClassID::AnimatorController);
+        auto* clip_actor = new AnimationClip();
+        Texture2D* tex_anim_clip = make_tex(32, 32, "bound_actor_anim_clip");
+        Sprite* sp_anim_clip = make_sprite(tex_anim_clip);
+        auto clip_data = std::make_shared<anim::ClipData>();
+        clip_data->pptrs.push_back({0, 301});
+        clip_data->pptr_ids.push_back(sp_anim_clip->instance_id);
+        clip_data->pptr_resolved.push_back(1);
+        clip_actor->data = clip_data;
+        ctrl_actor->clips.push_back(clip_actor);
+        anim_actor->controller = ctrl_actor;
+
+        auto* sr_actor = new SpriteRenderer();
+        go_actor->add_component(sr_actor, false);
+        Texture2D* tex_actor_default = make_tex(32, 32, "bound_actor_default_sprite");
+        sr_actor->sprite = make_sprite(tex_actor_default);
+
+        GameObject* go_child_ui = make_go(15, "BoundActorChildUI");
+        go_child_ui->transform()->set_parent(go_actor->transform(), false);
+        auto* cr_child_ui = new CanvasRenderer();
+        go_child_ui->add_component(cr_child_ui, false);
+        Texture2D* tex_child_ui = make_tex(32, 32, "bound_actor_child_ui");
+        cr_child_ui->ensure_data().texture = tex_child_ui;
+
+        GameObject* go_child_sp = make_go(15, "BoundActorChildSprite");
+        go_child_sp->transform()->set_parent(go_actor->transform(), false);
+        auto* sr_child_sp = new SpriteRenderer();
+        go_child_sp->add_component(sr_child_sp, false);
+        Texture2D* tex_child_sp = make_tex(32, 32, "bound_actor_child_sprite");
+        sr_child_sp->sprite = make_sprite(tex_child_sp);
+
+        // Unbound inactive actor with Animator + sibling SpriteRenderer must NOT walk sibling renderer.
+        GameObject* go_unbound_actor = make_go(15, "UnboundInactiveActor");
+        go_unbound_actor->set_active_self(false);
+        go_unbound_actor->add_component(new Animator(), false);
+        auto* sr_unbound = new SpriteRenderer();
+        go_unbound_actor->add_component(sr_unbound, false);
+        Texture2D* tex_unbound_sr = make_tex(32, 32, "unbound_actor_sibling_sr");
+        sr_unbound->sprite = make_sprite(tex_unbound_sr);
+
+        // Bound Animator on an inactive actor in a different scene must NOT be prewarmed.
+        GameObject* go_other = make_go(99, "OtherSceneActor");
+        go_other->set_active_self(false);
+        auto* anim_other = new Animator();
+        go_other->add_component(anim_other, false);
+        auto* sr_other = new SpriteRenderer();
+        go_other->add_component(sr_other, false);
+        Texture2D* tex_other_sr = make_tex(32, 32, "other_scene_actor_sr");
+        sr_other->sprite = make_sprite(tex_other_sr);
+
+        pd->scene_bindings.push_back({1, anim_actor->instance_id});
+        pd->scene_bindings.push_back({2, anim_other->instance_id});
+
+        dev.allow_inactive_prewarm = false;
+        const ScenePrewarmStats s15_no_inact = prewarm_scene_textures(15);
+        expect(s15_no_inact.textures_uploaded == 0,
+               "director-bound Animator owner subtree respects allow_inactive_prewarm=false");
+        expect(tex_anim_clip->tex == nullptr && tex_actor_default->tex == nullptr &&
+                   tex_child_ui->tex == nullptr && tex_child_sp->tex == nullptr,
+               "bound Animator actor textures stay unuploaded when inactive prewarm disallowed");
+        dev.allow_inactive_prewarm = true;
+
+        const ScenePrewarmStats s15 = prewarm_scene_textures(15);
+        expect(s15.textures_uploaded == 4,
+               "director-bound Animator prewarms clip, sibling default sprite, and textured children");
+        expect(tex_anim_clip->tex != nullptr, "bound Animator clip texture prewarmed");
+        expect(tex_actor_default->tex != nullptr, "bound Animator sibling SpriteRenderer texture prewarmed");
+        expect(tex_child_ui->tex != nullptr, "bound Animator child CanvasRenderer texture prewarmed");
+        expect(tex_child_sp->tex != nullptr, "bound Animator child SpriteRenderer texture prewarmed");
+        expect(tex_unbound_sr->tex == nullptr && tex_unbound_sr->dirty,
+               "unbound inactive actor sibling SpriteRenderer is NOT prewarmed");
+        expect(tex_other_sr->tex == nullptr && tex_other_sr->dirty,
+               "director-bound Animator in another scene is NOT prewarmed");
+    }
+
     set_device_for_test(nullptr);
     if (g_failures) {
         std::fprintf(stderr, "scene_prewarm_test: %d failure(s)\n", g_failures);
