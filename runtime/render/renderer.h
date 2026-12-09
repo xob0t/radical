@@ -228,6 +228,13 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 // _Flip = 1 without mutating a temporary PropertySheet, using the material's compiled PassDrawPlan.
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
                               bool world_is_identity = false);
+// Fast path for plain ParticleSystemRenderer draws (no MaterialPropertyBlock): uses the material's compiled
+// PassDrawPlan with identity world transform, _RendererColor/_Flip defaulting to (1,1,1,1) when absent from
+// `material`, and optional Sprites-mode texture-sheet `_MainTex` override (`override_tex`).
+bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call);
+// True when `material` has at least one pass that produces GPU work on the active device (a compiled VS+PS
+// pair, or a GrabPass when the device supports grabs). Lets callers skip CPU geometry work for skipped shaders.
+bool material_has_drawable_pass(Material* material, bool camera_pass_only);
 
 struct CBParam;
 struct ShaderData;

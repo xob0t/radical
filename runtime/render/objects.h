@@ -386,9 +386,13 @@ public:
         bool allows_cpu_xform = false;
         bool allows_sprite_cpu_xform = false;
         bool allows_geom_batch = false;
+        bool drawable_pass_checked = false;
+        bool has_drawable_pass = false;
         uint8_t cpu_xform_order[3] = {1, 0, 2};
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_sprite;
+        std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle;
+        std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle_tex;
     };
     struct PassCaches {
         PassCache slots[2];
