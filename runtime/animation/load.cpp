@@ -284,7 +284,6 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         d->has_root_curve = false;
         d->root_binding = -1;
     }
-    d->build_pulses();
     c->data = std::move(d);
     return c;
 }
@@ -917,84 +916,6 @@ void ClipData::sample(float t, float* out) const {
     if (!constants.empty()) {
         std::memcpy(out_d + dense_count, constants.data(), constants.size() * sizeof(float));
     }
-}
-
-void ClipData::build_pulses() const {
-    std::lock_guard<std::mutex> lock(resolve_mutex);
-    if (pulses_built) return;
-    pulses.clear();
-    const float len = std::max(0.0f, stop - start);
-    if (len <= 0.0f || bindings.empty()) {
-        pulses_built = true;
-        return;
-    }
-    static const uint32_t kIsActiveAttr = crc32("m_IsActive", 10);
-    static const uint32_t kEnabledAttr = crc32("m_Enabled", 9);
-
-    for (size_t bi = 0; bi < bindings.size(); bi++) {
-        const Binding& b = bindings[bi];
-        if (b.is_pptr || b.curves != 1) continue;
-        if (!((b.type_id == 1 && b.attribute == kIsActiveAttr) || b.attribute == kEnabledAttr)) continue;
-        const uint32_t curve = b.first_curve;
-        const size_t first_idx = pulses.size();
-
-        if (curve < streamed_count) {
-            if (curve + 1 >= seg_begin.size()) continue;
-            const uint32_t sb = seg_begin[curve], se = seg_begin[curve + 1];
-            if (se - sb <= 1) continue;  // constant across the whole clip
-            // Initial boolean value at t = 0.0f.
-            const float val0 = sample_curve(curve, 0.0f);
-            const bool init_on = val0 > 0.5f;
-            bool cur_on = init_on;
-            float run_start = 0.0f;
-            for (uint32_t si = sb; si < se; si++) {
-                const Segment& s = segs[si];
-                if (!std::isfinite(s.time) || s.time <= 0.0f) continue;
-                if (s.time > len + 1e-5f) break;
-                const float t_key = std::min(s.time, len);
-                const bool next_on = s.d > 0.5f;
-                if (next_on != cur_on) {
-                    if (t_key > run_start) pulses.push_back({uint32_t(bi), run_start, t_key, cur_on});
-                    cur_on = next_on;
-                    run_start = t_key;
-                }
-            }
-            if (loop_time) {
-                if (cur_on != init_on && run_start < len) {
-                    pulses.push_back({uint32_t(bi), run_start, len, cur_on});
-                } else if (cur_on == init_on && pulses.size() > first_idx && run_start > 0.0f && run_start < len) {
-                    // Seam-spanning interval: [run_start, len) continues directly into [0, t_end).
-                    pulses[first_idx].t_start = run_start - len;
-                }
-            }
-        } else if (curve < streamed_count + dense_count) {
-            const uint32_t dc = curve - streamed_count;
-            if (dense_frames <= 1 || dense_rate <= 0.0f) continue;
-            const bool init_on = sample_curve(curve, 0.0f) > 0.5f;
-            bool cur_on = init_on;
-            float run_start = 0.0f;
-            for (int32_t f = 0; f < dense_frames; f++) {
-                const float t_raw = dense_begin + float(f) / dense_rate;
-                if (t_raw <= 0.0f) continue;
-                if (t_raw > len + 1e-5f) break;
-                const float t_key = std::min(t_raw, len);
-                const bool next_on = dense[size_t(f) * dense_count + dc] > 0.5f;
-                if (next_on != cur_on) {
-                    if (t_key > run_start) pulses.push_back({uint32_t(bi), run_start, t_key, cur_on});
-                    cur_on = next_on;
-                    run_start = t_key;
-                }
-            }
-            if (loop_time) {
-                if (cur_on != init_on && run_start < len) {
-                    pulses.push_back({uint32_t(bi), run_start, len, cur_on});
-                } else if (cur_on == init_on && pulses.size() > first_idx && run_start > 0.0f && run_start < len) {
-                    pulses[first_idx].t_start = run_start - len;
-                }
-            }
-        }
-    }
-    pulses_built = true;
 }
 
 }  // namespace radical::anim

@@ -50,19 +50,6 @@ void update_mode_changed(Animator* a);
 size_t active_animator_index_size();
 size_t active_fixed_animator_count();
 
-// Short m_IsActive / m_Enabled pulses on a freshly entered state (clips switch an emitter on for one 60 Hz frame
-// at t = 0 so its OnEnable fires). Unity samples a Play()-entered state at its entry time on the entry frame
-// (measured on Rubinite at 50 / 30 / 20 / 16.7 ms steps); Radical's first sample is the entry time plus dt, which a
-// one-frame pulse may already have left.
-//   Off       - sample only at the end of the step;
-//   EntryOnly - (default) replay a pulse that holds the entry time and that the first step has left: ON for that
-//               frame and OFF at the next evaluation, or OFF then ON (OnDisable, OnEnable) for an OFF pulse.
-// A pulse a later step jumps over stays skipped, as in Unity, which samples only the step's end.
-// RADICAL_ANIM_PRESERVE_PULSES=off|0 overrides when not set explicitly.
-enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1 };
-void set_discrete_pulse_mode(DiscretePulseMode mode);
-DiscretePulseMode discrete_pulse_mode();
-
 // ---- state control ----
 
 // Animator.Play / PlayInFixedTime: `time` is normalized (or seconds when fixed_time), -inf keeps the current time
@@ -163,12 +150,6 @@ struct TimelineSample {
     int32_t clip_id = 0;
     float time = 0;
     float weight = 1;
-    // Optional interval for discrete pulse recovery on Timeline AnimationTracks (normalized unwrapped times).
-    float prev_nt = 0;
-    float cur_nt = 0;
-    bool loops = false;
-    bool has_interval = false;
-    bool fresh = false;
     // Timeline's root transform offsets (AnimationOffsetPlayable) on a track that applies transform offsets: the
     // root's animated local position and rotation become offset_pos + offset_rot * value, after (remove_start) the
     // clip's first-frame root pose is taken out. Only the root's own Transform curves (path "") are affected, so a
