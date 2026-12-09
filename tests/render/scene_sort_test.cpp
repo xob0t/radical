@@ -1392,6 +1392,129 @@ int main() {
                "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
     }
 
+    // 5l. Cull-and-sort fast paths: culling_mask == 0 early-out, same-frame multi-camera world cache
+    //     sharing & pre_cull mutation invalidation, Sprite::bounds_ver invalidation, and axis-aligned
+    //     vs rotated orthographic frustum culling.
+    {
+        // culling_mask == 0 draws nothing and leaves subsequent camera rendering intact.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f);
+            cam->culling_mask = 0;
+            const uint64_t draws_before = gfx::counters().draws;
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right) &&
+                       gfx::counters().draws == draws_before,
+                   "culling_mask == 0 early-out skips scene culling and draws nothing");
+            cam->culling_mask = -1;
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+                   "restoring culling_mask after 0-mask pass draws scene normally");
+        }
+
+        // Same-frame multi-camera TransformWorldCache sharing: unchanged transforms reuse cached
+        // world matrices across cameras; pre_cull mutation via set_local_position invalidates them.
+        {
+            SceneScope sc;
+            auto* rt2 = new render::RenderTexture();
+            rt2->width = 64;
+            rt2->height = 64;
+            rt2->color_format = render::fmt::R8G8B8A8_UNorm;
+            rt2->depth_format = render::fmt::D24_UNorm_S8_UInt;
+            rt2->create();
+            Camera* cam2 = make_camera(rt2, true);
+            cam2->depth = 1.0f;
+            cam->depth = 0.0f;
+            sc.track(cam2->game_object);
+
+            GameObject* parent_go = new GameObject();
+            auto* parent_t = new Transform();
+            parent_go->add_component(parent_t);
+            parent_t->local_position = {-2.5f, 0.0f, 0.0f};
+            parent_go->set_active_self(true);
+            sc.track(parent_go);
+            make_sprite_go(sc, half_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, parent_t);
+
+            render::CameraHooks hooks;
+            render::render_frame({cam, cam2}, hooks, "multi-cam-shared");
+            uint8_t l1[4] = {}, r1[4] = {}, l2[4] = {}, r2[4] = {};
+            const bool ok_same = read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                                 read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2);
+            expect(ok_same && is_red(l1) && is_bg(r1) && is_red(l2) && is_bg(r2),
+                   "same-frame multi-camera cache reuse draws identical world position on both cameras");
+
+            hooks.pre_cull = [&](Camera* c) {
+                if (c == cam2) parent_t->set_local_position({2.5f, 0.0f, 0.0f});
+            };
+            render::render_frame({cam, cam2}, hooks, "multi-cam-mutated");
+            const bool ok_mut = read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                                read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2);
+            expect(ok_mut && is_red(l1) && is_bg(r1) && is_bg(l2) && is_red(r2),
+                   "same-frame multi-camera pre_cull transform mutation invalidates shared cache");
+            retire_object(rt2);
+            flush_graveyard();
+        }
+
+        // Sprite::bounds_ver invalidates cached SpriteRenderer local/world bounds in place.
+        {
+            SceneScope sc;
+            render::Sprite* dyn_sp = make_quad_sprite(2.0f, 2.0f);
+            GameObject* sgo = make_sprite_go(sc, dyn_sp, kGreen, mat_trans, 5.0f);
+            sgo->transform()->set_local_position({20.0f, 0.0f, 5.0f});  // offscreen to the right (view is [-5, 5])
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "Sprite bounds_ver: offscreen sprite is culled");
+            // Grow sprite geometry to cover [-25, +25] in X and recompute bounds without changing Sprite* or Transform.
+            dyn_sp->positions = {{-25, -5, 0}, {-25, 5, 0}, {25, 5, 0}, {25, -5, 0}};
+            dyn_sp->recompute_bounds();
+            expect(render_and_sample_lr(cam, rt, left, right) && is_green(left) && is_green(right),
+                   "Sprite bounds_ver: in-place recompute_bounds invalidates SpriteRenderer cull cache");
+            retire_object(dyn_sp);
+            flush_graveyard();
+        }
+
+        // Axis-aligned ortho fast-path culling (X/Y/Z bounds) and rotated ortho fallback.
+        {
+            SceneScope sc;
+            // Camera at z=-10, near=0.1, far=100, ortho_size=5 (aspect=1 -> x,y in [-5, 5], z in [-9.9, 90]).
+            render::Sprite* sp = make_quad_sprite(2.0f, 2.0f);
+            GameObject* sgo = make_sprite_go(sc, sp, kBlue, mat_trans, 5.0f);
+            sgo->transform()->set_local_position({0.0f, 0.0f, 5.0f});
+            expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_blue(px),
+                   "ortho frustum: center sprite inside view draws");
+            sgo->transform()->set_local_position({0.0f, 0.0f, -15.0f});  // behind near plane
+            expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_bg(px),
+                   "ortho frustum: sprite behind near plane is culled");
+            sgo->transform()->set_local_position({0.0f, 0.0f, 95.0f});  // beyond far plane
+            expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_bg(px),
+                   "ortho frustum: sprite beyond far plane is culled");
+            sgo->transform()->set_local_position({8.0f, 0.0f, 5.0f});  // outside +X
+            expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_bg(px),
+                   "ortho frustum: sprite outside +X is culled");
+
+            // Rotate camera 45 deg around Z (exercises non-axis-aligned ortho plane path); sprite at (4,4,5) ->
+            // rotated x = (4*cos + 4*sin) > 5 (outside), sprite at (0,0,5) still center.
+            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.38268343f, 0.92387953f};
+            cam->game_object->transform()->mark_transform_changed();
+            sgo->transform()->set_local_position({0.0f, 0.0f, 5.0f});
+            expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_blue(px),
+                   "rotated ortho frustum: center sprite draws");
+            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+            cam->game_object->transform()->mark_transform_changed();
+            retire_object(sp);
+            flush_graveyard();
+        }
+
+        // Particle frustum culling: onscreen sample-point early-accept vs offscreen bounds cull.
+        {
+            SceneScope sc;
+            GameObject* pgo = make_particle_go(sc, kRed, mat_trans, 5.0f);
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "particle frustum early-accept: onscreen particle draws");
+            pgo->transform()->set_local_position({50.0f, 0.0f, 5.0f});
+            const uint64_t draws_before = gfx::counters().draws;
+            expect(render_and_sample(cam, rt, px) && is_bg(px) && gfx::counters().draws == draws_before,
+                   "particle frustum culling: offscreen particle system is culled");
+        }
+    }
+
     // Clean up persistent test objects.
     player::destroy_immediate(cam->game_object);
     flush_graveyard();

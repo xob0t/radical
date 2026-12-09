@@ -357,6 +357,9 @@ protected:
 // Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
 uint64_t transform_change_generation() noexcept;
 uint64_t bump_transform_change_generation() noexcept;
+// Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
+uint64_t transform_reparent_generation() noexcept;
+uint64_t bump_transform_reparent_generation() noexcept;
 
 class Transform : public Component {
 public:
@@ -367,6 +370,8 @@ public:
     Quaternion local_rotation{0, 0, 0, 1};
     Vector3 local_scale{1, 1, 1};
     Transform* parent = nullptr;
+    // Direct slot index in sprite.cpp's shared TransformWorldCache (~0u when unassigned).
+    mutable uint32_t render_world_slot = ~uint32_t(0);
     std::vector<Transform*> children;
     // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents.
     uint64_t transform_version = bump_transform_change_generation();

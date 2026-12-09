@@ -213,6 +213,10 @@ Vector4 Sprite::inner_uvs() const {
     return {(r.x + bl) / tw, (r.y + bb) / th, (r.x + r.width - br) / tw, (r.y + r.height - bt) / th};
 }
 
+namespace {
+std::atomic<uint64_t> g_sprite_bounds_epoch{1};
+}  // namespace
+
 void Sprite::build_fallback_quad() {
     release_gpu_geometry();
     positions.clear();
@@ -223,6 +227,8 @@ void Sprite::build_fallback_quad() {
     float h = rect.height / ppu;
     if (w <= 0.0f || h <= 0.0f) {
         bounds_center = bounds_extents = {0, 0, 0};
+        if (++bounds_ver == 0) bounds_ver = 1;
+        g_sprite_bounds_epoch.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     float x0 = -pivot_norm.x * w;
@@ -252,6 +258,8 @@ void Sprite::recompute_bounds() {
         float w = rect.width / ppu, h = rect.height / ppu;
         bounds_center = {(0.5f - pivot_norm.x) * w, (0.5f - pivot_norm.y) * h, 0.0f};
         bounds_extents = {w * 0.5f, h * 0.5f, 0.1f};
+        if (++bounds_ver == 0) bounds_ver = 1;
+        g_sprite_bounds_epoch.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -261,6 +269,8 @@ void Sprite::recompute_bounds() {
     }
     bounds_center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
     bounds_extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, std::max((hi.z - lo.z) * 0.5f, 0.1f)};
+    if (++bounds_ver == 0) bounds_ver = 1;
+    g_sprite_bounds_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 // --- Renderer -------------------------------------------------------------------------------
@@ -520,7 +530,12 @@ struct Frustum {
         float ax, ay, az;  // |a|, |b|, |c|
     };
     Plane planes[6];
+    // Axis-aligned orthographic fast path (6 muls instead of 36, bit-identical for finite AABBs).
+    float sx = 0, asx = 0, d0 = 0, d1 = 0;
+    float sy = 0, asy = 0, d2 = 0, d3 = 0;
+    float sz = 0, asz = 0, d4 = 0, d5 = 0;
     bool valid = false;
+    bool ortho_axis_aligned = false;
 
     static Frustum from_vp(const Matrix4& vp) {
         Frustum f;
@@ -545,15 +560,60 @@ struct Frustum {
                 break;
             }
         }
+        if (f.valid && r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f &&
+            r0[1] == 0.0f && r0[2] == 0.0f && r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f) {
+            f.ortho_axis_aligned = true;
+            f.sx = r0[0];
+            f.asx = std::fabs(r0[0]);
+            f.d0 = 1.0f + r0[3];
+            f.d1 = 1.0f - r0[3];
+            f.sy = r1[1];
+            f.asy = std::fabs(r1[1]);
+            f.d2 = 1.0f + r1[3];
+            f.d3 = 1.0f - r1[3];
+            f.sz = r2[2];
+            f.asz = std::fabs(r2[2]);
+            f.d4 = 1.0f + r2[3];
+            f.d5 = 1.0f - r2[3];
+        }
         return f;
     }
 
     bool intersects_aabb(const Vector3& c, const Vector3& e) const {
         if (!valid) return true;
+        if (ortho_axis_aligned) {
+            const float cx = sx * c.x, ex = asx * e.x;
+            if ((cx + d0) + ex < 0.0f || (-cx + d1) + ex < 0.0f) return false;
+            const float cy = sy * c.y, ey = asy * e.y;
+            if ((cy + d2) + ey < 0.0f || (-cy + d3) + ey < 0.0f) return false;
+            const float cz = sz * c.z, ez = asz * e.z;
+            if ((cz + d4) + ez < 0.0f || (-cz + d5) + ez < 0.0f) return false;
+            return true;
+        }
         for (const Plane& p : planes) {
             const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
             const float radius = p.ax * e.x + p.ay * e.y + p.az * e.z;
             if (dist + radius < 0.0f) return false;
+        }
+        return true;
+    }
+
+    // True only when `pt` is strictly inside all 6 clip planes (with a small margin to avoid boundary rounding
+    // differences vs intersects_aabb on full bounds). Any convex AABB containing `pt` is guaranteed visible.
+    bool contains_point_strict(const Vector3& pt) const {
+        if (!valid) return true;
+        constexpr float kEps = 1e-4f;
+        if (ortho_axis_aligned) {
+            const float cx = sx * pt.x;
+            if (cx + d0 <= kEps || -cx + d1 <= kEps) return false;
+            const float cy = sy * pt.y;
+            if (cy + d2 <= kEps || -cy + d3 <= kEps) return false;
+            const float cz = sz * pt.z;
+            if (cz + d4 <= kEps || -cz + d5 <= kEps) return false;
+            return true;
+        }
+        for (const Plane& p : planes) {
+            if (p.a * pt.x + p.b * pt.y + p.c * pt.z + p.d <= kEps) return false;
         }
         return true;
     }
@@ -1227,129 +1287,123 @@ void clear_sprite_mask_bits(Camera* cam) {
 }
 
 // Persistent transform world-matrix cache across frames and cameras.
-// Validates local TRS + parent world_ver at most once per camera pass (`pass_stamp`), avoiding matrix
+// Validates local TRS + parent world_ver at most once per frame/pass (`pass_stamp`), avoiding matrix
 // math for static transforms while staying exact even when Transform fields are mutated directly.
+// Uses dense direct-indexed storage (via Transform::render_world_slot on the shared cache) with
+// hot/cold split so culled static sprites never pull 64B Matrix4 values into cache, and shares
+// validated entries across cameras within the same render_frame() when no Transform changed.
 struct TransformWorldCache {
     static constexpr uint32_t kInvalid = ~uint32_t(0);
-    struct Entry {
+    struct HotEntry {
+        // First 28 bytes (32B ARMv7 cache line 0): touched on same-pass & parent-hit fast paths.
         const Transform* key = nullptr;
-        uint32_t creation = 0;
         const Transform* parent = nullptr;
+        uint32_t creation = 0;
+        uint32_t checked_stamp = 0;
+        uint32_t world_ver = 0;
         uint32_t parent_ver = 0;
+        uint32_t parent_slot = kInvalid;
+        // Local TRS snapshot (touched when validating a new pass).
         Vector3 pos{0, 0, 0};
         Quaternion rot{0, 0, 0, 1};
         Vector3 scale{1, 1, 1};
-        uint32_t world_ver = 0;
-        uint32_t checked_stamp = 0;
-        Matrix4 world;
     };
-    std::vector<Entry> slots;
-    uint32_t mask = 0;
-    uint32_t count = 0;
+    std::vector<HotEntry> hot;
+    std::vector<Matrix4> worlds;      // cold: parallel to `hot`, untouched on static culled hits
+    std::vector<uint32_t> free_slots; // recycled in-place by sweep_stale() so live indices never move
+    std::unordered_map<const Transform*, uint32_t> fallback_slots;  // only used by nested non-shared cache
+    bool use_inline_slots = false;
     uint32_t pass_stamp = 1;
     uint32_t next_world_ver = 1;
     uint32_t tcache_epoch = 1;
+    int64_t last_frame_stamp = 0;
+    uint64_t last_transform_gen = 0;
 
-    static uint32_t hash_ptr(const Transform* p) {
-        uintptr_t v = reinterpret_cast<uintptr_t>(p);
-        v ^= v >> 16;
-        v *= 0x45d9f3bu;
-        return uint32_t(v ^ (v >> 16));
-    }
-
-    void ensure_init() {
-        if (slots.empty()) {
-            slots.resize(512);
-            mask = 511;
-            count = 0;
-        }
-    }
+    explicit TransformWorldCache(bool inline_slots = false) : use_inline_slots(inline_slots) {}
 
     void reset_all() {
-        ensure_init();
-        for (Entry& e : slots) {
-            e.key = nullptr;
-            e.checked_stamp = 0;
-            e.world_ver = 0;
-        }
-        count = 0;
+        hot.clear();
+        worlds.clear();
+        free_slots.clear();
+        fallback_slots.clear();
+        last_frame_stamp = 0;
+        last_transform_gen = 0;
         if (++pass_stamp == 0) pass_stamp = 1;
         if (++tcache_epoch == 0) tcache_epoch = 1;
     }
 
-    void compact_stale() {
-        std::vector<Entry> next(slots.size());
-        uint32_t kept = 0;
-        for (const Entry& e : slots) {
-            if (!e.key) continue;
-            if (pass_stamp - e.checked_stamp > 256u) continue;
-            uint32_t idx = hash_ptr(e.key) & mask;
-            while (next[idx].key != nullptr) idx = (idx + 1) & mask;
-            next[idx] = e;
-            kept++;
+    void sweep_stale() {
+        const uint32_t n = uint32_t(hot.size());
+        for (uint32_t i = 0; i < n; ++i) {
+            HotEntry& e = hot[i];
+            if (e.key && (pass_stamp - e.checked_stamp > 256u)) {
+                if (!use_inline_slots) fallback_slots.erase(e.key);
+                e.key = nullptr;
+                e.parent = nullptr;
+                e.creation = 0;
+                e.world_ver = 0;
+                e.checked_stamp = 0;
+                e.parent_slot = kInvalid;
+                free_slots.push_back(i);
+            }
         }
-        slots.swap(next);
-        count = kept;
     }
 
-    void begin_pass(bool persistent) {
-        ensure_init();
+    void begin_pass(bool persistent, int64_t frame_stamp) {
         if (!persistent) {
             reset_all();
             return;
         }
+        const uint64_t tgen = transform_change_generation();
+        if (frame_stamp > 0 && frame_stamp == last_frame_stamp && tgen == last_transform_gen) {
+            return;  // same render_frame() and no Transform changed between cameras: keep pass_stamp
+        }
+        last_frame_stamp = frame_stamp;
+        last_transform_gen = tgen;
         if (++pass_stamp == 0) {
             reset_all();
             return;
         }
-        if (count > 2048u && (pass_stamp & 255u) == 0u) compact_stale();
+        if (hot.size() > 4096u && (pass_stamp & 255u) == 0u) sweep_stale();
     }
 
-    void grow_to_fit(size_t extra) {
-        ensure_init();
-        if ((count + extra) * 2 < slots.size()) return;
-        size_t new_cap = slots.size();
-        while ((count + extra) * 2 >= new_cap) new_cap *= 2;
-        std::vector<Entry> next(new_cap);
-        const uint32_t new_mask = uint32_t(new_cap - 1);
-        for (const Entry& e : slots) {
-            if (!e.key) continue;
-            uint32_t idx = hash_ptr(e.key) & new_mask;
-            while (next[idx].key != nullptr) idx = (idx + 1) & new_mask;
-            next[idx] = e;
+    uint32_t lookup_slot(const Transform* t) const {
+        if (use_inline_slots) {
+            const uint32_t s = t->render_world_slot;
+            if (s < hot.size() && hot[s].key == t && hot[s].creation == t->creation) return s;
+            return kInvalid;
         }
-        slots.swap(next);
-        mask = new_mask;
-    }
-
-    uint32_t find_slot(const Transform* t) const {
-        uint32_t idx = hash_ptr(t) & mask;
-        while (slots[idx].key != nullptr) {
-            if (slots[idx].key == t) return idx;
-            idx = (idx + 1) & mask;
+        auto it = fallback_slots.find(t);
+        if (it != fallback_slots.end()) {
+            const uint32_t s = it->second;
+            if (s < hot.size() && hot[s].key == t && hot[s].creation == t->creation) return s;
         }
         return kInvalid;
     }
 
-    uint32_t find_or_insert_slot_nogrow(const Transform* t) {
-        uint32_t idx = hash_ptr(t) & mask;
-        while (slots[idx].key != nullptr) {
-            if (slots[idx].key == t) return idx;
-            idx = (idx + 1) & mask;
+    uint32_t alloc_slot(const Transform* t) {
+        uint32_t idx;
+        if (!free_slots.empty()) {
+            idx = free_slots.back();
+            free_slots.pop_back();
+            hot[idx] = HotEntry{};
+        } else {
+            idx = uint32_t(hot.size());
+            hot.emplace_back();
+            worlds.emplace_back();
         }
-        slots[idx].key = t;
-        slots[idx].creation = 0;
-        slots[idx].world_ver = 0;
-        slots[idx].checked_stamp = 0;
-        ++count;
+        HotEntry& e = hot[idx];
+        e.key = t;
+        e.creation = t->creation;
+        if (use_inline_slots) t->render_world_slot = idx;
+        else fallback_slots[t] = idx;
         return idx;
     }
 
-    static bool local_trs_equal(const Entry& e, const Transform* t) {
-        return e.pos.x == t->local_position.x && e.pos.y == t->local_position.y && e.pos.z == t->local_position.z &&
-               e.rot.x == t->local_rotation.x && e.rot.y == t->local_rotation.y && e.rot.z == t->local_rotation.z &&
-               e.rot.w == t->local_rotation.w && e.scale.x == t->local_scale.x && e.scale.y == t->local_scale.y &&
-               e.scale.z == t->local_scale.z;
+    static bool local_trs_equal(const HotEntry& e, const Transform* t) {
+        return std::memcmp(&e.pos, &t->local_position, sizeof(Vector3)) == 0 &&
+               std::memcmp(&e.rot, &t->local_rotation, sizeof(Quaternion)) == 0 &&
+               std::memcmp(&e.scale, &t->local_scale, sizeof(Vector3)) == 0;
     }
 
     uint32_t bump_ver() {
@@ -1358,28 +1412,28 @@ struct TransformWorldCache {
         return v;
     }
 
-    uint32_t update_slot_nogrow(uint32_t idx, const Transform* t, uint32_t parent_idx) {
-        Entry& e = slots[idx];
+    uint32_t update_slot(uint32_t idx, const Transform* t, uint32_t parent_idx) {
+        HotEntry& e = hot[idx];
         const Transform* p = t->parent;
-        const uint32_t pver = (parent_idx != kInvalid) ? slots[parent_idx].world_ver : 0u;
+        const uint32_t pver = (parent_idx != kInvalid) ? hot[parent_idx].world_ver : 0u;
         const bool is_rt = (t->class_id == ClassID::RectTransform);
-        if (!is_rt && e.creation == t->creation && e.world_ver != 0u && e.parent == p &&
-            (!p || e.parent_ver == pver) && local_trs_equal(e, t)) {
+        if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) && local_trs_equal(e, t)) {
+            e.parent_slot = parent_idx;
             e.checked_stamp = pass_stamp;
             return idx;
         }
         const Matrix4 new_world =
-            (parent_idx != kInvalid) ? compose_transform_local(slots[parent_idx].world, t) : transform_local_matrix(t);
-        const bool same_mat = (e.creation == t->creation && e.world_ver != 0u &&
-                               std::memcmp(e.world.m, new_world.m, sizeof(new_world.m)) == 0);
-        e.creation = t->creation;
+            (parent_idx != kInvalid) ? compose_transform_local(worlds[parent_idx], t) : transform_local_matrix(t);
+        const bool same_mat =
+            (e.world_ver != 0u && std::memcmp(worlds[idx].m, new_world.m, sizeof(new_world.m)) == 0);
         e.parent = p;
         e.parent_ver = pver;
+        e.parent_slot = parent_idx;
         e.pos = t->local_position;
         e.rot = t->local_rotation;
         e.scale = t->local_scale;
         if (!same_mat) {
-            e.world = new_world;
+            worlds[idx] = new_world;
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;
@@ -1387,31 +1441,39 @@ struct TransformWorldCache {
     }
 
     uint32_t resolve_idx(const Transform* t) {
-        ensure_init();
-        // Fast path: already checked in this camera pass.
-        uint32_t hit = find_slot(t);
-        if (hit != kInvalid && slots[hit].checked_stamp == pass_stamp && slots[hit].creation == t->creation)
-            return hit;
-        // Fast path: root transform (no parent chain).
-        if (!t->parent) {
-            if (hit == kInvalid) {
-                grow_to_fit(1);
-                hit = find_or_insert_slot_nogrow(t);
-            }
-            return update_slot_nogrow(hit, t, kInvalid);
+        // Fast path 1: already validated in this camera pass (or earlier camera in same frame).
+        uint32_t hit = lookup_slot(t);
+        if (hit != kInvalid && hot[hit].checked_stamp == pass_stamp) return hit;
+        // Fast path 2: root transform (no parent chain).
+        const Transform* p = t->parent;
+        if (!p) {
+            if (hit == kInvalid) hit = alloc_slot(t);
+            return update_slot(hit, t, kInvalid);
         }
-        // Walk ancestors up to root or first ancestor already validated in this pass.
+        // Fast path 3a: cached parent slot already validated in this pass (avoids chasing Transform* p).
+        if (hit != kInvalid) {
+            const uint32_t ps_cached = hot[hit].parent_slot;
+            if (ps_cached < hot.size() && hot[ps_cached].key == p && hot[ps_cached].checked_stamp == pass_stamp) {
+                return update_slot(hit, t, ps_cached);
+            }
+        }
+        // Fast path 3b: parent validated in this pass via its own slot.
+        const uint32_t ps = lookup_slot(p);
+        if (ps != kInvalid && hot[ps].checked_stamp == pass_stamp) {
+            if (hit == kInvalid) hit = alloc_slot(t);
+            return update_slot(hit, t, ps);
+        }
+        // General path: walk ancestors up to root or first ancestor already validated in this pass.
         const Transform* small[64];
         std::vector<const Transform*> big;
         const Transform** chain = small;
         size_t n = 0;
-        const Transform* base_t = nullptr;
+        small[n++] = t;
         uint32_t base_idx = kInvalid;
-        for (const Transform* cur = t; cur; cur = cur->parent) {
-            if (cur != t) {
-                const uint32_t ci = find_slot(cur);
-                if (ci != kInvalid && slots[ci].checked_stamp == pass_stamp && slots[ci].creation == cur->creation) {
-                    base_t = cur;
+        for (const Transform* cur = p; cur; cur = cur->parent) {
+            if (cur != p) {
+                const uint32_t ci = lookup_slot(cur);
+                if (ci != kInvalid && hot[ci].checked_stamp == pass_stamp) {
                     base_idx = ci;
                     break;
                 }
@@ -1429,25 +1491,22 @@ struct TransformWorldCache {
                 small[n++] = cur;
             }
         }
-        // Pre-grow so no slot indices shift during the downward update loop.
-        if ((count + n) * 2 >= slots.size()) {
-            grow_to_fit(n);
-            if (base_t) base_idx = find_slot(base_t);
-        }
         uint32_t parent_idx = base_idx;
         for (size_t i = n; i-- > 0;) {
             const Transform* node = chain[i];
-            const uint32_t ni = find_or_insert_slot_nogrow(node);
-            parent_idx = update_slot_nogrow(ni, node, parent_idx);
+            uint32_t ni = (i == 0 && hit != kInvalid) ? hit : lookup_slot(node);
+            if (ni == kInvalid) ni = alloc_slot(node);
+            parent_idx = update_slot(ni, node, parent_idx);
         }
         return parent_idx;
     }
 
-    const Entry& resolve(const Transform* t) { return slots[resolve_idx(t)]; }
+    const Matrix4& world_at(uint32_t idx) const { return worlds[idx]; }
+    uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
     Matrix4 world_of(const Transform* t) {
         if (!t) return Matrix4::identity();
-        return resolve(t).world;
+        return worlds[resolve_idx(t)];
     }
 };
 
@@ -2936,6 +2995,14 @@ inline uint32_t float_order_key(float f) {
     return u ^ mask;
 }
 
+inline float order_key_to_float(uint32_t dk) {
+    const uint32_t mask = (dk & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+    const uint32_t u = dk ^ mask;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 inline bool pack_primary_sort_key(bool transparent, int32_t sl_order, int32_t sort_order, int32_t queue,
                                   uint64_t& out) {
     if (queue < -(1 << 21) || queue >= (1 << 21)) return false;
@@ -2951,76 +3018,135 @@ inline bool pack_primary_sort_key(bool transparent, int32_t sl_order, int32_t so
     return true;
 }
 
-template <class DrawableT, class Cmp>
-void sort_drawables_incremental(std::vector<DrawableT>& list, std::vector<DrawableT>& scratch,
-                                std::vector<uint32_t>& perm, Cmp&& cmp) {
-    const size_t n = list.size();
+struct SortKey {
+    uint64_t key0 = 0;
+    uint64_t key1 = 0;
+    uint32_t idx = 0;
+};
+
+inline bool sort_key_less(const SortKey& a, const SortKey& b) {
+    if (a.key0 != b.key0) return a.key0 < b.key0;
+    if (a.key1 != b.key1) return a.key1 < b.key1;
+    return a.idx < b.idx;
+}
+
+// Produces the sorted permutation `perm` of `keys` (0..n-1) without copying `keys` on steady-order frames.
+void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& perm) {
+    const size_t n = keys.size();
     if (n <= 1) {
         perm.resize(n);
         if (n == 1) perm[0] = 0;
         return;
     }
     if (perm.size() == n) {
-        scratch.resize(n);
         size_t inversions = 0;
         bool valid_perm = true;
+        uint32_t prev_src = 0;
         for (size_t k = 0; k < n; k++) {
             const uint32_t src = perm[k];
             if (src >= n) {
                 valid_perm = false;
                 break;
             }
-            scratch[k] = list[src];
-            if (k > 0 && cmp(scratch[k], scratch[k - 1])) {
+            if (k > 0 && sort_key_less(keys[src], keys[prev_src])) {
                 if (++inversions > 8) {
                     valid_perm = false;
                     break;
                 }
             }
+            prev_src = src;
         }
         if (valid_perm) {
-            if (inversions == 0) {
-                list.swap(scratch);
-                return;
-            }
-            // Nearly sorted (<= 8 inversions): O(N) insertion sort preserves the unique total order.
+            if (inversions == 0) return;
+            // Nearly sorted (<= 8 inversions): O(N) insertion sort on 4-byte indices preserves unique total order.
             for (size_t k = 1; k < n; k++) {
-                if (cmp(scratch[k], scratch[k - 1])) {
-                    DrawableT tmp = scratch[k];
+                const uint32_t cur = perm[k];
+                const SortKey& cur_k = keys[cur];
+                if (sort_key_less(cur_k, keys[perm[k - 1]])) {
                     size_t j = k;
-                    while (j > 0 && cmp(tmp, scratch[j - 1])) {
-                        scratch[j] = scratch[j - 1];
+                    while (j > 0 && sort_key_less(cur_k, keys[perm[j - 1]])) {
+                        perm[j] = perm[j - 1];
                         j--;
                     }
-                    scratch[j] = tmp;
+                    perm[j] = cur;
                 }
             }
-            for (size_t k = 0; k < n; k++) perm[k] = scratch[k].order_idx;
-            list.swap(scratch);
             return;
         }
     }
-    if (!std::is_sorted(list.begin(), list.end(), cmp)) {
-        std::sort(list.begin(), list.end(), cmp);
+    if (!std::is_sorted(keys.begin(), keys.end(), sort_key_less)) {
+        std::sort(keys.begin(), keys.end(), sort_key_less);
     }
     perm.resize(n);
-    for (size_t k = 0; k < n; k++) perm[k] = list[k].order_idx;
+    for (size_t k = 0; k < n; k++) perm[k] = keys[k].idx;
+}
+
+template <class FullT, class Cmp>
+void sort_full_incremental(std::vector<FullT>& full, std::vector<uint32_t>& perm, Cmp&& cmp) {
+    const size_t n = full.size();
+    if (n <= 1) {
+        perm.resize(n);
+        if (n == 1) perm[0] = 0;
+        return;
+    }
+    if (perm.size() == n) {
+        size_t inversions = 0;
+        bool valid_perm = true;
+        uint32_t prev_src = 0;
+        for (size_t k = 0; k < n; k++) {
+            const uint32_t src = perm[k];
+            if (src >= n) {
+                valid_perm = false;
+                break;
+            }
+            if (k > 0 && cmp(full[src], full[prev_src])) {
+                if (++inversions > 8) {
+                    valid_perm = false;
+                    break;
+                }
+            }
+            prev_src = src;
+        }
+        if (valid_perm) {
+            if (inversions == 0) return;
+            for (size_t k = 1; k < n; k++) {
+                const uint32_t cur = perm[k];
+                const FullT& cur_v = full[cur];
+                if (cmp(cur_v, full[perm[k - 1]])) {
+                    size_t j = k;
+                    while (j > 0 && cmp(cur_v, full[perm[j - 1]])) {
+                        perm[j] = perm[j - 1];
+                        j--;
+                    }
+                    perm[j] = cur;
+                }
+            }
+            return;
+        }
+    }
+    if (!std::is_sorted(full.begin(), full.end(), cmp)) {
+        std::sort(full.begin(), full.end(), cmp);
+    }
+    perm.resize(n);
+    for (size_t k = 0; k < n; k++) perm[k] = full[k].idx;
 }
 
 }  // namespace
 
 void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) {
-    if (!cam || cam->is_destroyed()) return;
+    if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
+    const uint32_t mask = cam->culling_mask;
     const bool use_fast = cull_cache_enabled();
     const auto& nonempty_particles = particles::nonempty_systems();
     bool have_canvases = false;
     bool have_tilemaps = false;
     if (use_fast) {
-        have_canvases = has_active_canvases();
-        have_tilemaps = !g_active_tilemaps.empty();
-        // O(1) lock-free early-out when a game uses none of these (keeps T2D completely unaffected).
-        if (g_active_sprites.empty() && g_active_meshes.empty() && !have_canvases && nonempty_particles.empty() &&
-            !have_tilemaps && g_active_shapes.empty() && g_active_lines.empty() && g_active_trails.empty())
+        have_canvases = has_active_canvases_in_mask(mask);
+        have_tilemaps = !g_active_tilemaps.empty_in_mask(mask);
+        // O(1) lock-free early-out when nothing active matches this camera's culling mask.
+        if (g_active_sprites.empty_in_mask(mask) && g_active_meshes.empty_in_mask(mask) && !have_canvases &&
+            nonempty_particles.empty() && !have_tilemaps && g_active_shapes.empty_in_mask(mask) &&
+            g_active_lines.empty_in_mask(mask) && g_active_trails.empty_in_mask(mask))
             return;
     } else {
         g_cache_meshes.refresh(ClassID::MeshRenderer);
@@ -3037,19 +3163,20 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     }
 
     struct Drawable {
-        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR, TrailR } kind;
-        bool transparent = true;
-        uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
-        uint32_t world_idx = 0;  // index into `worlds` for SpriteR / MeshR / ShapeR
-        uint32_t order_idx = 0;  // insertion order, preserving exact stable_sort tie-breaking
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR, TrailR } kind = SpriteR;
         Object* obj = nullptr;
+        uint32_t world_idx = 0;  // index into `tcache.worlds` / `tcache.hot` for SpriteR / MeshR / ShapeR
+        uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
+    };
+
+    struct FullSortItem {
+        uint32_t idx = 0;
         int32_t sorting_layer_order = 0;
         int32_t sorting_order = 0;
         int32_t queue = 3000;
         float dist = 0.0f;
-        uint32_t tie = 0;  // creation order (instance ids of runtime objects decrease)
-        uint64_t key0 = 0;
-        uint64_t key1 = 0;
+        uint32_t tie = 0;
+        bool transparent = true;
     };
 
     Matrix4 view_mat, proj_mat, dummy_world;
@@ -3062,7 +3189,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         cam_pos = ct->position();
         fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
     }
+    const bool ortho_z_fwd = cam->orthographic && fwd.x == 0.0f && fwd.y == 0.0f && fwd.z == 1.0f;
     auto distance_of = [&](const Vector3& wp) -> float {
+        if (ortho_z_fwd) return wp.z - cam_pos.z;
         Vector3 d{wp.x - cam_pos.x, wp.y - cam_pos.y, wp.z - cam_pos.z};
         return cam->orthographic ? (d.x * fwd.x + d.y * fwd.y + d.z * fwd.z)
                                  : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
@@ -3072,21 +3201,24 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     static profile::Counter* const c_cull_sort = profile::counter("render: cull_and_sort");
     std::optional<profile::Scope> sc_cull;
     if (profile::enabled()) sc_cull.emplace(c_cull_sort);
+    static std::vector<Drawable> shared_raw_items;
     static std::vector<Drawable> shared_list;
-    static std::vector<Drawable> shared_sort_scratch;
-    static std::vector<Matrix4> shared_worlds;
-    static std::vector<uint32_t> shared_world_vers;
-    static TransformWorldCache shared_tcache;
+    static std::vector<SortKey> shared_sort_keys;
+    static std::vector<FullSortItem> shared_full_sort;
+    static TransformWorldCache shared_tcache(true);
     static std::unordered_map<int32_t, std::vector<uint32_t>> shared_cam_perms;
     static bool shared_busy = false;
+    std::vector<Drawable> own_raw_items;
     std::vector<Drawable> own_list;
-    std::vector<Matrix4> own_worlds;
-    std::vector<uint32_t> own_world_vers;
-    TransformWorldCache own_tcache;
+    std::vector<SortKey> own_sort_keys;
+    std::vector<FullSortItem> own_full_sort;
+    std::vector<uint32_t> own_perm;
+    TransformWorldCache own_tcache(false);
     const bool use_shared = !shared_busy;
+    std::vector<Drawable>& raw_items = use_shared ? shared_raw_items : own_raw_items;
     std::vector<Drawable>& list = use_shared ? shared_list : own_list;
-    std::vector<Matrix4>& worlds = use_shared ? shared_worlds : own_worlds;
-    std::vector<uint32_t>& world_vers = use_shared ? shared_world_vers : own_world_vers;
+    std::vector<SortKey>& sort_keys = use_shared ? shared_sort_keys : own_sort_keys;
+    std::vector<FullSortItem>& full_sort = use_shared ? shared_full_sort : own_full_sort;
     TransformWorldCache& tcache = use_shared ? shared_tcache : own_tcache;
     struct Release {
         bool active;
@@ -3095,12 +3227,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         }
     } release{use_shared};
     shared_busy = true;
+    raw_items.clear();
     list.clear();
-    worlds.clear();
-    world_vers.clear();
-    tcache.begin_pass(use_fast && use_shared);
-    const uint32_t mask = cam->culling_mask;
+    sort_keys.clear();
+    full_sort.clear();
+    tcache.begin_pass(use_fast && use_shared, particle_bounds_stamp);
     const uint32_t sl_gen = assets::sorting_layers_generation();
+    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t sb_epoch = g_sprite_bounds_epoch.load(std::memory_order_relaxed);
     bool all_keys_packed = use_fast;
 
     uint32_t last_sl_id = 0;
@@ -3112,13 +3246,45 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         return last_sl_order;
     };
 
-    auto push_drawable = [&](Drawable& d) {
-        if (all_keys_packed) {
-            if (!pack_primary_sort_key(d.transparent, d.sorting_layer_order, d.sorting_order, d.queue, d.key0))
-                all_keys_packed = false;
+    auto unpack_keys_to_full = [&]() {
+        full_sort.clear();
+        full_sort.reserve(sort_keys.size() + 1);
+        for (const SortKey& sk : sort_keys) {
+            FullSortItem f;
+            f.idx = sk.idx;
+            f.transparent = (sk.key0 >> 63) != 0;
+            if (!f.transparent) {
+                f.queue = int32_t(int64_t((sk.key0 >> 41) & 0x3fffffull) - (1LL << 21));
+            } else {
+                f.sorting_layer_order = int32_t(int64_t((sk.key0 >> 47) & 0xffffull) - 32768);
+                f.sorting_order = int32_t(int64_t((sk.key0 >> 31) & 0xffffull) - 32768);
+                f.queue = int32_t(int64_t((sk.key0 >> 9) & 0x3fffffull) - (1LL << 21));
+            }
+            uint32_t dk = uint32_t(sk.key1 >> 32);
+            if (f.transparent) dk = ~dk;
+            f.dist = order_key_to_float(dk);
+            f.tie = uint32_t(sk.key1);
+            full_sort.push_back(f);
         }
-        d.order_idx = uint32_t(list.size());
-        list.push_back(d);
+    };
+
+    auto push_drawable = [&](Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
+                             int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie) {
+        if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
+        const uint32_t idx = uint32_t(raw_items.size());
+        raw_items.push_back({kind, obj, world_idx, sub});
+        if (all_keys_packed) {
+            uint64_t k0 = 0;
+            if (pack_primary_sort_key(transparent, sl_order, sort_order, queue, k0)) {
+                const uint32_t dk = float_order_key(dist);
+                const uint64_t k1 = (uint64_t(transparent ? ~dk : dk) << 32) | uint64_t(tie);
+                sort_keys.push_back({k0, k1, idx});
+                return;
+            }
+            all_keys_packed = false;
+            unpack_keys_to_full();
+        }
+        full_sort.push_back({idx, sl_order, sort_order, queue, dist, tie, transparent});
     };
 
     static std::vector<Renderer*> scratch_renderers;
@@ -3126,90 +3292,128 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     std::vector<Renderer*>& active_buf = use_shared ? scratch_renderers : own_renderers;
 
     g_active_sprites.collect_in_mask(mask, active_buf);
-    for (Renderer* base_r : active_buf) {
-        auto* sr = static_cast<SpriteRenderer*>(base_r);
-        if (!sr->enabled || sr->force_rendering_off || sr->is_destroyed() || sr->persistent_asset) continue;
-        GameObject* go = sr->game_object;
-        if (!go || !go->active_in_hierarchy() || go->is_destroyed() || go->persistent_asset) continue;
+    const size_t n_sp = active_buf.size();
+    Renderer* const* sp_data = active_buf.data();
+    for (size_t si = 0; si < n_sp; ++si) {
+        if (si + 2 < n_sp) __builtin_prefetch(sp_data[si + 2], 0, 0);
+        auto* sr = static_cast<SpriteRenderer*>(sp_data[si]);
+        if (!sr->enabled || sr->force_rendering_off) continue;
         const Sprite* sp = sr->sprite;
-        if (!sp || sp->is_destroyed()) continue;
-        Transform* t = go->transform();
-        if (!t) continue;
+        if (!sp) continue;
+        GameObject* go = sr->game_object;
+        if (!go) continue;
+        SpriteRenderer::CullCache& cc = sr->cull_cache;
+        const bool fast_epoch = use_fast && cc.graveyard_epoch == gy_epoch;
+        Transform* t = nullptr;
+        if (fast_epoch && cc.transform && cc.transform->game_object == go) {
+            // ActiveRendererTable keeps sr out when sr/go is destroyed, inactive, or persistent,
+            // and Sprite::on_retire() clears sr->sprite; gy_epoch guards pointer reuse.
+            t = const_cast<Transform*>(cc.transform);
+        } else {
+            if (sr->is_destroyed() || sr->persistent_asset || sp->is_destroyed() || !go->active_in_hierarchy() ||
+                go->is_destroyed() || go->persistent_asset)
+                continue;
+            t = go->transform();
+            if (!t) continue;
+        }
 
-        const TransformWorldCache::Entry& te = tcache.resolve(t);
-        Vector3 wc, we;
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const uint32_t wver = tcache.world_ver_at(tslot);
+        Vector3 wc, we, pivot_wp;
         bool has_extents = false;
         if (use_fast) {
-            Vector3 lc, le;
-            if (sr->has_custom_bounds) {
-                sr->get_custom_bounds(lc, le);
-            } else if (sr->draw_mode == 0) {
-                lc = sp->bounds_center;
-                le = sp->bounds_extents;
-                if (sr->flip_x) lc.x = -lc.x;
-                if (sr->flip_y) lc.y = -lc.y;
-            } else {
-                const float w = std::max(0.0f, sr->size.x);
-                const float h = std::max(0.0f, sr->size.y);
-                lc = {(0.5f - sp->pivot_norm.x) * w, (0.5f - sp->pivot_norm.y) * h, 0.0f};
-                le = {w * 0.5f, h * 0.5f, 0.1f};
-                if (sr->flip_x) lc.x = -lc.x;
-                if (sr->flip_y) lc.y = -lc.y;
-            }
-            SpriteRenderer::CullCache& cc = sr->cull_cache;
-            if (cc.world_ver == te.world_ver && cc.transform == t && cc.transform_creation == t->creation &&
-                cc.lc.x == lc.x && cc.lc.y == lc.y && cc.lc.z == lc.z && cc.le.x == le.x && cc.le.y == le.y &&
-                cc.le.z == le.z) {
+            const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+            const bool sprite_unchanged =
+                (cc.sprite == sp) &&
+                ((fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
+                 (cc.sprite_creation == sp->creation && cc.sprite_bounds_ver == sp->bounds_ver));
+            if (!sr->has_custom_bounds && cc.world_ver == wver && cc.transform == t &&
+                (fast_epoch || cc.transform_creation == t->creation) && sprite_unchanged &&
+                cc.draw_mode == sr->draw_mode && cc.flip_bits == flip_bits &&
+                (sr->draw_mode == 0 || (cc.cached_size.x == sr->size.x && cc.cached_size.y == sr->size.y))) {
                 wc = cc.wc;
                 we = cc.we;
+                pivot_wp = cc.pivot_wp;
                 has_extents = cc.has_extents;
             } else {
-                transform_aabb(te.world, lc, le, wc, we);
-                has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
-                cc.transform = t;
-                cc.transform_creation = t->creation;
-                cc.world_ver = te.world_ver;
-                cc.lc = lc;
-                cc.le = le;
-                cc.wc = wc;
-                cc.we = we;
-                cc.has_extents = has_extents;
+                if (sp->is_destroyed()) continue;
+                Vector3 lc, le;
+                if (sr->has_custom_bounds) {
+                    sr->get_custom_bounds(lc, le);
+                } else if (sr->draw_mode == 0) {
+                    lc = sp->bounds_center;
+                    le = sp->bounds_extents;
+                    if (sr->flip_x) lc.x = -lc.x;
+                    if (sr->flip_y) lc.y = -lc.y;
+                } else {
+                    const float w = std::max(0.0f, sr->size.x);
+                    const float h = std::max(0.0f, sr->size.y);
+                    lc = {(0.5f - sp->pivot_norm.x) * w, (0.5f - sp->pivot_norm.y) * h, 0.0f};
+                    le = {w * 0.5f, h * 0.5f, 0.1f};
+                    if (sr->flip_x) lc.x = -lc.x;
+                    if (sr->flip_y) lc.y = -lc.y;
+                }
+                if (cc.world_ver == wver && cc.transform == t && cc.transform_creation == t->creation &&
+                    cc.lc.x == lc.x && cc.lc.y == lc.y && cc.lc.z == lc.z && cc.le.x == le.x && cc.le.y == le.y &&
+                    cc.le.z == le.z) {
+                    wc = cc.wc;
+                    we = cc.we;
+                    pivot_wp = cc.pivot_wp;
+                    has_extents = cc.has_extents;
+                } else {
+                    const Matrix4& wm = tcache.world_at(tslot);
+                    transform_aabb(wm, lc, le, wc, we);
+                    pivot_wp = {wm.m[12], wm.m[13], wm.m[14]};
+                    has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                    cc.transform = t;
+                    cc.transform_creation = t->creation;
+                    cc.world_ver = wver;
+                    cc.lc = lc;
+                    cc.le = le;
+                    cc.wc = wc;
+                    cc.we = we;
+                    cc.pivot_wp = pivot_wp;
+                    cc.has_extents = has_extents;
+                }
+                cc.graveyard_epoch = gy_epoch;
+                if (!sr->has_custom_bounds) {
+                    cc.sprite = sp;
+                    cc.sprite_creation = sp->creation;
+                    cc.sprite_bounds_ver = sp->bounds_ver;
+                    cc.sprite_bounds_epoch = sb_epoch;
+                    cc.draw_mode = sr->draw_mode;
+                    cc.flip_bits = flip_bits;
+                    cc.cached_size = sr->size;
+                } else {
+                    cc.sprite = nullptr;
+                }
             }
         } else {
             Vector3 lc, le;
             sr->compute_local_bounds(lc, le);
-            transform_aabb(te.world, lc, le, wc, we);
+            const Matrix4& wm = tcache.world_at(tslot);
+            transform_aabb(wm, lc, le, wc, we);
+            pivot_wp = {wm.m[12], wm.m[13], wm.m[14]};
             has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
         }
         if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
-        Material* mat = sr->active_material(0);
+        Material* mat = sr->active_material_0();
         if (!mat) mat = default_sprite_material();
         const int q = mat ? mat->queue() : 3000;
-        const Vector3 wp = (sr->sprite_sort_point == 0) ? wc : Vector3{te.world.m[12], te.world.m[13], te.world.m[14]};
+        const Vector3& wp = (sr->sprite_sort_point == 0) ? wc : pivot_wp;
         int32_t sl_order;
-        if (use_fast && sr->cull_cache.sl_gen == sl_gen && sr->cull_cache.sl_id == sr->sorting_layer_id) {
-            sl_order = sr->cull_cache.sl_order;
+        if (use_fast && cc.sl_gen == sl_gen && cc.sl_id == sr->sorting_layer_id) {
+            sl_order = cc.sl_order;
         } else {
             sl_order = sorting_layer_order_cached(uint32_t(sr->sorting_layer_id));
             if (use_fast) {
-                sr->cull_cache.sl_id = sr->sorting_layer_id;
-                sr->cull_cache.sl_gen = sl_gen;
-                sr->cull_cache.sl_order = sl_order;
+                cc.sl_id = sr->sorting_layer_id;
+                cc.sl_gen = sl_gen;
+                cc.sl_order = sl_order;
             }
         }
-        Drawable d;
-        d.kind = Drawable::SpriteR;
-        d.obj = sr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sl_order;
-        d.sorting_order = sr->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wp);
-        d.tie = sr->creation;
-        d.world_idx = uint32_t(worlds.size());
-        worlds.push_back(te.world);
-        world_vers.push_back(te.world_ver);
-        push_drawable(d);
+        push_drawable(Drawable::SpriteR, sr, tslot, 0, q > 2500, sl_order, sr->sorting_order, q, distance_of(wp),
+                      sr->creation);
     }
 
     auto visit_mesh = [&](Component* comp) {
@@ -3219,26 +3423,16 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         Transform* t = go->transform();
         if (!t) return;
-        const Matrix4& world = tcache.resolve(t).world;
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const Matrix4& world = tcache.world_at(tslot);
         Vector3 lc, le, wc, we;
         mr->compute_local_bounds(lc, le);
         transform_aabb(world, lc, le, wc, we);
         if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material(0);
         const int q = mat ? mat->queue() : 2000;
-        Drawable d;
-        d.kind = Drawable::MeshR;
-        d.obj = mr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(mr->sorting_layer_id));
-        d.sorting_order = mr->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wc);
-        d.tie = mr->creation;
-        d.world_idx = uint32_t(worlds.size());
-        worlds.push_back(world);
-        world_vers.push_back(0);
-        push_drawable(d);
+        push_drawable(Drawable::MeshR, mr, tslot, 0, q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),
+                      mr->sorting_order, q, distance_of(wc), mr->creation);
     };
     if (use_fast) {
         g_active_meshes.collect_in_mask(mask, active_buf);
@@ -3254,7 +3448,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         Transform* t = go->transform();
         if (!t) return;
-        const Matrix4& world = tcache.resolve(t).world;
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const Matrix4& world = tcache.world_at(tslot);
         Vector3 lc, le, wc, we;
         ss->compute_local_bounds(lc, le);
         transform_aabb(world, lc, le, wc, we);
@@ -3262,19 +3457,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         Material* mat = ss->active_material(0);
         if (!mat) mat = default_sprite_material();
         const int q = mat ? mat->queue() : 3000;
-        Drawable d;
-        d.kind = Drawable::ShapeR;
-        d.obj = ss;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(ss->sorting_layer_id));
-        d.sorting_order = ss->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wc);
-        d.tie = ss->creation;
-        d.world_idx = uint32_t(worlds.size());
-        worlds.push_back(world);
-        world_vers.push_back(0);
-        push_drawable(d);
+        push_drawable(Drawable::ShapeR, ss, tslot, 0, q > 2500,
+                      sorting_layer_order_cached(uint32_t(ss->sorting_layer_id)), ss->sorting_order, q,
+                      distance_of(wc), ss->creation);
     };
     if (use_fast) {
         g_active_shapes.collect_in_mask(mask, active_buf);
@@ -3295,16 +3480,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         Material* mat = lr->active_material(0);
         const int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
-        Drawable d;
-        d.kind = Drawable::LineR;
-        d.obj = lr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(lr->sorting_layer_id));
-        d.sorting_order = lr->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wp);
-        d.tie = lr->creation;
-        push_drawable(d);
+        push_drawable(Drawable::LineR, lr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(lr->sorting_layer_id)),
+                      lr->sorting_order, q, distance_of(wp), lr->creation);
     };
     if (use_fast) {
         g_active_lines.collect_in_mask(mask, active_buf);
@@ -3327,20 +3504,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         Material* mat = tr->active_material(0);
         const int q = mat ? mat->queue() : 3000;
         const Vector3 wp = use_fast ? ((!t->parent && t->class_id != ClassID::RectTransform) ? t->local_position : [&]() {
-                                           const Matrix4& w = tcache.resolve(t).world;
+                                           const Matrix4& w = tcache.world_at(tcache.resolve_idx(t));
                                            return Vector3{w.m[12], w.m[13], w.m[14]};
                                        }())
                                     : t->position();
-        Drawable d;
-        d.kind = Drawable::TrailR;
-        d.obj = tr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(tr->sorting_layer_id));
-        d.sorting_order = tr->sorting_order;
-        d.queue = q;
-        d.dist = distance_of(wp);
-        d.tie = tr->creation;
-        push_drawable(d);
+        push_drawable(Drawable::TrailR, tr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(tr->sorting_layer_id)),
+                      tr->sorting_order, q, distance_of(wp), tr->creation);
     };
     if (use_fast) {
         g_active_trails.collect_in_mask(mask, active_buf);
@@ -3359,13 +3528,28 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
             pr->persistent_asset)
             continue;
-        Material* mat = pr->active_material(0);
+        Material* mat = pr->active_material_0();
         if (!mat) continue;
         if (frustum.valid) {
-            Vector3 bc, be;
-            if (particles::renderer_world_bounds(pr, bc, be, particle_bounds_stamp) &&
-                !frustum.intersects_aabb(bc, be))
-                continue;
+            bool known_visible = false;
+            if (use_fast) {
+                Vector3 samples[3];
+                int n_samples = 0;
+                if (particles::renderer_sample_world_points(pr, samples, n_samples, particle_bounds_stamp)) {
+                    for (int si = 0; si < n_samples; ++si) {
+                        if (frustum.contains_point_strict(samples[si])) {
+                            known_visible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!known_visible) {
+                Vector3 bc, be;
+                if (particles::renderer_world_bounds(pr, bc, be, particle_bounds_stamp) &&
+                    !frustum.intersects_aabb(bc, be))
+                    continue;
+            }
         }
         const int q = mat->queue();
         Vector3 sort_pos{0, 0, 0};
@@ -3374,24 +3558,17 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 if (!pt->parent && pt->class_id != ClassID::RectTransform) {
                     sort_pos = pt->local_position;
                 } else {
-                    const Matrix4& pw = tcache.resolve(pt).world;
+                    const Matrix4& pw = tcache.world_at(tcache.resolve_idx(pt));
                     sort_pos = {pw.m[12], pw.m[13], pw.m[14]};
                 }
             }
         } else {
             sort_pos = particles::renderer_sort_position(pr);
         }
-        Drawable d;
-        d.kind = Drawable::ParticleR;
-        d.obj = pr;
-        d.transparent = q > 2500;
-        d.sorting_layer_order = sorting_layer_order_cached(uint32_t(pr->sorting_layer_id));
-        d.sorting_order = pr->sorting_order;
-        d.queue = q;
         // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
-        d.dist = distance_of(sort_pos) + pr->sorting_fudge;
-        d.tie = pr->creation;
-        push_drawable(d);
+        push_drawable(Drawable::ParticleR, pr, 0, 0, q > 2500,
+                      sorting_layer_order_cached(uint32_t(pr->sorting_layer_id)), pr->sorting_order, q,
+                      distance_of(sort_pos) + pr->sorting_fudge, pr->creation);
     }
 
     if (have_canvases) {
@@ -3402,16 +3579,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         for (Canvas* c : cam_canvases) {
             Vector3 wp{0, 0, 0};
             if (c->game_object && c->game_object->transform()) wp = c->game_object->transform()->position();
-            Drawable d;
-            d.kind = Drawable::CanvasC;
-            d.obj = c;
-            d.transparent = true;
-            d.sorting_layer_order = sorting_layer_order_cached(uint32_t(c->effective_sorting_layer_id()));
-            d.sorting_order = c->effective_sorting_order();
-            d.queue = 3000;
-            d.dist = distance_of(wp);
-            d.tie = c->creation;
-            push_drawable(d);
+            push_drawable(Drawable::CanvasC, c, 0, 0, true,
+                          sorting_layer_order_cached(uint32_t(c->effective_sorting_layer_id())),
+                          c->effective_sorting_order(), 3000, distance_of(wp), c->creation);
         }
     }
 
@@ -3425,66 +3595,48 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
             collect_tilemap_items(cam, items);
         }
         for (const TilemapItem& it : items) {
-            Drawable d;
-            d.kind = Drawable::TilemapR;
-            d.obj = it.renderer;
-            d.sub = it.tile;
-            d.transparent = it.queue > 2500;
-            d.sorting_layer_order = sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id));
-            d.sorting_order = it.renderer->sorting_order;
-            d.queue = it.queue;
-            d.dist = distance_of(it.world_pos);
-            d.tie = it.renderer->creation;
-            push_drawable(d);
+            push_drawable(Drawable::TilemapR, it.renderer, 0, it.tile, it.queue > 2500,
+                          sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id)),
+                          it.renderer->sorting_order, it.queue, distance_of(it.world_pos), it.renderer->creation);
         }
     }
 
-    if (list.empty()) return;
+    if (raw_items.empty()) return;
 
-    // std::sort needs a strict weak order; a NaN distance (NaN transform or sort position) would compare tied
-    // with everything and let introsort run past the range. Give NaN a fixed place (farthest) first.
-    for (Drawable& d : list)
-        if (std::isnan(d.dist)) d.dist = std::numeric_limits<float>::infinity();
-
-    auto cmp_full = [](const Drawable& a, const Drawable& b) {
+    auto cmp_full = [](const FullSortItem& a, const FullSortItem& b) {
         if (a.transparent != b.transparent) return !a.transparent;
         if (!a.transparent) {
             if (a.queue != b.queue) return a.queue < b.queue;
             if (a.dist != b.dist) return a.dist < b.dist;
             if (a.tie != b.tie) return a.tie < b.tie;
-            return a.order_idx < b.order_idx;
+            return a.idx < b.idx;
         }
         if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
         if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
         if (a.queue != b.queue) return a.queue < b.queue;
         if (a.dist != b.dist) return a.dist > b.dist;
         if (a.tie != b.tie) return a.tie < b.tie;
-        return a.order_idx < b.order_idx;
+        return a.idx < b.idx;
     };
 
-    if (use_fast && all_keys_packed) {
-        for (Drawable& d : list) {
-            const uint32_t dk = float_order_key(d.dist);
-            d.key1 = (uint64_t(d.transparent ? ~dk : dk) << 32) | uint64_t(d.tie);
-        }
-        auto cmp_fast = [](const Drawable& a, const Drawable& b) {
-            if (a.key0 != b.key0) return a.key0 < b.key0;
-            if (a.key1 != b.key1) return a.key1 < b.key1;
-            return a.order_idx < b.order_idx;
-        };
-        if (use_shared) {
-            if (shared_cam_perms.size() > 64) shared_cam_perms.clear();
-            sort_drawables_incremental(list, shared_sort_scratch, shared_cam_perms[cam->instance_id], cmp_fast);
-        } else {
-            if (!std::is_sorted(list.begin(), list.end(), cmp_fast))
-                std::sort(list.begin(), list.end(), cmp_fast);
-        }
-    } else if (use_fast && use_shared) {
+    const size_t n = raw_items.size();
+    std::vector<uint32_t>* perm_ptr = &own_perm;
+    if (use_fast && use_shared) {
         if (shared_cam_perms.size() > 64) shared_cam_perms.clear();
-        sort_drawables_incremental(list, shared_sort_scratch, shared_cam_perms[cam->instance_id], cmp_full);
-    } else {
-        std::sort(list.begin(), list.end(), cmp_full);
+        perm_ptr = &shared_cam_perms[cam->instance_id];
     }
+    if (use_fast && all_keys_packed) {
+        sort_keys_incremental(sort_keys, *perm_ptr);
+    } else if (use_fast) {
+        sort_full_incremental(full_sort, *perm_ptr, cmp_full);
+    } else {
+        std::sort(full_sort.begin(), full_sort.end(), cmp_full);
+        perm_ptr->resize(n);
+        for (size_t k = 0; k < n; k++) (*perm_ptr)[k] = full_sort[k].idx;
+    }
+    list.resize(n);
+    const std::vector<uint32_t>& perm = *perm_ptr;
+    for (size_t k = 0; k < n; k++) list[k] = raw_items[perm[k]];
     sc_cull.reset();
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
@@ -3548,7 +3700,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         for (size_t p = lo; p < hi;) {
             auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
             if (srp->draw_mode == 0 && srp->sprite->positions.size() > kMaxSpriteBatchVertices) {
-                draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+                draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat);
                 ++p;
                 continue;
             }
@@ -3559,7 +3711,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 ++sub_end;
             }
             if (sub_end == p + 1) {
-                draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+                draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat);
                 ++p;
                 continue;
             }
@@ -3571,7 +3723,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 batch_idx.clear();
                 while (built_end < sub_end) {
                     auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
-                    if (!append_sprite_to_pos_uv_batch(srn, worlds[list[built_end].world_idx], xform_order,
+                    if (!append_sprite_to_pos_uv_batch(srn, tcache.world_at(list[built_end].world_idx), xform_order,
                                                        kMaxSpriteBatchVertices, batch_pos_uv, batch_idx))
                         break;
                     ++built_end;
@@ -3586,7 +3738,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                 batch_idx.clear();
                 while (built_end < sub_end) {
                     auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
-                    if (!append_sprite_to_interleaved_batch(srn, worlds[list[built_end].world_idx], xform_order,
+                    if (!append_sprite_to_interleaved_batch(srn, tcache.world_at(list[built_end].world_idx), xform_order,
                                                             kMaxSpriteBatchVertices, batch_verts, batch_idx))
                         break;
                     ++built_end;
@@ -3597,7 +3749,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                     continue;
                 }
             }
-            draw_sprite_renderer(srp, worlds[list[p].world_idx], k0.mat);
+            draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat);
             ++p;
         }
     };
@@ -3623,10 +3775,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
                                                                    xform_order)) {
                             const SpriteBatchKey k0 =
-                                sprite_batch_key_impl(sr0, worlds[d.world_idx], allow_static_batch, mat0);
+                                sprite_batch_key_impl(sr0, tcache.world_at(d.world_idx), allow_static_batch, mat0);
                             if (k0.ok) {
                                 const SpriteBatchKey k1 = sprite_batch_key_impl(
-                                    sr1, worlds[list[i + 1].world_idx], allow_static_batch, mat1);
+                                    sr1, tcache.world_at(list[i + 1].world_idx), allow_static_batch, mat1);
                                 if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
                                     k1.alpha_tex == k0.alpha_tex) {
                                     // Scan maximal consecutive compatible run (capping total simple vertices at 65535).
@@ -3644,7 +3796,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                         if (!matn) matn = default_sprite_material();
                                         if (matn != k0.mat) break;
                                         const SpriteBatchKey kn = sprite_batch_key_impl(
-                                            sr, worlds[list[end].world_idx], allow_static_batch, matn);
+                                            sr, tcache.world_at(list[end].world_idx), allow_static_batch, matn);
                                         if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex) break;
                                         const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
                                         if (run_verts + sv > 65535u) break;
@@ -3703,7 +3855,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                     const Drawable& dr = list[i + r];
                                                     auto* sr = static_cast<SpriteRenderer*>(dr.obj);
                                                     if (!StaticSpriteBatchCache::member_equals(
-                                                            entry->members[r], sr, world_vers[dr.world_idx])) {
+                                                            entry->members[r], sr, tcache.world_ver_at(dr.world_idx))) {
                                                         unchanged = false;
                                                         break;
                                                     }
@@ -3741,8 +3893,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                         for (size_t r = i; r < end; ++r) {
                                                             auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
                                                             if (!append_sprite_to_pos_uv_batch(
-                                                                    sr, worlds[list[r].world_idx], xform_order, 65535u,
-                                                                    batch_pos_uv, batch_idx)) {
+                                                                    sr, tcache.world_at(list[r].world_idx), xform_order,
+                                                                    65535u, batch_pos_uv, batch_idx)) {
                                                                 built_ok = false;
                                                                 break;
                                                             }
@@ -3754,8 +3906,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                         for (size_t r = i; r < end; ++r) {
                                                             auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
                                                             if (!append_sprite_to_interleaved_batch(
-                                                                    sr, worlds[list[r].world_idx], xform_order, 65535u,
-                                                                    batch_verts, batch_idx)) {
+                                                                    sr, tcache.world_at(list[r].world_idx), xform_order,
+                                                                    65535u, batch_verts, batch_idx)) {
                                                                 built_ok = false;
                                                                 break;
                                                             }
@@ -3812,7 +3964,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                 for (size_t r = 0; r < rcount; ++r) {
                                                     const Drawable& dr = list[i + r];
                                                     entry->members[r] = StaticSpriteBatchCache::snapshot_member(
-                                                        static_cast<SpriteRenderer*>(dr.obj), world_vers[dr.world_idx]);
+                                                        static_cast<SpriteRenderer*>(dr.obj),
+                                                        tcache.world_ver_at(dr.world_idx));
                                                 }
                                             }
                                         } else {
@@ -3855,7 +4008,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                                 for (size_t r = 0; r < rcount; ++r) {
                                                     const Drawable& dr = list[i + r];
                                                     ne.members.push_back(StaticSpriteBatchCache::snapshot_member(
-                                                        static_cast<SpriteRenderer*>(dr.obj), world_vers[dr.world_idx]));
+                                                        static_cast<SpriteRenderer*>(dr.obj),
+                                                        tcache.world_ver_at(dr.world_idx)));
                                                 }
                                                 g_static_sprite_batches.entries.push_back(std::move(ne));
                                             }
@@ -3871,12 +4025,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                             }
                         }
                     }
-                    draw_sprite_renderer(sr0, worlds[d.world_idx], mat0);
+                    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0);
                     break;
                 }
-                case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), worlds[d.world_idx]); break;
+                case Drawable::MeshR:
+                    draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), tcache.world_at(d.world_idx));
+                    break;
                 case Drawable::ShapeR:
-                    draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), worlds[d.world_idx]);
+                    draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), tcache.world_at(d.world_idx));
                     break;
                 case Drawable::LineR: {
                     auto* lr0 = static_cast<LineRenderer*>(d.obj);

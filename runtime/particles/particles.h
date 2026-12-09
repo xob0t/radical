@@ -549,6 +549,11 @@ Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
 // Pass a non-negative `cache_stamp` (e.g. player frame count) to reuse results across cameras within one frame.
 bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents,
                            int64_t cache_stamp = -1);
+// O(1) world-space sample positions (up to 3 live particles: first, middle, last) for frustum early-accept
+// before paying for a full per-particle renderer_world_bounds() scan. Returns false if unavailable or if
+// a cached world-bounds result for `cache_stamp` already exists.
+bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3], int& count,
+                                  int64_t cache_stamp = -1);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
 // Batch key for merging consecutive compatible ParticleSystemRenderers into one transient draw call.

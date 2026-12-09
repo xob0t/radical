@@ -1200,9 +1200,11 @@ void Transform::unlink_transform() {
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
         mark_transform_changed();
+        bump_transform_reparent_generation();
     }
     std::vector<Transform*> detached;
     detached.swap(children);
+    if (!detached.empty()) bump_transform_reparent_generation();
     for (Transform* child : detached) {
         if (child && child->parent == this) {
             child->parent = nullptr;
@@ -1218,6 +1220,7 @@ void Transform::unlink_transform() {
 }
 
 void Transform::on_retire() {
+    render_world_slot = ~uint32_t(0);
     unlink_transform();
     Component::on_retire();
 }
@@ -1512,6 +1515,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     }
     if (old_parent) old_parent->bump_subtree_structure();
     parent = new_parent;
+    bump_transform_reparent_generation();
     if (parent) {
         parent->children.push_back(this);
         parent->bump_subtree_structure();
@@ -1593,11 +1597,20 @@ void RectTransform::set_local_position(const Vector3& lp) {
 }
 
 static std::atomic<uint64_t> g_transform_change_gen{1};
+static std::atomic<uint64_t> g_transform_reparent_gen{1};
 
 uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_acquire); }
 
 uint64_t bump_transform_change_generation() noexcept {
     return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t transform_reparent_generation() noexcept {
+    return g_transform_reparent_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_transform_reparent_generation() noexcept {
+    return g_transform_reparent_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};

@@ -27,6 +27,7 @@ public:
 
     Texture2D* texture = nullptr;
     Texture2D* alpha_texture = nullptr;
+    uint32_t bounds_ver = 1;  // bumped whenever local bounds / pivot_norm change
     std::vector<SecondaryTexture> secondary_textures;
 
     Rect rect{0, 0, 0, 0};            // pixels in texture space
@@ -115,6 +116,14 @@ public:
     size_t shared_material_count() const;
     size_t material_count() const;
     Material* active_material(size_t index = 0) const;
+    // Inline fast path for the common material slot 0 (no Rare block -> single pointer check).
+    Material* active_material_0() const {
+        if (!rare_) {
+            Material* m = has_primary_shared_ ? primary_shared_material_ : nullptr;
+            return (m && !m->is_destroyed()) ? m : nullptr;
+        }
+        return active_material(0);
+    }
     Material* shared_material(size_t index = 0) const;
     Material* get_or_clone_material(size_t index = 0);
     void push_shared_material(Material* m);
@@ -159,19 +168,30 @@ public:
     int32_t tile_mode = 0;          // 0 Continuous, 1 Adaptive
     int32_t sprite_sort_point = 0;  // 0 Center, 1 Pivot
 
-    // Cached world AABB & sorting-layer order invalidated on Transform world_ver, local bounds, or sorting layer change.
+    // Cached world AABB, pivot world position, and sorting-layer order invalidated on Transform world_ver,
+    // sprite/local bounds, or sorting layer change. Hot hit-check + AABB fields sit first for L1D locality.
     struct CullCache {
         const Transform* transform = nullptr;
-        uint32_t transform_creation = 0;
+        const Sprite* sprite = nullptr;
+        uint64_t graveyard_epoch = 0;
+        uint64_t sprite_bounds_epoch = 0;
         uint32_t world_ver = 0;
-        Vector3 lc{0, 0, 0};
-        Vector3 le{0, 0, 0};
+        uint32_t transform_creation = 0;
+        uint32_t sprite_creation = 0;
+        uint32_t sprite_bounds_ver = 0;
         Vector3 wc{0, 0, 0};
         Vector3 we{0, 0, 0};
-        bool has_extents = false;
+        Vector3 pivot_wp{0, 0, 0};
+        int32_t draw_mode = -1;
         int32_t sl_id = 0;
         uint32_t sl_gen = 0;
         int32_t sl_order = 0;
+        bool has_extents = false;
+        uint8_t flip_bits = 0;
+        // Cold fields touched only on cache miss or Sliced/Tiled mode.
+        Vector2 cached_size{0, 0};
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
     };
     mutable CullCache cull_cache;
 

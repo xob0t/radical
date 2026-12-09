@@ -345,6 +345,34 @@ Vector3 renderer_sort_position(const ParticleSystemRenderer* r) {
     return t ? t->position() : Vector3{0, 0, 0};
 }
 
+bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3], int& count, int64_t cache_stamp) {
+    count = 0;
+    if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
+    const ParticleSystem* ps = system_of(r);
+    if (!ps || ps->particles.empty()) return false;
+    // If full bounds are already cached for this frame stamp, let renderer_world_bounds() hit O(1) directly.
+    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size())
+        return false;
+    const size_t n = ps->particles.size();
+    const size_t idxs[3] = {0, n >> 1, n - 1};
+    const int n_idx = (n == 1) ? 1 : (n == 2 ? 2 : 3);
+    const SystemConfig& c = ps->cfg();
+    if (c.main.simulation_space == 1) {  // World space: particle positions are already world-space.
+        for (int i = 0; i < n_idx; ++i) {
+            const Vector3& wp = ps->particles[idxs[i]].position;
+            if (std::isfinite(wp.x) && std::isfinite(wp.y) && std::isfinite(wp.z)) out[count++] = wp;
+        }
+        return count > 0;
+    }
+    Frame f;
+    if (!make_frame(ps, f)) return false;
+    for (int i = 0; i < n_idx; ++i) {
+        const Vector3 wp = f.to_world(ps->particles[idxs[i]].position);
+        if (std::isfinite(wp.x) && std::isfinite(wp.y) && std::isfinite(wp.z)) out[count++] = wp;
+    }
+    return count > 0;
+}
+
 bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents, int64_t cache_stamp) {
     if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
     const ParticleSystem* ps = system_of(r);
