@@ -1739,41 +1739,68 @@ Object* slot_target(const Slot& s) {
     return o && !o->destroying ? o : nullptr;
 }
 
-// Unity class ids of physics components: 2D and 3D rigidbodies, colliders, joints, effectors, character controllers.
-bool is_physics_class(ClassID cls) {
-    switch (int32_t(cls)) {
-        case 50: case 53: case 58: case 60: case 61: case 66: case 68: case 70: case 72:  // Rigidbody2D, colliders
-        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235: case 255:  // Joint2Ds
-        case 249: case 250: case 251: case 252: case 253: case 254:  // Effector2Ds
-        case 19719996:                                                // TilemapCollider2D
-        case 54: case 56: case 64: case 65: case 135: case 136: case 143: case 146: case 154:  // 3D bodies, colliders
-        case 59: case 138: case 144: case 145: case 153:  // 3D joints
-            return true;
-        default: return false;
-    }
+// Managed classes whose enabling a game declares presentation-only (a sound emitter's OnEnable plays its event):
+// RADICAL_ANIM_PULSE_SCRIPTS, full class names separated by commas, read once. The engine can't tell what a script's
+// OnEnable does, so a script not named here keeps a skipped pulse skipped.
+bool pulse_script_allowed(Il2CppClass* klass) {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> out;
+        if (const char* e = std::getenv("RADICAL_ANIM_PULSE_SCRIPTS")) {
+            std::string_view v(e);
+            while (!v.empty()) {
+                const size_t comma = v.find(',');
+                std::string_view n = v.substr(0, comma);
+                while (!n.empty() && n.front() == ' ') n.remove_prefix(1);
+                while (!n.empty() && n.back() == ' ') n.remove_suffix(1);
+                if (!n.empty()) out.emplace_back(n);
+                if (comma == std::string_view::npos) break;
+                v.remove_prefix(comma + 1);
+            }
+        }
+        return out;
+    }();
+    if (!klass || names.empty()) return false;
+    static std::unordered_map<Il2CppClass*, bool> cache;  // main thread only, like every Animator write
+    auto it = cache.find(klass);
+    if (it != cache.end()) return it->second;
+    const std::string full = class_full_name(klass);
+    const bool ok = std::find(names.begin(), names.end(), full) != names.end();
+    cache.emplace(klass, ok);
+    return ok;
 }
 
-// Whether a pulse a long step skipped on this activation slot may be replayed (collect_missed_pulses). Only where
-// the activation's effect can't be gameplay timing, so replaying it never changes what a run plays out:
-// - never on physics: a replayed collider, rigidbody or joint would exist for a whole later frame a long step
-//   skipped, so a hitbox could hit (or a trigger fire) where sampling the step's end wouldn't;
-// - never on a GameObject whose whole subtree is bare Transforms: such an object is a state flag the game's scripts
-//   read through activeSelf / activeInHierarchy, so its only effect is game logic.
-// What's left is the emitters these pulses exist for: sound, particles, renderers and other OnEnable side effects.
+// A component whose enabling only presents: Transforms, renderers, particles, audio, and the scripts a game named.
+// Everything else (colliders, rigidbodies, joints, Animators, directors, cameras, canvases, unmodelled natives,
+// other scripts) may drive gameplay.
+bool presentation_only(const Component* c) {
+    const ClassID id = c->class_id;
+    if (id == ClassID::Transform || id == ClassID::RectTransform || id == ClassID::MeshFilter ||
+        id == ClassID::ParticleSystem || id == ClassID::AudioSource || class_is_renderer_base(id))
+        return true;
+    if (id != ClassID::MonoBehaviour) return false;
+    Il2CppObject* w = bound_wrapper(c);
+    return w && pulse_script_allowed(il2cpp::il2cpp_object_get_class(w));
+}
+
+// Whether a pulse a long step skipped on this activation slot may be replayed (collect_missed_pulses). Replaying
+// can't be allowed to change gameplay, so only emitters are: every component in the target GameObject's subtree
+// (which the activation enables with it), or the enabled component itself, must be presentation_only, and a subtree
+// of bare Transforms (a state flag scripts read through activeSelf) is never replayed. A collider here would exist
+// for a whole later frame a long step skipped (a hitbox could hit where sampling the step's end wouldn't), and a
+// script's OnEnable may spawn one (a pooled projectile), so either keeps the pulse as sampled.
 // Called only on a frame that replays a pulse, so the subtree walk is off the per-frame path.
 bool pulse_replay_allowed(const Slot& s) {
     Object* o = slot_target(s);
     if (!o) return false;
-    if (s.kind != Kind::Active) return !is_physics_class(o->class_id);
-    auto* go = static_cast<GameObject*>(o);
+    if (s.kind != Kind::Active) return presentation_only(static_cast<const Component*>(o));
     bool payload = false;
-    std::vector<GameObject*> stack{go};
+    std::vector<GameObject*> stack{static_cast<GameObject*>(o)};
     while (!stack.empty()) {
         GameObject* g = stack.back();
         stack.pop_back();
         for (Component* c : g->components) {
-            if (!c) continue;
-            if (is_physics_class(c->class_id)) return false;
+            if (!c || c->destroying) continue;
+            if (!presentation_only(c)) return false;
             if (c->class_id != ClassID::Transform && c->class_id != ClassID::RectTransform) payload = true;
         }
         if (Transform* t = g->transform())

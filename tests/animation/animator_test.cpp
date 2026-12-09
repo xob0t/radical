@@ -3514,11 +3514,12 @@ int main() {
             anim::play(manim, int32_t(h("Mid")), 0, 0.0f, false);
             step(1, 0.18f);
             step(1, 0.05f);  // 0.18 -> 0.23
-            const bool on_frame = on_go->active_self() && beh->enabled && ren->enabled;
+            // A Camera is no emitter (presentation_only): its pulse stays skipped.
+            const bool on_frame = on_go->active_self() && !beh->enabled && ren->enabled;
             step(1, 0.05f);  // 0.23 -> 0.28
             const bool off_next = !on_go->active_self() && !beh->enabled && !ren->enabled;
             expect(on_frame && off_next,
-                   "pulse 28b: Always recovers mid-clip m_IsActive/Behaviour/Renderer ON-pulses for 1 frame");
+                   "pulse 28b: Always recovers mid-clip m_IsActive/Renderer ON-pulses for 1 frame, not a Camera's m_Enabled");
 
             step(1, 0.10f);  // 0.28 -> 0.38
             pulse_log.clear();

@@ -56,8 +56,9 @@ size_t active_fixed_animator_count();
 //   EntryOnly - (PC default) replay pulses that start at a freshly entered state's entry time, where its entry-time
 //               AnimationEvents fire too (the Animator otherwise first samples the entry time plus dt);
 //   Always    - (PS Vita default) also replay mid-clip pulses crossed entirely within a frame step.
-// Either way only emitters are replayed, never physics or bare state-flag GameObjects (pulse_replay_allowed in
-// animator.cpp), so gameplay timing is what sampling the step's end gives.
+// Either way only emitters are replayed (pulse_replay_allowed in animator.cpp): every component the pulse enables
+// must be a Transform, renderer, ParticleSystem, AudioSource or a script RADICAL_ANIM_PULSE_SCRIPTS names, so gameplay
+// is what sampling the step's end gives.
 // Overridable via RADICAL_ANIM_PRESERVE_PULSES=0|off|entry|1|on|always when not set explicitly.
 enum class DiscretePulseMode : uint8_t { Off = 0, EntryOnly = 1, Always = 2 };
 void set_discrete_pulse_mode(DiscretePulseMode mode);
