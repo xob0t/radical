@@ -28,6 +28,8 @@
 extern "C" int radical_io_open(const char* path, int flags, int mode, int held) __attribute__((weak));
 extern "C" int radical_io_close(int fd, int held) __attribute__((weak));
 extern "C" int radical_vita_stat_cache_get_kind(const char* path) __attribute__((weak));
+extern "C" int64_t radical_vita_stat_cache_get_file_size(const char* path) __attribute__((weak));
+extern "C" int radical_vita_stat_cache_probe_parent_dir(const char* path) __attribute__((weak));
 extern "C" uint64_t radical_vita_stat_cache_generation() __attribute__((weak));
 extern "C" void radical_vita_stat_cache_put_stat(uint64_t expected_gen, const char* path, int kind, int64_t size,
                                                  int64_t ctime_ft, int64_t atime_ft, int64_t mtime_ft)
@@ -219,6 +221,10 @@ int dn2cpp_pal_path_kind(const char* path) {
         if (cached >= 0) return cached;
     }
     PAL_PROFILE_SCOPE(prof_pk, "win32io: pal_path_kind");
+    if (radical_vita_stat_cache_probe_parent_dir) {
+        int probed = radical_vita_stat_cache_probe_parent_dir(path);
+        if (probed >= 0) return probed;
+    }
     uint64_t gen = radical_vita_stat_cache_generation ? radical_vita_stat_cache_generation() : 0;
     SceIoStat st{};
     int rc = sceIoGetstat(path, &st);
@@ -314,46 +320,77 @@ int dn2cpp_pal_read_file(const char* path, std::string& out) {
     if (!path || !*path) return EINVAL;
 #ifdef __vita__
     uint64_t gen = radical_vita_stat_cache_generation ? radical_vita_stat_cache_generation() : 0;
+    const int64_t cached_size =
+        radical_vita_stat_cache_get_file_size ? radical_vita_stat_cache_get_file_size(path) : -1;
     int fd = radical_io_open ? radical_io_open(path, SCE_O_RDONLY, 0, 1) : sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return sce_rc_to_errno(fd);
 
     int err = 0;
-    SceIoStat st{};
     bool sized = false;
-    if (sceIoGetstatByFd(fd, &st) >= 0) {
-        if (SCE_S_ISDIR(st.st_mode)) {
-            if (radical_vita_stat_cache_put_stat) {
-                radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_DIR, 0,
+    if (cached_size > 0) {
+        sized = true;
+        const size_t expected = static_cast<size_t>(cached_size);
+        out.resize(expected);
+        size_t pos = 0;
+        while (pos < expected) {
+            int rc = sceIoRead(fd, out.data() + pos, static_cast<SceSize>(expected - pos));
+            if (rc < 0) {
+                err = sce_rc_to_errno(rc);
+                break;
+            }
+            if (rc == 0) break;
+            pos += static_cast<size_t>(rc);
+        }
+        // The cached size is a hint: a file that grew since it was cached (written by something that doesn't go
+        // through the cache) is read to its end all the same.
+        for (bool more = (err == 0 && pos == expected); more;) {
+            if (out.size() - pos < 4096) out.resize(pos + 4096);
+            int rc = sceIoRead(fd, out.data() + pos, 4096);
+            if (rc < 0) {
+                err = sce_rc_to_errno(rc);
+                break;
+            }
+            if (rc == 0) break;
+            pos += static_cast<size_t>(rc);
+        }
+        out.resize(pos);
+    } else {
+        SceIoStat st{};
+        if (sceIoGetstatByFd(fd, &st) >= 0) {
+            if (SCE_S_ISDIR(st.st_mode)) {
+                if (radical_vita_stat_cache_put_stat) {
+                    radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_DIR, 0,
+                                                     radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
+                                                     radical::win32shim::sce_datetime_to_filetime(st.st_atime),
+                                                     radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
+                }
+                if (radical_io_close) radical_io_close(fd, 1);
+                else sceIoClose(fd);
+                return EISDIR;
+            }
+            if (radical_vita_stat_cache_put_stat && SCE_S_ISREG(st.st_mode)) {
+                int64_t sz = st.st_size > 0 ? static_cast<int64_t>(st.st_size) : 0;
+                radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_FILE, sz,
                                                  radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
                                                  radical::win32shim::sce_datetime_to_filetime(st.st_atime),
                                                  radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
             }
-            if (radical_io_close) radical_io_close(fd, 1);
-            else sceIoClose(fd);
-            return EISDIR;
-        }
-        if (radical_vita_stat_cache_put_stat && SCE_S_ISREG(st.st_mode)) {
-            int64_t sz = st.st_size > 0 ? static_cast<int64_t>(st.st_size) : 0;
-            radical_vita_stat_cache_put_stat(gen, path, DN2CPP_PAL_PATH_FILE, sz,
-                                             radical::win32shim::sce_datetime_to_filetime(st.st_ctime),
-                                             radical::win32shim::sce_datetime_to_filetime(st.st_atime),
-                                             radical::win32shim::sce_datetime_to_filetime(st.st_mtime));
-        }
-        if (st.st_size > 0) {
-            sized = true;
-            const size_t expected = static_cast<size_t>(st.st_size);
-            out.resize(expected);
-            size_t pos = 0;
-            while (pos < expected) {
-                int rc = sceIoRead(fd, out.data() + pos, static_cast<SceSize>(expected - pos));
-                if (rc < 0) {
-                    err = sce_rc_to_errno(rc);
-                    break;
+            if (st.st_size > 0) {
+                sized = true;
+                const size_t expected = static_cast<size_t>(st.st_size);
+                out.resize(expected);
+                size_t pos = 0;
+                while (pos < expected) {
+                    int rc = sceIoRead(fd, out.data() + pos, static_cast<SceSize>(expected - pos));
+                    if (rc < 0) {
+                        err = sce_rc_to_errno(rc);
+                        break;
+                    }
+                    if (rc == 0) break;
+                    pos += static_cast<size_t>(rc);
                 }
-                if (rc == 0) break;
-                pos += static_cast<size_t>(rc);
+                out.resize(pos);
             }
-            out.resize(pos);
         }
     }
     if (err == 0 && (!sized || !out.empty())) {

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -49,6 +50,7 @@
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 
 namespace radical::player {
 
@@ -94,8 +96,26 @@ const char* class_assembly_name(Il2CppClass* klass);
 
 std::unordered_map<Il2CppClass*, Messages> g_messages;
 
+// uGUI's UIBehaviour declares these messages as empty virtuals: a script that doesn't override one has nothing to run,
+// so the lookup stops there instead of sending every UI component an empty call on each activation.
+bool is_noop_uibehaviour_message(Il2CppClass* owner, const char* name, uint32_t argc) {
+    if (argc != 0 || !owner || !il2cpp::il2cpp_class_get_name || !il2cpp::il2cpp_class_get_namespace) return false;
+    const char* cname = il2cpp::il2cpp_class_get_name(owner);
+    const char* ns = il2cpp::il2cpp_class_get_namespace(owner);
+    if (!cname || !ns || std::strcmp(cname, "UIBehaviour") != 0 || std::strcmp(ns, "UnityEngine.EventSystems") != 0)
+        return false;
+    return std::strcmp(name, "Awake") == 0 || std::strcmp(name, "OnEnable") == 0 || std::strcmp(name, "Start") == 0 ||
+           std::strcmp(name, "OnDisable") == 0 || std::strcmp(name, "OnDestroy") == 0 ||
+           std::strcmp(name, "OnRectTransformDimensionsChange") == 0 ||
+           std::strcmp(name, "OnBeforeTransformParentChanged") == 0 ||
+           std::strcmp(name, "OnTransformParentChanged") == 0 ||
+           std::strcmp(name, "OnDidApplyAnimationProperties") == 0 ||
+           std::strcmp(name, "OnCanvasGroupChanged") == 0 || std::strcmp(name, "OnCanvasHierarchyChanged") == 0;
+}
+
 const MethodInfo* find_message(Il2CppClass* klass, const char* name, uint32_t argc) {
     for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
+        if (is_noop_uibehaviour_message(k, name, argc)) return nullptr;
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (il2cpp::il2cpp_method_get_param_count(m) == argc && il2cpp::il2cpp_method_is_instance(m) &&
@@ -2548,18 +2568,91 @@ HierarchyMessageObserver g_hierarchy_observer = nullptr;
 }  // namespace detail
 
 namespace {
-// A hierarchy message's method on a class (cached), null when the class has none.
-const MethodInfo* hierarchy_method(Il2CppClass* klass, const char* message) {
-    static std::map<std::pair<Il2CppClass*, std::string>, const MethodInfo*> cache;
-    auto key = std::make_pair(klass, std::string(message));
-    auto it = cache.find(key);
-    if (it == cache.end()) it = cache.emplace(key, find_message(klass, message, 0)).first;
-    return it->second;
+struct HierarchyMethodEntry {
+    const MethodInfo* method = nullptr;
+    std::string phase;
+};
+
+// Per-message cache of (MethodInfo*, pre-formatted phase label), keyed directly by Il2CppClass* for well-known
+// hierarchy messages so steady-state dispatch does zero string allocations.
+std::unordered_map<Il2CppClass*, HierarchyMethodEntry>& hierarchy_method_map(const char* message) {
+    if (std::strcmp(message, "OnCanvasGroupChanged") == 0) {
+        static std::unordered_map<Il2CppClass*, HierarchyMethodEntry> m;
+        return m;
+    }
+    if (std::strcmp(message, "OnTransformParentChanged") == 0) {
+        static std::unordered_map<Il2CppClass*, HierarchyMethodEntry> m;
+        return m;
+    }
+    if (std::strcmp(message, "OnRectTransformDimensionsChange") == 0) {
+        static std::unordered_map<Il2CppClass*, HierarchyMethodEntry> m;
+        return m;
+    }
+    if (std::strcmp(message, "OnCanvasHierarchyChanged") == 0) {
+        static std::unordered_map<Il2CppClass*, HierarchyMethodEntry> m;
+        return m;
+    }
+    static std::unordered_map<std::string, std::unordered_map<Il2CppClass*, HierarchyMethodEntry>> other;
+    return other[message];
+}
+
+const HierarchyMethodEntry& hierarchy_method_entry(std::unordered_map<Il2CppClass*, HierarchyMethodEntry>& map,
+                                                   Il2CppClass* klass, const char* message) {
+    auto it = map.find(klass);
+    if (it != map.end()) return it->second;
+    HierarchyMethodEntry entry;
+    entry.method = find_message(klass, message, 0);
+    if (entry.method) entry.phase = managed::class_full_name(klass) + "." + message;
+    return map.emplace(klass, std::move(entry)).first->second;
+}
+
+std::vector<std::vector<int32_t>>& hierarchy_id_scratch_pool() {
+    static std::vector<std::vector<int32_t>> pool;
+    return pool;
+}
+
+struct HierarchyIdScratchScope {
+    std::vector<int32_t> ids;
+    HierarchyIdScratchScope() {
+        auto& pool = hierarchy_id_scratch_pool();
+        if (!pool.empty()) {
+            ids = std::move(pool.back());
+            pool.pop_back();
+            ids.clear();
+        }
+    }
+    ~HierarchyIdScratchScope() {
+        ids.clear();
+        auto& pool = hierarchy_id_scratch_pool();
+        if (pool.size() < 8) pool.push_back(std::move(ids));
+    }
+};
+
+// Every script in the tree (inactive subtrees too: a handler may activate one mid-delivery, and delivery re-checks
+// each script then), less those whose class has no handler for `message` (a script's class never changes).
+template <bool kObserved>
+void collect_hierarchy_mb_ids(GameObject* node, std::unordered_map<Il2CppClass*, HierarchyMethodEntry>& map,
+                              const char* message, std::vector<int32_t>& out) {
+    if (!node) return;
+    for (Component* c : node->components) {
+        if (!c || c->class_id != ClassID::MonoBehaviour) continue;
+        if constexpr (!kObserved) {
+            Il2CppClass* klass = static_cast<MonoBehaviour*>(c)->managed_class.load(std::memory_order_acquire);
+            if (klass && !hierarchy_method_entry(map, klass, message).method) continue;
+        }
+        out.push_back(c->instance_id);
+    }
+    if (Transform* t = node->transform()) {
+        for (Transform* ch : t->children) {
+            if (ch && ch->game_object) collect_hierarchy_mb_ids<kObserved>(ch->game_object, map, message, out);
+        }
+    }
 }
 
 // The delivery loop, made twice so a build whose test hook is unset (every build of radical) pays nothing per script.
 template <bool kObserved>
-void deliver_hierarchy_message(const std::vector<int32_t>& ids, const char* message) {
+void deliver_hierarchy_message(const std::vector<int32_t>& ids,
+                               std::unordered_map<Il2CppClass*, HierarchyMethodEntry>& map, const char* message) {
     for (int32_t id : ids) {
         MonoBehaviour* mb = live_mono_behaviour(id);
         // Like SendMessage: disabled scripts get it too, scripts on inactive objects don't.
@@ -2569,28 +2662,27 @@ void deliver_hierarchy_message(const std::vector<int32_t>& ids, const char* mess
         if constexpr (kObserved) detail::g_hierarchy_observer(id, message);
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
-        const MethodInfo* method = hierarchy_method(klass, message);
-        if (!method) continue;
-        icalls::set_phase(managed::class_full_name(klass) + "." + message);
-        send(mb, method, message);
+        const HierarchyMethodEntry& entry = hierarchy_method_entry(map, klass, message);
+        if (!entry.method) continue;
+        icalls::set_phase(entry.phase);
+        send(mb, entry.method, message);
     }
 }
 }  // namespace
 
 void send_hierarchy_message(GameObject* root, const char* message) {
     if (!root || root->destroyed || root->destroying || root->persistent_asset || !active_in_hierarchy(root)) return;
-    std::vector<GameObject*> tree;
-    collect_hierarchy(root, tree);
-    std::vector<int32_t> ids;
-    for (GameObject* g : tree)
-        for (Component* c : g->components)
-            if (c && c->class_id == ClassID::MonoBehaviour) ids.push_back(c->instance_id);
+    auto& map = hierarchy_method_map(message);
+    HierarchyIdScratchScope scratch;
+    if (detail::g_hierarchy_observer) collect_hierarchy_mb_ids<true>(root, map, message, scratch.ids);
+    else collect_hierarchy_mb_ids<false>(root, map, message, scratch.ids);
+    if (scratch.ids.empty()) return;
     struct PhaseGuard {
         std::string saved = icalls::current_phase();
         ~PhaseGuard() { icalls::set_phase(saved); }
     } guard;
-    if (detail::g_hierarchy_observer) deliver_hierarchy_message<true>(ids, message);
-    else deliver_hierarchy_message<false>(ids, message);
+    if (detail::g_hierarchy_observer) deliver_hierarchy_message<true>(scratch.ids, map, message);
+    else deliver_hierarchy_message<false>(scratch.ids, map, message);
 }
 
 void apply_settings() {
@@ -4538,26 +4630,184 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     return stats;
 }
 
+namespace {
+// Bitmask of target object categories reachable via for_each_native_ref(), used by still_referenced_scene_objects()
+// to skip live objects that cannot possibly reference any ClassID present in `doomed` (e.g. a settings-only scene
+// unload holding only RenderSettings/LightmapSettings/NavMeshSettings skips ~99.5% of live objects).
+enum NativeRefMask : uint32_t {
+    kRefNone = 0,
+    kRefGameObject = 1u << 0,
+    kRefComponent = 1u << 1,
+    kRefTransform = 1u << 2,
+    kRefCamera = 1u << 3,
+    kRefTexture = 1u << 4,
+    kRefMaterial = 1u << 5,
+    kRefShader = 1u << 6,
+    kRefSprite = 1u << 7,
+    kRefMesh = 1u << 8,
+    kRefAnim = 1u << 9,
+    kRefAudioClip = 1u << 10,
+    kRefPhysMat2D = 1u << 11,
+    kRefOther = 1u << 12,
+    kRefAll = ~0u,
+};
+
+uint32_t object_ref_category(const Object* o) {
+    switch (o->class_id) {
+        case ClassID::GameObject:
+            return kRefGameObject;
+        case ClassID::Transform:
+        case ClassID::RectTransform:
+            return kRefTransform | kRefComponent;
+        case ClassID::Camera:
+            return kRefCamera | kRefComponent;
+        case ClassID::Texture:
+        case ClassID::Texture2D:
+        case ClassID::RenderTexture:
+            return kRefTexture;
+        case ClassID::Material:
+            return kRefMaterial;
+        case ClassID::Shader:
+            return kRefShader;
+        case ClassID::Sprite:
+            return kRefSprite;
+        case ClassID::Mesh:
+            return kRefMesh;
+        case ClassID::AnimationClip:
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController:
+            return kRefAnim;
+        case ClassID::AudioClip:
+            return kRefAudioClip;
+        case ClassID::PhysicsMaterial2D:
+            return kRefPhysMat2D;
+        case ClassID::MonoBehaviour:
+            // Standalone ScriptableObjects have game_object == nullptr and aren't in GameObject::components.
+            return static_cast<const MonoBehaviour*>(o)->game_object ? kRefComponent : kRefOther;
+        case ClassID::Placeholder:
+            // Non-component placeholders (RenderSettings, LightmapSettings, NavMeshSettings, Avatar, ...) aren't components.
+            return static_cast<const Placeholder*>(o)->component ? (kRefComponent | kRefOther) : kRefOther;
+        default:
+            return o->is_component() ? (kRefComponent | kRefOther) : kRefOther;
+    }
+}
+
+// Conservative superset of target categories that for_each_native_ref() can emit for an object of class `id`
+// (`component`: whether it is a component, so it references its GameObject).
+uint32_t source_ref_mask(ClassID id, bool component) {
+    uint32_t mask = component ? kRefGameObject : kRefNone;
+    switch (id) {
+        case ClassID::GameObject:
+            return kRefComponent | kRefTransform | kRefCamera;
+        case ClassID::Transform:
+        case ClassID::RectTransform:
+            return mask | kRefTransform;
+        case ClassID::Camera:
+            return mask | kRefTexture;
+        case ClassID::Canvas:
+            return mask | kRefCamera;
+        case ClassID::CanvasRenderer:
+            return mask | kRefMesh | kRefTexture | kRefMaterial;
+        case ClassID::Sprite:
+            return kRefTexture;
+        case ClassID::SpriteRenderer:
+        case ClassID::SpriteMask:
+        case ClassID::SpriteShapeRenderer:
+            return mask | kRefMaterial | kRefTexture | kRefSprite;
+        case ClassID::MeshRenderer:
+        case ClassID::TilemapRenderer:
+        case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
+            return mask | kRefMaterial | kRefTexture;
+        case ClassID::ParticleSystemRenderer:
+            return mask | kRefMaterial | kRefTexture | kRefMesh;
+        case ClassID::MeshFilter:
+            return mask | kRefMesh;
+        case ClassID::ParticleSystem:
+            return mask | kRefTransform | kRefSprite | kRefComponent | kRefTexture;
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController:
+            return kRefAnim;
+        case ClassID::AudioSource:
+            return mask | kRefAudioClip;
+        case ClassID::Material:
+            return kRefShader | kRefTexture;
+        case ClassID::Rigidbody2D:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+            return mask | kRefPhysMat2D;
+        case ClassID::Tilemap:
+        case ClassID::Animator:
+        case ClassID::AnimationClip:
+        case ClassID::PlayableDirector:
+            // These hold untyped instance IDs / PPtrs that can point to any Object class.
+            return kRefAll;
+        default:
+            return mask;
+    }
+}
+
+uint32_t source_ref_mask(const Object* o) { return source_ref_mask(o->class_id, o->is_component()); }
+
+// Asset classes whose native references come only from their serialized data, which the engine never rewrites:
+// a persistent one can't reach a scene object. (A script that rewires an asset to a scene object has seen it, and a
+// seen object is never doomed.)
+bool refs_only_serialized(ClassID id) {
+    return id == ClassID::AnimationClip || id == ClassID::AnimatorController;
+}
+}  // namespace
+
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed) {
     std::unordered_set<Object*> kept;
     if (doomed.empty()) return kept;
-    const std::unordered_set<Object*> doomed_set(doomed.begin(), doomed.end());
+    uint32_t doomed_mask = kRefNone;
+    for (Object* o : doomed)
+        if (o) doomed_mask |= object_ref_category(o);
+    if (doomed_mask == kRefNone) return kept;
+
+    const bool small_doomed = doomed.size() <= 16;
+    std::unordered_set<Object*> doomed_set;
+    if (!small_doomed) doomed_set.insert(doomed.begin(), doomed.end());
+    auto is_doomed = [&](Object* target) -> bool {
+        if (!target) return false;
+        if (small_doomed) {
+            for (Object* d : doomed)
+                if (d == target) return true;
+            return false;
+        }
+        return doomed_set.count(target) != 0;
+    };
+
     std::vector<Object*> work;
     auto reach = [&](Object* target) {
-        if (target && doomed_set.count(target) && kept.insert(target).second) work.push_back(target);
+        if (is_doomed(target) && kept.insert(target).second) work.push_back(target);
     };
-    // Roots: every live object outside the dying set. Copied out of the snapshot (find_object runs below).
+    bool doomed_persistent = false;
+    for (Object* o : doomed)
+        if (o && o->persistent_asset) doomed_persistent = true;
+    // Roots: live objects outside the dying set whose native references can match at least one category in `doomed`,
+    // taken only from the classes that can hold such a reference (a scene's settings objects need the few classes
+    // that hold untyped ids, not every object). Copied out of the snapshot (find_object runs below).
+    std::vector<ClassID> source_classes;
+    for (ClassID id : live_class_ids())
+        if (source_ref_mask(id, true) & doomed_mask) source_classes.push_back(id);
     std::vector<Object*> live;
     {
-        ObjectSnapshot snap = all_objects();
-        live.reserve(snap.size());
-        for (Object* o : snap)
-            if (!o->destroying && !o->destroyed && !doomed_set.count(o)) live.push_back(o);
+        ObjectSnapshot snap = objects_of_classes(source_classes);
+        for (Object* o : snap) {
+            if (o->destroying || o->destroyed || (source_ref_mask(o) & doomed_mask) == 0 || is_doomed(o)) continue;
+            if (o->persistent_asset && !doomed_persistent && refs_only_serialized(o->class_id)) continue;
+            live.push_back(o);
+        }
     }
     for (Object* o : live) for_each_native_ref(o, reach);
-    for (const auto& [id, v] : render::global_properties().all())
-        if (render::Texture* t = v.texture()) reach(t);
-    {
+    if (doomed_mask & kRefTexture) {
+        for (const auto& [id, v] : render::global_properties().all())
+            if (render::Texture* t = v.texture()) reach(t);
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;
         render::for_each_property_block_texture(
@@ -4600,6 +4850,8 @@ namespace {
 // ScriptableObjects included, is kept until an UnloadUnusedAssets implementation reclaims it. A component still
 // attached to a GameObject (one that survived the unload) is never reclaimed here.
 void reclaim_scene_standalone(int32_t handle) {
+    static profile::Counter* const c_reclaim = profile::counter("scene: reclaim_standalone");
+    profile::Scope prof_reclaim(c_reclaim);
     auto it = g_scene_standalone_ids.find(handle);
     if (it == g_scene_standalone_ids.end()) return;
     std::vector<int32_t> ids = std::move(it->second);
@@ -4644,6 +4896,8 @@ std::string scene_load_log_line(int32_t build_index, const std::string& name, in
 }
 
 bool unload_scene_runtime(int32_t handle) {
+    static profile::Counter* const c_unload = profile::counter("scene: unload");
+    profile::Scope prof_unload(c_unload);
     auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
     if (it == g_scenes.end()) return false;
     // Re-entrant unload of the same scene (from its OnDisable/OnDestroy) is a no-op: one sceneUnloaded.
@@ -4787,14 +5041,70 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
 
 }  // namespace
 
+namespace {
+
+// RADICAL_PRELOAD_RESOURCES="<scene>:<path>,<path>;<scene>:<path>": Resources paths a port knows the game loads lazily
+// soon after <scene> is up (a menu's first open, say), loaded at the end of the scene's own load instead, in the frame
+// that is already the load's hitch, so the later Resources.Load finds them loaded. Every object at a path is loaded,
+// as Resources.Load would load one of them; nothing runs a script's message that loading the asset wouldn't have run.
+std::vector<std::string> preload_resources_for_scene(const std::string& scene) {
+    std::vector<std::string> out;
+    const char* env = std::getenv("RADICAL_PRELOAD_RESOURCES");
+    if (!env || !*env || scene.empty()) return out;
+    const std::string spec(env);
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t end = spec.find(';', pos);
+        if (end == std::string::npos) end = spec.size();
+        const std::string entry = spec.substr(pos, end - pos);
+        pos = end + 1;
+        const size_t colon = entry.find(':');
+        if (colon == std::string::npos || entry.compare(0, colon, scene) != 0 || colon != scene.size()) continue;
+        size_t p = colon + 1;
+        while (p <= entry.size()) {
+            size_t comma = entry.find(',', p);
+            if (comma == std::string::npos) comma = entry.size();
+            if (comma > p) out.push_back(entry.substr(p, comma - p));
+            p = comma + 1;
+        }
+    }
+    return out;
+}
+
+void preload_scene_resources(int32_t handle) {
+    const SceneRecord* rec = handle > 0 ? find_scene(handle) : nullptr;
+    if (!rec || !assets::is_open()) return;
+    const std::vector<std::string> paths = preload_resources_for_scene(rec->name);
+    if (paths.empty()) return;
+    static profile::Counter* const c_preload = profile::counter("scene: preload resources");
+    profile::Scope timed(c_preload);
+    const double t0 = platform::now();
+    size_t loaded = 0, missing = 0;
+    for (const std::string& path : paths) {
+        std::vector<serialize::ObjectHandle> found = assets::db().find_resources(path);
+        if (found.empty()) missing++;
+        for (serialize::ObjectHandle h : found) {
+            if (assets::is_loaded(h)) continue;
+            serialize::BlockCache::boost_shared_for_frame();
+            if (assets::load(h)) loaded++;
+        }
+    }
+    RLOG("scene", "preloaded %zu Resources objects for '%s' (%zu paths, %zu not found) in %.1f ms", loaded,
+         rec->name.c_str(), paths.size(), missing, (platform::now() - t0) * 1000.0);
+}
+
+}  // namespace
+
 int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
     int32_t idx = resolve_build_index(name_or_path, build_index);
     if (idx < 0) {
         RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
         return 0;
     }
-    return run_scene_load(
+    const int32_t handle = run_scene_load(
         idx, name_or_path, load_mode, [&](assets::LoadedScene& loaded) { return assets::load_scene(idx, loaded); }, {});
+    preload_scene_resources(handle);
+    return handle;
 }
 
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle)) {
@@ -5308,7 +5618,11 @@ int run(const Options& options) {
         player_loop::run_to(player_loop::Native::UpdateInputManager);
         input::begin_frame(frame, state.unscaled_delta_time);
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
-        tick_async_scene_ops();
+        {
+            static profile::Counter* const scene_ops = profile::counter("player: async scene ops");
+            profile::Scope timed(scene_ops);
+            tick_async_scene_ops();
+        }
 
         player_loop::run_to(player_loop::Native::ScriptRunDelayedStartupFrame);
         {
@@ -5338,7 +5652,11 @@ int run(const Options& options) {
             }
         }
         if (frame == 0) probe_progress("after Start");
-        deliver_focus(where);
+        {
+            static profile::Counter* const focus = profile::counter("player: focus");
+            profile::Scope timed(focus);
+            deliver_focus(where);
+        }
 
         // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current
         // fixedDeltaTime, skips frames whose sampled timeScale is 0, bounds per-frame work with
@@ -5415,14 +5733,22 @@ int run(const Options& options) {
             send_all(&Messages::late_update, "LateUpdate", where);
             render::update_trails();
         }
-        flush_pending_destroys();
+        {
+            static profile::Counter* const destroys = profile::counter("player: pending destroys");
+            profile::Scope timed(destroys);
+            flush_pending_destroys();
+        }
         {
             profile::Scope timed(rendering);
             player_loop::run_to(player_loop::Native::FinishFrameRendering);
             render_cameras(where);
         }
         player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
-        tick_coroutines(WaitKind::EndOfFrame, where);
+        {
+            static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
+            profile::Scope timed(end_of_frame);
+            tick_coroutines(WaitKind::EndOfFrame, where);
+        }
         {
             profile::Scope timed(audio_frame);
             audio::end_frame(state.unscaled_delta_time);
@@ -5430,7 +5756,11 @@ int run(const Options& options) {
         player_loop::end_frame();
         // Safe point: rendering, the draw queue and every dispatch of the frame are done, so no
         // native frame holds a pointer to an object destroyed this frame (core/object.h).
-        flush_graveyard_and_prune_ticks();
+        {
+            static profile::Counter* const graveyard = profile::counter("player: graveyard");
+            profile::Scope timed(graveyard);
+            flush_graveyard_and_prune_ticks();
+        }
         gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());

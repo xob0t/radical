@@ -14,6 +14,8 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/platform.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "render/texture_pack.h"
 #include "bindings/marshal.h"
@@ -471,7 +473,14 @@ bool is_scene_object(Object* o) {
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::Load_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
               intptr_t, resources_load, (ManagedSpanWrapper* path, Il2CppReflectionType* type)) {
-    return managed::return_object(load_resource(managed::to_utf8(path), class_of(type)));
+    if (!profile::enabled()) return managed::return_object(load_resource(managed::to_utf8(path), class_of(type)));
+    // RADICAL_PROFILE: which loads are slow (a cold Resources.Load is a frame's hitch).
+    const std::string p = managed::to_utf8(path);
+    const double t0 = platform::now();
+    Object* o = load_resource(p, class_of(type));
+    const double ms = (platform::now() - t0) * 1000.0;
+    if (ms >= 10.0) RLOG("resources", "Resources.Load(\"%s\") took %.1f ms", p.c_str(), ms);
+    return managed::return_object(o);
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",

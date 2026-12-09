@@ -39,6 +39,9 @@ void close();
 // Lower-case hex SHA-256 of the open manifest, or empty when no substitution pack is open.
 const std::string& digest();
 
+// Fast in-memory check: whether the open pack lists (file, path ID) with kApprovedReadable, before reading the asset.
+bool is_approved_readable_listed(const std::string& file, int64_t path_id);
+
 // Whether the pack lists the readable asset (file, path ID), already read as `asset`, as one the port approved (the
 // manifest's kApprovedReadable), and the asset's fields are the ones the pack was made from. The port declares the
 // game never reads or writes its pixels on the CPU. The texture stays readable until load() uses its stored texels,

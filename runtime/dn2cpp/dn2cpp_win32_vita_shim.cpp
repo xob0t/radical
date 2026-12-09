@@ -109,6 +109,12 @@ void stat_cache_put_stat(uint64_t expected_gen, const std::string& path, const C
     g_stat_cache.put_stat_if_unchanged(expected_gen, path, st);
 }
 
+bool stat_cache_seed_dir(uint64_t expected_gen, const std::string& dir, const std::vector<DirEntry>& entries,
+                         bool mark_complete) {
+    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    return g_stat_cache.seed_dir_listing(expected_gen, dir, entries, mark_complete);
+}
+
 uint64_t stat_cache_invalidate(const std::string& path) {
     std::lock_guard<std::mutex> lk(g_stat_cache_mu);
     return g_stat_cache.invalidate(path);
@@ -368,30 +374,48 @@ struct ReplaceSeqGuard {
     ReplaceSeqGuard& operator=(const ReplaceSeqGuard&) = delete;
 };
 
-bool read_dir_entries_raw(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+enum class BoundedDirRead {
+    Ok,
+    OpenFailed,
+    TooMany,
+};
+
+BoundedDirRead read_dir_entries_bounded(const std::string& path, std::vector<DirEntry>& out, size_t max_entries,
+                                        int* sce_rc = nullptr) {
     WIN32_PROFILE_SCOPE(prof_dir, "win32io: sceIoDopen+Dread");
     out.clear();
     SceUID dfd = sceIoDopen(path.c_str());
     if (dfd < 0) {
         if (sce_rc) *sce_rc = dfd;
-        return false;
+        return BoundedDirRead::OpenFailed;
     }
+    BoundedDirRead res = BoundedDirRead::Ok;
     SceIoDirent ent{};
     while (true) {
         std::memset(&ent, 0, sizeof(ent));
         int r = sceIoDread(dfd, &ent);
         if (r <= 0) break;
+        if (std::strcmp(ent.d_name, ".") == 0 || std::strcmp(ent.d_name, "..") == 0) continue;
+        if (max_entries > 0 && out.size() >= max_entries) {
+            res = BoundedDirRead::TooMany;
+            break;
+        }
         DirEntry de;
         de.name = ent.d_name;
-        if (de.name == "." || de.name == "..") continue;
         de.size = ent.d_stat.st_size > 0 ? static_cast<int64_t>(ent.d_stat.st_size) : 0;
         de.is_dir = SCE_S_ISDIR(ent.d_stat.st_mode) != 0;
         fill_dir_entry_times(de, ent.d_stat);
         out.push_back(std::move(de));
     }
     sceIoDclose(dfd);
-    return true;
+    if (res != BoundedDirRead::Ok) out.clear();
+    return res;
 }
+
+bool read_dir_entries_raw(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+    return read_dir_entries_bounded(path, out, 0, sce_rc) == BoundedDirRead::Ok;
+}
+
 
 CachedStat make_cached_stat_from_sce(const SceIoStat& st) {
     CachedStat cs;
@@ -443,6 +467,47 @@ struct VitaFs {
     }
     bool list_dir(const std::string& dir, std::vector<DirEntry>& out) { return read_dir_entries_raw(dir, out); }
 };
+
+// On Vita ux0:, one sceIoDopen+Dread (~1.9 ms) is ~4.5x faster than a single sceIoGetstat (~8.8 ms) and populates
+// stat metadata for all siblings plus negative lookups. Bounded to 64 entries so large directories fall back to stat.
+bool try_seed_parent_dir_for_probe(const std::string& path) {
+    if (!ws::is_ux0_path(path)) return false;
+    const std::string parent = parent_dir(path);
+    if (parent.empty() || normalize_dir_key(parent) == "ux0:/") return false;
+    constexpr size_t kMaxProbeDirEntries = 64;
+    std::lock_guard<std::mutex> lk(g_replace_mu);
+    CachedStat already;
+    // A cached file or folder needs no listing; a cached miss in a folder not known clean of `.radical-replace*`
+    // parking files is listed again, which recovers a parked file as a stat's ENOENT path would.
+    if (stat_cache_get(path, already) && already.has_attrs &&
+        (already.kind != CachedPathKind::Missing || g_clean_dirs.is_clean(parent)))
+        return true;
+    uint64_t gen = stat_cache_generation();
+    std::vector<DirEntry> entries;
+    int dir_rc = 0;
+    const BoundedDirRead r = read_dir_entries_bounded(parent, entries, kMaxProbeDirEntries, &dir_rc);
+    if (r == BoundedDirRead::TooMany) return false;
+    if (r == BoundedDirRead::OpenFailed) {
+        const int err = sce_errno(dir_rc);
+        if (err == kSceEnoent || err == 20 /* ENOTDIR */) {
+            CachedStat miss;
+            miss.kind = CachedPathKind::Missing;
+            miss.has_attrs = true;
+            stat_cache_put_stat(gen, path, miss);
+            return true;
+        }
+        return false;
+    }
+    VitaFs raw_fs{false};
+    RecoverStats rs = ws::recover_replace_dir(raw_fs, parent, entries);
+    if (rs.restored > 0 || rs.removed > 0) {
+        stat_cache_invalidate_tree(parent);
+        gen = stat_cache_generation();
+    }
+    const bool clean = !ws::has_replace_aside(entries);
+    if (clean) g_clean_dirs.mark_clean(parent);
+    return stat_cache_seed_dir(gen, parent, entries, clean);
+}
 #endif
 
 // Returns false (and a Win32 or NT error) when the directory can't be opened.
@@ -450,13 +515,19 @@ bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, i
     out.clear();
 #ifdef __vita__
     std::lock_guard<std::mutex> lk(g_replace_mu);
+    uint64_t gen = stat_cache_generation();
     if (!read_dir_entries_raw(path, out, sce_rc)) return false;
     // Recover or clean any interrupted `.radical-replace*` parking files in this directory
     // (0 syscalls when no `.radical-replace*` entry is present).
     VitaFs fs{false};
     RecoverStats rs = ws::recover_replace_dir(fs, path, out);
-    if (rs.restored > 0 || rs.removed > 0) stat_cache_invalidate_tree(path);
-    if (!ws::has_replace_aside(out)) g_clean_dirs.mark_clean(path);
+    if (rs.restored > 0 || rs.removed > 0) {
+        stat_cache_invalidate_tree(path);
+        gen = stat_cache_generation();
+    }
+    const bool clean = !ws::has_replace_aside(out);
+    if (clean) g_clean_dirs.mark_clean(path);
+    stat_cache_seed_dir(gen, path, out, clean);
     return true;
 #else
     (void)path;
@@ -1249,6 +1320,16 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
         }
     }
 
+    if (try_seed_parent_dir_for_probe(path) && stat_cache_get(path, cached) && cached.has_attrs) {
+        if (cached.kind != CachedPathKind::Missing) {
+            fill_from_cached(cached);
+            return 1;
+        }
+        VitaFs fs;
+        set_win_err(lookup_error(fs, path, static_cast<int>(0x80010002u)));
+        return 0;
+    }
+
     const uint64_t stat_gen = stat_cache_generation();
     SceIoStat st{};
     int rc = sceIoGetstat(path.c_str(), &st);
@@ -1672,11 +1753,17 @@ size_t radical_win32_recover_replace_tree(const char* root) {
         RecoverStats rs;
         {
             std::lock_guard<std::mutex> lk(g_replace_mu);
+            uint64_t gen = stat_cache_generation();
             if (!read_dir_entries_raw(cur.dir, entries)) continue;
             VitaFs raw_fs{false};
             rs = ws::recover_replace_dir(raw_fs, cur.dir, entries);
-            if (rs.restored > 0 || rs.removed > 0) stat_cache_invalidate_tree(cur.dir);
-            if (!ws::has_replace_aside(entries)) g_clean_dirs.mark_clean(cur.dir);
+            if (rs.restored > 0 || rs.removed > 0) {
+                stat_cache_invalidate_tree(cur.dir);
+                gen = stat_cache_generation();
+            }
+            const bool clean = !ws::has_replace_aside(entries);
+            if (clean) g_clean_dirs.mark_clean(cur.dir);
+            stat_cache_seed_dir(gen, cur.dir, entries, clean);
         }
         total += rs.restored + rs.removed;
         if (cur.depth < kMaxDepth) {
@@ -1696,6 +1783,26 @@ int radical_vita_stat_cache_get_kind(const char* path) {
     CachedStat cs;
     if (!stat_cache_get(path, cs)) return -1;
     return static_cast<int>(cs.kind);
+}
+
+int64_t radical_vita_stat_cache_get_file_size(const char* path) {
+    if (!path || !*path) return -1;
+    CachedStat cs;
+    if (!stat_cache_get(path, cs) || cs.kind != CachedPathKind::File || !cs.has_attrs || cs.size < 0) return -1;
+    return cs.size;
+}
+
+int radical_vita_stat_cache_probe_parent_dir(const char* path) {
+    if (!path || !*path) return -1;
+#ifdef __vita__
+    std::string p(path);
+    if (!try_seed_parent_dir_for_probe(p)) return -1;
+    CachedStat cs;
+    if (!stat_cache_get(p, cs)) return -1;
+    return static_cast<int>(cs.kind);
+#else
+    return -1;
+#endif
 }
 
 uint64_t radical_vita_stat_cache_generation() { return stat_cache_generation(); }

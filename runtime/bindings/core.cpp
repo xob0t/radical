@@ -14,6 +14,7 @@
 
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "core/object.h"
 #include "core/unity_math.h"
 #include "core/profile.h"
@@ -347,7 +348,17 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentsInternal_Injected(System.Int
 
 RADICAL_ICALL("UnityEngine.GameObject::SetActive_Injected(System.IntPtr,System.Boolean)", void, game_object_set_active,
               (intptr_t self, bool value)) {
-    player::set_active(object_cast<GameObject>(self), value);
+    GameObject* go = object_cast<GameObject>(self);
+    if (!profile::enabled()) return player::set_active(go, value);
+    // RADICAL_PROFILE: which activations are slow (the outermost SetActive only).
+    static int depth = 0;
+    const double t0 = platform::now();
+    depth++;
+    player::set_active(go, value);
+    depth--;
+    const double ms = (platform::now() - t0) * 1000.0;
+    if (depth == 0 && ms >= 10.0 && go && !go->is_destroyed())
+        RLOG("player", "SetActive(%s) on '%s' took %.1f ms", value ? "true" : "false", go->name.c_str(), ms);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::SetActiveRecursively_Injected(System.IntPtr,System.Boolean)", void,

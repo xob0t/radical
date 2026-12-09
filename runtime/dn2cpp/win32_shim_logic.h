@@ -928,19 +928,31 @@ struct CachedStat {
 class StatCache {
 public:
     static constexpr size_t kDefaultMaxEntries = 512;
+    static constexpr size_t kMaxDirSeedEntries = 128;
 
     explicit StatCache(size_t max_entries = kDefaultMaxEntries)
         : max_entries_(max_entries ? max_entries : kDefaultMaxEntries) {}
 
     uint64_t generation() const { return generation_; }
     size_t size() const { return entries_.size(); }
+    size_t complete_dir_count() const { return complete_dirs_.size(); }
 
     bool get(const std::string& path, CachedStat& out) const {
         if (path.empty()) return false;
-        auto it = entries_.find(normalize_path_key(path));
-        if (it == entries_.end()) return false;
-        out = it->second;
-        return true;
+        const std::string key = normalize_path_key(path);
+        auto it = entries_.find(key);
+        if (it != entries_.end()) {
+            out = it->second;
+            return true;
+        }
+        const std::string parent = parent_dir(path);
+        if (!parent.empty() && complete_dirs_.count(normalize_dir_key(parent)) != 0) {
+            out = CachedStat{};
+            out.kind = CachedPathKind::Missing;
+            out.has_attrs = true;
+            return true;
+        }
+        return false;
     }
 
     bool is_known_file(const std::string& path) const {
@@ -960,10 +972,70 @@ public:
         return true;
     }
 
+    // Seeds `dir` and all its listed children from a single directory enumeration if `expected_gen` still matches.
+    // When `mark_complete` is true and the listing fits within `kMaxDirSeedEntries` and `max_entries_`, `dir` is
+    // recorded in `complete_dirs_` so negative lookups of absent direct children resolve in O(1) without syscalls.
+    bool seed_dir_listing(uint64_t expected_gen, const std::string& dir, const std::vector<DirEntry>& entries,
+                          bool mark_complete = true) {
+        if (dir.empty() || expected_gen != generation_) return false;
+        const std::string dir_key = normalize_dir_key(dir);
+        const size_t needed = entries.size() + 1;
+        if (entries.size() > kMaxDirSeedEntries || needed > max_entries_) {
+            // Too large to cache whole: still mark `dir` itself as a known directory (preserving attrs if present).
+            if (auto it = entries_.find(dir_key); it == entries_.end() || it->second.kind != CachedPathKind::Dir) {
+                CachedStat d;
+                d.kind = CachedPathKind::Dir;
+                d.has_attrs = false;
+                insert_bounded(dir_key, d);
+            }
+            return false;
+        }
+        if (entries_.size() + needed > max_entries_) {
+            entries_.clear();
+            complete_dirs_.clear();
+        }
+        // Remove any stale direct-child entries under `dir` before inserting the fresh snapshot.
+        const std::string prefix = (!dir_key.empty() && dir_key.back() == '/') ? dir_key : (dir_key + "/");
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->first.size() > prefix.size() && it->first.compare(0, prefix.size(), prefix) == 0 &&
+                it->first.find('/', prefix.size()) == std::string::npos) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (auto it = entries_.find(dir_key); it == entries_.end() || it->second.kind != CachedPathKind::Dir) {
+            CachedStat d;
+            d.kind = CachedPathKind::Dir;
+            d.has_attrs = false;
+            entries_[dir_key] = d;
+        }
+        for (const DirEntry& de : entries) {
+            if (de.name.empty()) continue;
+            CachedStat cs;
+            cs.kind = de.is_dir ? CachedPathKind::Dir : CachedPathKind::File;
+            cs.size = (!de.is_dir && de.size > 0) ? de.size : 0;
+            cs.creation_time = de.creation_time;
+            cs.access_time = de.access_time;
+            cs.write_time = de.write_time;
+            cs.has_attrs = true;
+            entries_[normalize_path_key(join_dir_entry(dir, de.name))] = cs;
+        }
+        if (mark_complete) complete_dirs_.insert(dir_key);
+        else complete_dirs_.erase(dir_key);
+        return true;
+    }
+
     // Invalidates `path` and returns the new generation token.
     uint64_t invalidate(const std::string& path) {
         ++generation_;
-        if (!path.empty()) entries_.erase(normalize_path_key(path));
+        if (!path.empty()) {
+            const std::string key = normalize_path_key(path);
+            entries_.erase(key);
+            complete_dirs_.erase(key);
+            const std::string parent = parent_dir(path);
+            if (!parent.empty()) complete_dirs_.erase(normalize_dir_key(parent));
+        }
         return generation_;
     }
 
@@ -981,6 +1053,15 @@ public:
                 ++it;
             }
         }
+        const std::string parent = parent_dir(dir);
+        if (!parent.empty()) complete_dirs_.erase(normalize_dir_key(parent));
+        for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
+            if (*it == key || (it->size() > prefix.size() && it->compare(0, prefix.size(), prefix) == 0)) {
+                it = complete_dirs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         return generation_;
     }
 
@@ -992,6 +1073,9 @@ public:
         const bool match = (expected_gen == generation_);
         ++generation_;
         std::string key = normalize_path_key(path);
+        complete_dirs_.erase(key);
+        const std::string parent = parent_dir(path);
+        if (!parent.empty()) complete_dirs_.erase(normalize_dir_key(parent));
         if (!match) {
             entries_.erase(key);
             return false;
@@ -1006,6 +1090,7 @@ public:
     uint64_t clear() {
         ++generation_;
         entries_.clear();
+        complete_dirs_.clear();
         return generation_;
     }
 
@@ -1016,13 +1101,17 @@ private:
             it->second = st;
             return;
         }
-        if (entries_.size() >= max_entries_) entries_.clear();
+        if (entries_.size() >= max_entries_) {
+            entries_.clear();
+            complete_dirs_.clear();
+        }
         entries_.emplace(std::move(key), st);
     }
 
     size_t max_entries_;
     uint64_t generation_ = 1;
     std::unordered_map<std::string, CachedStat> entries_;
+    std::unordered_set<std::string> complete_dirs_;
 };
 
 }  // namespace radical::win32shim

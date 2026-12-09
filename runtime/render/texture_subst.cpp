@@ -192,6 +192,11 @@ const std::string& digest() {
     return g ? g->digest : kEmpty;
 }
 
+bool is_approved_readable_listed(const std::string& file, int64_t path_id) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    return i >= 0 && (g->manifest.textures[size_t(i)].flags & kApprovedReadable) != 0;
+}
+
 bool approved_readable(const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset) {
     const long i = g ? g->manifest.find(file, path_id) : -1;
     if (i < 0 || !asset.is_readable) return false;
