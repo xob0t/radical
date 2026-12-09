@@ -799,6 +799,65 @@ int main() {
                "subsequent scene prewarm sees DDOL Animator textures already ready");
     }
 
+    // 14. PlayableDirector scene_bindings to inactive scene GameObjects:
+    //     - Prewarms textures on the bound inactive GameObject and its children (e.g. Timeline-activated UI).
+    //     - Marks those textures speculative (from_inactive) so they yield when allow_inactive_prewarm is false.
+    //     - Never leaks into a different scene_handle.
+    {
+        GameObject* go_dir = make_go(14, "CutSceneDirector");
+        auto* pd = new PlayableDirector();
+        go_dir->add_component(pd, false);
+
+        GameObject* go_bound = make_go(14, "BoundInactiveDialogue");
+        go_bound->set_active_self(false);
+        auto* cr_bound = new CanvasRenderer();
+        go_bound->add_component(cr_bound, false);
+        Texture2D* tex_bound_bg = make_tex(32, 32, "bound_dialogue_bg");
+        cr_bound->ensure_data().texture = tex_bound_bg;
+
+        GameObject* go_bound_child = make_go(14, "BoundPortraitChild");
+        go_bound_child->transform()->set_parent(go_bound->transform(), false);
+        auto* sr_child = new SpriteRenderer();
+        go_bound_child->add_component(sr_child, false);
+        Texture2D* tex_bound_child = make_tex(32, 32, "bound_dialogue_portrait");
+        sr_child->sprite = make_sprite(tex_bound_child);
+
+        GameObject* go_unbound = make_go(14, "UnboundInactiveMenu");
+        go_unbound->set_active_self(false);
+        auto* cr_unbound = new CanvasRenderer();
+        go_unbound->add_component(cr_unbound, false);
+        Texture2D* tex_unbound = make_tex(32, 32, "unbound_inactive_menu");
+        cr_unbound->ensure_data().texture = tex_unbound;
+
+        GameObject* go_other_scene = make_go(99, "OtherSceneInactive");
+        go_other_scene->set_active_self(false);
+        auto* sr_other = new SpriteRenderer();
+        go_other_scene->add_component(sr_other, false);
+        Texture2D* tex_other = make_tex(32, 32, "other_scene_bound");
+        sr_other->sprite = make_sprite(tex_other);
+
+        pd->scene_bindings.push_back({1, go_bound->instance_id});
+        pd->scene_bindings.push_back({2, go_other_scene->instance_id});
+
+        // When speculative inactive prewarm is disabled, director-bound inactive textures are skipped.
+        dev.allow_inactive_prewarm = false;
+        const ScenePrewarmStats s14_no_inact = prewarm_scene_textures(14);
+        expect(s14_no_inact.textures_uploaded == 0,
+               "director-bound inactive textures respect allow_inactive_prewarm=false");
+        expect(tex_bound_bg->tex == nullptr && tex_bound_child->tex == nullptr,
+               "director-bound inactive textures stay unuploaded when inactive prewarm disallowed");
+        dev.allow_inactive_prewarm = true;
+
+        const ScenePrewarmStats s14 = prewarm_scene_textures(14);
+        expect(s14.textures_uploaded == 2, "director-bound inactive parent + child textures uploaded");
+        expect(tex_bound_bg->tex != nullptr, "director-bound inactive GameObject CanvasRenderer texture prewarmed");
+        expect(tex_bound_child->tex != nullptr, "director-bound inactive child SpriteRenderer texture prewarmed");
+        expect(tex_unbound->tex == nullptr && tex_unbound->dirty,
+               "unbound inactive scene GameObject texture is NOT prewarmed");
+        expect(tex_other->tex == nullptr && tex_other->dirty,
+               "director binding to a different scene_handle is NOT prewarmed");
+    }
+
     set_device_for_test(nullptr);
     if (g_failures) {
         std::fprintf(stderr, "scene_prewarm_test: %d failure(s)\n", g_failures);
