@@ -340,11 +340,10 @@ public:
     virtual void set_scissor(const Viewport& v) = 0;
     // Clears inside the viewport (colour), or all of the depth target.
     virtual void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) = 0;
-    // Hints for tile-based GPUs (sceGxm): depth/stencil contents of `depth` (null: back buffer's) are
-    // dead after the scene ends (discard) or only live within a scene (transient, like Metal/Vulkan
-    // STORE_OP_DONT_CARE). Backends that always keep depth/stencil ignore both.
+    // Hint for tile-based GPUs (sceGxm): depth/stencil contents of `depth` (null: back buffer's) are
+    // dead after the current pass (e.g. at present() or release_temporary()) so the next scene on it
+    // does not force-load stale depth/stencil tiles. Backends that always keep depth/stencil ignore it.
     virtual void discard_depth_stencil(Texture* /*depth*/) {}
-    virtual void set_depth_stencil_transient(Texture* /*depth*/, bool /*transient*/) {}
     // Constants for one slot (constant buffer register), copied at the call.
     virtual void set_constants(Stage stage, int slot, const void* data, size_t size) = 0;
     // Versioned variant of set_constants: when content_version != 0, it uniquely identifies the

@@ -2559,7 +2559,6 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         return a->depth < b->depth;
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
-    if (dev) dev->set_depth_stencil_transient(nullptr, true);
     if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
@@ -2740,8 +2739,6 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
-        if (dev && scene && scene->temporary && scene->depth)
-            dev->set_depth_stencil_transient(scene->depth.get(), true);
         // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
         // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
         set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);

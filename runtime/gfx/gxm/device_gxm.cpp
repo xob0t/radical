@@ -49,6 +49,7 @@
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
+#include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
 
@@ -203,16 +204,7 @@ struct RenderTargetKey {
 // split dropped. A storing scene loads only while depth or stencil may differ from the background. Until then the
 // surface keeps GXM's defaults (no load, no store, no setter calls): a game whose cameras clear before they test,
 // with no scene split in between, pays nothing.
-struct SurfaceKeep {
-    bool keep = false;          // its scenes store depth and stencil
-    bool transient = false;     // renderer hint: depth/stencil only live within a scene (until check_lost proves otherwise)
-    bool depth_live = false;    // its depth may hold values other than the background, 0
-    bool stencil_live = false;  // its stencil may hold values other than 0
-    bool depth_lost = false;    // a scene ended with live depth and didn't store it: the surface holds 0 instead
-    bool stencil_lost = false;  // the same for stencil
-    bool reported = false;      // a draw that tested what a split dropped was logged
-    bool hw_modes_set = false;  // ForceLoad/ForceStore setters were called on this surface
-};
+using gxm::SurfaceKeep;
 
 class GxmTexture : public Texture {
 public:
@@ -533,7 +525,6 @@ public:
     void set_scissor(const Viewport& v) override;
     void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
     void discard_depth_stencil(Texture* depth) override;
-    void set_depth_stencil_transient(Texture* depth, bool transient) override;
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                  uint64_t content_version) override;
@@ -2316,14 +2307,13 @@ void GxmDevice::begin_scene(bool readback_sync) {
     SceGxmDepthStencilSurface* keep_surface = nullptr;
     bool has_stencil = false;
     SurfaceKeep* keep = bound_keep(&keep_surface, &has_stencil);
-    const bool stores = keep && keep->keep;
-    const bool loads = stores && (keep->depth_live || keep->stencil_live);
-    if (keep && keep_surface && (stores || keep->hw_modes_set)) {
-        sceGxmDepthStencilSurfaceSetForceStoreMode(keep_surface, stores ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED
-                                                                        : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+    const gxm::SceneKeepModes km = gxm::begin_scene_modes(keep);
+    const bool stores = km.stores;
+    const bool loads = km.loads;
+    if (stores) {
+        sceGxmDepthStencilSurfaceSetForceStoreMode(keep_surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
         sceGxmDepthStencilSurfaceSetForceLoadMode(keep_surface, loads ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
                                                                       : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-        keep->hw_modes_set = stores;
     }
     const bool sync_prof = !readback_sync && gpu_sync_window_active();
     if (sync_prof && ended_scenes_ > 1 && !fence_done(ended_scenes_)) {
@@ -2397,12 +2387,7 @@ bool GxmDevice::end_scene() {
     scene_depth_ = nullptr;
     // A scene that didn't store leaves nothing for the next one to load: what it held that differed from the
     // background is lost, and the next scene starts from the background.
-    if (scene_keep_ && !scene_stores_ && (scene_keep_->depth_live || scene_keep_->stencil_live)) {
-        dropped_scenes_++;
-        if (scene_keep_->depth_live) scene_keep_->depth_lost = true;
-        if (scene_keep_->stencil_live) scene_keep_->stencil_lost = true;
-        scene_keep_->depth_live = scene_keep_->stencil_live = false;
-    }
+    if (gxm::end_scene_keep(scene_keep_, scene_stores_)) dropped_scenes_++;
     scene_keep_ = nullptr;
     scene_stencil_ = false;
     scene_stores_ = false;
@@ -2541,39 +2526,28 @@ void GxmDevice::discard_depth_stencil(Texture* depth) {
     auto* g = static_cast<GxmTexture*>(depth);
     SurfaceKeep* k = (g && g->is_depth_target) ? &g->keep : (!g ? &display_keep_ : nullptr);
     if (!k) return;
-    k->depth_live = false;
-    k->stencil_live = false;
-    k->depth_lost = false;
-    k->stencil_lost = false;
-}
-
-void GxmDevice::set_depth_stencil_transient(Texture* depth, bool transient) {
-    auto* g = static_cast<GxmTexture*>(depth);
-    SurfaceKeep* k = (g && g->is_depth_target) ? &g->keep : (!g ? &display_keep_ : nullptr);
-    if (!k || k->reported) return;
-    k->transient = transient;
-    if (transient) k->keep = false;
+    // End any open scene targeting this depth surface before clearing live tracking, so a subsequent
+    // reuse + clear(depth=0) opens a fresh scene with hardware background 0 rather than skipping the
+    // clear while stale depth values are still physically live on chip.
+    const bool active_on_surface = in_scene_ && (g ? (scene_depth_ == g) : (!scene_color_ && !scene_depth_));
+    if (gxm::discard_needs_end_scene(active_on_surface)) end_scene();
+    gxm::reset_discarded_keep(k);
 }
 
 void GxmDevice::keep_stencil() {
     bool has_stencil = false;
     SurfaceKeep* k = bound_keep(nullptr, &has_stencil);
-    if (!k || !has_stencil || k->keep || k->transient) return;
-    k->keep = true;
-    if (in_scene_ && !k->depth_live) end_scene();
+    if (gxm::keep_on_stencil_use(k, has_stencil, in_scene_)) end_scene();
 }
 
 void GxmDevice::check_lost(bool tests_depth, bool tests_stencil) {
-    SurfaceKeep* k = scene_keep_;
-    const bool depth = tests_depth && k->depth_lost, stencil = tests_stencil && k->stencil_lost;
-    if (!depth && !stencil) return;
+    const gxm::LostCheck lc = gxm::check_lost_keep(scene_keep_, tests_depth, tests_stencil);
+    if (!lc.lost_depth && !lc.lost_stencil) return;
     lost_tests_++;
-    k->keep = true;
-    k->transient = false;
-    if (k->reported) return;
-    k->reported = true;
+    if (!lc.first_report) return;
     RLOG("gxm", "a draw tested %s that a scene split dropped on a %dx%d depth surface; it keeps depth and stencil from "
-         "its next scene on", depth && stencil ? "depth and stencil" : depth ? "depth" : "stencil", target_w_, target_h_);
+         "its next scene on", lc.lost_depth && lc.lost_stencil ? "depth and stencil" : lc.lost_depth ? "depth" : "stencil",
+         target_w_, target_h_);
 }
 
 // Whether GXM's two-sided "front" state applies to clockwise primitives in window space (y down), the winding
@@ -2654,10 +2628,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     SceGxmDepthStencilSurface* ds = nullptr;
     SurfaceKeep* keep = bound_keep(&ds, &has_stencil);
     const bool has_bound_depth = ds != nullptr;
-    if (depth && has_bound_depth && !keep->depth_live && z == 0.0f) keep->depth_lost = false;
-    depth = depth && has_bound_depth && (keep->depth_live || z != 0.0f);
-    if (stencil && has_stencil && !keep->stencil_live && s == 0) keep->stencil_lost = false;
-    stencil = stencil && has_stencil && (keep->stencil_live || s != 0);
+    depth = gxm::clear_depth_needed(keep, has_bound_depth, depth, z);
+    stencil = gxm::clear_stencil_needed(keep, has_stencil, stencil, s);
     if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
     if (stencil && s != 0) keep_stencil();
     // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace. A scene

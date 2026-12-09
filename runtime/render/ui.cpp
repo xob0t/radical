@@ -717,9 +717,11 @@ struct CanvasDrawCache {
         uint64_t keywords_version = 0;
         size_t keywords_count = 0;
         bool check_main_tex = false;
+        bool check_stencil_op = false;
         uint64_t mat_props_ver = 0;
         Texture* main_tex = nullptr;
         int32_t main_tex_format = -1;
+        float stencil_op = 0.0f;
     };
     struct MergedItem {
         const CanvasRenderer* cr = nullptr;
@@ -1257,8 +1259,13 @@ bool draw_single_canvas_submesh_cached(const CanvasRenderer* cr, const CanvasRen
     return submit_draw_call(mat, overrides, extra_kw, canvas_to_world, false, call);
 }
 
-void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_main_tex) {
+void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_main_tex,
+                             bool check_stencil_op = false) {
     if (!mat || mat->is_destroyed()) return;
+    auto read_st_op = [](Material* m) -> float {
+        const PropValue* pv = m->props.find(ui_props().stencil_op);
+        return pv ? pv->as_float() : 0.0f;
+    };
     for (auto& wm : cache.materials) {
         if (wm.mat == mat) {
             if (check_main_tex && !wm.check_main_tex) {
@@ -1270,6 +1277,11 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
                 wm.main_tex = mt;
                 wm.main_tex_format = texture_format_key(mt);
             }
+            if (check_stencil_op && !wm.check_stencil_op) {
+                wm.check_stencil_op = true;
+                wm.mat_props_ver = mat->props.version();
+                wm.stencil_op = read_st_op(mat);
+            }
             return;
         }
     }
@@ -1280,14 +1292,16 @@ void record_watched_material(CanvasDrawCache& cache, Material* mat, bool check_m
     wm.keywords_version = mat->keywords_version;
     wm.keywords_count = mat->keywords.size();
     wm.check_main_tex = check_main_tex;
+    wm.check_stencil_op = check_stencil_op;
+    if (check_main_tex || check_stencil_op) wm.mat_props_ver = mat->props.version();
     if (check_main_tex) {
-        wm.mat_props_ver = mat->props.version();
         Texture* mt = nullptr;
         if (const PropValue* pv = mat->props.find(ui_props().main_tex))
             if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
         wm.main_tex = mt;
         wm.main_tex_format = texture_format_key(mt);
     }
+    if (check_stencil_op) wm.stencil_op = read_st_op(mat);
     cache.materials.push_back(wm);
 }
 
@@ -1657,6 +1671,7 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
     }
 
     const int32_t main_tex_prop = ui_props().main_tex;
+    const int32_t stencil_op_prop = ui_props().stencil_op;
     for (auto& wm : cache.materials) {
         if (!wm.mat || wm.mat->is_destroyed() || wm.mat->shader != wm.shader ||
             wm.mat->keywords_version != wm.keywords_version || wm.mat->keywords.size() != wm.keywords_count) {
@@ -1664,15 +1679,23 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         }
         const ShaderData* sd = (wm.shader && !wm.shader->is_destroyed()) ? wm.shader->data.get() : nullptr;
         if (sd != wm.shader_data) return false;
-        if (wm.check_main_tex) {
+        if (wm.check_main_tex || wm.check_stencil_op) {
             const uint64_t pver = wm.mat->props.version();
             if (pver != wm.mat_props_ver) {
-                Texture* mt = nullptr;
-                if (const PropValue* pv = wm.mat->props.find(main_tex_prop))
-                    if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
-                if (mt != wm.main_tex || texture_format_key(mt) != wm.main_tex_format) return false;
+                if (wm.check_main_tex) {
+                    Texture* mt = nullptr;
+                    if (const PropValue* pv = wm.mat->props.find(main_tex_prop))
+                        if (Texture* t = pv->texture(); t && !t->is_destroyed()) mt = t;
+                    if (mt != wm.main_tex || texture_format_key(mt) != wm.main_tex_format) return false;
+                }
+                if (wm.check_stencil_op) {
+                    const PropValue* pv = wm.mat->props.find(stencil_op_prop);
+                    const float cur_st = pv ? pv->as_float() : 0.0f;
+                    if (cur_st != wm.stencil_op) return false;
+                }
                 wm.mat_props_ver = pver;
-            } else if (wm.main_tex && (wm.main_tex->is_destroyed() || texture_format_key(wm.main_tex) != wm.main_tex_format)) {
+            } else if (wm.check_main_tex && wm.main_tex &&
+                       (wm.main_tex->is_destroyed() || texture_format_key(wm.main_tex) != wm.main_tex_format)) {
                 return false;
             }
         }
@@ -2025,10 +2048,17 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     if (mats.empty()) return false;
 
     const float eff_a = cr->color.a * inherited_alpha;
-    if (!pop_pass && cr->cull_transparent_mesh &&
-        (eff_a <= 0.0f ||
-         (!cr->has_pop_instruction && cr->mesh_all_alpha_zero && can_cull_zero_vertex_alpha(mats))))
-        return false;
+    if (!pop_pass && cr->cull_transparent_mesh) {
+        if (eff_a <= 0.0f) return false;
+        if (!cr->has_pop_instruction && cr->mesh_all_alpha_zero && can_cull_zero_vertex_alpha(mats)) {
+            // Watch each culled material's shader and _StencilOp so an in-place material mutation
+            // invalidates CanvasDrawCache and re-evaluates culling on the next frame.
+            if (cache) {
+                for (Material* m : mats) record_watched_material(*cache, m, false, true);
+            }
+            return false;
+        }
+    }
 
     const CanvasMesh::Channel* pos_ch = valid_canvas_position_channel(d->mesh_data);
     if (!pos_ch) return false;
