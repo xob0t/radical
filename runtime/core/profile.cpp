@@ -366,6 +366,30 @@ bool write_tsv(const char* path) {
     return std::fclose(f) == 0;
 }
 
+void window_begin() {
+    for (Counter* c = g_counters.load(); c; c = c->next) {
+        c->window_calls = c->calls.load(std::memory_order_relaxed);
+        c->window_total_ns = c->total_ns.load(std::memory_order_relaxed);
+        c->window_self_ns = c->self_ns.load(std::memory_order_relaxed);
+    }
+}
+
+bool write_window_tsv(const char* path, int first, int last, int frames, double work_ms) {
+    if (!enabled()) return false;
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    std::fprintf(f, "# frames %d-%d: %d frames, %.3f ms of work\n", first, last, frames, work_ms);
+    std::fprintf(f, "name\tcalls\ttotal_ms\tself_ms\n");
+    for (Counter* c = g_counters.load(); c; c = c->next) {
+        const uint64_t calls = c->calls.load() - c->window_calls;
+        if (!calls) continue;
+        std::fprintf(f, "%s\t%llu\t%.3f\t%.3f\n", c->name, (unsigned long long)calls,
+                     double(c->total_ns.load() - c->window_total_ns) * 1e-6,
+                     double(c->self_ns.load() - c->window_self_ns) * 1e-6);
+    }
+    return std::fclose(f) == 0;
+}
+
 }  // namespace radical::profile
 
 namespace {

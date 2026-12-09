@@ -1050,6 +1050,59 @@ void trim() {
     g_trim_seconds = platform::now() - t0;
 }
 
+namespace {
+
+// RADICAL_PROFILE_WINDOW=<first>-<last> (with RADICAL_PROFILE=1): profile-window.tsv beside frames.tsv holds the
+// counters' calls and times over those frames alone, so a steady stretch (a fight, past its loads) can be read without
+// start-up or the slow-frame breakdowns' bias toward slow frames.
+struct ProfileWindow {
+    int first = -1, last = -1;
+    bool begun = false, written = false;
+    int frames = 0;
+    double work_ms = 0;
+};
+ProfileWindow& profile_window() {
+    static ProfileWindow w = [] {
+        ProfileWindow r;
+        const char* v = std::getenv("RADICAL_PROFILE_WINDOW");
+        int a = -1, b = -1;
+        if (v && std::sscanf(v, "%d-%d", &a, &b) == 2 && a > 0 && b >= a) {
+            r.first = a;
+            r.last = b;
+        } else if (v && *v) {
+            RWARN("profile", "RADICAL_PROFILE_WINDOW=%s isn't <first>-<last> (frames, first > 0): no window profile", v);
+        }
+        return r;
+    }();
+    return w;
+}
+
+void profile_window_frame(int frame, float ms) {
+    if (!profile::enabled() || g_frames_path.empty()) return;
+    ProfileWindow& w = profile_window();
+    if (w.first < 0 || w.written) return;
+    if (!w.begun) {
+        // The window opens at the end of the frame before it (or at the first frame after it, if that one is late).
+        if (frame < w.first - 1) return;
+        profile::window_begin();
+        w.begun = true;
+        if (frame == w.first - 1) return;
+    }
+    w.frames++;
+    w.work_ms += ms;
+    if (frame < w.last) return;
+    w.written = true;
+    std::string path = g_frames_path;
+    const size_t slash = path.find_last_of("/\\");
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "profile-window.tsv";
+    if (profile::write_window_tsv(path.c_str(), w.first, frame, w.frames, w.work_ms))
+        RLOG("profile", "frames %d-%d (%d, %.1f ms of work): %s", w.first, frame, w.frames, w.work_ms, path.c_str());
+    else
+        RWARN("profile", "couldn't write %s", path.c_str());
+}
+
+}  // namespace
+
 void frame_end(int frame, double work_seconds) {
     // Less test tooling (profile::Excluded: the screenshots), as every per-frame figure is.
     float ms = float(std::max(0.0, work_seconds - profile::frame_excluded_seconds()) * 1000.0);
@@ -1073,6 +1126,7 @@ void frame_end(int frame, double work_seconds) {
     g_last_gc_used = gc_used;
     collect_gpu_timings(false);
     profile::frame_end(frame, ms);
+    profile_window_frame(frame, ms);
     DrawFrame t = draw_totals();
     g_draw_window.push_back({t.draw_mesh - g_draw_last.draw_mesh, t.draw_mesh_now - g_draw_last.draw_mesh_now,
                              t.device_draws - g_draw_last.device_draws, t.buffer_writes - g_draw_last.buffer_writes,
