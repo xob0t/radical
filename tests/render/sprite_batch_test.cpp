@@ -117,6 +117,7 @@ struct CountingDevice final : gfx::Device {
     int last_attrib_count = 0;
     uint32_t last_stream0_stride = 0;
     uint32_t last_index_count = 0;
+    std::vector<gfx::ProgramInput> next_vs_inputs;
 
     bool grabs() const override { return supports_grabs; }
 
@@ -182,6 +183,7 @@ struct CountingDevice final : gfx::Device {
                                                  const gfx::ProgramLayout*) override {
         auto p = std::make_unique<gfx::Program>();
         p->stage = stage;
+        if (stage == gfx::Stage::Vertex && !next_vs_inputs.empty()) p->inputs = next_vs_inputs;
         return p;
     }
     void set_render_target(gfx::Texture*, gfx::Texture*) override {}
@@ -4020,6 +4022,471 @@ int main() {
             set_sprite_static_batch_for_test(-1);
             set_sprite_extended_batch_for_test(-1);
             for (Object* o : std::initializer_list<Object*>{cam16, cam_go16, tex16, alpha16, extra16})
+                retire_object(o);
+            flush_graveyard();
+        }
+
+        // 17. UI canvas cost optimizations:
+        //   17a: cullTransparentMesh all-vertex-alpha-0 culling (UI/Default only, _StencilOp==0, shader & _StencilOp watch)
+        //   17b: zero-area collapsed quad culling (exempting Mask, depth-writing, and stencil-writing materials + in-place watch)
+        //   17c: VS-input channel pruning (120B/8-attrib uGUI mesh -> 36B/3-attrib) + in-place SetMesh
+        //   17d: within-canvas 2D-AABB depth-layer batching + ReorderGuard overlap invalidation
+        //   17e: cross-canvas OverlayCompositeCache merging, mutation fallback, and retirement cleanup
+        //   17f: parented overlay & camera Canvas::update_rect_transform fast-skip + direct mutation repair
+        //   17g: UI.Mask (kHasPop) in-place transform update without cache rebuild or premature promotion
+        {
+            auto make_ui_shader = [&](const char* name, bool with_vs_inputs, bool zwrite_on = false,
+                                      bool with_stencil_prop = false) -> Shader* {
+                if (with_vs_inputs) {
+                    dev.next_vs_inputs = {
+                        {gfx::Semantic::Position, 0},
+                        {gfx::Semantic::Color, 0},
+                        {gfx::Semantic::TexCoord, 0},
+                    };
+                } else {
+                    dev.next_vs_inputs.clear();
+                }
+                auto* sh = new Shader();
+                sh->name = name;
+                sh->data = std::make_unique<ShaderData>();
+                sh->data->name = name;
+                ProgramVariant vs;
+                vs.materialized = true;
+                vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                ProgramVariant ps;
+                ps.materialized = true;
+                ps.program =
+                    std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                TexBinding main_tb;
+                main_tb.prop = property_id("_MainTex");
+                main_tb.name = "_MainTex";
+                main_tb.slot = 0;
+                main_tb.sampler_slot = -1;
+                main_tb.dim = 2;
+                ps.textures.push_back(std::move(main_tb));
+                ShaderPass pass;
+                pass.type = 0;
+                pass.state.zwrite = {zwrite_on ? 1.0f : 0.0f, -1};
+                if (with_stencil_prop) {
+                    pass.state.has_stencil = true;
+                    pass.state.stencil_op.comp = {8.0f, -1};
+                    pass.state.stencil_op.pass = {0.0f, property_id("_StencilOp")};
+                }
+                pass.vs.variants.push_back(std::move(vs));
+                pass.ps.variants.push_back(std::move(ps));
+                SubShader sub;
+                sub.passes.push_back(std::move(pass));
+                sh->data->subshaders.push_back(std::move(sub));
+                return sh;
+            };
+
+            auto make_quad = [&](float x0, float y0, float x1, float y1, uint8_t alpha, bool extra_channels) -> Mesh* {
+                auto* m = new Mesh();
+                const Vector3 verts[4] = {{x0, y0, 0}, {x1, y0, 0}, {x1, y1, 0}, {x0, y1, 0}};
+                const uint8_t cols[16] = {
+                    255, 255, 255, alpha, 255, 255, 255, alpha,
+                    255, 255, 255, alpha, 255, 255, 255, alpha,
+                };
+                const Vector2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+                const uint32_t inds[6] = {0, 1, 2, 0, 2, 3};
+                m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4);
+                m->set_channel(3, gfx::AttribFormat::UNorm8, 4, cols, 4);
+                m->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uvs), 4);
+                if (extra_channels) {
+                    const Vector3 norms[4] = {{0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1}};
+                    const Vector4 tangs[4] = {{1, 0, 0, -1}, {1, 0, 0, -1}, {1, 0, 0, -1}, {1, 0, 0, -1}};
+                    m->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(norms), 4);
+                    m->set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tangs), 4);
+                    m->set_channel(5, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uvs), 4);
+                    m->set_channel(6, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uvs), 4);
+                    m->set_channel(7, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uvs), 4);
+                }
+                m->set_submesh_count(1);
+                m->set_indices(0, 0, inds, 6, false, 0);
+                return m;
+            };
+
+            auto make_overlay_canvas = [&](int32_t order) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->size_delta = {200, 200};
+                auto* c = new Canvas();
+                go->add_component(c);
+                c->render_mode = 0;
+                c->sorting_order = order;
+                sync_canvas_enable_order(c);
+                return std::tuple<GameObject*, RectTransform*, Canvas*>{go, rt, c};
+            };
+
+            auto add_ui_cr = [&](Transform* parent, Material* m, Texture* tex, Mesh* mesh, Vector2 pos) {
+                auto* go = new GameObject();
+                auto* rt = new RectTransform();
+                go->add_component(rt);
+                rt->anchored_position = pos;
+                rt->set_parent(parent, false);
+                auto* cr = new CanvasRenderer();
+                go->add_component(cr);
+                cr->ensure_data().materials.push_back(m);
+                cr->ensure_data().texture = tex;
+                cr->set_mesh(mesh);
+                return std::tuple<GameObject*, RectTransform*, CanvasRenderer*>{go, rt, cr};
+            };
+
+            Shader* sh_pruned = make_ui_shader("TestUIPruned", true, false, false);
+            Shader* sh_ui_def = make_ui_shader("UI/Default", true, false, true);
+            Shader* sh_zwrite = make_ui_shader("TestUIZWrite", true, true, false);
+            Material* mat_p1 = new Material();
+            mat_p1->shader = sh_pruned;
+            Material* mat_p2 = new Material();
+            mat_p2->shader = sh_pruned;
+            Material* mat_ui_def = new Material();
+            mat_ui_def->shader = sh_ui_def;
+            Material* mat_zwrite = new Material();
+            mat_zwrite->shader = sh_zwrite;
+            // Warm PassCache while dev.next_vs_inputs is set for sh_pruned.
+            expect_eq(material_vs_channel_mask(mat_p1, nullptr, false), uint16_t((1u << 0) | (1u << 3) | (1u << 4)),
+                      "17c: material_vs_channel_mask reports exact pos+color+uv0 bits");
+            expect_eq(material_vs_channel_mask(mat_p2, nullptr, false), uint16_t((1u << 0) | (1u << 3) | (1u << 4)),
+                      "17c: second material sharing shader resolves identical vs_channel_mask");
+            dev.next_vs_inputs.clear();
+
+            Texture2D* t1 = make_1x1_rgba_texture(10);
+            Texture2D* t2 = make_1x1_rgba_texture(20);
+            Mesh* q_alpha0 = make_quad(0, 0, 10, 10, 0, false);
+            Mesh* q_vis = make_quad(0, 0, 10, 10, 255, false);
+            Mesh* q_collapsed = make_quad(5, 5, 5, 5, 255, false);
+            Mesh* q_8ch = make_quad(0, 0, 10, 10, 255, true);
+            Mesh* q_8ch_alt = make_quad(0, 0, 12, 12, 255, true);
+
+            // 17a: cullTransparentMesh culls all-vertex-alpha-0 only for UI/Default with _StencilOp==0,
+            // never custom shaders, and re-evaluates when _StencilOp or shader mutates in place.
+            {
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_ui_def, t1, q_alpha0, {0, 0});
+                (void)g_rt;
+                cr->cull_transparent_mesh = true;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17a: UI/Default all-vertex-alpha-0 mesh culled when cullTransparentMesh=true");
+
+                // Mutating _StencilOp in place on the cached culled material invalidates CanvasDrawCache and draws.
+                mat_ui_def->props.set_float(property_id("_StencilOp"), 2.0f);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17a: in-place _StencilOp!=0 mutation invalidates cull and draws");
+
+                mat_ui_def->props.set_float(property_id("_StencilOp"), 0.0f);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17a: resetting _StencilOp=0 re-culls UI/Default zero-alpha mesh");
+
+                // Mutating shader in place to a custom shader invalidates CanvasDrawCache and draws.
+                mat_ui_def->shader = sh_pruned;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17a: custom shader is NOT culled on zero vertex alpha");
+
+                mat_ui_def->shader = sh_ui_def;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17a: restoring UI/Default shader re-culls");
+
+                cr->cull_transparent_mesh = false;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17a: all-vertex-alpha-0 mesh draws when cullTransparentMesh=false");
+
+                cr->cull_transparent_mesh = true;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17a: toggling cullTransparentMesh back to true re-culls");
+
+                cr->set_mesh(q_vis);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17a: updating mesh to visible alpha recovers draw");
+
+                for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go}) retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17b: zero-area collapsed quad is culled when material does not write depth or stencil,
+            // exempts Mask, depth-writing, and stencil-writing draws, and re-evaluates on in-place state change.
+            {
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_ui_def, t1, q_collapsed, {0, 0});
+                (void)g_rt;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17b: zero-area collapsed quad mesh is culled");
+
+                // In-place _StencilOp mutation to Replace (2) writes stencil -> invalidates cull and draws.
+                mat_ui_def->props.set_float(property_id("_StencilOp"), 2.0f);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17b: collapsed mesh with stencil-writing material is NOT culled");
+                mat_ui_def->props.set_float(property_id("_StencilOp"), 0.0f);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 0, "17b: clearing stencil write re-culls collapsed mesh");
+
+                // Depth-writing material (ZWrite On) is NOT culled even when collapsed.
+                cr->ensure_data().materials[0] = mat_zwrite;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17b: collapsed mesh with depth-writing material is NOT culled");
+
+                cr->ensure_data().materials[0] = mat_p1;
+                cr->set_mesh(q_vis);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17b: expanding collapsed mesh recovers draw");
+
+                // Mask push/pop with collapsed mesh is NOT culled in single-submesh path (preserves stencil).
+                cr->has_pop_instruction = true;
+                cr->ensure_data().pop_materials.push_back(mat_p2);
+                cr->set_mesh(q_collapsed);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17b: UI.Mask push+pop is exempt from collapsed-mesh culling");
+
+                for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go}) retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17c: VS-input channel pruning reduces 8-channel 120B uGUI mesh to 3-attrib 36B stride and
+            // preserves in-place SetMesh updates on cache replay.
+            {
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_p1, t1, q_8ch, {0, 0});
+                (void)g_rt;
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17c: 8-channel uGUI mesh draws");
+                expect_eq(dev.last_attrib_count, 3, "17c: unused Normal/Tangent/UV1..3 pruned to 3 attribs");
+                expect_eq(dev.last_stream0_stride, 36u, "17c: pruned vertex stride is 36 bytes (pos+color+uv0)");
+
+                // Replay + in-place SetMesh update keeps pruned 36B layout cleanly.
+                draw_canvas_tree(canvas, true, ~0u);
+                cr->set_mesh(q_8ch_alt);
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 1, "17c: in-place SetMesh on pruned layout succeeds");
+                expect_eq(dev.last_stream0_stride, 36u, "17c: in-place SetMesh preserves 36-byte vertex stride");
+
+                for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go}) retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17d: within-canvas 2D-AABB non-overlapping batching + ReorderGuard overlap invalidation.
+            {
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [a_go, a_rt, a_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {0, 0});
+                auto [b_go, b_rt, b_cr] = add_ui_cr(c_rt, mat_p2, t2, q_vis, {50, 0});
+                auto [d_go, d_rt, d_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {100, 0});
+                (void)a_rt; (void)b_rt;
+
+                // Frame 1: build in DFS order (3 draws: A, B, D), then optimize_canvas_draws merges A+D!
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17d: initial build draws in DFS order");
+
+                // Frame 2: replay uses optimized draw list -> 2 draws (A+D merged, B)!
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17d: non-overlapping A and D merge across B into 2 draws");
+
+                // Moving D while staying disjoint from B keeps cache valid at 2 draws.
+                d_rt->anchored_position = {120, 0};
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17d: disjoint move of reordered D stays valid at 2 draws");
+
+                // Moving D to overlap B violates orig(D) > orig(B) vs emitted(A+D) < emitted(B):
+                // ReorderGuard must invalidate and rebuild! On the following replay, A (disjoint from B)
+                // legally sinks into D's layer so order flips to [B, A+D] (2 draws, D on top of B).
+                d_rt->anchored_position = {52, 0};
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17d: moving D to overlap B triggers ReorderGuard rebuild to 3 draws");
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 2, "17d: disjoint A sinks to D's layer so [B, A+D] stays at 2 draws");
+                expect_eq(dev.drawn_ps_tex0.size(), size_t(2), "17d: 2 texture binds recorded for [B, A+D]");
+                expect(dev.drawn_ps_tex0[0] == t2->gpu() && dev.drawn_ps_tex0[1] == t1->gpu(),
+                       "17d: B draws before A+D so overlapping D renders on top of B");
+
+                // Moving A to also overlap B creates an A -> B -> D overlap chain: cannot merge (must stay 3 draws).
+                a_rt->anchored_position = {45, 0};
+                dev.draw_calls = 0;
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17d: moving A to overlap B rebuilds to 3 draws");
+                dev.draw_calls = 0;
+                dev.drawn_ps_tex0.clear();
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(dev.draw_calls, 3, "17d: A->B->D overlap chain stays at 3 draws on replay");
+                expect(dev.drawn_ps_tex0.size() == 3 && dev.drawn_ps_tex0[0] == t1->gpu() &&
+                           dev.drawn_ps_tex0[1] == t2->gpu() && dev.drawn_ps_tex0[2] == t1->gpu(),
+                       "17d: A->B->D overlap chain preserves exact [A, B, D] painter order");
+
+                for (Object* o : std::vector<Object*>{a_cr, a_rt, a_go, b_cr, b_rt, b_go, d_cr, d_rt, d_go, canvas,
+                                                      c_rt, c_go})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17e: cross-canvas OverlayCompositeCache merges disjoint draws across two overlay canvases,
+            // falls back cleanly on mutation, re-composites with updated state, and cleans up on retire.
+            {
+                auto [c1_go, c1_rt, c1] = make_overlay_canvas(0);
+                auto [c2_go, c2_rt, c2] = make_overlay_canvas(1);
+                auto [a_go, a_rt, a_cr] = add_ui_cr(c1_rt, mat_p1, t1, q_vis, {0, 0});
+                auto [b_go, b_rt, b_cr] = add_ui_cr(c2_rt, mat_p2, t2, q_vis, {50, 0});
+                auto [d_go, d_rt, d_cr] = add_ui_cr(c2_rt, mat_p1, t1, q_vis, {100, 0});
+                (void)a_rt; (void)b_rt;
+
+                // Frame 1: builds individual canvas caches (1 + 2 = 3 draws).
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 3, "17e: initial render_overlay_canvases builds individual caches (3 draws)");
+
+                // Frame 2: both canvases valid & unmutated -> OverlayCompositeCache merges A+D -> 2 draws!
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 2, "17e: steady overlay composite merges A+D across canvases into 2 draws");
+
+                // Frame 3: still steady -> replays promoted composite with 0 buffer writes and 2 draws!
+                const int w_before = dev.write_buffer_calls;
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 2, "17e: promoted overlay composite replays in 2 draws");
+                expect_eq(dev.write_buffer_calls, w_before, "17e: promoted overlay composite replays with 0 buffer writes");
+
+                // Mutate D in place: falls back to individual replay (3 draws) and bumps build_serial.
+                d_rt->anchored_position = {110, 0};
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 3, "17e: in-place mutation bypasses composite cleanly");
+
+                // Next calm frame rebuilds composite with updated serial and returns to 2 draws.
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 2, "17e: calm frame after mutation rebuilds composite back to 2 draws");
+
+                // Retiring a canvas cleans up composite safely; remaining canvas still draws cleanly.
+                for (Object* o : std::vector<Object*>{b_cr, b_rt, b_go, d_cr, d_rt, d_go, c2, c2_rt, c2_go})
+                    retire_object(o);
+                flush_graveyard();
+                dev.draw_calls = 0;
+                render_overlay_canvases();
+                expect_eq(dev.draw_calls, 1, "17e: retiring second overlay canvas cleans composite and draws canvas 1");
+
+                for (Object* o : std::vector<Object*>{a_cr, a_rt, a_go, c1, c1_rt, c1_go}) retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17f: parented overlay & camera Canvas::update_rect_transform fast-skip + direct mutation repair.
+            {
+                player::state.screen_width = 960;
+                player::state.screen_height = 544;
+
+                // Parented overlay canvas
+                auto* parent_go = new GameObject();
+                auto* parent_t = new Transform();
+                parent_go->add_component(parent_t);
+                parent_t->local_position = {10, 20, 0};
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                c_rt->set_parent(parent_t, false);
+                canvas->update_rect_transform(false);
+                const uint64_t ver1 = c_rt->transform_version;
+                canvas->update_rect_transform(false);
+                expect_eq(c_rt->transform_version, ver1, "17f: parented overlay canvas hits fast-skip on unchanged frame");
+
+                // Direct parent mutation (without mark_transform_changed) must break fast-skip and re-drive rt.
+                parent_t->local_position.x = 50.0f;
+                canvas->update_rect_transform(false);
+                expect(c_rt->transform_version != ver1, "17f: direct parent TRS mutation breaks parented overlay fast-skip");
+                expect_near(c_rt->position().x, 480.0f, 1e-3f, "17f: parented overlay canvas re-centers world X after parent move");
+
+                // Camera canvas ignores unrelated global transform changes but reacts to camera movement.
+                auto* cam_go = new GameObject();
+                auto* cam_t = new Transform();
+                cam_go->add_component(cam_t);
+                cam_t->local_position = {0, 0, -10};
+                auto* cam = new Camera();
+                cam_go->add_component(cam);
+                cam->orthographic = true;
+                cam->orthographic_size = 5.0f;
+                auto [cc_go, cc_rt, cam_canvas] = make_overlay_canvas(0);
+                cam_canvas->render_mode = 1;
+                cam_canvas->world_camera = cam;
+                cam_canvas->plane_distance = 10.0f;
+                cam_canvas->update_rect_transform(false);
+                const uint64_t cver1 = cc_rt->transform_version;
+
+                // Unrelated scene transform bump
+                auto* other_go = new GameObject();
+                auto* other_t = new Transform();
+                other_go->add_component(other_t);
+                other_t->local_position = {99, 0, 0};
+                other_t->mark_transform_changed();
+                cam_canvas->update_rect_transform(false);
+                expect_eq(cc_rt->transform_version, cver1,
+                          "17f: camera canvas hits fast-skip despite unrelated global transform change");
+
+                cam_t->local_position.x = 7.0f;
+                cam_canvas->update_rect_transform(false);
+                expect(cc_rt->transform_version != cver1, "17f: direct camera move breaks camera canvas fast-skip");
+                expect_near(cc_rt->position().x, 7.0f, 1e-3f, "17f: camera canvas follows moved camera");
+
+                for (Object* o : std::vector<Object*>{other_t, other_go, cam_canvas, cc_rt, cc_go, cam, cam_t, cam_go,
+                                                      canvas, c_rt, c_go, parent_t, parent_go})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            // 17g: UI.Mask (kHasPop) in-place transform update keeps cache valid without rebuild or cooldown.
+            {
+                auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
+                auto [m_go, m_rt, m_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {10, 10});
+                m_cr->has_pop_instruction = true;
+                m_cr->ensure_data().pop_materials.push_back(mat_p2);
+                auto [ch_go, ch_rt, ch_cr] = add_ui_cr(m_rt, mat_p2, t2, q_vis, {0, 0});
+                (void)ch_rt;
+                // Static sibling outside the mask must keep its promoted VB span while mask animates.
+                auto [s_go, s_rt, s_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {80, 0});
+                (void)s_rt;
+
+                const size_t base_vspans = geometry::stats(gfx::BufferKind::Vertex).spans;
+                draw_canvas_tree(canvas, true, ~0u);
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 3,
+                          "17g: mask + child + static sibling promote 3 VB spans (mask push/pop share 1 GpuCache)");
+
+                for (int f = 0; f < 5; ++f) {
+                    m_rt->anchored_position.x += 3.0f;
+                    dev.draw_calls = 0;
+                    draw_canvas_tree(canvas, true, ~0u);
+                    expect_eq(dev.draw_calls, 4, "17g: moving UI.Mask draws push + child + pop + sibling");
+                    expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 1,
+                              "17g: moving UI.Mask keeps static sibling promoted (no cache rebuild/cooldown)");
+                }
+                // Next calm frame re-promotes mask + child cleanly.
+                draw_canvas_tree(canvas, true, ~0u);
+                expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 3,
+                          "17g: stopped UI.Mask re-promotes mask + child VB spans");
+
+                for (Object* o : std::vector<Object*>{s_cr, s_rt, s_go, ch_cr, ch_rt, ch_go, m_cr, m_rt, m_go, canvas,
+                                                      c_rt, c_go})
+                    retire_object(o);
+                flush_graveyard();
+            }
+
+            for (Object* o : std::vector<Object*>{q_alpha0, q_vis, q_collapsed, q_8ch, q_8ch_alt, t1, t2, mat_p1,
+                                                  mat_p2, mat_ui_def, mat_zwrite, sh_pruned, sh_ui_def, sh_zwrite})
                 retire_object(o);
             flush_graveyard();
         }

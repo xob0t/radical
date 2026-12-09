@@ -3587,6 +3587,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.allows_geom_batch = false;
         pc.drawable_pass_checked = false;
         pc.has_drawable_pass = false;
+        pc.vs_channel_mask = 0xffffu;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
         pc.plan_particle.reset();
@@ -3626,6 +3627,27 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
                 pc.vs = vs;
                 pc.ps = ps;
                 pc.programs = pp;
+                if (pp.vs && !pp.vs->inputs.empty()) {
+                    uint16_t mask = 0u;
+                    bool known = true;
+                    for (const gfx::ProgramInput& in : pp.vs->inputs) {
+                        switch (in.semantic) {
+                            case gfx::Semantic::Position: mask |= uint16_t(1u << 0); break;
+                            case gfx::Semantic::Normal: mask |= uint16_t(1u << 1); break;
+                            case gfx::Semantic::Tangent: mask |= uint16_t(1u << 2); break;
+                            case gfx::Semantic::Color: mask |= uint16_t(1u << 3); break;
+                            case gfx::Semantic::TexCoord:
+                                if (in.index < 8) mask |= uint16_t(1u << (4 + in.index));
+                                else known = false;
+                                break;
+                            case gfx::Semantic::BlendWeight: mask |= uint16_t(1u << 12); break;
+                            case gfx::Semantic::BlendIndices: mask |= uint16_t(1u << 13); break;
+                            default: known = false; break;
+                        }
+                        if (!known) break;
+                    }
+                    pc.vs_channel_mask = known ? mask : 0xffffu;
+                }
             }
         }
     }
@@ -3693,6 +3715,45 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
         ++drawn_passes;
     }
     return drawn_passes == 1;
+}
+
+uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::string>* extra_keywords,
+                                  bool camera_pass_only) {
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data)
+        return 0xffffu;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return 0xffffu;
+    if (const Material::PassCache* pc =
+            resolve_material_pass_cache(mat, sd, sub, extra_keywords, camera_pass_only, false)) {
+        return pc->valid_single_pass ? pc->vs_channel_mask : 0xffffu;
+    }
+    return 0xffffu;
+}
+
+bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only) {
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return true;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return true;
+    const gfx::Device* dev = device();
+    const bool dev_grabs = dev && dev->grabs();
+    const Props props{nullptr, &mat->props, &sd, nullptr};
+    for (const ShaderPass& pass : sub->passes) {
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (pass.type == 2 && !dev_grabs) continue;
+        if (pass.type != 0) return true;
+        gfx::PipelineState st = resolve_state(pass.state, props, false);
+        apply_engine_stencil(st, g_stencil_override, g_reserved_stencil_bits);
+        if (st.zwrite) return true;
+        if (st.stencil.enabled && st.stencil.write_mask != 0) {
+            auto face_writes = [](const gfx::StencilFace& f) {
+                return f.pass != 0 || f.fail != 0 || f.zfail != 0;
+            };
+            if (face_writes(st.stencil.front) || face_writes(st.stencil.back)) return true;
+        }
+    }
+    return false;
 }
 
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
@@ -5208,9 +5269,23 @@ bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* mater
     return true;
 }
 
+bool check_and_update_render_env_key(RenderEnvKey& key) {
+    if (key.valid && key.target_w == g_target_w && key.target_h == g_target_h &&
+        mat4_bits_equal(key.view, g_gl.view) && mat4_bits_equal(key.proj, g_gl.proj)) {
+        return true;
+    }
+    key.view = g_gl.view;
+    key.proj = g_gl.proj;
+    key.target_w = g_target_w;
+    key.target_h = g_target_h;
+    key.valid = true;
+    return false;
+}
+
 bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const PropertySheet* override_props,
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
-                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated) {
+                             bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated,
+                             bool env_unchanged) {
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -5218,7 +5293,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
 
     const bool ready = prevalidated ? true : cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
     if (ready) {
-        if (!b.env_params.empty()) {
+        if (!b.env_params.empty() && !(env_unchanged && !b.reads_camera_params)) {
             bool need_env_update = false;
             if (b.target_w != g_target_w || b.target_h != g_target_h ||
                 !mat4_bits_equal(b.world, world) || !mat4_bits_equal(b.view, g_gl.view) ||
