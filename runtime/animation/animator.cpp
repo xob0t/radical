@@ -1763,7 +1763,7 @@ bool pulse_script_allowed(Il2CppClass* klass) {
     static std::unordered_map<Il2CppClass*, bool> cache;  // main thread only, like every Animator write
     auto it = cache.find(klass);
     if (it != cache.end()) return it->second;
-    const std::string full = class_full_name(klass);
+    const std::string full = managed::class_full_name(klass);
     const bool ok = std::find(names.begin(), names.end(), full) != names.end();
     cache.emplace(klass, ok);
     return ok;
@@ -1778,7 +1778,7 @@ bool presentation_only(const Component* c) {
         id == ClassID::ParticleSystem || id == ClassID::AudioSource || class_is_renderer_base(id))
         return true;
     if (id != ClassID::MonoBehaviour) return false;
-    Il2CppObject* w = bound_wrapper(c);
+    Il2CppObject* w = managed::bound_wrapper(c);
     return w && pulse_script_allowed(il2cpp::il2cpp_object_get_class(w));
 }
 
