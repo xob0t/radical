@@ -243,6 +243,7 @@ struct CachedDrawBinding {
     struct CB {
         gfx::Stage stage = gfx::Stage::Vertex;
         int slot = -1;
+        uint64_t version = 0;
         std::vector<uint8_t> bytes;
     };
     struct EnvParam {

@@ -327,6 +327,8 @@ public:
     void set_scissor(const Viewport& v) override;
     void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
+    void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
+                                 uint64_t content_version) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
@@ -417,6 +419,7 @@ private:
         size_t size = 0;        // allocated D3D11 buffer byte width (high-water mark)
         size_t valid_size = 0;  // 16-byte-aligned byte count valid in both buf and shadow
         std::vector<uint8_t> shadow;
+        uint64_t content_ver = 0;
         bool bound = false;
     };
     CB constants_[int(Stage::Count)][16];
@@ -1083,6 +1086,11 @@ void D3D11Device::clear(bool color, const float rgba[4], bool depth, float z, bo
 }
 
 void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t size) {
+    set_constants_versioned(stage, slot, data, size, 0);
+}
+
+void D3D11Device::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
+                                          uint64_t content_version) {
     if (slot < 0 || slot >= 16 || !size) return;
     CB& cb = constants_[int(stage)][slot];
     size_t want = (size + 15) & ~size_t(15);
@@ -1097,8 +1105,12 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
         if (FAILED(dev_->CreateBuffer(&bd, nullptr, &cb.buf))) return;
         cb.size = want;
         cb.valid_size = 0;
+        cb.content_ver = 0;
         cb.bound = false;
         rebind = true;
+    }
+    if (!rebind && content_version != 0 && cb.content_ver == content_version && cb.valid_size >= want) {
+        return;
     }
     if (!rebind && cb.valid_size >= want && std::memcmp(cb.shadow.data(), data, size) == 0) {
         bool tail_zero = true;
@@ -1108,7 +1120,10 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
                 break;
             }
         }
-        if (tail_zero) return;
+        if (tail_zero) {
+            cb.content_ver = content_version;
+            return;
+        }
     }
     if (cb.shadow.size() < want) cb.shadow.resize(want);
     std::memcpy(cb.shadow.data(), data, size);
@@ -1116,11 +1131,13 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         cb.valid_size = 0;  // the buffer wasn't written: don't let the next identical write skip it
+        cb.content_ver = 0;
         return;
     }
     std::memcpy(m.pData, cb.shadow.data(), want);
     ctx_->Unmap(cb.buf, 0);
     cb.valid_size = want;
+    cb.content_ver = content_version;
     counters().cb_uploads++;
     if (rebind) {
         if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);
