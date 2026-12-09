@@ -5,13 +5,28 @@
 
 namespace radical::report {
 
-struct MessageSlot;
+struct MessageSlot {
+    std::string name;
+    int order = -1;  // assigned on first note_message_begin()
+    int calls = 0;
+    int threw = 0;
+};
 
 // Pre-allocates a stable report slot for a message name (without marking it as run yet).
 MessageSlot* message_slot(const std::string& what);
-const char* message_slot_name(const MessageSlot* slot);
-void note_message_begin(MessageSlot* slot);
-void note_message(MessageSlot* slot, bool ok);
+// Cold path: assigns first-run order to a slot whose order is still < 0.
+void assign_message_order(MessageSlot* slot);
+
+inline const char* message_slot_name(const MessageSlot* slot) { return slot ? slot->name.c_str() : ""; }
+inline void note_message_begin(MessageSlot* slot) {
+    if (slot && slot->order < 0) [[unlikely]] assign_message_order(slot);
+}
+inline void note_message(MessageSlot* slot, bool ok) {
+    if (!slot) [[unlikely]] return;
+    if (slot->order < 0) [[unlikely]] assign_message_order(slot);
+    slot->calls++;
+    if (!ok) [[unlikely]] slot->threw++;
+}
 
 // A script message (or constructor) is about to run; fixes its place in first-run order.
 void note_message_begin(const std::string& what);

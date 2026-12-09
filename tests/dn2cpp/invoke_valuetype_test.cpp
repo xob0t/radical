@@ -613,6 +613,109 @@ int main() {
                "il2cpp_class_from_name concurrent first-lookup race initializes safely");
     }
 
+    // 9. direct_void0 hooks (radical_method_direct_void0 / radical_invoke_direct_void0) & cctor_done caching:
+    {
+        static int s_direct_calls = 0;
+        static Dn2CppObject* s_direct_last_self = nullptr;
+        static bool s_direct_throw = false;
+        static int s_cctor_calls = 0;
+        static bool s_cctor_throw = false;
+        static Dn2CppExceptionObject s_thrown_ex{};
+        s_thrown_ex.type = &dn2cpp_exception_type;
+
+        auto direct_body = [](Dn2CppObject* self) {
+            s_direct_calls++;
+            s_direct_last_self = self;
+            if (s_direct_throw) throw Dn2CppException{reinterpret_cast<Dn2CppObject*>(&s_thrown_ex)};
+        };
+        auto cctor_fn = []() {
+            s_cctor_calls++;
+            if (s_cctor_throw) throw Dn2CppException{reinterpret_cast<Dn2CppObject*>(&s_thrown_ex)};
+        };
+        void (*direct_ptr)(Dn2CppObject*) = direct_body;
+        void (*cctor_ptr)() = cctor_fn;
+
+        Dn2CppTypeInfo ref_ti{};
+        ref_ti.name = "Game.DirectTicker";
+        ref_ti.instanceSize = sizeof(Dn2CppObject);
+
+        RadicalTypeDesc void_td{&dn2cpp_void_type, "System.Void", nullptr, 0x01, 0, false};
+        RadicalMethodDesc mdesc_direct{"Update", &void_td, nullptr, reinterpret_cast<void*>(direct_ptr), 0, 0, 0, 1, 1};
+        RadicalMethodDesc mdesc_thunk{"Other", &void_td, nullptr, reinterpret_cast<void*>(direct_ptr), 0, 0, 0, 1, 0};
+
+        // 9a. No .cctor: radical_method_direct_void0 succeeds immediately.
+        RadicalClassDesc cdesc_no_cctor{};
+        cdesc_no_cctor.ti = &ref_ti;
+        cdesc_no_cctor.name = "DirectTicker";
+        cdesc_no_cctor.cctor_ensure = nullptr;
+        Il2CppClass k_no_cctor{};
+        k_no_cctor.desc = &cdesc_no_cctor;
+        k_no_cctor.ti = &ref_ti;
+        MethodInfo mi_no_cctor{&mdesc_direct, &k_no_cctor};
+        MethodInfo mi_thunk{&mdesc_thunk, &k_no_cctor};
+
+        expect(radical_method_direct_void0(&mi_thunk) == nullptr,
+               "radical_method_direct_void0 returns null for non-direct_void0 methods");
+        void* fn = radical_method_direct_void0(&mi_no_cctor);
+        expect(fn == reinterpret_cast<void*>(direct_ptr),
+               "radical_method_direct_void0 returns direct body pointer when class has no .cctor");
+
+        Dn2CppObject inst{&ref_ti};
+        s_direct_calls = 0;
+        s_direct_last_self = nullptr;
+        s_direct_throw = false;
+        Il2CppException* ex = radical_invoke_direct_void0(fn, reinterpret_cast<Il2CppObject*>(&inst));
+        expect(ex == nullptr && s_direct_calls == 1 && s_direct_last_self == &inst,
+               "radical_invoke_direct_void0 invokes direct body with exact self and returns null on success");
+
+        // Throwing via direct_void0 is caught and returned without unwinding out of the caller.
+        s_direct_throw = true;
+        ex = radical_invoke_direct_void0(fn, reinterpret_cast<Il2CppObject*>(&inst));
+        expect(ex == reinterpret_cast<Il2CppException*>(&s_thrown_ex) && s_direct_calls == 2,
+               "radical_invoke_direct_void0 catches Dn2CppException and returns Il2CppException*");
+
+        // il2cpp_runtime_invoke also handles direct_void0 methods transparently.
+        s_direct_throw = false;
+        Il2CppException* rt_ex = nullptr;
+        Il2CppObject* rt_res =
+            il2cpp_runtime_invoke(&mi_no_cctor, &inst, nullptr, &rt_ex);
+        expect(rt_ex == nullptr && rt_res == nullptr && s_direct_calls == 3,
+               "il2cpp_runtime_invoke dispatches direct_void0 methods directly");
+
+        // 9b. Pending .cctor: stays null until cctor succeeds; throwing cctor does not mark cctor_done.
+        RadicalClassDesc cdesc_cctor{};
+        cdesc_cctor.ti = &ref_ti;
+        cdesc_cctor.name = "CctorTicker";
+        cdesc_cctor.cctor_ensure = cctor_ptr;
+        Il2CppClass k_cctor{};
+        k_cctor.desc = &cdesc_cctor;
+        k_cctor.ti = &ref_ti;
+        MethodInfo mi_cctor{&mdesc_direct, &k_cctor};
+
+        expect(radical_method_direct_void0(&mi_cctor) == nullptr,
+               "radical_method_direct_void0 returns null while class .cctor has not run");
+
+        s_cctor_calls = 0;
+        s_cctor_throw = true;
+        rt_ex = nullptr;
+        il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
+        expect(rt_ex == reinterpret_cast<Il2CppException*>(&s_thrown_ex) && s_cctor_calls == 1 &&
+                   radical_method_direct_void0(&mi_cctor) == nullptr,
+               "throwing .cctor leaves cctor_done false and keeps radical_method_direct_void0 null");
+
+        s_cctor_throw = false;
+        rt_ex = nullptr;
+        il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
+        expect(rt_ex == nullptr && s_cctor_calls == 2 && s_direct_calls == 4 &&
+                   radical_method_direct_void0(&mi_cctor) == reinterpret_cast<void*>(direct_ptr),
+               "successful .cctor marks cctor_done and unlocks radical_method_direct_void0");
+
+        // Subsequent il2cpp_runtime_invoke skips cctor_ensure() once cctor_done is set.
+        il2cpp_runtime_invoke(&mi_cctor, &inst, nullptr, &rt_ex);
+        expect(rt_ex == nullptr && s_cctor_calls == 2 && s_direct_calls == 5,
+               "cached cctor_done avoids repeating cctor_ensure on subsequent invokes");
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

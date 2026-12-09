@@ -85,7 +85,12 @@ struct Messages {
     report::MessageSlot* update_slot = nullptr;
     report::MessageSlot* late_update_slot = nullptr;
     report::MessageSlot* on_render_object_slot = nullptr;
+    profile::Counter* fixed_update_prof = nullptr;
+    profile::Counter* update_prof = nullptr;
+    profile::Counter* late_update_prof = nullptr;
 };
+
+const char* class_assembly_name(Il2CppClass* klass);
 
 std::unordered_map<Il2CppClass*, Messages> g_messages;
 
@@ -135,6 +140,14 @@ const Messages& messages_of(Il2CppClass* klass) {
     if (m.update) m.update_slot = report::message_slot(m.full_name + ".Update");
     if (m.late_update) m.late_update_slot = report::message_slot(m.full_name + ".LateUpdate");
     if (m.on_render_object) m.on_render_object_slot = report::message_slot(m.full_name + ".OnRenderObject");
+    if (profile::enabled()) {
+        const char* asm_name = class_assembly_name(klass);
+        if (m.fixed_update)
+            m.fixed_update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "FixedUpdate");
+        if (m.update) m.update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Update");
+        if (m.late_update)
+            m.late_update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "LateUpdate");
+    }
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
         {"Awake", m.awake}, {"OnEnable", m.on_enable}, {"OnDisable", m.on_disable}, {"OnDestroy", m.on_destroy},
@@ -173,8 +186,11 @@ PlayableDirector* live_director(int32_t id) {
 using ScriptList = ClassCache<MonoBehaviour>::Snapshot;
 struct DispatchEntry {
     MonoBehaviour* mb = nullptr;
+    Il2CppObject* wrapper = nullptr;  // cached live wrapper (guarded by !mb->destroyed and wrapper_rebind_generation)
     const MethodInfo* method = nullptr;
+    void* direct_fn = nullptr;        // direct void(Il2CppObject*) entry point when backend supports it + cctor done
     report::MessageSlot* slot = nullptr;
+    profile::Counter* prof_counter = nullptr;
 };
 using DispatchList = std::shared_ptr<const std::vector<DispatchEntry>>;
 struct ScriptOrder {
@@ -210,7 +226,7 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
     for (MonoBehaviour* mb : *g_script_order.all) {
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) {
-            out.push_back({mb, nullptr, nullptr});
+            out.push_back({mb, nullptr, nullptr, nullptr, nullptr, nullptr});
             continue;
         }
         auto it = by_class.find(klass);
@@ -219,7 +235,7 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
             report::MessageSlot* slot = m ? report::message_slot(managed::class_full_name(klass) + "." + message_name) : nullptr;
             it = by_class.emplace(klass, std::make_pair(m, slot)).first;
         }
-        if (it->second.first) out.push_back({mb, it->second.first, it->second.second});
+        if (it->second.first) out.push_back({mb, nullptr, it->second.first, nullptr, it->second.second, nullptr});
     }
     DispatchList list = std::make_shared<const std::vector<DispatchEntry>>(std::move(out));
     g_script_order.by_message.emplace_back(which, list);
@@ -234,29 +250,42 @@ inline bool script_order_less(const MonoBehaviour* a, const MonoBehaviour* b) {
     return a->creation < b->creation;
 }
 
+constexpr uint8_t kTickBitFixedUpdate = 1u << 0;
+constexpr uint8_t kTickBitUpdate = 1u << 1;
+constexpr uint8_t kTickBitLateUpdate = 1u << 2;
+constexpr uint8_t kTickBitOnRenderObject = 1u << 3;
+
 // Active, started scripts for the per-frame tick messages (FixedUpdate, Update, LateUpdate, OnRenderObject),
 // maintained incrementally from lifecycle transitions (Start, OnEnable, OnDisable) and pruned before
 // flush_graveyard(). Avoids rescanning and sorting all live MonoBehaviours on every spawn/destroy and avoids
 // walking thousands of inactive or unstarted behaviours during every tick pass.
 struct ActiveTickList {
+    explicit ActiveTickList(uint8_t b) : bit(b) {}
+    uint8_t bit = 0;
     std::vector<DispatchEntry> entries;
-    std::unordered_set<const MonoBehaviour*> listed;
-    DispatchList snapshot;
+    std::shared_ptr<std::vector<DispatchEntry>> snapshot;
+    uint32_t entries_rebind_gen = 0;
+    uint32_t snapshot_rebind_gen = 0;
     bool dirty = false;
     bool needs_sort = false;
     uint64_t pruned_mb_gen = 0;
 
-    void add(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot) {
-        if (!mb || !listed.insert(mb).second) return;
+    void add(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
+             profile::Counter* prof_counter = nullptr) {
+        if (!mb || (mb->tick_mask & bit)) return;
+        mb->tick_mask |= bit;
         if (!entries.empty() && script_order_less(mb, entries.back().mb)) needs_sort = true;
-        entries.push_back({mb, method, slot});
-        snapshot.reset();
+        const uint32_t cur_gen = managed::wrapper_rebind_generation();
+        if (entries.empty()) entries_rebind_gen = cur_gen;
+        void* direct_fn = (method && il2cpp::radical_method_direct_void0)
+                              ? il2cpp::radical_method_direct_void0(method)
+                              : nullptr;
+        entries.push_back({mb, managed::bound_wrapper(mb), method, direct_fn, slot, prof_counter});
         dirty = true;
     }
 
     void mark_dirty() {
         if (entries.empty()) return;
-        snapshot.reset();
         dirty = true;
     }
 
@@ -264,39 +293,53 @@ struct ActiveTickList {
         if (pruned_mb_gen == mb_gen) return;
         pruned_mb_gen = mb_gen;
         if (entries.empty()) {
-            snapshot.reset();
+            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
+            else snapshot.reset();
             return;
         }
         size_t out = 0;
         for (size_t i = 0; i < entries.size(); ++i) {
             MonoBehaviour* mb = entries[i].mb;
             if (!mb || mb->destroyed) {
-                listed.erase(mb);
+                if (mb) mb->tick_mask &= uint8_t(~bit);
                 continue;
             }
             if (out != i) entries[out] = entries[i];
             ++out;
         }
-        if (out != entries.size()) {
+        if (out != entries.size() || dirty) {
             entries.resize(out);
-            snapshot.reset();
+            dirty = true;
+            // Never leave a dead MonoBehaviour* inside snapshot across flush_graveyard().
+            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
+            else snapshot.reset();
         }
     }
 
-    DispatchList get_snapshot() {
+    DispatchList get_snapshot(uint32_t& out_rebind_gen) {
         if (entries.empty()) {
             dirty = false;
+            out_rebind_gen = 0;
             return nullptr;
         }
-        if (!dirty && snapshot) return snapshot;
+        const uint32_t cur_gen = managed::wrapper_rebind_generation();
+        if (!dirty && snapshot && !snapshot->empty() && snapshot_rebind_gen == cur_gen) {
+            out_rebind_gen = snapshot_rebind_gen;
+            return snapshot;
+        }
+        const bool refresh_wrappers = (entries_rebind_gen != cur_gen);
+        auto direct_lookup = il2cpp::radical_method_direct_void0;
         size_t out = 0;
         for (size_t i = 0; i < entries.size(); ++i) {
-            MonoBehaviour* mb = entries[i].mb;
+            DispatchEntry& e = entries[i];
+            MonoBehaviour* mb = e.mb;
             if (!listed_alive(mb) || !mb->enabled_active) {
-                listed.erase(mb);
+                if (mb) mb->tick_mask &= uint8_t(~bit);
                 continue;
             }
-            if (out != i) entries[out] = entries[i];
+            if (refresh_wrappers || !e.wrapper) e.wrapper = managed::bound_wrapper(mb);
+            if (!e.direct_fn && e.method && direct_lookup) e.direct_fn = direct_lookup(e.method);
+            if (out != i) entries[out] = e;
             ++out;
         }
         entries.resize(out);
@@ -308,17 +351,30 @@ struct ActiveTickList {
             needs_sort = false;
         }
         dirty = false;
+        entries_rebind_gen = cur_gen;
+        snapshot_rebind_gen = cur_gen;
         pruned_mb_gen = class_generation(ClassID::MonoBehaviour);
-        snapshot = std::make_shared<const std::vector<DispatchEntry>>(entries);
+        if (entries.empty()) {
+            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
+            else snapshot.reset();
+            out_rebind_gen = cur_gen;
+            return nullptr;
+        }
+        if (snapshot && snapshot.use_count() == 1) {
+            *snapshot = entries;
+        } else {
+            snapshot = std::make_shared<std::vector<DispatchEntry>>(entries);
+        }
+        out_rebind_gen = snapshot_rebind_gen;
         return snapshot;
     }
 };
 
 struct ActiveTickLists {
-    ActiveTickList fixed_update;
-    ActiveTickList update;
-    ActiveTickList late_update;
-    ActiveTickList on_render_object;
+    ActiveTickList fixed_update{kTickBitFixedUpdate};
+    ActiveTickList update{kTickBitUpdate};
+    ActiveTickList late_update{kTickBitLateUpdate};
+    ActiveTickList on_render_object{kTickBitOnRenderObject};
 } g_tick_lists;
 
 ActiveTickList* active_tick_list_for(const MethodInfo* Messages::*which) {
@@ -342,27 +398,20 @@ void note_tick_active(MonoBehaviour* mb) {
         return;
     }
     const Messages& m = messages_of(klass);
-    if (m.fixed_update) g_tick_lists.fixed_update.add(mb, m.fixed_update, m.fixed_update_slot);
-    if (m.update) g_tick_lists.update.add(mb, m.update, m.update_slot);
-    if (m.late_update) g_tick_lists.late_update.add(mb, m.late_update, m.late_update_slot);
+    if (m.fixed_update) g_tick_lists.fixed_update.add(mb, m.fixed_update, m.fixed_update_slot, m.fixed_update_prof);
+    if (m.update) g_tick_lists.update.add(mb, m.update, m.update_slot, m.update_prof);
+    if (m.late_update) g_tick_lists.late_update.add(mb, m.late_update, m.late_update_slot, m.late_update_prof);
     if (m.on_render_object) g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot);
 }
 
 void note_tick_inactive(MonoBehaviour* mb) {
     if (!mb || !mb->did_start) return;
-    Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
-    if (!klass) {
-        g_tick_lists.fixed_update.mark_dirty();
-        g_tick_lists.update.mark_dirty();
-        g_tick_lists.late_update.mark_dirty();
-        g_tick_lists.on_render_object.mark_dirty();
-        return;
-    }
-    const Messages& m = messages_of(klass);
-    if (m.fixed_update) g_tick_lists.fixed_update.mark_dirty();
-    if (m.update) g_tick_lists.update.mark_dirty();
-    if (m.late_update) g_tick_lists.late_update.mark_dirty();
-    if (m.on_render_object) g_tick_lists.on_render_object.mark_dirty();
+    const uint8_t mask = mb->tick_mask;
+    if (!mask) return;
+    if (mask & kTickBitFixedUpdate) g_tick_lists.fixed_update.mark_dirty();
+    if (mask & kTickBitUpdate) g_tick_lists.update.mark_dirty();
+    if (mask & kTickBitLateUpdate) g_tick_lists.late_update.mark_dirty();
+    if (mask & kTickBitOnRenderObject) g_tick_lists.on_render_object.mark_dirty();
 }
 
 void flush_graveyard_and_prune_ticks() {
@@ -393,7 +442,7 @@ bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void
     return ok;
 }
 
-// Fast path for per-frame passes where phase and (method, report slot) are already resolved.
+// Fast path for passes with arguments (OnApplicationFocus / OnApplicationPause).
 bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, const std::string& phase,
                uint64_t& phase_gen, void** args = nullptr) {
     if (!method || !mb || mb->destroyed) return true;
@@ -401,24 +450,6 @@ bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot*
     if (!self) return true;
     report::note_message_begin(slot);
     bool ok = managed::invoke(method, self, args, report::message_slot_name(slot));
-    report::note_message(slot, ok);
-    if (icalls::phase_generation() != phase_gen) {
-        phase_gen = icalls::set_phase(phase);
-    }
-    return ok;
-}
-
-bool send_fast_profiled(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
-                        profile::Counter* prof_counter, const std::string& phase, uint64_t& phase_gen) {
-    if (!method || !mb || mb->destroyed) return true;
-    Il2CppObject* self = managed::wrapper_of(mb);
-    if (!self) return true;
-    report::note_message_begin(slot);
-    bool ok;
-    {
-        profile::Scope timed(prof_counter);
-        ok = managed::invoke(method, self, nullptr, report::message_slot_name(slot));
-    }
     report::note_message(slot, ok);
     if (icalls::phase_generation() != phase_gen) {
         phase_gen = icalls::set_phase(phase);
@@ -1837,73 +1868,122 @@ void run_pending_starts(const std::string& where) {
         g_pending_starts.end());
 }
 
-void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+template <bool Profiled>
+void send_all_impl(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+    profile::Counter* dc = nullptr;
+    if constexpr (Profiled) {
+        static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
+        static profile::Counter* const c_update = profile::counter("player: Update dispatch");
+        static profile::Counter* const c_late = profile::counter("player: LateUpdate dispatch");
+        if (which == &Messages::fixed_update) dc = c_fixed;
+        else if (which == &Messages::update) dc = c_update;
+        else if (which == &Messages::late_update) dc = c_late;
+    }
+    std::optional<profile::Scope> dispatch_profile_scope;
+    if constexpr (Profiled) dispatch_profile_scope.emplace(dc);
+
     ActiveTickList* tick = active_tick_list_for(which);
-    DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
+    uint32_t snap_rebind_gen = 0;
+    DispatchList list = tick ? tick->get_snapshot(snap_rebind_gen) : scripts_with(which, message);
     if (!list || list->empty()) return;
-    std::string phase;
+
+    // One DispatchScope for the whole pass: raw MonoBehaviour* pointers in *list stay valid
+    // across all callbacks (graveyard cannot flush until the pass ends) without per-callback on_main().
+    managed::DispatchScope dispatch_scope;
+
+    char phase_buf[96];
+    const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s %s", where.c_str(), message);
+    const size_t phase_len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
     bool phase_set = false;
     uint64_t phase_gen = 0;
+
+    auto invoke_direct = il2cpp::radical_invoke_direct_void0;
+    auto direct_lookup = il2cpp::radical_method_direct_void0;
+    const bool from_tick = (tick != nullptr);
+
     for (const DispatchEntry& e : *list) {
         MonoBehaviour* mb = e.mb;
-        if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+        if (from_tick) {
+            if (!mb->enabled_active || mb->destroying || mb->destroyed) [[unlikely]] continue;
+        } else {
+            if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+        }
+
+        void* direct_fn = e.direct_fn;
         const MethodInfo* method = e.method;
         report::MessageSlot* slot = e.slot;
-        if (!method) {
+        profile::Counter* sc = nullptr;
+        if constexpr (Profiled) sc = e.prof_counter;
+
+        if (!method) [[unlikely]] {
             Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
             if (!klass) continue;
-            method = messages_of(klass).*which;
+            const Messages& m = messages_of(klass);
+            method = m.*which;
             if (!method) continue;
-            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
+            slot = report::message_slot(m.full_name + "." + message);
+            if constexpr (Profiled) {
+                if (!sc)
+                    sc = profile::script_counter(klass, class_assembly_name(klass), m.full_name.c_str(), message);
+            }
+            if (direct_lookup) direct_fn = direct_lookup(method);
+        } else if constexpr (Profiled) {
+            if (!sc) [[unlikely]] {
+                if (Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire)) {
+                    sc = profile::script_counter(klass, class_assembly_name(klass),
+                                                 messages_of(klass).full_name.c_str(), message);
+                }
+            }
         }
-        if (!phase_set) {
-            phase = where + " " + message;
-            phase_gen = icalls::set_phase(phase);
+
+        Il2CppObject* self = e.wrapper;
+        if (!self || managed::wrapper_rebind_generation() != snap_rebind_gen) [[unlikely]] {
+            self = managed::wrapper_of(mb);
+            if (!self) continue;
+        }
+
+        if (!phase_set) [[unlikely]] {
+            phase_gen = icalls::set_phase(phase_buf, phase_len);
             phase_set = true;
         }
-        send_fast(mb, method, slot, phase, phase_gen);
+
+        report::note_message_begin(slot);
+        Il2CppException* exc = nullptr;
+        if (direct_fn && invoke_direct) [[likely]] {
+            if constexpr (Profiled) {
+                profile::Scope timed(sc);
+                exc = invoke_direct(direct_fn, self);
+            } else {
+                exc = invoke_direct(direct_fn, self);
+            }
+        } else {
+            if constexpr (Profiled) {
+                profile::Scope timed(sc);
+                il2cpp::il2cpp_runtime_invoke(method, self, nullptr, &exc);
+            } else {
+                il2cpp::il2cpp_runtime_invoke(method, self, nullptr, &exc);
+            }
+            if (!exc && tick && direct_lookup && direct_lookup(method)) {
+                tick->mark_dirty();
+            }
+        }
+        const bool ok = (exc == nullptr);
+        report::note_message(slot, ok);
+        if (!ok) [[unlikely]] {
+            managed::log_invoke_exception(method, exc, report::message_slot_name(slot));
+        }
+        if (icalls::phase_generation() != phase_gen) [[unlikely]] {
+            phase_gen = icalls::set_phase(phase_buf, phase_len);
+        }
     }
 }
 
-void send_all_profiled(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
-    static profile::Counter* const c_update = profile::counter("player: Update dispatch");
-    static profile::Counter* const c_late = profile::counter("player: LateUpdate dispatch");
-    profile::Counter* dc = nullptr;
-    if (which == &Messages::fixed_update) dc = c_fixed;
-    else if (which == &Messages::update) dc = c_update;
-    else if (which == &Messages::late_update) dc = c_late;
-    profile::Scope dispatch_scope(dc);
+void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+    send_all_impl<false>(which, message, where);
+}
 
-    ActiveTickList* tick = active_tick_list_for(which);
-    DispatchList list = tick ? tick->get_snapshot() : scripts_with(which, message);
-    if (!list || list->empty()) return;
-    std::string phase;
-    bool phase_set = false;
-    uint64_t phase_gen = 0;
-    for (const DispatchEntry& e : *list) {
-        MonoBehaviour* mb = e.mb;
-        if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
-        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
-        const MethodInfo* method = e.method;
-        report::MessageSlot* slot = e.slot;
-        if (!method) {
-            if (!klass) continue;
-            method = messages_of(klass).*which;
-            if (!method) continue;
-            slot = report::message_slot(managed::class_full_name(klass) + "." + message);
-        }
-        if (!phase_set) {
-            phase = where + " " + message;
-            phase_gen = icalls::set_phase(phase);
-            phase_set = true;
-        }
-        profile::Counter* sc =
-            klass ? profile::script_counter(klass, class_assembly_name(klass), messages_of(klass).full_name.c_str(),
-                                            message)
-                  : nullptr;
-        send_fast_profiled(mb, method, slot, sc, phase, phase_gen);
-    }
+void send_all_profiled(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+    send_all_impl<true>(which, message, where);
 }
 
 struct CameraCallbackCache {
@@ -2020,30 +2100,59 @@ void render_cameras(const std::string& where) {
     hooks.render_object = [&](Camera* cam) {
         if (camera_gone(cam)) return;
         // Every script gets OnRenderObject (send_all's rules), until one of them destroys the camera.
-        DispatchList list = g_tick_lists.on_render_object.get_snapshot();
+        uint32_t snap_rebind_gen = 0;
+        DispatchList list = g_tick_lists.on_render_object.get_snapshot(snap_rebind_gen);
         if (!list || list->empty()) return;
+        managed::DispatchScope dispatch_scope;
         std::string phase;
         bool phase_set = false;
         uint64_t phase_gen = 0;
+        auto invoke_direct = il2cpp::radical_invoke_direct_void0;
+        auto direct_lookup = il2cpp::radical_method_direct_void0;
         for (const DispatchEntry& e : *list) {
             if (camera_gone(cam)) return;
             MonoBehaviour* mb = e.mb;
-            if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+            if (!mb->enabled_active || mb->destroying || mb->destroyed) [[unlikely]] continue;
+            void* direct_fn = e.direct_fn;
             const MethodInfo* method = e.method;
             report::MessageSlot* slot = e.slot;
-            if (!method) {
+            if (!method) [[unlikely]] {
                 Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
                 if (!klass) continue;
-                method = messages_of(klass).on_render_object;
+                const Messages& m = messages_of(klass);
+                method = m.on_render_object;
                 if (!method) continue;
-                slot = report::message_slot(managed::class_full_name(klass) + ".OnRenderObject");
+                slot = report::message_slot(m.full_name + ".OnRenderObject");
+                if (direct_lookup) direct_fn = direct_lookup(method);
             }
-            if (!phase_set) {
+            Il2CppObject* self = e.wrapper;
+            if (!self || managed::wrapper_rebind_generation() != snap_rebind_gen) [[unlikely]] {
+                self = managed::wrapper_of(mb);
+                if (!self) continue;
+            }
+            if (!phase_set) [[unlikely]] {
                 phase = label(cam) + " OnRenderObject";
                 phase_gen = icalls::set_phase(phase);
                 phase_set = true;
             }
-            send_fast(mb, method, slot, phase, phase_gen);
+            report::note_message_begin(slot);
+            Il2CppException* exc = nullptr;
+            if (direct_fn && invoke_direct) [[likely]] {
+                exc = invoke_direct(direct_fn, self);
+            } else {
+                il2cpp::il2cpp_runtime_invoke(method, self, nullptr, &exc);
+                if (!exc && direct_lookup && direct_lookup(method)) {
+                    g_tick_lists.on_render_object.mark_dirty();
+                }
+            }
+            const bool ok = (exc == nullptr);
+            report::note_message(slot, ok);
+            if (!ok) [[unlikely]] {
+                managed::log_invoke_exception(method, exc, report::message_slot_name(slot));
+            }
+            if (icalls::phase_generation() != phase_gen) [[unlikely]] {
+                phase_gen = icalls::set_phase(phase);
+            }
         }
     };
     hooks.post_render = [&](Camera* cam) {

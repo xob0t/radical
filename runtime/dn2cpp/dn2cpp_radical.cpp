@@ -130,6 +130,8 @@ struct Il2CppClass {
     std::atomic<bool> fields_loaded{false};
     std::atomic<bool> methods_loaded{false};
     std::atomic<uint8_t> sz_array_kind{0};
+    std::atomic<bool> cctor_done{false};
+    std::atomic<uint32_t> cctor_depth{0};
     std::vector<FieldInfo> fields;
     std::vector<MethodInfo> methods;
 };
@@ -1607,7 +1609,96 @@ bool is_boxed_as(const void* obj, const Dn2CppTypeInfo* ti) {
 #endif
     return reinterpret_cast<const Dn2CppObject*>(obj)->type == ti;
 }
+using Dn2CppInvoker = Dn2CppObject* (*)(Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
+
+inline void ensure_class_cctor(Il2CppClass* klass) {
+    if (!klass || !klass->desc || !klass->desc->cctor_ensure) return;
+    if (klass->cctor_done.load(std::memory_order_acquire)) return;
+    const uint32_t prev = klass->cctor_depth.fetch_add(1, std::memory_order_relaxed);
+    struct DepthGuard {
+        Il2CppClass* k;
+        ~DepthGuard() { k->cctor_depth.fetch_sub(1, std::memory_order_relaxed); }
+    } guard{klass};
+    klass->desc->cctor_ensure();
+    if (prev == 0) klass->cctor_done.store(true, std::memory_order_release);
+}
+
+[[gnu::noinline, gnu::cold]] Il2CppObject* runtime_invoke_slow(const MethodInfo* method, void* obj, void** params,
+                                                               Dn2CppInvoker inv, const Dn2CppTypeInfo* dti,
+                                                               const Dn2CppTypeInfo* ret_ti) {
+    const uint32_t pc = method->desc->param_count;
+    // Root freshly boxed arguments in GC-scanned storage (stack for <= 16 args, GC heap otherwise)
+    // so a collection triggered while boxing arg[k] cannot reclaim arg[0..k-1].
+    Dn2CppObject* stack_boxed[16] = {};
+    Dn2CppObject** boxed = nullptr;
+    if (pc > 0) {
+        if (pc <= 16) {
+            boxed = stack_boxed;
+        } else {
+            boxed = static_cast<Dn2CppObject**>(dn2cpp_alloc(pc * sizeof(Dn2CppObject*)));
+        }
+    }
+    for (uint32_t i = 0; i < pc; ++i) {
+        if (!params || !params[i]) continue;
+        const RadicalTypeDesc* ptd = method->desc->param_types ? method->desc->param_types[i] : nullptr;
+        const Dn2CppTypeInfo* pti = ptd ? ptd->ti : nullptr;
+        bool is_byref = ptd && ptd->byref;
+        if (!is_byref && pti && (pti->flags & DN2CPP_TF_VALUETYPE)) {
+            boxed[i] = box_value_for_ti(pti, params[i]);
+        } else {
+            boxed[i] = reinterpret_cast<Dn2CppObject*>(params[i]);
+        }
+    }
+    Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
+    // Copy mutated bytes back to an unboxed value-type receiver even when the invoked method throws.
+    struct UnboxedWriteBack {
+        void* dst = nullptr;
+        Dn2CppObject* box = nullptr;
+        size_t size = 0;
+        ~UnboxedWriteBack() {
+            if (dst && box && size > 0)
+                std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), size);
+        }
+    } write_back;
+    if (obj && method->desc->is_instance && dti && (dti->flags & DN2CPP_TF_VALUETYPE) && !is_boxed_as(obj, dti)) {
+        self = dn2cpp_box_by_handle(dti, obj);
+        if (self && dti->instanceSize > 0) {
+            write_back.dst = obj;
+            write_back.box = self;
+            write_back.size = static_cast<size_t>(dti->instanceSize);
+        }
+    }
+    Dn2CppObject* res = inv(self, boxed, ret_ti);
+    // Keep `boxed` and the receiver live on stack across the entire call so the GC scans them until inv() returns.
+    Dn2CppObject* const* volatile keep_boxed = boxed;
+    Dn2CppObject* volatile keep_self = self;
+    (void)keep_boxed;
+    (void)keep_self;
+    return reinterpret_cast<Il2CppObject*>(res);
+}
 }  // namespace
+
+RADICAL_DN2CPP_EXPORT void* radical_method_direct_void0(const MethodInfo* method) {
+    if (!method || !method->desc || !method->desc->invoker || !method->desc->direct_void0) return nullptr;
+    if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure &&
+        !method->klass->cctor_done.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return method->desc->invoker;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppException* radical_invoke_direct_void0(void* fn, Il2CppObject* self) {
+    if (!fn) return nullptr;
+    auto* obj = reinterpret_cast<Dn2CppObject*>(self);
+    try {
+        reinterpret_cast<void (*)(Dn2CppObject*)>(fn)(obj);
+        Dn2CppObject* volatile keep_self = obj;
+        (void)keep_self;
+        return nullptr;
+    } catch (Dn2CppException& e) {
+        return reinterpret_cast<Il2CppException*>(e.obj);
+    }
+}
 
 RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* method, void* obj, void** params,
                                                           Il2CppException** exc) {
@@ -1615,23 +1706,28 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
     if (!method || !method->desc) return nullptr;
     if (!method->desc->invoker && is_object_ctor(method)) return nullptr;
 
-    using Dn2CppInvoker = Dn2CppObject* (*)(Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
-    auto inv = reinterpret_cast<Dn2CppInvoker>(method->desc->invoker);
+    void* raw_inv = method->desc->invoker;
 
     try {
         ensure_current_thread_registered();
-        if (!inv) {
+        if (!raw_inv) {
             if (exc) *exc = reinterpret_cast<Il2CppException*>(no_invoker_exception(method));
             return nullptr;
         }
-        if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure) {
-            method->klass->desc->cctor_ensure();
+        ensure_class_cctor(method->klass);
+        if (method->desc->direct_void0) {
+            auto* self = reinterpret_cast<Dn2CppObject*>(obj);
+            reinterpret_cast<void (*)(Dn2CppObject*)>(raw_inv)(self);
+            Dn2CppObject* volatile keep_self = self;
+            (void)keep_self;
+            return nullptr;
         }
+        auto inv = reinterpret_cast<Dn2CppInvoker>(raw_inv);
         const uint32_t pc = method->desc->param_count;
         const Dn2CppTypeInfo* dti = method->klass ? method->klass->ti : nullptr;
         const Dn2CppTypeInfo* ret_ti = method->desc->return_type ? method->desc->return_type->ti : nullptr;
         // Fast path for zero-arg reference-type / static calls (Update, FixedUpdate, LateUpdate, MoveNext, etc.):
-        // skips zero-initializing stack_boxed[16] and value-type boxing/write-back setup.
+        // keeps stack_boxed[16] and value-type boxing/write-back out of this frame.
         if (pc == 0 && (!obj || !method->desc->is_instance || !dti || !(dti->flags & DN2CPP_TF_VALUETYPE))) {
             Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
             Dn2CppObject* res = inv(self, nullptr, ret_ti);
@@ -1639,63 +1735,14 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
             (void)keep_self;
             return reinterpret_cast<Il2CppObject*>(res);
         }
-        // Root freshly boxed arguments in GC-scanned storage (stack for <= 16 args, GC heap otherwise)
-        // so a collection triggered while boxing arg[k] cannot reclaim arg[0..k-1].
-        Dn2CppObject* stack_boxed[16] = {};
-        Dn2CppObject** boxed = nullptr;
-        if (pc > 0) {
-            if (pc <= 16) {
-                boxed = stack_boxed;
-            } else {
-                boxed = static_cast<Dn2CppObject**>(dn2cpp_alloc(pc * sizeof(Dn2CppObject*)));
-            }
-        }
-        for (uint32_t i = 0; i < pc; ++i) {
-            if (!params || !params[i]) continue;
-            const RadicalTypeDesc* ptd = method->desc->param_types ? method->desc->param_types[i] : nullptr;
-            const Dn2CppTypeInfo* pti = ptd ? ptd->ti : nullptr;
-            bool is_byref = ptd && ptd->byref;
-            if (!is_byref && pti && (pti->flags & DN2CPP_TF_VALUETYPE)) {
-                boxed[i] = box_value_for_ti(pti, params[i]);
-            } else {
-                boxed[i] = reinterpret_cast<Dn2CppObject*>(params[i]);
-            }
-        }
-        Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
-        // Copy mutated bytes back to an unboxed value-type receiver even when the invoked method throws.
-        struct UnboxedWriteBack {
-            void* dst = nullptr;
-            Dn2CppObject* box = nullptr;
-            size_t size = 0;
-            ~UnboxedWriteBack() {
-                if (dst && box && size > 0)
-                    std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), size);
-            }
-        } write_back;
-        if (obj && method->desc->is_instance && dti && (dti->flags & DN2CPP_TF_VALUETYPE) && !is_boxed_as(obj, dti)) {
-            self = dn2cpp_box_by_handle(dti, obj);
-            if (self && dti->instanceSize > 0) {
-                write_back.dst = obj;
-                write_back.box = self;
-                write_back.size = static_cast<size_t>(dti->instanceSize);
-            }
-        }
-        Dn2CppObject* res = inv(self, boxed, ret_ti);
-        // Keep `boxed` and the receiver live on stack across the entire call so the GC scans them until inv() returns.
-        Dn2CppObject* const* volatile keep_boxed = boxed;
-        Dn2CppObject* volatile keep_self = self;
-        (void)keep_boxed;
-        (void)keep_self;
-        return reinterpret_cast<Il2CppObject*>(res);
+        return runtime_invoke_slow(method, obj, params, inv, dti, ret_ti);
     } catch (Dn2CppException& e) {
         if (exc) *exc = reinterpret_cast<Il2CppException*>(e.obj);
         return nullptr;
     }
 }
 
-RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) {
-    if (klass && klass->desc && klass->desc->cctor_ensure) klass->desc->cctor_ensure();
-}
+RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) { ensure_class_cctor(klass); }
 
 namespace {
 Il2CppString* string_from_utf8_fast(const char* str, size_t len) {

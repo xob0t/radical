@@ -393,7 +393,7 @@ def method_state(gen, ti, method):
     rows = method_rows(gen, ti, method)
     if not rows:
         return ABSENT
-    return OK if all("_rad_inv_" in ln for ln in rows) else NULL
+    return OK if all("reinterpret_cast<void*>(&" in ln for ln in rows) else NULL
 
 
 def field_state(gen, ti, field):
@@ -464,6 +464,13 @@ def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
         for method in ("GetTileData", "GetTileAnimationData"):
             ok = has_definition(gen + "\n" + header, r"\bGrassTile_" + method + r"_m\d+")
             print(f"{'PASS' if ok else 'FAIL'}: [{mode}] Game.GrassTile.{method} is defined")
+            failures += 0 if ok else 1
+        # Zero-arg void instance methods on reference types store their body pointer directly (direct_void0=1)
+        # rather than emitting a _rad_inv_ thunk.
+        for ti, method in (("ti_UnityEngine_MonoBehaviour", "RaiseCancellation"), ("ti_UnityEngine_AsyncOperation", "InvokeCompletionEvent")):
+            rows = method_rows(gen, ti, method)
+            ok = bool(rows) and all("reinterpret_cast<void*>(&" in ln and "_rad_inv_" not in ln and ln.rstrip().endswith("1u },") for ln in rows)
+            print(f"{'PASS' if ok else 'FAIL'}: [{mode}] {ti[3:]}.{method} uses direct_void0 without thunk")
             failures += 0 if ok else 1
     return failures
 

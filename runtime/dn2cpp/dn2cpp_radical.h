@@ -81,11 +81,12 @@ struct RadicalMethodDesc {
     const char* name;
     const RadicalTypeDesc* return_type;
     const RadicalTypeDesc* const* param_types;
-    void* invoker;               // dn2cpp invoker thunk
+    void* invoker;               // dn2cpp invoker thunk, or direct void(*)(Dn2CppObject*) when direct_void0 != 0
     uint16_t param_count;
     uint16_t flags;              // ECMA-335 MethodAttributes
     uint16_t iflags;             // ECMA-335 MethodImplAttributes
     uint8_t is_instance;
+    uint8_t direct_void0;        // 1 if invoker points directly to a void(Dn2CppObject*) reference-type instance body
 };
 
 struct RadicalClassDesc {
