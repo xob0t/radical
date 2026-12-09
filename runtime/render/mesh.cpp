@@ -729,6 +729,22 @@ bool Mesh::has_cpu_data() const {
     return true;
 }
 
+bool Mesh::positions_collapsed() const {
+    if (collapsed_revision_ == revision_) return collapsed_;
+    collapsed_revision_ = revision_;
+    collapsed_ = false;
+    if (vertex_count_ <= 0 || !has_channel(0)) return false;
+    static thread_local std::vector<uint8_t> pos;
+    if (!read_channel(0, gfx::AttribFormat::Float32, 3, pos) || pos.size() < size_t(vertex_count_) * 12) return false;
+    float first[3];
+    std::memcpy(first, pos.data(), 12);
+    if (!std::isfinite(first[0]) || !std::isfinite(first[1]) || !std::isfinite(first[2])) return false;
+    for (int32_t v = 1; v < vertex_count_; v++)
+        if (std::memcmp(pos.data() + size_t(v) * 12, first, 12) != 0) return false;
+    collapsed_ = true;
+    return true;
+}
+
 bool Mesh::read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const {
     out.clear();
     const MeshBlob* b = channel(ch);

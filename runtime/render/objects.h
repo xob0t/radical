@@ -275,6 +275,10 @@ public:
     int topology(int submesh) const;
     int32_t base_vertex(int submesh) const;
     void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
+    // True when every vertex has the same position (TextMeshPro's main mesh when all its glyphs come from fallback
+    // fonts, an emptied text): its triangles cover no pixel. False with no vertices or no CPU copy of the positions.
+    // Cached per revision.
+    bool positions_collapsed() const;
 
     Vector3 center{0, 0, 0}, extents{0, 0, 0};  // bounds
     // Changes whenever the vertices, indices, submeshes or bounds change through the methods here,
@@ -333,6 +337,8 @@ private:
     int32_t vertex_count_ = 0;
     static uint64_t next_revision();
     uint64_t revision_ = next_revision();
+    mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
+    mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;
     uint16_t submesh_count_ = 1;  // Unity: a new or cleared mesh has one (empty) submesh
     bool ever_mutated_ = false;   // true once cleared or overwritten: skip BlobTable interning for dynamic updates

@@ -5622,6 +5622,12 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     const ShaderData& sd = *material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return;
+    // A triangle or quad submesh whose vertices all sit at one point covers no pixel, unless the vertex shader moves
+    // them apart: nothing to draw, and no texture of the material needs to be on the device for it.
+    const int topo = mesh->topology(submesh);
+    if ((topo == 0 || topo == 2) && mesh->positions_collapsed() &&
+        !material_may_displace_ui_vertices(material, extra_keywords))
+        return;
     MeshCall mc;
     if (!mesh_geometry(mesh, submesh, mc)) return;
 
