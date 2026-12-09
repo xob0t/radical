@@ -855,6 +855,11 @@ gfx::Texture* default_for(const ShaderData* sd, int32_t prop) {
     return default_texture("gray");
 }
 
+inline uint64_t next_cb_version() {
+    static uint64_t g_cb_ver = 1;
+    return g_cb_ver++;
+}
+
 // Everything one pass of a draw sends to the device apart from its geometry, in the order it's
 // sent: per stage (vertex, then fragment) its constant buffers, its textures each with its
 // sampler, its inline samplers; then the programs and the pipeline state.
@@ -863,6 +868,7 @@ struct PreparedPass {
         gfx::Stage stage;
         int slot;
         size_t offset, size;  // in data
+        uint64_t version = 0;
     };
     struct Tex {
         gfx::Stage stage;
@@ -953,7 +959,7 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
         size_t off = out.data.size();
         out.data.resize(off + size_t(cb.size), 0);
         for (const CBParam& cp : cb.params) write_param(cp, e, p, out.data.data() + off, size_t(cb.size));
-        out.constants.push_back({stage, cb.slot, off, size_t(cb.size)});
+        out.constants.push_back({stage, cb.slot, off, size_t(cb.size), next_cb_version()});
     }
     for (const TexBinding& tb : v.textures) {
         if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
@@ -1002,7 +1008,7 @@ void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry) {
     if (!dev) return;
     for (gfx::Stage stage : {gfx::Stage::Vertex, gfx::Stage::Fragment}) {
         for (const auto& c : pp.constants)
-            if (c.stage == stage) dev->set_constants(stage, c.slot, pp.data.data() + c.offset, c.size);
+            if (c.stage == stage) dev->set_constants_versioned(stage, c.slot, pp.data.data() + c.offset, c.size, c.version);
         for (const auto& t : pp.textures)
             if (t.stage == stage) {
                 dev->set_texture(stage, t.slot, t.texture);
@@ -3796,6 +3802,7 @@ struct Material::PassDrawPlan {
     struct StageCB {
         gfx::Stage stage = gfx::Stage::Vertex;
         int slot = -1;
+        uint64_t version = 0;
         std::vector<uint8_t> bytes;
     };
     struct EnvPatch {
@@ -3812,6 +3819,8 @@ struct Material::PassDrawPlan {
         int32_t mat_idx = -1;
         int32_t base_prop = -1;
         bool is_sprite_main = false;
+        int last_w = -1;
+        int last_h = -1;
         const CBParam* cp = nullptr;
     };
     struct TexPlan {
@@ -3845,11 +3854,14 @@ struct Material::PassDrawPlan {
     uint64_t mat_props_ver = 0;
     uint64_t global_props_ver = 0;
     uint64_t last_cam_ver = 0;
+    uint64_t last_draw_cam_ver = 0;
     float last_cam_near = 0.0f;
     float last_cam_far = 0.0f;
     float last_cam_ortho_size = 0.0f;
     bool last_cam_ortho = false;
     bool reads_cam_clip_params = false;
+    bool reads_cam_pos = false;
+    bool last_world_identity = false;
     bool has_time_stamp = false;
     uint32_t last_time_bits = 0;
     uint32_t last_dt_bits = 0;
@@ -3998,6 +4010,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     } else if (bk == Builtins::ObjectToWorld || bk == Builtins::WorldToObject ||
                                bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV || bk == Builtins::CameraPos) {
                         plan.per_draw_env_patches.push_back({cb_idx, &cp});
+                        if (bk == Builtins::CameraPos) plan.reads_cam_pos = true;
                     } else if (bk == Builtins::Time || bk == Builtins::SinTime || bk == Builtins::CosTime ||
                                bk == Builtins::DeltaTime) {
                         plan.per_time_env_patches.push_back({cb_idx, &cp});
@@ -4042,7 +4055,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                                 const float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
                                 write_fast_vec(cp, st, dst, sz);
                             } else if (dk == Derived::TexelSize) {
-                                plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, true, &cp});
+                                plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, true, -1, -1, &cp});
                             }
                         } else {
                             // Non-texture sprite overrides (_EnableExternalAlpha, _RendererColor, _Flip) shadow
@@ -4064,7 +4077,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                                 write_fast_vec(cp, st, dst, sz);
                                 plan.mat_st_patches.push_back({cb_idx, uint32_t(base_idx), &cp});
                             } else if (dk == Derived::TexelSize) {
-                                plan.texel_patches.push_back({cb_idx, int32_t(base_idx), cp.derived_base, false, &cp});
+                                plan.texel_patches.push_back({cb_idx, int32_t(base_idx), cp.derived_base, false, -1, -1, &cp});
                             } else {
                                 const float hdr[4] = {1.0f, 1.0f, 0.0f, 0.0f};
                                 write_fast_vec(cp, hdr, dst, sz);
@@ -4076,7 +4089,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                                 if (const PropValue* bg = gprops.find(cp.derived_base)) bg->copy_st(st);
                                 write_fast_vec(cp, st, dst, sz);
                             } else if (dk == Derived::TexelSize) {
-                                plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, false, &cp});
+                                plan.texel_patches.push_back({cb_idx, -1, cp.derived_base, false, -1, -1, &cp});
                             } else {
                                 const float hdr[4] = {1.0f, 1.0f, 0.0f, 0.0f};
                                 write_fast_vec(cp, hdr, dst, sz);
@@ -4085,6 +4098,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     }
                 }
             }
+            out.version = next_cb_version();
             plan.cbs.push_back(std::move(out));
         }
 
@@ -4197,12 +4211,14 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
         for (const auto& mp : plan.mat_patches) {
             auto& cb = plan.cbs[mp.cb_idx];
             write_prop_value_fast(*mp.cp, mall[mp.prop_idx].second, cb.bytes.data(), cb.bytes.size());
+            cb.version = next_cb_version();
         }
         for (const auto& stp : plan.mat_st_patches) {
             auto& cb = plan.cbs[stp.cb_idx];
             float st[4];
             mall[stp.prop_idx].second.copy_st(st);
             write_fast_vec(*stp.cp, st, cb.bytes.data(), cb.bytes.size());
+            cb.version = next_cb_version();
         }
         if (!plan.mat_state_deps.empty()) {
             bool state_changed = false;
@@ -4239,6 +4255,7 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
             for (const auto& ep : plan.per_cam_env_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
                 write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
+                cb.version = next_cb_version();
             }
             plan.last_cam_ver = cam.gl_ver;
             if (plan.reads_cam_clip_params) {
@@ -4260,6 +4277,7 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
             for (const auto& ep : plan.per_time_env_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
                 write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size());
+                cb.version = next_cb_version();
             }
             plan.has_time_stamp = true;
             plan.last_time_bits = tb;
@@ -4267,17 +4285,25 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
         }
     }
 
-    for (const auto& ep : plan.per_draw_env_patches) {
-        auto& cb = plan.cbs[ep.cb_idx];
-        write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
-                            world_is_identity);
+    if (!plan.per_draw_env_patches.empty()) {
+        if (!(!plan.reads_cam_pos && world_is_identity && plan.last_world_identity &&
+              plan.last_draw_cam_ver == cam.gl_ver)) {
+            for (const auto& ep : plan.per_draw_env_patches) {
+                auto& cb = plan.cbs[ep.cb_idx];
+                write_builtin_param(ep.cp->builtin_kind, *ep.cp, world, cam, cb.bytes.data(), cb.bytes.size(),
+                                    world_is_identity);
+                cb.version = next_cb_version();
+            }
+            plan.last_world_identity = world_is_identity;
+            plan.last_draw_cam_ver = cam.gl_ver;
+        }
     }
 
     const auto& mall = material->props.all();
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
                           size_t smp_lo, size_t smp_hi) {
         for (size_t i = txl_lo; i < txl_hi; ++i) {
-            const auto& tp = plan.texel_patches[i];
+            auto& tp = plan.texel_patches[i];
             Texture* t = nullptr;
             if (tp.is_sprite_main) {
                 t = (sprite_main_tex && !sprite_main_tex->is_destroyed()) ? sprite_main_tex : nullptr;
@@ -4290,14 +4316,19 @@ void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderDa
             }
             int iw = 4, ih = 4;
             if (t) t->sampled_size(iw, ih);
-            const float w = float(iw), h = float(ih);
-            const float v[4] = {1.0f / w, 1.0f / h, w, h};
-            auto& cb = plan.cbs[tp.cb_idx];
-            write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
+            if (tp.last_w != iw || tp.last_h != ih) {
+                const float w = float(iw), h = float(ih);
+                const float v[4] = {1.0f / w, 1.0f / h, w, h};
+                auto& cb = plan.cbs[tp.cb_idx];
+                write_fast_vec(*tp.cp, v, cb.bytes.data(), cb.bytes.size());
+                cb.version = next_cb_version();
+                tp.last_w = iw;
+                tp.last_h = ih;
+            }
         }
         for (size_t i = cb_lo; i < cb_hi; ++i) {
             const auto& cb = plan.cbs[i];
-            dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
+            dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
@@ -4639,6 +4670,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     float v[16] = {};
                     if (builtin_value(cp.prop, env, v)) {
                         pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                        cb.version = next_cb_version();
                     }
                 }
                 b.world = world;
@@ -4691,6 +4723,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                         default: continue;
                     }
                     pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                    cb.version = next_cb_version();
                 }
                 b.last_shader_time = st;
                 b.last_delta_time = dt;
@@ -4707,12 +4740,14 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     const CBParam& cp = *ep.param;
                     if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
                     pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
+                    cb.version = next_cb_version();
                 }
                 b.cam_pos = cp_pos;
             }
         }
 
-        for (const auto& cb : b.cbs) dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
+        for (const auto& cb : b.cbs)
+            dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
         for (auto& ts : b.textures) {
             gfx::Texture* g = ts.tex ? ts.tex->gpu() : nullptr;
             if (!g) {
@@ -4790,7 +4825,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     }
                 }
             }
-            dev->set_constants(stage, out.slot, out.bytes.data(), out.bytes.size());
+            out.version = next_cb_version();
+            dev->set_constants_versioned(stage, out.slot, out.bytes.data(), out.bytes.size(), out.version);
             b.cbs.push_back(std::move(out));
         }
         for (const TexBinding& tb : v.textures) {

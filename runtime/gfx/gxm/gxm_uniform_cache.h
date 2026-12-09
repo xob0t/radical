@@ -1,0 +1,292 @@
+// Portable helper structures for PS Vita sceGxm uniform buffer packing and per-scene
+// bound default uniform buffer tracking.
+// Kept free of Vita SDK headers so host unit tests can verify F32/F16 layout probing,
+// coalescing, zero-gap computation, and bound-UB skip invalidation directly.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace radical::gfx::gxm {
+
+// A contiguous F32 uniform copy verified to be bit-identical to sceGxmSetUniformDataF.
+struct DirectUniform {
+    uint16_t dst_off = 0;
+    uint16_t src_off = 0;
+    uint16_t bytes = 0;
+    uint8_t slot = 0;
+    uint8_t pad = 0;
+};
+
+// A contiguous F16 uniform conversion (src F32 -> dst F16) verified to be bit-identical
+// to sceGxmSetUniformDataF.
+struct DirectF16Uniform {
+    uint16_t dst_off = 0;
+    uint16_t src_off = 0;
+    uint16_t floats = 0;
+    uint8_t slot = 0;
+    uint8_t pad = 0;
+};
+
+// An uncovered byte range inside a default uniform buffer that must be zeroed when packing.
+struct ZeroGap {
+    uint16_t off = 0;
+    uint16_t bytes = 0;
+};
+
+// Exact IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even).
+// Uses ARMv7 VFPv3-FP16 hardware vcvtb.f16.f32 on Vita when available.
+inline uint16_t f32_to_f16(float f) {
+#if defined(__vita__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 h = static_cast<__fp16>(f);
+    uint16_t bits;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+#else
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant != 0) return uint16_t(sign | 0x7E00u | (mant >> 13));  // NaN
+        return uint16_t(sign | 0x7C00u);                                // Inf
+    }
+    const int32_t unbiased = int32_t(exp) - 127;
+    if (unbiased > 15) return uint16_t(sign | 0x7C00u);  // Overflow -> Inf
+    if (unbiased < -24) return uint16_t(sign);           // Underflow -> +/-0
+    if (unbiased < -14) {
+        // Subnormal half-float
+        const uint32_t m = mant | 0x00800000u;
+        const uint32_t shift = uint32_t(-14 - unbiased) + 13u;
+        const uint32_t half_lsb = uint32_t(1) << (shift - 1u);
+        const uint32_t rounded = m + half_lsb - 1u + ((m >> shift) & 1u);
+        return uint16_t(sign | (rounded >> shift));
+    }
+    const uint32_t h_exp = uint32_t(unbiased + 15) << 10;
+    const uint32_t rounded = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+    if (rounded & 0x00800000u) {
+        const uint32_t next_exp = h_exp + 0x0400u;
+        if (next_exp >= 0x7C00u) return uint16_t(sign | 0x7C00u);
+        return uint16_t(sign | next_exp);
+    }
+    return uint16_t(sign | h_exp | (rounded >> 13));
+#endif
+}
+
+// Probes a single F32 uniform writer (wrapping sceGxmSetUniformDataF) against two distinct
+// byte-collision-free finite float patterns over 0x00 and 0xFF backgrounds.
+// Returns the exact byte offset in [0, ub_bytes) if and only if both calls write verbatim
+// contiguous bytes at [off, off + floats * 4) and leave every other byte untouched; else -1.
+template <typename WriteFn>
+int probe_direct_f32_uniform(size_t ub_bytes, unsigned floats, WriteFn&& write_fn) {
+    if (ub_bytes == 0 || floats == 0 || floats > 64) return -1;
+    const size_t nbytes = size_t(floats) * 4;
+    if (nbytes > ub_bytes) return -1;
+
+    std::vector<uint8_t> buf_a(ub_bytes, 0x00);
+    std::vector<uint8_t> buf_b(ub_bytes, 0xFF);
+    float pat_a[64];
+    float pat_b[64];
+    for (unsigned k = 0; k < floats; ++k) {
+        // Every byte in both patterns is guaranteed != 0x00 and != 0xFF, and both are finite normal floats.
+        const uint32_t ba = 0x3F810101u + (k & 0x3Fu) * 0x00010102u;
+        const uint32_t bb = 0x40410203u + (k & 0x3Fu) * 0x00010203u;
+        std::memcpy(&pat_a[k], &ba, 4);
+        std::memcpy(&pat_b[k], &bb, 4);
+    }
+
+    if (!write_fn(buf_a.data(), floats, pat_a)) return -1;
+    if (!write_fn(buf_b.data(), floats, pat_b)) return -1;
+
+    size_t first = ub_bytes;
+    size_t last = 0;
+    for (size_t i = 0; i < ub_bytes; ++i) {
+        if (buf_a[i] != 0x00 || buf_b[i] != 0xFF) {
+            if (first == ub_bytes) first = i;
+            last = i + 1;
+        }
+    }
+    if (first >= ub_bytes || last - first != nbytes) return -1;
+    if (std::memcmp(buf_a.data() + first, pat_a, nbytes) != 0) return -1;
+    if (std::memcmp(buf_b.data() + first, pat_b, nbytes) != 0) return -1;
+    return int(first);
+}
+
+// Probes a single F16 uniform writer (wrapping sceGxmSetUniformDataF) against two distinct
+// byte-collision-free finite float patterns over 0x00 and 0xFF backgrounds.
+// Returns the exact byte offset in [0, ub_bytes) if and only if both calls write bit-identical
+// f32_to_f16() bytes at [off, off + floats * 2) and leave every other byte untouched; else -1.
+template <typename WriteFn>
+int probe_direct_f16_uniform(size_t ub_bytes, unsigned floats, WriteFn&& write_fn) {
+    if (ub_bytes == 0 || floats == 0 || floats > 64) return -1;
+    const size_t nbytes = size_t(floats) * 2;
+    if (nbytes > ub_bytes) return -1;
+
+    std::vector<uint8_t> buf_a(ub_bytes, 0x00);
+    std::vector<uint8_t> buf_b(ub_bytes, 0xFF);
+    float pat_a[64];
+    float pat_b[64];
+    uint16_t exp_a[64];
+    uint16_t exp_b[64];
+    for (unsigned k = 0; k < floats; ++k) {
+        pat_a[k] = 1.125f + float(k) * 0.0625f;
+        pat_b[k] = -2.375f - float(k) * 0.125f;
+        exp_a[k] = f32_to_f16(pat_a[k]);
+        exp_b[k] = f32_to_f16(pat_b[k]);
+        if ((exp_a[k] & 0xFFu) == 0x00u || (exp_a[k] >> 8) == 0x00u ||
+            (exp_b[k] & 0xFFu) == 0xFFu || (exp_b[k] >> 8) == 0xFFu) {
+            pat_a[k] += 0.015625f;
+            pat_b[k] -= 0.015625f;
+            exp_a[k] = f32_to_f16(pat_a[k]);
+            exp_b[k] = f32_to_f16(pat_b[k]);
+        }
+    }
+
+    if (!write_fn(buf_a.data(), floats, pat_a)) return -1;
+    if (!write_fn(buf_b.data(), floats, pat_b)) return -1;
+
+    size_t first = ub_bytes;
+    size_t last = 0;
+    for (size_t i = 0; i < ub_bytes; ++i) {
+        if (buf_a[i] != 0x00 || buf_b[i] != 0xFF) {
+            if (first == ub_bytes) first = i;
+            last = i + 1;
+        }
+    }
+    if (first >= ub_bytes || last - first != nbytes) return -1;
+    if (std::memcmp(buf_a.data() + first, exp_a, nbytes) != 0) return -1;
+    if (std::memcmp(buf_b.data() + first, exp_b, nbytes) != 0) return -1;
+    return int(first);
+}
+
+// Sorts verified direct F32 uniform copies by (slot, src_off, dst_off) and merges contiguous
+// same-slot runs so adjacent F32 constants copy in a single memcpy.
+inline void coalesce_direct_uniforms(std::vector<DirectUniform>& list) {
+    if (list.size() < 2) return;
+    std::sort(list.begin(), list.end(), [](const DirectUniform& a, const DirectUniform& b) {
+        if (a.slot != b.slot) return a.slot < b.slot;
+        if (a.src_off != b.src_off) return a.src_off < b.src_off;
+        return a.dst_off < b.dst_off;
+    });
+    size_t out = 0;
+    for (size_t i = 1; i < list.size(); ++i) {
+        DirectUniform& prev = list[out];
+        const DirectUniform& cur = list[i];
+        const uint32_t prev_src_end = uint32_t(prev.src_off) + prev.bytes;
+        const uint32_t prev_dst_end = uint32_t(prev.dst_off) + prev.bytes;
+        const uint32_t merged_bytes = uint32_t(prev.bytes) + cur.bytes;
+        if (prev.slot == cur.slot && prev_src_end == cur.src_off && prev_dst_end == cur.dst_off &&
+            merged_bytes <= 65535u) {
+            prev.bytes = uint16_t(merged_bytes);
+        } else {
+            list[++out] = cur;
+        }
+    }
+    list.resize(out + 1);
+}
+
+// Sorts verified direct F16 uniform conversions by (slot, src_off, dst_off) and merges
+// contiguous same-slot runs.
+inline void coalesce_direct_f16_uniforms(std::vector<DirectF16Uniform>& list) {
+    if (list.size() < 2) return;
+    std::sort(list.begin(), list.end(), [](const DirectF16Uniform& a, const DirectF16Uniform& b) {
+        if (a.slot != b.slot) return a.slot < b.slot;
+        if (a.src_off != b.src_off) return a.src_off < b.src_off;
+        return a.dst_off < b.dst_off;
+    });
+    size_t out = 0;
+    for (size_t i = 1; i < list.size(); ++i) {
+        DirectF16Uniform& prev = list[out];
+        const DirectF16Uniform& cur = list[i];
+        const uint32_t prev_src_end = uint32_t(prev.src_off) + uint32_t(prev.floats) * 4u;
+        const uint32_t prev_dst_end = uint32_t(prev.dst_off) + uint32_t(prev.floats) * 2u;
+        const uint32_t merged_floats = uint32_t(prev.floats) + cur.floats;
+        if (prev.slot == cur.slot && prev_src_end == cur.src_off && prev_dst_end == cur.dst_off &&
+            merged_floats <= 65535u) {
+            prev.floats = uint16_t(merged_floats);
+        } else {
+            list[++out] = cur;
+        }
+    }
+    list.resize(out + 1);
+}
+
+// Computes the minimal sorted list of uncovered byte gaps in [0, ub_bytes) not written by
+// direct F32 + F16 uniforms. Empty result means direct writes cover the entire buffer.
+inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes, const std::vector<DirectUniform>& f32,
+                                                 const std::vector<DirectF16Uniform>& f16) {
+    std::vector<ZeroGap> gaps;
+    if (ub_bytes == 0 || ub_bytes > 65535u) return gaps;
+    std::vector<uint8_t> cov(ub_bytes, 0);
+    for (const DirectUniform& du : f32) {
+        const size_t end = std::min<size_t>(ub_bytes, size_t(du.dst_off) + du.bytes);
+        if (du.dst_off < end) std::memset(cov.data() + du.dst_off, 1, end - du.dst_off);
+    }
+    for (const DirectF16Uniform& hu : f16) {
+        const size_t end = std::min<size_t>(ub_bytes, size_t(hu.dst_off) + size_t(hu.floats) * 2u);
+        if (hu.dst_off < end) std::memset(cov.data() + hu.dst_off, 1, end - hu.dst_off);
+    }
+    size_t i = 0;
+    while (i < ub_bytes) {
+        if (cov[i]) {
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < ub_bytes && !cov[j]) ++j;
+        gaps.push_back({uint16_t(i), uint16_t(j - i)});
+        i = j;
+    }
+    return gaps;
+}
+
+// Per-stage bound default uniform buffer identity within an active GXM scene.
+// Cleared on begin_scene(), clear(), and whenever sceGxmSet*Program changes the bound program.
+// When matches() returns true, the previously reserved default uniform buffer for the bound
+// program is already live in GXM's scene ring with identical contents, so reservation and copy
+// can be skipped completely.
+struct BoundUbState {
+    static constexpr uint8_t kMaxTrackedSlots = 4;
+    uint64_t prog_serial = 0;
+    uint8_t slot_count = 0;
+    uint64_t keys[kMaxTrackedSlots]{};
+
+    void clear() {
+        prog_serial = 0;
+        slot_count = 0;
+    }
+
+    bool matches1(uint64_t serial, uint64_t key0) const {
+        return prog_serial == serial && slot_count == 1 && keys[0] == key0;
+    }
+
+    void set1(uint64_t serial, uint64_t key0) {
+        prog_serial = serial;
+        slot_count = 1;
+        keys[0] = key0;
+    }
+
+    bool matches(uint64_t serial, const uint64_t* cur_keys, uint8_t n) const {
+        if (prog_serial != serial || slot_count != n) return false;
+        for (uint8_t i = 0; i < n; ++i) {
+            if (keys[i] != cur_keys[i]) return false;
+        }
+        return true;
+    }
+
+    void set(uint64_t serial, const uint64_t* cur_keys, uint8_t n) {
+        if (n > kMaxTrackedSlots) {
+            clear();
+            return;
+        }
+        prog_serial = serial;
+        slot_count = n;
+        for (uint8_t i = 0; i < n; ++i) keys[i] = cur_keys[i];
+    }
+};
+
+}  // namespace radical::gfx::gxm

@@ -341,6 +341,14 @@ public:
     virtual void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) = 0;
     // Constants for one slot (constant buffer register), copied at the call.
     virtual void set_constants(Stage stage, int slot, const void* data, size_t size) = 0;
+    // Versioned variant of set_constants: when content_version != 0, it uniquely identifies the
+    // immutable (data, size) snapshot across the process lifetime, allowing backends to skip byte
+    // comparison when that exact version is already bound in (stage, slot).
+    virtual void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
+                                         uint64_t content_version) {
+        (void)content_version;
+        set_constants(stage, slot, data, size);
+    }
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
     virtual void draw(const DrawCall& call) = 0;

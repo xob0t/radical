@@ -1,0 +1,158 @@
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gfx/gxm/gxm_uniform_cache.h"
+
+namespace {
+
+using namespace radical::gfx::gxm;
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                             \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                \
+            ++g_failures;                                                                       \
+        }                                                                                       \
+    } while (0)
+
+void test_probe_direct_f32_uniform() {
+    // 1. Valid contiguous F32 uniform at offset 16 (4 floats = 16 bytes).
+    int off = probe_direct_f32_uniform(64, 4, [](void* dst, unsigned count, const float* src) {
+        std::memcpy(static_cast<uint8_t*>(dst) + 16, src, size_t(count) * 4);
+        return true;
+    });
+    CHECK(off == 16);
+
+    // 2. Rejects F16 / narrowed writer (only writes 2 bytes per float).
+    int off_f16 = probe_direct_f32_uniform(64, 4, [](void* dst, unsigned count, const float* src) {
+        auto* out = static_cast<uint16_t*>(dst);
+        for (unsigned i = 0; i < count; ++i) out[i] = f32_to_f16(src[i]);
+        return true;
+    });
+    CHECK(off_f16 == -1);
+
+    // 3. Rejects strided array writer (touches bytes outside [off, off + floats * 4)).
+    int off_strided = probe_direct_f32_uniform(64, 4, [](void* dst, unsigned count, const float* src) {
+        auto* out = static_cast<uint8_t*>(dst);
+        for (unsigned i = 0; i < count; ++i) std::memcpy(out + i * 8, &src[i], 4);
+        return true;
+    });
+    CHECK(off_strided == -1);
+
+    // 4. Rejects writer that returns failure.
+    int off_fail = probe_direct_f32_uniform(64, 4, [](void*, unsigned, const float*) { return false; });
+    CHECK(off_fail == -1);
+
+    // 5. Rejects clamped/transformed writer.
+    int off_clamped = probe_direct_f32_uniform(64, 4, [](void* dst, unsigned count, const float* src) {
+        auto* out = static_cast<float*>(dst);
+        for (unsigned i = 0; i < count; ++i) out[i] = src[i] * 0.5f;
+        return true;
+    });
+    CHECK(off_clamped == -1);
+}
+
+void test_f32_to_f16_and_probe() {
+    CHECK(f32_to_f16(0.0f) == 0x0000u);
+    CHECK(f32_to_f16(-0.0f) == 0x8000u);
+    CHECK(f32_to_f16(1.0f) == 0x3C00u);
+    CHECK(f32_to_f16(-2.0f) == 0xC000u);
+    CHECK(f32_to_f16(0.5f) == 0x3800u);
+    CHECK(f32_to_f16(65504.0f) == 0x7BFFu);
+    CHECK(f32_to_f16(100000.0f) == 0x7C00u);
+    CHECK(f32_to_f16(-100000.0f) == 0xFC00u);
+    CHECK(f32_to_f16(1e-10f) == 0x0000u);
+
+    int off = probe_direct_f16_uniform(32, 4, [](void* dst, unsigned count, const float* src) {
+        auto* out = static_cast<uint16_t*>(static_cast<void*>(static_cast<uint8_t*>(dst) + 8));
+        for (unsigned i = 0; i < count; ++i) out[i] = f32_to_f16(src[i]);
+        return true;
+    });
+    CHECK(off == 8);
+
+    int off_f32 = probe_direct_f16_uniform(32, 4, [](void* dst, unsigned count, const float* src) {
+        std::memcpy(dst, src, size_t(count) * 4);
+        return true;
+    });
+    CHECK(off_f32 == -1);
+
+    std::vector<DirectF16Uniform> f16s = {
+        {8, 16, 4, 0, 0},
+        {0, 0, 4, 0, 0},
+        {16, 48, 2, 0, 0},
+    };
+    coalesce_direct_f16_uniforms(f16s);
+    CHECK(f16s.size() == 2);
+    CHECK(f16s[0].dst_off == 0 && f16s[0].src_off == 0 && f16s[0].floats == 8);
+    CHECK(f16s[1].dst_off == 16 && f16s[1].src_off == 48 && f16s[1].floats == 2);
+}
+
+void test_coalesce_and_zero_gaps() {
+    std::vector<DirectUniform> list = {
+        {16, 16, 16, 0, 0},
+        {0, 0, 16, 0, 0},
+        {48, 64, 16, 0, 0},
+        {32, 32, 16, 0, 0},
+        {80, 0, 16, 1, 0},
+    };
+    coalesce_direct_uniforms(list);
+    CHECK(list.size() == 3);
+    CHECK(list[0].slot == 0 && list[0].src_off == 0 && list[0].dst_off == 0 && list[0].bytes == 48);
+    CHECK(list[1].slot == 0 && list[1].src_off == 64 && list[1].dst_off == 48 && list[1].bytes == 16);
+    CHECK(list[2].slot == 1 && list[2].src_off == 0 && list[2].dst_off == 80 && list[2].bytes == 16);
+
+    // Uncovered gap at [64, 80) and tail at [96, 112).
+    std::vector<DirectF16Uniform> no_f16;
+    auto gaps = compute_ub_zero_gaps(112, list, no_f16);
+    CHECK(gaps.size() == 2);
+    CHECK(gaps[0].off == 64 && gaps[0].bytes == 16);
+    CHECK(gaps[1].off == 96 && gaps[1].bytes == 16);
+
+    // Filling [64, 80) with 8 F16s leaves zero gaps for 96-byte UB.
+    std::vector<DirectF16Uniform> fill_f16 = {{64, 0, 8, 0, 0}};
+    auto gaps2 = compute_ub_zero_gaps(96, list, fill_f16);
+    CHECK(gaps2.empty());
+}
+
+void test_bound_ub_state() {
+    BoundUbState st;
+    CHECK(!st.matches1(1, 100));
+
+    st.set1(1, 100);
+    CHECK(st.matches1(1, 100));
+    CHECK(!st.matches1(2, 100));  // program switch invalidates
+    CHECK(!st.matches1(1, 101));  // constant mutation invalidates
+
+    const uint64_t k2[2] = {10, 20};
+    const uint64_t k2b[2] = {10, 21};
+    st.set(5, k2, 2);
+    CHECK(st.matches(5, k2, 2));
+    CHECK(!st.matches(5, k2b, 2));
+    CHECK(!st.matches1(5, 10));
+
+    // > kMaxTrackedSlots clears so it never falsely skips.
+    const uint64_t k5[5] = {1, 2, 3, 4, 5};
+    st.set(5, k5, 5);
+    CHECK(!st.matches(5, k5, 5));
+
+    st.set1(1, 100);
+    st.clear();
+    CHECK(!st.matches1(1, 100));
+}
+
+}  // namespace
+
+int main() {
+    test_probe_direct_f32_uniform();
+    test_f32_to_f16_and_probe();
+    test_coalesce_and_zero_gaps();
+    test_bound_ub_state();
+    if (g_failures == 0) {
+        std::printf("PASS: gxm_uniform_cache_test\n");
+        return 0;
+    }
+    return 1;
+}
