@@ -351,7 +351,8 @@ bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
     // If full bounds are already cached for this frame stamp, let renderer_world_bounds() hit O(1) directly.
-    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size())
+    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size() &&
+        r->bounds_cache_tgen == transform_change_generation())
         return false;
     const size_t n = ps->particles.size();
     const size_t idxs[3] = {0, n >> 1, n - 1};
@@ -377,7 +378,8 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
-    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size()) {
+    if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size() &&
+        r->bounds_cache_tgen == transform_change_generation()) {
         if (!r->bounds_cache_valid) return false;
         center = r->bounds_cache_center;
         extents = r->bounds_cache_extents;
@@ -387,6 +389,7 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         if (cache_stamp >= 0) {
             r->bounds_cache_stamp = cache_stamp;
             r->bounds_cache_count = ps->particles.size();
+            r->bounds_cache_tgen = transform_change_generation();
             r->bounds_cache_valid = ok;
             if (ok) {
                 r->bounds_cache_center = center;
