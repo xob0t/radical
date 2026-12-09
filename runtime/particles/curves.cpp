@@ -44,19 +44,6 @@ void Curve::set_keys(std::vector<NativeKeyframe> k) {
     }
 }
 
-float Curve::eval(float t) const {
-    if (keys.empty()) return 0;
-    if (!(t > first_time)) return first_value;
-    if (t >= last_time) return last_value;
-    // Keys are few (2-4 in practice): a linear scan for the segment.
-    size_t i = 0;
-    while (i + 1 < segs.size() && t >= segs[i + 1].t0) i++;
-    if (segs.empty()) return first_value;
-    const Seg& s = segs[i];
-    const float u = (t - s.t0) * s.inv_dt;
-    return s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
-}
-
 float Curve::max_value() const {
     float m = 0;
     bool any = false;

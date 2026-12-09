@@ -318,7 +318,9 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
 
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t* dxbc, size_t dxbc_size,
                                            const gfx::ProgramLayout& layout) {
-    return dev ? dev->create_program(key.stage, dxbc, dxbc_size, &layout) : nullptr;
+    auto p = dev ? dev->create_program(key.stage, dxbc, dxbc_size, &layout) : nullptr;
+    if (p) p->debug_name = key.shader + "#" + std::to_string(key.pass);
+    return p;
 }
 
 std::unique_ptr<gfx::Program> make_cg_program(gfx::Device*, const CgProgram&, const ProgramKey&, const gfx::ProgramLayout&) {
@@ -360,7 +362,10 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram&
                  list.empty() ? "none" : list.c_str());
         }
         if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
-        if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
+        if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) {
+            p->debug_name = key.shader + "#" + std::to_string(key.pass);
+            return p;
+        }
         if (!r.from_cache) return nullptr;
         RWARN("shader", "%s pass %d: the device rejected the cached program; compiling it again", key.shader.c_str(), key.pass);
     }

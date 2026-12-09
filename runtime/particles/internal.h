@@ -25,12 +25,22 @@ struct Frame {
     Vector3 prev_emitter_pos{0, 0, 0};
     float step_dt = 0;
     bool space_is_identity = false;
+    bool space_rot_is_identity = false;
+    bool space_scale_is_one = false;
     bool emitter_rot_is_identity = false;
     bool local_to_sim_is_identity = false;
     bool emitter_moved = false;
 
-    Vector3 to_world(Vector3 p) const { return space_is_identity ? p : space_pos + space_rot * mul(space_scale, p); }
-    Vector3 vector_to_world(Vector3 v) const { return space_is_identity ? v : space_rot * mul(space_scale, v); }
+    Vector3 to_world(Vector3 p) const {
+        if (space_is_identity) return p;
+        if (space_rot_is_identity) return space_scale_is_one ? (space_pos + p) : (space_pos + mul(space_scale, p));
+        return space_pos + space_rot * (space_scale_is_one ? p : mul(space_scale, p));
+    }
+    Vector3 vector_to_world(Vector3 v) const {
+        if (space_is_identity) return v;
+        if (space_rot_is_identity) return space_scale_is_one ? v : mul(space_scale, v);
+        return space_rot * (space_scale_is_one ? v : mul(space_scale, v));
+    }
 };
 
 // The texture sheet frame a particle shows (0 .. frames-1): frame over time (lifetime, speed or FPS) plus the start
@@ -42,6 +52,9 @@ size_t active_system_count();
 
 // The frame of a system's Transform now; false without one.
 bool make_frame(const ParticleSystem* ps, Frame& f);
+// Lightweight render-only frame: populates only what append_quads / renderer_world_bounds read
+// (skips space_rot_inv, inv_space_scale, local_to_sim, world_to_sim, shape_scale, and unused emitter transforms).
+bool make_render_frame(const ParticleSystem* ps, int32_t render_alignment, Frame& f);
 Vector3 world_to_sim_point(const Frame& f, Vector3 wp);
 Vector3 safe_inv(Vector3 s);
 

@@ -93,7 +93,20 @@ struct Curve {
 
     void set_keys(std::vector<NativeKeyframe> k);
     bool empty() const { return keys.empty(); }
-    float eval(float t) const;
+    float eval(float t) const {
+        if (keys.empty()) return 0;
+        if (!(t > first_time)) return first_value;
+        if (t >= last_time) return last_value;
+        const size_t n = segs.size();
+        if (n == 0) return first_value;
+        size_t i = 0;
+        if (n > 1) {
+            while (i + 1 < n && t >= segs[i + 1].t0) i++;
+        }
+        const Seg& s = segs[i];
+        const float u = (t - s.t0) * s.inv_dt;
+        return s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
+    }
     float max_value() const;
 };
 
@@ -320,6 +333,12 @@ struct NoiseModule {
     MinMaxCurve position_amount{1.0f}, rotation_amount, size_amount;
 };
 
+struct ResolvedSpriteFrame {
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    float px = 0.5f, py = 0.5f;
+    float aspect_x = 1, aspect_y = 1;
+};
+
 struct TextureSheetModule {
     bool enabled = false;
     int32_t mode = 0;       // ParticleSystemAnimationMode: 0 Grid, 1 Sprites
@@ -334,6 +353,16 @@ struct TextureSheetModule {
     float cycles = 1;
     float flip_u = 0, flip_v = 0;
     std::vector<int32_t> sprite_ids;  // Sprites mode, by instance id
+
+    // Cached Sprites-mode resolution (invalidated on object retire, texture state change, or sprite_ids change).
+    mutable uint64_t cache_retire_epoch = ~uint64_t(0);
+    mutable uint64_t cache_tex_gen = ~uint64_t(0);
+    mutable std::vector<int32_t> cache_ids;
+    mutable std::vector<ResolvedSpriteFrame> cache_frames;
+    mutable const render::Sprite* cache_first_sprite = nullptr;
+    mutable float cache_max_ax = 1.0f, cache_max_ay = 1.0f;
+    mutable float cache_min_px = 0.5f, cache_max_px = 0.5f;
+    mutable float cache_min_py = 0.5f, cache_max_py = 0.5f;
 };
 
 struct SubEmitter {
@@ -563,12 +592,14 @@ void draw_renderer(const ParticleSystemRenderer* r);
 struct ParticleBatchKey {
     render::Material* mat = nullptr;
     render::Texture* override_tex = nullptr;
+    int32_t mask_interaction = 0;
     bool ok = false;
 };
 ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r);
 // Draws a run of consecutive compatible ParticleSystemRenderers (same ParticleBatchKey) in as few
 // transient draw calls as 16-bit indexing allows (up to 16,383 quads per draw).
-void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count);
+void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count,
+                         const ParticleBatchKey* precomputed_key = nullptr);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
 // (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
 // ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the

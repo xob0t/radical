@@ -49,6 +49,7 @@
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
+#include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
 
@@ -203,22 +204,17 @@ struct RenderTargetKey {
 // split dropped. A storing scene loads only while depth or stencil may differ from the background. Until then the
 // surface keeps GXM's defaults (no load, no store, no setter calls): a game whose cameras clear before they test,
 // with no scene split in between, pays nothing.
-struct SurfaceKeep {
-    bool keep = false;          // its scenes store depth and stencil
-    bool depth_live = false;    // its depth may hold values other than the background, 0
-    bool stencil_live = false;  // its stencil may hold values other than 0
-    bool depth_lost = false;    // a scene ended with live depth and didn't store it: the surface holds 0 instead
-    bool stencil_lost = false;  // the same for stencil
-    bool reported = false;      // a draw that tested what a split dropped was logged
-};
+using gxm::SurfaceKeep;
 
 class GxmTexture : public Texture {
 public:
     ~GxmTexture() override;
     SceGxmTexture tex{};
     Allocation mem;
-    size_t stride = 0;  // bytes per row of mip 0 (linear), 0 for swizzled
+    size_t stride = 0;          // bytes per row of mip 0 (linear), 0 for swizzled/tiled
+    size_t tile_stride_px = 0;  // pixels per tile-row stride (32x32 tiled RTs)
     bool swizzled = false;
+    bool tiled = false;
     // Render targets.
     SceGxmColorSurface color{};
     SceGxmDepthStencilSurface depth{};
@@ -528,6 +524,7 @@ public:
     void set_viewport(const Viewport& v) override;
     void set_scissor(const Viewport& v) override;
     void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
+    void discard_depth_stencil(Texture* depth) override;
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                  uint64_t content_version) override;
@@ -546,10 +543,11 @@ public:
     void copy_texture(Texture* src, Texture* dst) override;
 
     bool gpu_profiling() const override { return gpu_profile_enabled_; }
-    bool gpu_timings_are_cpu_submit() const override { return true; }
+    bool gpu_timings_are_cpu_submit() const override { return !gpu_profile_sync_; }
     void gpu_frame_begin(int frame) override;
     void gpu_stage_begin(GpuStage stage) override;
     void gpu_stage_end(GpuStage stage) override;
+    void gpu_set_pass_label(const char* label) override;
     void gpu_frame_end() override;
     void gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush = false) override;
 
@@ -877,16 +875,24 @@ private:
 
     size_t draws_ = 0, scenes_ = 0;
 
-    // Opt-in GXM CPU stage & per-draw profiling (RADICAL_GPU_PROFILE=1).
+    // Opt-in GXM CPU stage & per-draw profiling (RADICAL_GPU_PROFILE=1) and
+    // per-scene hardware GPU timing (RADICAL_GPU_PROFILE=gpu or gpu-split).
     bool gpu_profile_enabled_ = false;
+    bool gpu_profile_sync_ = false;
+    bool gpu_profile_split_ = false;
+    int gpu_win_lo_ = 0;
+    int gpu_win_hi_ = 0x7fffffff;
+    int gpu_dump_frame_ = -1;
     bool gpu_frame_active_ = false;
     int gpu_frame_num_ = -1;
     double gpu_frame_start_ = 0.0;
+    float gpu_frame_gpu_sum_ms_ = 0.0f;
     Counters gpu_start_counters_{};
     float gpu_stage_ms_[int(GpuStage::Count)] = {};
     GpuStage gpu_open_stage_ = GpuStage::Frame;
     int gpu_stage_depth_ = 0;
     double gpu_stage_start_ = 0.0;
+    std::string gpu_pass_label_;
     std::vector<GpuFrameTiming> gpu_completed_;
     double gxm_t_scene_ = 0.0, gxm_t_patch_ = 0.0, gxm_t_state_ = 0.0;
     double gxm_t_uniforms_ = 0.0, gxm_t_textures_ = 0.0, gxm_t_draw_ = 0.0;
@@ -894,6 +900,37 @@ private:
     uint64_t gxm_ub_skip_ = 0, gxm_ub_pack_ = 0;
     uint64_t gxm_params_f32_ = 0, gxm_params_f16_ = 0, gxm_params_fallback_ = 0;
     bool gxm_profile_logged_ = false;
+
+    bool gpu_sync_window_active() const {
+        return gpu_profile_sync_ && gpu_frame_active_ && gpu_frame_num_ >= gpu_win_lo_ && gpu_frame_num_ <= gpu_win_hi_;
+    }
+    struct SceneBucket {
+        uint64_t count = 0;
+        double gpu_ms_sum = 0.0;
+        double gpu_ms_max = 0.0;
+        double sub_ms_sum = 0.0;
+        double tot_ms_sum = 0.0;
+        uint64_t draws_sum = 0;
+        uint64_t tris_sum = 0;
+        uint64_t clears_sum = 0;
+        uint64_t stencil_draws_sum = 0;
+    };
+    bool scene_prof_active_ = false;
+    double scene_prof_t0_ = 0.0;
+    GpuStage scene_prof_stage_ = GpuStage::Frame;
+    std::string scene_prof_target_;
+    std::vector<std::string> scene_prof_passes_;
+    bool scene_prof_loads_ds_ = false;
+    bool scene_prof_stores_ds_ = false;
+    uint32_t scene_prof_draws_ = 0;
+    uint32_t scene_prof_tris_ = 0;
+    uint32_t scene_prof_clears_ = 0;
+    uint32_t scene_prof_stencil_draws_ = 0;
+    std::vector<std::string> scene_prof_dump_;
+    std::map<std::string, SceneBucket> gxm_scene_buckets_;
+    uint64_t gxm_sync_frames_ = 0;
+    double gxm_sync_gpu_sum_ms_ = 0.0;
+    double gxm_sync_tot_sum_ms_ = 0.0;
 };
 
 GxmDevice* g_device = nullptr;
@@ -1089,9 +1126,27 @@ bool GxmDevice::init() {
             common_dialog_configured = true;
         }
     }
-    if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
-        gpu_profile_enabled_ = true;
-        RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
+    if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && *gp) {
+        if (std::strcmp(gp, "1") == 0) {
+            gpu_profile_enabled_ = true;
+            RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
+        } else if (std::strcmp(gp, "gpu") == 0 || std::strcmp(gp, "gpu-split") == 0) {
+            gpu_profile_enabled_ = true;
+            gpu_profile_sync_ = true;
+            gpu_profile_split_ = (std::strcmp(gp, "gpu-split") == 0);
+            if (const char* win = std::getenv("RADICAL_GPU_PROFILE_WINDOW"); win && *win) {
+                int lo = 0, hi = 0x7fffffff;
+                if (std::sscanf(win, "%d-%d", &lo, &hi) == 2 && hi >= lo) {
+                    gpu_win_lo_ = lo;
+                    gpu_win_hi_ = hi;
+                }
+            }
+            if (const char* df = std::getenv("RADICAL_GPU_DUMP_FRAME"); df && *df) {
+                gpu_dump_frame_ = std::atoi(df);
+            }
+            RLOG("gxm", "GXM hardware GPU scene profiling on (RADICAL_GPU_PROFILE=%s, window=%d-%d, dump_frame=%d)",
+                 gp, gpu_win_lo_, gpu_win_hi_, gpu_dump_frame_);
+        }
     }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
@@ -1520,24 +1575,53 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             t->desc.format = Format::RGBA8;
             tf = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
         }
-        size_t stride_px = align_up(size_t(w), align_px);
-        t->stride = stride_px * bpp;
-        t->mem = alloc_texture_memory(t->stride * size_t(h), 256, desc.fast_memory_only, desc.no_reclaim);
-        if (!t->mem) return nullptr;
-        std::memset(t->mem.ptr, 0, t->stride * size_t(h));
-        int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-                                        SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
-                                        unsigned(stride_px), t->mem.ptr);
-        if (sr < 0) {
-            RERROR("gxm", "sceGxmColorSurfaceInit(%dx%d, format %d) failed: 0x%08x", w, h, int(t->desc.format),
-                   unsigned(sr));
-            return nullptr;
+        // Tiled 32x32 render targets match SGX543's tile rasterizer (contiguous burst stores and 2D texture cache
+        // locality). sceGxmTextureInitTiled assumes tile stride = align_up(w, 32), so use tiled whenever that matches
+        // the colour surface's stride alignment (always true for 32bpp, and for R8 when align_up(w, 32) % 64 == 0).
+        const size_t tile_stride = align_up(size_t(w), SCE_GXM_TILE_SIZEX);
+        const size_t tile_h = align_up(size_t(h), SCE_GXM_TILE_SIZEY);
+        bool made_tiled = false;
+        if ((tile_stride % align_px) == 0) {
+            const size_t bytes = tile_stride * tile_h * bpp;
+            t->mem = alloc_texture_memory(bytes, 256, desc.fast_memory_only, desc.no_reclaim);
+            if (!t->mem) return nullptr;
+            std::memset(t->mem.ptr, 0, bytes);
+            int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_TILED, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
+                                            unsigned(tile_stride), t->mem.ptr);
+            int tr = sr >= 0 ? sceGxmTextureInitTiled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0) : -1;
+            if (sr >= 0 && tr >= 0) {
+                t->tiled = true;
+                t->tile_stride_px = tile_stride;
+                t->stride = 0;
+                made_tiled = true;
+            } else {
+                RWARN("gxm", "tiled RT %dx%d (fmt %d) refused (sr=0x%08x tr=0x%08x); falling back to linear", w, h,
+                      int(t->desc.format), unsigned(sr), unsigned(tr));
+                free_now(t->mem);
+                t->mem = Allocation();
+            }
         }
-        int tr = sceGxmTextureInitLinearStrided(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), unsigned(t->stride));
-        if (tr < 0) {
-            RERROR("gxm", "sceGxmTextureInitLinearStrided(%dx%d, stride %zu) failed: 0x%08x", w, h, t->stride,
-                   unsigned(tr));
-            return nullptr;
+        if (!made_tiled) {
+            size_t stride_px = align_up(size_t(w), align_px);
+            t->stride = stride_px * bpp;
+            t->mem = alloc_texture_memory(t->stride * size_t(h), 256, desc.fast_memory_only, desc.no_reclaim);
+            if (!t->mem) return nullptr;
+            std::memset(t->mem.ptr, 0, t->stride * size_t(h));
+            int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
+                                            unsigned(stride_px), t->mem.ptr);
+            if (sr < 0) {
+                RERROR("gxm", "sceGxmColorSurfaceInit(%dx%d, format %d) failed: 0x%08x", w, h, int(t->desc.format),
+                       unsigned(sr));
+                return nullptr;
+            }
+            int tr = sceGxmTextureInitLinearStrided(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), unsigned(t->stride));
+            if (tr < 0) {
+                RERROR("gxm", "sceGxmTextureInitLinearStrided(%dx%d, stride %zu) failed: 0x%08x", w, h, t->stride,
+                       unsigned(tr));
+                return nullptr;
+            }
         }
         t->is_color_target = true;
         if (!render_target(w, h)) return nullptr;
@@ -1549,6 +1633,15 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         }
         t->swizzled = true;
         t->mem = alloc_texture_memory(image_size(desc.format, std::max(w, 4), std::max(h, 4)), SCE_GXM_TEXTURE_ALIGNMENT,
+                                      desc.fast_memory_only, desc.no_reclaim);
+        if (!t->mem) return nullptr;
+        sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
+    } else if (t->is_pot && w >= 8 && h >= 8) {
+        // Morton-swizzled POT uncompressed textures (LUTs, SDF font atlases, UI/sprite sheets):
+        // dramatically better 2D SGX543 texture cache locality than linear strided rows.
+        t->swizzled = true;
+        t->stride = 0;
+        t->mem = alloc_texture_memory(size_t(w) * size_t(h) * format_bytes(desc.format), SCE_GXM_TEXTURE_ALIGNMENT,
                                       desc.fast_memory_only, desc.no_reclaim);
         if (!t->mem) return nullptr;
         sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
@@ -1580,16 +1673,37 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     }
     const auto* src = static_cast<const uint8_t*>(data);
     if (t->swizzled) {
-        // Blocks of 4x4 in GXM's swizzled order, staged per 8x8 tile in cache so writes to
-        // uncached CDRAM are sequential bursts instead of scattered 8/16-byte copies.
+        // 4x4 BC blocks or POT pixels in GXM's Morton swizzled order, staged per 8x8 tile in L1 cache so writes
+        // to uncached CDRAM are sequential bursts instead of scattered byte/word copies.
         const size_t bb = format_bytes(t->desc.format);
-        const uint32_t bw = uint32_t(std::max(1, w / 4)), bh = uint32_t(std::max(1, h / 4));
-        const size_t row = pitch ? pitch : size_t(bw) * bb;
-        gxm::swizzle_blocks(t->mem.ptr, src, bw, bh, row, bb);
+        const bool blk = is_block(t->desc.format);
+        const uint32_t ew = blk ? uint32_t(std::max(1, w / 4)) : uint32_t(w);
+        const uint32_t eh = blk ? uint32_t(std::max(1, h / 4)) : uint32_t(h);
+        const size_t row = pitch ? pitch : size_t(ew) * bb;
+        gxm::swizzle_blocks(t->mem.ptr, src, ew, eh, row, bb);
         return;
     }
-    const size_t row = size_t(w) * format_bytes(t->desc.format);
+    const size_t bpp = format_bytes(t->desc.format);
+    const size_t row = size_t(w) * bpp;
     const size_t in_pitch = pitch ? pitch : row;
+    if (t->tiled) {
+        const size_t tiles_per_row = t->tile_stride_px >> 5;
+        for (int y = 0; y < h; y++) {
+            const size_t ty = size_t(y) >> 5;
+            const size_t ly = size_t(y) & 31u;
+            const uint8_t* srow = src + size_t(y) * in_pitch;
+            for (int x = 0; x < w; ) {
+                const size_t tx = size_t(x) >> 5;
+                const size_t lx = size_t(x) & 31u;
+                const size_t run = std::min(size_t(w - x), size_t(32u - lx));
+                const size_t tile_idx = ty * tiles_per_row + tx;
+                uint8_t* dst = t->mem.ptr + (tile_idx * 1024u + ly * 32u + lx) * bpp;
+                std::memcpy(dst, srow + size_t(x) * bpp, run * bpp);
+                x += int(run);
+            }
+        }
+        return;
+    }
     if (in_pitch == t->stride && row == t->stride) {
         std::memcpy(t->mem.ptr, src, t->stride * size_t(h));
     } else {
@@ -1710,9 +1824,17 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
     size_t bytes;
     if (d.render_target && !is_depth(d.format)) {
         const bool is_r8 = d.format == Format::R8;
-        bytes = align_up(w, is_r8 ? size_t(64) : size_t(32)) * (is_r8 ? size_t(1) : size_t(4)) * h;
+        const size_t align_px = is_r8 ? size_t(64) : size_t(32);
+        const size_t bpp = is_r8 ? size_t(1) : size_t(4);
+        const size_t tile_stride = align_up(w, SCE_GXM_TILE_SIZEX);
+        if ((tile_stride % align_px) == 0) {
+            bytes = tile_stride * align_up(h, SCE_GXM_TILE_SIZEY) * bpp;
+        } else {
+            bytes = align_up(w, align_px) * bpp * h;
+        }
     } else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
     else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
+    else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8) bytes = w * h * format_bytes(d.format);
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
     if (bytes >= kCdramBlock / 2) bytes = align_up(bytes, size_t(256) * 1024);
@@ -2185,14 +2307,21 @@ void GxmDevice::begin_scene(bool readback_sync) {
     SceGxmDepthStencilSurface* keep_surface = nullptr;
     bool has_stencil = false;
     SurfaceKeep* keep = bound_keep(&keep_surface, &has_stencil);
-    const bool stores = keep && keep->keep;
-    const bool loads = stores && (keep->depth_live || keep->stencil_live);
+    const gxm::SceneKeepModes km = gxm::begin_scene_modes(keep);
+    const bool stores = km.stores;
+    const bool loads = km.loads;
     if (stores) {
         sceGxmDepthStencilSurfaceSetForceStoreMode(keep_surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
         sceGxmDepthStencilSurfaceSetForceLoadMode(keep_surface, loads ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
                                                                       : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
     }
-    const double t_begin = gpu_profile_enabled_ && !readback_sync ? platform::now() : 0.0;
+    const bool sync_prof = !readback_sync && gpu_sync_window_active();
+    if (sync_prof && ended_scenes_ > 1 && !fence_done(ended_scenes_)) {
+        sceGxmFinish(ctx_);
+        const double tw0 = platform::now();
+        while (!fence_done(ended_scenes_) && platform::now() - tw0 < 5.0) sceKernelDelayThread(50);
+    }
+    const double t_begin = (gpu_profile_enabled_ && !readback_sync) ? platform::now() : 0.0;
     int r = sceGxmBeginScene(ctx_, 0, rt, nullptr, nullptr, sync, cs, ds);
     if (gpu_profile_enabled_ && !readback_sync) gxm_t_scene_ += platform::now() - t_begin;
     if (r < 0) {
@@ -2209,6 +2338,30 @@ void GxmDevice::begin_scene(bool readback_sync) {
     scene_keep_ = keep;
     scene_stencil_ = has_stencil;
     scene_stores_ = stores;
+    if (sync_prof) {
+        scene_prof_active_ = true;
+        scene_prof_t0_ = t_begin;
+        scene_prof_stage_ = gpu_stage_depth_ > 0 ? gpu_open_stage_ : GpuStage::Frame;
+        char tbuf[64];
+        if (color_) {
+            std::snprintf(tbuf, sizeof tbuf, "RT %dx%d %s%s", color_->desc.width, color_->desc.height,
+                          color_->desc.format == Format::R8 ? "R8" : "RGBA8", depth_ ? "+DS" : "");
+        } else if (depth_) {
+            std::snprintf(tbuf, sizeof tbuf, "DepthOnly %dx%d", depth_->desc.width, depth_->desc.height);
+        } else {
+            std::snprintf(tbuf, sizeof tbuf, "backbuffer %dx%d+DS", kDisplayWidth, kDisplayHeight);
+        }
+        scene_prof_target_ = tbuf;
+        scene_prof_passes_.clear();
+        if (!gpu_pass_label_.empty()) scene_prof_passes_.push_back(gpu_pass_label_);
+        scene_prof_loads_ds_ = loads;
+        scene_prof_stores_ds_ = stores;
+        scene_prof_draws_ = 0;
+        scene_prof_tris_ = 0;
+        scene_prof_clears_ = 0;
+        scene_prof_stencil_draws_ = 0;
+        scene_prof_dump_.clear();
+    }
     if (stores) kept_scenes_++;
     if (loads) loaded_scenes_++;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
@@ -2223,20 +2376,18 @@ bool GxmDevice::end_scene() {
     SceGxmNotification n;
     n.address = fence_word_;
     n.value = uint32_t(scene_number_);
+    const bool sync_prof = scene_prof_active_;
+    scene_prof_active_ = false;
     const double t_end = gpu_profile_enabled_ ? platform::now() : 0.0;
     int r = sceGxmEndScene(ctx_, nullptr, &n);
-    if (gpu_profile_enabled_) gxm_t_scene_ += platform::now() - t_end;
+    const double t_after_end = gpu_profile_enabled_ ? platform::now() : 0.0;
+    if (gpu_profile_enabled_) gxm_t_scene_ += t_after_end - t_end;
     in_scene_ = false;
     scene_color_ = nullptr;
     scene_depth_ = nullptr;
     // A scene that didn't store leaves nothing for the next one to load: what it held that differed from the
     // background is lost, and the next scene starts from the background.
-    if (scene_keep_ && !scene_stores_ && (scene_keep_->depth_live || scene_keep_->stencil_live)) {
-        dropped_scenes_++;
-        if (scene_keep_->depth_live) scene_keep_->depth_lost = true;
-        if (scene_keep_->stencil_live) scene_keep_->stencil_lost = true;
-        scene_keep_->depth_live = scene_keep_->stencil_live = false;
-    }
+    if (gxm::end_scene_keep(scene_keep_, scene_stores_)) dropped_scenes_++;
     scene_keep_ = nullptr;
     scene_stencil_ = false;
     scene_stores_ = false;
@@ -2251,6 +2402,44 @@ bool GxmDevice::end_scene() {
     ended_scenes_ = scene_number_;
     scene_number_++;
     scenes_++;
+    if (sync_prof) {
+        sceGxmFinish(ctx_);
+        const double tw0 = platform::now();
+        while (!fence_done(ended_scenes_) && platform::now() - tw0 < 5.0) sceKernelDelayThread(50);
+        const double t_done = platform::now();
+        const double sub_ms = (t_after_end - scene_prof_t0_) * 1000.0;
+        const double gpu_ms = (t_done - t_after_end) * 1000.0;
+        const double tot_ms = (t_done - scene_prof_t0_) * 1000.0;
+        const int sidx = int(scene_prof_stage_);
+        if (sidx >= 0 && sidx < int(GpuStage::Count)) gpu_stage_ms_[sidx] += float(gpu_ms);
+        gpu_frame_gpu_sum_ms_ += float(gpu_ms);
+        std::string passes;
+        for (size_t i = 0; i < scene_prof_passes_.size(); i++) {
+            if (i) passes += "+";
+            passes += scene_prof_passes_[i];
+        }
+        if (passes.empty()) passes = "(unlabeled)";
+        char keybuf[256];
+        std::snprintf(keybuf, sizeof keybuf, "%s | %s | ds=%c%c", scene_prof_target_.c_str(), passes.c_str(),
+                      scene_prof_loads_ds_ ? 'L' : '-', scene_prof_stores_ds_ ? 'S' : '-');
+        SceneBucket& b = gxm_scene_buckets_[keybuf];
+        b.count++;
+        b.gpu_ms_sum += gpu_ms;
+        if (gpu_ms > b.gpu_ms_max) b.gpu_ms_max = gpu_ms;
+        b.sub_ms_sum += sub_ms;
+        b.tot_ms_sum += tot_ms;
+        b.draws_sum += scene_prof_draws_;
+        b.tris_sum += scene_prof_tris_;
+        b.clears_sum += scene_prof_clears_;
+        b.stencil_draws_sum += scene_prof_stencil_draws_;
+        if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
+            RLOG("gxm-dump",
+                 "f%d scene#%llu [%s] draws=%u tris=%u clears=%u stencil=%u | sub=%.3f ms gpu=%.3f ms tot=%.3f ms",
+                 gpu_frame_num_, (unsigned long long)ended_scenes_, keybuf, scene_prof_draws_, scene_prof_tris_,
+                 scene_prof_clears_, scene_prof_stencil_draws_, sub_ms, gpu_ms, tot_ms);
+            for (const std::string& line : scene_prof_dump_) RLOG("gxm-dump", "  %s", line.c_str());
+        }
+    }
     return true;
 }
 
@@ -2333,24 +2522,32 @@ SurfaceKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface, bool* st
 // stencil is 0 (nothing has written it), so nothing is lost. If it holds depth, it keeps running, so its later draws
 // test that depth and the new stencil on chip, as on D3D11. Only a split before the surface's next clear drops them
 // then, once per surface; check_lost counts and logs the draws that test them.
+void GxmDevice::discard_depth_stencil(Texture* depth) {
+    auto* g = static_cast<GxmTexture*>(depth);
+    SurfaceKeep* k = (g && g->is_depth_target) ? &g->keep : (!g ? &display_keep_ : nullptr);
+    if (!k) return;
+    // End any open scene targeting this depth surface before clearing live tracking, so a subsequent
+    // reuse + clear(depth=0) opens a fresh scene with hardware background 0 rather than skipping the
+    // clear while stale depth values are still physically live on chip.
+    const bool active_on_surface = in_scene_ && (g ? (scene_depth_ == g) : (!scene_color_ && !scene_depth_));
+    if (gxm::discard_needs_end_scene(active_on_surface)) end_scene();
+    gxm::reset_discarded_keep(k);
+}
+
 void GxmDevice::keep_stencil() {
     bool has_stencil = false;
     SurfaceKeep* k = bound_keep(nullptr, &has_stencil);
-    if (!k || !has_stencil || k->keep) return;
-    k->keep = true;
-    if (in_scene_ && !k->depth_live) end_scene();
+    if (gxm::keep_on_stencil_use(k, has_stencil, in_scene_)) end_scene();
 }
 
 void GxmDevice::check_lost(bool tests_depth, bool tests_stencil) {
-    SurfaceKeep* k = scene_keep_;
-    const bool depth = tests_depth && k->depth_lost, stencil = tests_stencil && k->stencil_lost;
-    if (!depth && !stencil) return;
+    const gxm::LostCheck lc = gxm::check_lost_keep(scene_keep_, tests_depth, tests_stencil);
+    if (!lc.lost_depth && !lc.lost_stencil) return;
     lost_tests_++;
-    k->keep = true;
-    if (k->reported) return;
-    k->reported = true;
+    if (!lc.first_report) return;
     RLOG("gxm", "a draw tested %s that a scene split dropped on a %dx%d depth surface; it keeps depth and stencil from "
-         "its next scene on", depth && stencil ? "depth and stencil" : depth ? "depth" : "stencil", target_w_, target_h_);
+         "its next scene on", lc.lost_depth && lc.lost_stencil ? "depth and stencil" : lc.lost_depth ? "depth" : "stencil",
+         target_w_, target_h_);
 }
 
 // Whether GXM's two-sided "front" state applies to clockwise primitives in window space (y down), the winding
@@ -2423,13 +2620,16 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
 }
 
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
-    // A stencil clear runs only when it changes something: the stencil may hold values other than 0, or the clear
-    // value isn't 0. Cameras ask for stencil 0 on every clear; with no stencil user that costs nothing. A stencil a
-    // split dropped holds 0 already, so a clear to 0 is done.
+    // Depth and stencil clears run only when they change something: the surface may hold values other than GXM's
+    // hardware background (depth 0.0f, stencil 0), or the clear value differs from it. Cameras ask for depth 0 and
+    // stencil 0 on every clear; skipping no-op depth/stencil clears avoids redundant fullscreen clear quads and keeps
+    // stencil state untouched on surfaces without a stencil user.
     bool has_stencil = false;
-    SurfaceKeep* keep = bound_keep(nullptr, &has_stencil);
-    if (stencil && has_stencil && !keep->stencil_live && s == 0) keep->stencil_lost = false;
-    stencil = stencil && has_stencil && (keep->stencil_live || s != 0);
+    SceGxmDepthStencilSurface* ds = nullptr;
+    SurfaceKeep* keep = bound_keep(&ds, &has_stencil);
+    const bool has_bound_depth = ds != nullptr;
+    depth = gxm::clear_depth_needed(keep, has_bound_depth, depth, z);
+    stencil = gxm::clear_stencil_needed(keep, has_stencil, stencil, s);
     if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
     if (stencil && s != 0) keep_stencil();
     // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace. A scene
@@ -2491,6 +2691,18 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         }
         if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
         if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
+        if (scene_prof_active_) {
+            scene_prof_clears_++;
+            if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
+                scene_prof_passes_.push_back(gpu_pass_label_);
+            if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "CLEAR(%s%s%s) pass=%s vp=%d,%d %dx%d",
+                              fp == clear_fp_color_ ? "C" : "", write_depth ? "D" : "", write_stencil ? "S" : "",
+                              gpu_pass_label_.c_str(), viewport_.x, viewport_.y, viewport_.width, viewport_.height);
+                scene_prof_dump_.emplace_back(buf);
+            }
+        }
         return true;
     };
     // The depth and stencil tracking follows the clear only once its triangle is submitted.
@@ -2923,6 +3135,33 @@ void GxmDevice::draw(const DrawCall& c) {
         gxm_t_draw_ += platform::now() - t4;
         gxm_profile_draws_++;
     }
+    if (scene_prof_active_) {
+        if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
+            scene_prof_passes_.push_back(gpu_pass_label_);
+        scene_prof_draws_++;
+        const uint32_t tris = (prim == SCE_GXM_PRIMITIVE_TRIANGLES) ? (count / 3) : 0;
+        scene_prof_tris_ += tris;
+        if (st.stencil.enabled) scene_prof_stencil_draws_++;
+        if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
+            const GxmTexture* t0_tex = nullptr;
+            int t_count = int(ps->samplers.size());
+            if (!ps->samplers.empty()) {
+                int sl = ps->samplers[0].slot;
+                if (sl >= 0 && sl < kSlots) t0_tex = textures_[1][sl];
+            }
+            char buf[256];
+            std::snprintf(buf, sizeof buf,
+                          "#%u pass=%s ps=%s blend=%c mask=%x zt=%d zw=%d st=%d tris=%u tex=%d(%dx%d%s) vp=%dx%d",
+                          scene_prof_draws_, gpu_pass_label_.c_str(),
+                          ps->debug_name.empty() ? "?" : ps->debug_name.c_str(),
+                          st.blend.enabled() ? 'B' : 'O', unsigned(st.blend.write_mask), int(st.ztest), int(st.zwrite),
+                          int(st.stencil.enabled), tris, t_count, t0_tex ? t0_tex->desc.width : 0,
+                          t0_tex ? t0_tex->desc.height : 0,
+                          t0_tex ? (t0_tex->tiled ? "T" : (t0_tex->swizzled ? "S" : "L")) : "-",
+                          viewport_.width, viewport_.height);
+            scene_prof_dump_.emplace_back(buf);
+        }
+    }
     if (r < 0) {
         static int errors = 0;
         if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
@@ -2953,15 +3192,17 @@ void GxmDevice::present(int vsync) {
         return;
     }
     if (in_scene_ && (scene_color_ || scene_depth_)) end_scene();
-    if (!in_scene_) {
+    if (!in_scene_ && !back_drawn_) {
         bind(nullptr, nullptr);
         begin_scene();
     }
-    if (!end_scene()) {
+    if (in_scene_ && !end_scene()) {
         bind(c, d);
         viewport_ = vp;
         return;
     }
+    // Frame ended on the back buffer: its depth and stencil never persist across present().
+    discard_depth_stencil(nullptr);
     // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
     const bool trophy_dialog = trophy::is_setup_running();
     if (trophy_dialog || g_common_dialog_active) {
@@ -3012,7 +3253,7 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     bool opaque_alpha = false;
     if (lost_) return false;
     if (t) {
-        if (!t->mem || t->swizzled) return false;
+        if (!t->mem || (t->swizzled && is_block(t->desc.format))) return false;
         if (t->desc.format == Format::R8) {
             r8 = true;
         } else if (t->desc.format == Format::RGBA8 || t->desc.format == Format::RGBA8_SRGB) {
@@ -3045,7 +3286,7 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         // after the guest touched it and a scene on it ended. So: touch it, run an empty scene
         // on that target (its colour loads and stores unchanged), finish. A console's GPU writes
         // the memory itself, so there this costs one tile load and store of the surface.
-        const size_t bytes = stride * size_t(th);
+        const size_t bytes = t ? t->mem.size : stride * size_t(th);
         for (size_t o = 0; o < bytes; o += 4096) (void)static_cast<const volatile uint8_t*>(base)[o];
         GxmTexture *c = color_, *d = depth_;
         Viewport vp = viewport_;
@@ -3071,6 +3312,61 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         if (!ok) return false;
     }
     rgba.resize(size_t(width) * size_t(height) * 4);
+    const size_t bpp = r8 ? 1 : 4;
+    if (t && t->tiled) {
+        const size_t tiles_per_row = t->tile_stride_px >> 5;
+        for (int r = 0; r < height; r++) {
+            uint8_t* dst = &rgba[size_t(r) * size_t(width) * 4];
+            const size_t py = size_t(y + r);
+            const size_t ty = py >> 5;
+            const size_t ly = py & 31u;
+            for (int i = 0; i < width; ) {
+                const size_t px = size_t(x + i);
+                const size_t tx = px >> 5;
+                const size_t lx = px & 31u;
+                const size_t run = std::min(size_t(width - i), size_t(32u - lx));
+                const uint8_t* src = base + ((ty * tiles_per_row + tx) * 1024u + ly * 32u + lx) * bpp;
+                if (r8) {
+                    for (size_t k = 0; k < run; k++) {
+                        uint8_t* out = dst + size_t(i + k) * 4;
+                        out[0] = src[k];
+                        out[1] = 0;
+                        out[2] = 0;
+                        out[3] = 255;
+                    }
+                } else {
+                    uint8_t* out = dst + size_t(i) * 4;
+                    std::memcpy(out, src, run * 4);
+                    if (bgra)
+                        for (size_t k = 0; k < run; k++) std::swap(out[k * 4], out[k * 4 + 2]);
+                    if (opaque_alpha)
+                        for (size_t k = 0; k < run; k++) out[k * 4 + 3] = 255;
+                }
+                i += int(run);
+            }
+        }
+        return true;
+    }
+    if (t && t->swizzled) {
+        for (int r = 0; r < height; r++) {
+            uint8_t* dst = &rgba[size_t(r) * size_t(width) * 4];
+            for (int i = 0; i < width; i++) {
+                const uint8_t* src = base + gxm::swizzle_index_ref(uint32_t(x + i), uint32_t(y + r), uint32_t(tw),
+                                                                   uint32_t(th)) * bpp;
+                if (r8) {
+                    dst[i * 4 + 0] = src[0];
+                    dst[i * 4 + 1] = 0;
+                    dst[i * 4 + 2] = 0;
+                    dst[i * 4 + 3] = 255;
+                } else {
+                    std::memcpy(dst + size_t(i) * 4, src, 4);
+                    if (bgra) std::swap(dst[i * 4], dst[i * 4 + 2]);
+                    if (opaque_alpha) dst[i * 4 + 3] = 255;
+                }
+            }
+        }
+        return true;
+    }
     for (int r = 0; r < height; r++) {
         uint8_t* dst = &rgba[size_t(r) * size_t(width) * 4];
         if (r8) {
@@ -3097,18 +3393,41 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
 void GxmDevice::copy_texture(Texture* s, Texture* d) {
     auto* src = static_cast<GxmTexture*>(s);
     auto* dst = static_cast<GxmTexture*>(d);
-    if (!src || !dst || !src->mem || !dst->mem || src->swizzled != dst->swizzled) return;
+    if (!src || !dst || !src->mem || !dst->mem) return;
     src->ever_used = true;
     dst->ever_used = true;
     counters().copies++;
     if (!finish()) return;  // the GPU may still use them
-    if (src->swizzled || !src->stride || !dst->stride) {
-        std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
+    if (src->swizzled == dst->swizzled && src->tiled == dst->tiled &&
+        (!src->tiled || src->tile_stride_px == dst->tile_stride_px)) {
+        if (src->swizzled || src->tiled || !src->stride || !dst->stride) {
+            std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
+            return;
+        }
+        size_t row = std::min(src->stride, dst->stride);
+        for (int y = 0; y < std::min(src->desc.height, dst->desc.height); y++)
+            std::memcpy(dst->mem.ptr + size_t(y) * dst->stride, src->mem.ptr + size_t(y) * src->stride, row);
         return;
     }
-    size_t row = std::min(src->stride, dst->stride);
-    for (int y = 0; y < std::min(src->desc.height, dst->desc.height); y++)
-        std::memcpy(dst->mem.ptr + size_t(y) * dst->stride, src->mem.ptr + size_t(y) * src->stride, row);
+    if (is_block(src->desc.format) || is_block(dst->desc.format) || src->desc.format != dst->desc.format) return;
+    const size_t bpp = format_bytes(src->desc.format);
+    const int w = std::min(src->desc.width, dst->desc.width);
+    const int h = std::min(src->desc.height, dst->desc.height);
+    auto pixel_ptr = [bpp](GxmTexture* g, int x, int y) -> uint8_t* {
+        if (g->tiled) {
+            const size_t tiles_per_row = g->tile_stride_px >> 5;
+            const size_t ti = (size_t(y) >> 5) * tiles_per_row + (size_t(x) >> 5);
+            return g->mem.ptr + (ti * 1024u + (size_t(y) & 31u) * 32u + (size_t(x) & 31u)) * bpp;
+        }
+        if (g->swizzled) {
+            return g->mem.ptr +
+                   gxm::swizzle_index_ref(uint32_t(x), uint32_t(y), uint32_t(g->desc.width), uint32_t(g->desc.height)) *
+                       bpp;
+        }
+        return g->mem.ptr + size_t(y) * g->stride + size_t(x) * bpp;
+    };
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) std::memcpy(pixel_ptr(dst, x, y), pixel_ptr(src, x, y), bpp);
 }
 
 void GxmDevice::gpu_frame_begin(int frame) {
@@ -3116,14 +3435,30 @@ void GxmDevice::gpu_frame_begin(int frame) {
     gpu_frame_active_ = true;
     gpu_frame_num_ = frame;
     gpu_frame_start_ = platform::now();
+    gpu_frame_gpu_sum_ms_ = 0.0f;
     gpu_start_counters_ = counters();
     std::memset(gpu_stage_ms_, 0, sizeof gpu_stage_ms_);
     gpu_stage_depth_ = 0;
+    gpu_pass_label_.clear();
+}
+
+void GxmDevice::gpu_set_pass_label(const char* label) {
+    if (!gpu_profile_enabled_) return;
+    const char* s = label ? label : "";
+    if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
+        (scene_prof_draws_ + scene_prof_clears_ > 0) && gpu_pass_label_ != s) {
+        end_scene();
+    }
+    gpu_pass_label_ = s;
 }
 
 void GxmDevice::gpu_stage_begin(GpuStage stage) {
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
     if (gpu_stage_depth_ == 0) {
+        if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
+            (scene_prof_draws_ + scene_prof_clears_ > 0) && scene_prof_stage_ != stage) {
+            end_scene();
+        }
         gpu_open_stage_ = stage;
         gpu_stage_start_ = platform::now();
     }
@@ -3134,33 +3469,47 @@ void GxmDevice::gpu_stage_end(GpuStage stage) {
     if (!gpu_profile_enabled_ || !gpu_frame_active_ || gpu_stage_depth_ <= 0) return;
     gpu_stage_depth_--;
     if (gpu_stage_depth_ == 0 && gpu_open_stage_ == stage) {
-        const int idx = int(stage);
-        if (idx >= 0 && idx < int(GpuStage::Count))
-            gpu_stage_ms_[idx] += float((platform::now() - gpu_stage_start_) * 1000.0);
+        if (!gpu_profile_sync_) {
+            const int idx = int(stage);
+            if (idx >= 0 && idx < int(GpuStage::Count))
+                gpu_stage_ms_[idx] += float((platform::now() - gpu_stage_start_) * 1000.0);
+        }
     }
 }
 
 void GxmDevice::gpu_frame_end() {
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    const bool in_sync_win = gpu_sync_window_active();
+    if (in_sync_win && in_scene_) end_scene();
     const double now = platform::now();
     if (gpu_stage_depth_ > 0) {
-        const int idx = int(gpu_open_stage_);
-        if (idx >= 0 && idx < int(GpuStage::Count))
-            gpu_stage_ms_[idx] += float((now - gpu_stage_start_) * 1000.0);
+        if (!gpu_profile_sync_) {
+            const int idx = int(gpu_open_stage_);
+            if (idx >= 0 && idx < int(GpuStage::Count))
+                gpu_stage_ms_[idx] += float((now - gpu_stage_start_) * 1000.0);
+        }
         gpu_stage_depth_ = 0;
     }
-    GpuFrameTiming row;
-    row.frame = gpu_frame_num_;
-    for (int i = 0; i < int(GpuStage::Count); i++) row.stage_ms[i] = gpu_stage_ms_[i];
-    row.stage_ms[int(GpuStage::Frame)] = float((now - gpu_frame_start_) * 1000.0);
-    const Counters& end = counters();
-    row.draws = uint32_t(end.draws - gpu_start_counters_.draws);
-    row.rt_switches = uint32_t(end.rt_switches - gpu_start_counters_.rt_switches);
-    row.state_changes = uint32_t(end.state_changes - gpu_start_counters_.state_changes);
-    row.texture_binds = uint32_t(end.texture_binds - gpu_start_counters_.texture_binds);
-    row.cb_uploads = uint32_t(end.cb_uploads - gpu_start_counters_.cb_uploads);
-    row.copies = uint32_t(end.copies - gpu_start_counters_.copies);
-    gpu_completed_.push_back(row);
+    if (!gpu_profile_sync_ || in_sync_win) {
+        GpuFrameTiming row;
+        row.frame = gpu_frame_num_;
+        for (int i = 0; i < int(GpuStage::Count); i++) row.stage_ms[i] = gpu_stage_ms_[i];
+        row.stage_ms[int(GpuStage::Frame)] =
+            gpu_profile_sync_ ? gpu_frame_gpu_sum_ms_ : float((now - gpu_frame_start_) * 1000.0);
+        const Counters& end = counters();
+        row.draws = uint32_t(end.draws - gpu_start_counters_.draws);
+        row.rt_switches = uint32_t(end.rt_switches - gpu_start_counters_.rt_switches);
+        row.state_changes = uint32_t(end.state_changes - gpu_start_counters_.state_changes);
+        row.texture_binds = uint32_t(end.texture_binds - gpu_start_counters_.texture_binds);
+        row.cb_uploads = uint32_t(end.cb_uploads - gpu_start_counters_.cb_uploads);
+        row.copies = uint32_t(end.copies - gpu_start_counters_.copies);
+        gpu_completed_.push_back(row);
+        if (in_sync_win) {
+            gxm_sync_frames_++;
+            gxm_sync_gpu_sum_ms_ += gpu_frame_gpu_sum_ms_;
+            gxm_sync_tot_sum_ms_ += (now - gpu_frame_start_) * 1000.0;
+        }
+    }
     gpu_frame_active_ = false;
 }
 
@@ -3191,6 +3540,25 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
              (unsigned long long)gxm_ub_skip_, (unsigned long long)gxm_ub_pack_,
              (unsigned long long)gxm_params_f32_, (unsigned long long)gxm_params_f16_,
              (unsigned long long)gxm_params_fallback_);
+        if (gpu_profile_sync_ && gxm_sync_frames_ > 0) {
+            RLOG("gxm-gpu-profile",
+                 "hardware GPU scenes (%llu frames in [%d..%d]): avg sum_gpu %.3f ms/f, avg render_wall %.3f ms/f",
+                 (unsigned long long)gxm_sync_frames_, gpu_win_lo_, gpu_win_hi_,
+                 gxm_sync_gpu_sum_ms_ / double(gxm_sync_frames_), gxm_sync_tot_sum_ms_ / double(gxm_sync_frames_));
+            std::vector<std::pair<std::string, SceneBucket>> sorted(gxm_scene_buckets_.begin(), gxm_scene_buckets_.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+                return a.second.gpu_ms_sum > b.second.gpu_ms_sum;
+            });
+            for (const auto& [k, b] : sorted) {
+                const double inv = 1.0 / double(b.count);
+                const double per_f = 1.0 / double(gxm_sync_frames_);
+                RLOG("gxm-gpu-profile",
+                     "  %5.2f ms/f (%5.2f ms/sc, max %5.2f, sub %4.2f, tot %5.2f) x%-4llu | dr %5.1f tri %6.1f clr %.1f st %4.1f | %s",
+                     b.gpu_ms_sum * per_f, b.gpu_ms_sum * inv, b.gpu_ms_max, b.sub_ms_sum * inv, b.tot_ms_sum * inv,
+                     (unsigned long long)b.count, double(b.draws_sum) * inv, double(b.tris_sum) * inv,
+                     double(b.clears_sum) * inv, double(b.stencil_draws_sum) * inv, k.c_str());
+            }
+        }
     }
 }
 
