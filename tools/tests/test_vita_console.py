@@ -706,11 +706,13 @@ class Names(unittest.TestCase):
             self.assertFalse(device.plain_name(bad), repr(bad))
 
     def test_tree_roots(self):
-        for ok in ("ux0:radical-data/t2d", "ux0:data/radical/MyGame", "ux0:data/radical-game/TNFR00001",
+        for ok in ("ux0:radical-data/t2d", "ux0:data/radical/MyGame", "ux0:data/radical-test/DEMO00001",
+                   "ux0:data/radical-test/DEMO00001/run-1", "ux0:data/radical-game/TNFR00001",
                    "ux0:data/radical-game/TNFR00001/x", "ux0:data/radical-engine/shader-cache",
                    "ux0:data/radical-console/runs"):
             self.assertEqual(device.checked_tree(ok), ok)
-        for bad in ("ux0:data/radical", "ux0:data/radical-game", "ux0:data/radical-engine", "ux0:data/radical-console",
+        for bad in ("ux0:data/radical", "ux0:data/radical-test", "ux0:data/radical-game", "ux0:data/radical-engine",
+                    "ux0:data/radical-console",
                     "ux0:data/other-app/saves", "ux0:data/radical-other/x", "ux0:data", "ux0:radical-data",
                     "ur0:data/radical-game/x", "ux0:app/X/y", "ux0:radical-data/../app", "ux0:radical-data/t2d/"):
             with self.assertRaises(device.Failed, msg=bad):
@@ -755,6 +757,18 @@ class Saves(unittest.TestCase):
             "persistentDataPath ux0:data/radical/a/b (there); temporaryCachePath ux0:data/radical/a/b/temp (there); dataPath x"))
         self.assertIsNone(run.saves_folder(
             "persistentDataPath ux0:data/radical/.. (there); temporaryCachePath ux0:data/radical/../temp (there); dataPath x"))
+        sandbox_line = ("I host     persistentDataPath ux0:data/radical-test/DEMO00001/My Game (there); "
+                        "temporaryCachePath ux0:data/radical-test/DEMO00001/My Game/temp (there); dataPath x")
+        self.assertEqual(run.saves_folder(sandbox_line), "ux0:data/radical-test/DEMO00001/My Game")
+        harness_line = ("I host     persistentDataPath ux0:data/radical-game/DEMO00001/sandbox/My Game (there); "
+                        "temporaryCachePath ux0:data/radical-game/DEMO00001/sandbox/My Game/temp (there); dataPath x")
+        self.assertEqual(run.saves_folder(harness_line), "ux0:data/radical-game/DEMO00001/sandbox/My Game")
+        self.assertIsNone(run.saves_folder(
+            "persistentDataPath ux0:data/radical-test/../radical/Demo (there); "
+            "temporaryCachePath ux0:data/radical-test/../radical/Demo/temp (there); dataPath x"))
+        self.assertIsNone(run.saves_folder(
+            "persistentDataPath ux0:data/radical-game/../sandbox/Demo (there); "
+            "temporaryCachePath ux0:data/radical-game/../sandbox/Demo/temp (there); dataPath x"))
 
     def test_clear_saves_needs_the_hosts_line(self):
         d = Path(tempfile.mkdtemp(prefix="radical-verdict-"))
@@ -762,9 +776,15 @@ class Saves(unittest.TestCase):
         (d / "radical.log").write_text(base, encoding="utf-8")
         self.assertIsNone(run.verdict(d, "r1", None))
         self.assertIn("clear", run.verdict(d, "r1", None, clear_saves=True))
+        self.assertIn("clear", run.verdict(d, "r1", None, clear_real_saves=True))
         (d / "radical.log").write_text("I host     saves cleared: ux0:data/radical/G (1 files, 0 folders removed)\n"
                                        + base, encoding="utf-8")
         self.assertIsNone(run.verdict(d, "r1", None, clear_saves=True))
+        self.assertIsNone(run.verdict(d, "r1", None, clear_real_saves=True))
+        # A sandboxed run must FAIL if the host ever cleared real saves under ux0:data/radical/.
+        self.assertIn("sandbox violation", run.verdict(
+            d, "r1", None, expected_save_root="ux0:data/radical-test/DEMO00001", backup_dir="/tmp/bak"
+        ))
 
 
 def make_sfo(title_id):
@@ -2162,6 +2182,413 @@ class AbRunner(Quick):
                         p.wait(timeout=5)
             self.assertFalse(lock1.exists())
             self.assertFalse(lock2.exists())
+
+
+class ConsoleSaveSafety(Quick):
+    """Console save protection: default sandboxing, mandatory pre-run backup, --clear-real-saves, and restore-saves."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="radical-save-safety-"))
+        self.work = self.dir / "work"
+        self.out = self.work / "vita" / "console"
+        self.out.mkdir(parents=True)
+        self.vpk = self.dir / "game.vpk"
+        make_full_vpk(self.vpk, title_id="DEMO00001", eboot=b"EBOOT-SAFE", shader_cache=b"SC-SAFE")
+
+    def _console_with_real_saves(self):
+        c = SizedFakeConsole()
+        put_staged_data(c, "ux0:radical-data/demo/Data", digest("stage-safe"), {"globalgamemanagers": b"ggm"})
+        c.files["ux0:data/radical/DemoGame/SettingData.json"] = b'{"key":"A"}'
+        c.files["ux0:data/radical/DemoGame/save1"] = b"player-progress-1"
+        c.files["ux0:data/radical/DemoGame/sub/backup_save1"] = b"player-backup-1"
+        c.files["ux0:data/radical/OtherGame/save0"] = b"other-game-save"
+        return c
+
+    def _game_args(self, **overrides):
+        kw = dict(
+            vpk=str(self.vpk), out=str(self.out), frames=10, seconds=60,
+            env=[], input=None, clear_saves=False, real_saves=False, clear_real_saves=False,
+            save_backup_dir=None, keep_cache=False, no_install=False, deploy="auto",
+        )
+        kw.update(overrides)
+        return argparse.Namespace(**kw)
+
+    def test_resolve_save_mode_and_cli_arg_validation(self):
+        # Defaults to title-scoped sandbox under ux0:data/radical-test/<TITLE_ID>.
+        m = run.resolve_save_mode("DEMO00001", [])
+        self.assertEqual(m, run.SaveMode("ux0:data/radical-test/DEMO00001", False, False, False))
+
+        # --clear-saves clears only the sandbox, never real saves.
+        m_clr = run.resolve_save_mode("DEMO00001", [], clear_saves=True)
+        self.assertEqual(m_clr, run.SaveMode("ux0:data/radical-test/DEMO00001", False, True, False))
+
+        # RADICAL_TEST_CALLS uses the call harness's required <out>/sandbox root.
+        m_tc = run.resolve_save_mode("DEMO00001", ["RADICAL_TEST_CALLS=ux0:data/calls.txt"], clear_saves=True)
+        self.assertEqual(m_tc, run.SaveMode("ux0:data/radical-game/DEMO00001/sandbox", False, True, False))
+
+        # Explicit --real-saves and --clear-real-saves.
+        self.assertEqual(
+            run.resolve_save_mode("DEMO00001", [], real_saves=True),
+            run.SaveMode(None, True, False, False),
+        )
+        self.assertEqual(
+            run.resolve_save_mode("DEMO00001", [], clear_real_saves=True),
+            run.SaveMode(None, True, False, True),
+        )
+
+        # Unsafe or ambiguous flag combinations fail fast.
+        for kw in (
+            dict(clear_saves=True, real_saves=True),
+            dict(clear_saves=True, clear_real_saves=True),
+        ):
+            with self.subTest(kw=kw), self.assertRaises(device.Failed):
+                run.resolve_save_mode("DEMO00001", [], **kw)
+        for kw in (dict(real_saves=True), dict(clear_real_saves=True)):
+            with self.subTest(tc=kw), self.assertRaises(device.Failed):
+                run.resolve_save_mode("DEMO00001", ["RADICAL_TEST_CALLS=ux0:data/calls.txt"], **kw)
+
+        # RADICAL_SAVE_ROOT is refused via --env.
+        with self.assertRaises(SystemExit) as e:
+            run._validate_env_list(["RADICAL_SAVE_ROOT=ux0:data/radical"])
+        self.assertIn("RADICAL_SAVE_ROOT", str(e.exception))
+
+        # `ab` does not expose --clear-real-saves.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.main(["--host", HOST, "ab", "--vpk", str(self.vpk), "--out", str(self.out), "--clear-real-saves"])
+
+        # `restore-saves` refuses multiple hosts.
+        with self.assertRaises(SystemExit) as e:
+            run.main(["--host", f"{HOST},{FALLBACK}", "restore-saves", str(self.dir)])
+        self.assertIn("exactly one --host", str(e.exception))
+
+        # default_save_backup_root places backups inside the caller's work/ folder when present.
+        self.assertEqual(run.default_save_backup_root(self.out), self.work / "save-backups")
+        outside = self.dir / "custom-out"
+        self.assertEqual(run.default_save_backup_root(outside), outside.resolve() / "save-backups")
+        explicit = self.dir / "my-backups"
+        self.assertEqual(run.default_save_backup_root(self.out, str(explicit)), explicit)
+
+    def test_clear_saves_backs_up_real_saves_and_clears_only_sandbox(self):
+        c = self._console_with_real_saves()
+        c.files["ux0:data/radical-test/DEMO00001/DemoGame/stale.sav"] = b"old-sandbox-save"
+        seen = {}
+
+        def fake_launch(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen["run.txt"] = rtxt
+            seen["sandbox_at_launch"] = sorted(con.under("ux0:data/radical-test/DEMO00001"))
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files["ux0:data/radical-test/DEMO00001/DemoGame/new.sav"] = b"fresh-sandbox-save"
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     persistentDataPath ux0:data/radical-test/DEMO00001/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical-test/DEMO00001/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.run_game(c, self._game_args(clear_saves=True))
+
+        self.assertEqual(rc, 0)
+        # run.txt uses save_root sandbox and NEVER emits clear_saves 1.
+        self.assertIn("save_root ux0:data/radical-test/DEMO00001\n", seen["run.txt"])
+        self.assertNotIn("clear_saves 1", seen["run.txt"])
+        # Stale sandbox save was cleared before launch.
+        self.assertEqual(seen["sandbox_at_launch"], [])
+        # Real player saves under ux0:data/radical/ were NEVER modified or deleted.
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/SettingData.json"], b'{"key":"A"}')
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"player-progress-1")
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/sub/backup_save1"], b"player-backup-1")
+        self.assertEqual(c.files["ux0:data/radical/OtherGame/save0"], b"other-game-save")
+        # Real saves were backed up under <work>/save-backups/ with a verified manifest.
+        backups = list((self.work / "save-backups").iterdir())
+        self.assertEqual(len(backups), 1)
+        manifest = json.loads((backups[0] / run.BACKUP_MANIFEST).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["file_count"], 4)
+        self.assertEqual((backups[0] / "DemoGame" / "save1").read_bytes(), b"player-progress-1")
+        # Fetched run saves came from the sandbox.
+        run_dirs = list(self.out.glob("*-console"))
+        self.assertEqual(len(run_dirs), 1)
+        self.assertEqual((run_dirs[0] / "saves" / "new.sav").read_bytes(), b"fresh-sandbox-save")
+
+    def test_old_vpk_ignoring_save_root_preserves_real_saves_and_fails_verdict(self):
+        c = self._console_with_real_saves()
+        seen = {}
+
+        def fake_old_vpk(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen["run.txt"] = rtxt
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            # Simulate a VPK built before save_root: ignores save_root and logs ux0:data/radical/DemoGame.
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     persistentDataPath ux0:data/radical/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        buf = io.StringIO()
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_old_vpk), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(buf):
+            rc = run.run_game(c, self._game_args(clear_saves=True))
+
+        self.assertEqual(rc, 1)
+        self.assertNotIn("clear_saves 1", seen["run.txt"])
+        self.assertIn("sandbox mismatch", buf.getvalue())
+        self.assertIn("restore-saves", buf.getvalue())
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"player-progress-1")
+        self.assertEqual(len(list((self.work / "save-backups").iterdir())), 1)
+
+    def test_backup_failure_aborts_before_deploy_clear_or_launch(self):
+        # 1. FTP read failure during backup pull aborts before install/empty/launch.
+        c = self._console_with_real_saves()
+        c.files["ux0:data/radical-test/DEMO00001/DemoGame/keep.sav"] = b"untouched"
+        orig_get = c.get
+
+        def fail_save_get(p):
+            if p == "ux0:data/radical/DemoGame/save1":
+                raise EOFError("FTP dropped during backup")
+            return orig_get(p)
+
+        c.get = fail_save_get
+        for kw in (dict(clear_saves=True), dict(clear_real_saves=True)):
+            with self.subTest(kw=kw):
+                with mock.patch.object(run, "launch_and_wait", side_effect=AssertionError("must not launch")), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(device.Failed) as e:
+                        run.run_game(c, self._game_args(**kw))
+                self.assertIn("aborting", str(e.exception))
+                self.assertEqual(c.installed, [])
+                self.assertIn("ux0:data/radical-test/DEMO00001/DemoGame/keep.sav", c.files)
+                self.assertIn("ux0:data/radical/DemoGame/save1", c.files)
+                self.assertEqual(list(self.out.iterdir()), [])
+                if (self.work / "save-backups").exists():
+                    self.assertEqual(list((self.work / "save-backups").iterdir()), [])
+
+        # 2. Incomplete subdirectory listing under ux0:data/radical/ aborts too.
+        c2 = self._console_with_real_saves()
+        orig_listing = c2.listing
+
+        def fail_subdir_listing(folder):
+            if folder == "ux0:data/radical/DemoGame":
+                return None
+            return orig_listing(folder)
+
+        c2.listing = fail_subdir_listing
+        with mock.patch.object(run, "launch_and_wait", side_effect=AssertionError("must not launch")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e:
+                run.run_game(c2, self._game_args(clear_real_saves=True))
+        self.assertIn("aborting", str(e.exception))
+        self.assertEqual(c2.installed, [])
+
+    def test_clear_real_saves_and_real_saves_opt_in(self):
+        # 1. --clear-real-saves backs up real saves first, then emits clear_saves 1 without save_root.
+        c = self._console_with_real_saves()
+        seen = {}
+
+        def fake_clear_real(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            # Backup must already exist on disk before launch starts.
+            backups = list((self.work / "save-backups").iterdir())
+            seen["backup_before_launch"] = len(backups) == 1 and (backups[0] / run.BACKUP_MANIFEST).is_file()
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen["run.txt"] = rtxt
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     saves cleared: ux0:data/radical/DemoGame (3 files, 1 folders removed)\n"
+                "I host     persistentDataPath ux0:data/radical/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_clear_real), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.run_game(c, self._game_args(clear_real_saves=True))
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen["backup_before_launch"])
+        self.assertIn("clear_saves 1\n", seen["run.txt"])
+        self.assertNotIn("save_root ", seen["run.txt"])
+
+        # 2. --real-saves backs up real saves and omits both save_root and clear_saves 1.
+        c2 = self._console_with_real_saves()
+        out2 = self.work / "vita" / "console2"
+        out2.mkdir(parents=True)
+        seen2 = {}
+
+        def fake_real(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen2["run.txt"] = rtxt
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     persistentDataPath ux0:data/radical/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_real), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc2 = run.run_game(c2, self._game_args(out=str(out2), real_saves=True))
+
+        self.assertEqual(rc2, 0)
+        self.assertNotIn("save_root ", seen2["run.txt"])
+        self.assertNotIn("clear_saves 1", seen2["run.txt"])
+
+    def test_test_calls_uses_game_sandbox_and_respects_clear_saves(self):
+        c = self._console_with_real_saves()
+        c.files["ux0:data/radical-game/DEMO00001/sandbox/DemoGame/prev.sav"] = b"kept"
+        seen = {}
+
+        def fake_tc(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen["run.txt"] = rtxt
+            seen["had_prev"] = f"{out_dir}/sandbox/DemoGame/prev.sav" in con.files
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                f"I host     persistentDataPath {out_dir}/sandbox/DemoGame (there); "
+                f"temporaryCachePath {out_dir}/sandbox/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_tc), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.run_game(c, self._game_args(env=["RADICAL_TEST_CALLS=ux0:data/calls.txt"]))
+
+        self.assertEqual(rc, 0)
+        self.assertIn("save_root ux0:data/radical-game/DEMO00001/sandbox\n", seen["run.txt"])
+        self.assertTrue(seen["had_prev"])
+
+        # Now with --clear-saves: sandbox is cleared before launch while real saves stay intact.
+        out2 = self.work / "vita" / "console-tc-clear"
+        out2.mkdir(parents=True)
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_tc), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc2 = run.run_game(c, self._game_args(out=str(out2), env=["RADICAL_TEST_CALLS=ux0:data/calls.txt"], clear_saves=True))
+
+        self.assertEqual(rc2, 0)
+        self.assertFalse(seen["had_prev"])
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"player-progress-1")
+
+    def test_ab_sandboxes_and_backs_up_once_per_console(self):
+        c = self._console_with_real_saves()
+        meta = run.inspect_vpk(self.vpk)
+        seen_run_txt = []
+
+        def fake_ab(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen_run_txt.append(rtxt)
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            con.files["ux0:data/radical-test/DEMO00001/DemoGame/auto.sav"] = b"run-auto-save"
+            con.files[f"{out_dir}/radical.log"] = (
+                f"I host     env RADICAL_RUN_ID={rid}\n"
+                "I host     persistentDataPath ux0:data/radical-test/DEMO00001/DemoGame (there); "
+                "temporaryCachePath ux0:data/radical-test/DEMO00001/DemoGame/temp (there); "
+                "dataPath ux0:radical-data/demo/Data (there)\n"
+                "I host     RESULT exit 0\n"
+            ).encode()
+            rows = ["frame\twork_ms\thost_ms"] + [f"{f}\t25.0\t0.0" for f in range(20)]
+            con.files[f"{out_dir}/frames.tsv"] = ("\n".join(rows) + "\n").encode()
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 20\n"
+            return b"RESULT exit 0", 1.0, "ended"
+
+        args = argparse.Namespace(
+            vpk=str(self.vpk), frames=20, seconds=60,
+            env=[], env_a=["RADICAL_OPT=0"], env_b=["RADICAL_OPT=1"],
+            label_a="A", label_b="B", input=None, clear_saves=True, real_saves=False,
+            save_backup_dir=None, keep_cache=True, no_install=False, deploy="auto",
+            window="10-19", window_marker=run.DEFAULT_WINDOW_MARKER, stall_ms=50.0,
+            expect_build_id=None, expect_data_sha=None, expect_shader_sha=None, allow_data_diff=False,
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_ab), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c, meta, args, ["A", "B"], self.out / "ab-host")
+
+        self.assertTrue(all(r["rc"] == 0 for r in res["runs"]))
+        self.assertEqual(len(seen_run_txt), 2)
+        for rtxt in seen_run_txt:
+            self.assertIn("save_root ux0:data/radical-test/DEMO00001\n", rtxt)
+            self.assertNotIn("clear_saves 1", rtxt)
+        # Backed up once for the console run, and real saves remain untouched.
+        self.assertEqual(len(list((self.work / "save-backups").iterdir())), 1)
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"player-progress-1")
+
+    def test_restore_saves_from_manifest_and_manual_and_rejects_corrupt(self):
+        c = self._console_with_real_saves()
+        with contextlib.redirect_stdout(io.StringIO()):
+            bak = run.backup_real_saves(c, self.work / "save-backups", title_id="DEMO00001", reason="test")
+        bak_dir = Path(bak["backup_dir"])
+
+        # Simulate wiped DemoGame saves + an unwanted stray file, while OtherGame changed.
+        for k in list(c.under("ux0:data/radical/DemoGame")):
+            del c.files[k]
+        c.files["ux0:data/radical/DemoGame/stray.tmp"] = b"junk"
+        c.files["ux0:data/radical/OtherGame/save0"] = b"newer-other-save"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            info = run.restore_saves(c, bak_dir, product="DemoGame", clear_existing=True)
+
+        self.assertEqual(info["products"], ["DemoGame"])
+        self.assertEqual(info["file_count"], 3)
+        self.assertIsNotNone(info["pre_backup_dir"])
+        self.assertNotIn("ux0:data/radical/DemoGame/stray.tmp", c.files)
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/SettingData.json"], b'{"key":"A"}')
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"player-progress-1")
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/sub/backup_save1"], b"player-backup-1")
+        # OtherGame was NOT touched by --product DemoGame.
+        self.assertEqual(c.files["ux0:data/radical/OtherGame/save0"], b"newer-other-save")
+
+        # Corrupted backup file fails SHA-256 check BEFORE touching the console.
+        (bak_dir / "DemoGame" / "save1").write_bytes(b"corrupted")
+        c.files["ux0:data/radical/DemoGame/save1"] = b"still-good"
+        with self.assertRaises(device.Failed) as e:
+            run.restore_saves(c, bak_dir, product="DemoGame")
+        self.assertIn("corrupted", str(e.exception))
+        self.assertEqual(c.files["ux0:data/radical/DemoGame/save1"], b"still-good")
+
+        # Manual (manifestless) backup folder: requires --product for loose files, works with --product.
+        manual = self.dir / "manual-backup"
+        manual.mkdir()
+        (manual / "SettingData.json").write_bytes(b'{"manual":1}')
+        with self.assertRaises(device.Failed) as e:
+            run.restore_saves(c, manual)
+        self.assertIn("--product", str(e.exception))
+        with contextlib.redirect_stdout(io.StringIO()):
+            info_m = run.restore_saves(c, manual, product="ManualGame")
+        self.assertEqual(info_m["products"], ["ManualGame"])
+        self.assertEqual(c.files["ux0:data/radical/ManualGame/SettingData.json"], b'{"manual":1}')
 
 
 if __name__ == "__main__":

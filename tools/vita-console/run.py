@@ -2,18 +2,21 @@
 tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine probes).
 
     python -I tools/vita-console/run.py --host <ip> game --vpk <file> --out <dir> [--frames N] [--seconds S]
-        [--env RADICAL_NAME=value]... [--input <script>] [--clear-saves] [--keep-cache]
+        [--env RADICAL_NAME=value]... [--input <script>] [--clear-saves] [--real-saves] [--clear-real-saves]
+        [--save-backup-dir <dir>] [--keep-cache]
         [--deploy auto|full|none] [--no-install] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
     python -I tools/vita-console/run.py --host <ip>[,<ip2>...] ab --vpk <file> --out <dir>
         --env-a RADICAL_NAME=value [--env-a ...] --env-b RADICAL_NAME=value [--env-b ...]
         [--env RADICAL_NAME=value ...] [--label-a A] [--label-b B] [--frames N] [--seconds S]
-        [--input <script>] [--clear-saves] [--keep-cache] [--deploy auto|full|none] [--no-install]
+        [--input <script>] [--clear-saves] [--real-saves] [--save-backup-dir <dir>] [--keep-cache]
+        [--deploy auto|full|none] [--no-install]
         [--order auto|abba|baab|ab|ba] [--pairs 2] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
         [--allow-stage-diff] [--allow-data-diff] [--wait SECONDS] [--holder "<you>: <purpose>"]
     python -I tools/vita-console/run.py --host <ip> probes --vpk <file> --out <dir> [--seconds S] [--keep-cache]
         [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install]
+    python -I tools/vita-console/run.py --host <ip> restore-saves <backup-dir> [--product <name>] [--clear-existing]
 
 The host is given, with no default, and must be a console the local config lists (docs/local-config.md), and every
 console connection runs inside that console's own lock (Radical's `tools/vita-console/lock.py run vita-device ...`,
@@ -58,6 +61,7 @@ import os
 import posixpath
 import re
 import secrets
+import shutil
 import signal
 import struct
 import subprocess
@@ -74,6 +78,9 @@ import device  # noqa: E402
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
 PROBE_REQUEST = "ux0:radical-data/texture-pack.request"
+REAL_SAVES_ROOT = "ux0:data/radical"
+SANDBOX_SAVES_ROOT = "ux0:data/radical-test"
+BACKUP_MANIFEST = "backup-manifest.json"
 MANIFEST_MAX_BYTES = 64 << 20        # runtime/render/texture_pack.cpp & hosts/vita/main.cpp: 64 MiB limit
 PROBE_MANIFEST_MAX_BYTES = MANIFEST_MAX_BYTES
 PROBE_REQUEST_MAX_BYTES = 399        # hosts/vita/main.cpp: char buf[400], fread(..., sizeof buf - 1, ...)
@@ -293,17 +300,293 @@ def fetch_folder(c, folder, dest, skip=()):
 
 
 def saves_folder(log_text):
-    """The game's own save folder, as the host logged it ("persistentDataPath ux0:data/radical/<product> (there); "
-    "temporaryCachePath ux0:data/radical/<product>/temp (there); dataPath ..."), or None. Only a folder right inside
-    ux0:data/radical counts: nothing else there is fetched."""
+    """The game's own save folder, as the host logged it ("persistentDataPath <base>/<product> (there); "
+    "temporaryCachePath <base>/<product>/temp (there); dataPath ..."), or None. Accepts real saves directly under
+    ux0:data/radical/<product>, sandboxed saves under ux0:data/radical-test/.../<product>, and call-harness sandboxes
+    under ux0:data/radical-game/<title>/sandbox/<product>."""
     m = re.search(
-        r"persistentDataPath (ux0:data/radical/(?P<product>[^\r\n/\\]+)) \((?:there|MISSING)\); "
-        r"temporaryCachePath ux0:data/radical/(?P=product)/temp \((?:there|MISSING)\); dataPath ",
+        r"persistentDataPath (?P<path>ux0:data/"
+        r"(?:radical"
+        r"|radical-test(?:/[A-Za-z0-9_.-]+)*"
+        r"|radical-game/(?P<title>[^\r\n/\\]+)/sandbox)"
+        r"/(?P<product>[^\r\n/\\]+)) \((?:there|MISSING)\); "
+        r"temporaryCachePath (?P=path)/temp \((?:there|MISSING)\); dataPath ",
         log_text,
     )
     if not m or not device.plain_name(m.group("product")):
         return None
-    return m.group(1)
+    if m.group("title") is not None and not device.plain_name(m.group("title")):
+        return None
+    path = m.group("path")
+    parts = path.split(":", 1)[1].split("/")
+    if not all(device.plain_name(p) for p in parts):
+        return None
+    return path
+
+
+@dataclass(frozen=True)
+class SaveMode:
+    sandbox_root: str | None   # None when using real saves under ux0:data/radical/
+    use_real: bool
+    clear_sandbox: bool
+    clear_real: bool
+
+
+def default_save_backup_root(out_dir, explicit=None):
+    """Where pre-run backups of ux0:data/radical/ are stored: explicit dir if given, else <work>/save-backups when
+    out_dir sits inside a `work` directory, else <out_dir>/save-backups."""
+    if explicit:
+        return Path(explicit)
+    cur = Path(out_dir).resolve()
+    for cand in (cur, *cur.parents[:6]):
+        if cand.name.lower() == "work":
+            return cand / "save-backups"
+    return cur / "save-backups"
+
+
+def resolve_save_mode(title_id, env_list, clear_saves=False, real_saves=False, clear_real_saves=False):
+    """Resolves save sandboxing and clearing rules for a console run.
+    - By default, runs use a sandboxed save root (ux0:data/radical-test/<title_id>, or
+      ux0:data/radical-game/<title_id>/sandbox when RADICAL_TEST_CALLS is set) so real saves under
+      ux0:data/radical/ are never touched.
+    - --clear-saves clears only the sandbox folder (never writes clear_saves 1 for ux0:data/radical/).
+    - --real-saves opts into ux0:data/radical/ (still backed up before launch) without clearing it.
+    - --clear-real-saves explicitly opts into clearing ux0:data/radical/<product> (backed up before launch)."""
+    if not device.plain_name(title_id or ""):
+        raise device.Failed(f"unsafe title_id for sandbox save root: {title_id!r}")
+    if clear_saves and clear_real_saves:
+        raise device.Failed("--clear-saves and --clear-real-saves cannot be combined")
+    if clear_saves and real_saves:
+        raise device.Failed(
+            "--clear-saves only clears the sandbox; to clear real saves under ux0:data/radical/, "
+            "pass --clear-real-saves explicitly"
+        )
+    merged = _env_list_to_dict(env_list)
+    has_test_calls = bool((merged.get("RADICAL_TEST_CALLS") or "").strip())
+    if has_test_calls and (real_saves or clear_real_saves):
+        raise device.Failed(
+            "RADICAL_TEST_CALLS requires sandboxed saves and cannot be combined with --real-saves or --clear-real-saves"
+        )
+    if real_saves or clear_real_saves:
+        return SaveMode(sandbox_root=None, use_real=True, clear_sandbox=False, clear_real=bool(clear_real_saves))
+    sandbox_root = (
+        f"ux0:data/radical-game/{title_id}/sandbox"
+        if has_test_calls else f"{SANDBOX_SAVES_ROOT}/{title_id}"
+    )
+    return SaveMode(sandbox_root=sandbox_root, use_real=False, clear_sandbox=bool(clear_saves), clear_real=False)
+
+
+def backup_real_saves(c, backup_root, title_id="", reason=""):
+    """Pulls every file under ux0:data/radical/ on `c` into a timestamped backup folder under `backup_root` with a
+    SHA-256 manifest. Aborts the run (raises device.Failed) if listing or downloading any file fails."""
+    try:
+        tree = list_tree(c, REAL_SAVES_ROOT)
+    except Exception as e:
+        raise device.Failed(
+            f"{c.host}: could not inspect real saves at {REAL_SAVES_ROOT} before run ({e}); aborting"
+        ) from None
+
+    if tree is None or not tree:
+        print(
+            f"saves backup: {REAL_SAVES_ROOT} is {'absent' if tree is None else 'empty'} on {c.host}; nothing to back up",
+            flush=True,
+        )
+        return {
+            "backup_dir": None,
+            "file_count": 0,
+            "total_bytes": 0,
+            "remote_root": REAL_SAVES_ROOT,
+            "present": tree is not None,
+        }
+
+    backup_root = Path(backup_root)
+    backup_root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tok = secrets.token_hex(3)
+    final_dir = backup_root / f"{stamp}-{_host_slug(c.host)}-{tok}"
+    tmp_dir = backup_root / f".tmp-{final_dir.name}"
+    tmp_dir.mkdir(parents=True, exist_ok=False)
+
+    records = []
+    total_bytes = 0
+    try:
+        for low in sorted(tree):
+            rel, expected_sz = tree[low]
+            parts = rel.split("/")
+            if not parts or not all(device.plain_name(p) for p in parts):
+                raise device.Failed(f"unsafe path in {REAL_SAVES_ROOT}: {rel!r}")
+            remote_path = f"{REAL_SAVES_ROOT}/{rel}"
+            data = c.get(remote_path)
+            if expected_sz > 0 and len(data) != expected_sz:
+                raise device.Failed(
+                    f"truncated download for {remote_path}: got {len(data)} bytes, expected {expected_sz}"
+                )
+            local_path = tmp_dir.joinpath(*parts)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(data)
+            sha = hashlib.sha256(data).hexdigest()
+            records.append({"rel": rel, "size": len(data), "sha256": sha})
+            total_bytes += len(data)
+
+        manifest = {
+            "version": 1,
+            "host": c.host,
+            "title_id": title_id,
+            "reason": reason,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "remote_root": REAL_SAVES_ROOT,
+            "file_count": len(records),
+            "total_bytes": total_bytes,
+            "files": records,
+        }
+        (tmp_dir / BACKUP_MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.rename(tmp_dir, final_dir)
+    except Exception as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if isinstance(e, device.Failed):
+            raise device.Failed(f"{c.host}: real saves backup failed ({e}); aborting") from None
+        raise device.Failed(f"{c.host}: failed to back up real saves from {REAL_SAVES_ROOT} ({e}); aborting") from None
+
+    print(
+        f"saves backup: pulled {len(records)} file(s) ({total_bytes} bytes) from {REAL_SAVES_ROOT} to {final_dir}",
+        flush=True,
+    )
+    return {
+        "backup_dir": str(final_dir),
+        "file_count": len(records),
+        "total_bytes": total_bytes,
+        "remote_root": REAL_SAVES_ROOT,
+        "present": True,
+    }
+
+
+def _collect_restore_files(backup_dir, product=None):
+    """Validates `backup_dir` and returns [(rel_under_radical, local_path, expected_sha256)] to restore into
+    ux0:data/radical/<rel>. Verifies manifest SHA-256s when backup-manifest.json is present."""
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir():
+        raise device.Failed(f"backup folder does not exist: {backup_dir}")
+    if product is not None and not device.plain_name(product):
+        raise device.Failed(f"invalid --product name: {product!r}")
+
+    manifest_path = backup_dir / BACKUP_MANIFEST
+    items = []
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise device.Failed(f"{manifest_path} is unreadable: {e}") from None
+        files_list = manifest.get("files") if isinstance(manifest, dict) else None
+        if not isinstance(files_list, list):
+            raise device.Failed(f"{manifest_path} is malformed (missing 'files' list)")
+        for entry in files_list:
+            if (not isinstance(entry, dict) or not isinstance(entry.get("rel"), str)
+                    or not isinstance(entry.get("sha256"), str)):
+                raise device.Failed(f"{manifest_path} contains a malformed file entry: {entry!r}")
+            rel = entry["rel"].replace("\\", "/").lstrip("/")
+            parts = rel.split("/")
+            if len(parts) < 2 or not all(device.plain_name(p) for p in parts):
+                raise device.Failed(f"{manifest_path} contains an unsafe save path: {rel!r}")
+            if product is not None and parts[0] != product:
+                continue
+            local_path = backup_dir.joinpath(*parts)
+            if local_path.is_symlink() or not local_path.is_file():
+                raise device.Failed(f"backup file missing on disk: {local_path}")
+            got_sha = hashlib.sha256(local_path.read_bytes()).hexdigest()
+            if got_sha != entry["sha256"].lower():
+                raise device.Failed(
+                    f"backup file corrupted ({rel}): SHA-256 {got_sha[:12]} != manifest {entry['sha256'][:12]}"
+                )
+            items.append((rel, local_path, got_sha))
+        if not items:
+            if product is not None:
+                raise device.Failed(f"backup {backup_dir} has no files for product {product!r}")
+            raise device.Failed(f"backup {backup_dir} contains no files to restore")
+        return items
+
+    # Manifestless folder (e.g. a manual backup).
+    if product is not None:
+        sub = backup_dir / product
+        root = sub if sub.is_dir() else backup_dir
+        prefix = product
+        for p in sorted(root.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel_parts = p.relative_to(root).parts
+            if not rel_parts or not all(device.plain_name(part) for part in rel_parts):
+                raise device.Failed(f"unsafe path in backup folder: {p}")
+            rel = "/".join((prefix, *rel_parts))
+            items.append((rel, p, hashlib.sha256(p.read_bytes()).hexdigest()))
+    else:
+        for child in sorted(backup_dir.iterdir()):
+            if child.name == BACKUP_MANIFEST:
+                continue
+            if not child.is_dir():
+                raise device.Failed(
+                    f"{backup_dir} has top-level file {child.name!r} and no {BACKUP_MANIFEST}; "
+                    "pass --product <name> to restore into ux0:data/radical/<name>/"
+                )
+            if not device.plain_name(child.name):
+                raise device.Failed(f"unsafe product folder name in backup: {child.name!r}")
+            for p in sorted(child.rglob("*")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel_parts = p.relative_to(backup_dir).parts
+                if len(rel_parts) < 2 or not all(device.plain_name(part) for part in rel_parts):
+                    raise device.Failed(f"unsafe path in backup folder: {p}")
+                rel = "/".join(rel_parts)
+                items.append((rel, p, hashlib.sha256(p.read_bytes()).hexdigest()))
+    if not items:
+        raise device.Failed(f"backup {backup_dir} contains no files to restore")
+    return items
+
+
+def restore_saves(c, backup_dir, product=None, clear_existing=False, pre_backup_root=None):
+    """Restores real saves from `backup_dir` into ux0:data/radical/<product>/... on `c`.
+    Verifies local backup files before touching the console, stops running apps, takes a safety backup of any
+    current ux0:data/radical/ contents first, uploads files, and verifies read-back SHA-256 for every file."""
+    backup_dir = Path(backup_dir)
+    items = _collect_restore_files(backup_dir, product=product)
+    products = sorted({rel.split("/", 1)[0] for rel, _, _ in items})
+
+    _ensure_apps_stopped(c)
+    pre_root = Path(pre_backup_root) if pre_backup_root else (backup_dir.resolve().parent / "pre-restore-backups")
+    pre_backup = backup_real_saves(c, pre_root, title_id="restore", reason="pre-restore")
+
+    if clear_existing:
+        for prod in products:
+            empty_folder(c, f"{REAL_SAVES_ROOT}/{prod}")
+
+    total_bytes = 0
+    for rel, local_path, want_sha in items:
+        remote_path = f"{REAL_SAVES_ROOT}/{rel}"
+        remote_parent = posixpath.dirname(remote_path)
+        c.mkdirs(remote_parent)
+        data = local_path.read_bytes()
+        if hasattr(c, "put"):
+            c.put(str(local_path), remote_path)
+        else:
+            c.put_bytes(data, remote_path)
+        got = c.get(remote_path)
+        got_sha = hashlib.sha256(got).hexdigest()
+        if got_sha != want_sha:
+            raise device.Failed(
+                f"{c.host}: restored file verification failed for {remote_path} "
+                f"(SHA-256 {got_sha[:12]} != backup {want_sha[:12]})"
+            )
+        total_bytes += len(data)
+
+    print(
+        f"saves restore: restored {len(items)} file(s) ({total_bytes} bytes) for {', '.join(products)} "
+        f"to {REAL_SAVES_ROOT} on {c.host}",
+        flush=True,
+    )
+    return {
+        "products": products,
+        "file_count": len(items),
+        "total_bytes": total_bytes,
+        "pre_backup_dir": pre_backup["backup_dir"],
+    }
 
 
 def _is_aborted(abort_path):
@@ -1365,7 +1648,7 @@ def _merge_env(shared, extra):
 
 
 def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_info=None, lock_wait_s=0.0,
-                       require_window=False, abort_path=None):
+                       require_window=False, abort_path=None, backup_info=None):
     """Runs one game launch on an already-validated and already-deployed console, fetches artifacts, and returns
     (rc, verdict_why, metrics)."""
     if _is_aborted(abort_path):
@@ -1373,15 +1656,45 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
 
     title = meta.title_id
     out = f"ux0:data/radical-game/{title}"
+    save_mode = resolve_save_mode(
+        title,
+        list(meta.cfg_envs) + list(a.env),
+        clear_saves=bool(getattr(a, "clear_saves", False)),
+        real_saves=bool(getattr(a, "real_saves", False)),
+        clear_real_saves=bool(getattr(a, "clear_real_saves", False)),
+    )
+    if backup_info is None:
+        backup_info = backup_real_saves(
+            c,
+            default_save_backup_root(a.out, getattr(a, "save_backup_dir", None)),
+            title_id=title,
+            reason="game",
+        )
+    backup_dir = backup_info.get("backup_dir") if isinstance(backup_info, dict) else None
+
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=False)
 
-    empty_folder(c, out, keep=("shader-cache", "source-cache.bin") if a.keep_cache else ())
+    keep = ["shader-cache", "source-cache.bin"] if a.keep_cache else []
+    if save_mode.sandbox_root == f"{out}/sandbox" and not save_mode.clear_sandbox:
+        keep.append("sandbox")
+    empty_folder(c, out, keep=tuple(keep))
+
     lines = [f"# tools/vita-console/run.py, run {run_id}"]
     if a.frames is not None:
         lines.append(f"frames {a.frames}")
-    if a.clear_saves:
+    if save_mode.sandbox_root:
+        if save_mode.clear_sandbox:
+            empty_folder(c, save_mode.sandbox_root)
+            print(f"saves sandbox cleared: {save_mode.sandbox_root}", flush=True)
+        lines.append(f"save_root {save_mode.sandbox_root}")
+    elif save_mode.clear_real:
+        print(
+            f"WARNING: --clear-real-saves will empty this game's real save folder under {REAL_SAVES_ROOT}/ "
+            f"(backup: {backup_dir or 'none - no real saves found on console'})",
+            flush=True,
+        )
         lines.append("clear_saves 1")  # the host empties ux0:data/radical/<product>, the folder it resolves
     lines += [f"env {e}" for e in a.env]
     own_pack_sha = any(e.startswith("RADICAL_TEXTURE_PACK_SHA256=") for e in a.env)
@@ -1429,7 +1742,7 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         return 1, "aborted", None
 
     t_fetch = time.monotonic()
-    fetch_folder(c, out, dest, skip=("shader-cache", "input.txt"))
+    fetch_folder(c, out, dest, skip=("shader-cache", "input.txt", "sandbox"))
     log = dest / "radical.log"
     saves = saves_folder(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else None
     if saves and c.listing(saves) is not None:
@@ -1453,6 +1766,9 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         "host": c.host,
         "title": title,
         "run_id": run_id,
+        "save_root": save_mode.sandbox_root or REAL_SAVES_ROOT,
+        "save_sandboxed": not save_mode.use_real,
+        "save_backup": backup_info,
         "deploy": deploy_info,
         "integrity": verify_info,
         "metrics": metrics,
@@ -1460,13 +1776,21 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     (dest / "console-run.txt").write_text(
         f"host {c.host}\ntitle {title}\nrun {run_id}\nwall {secs:.1f} s\n{how}\n"
         f"phases {format_phases_line(metrics['phases'])}\n"
+        f"save_root {save_mode.sandbox_root or REAL_SAVES_ROOT}\n"
+        f"save_backup {backup_dir or 'none'}\n"
         f"saves {saves or 'none named in the log'}\n"
         f"quit {'confirmed' if ended else 'NOT confirmed: the run marker stays'}\n",
         encoding="utf-8",
     )
     print(f"results: {dest}", flush=True)
     print(f"phases: {format_phases_line(metrics['phases'])}", flush=True)
-    why = verdict(dest, run_id, a.frames, a.clear_saves)
+    why = verdict(
+        dest, run_id, a.frames,
+        clear_saves=save_mode.clear_real,
+        expected_save_root=save_mode.sandbox_root,
+        clear_real_saves=save_mode.clear_real,
+        backup_dir=backup_dir,
+    )
     if not why and require_window and not metrics["window_complete"]:
         why = metrics["window_error"] or "incomplete measurement window"
     print(f"FAIL: {why}" if why else f"PASS: run {run_id}, RESULT exit 0" +
@@ -1514,7 +1838,20 @@ def _validate_game_prereqs(c, meta, env_list, input_path=None):
 
 def run_game(c, a):
     meta = inspect_vpk(a.vpk)
+    resolve_save_mode(
+        meta.title_id,
+        list(meta.cfg_envs) + list(a.env),
+        clear_saves=bool(getattr(a, "clear_saves", False)),
+        real_saves=bool(getattr(a, "real_saves", False)),
+        clear_real_saves=bool(getattr(a, "clear_real_saves", False)),
+    )
     inputs, pack_digest = _validate_game_prereqs(c, meta, a.env, a.input)
+    backup_info = backup_real_saves(
+        c,
+        default_save_backup_root(a.out, getattr(a, "save_backup_dir", None)),
+        title_id=meta.title_id,
+        reason="game",
+    )
     deploy_mode = "none" if a.no_install else getattr(a, "deploy", "auto")
     if deploy_mode == "none":
         c.cmd("quit all", timeout=5)
@@ -1550,11 +1887,13 @@ def run_game(c, a):
         c, meta, a, dest, pack_digest,
         deploy_info=deploy_info, verify_info=verify_info, lock_wait_s=lock_wait_s,
         require_window=(getattr(a, "window", None) is not None),
+        backup_info=backup_info,
     )
     return rc
 
 
-def verdict(dest, run_id, frames, clear_saves=False):
+def verdict(dest, run_id, frames, clear_saves=False, expected_save_root=None, clear_real_saves=False,
+            backup_dir=None):
     log = dest / "radical.log"
     if not log.is_file():
         return "the game wrote no radical.log"
@@ -1566,8 +1905,27 @@ def verdict(dest, run_id, frames, clear_saves=False):
         return "the game logged no RESULT line (it crashed or hung, or needs more --seconds)"
     if results[-1] != "0":
         return f"the game ended with RESULT exit {results[-1]}"
-    if clear_saves and not re.search(r"saves cleared: ux0:data/radical/", text):
-        return "--clear-saves: the host didn't log that it cleared the saves (a VPK from before clear_saves?)"
+    want_real_clear = bool(clear_real_saves or (clear_saves and not expected_save_root))
+    if want_real_clear and not re.search(r"saves cleared: ux0:data/radical/", text):
+        return "--clear-real-saves: the host didn't log that it cleared the saves (a VPK from before clear_saves?)"
+    if expected_save_root:
+        restore_hint = (
+            f"; real saves backup: {backup_dir} (restore with: "
+            f"python -I tools/vita-console/run.py --host <ip> restore-saves {backup_dir})"
+            if backup_dir else ""
+        )
+        if re.search(r"saves cleared: ux0:data/radical/", text):
+            return (
+                "sandbox violation: the host logged that it cleared real saves under ux0:data/radical/ "
+                f"during a sandboxed run{restore_hint}"
+            )
+        if re.search(r"\bpersistentDataPath\b", text):
+            logged = saves_folder(text)
+            if not logged or not logged.startswith(expected_save_root + "/"):
+                return (
+                    f"sandbox mismatch: expected saves under {expected_save_root}/, but the host logged "
+                    f"{logged or 'an unrecognized persistentDataPath'} (a VPK from before save_root?){restore_hint}"
+                )
     if frames is not None:
         report = dest / "icall-report.txt"
         m = re.search(r"^Frames completed: ([0-9]+)", report.read_text(encoding="utf-8", errors="replace"), re.M) \
@@ -1870,6 +2228,12 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
     t_dev0 = time.monotonic()
     env_a_full = _merge_env(a.env, a.env_a)
     env_b_full = _merge_env(a.env, a.env_b)
+    real_saves = bool(getattr(a, "real_saves", False))
+    for st_env in (env_a_full, env_b_full):
+        resolve_save_mode(
+            meta.title_id, list(meta.cfg_envs) + list(st_env),
+            clear_saves=bool(a.clear_saves), real_saves=real_saves, clear_real_saves=False,
+        )
     inputs_a = _resolve_state_inputs(meta, env_a_full)
     inputs_b = _resolve_state_inputs(meta, env_b_full)
     data_diffs = _diff_state_inputs(inputs_a, inputs_b)
@@ -1891,6 +2255,13 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
         inputs_b, pack_digest_b = _validate_game_prereqs(c, meta, env_b_full, a.input)
     else:
         pack_digest_b = pack_digest_a
+
+    backup_info = backup_real_saves(
+        c,
+        default_save_backup_root(host_out, getattr(a, "save_backup_dir", None)),
+        title_id=meta.title_id,
+        reason="ab",
+    )
 
     deploy_mode = "none" if a.no_install else a.deploy
     if deploy_mode == "none":
@@ -1969,7 +2340,9 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
         pack_digest = pack_digest_a if state == "A" else pack_digest_b
         run_args = argparse.Namespace(
             vpk=a.vpk, out=str(host_out), frames=a.frames, seconds=a.seconds,
-            env=state_env, input=a.input, clear_saves=a.clear_saves, keep_cache=a.keep_cache,
+            env=state_env, input=a.input, clear_saves=a.clear_saves, real_saves=real_saves,
+            clear_real_saves=False, save_backup_dir=getattr(a, "save_backup_dir", None),
+            keep_cache=a.keep_cache,
             no_install=True, deploy="none", window=a.window, window_marker=a.window_marker,
             stall_ms=a.stall_ms,
         )
@@ -1983,6 +2356,7 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
             lock_wait_s=(lock_wait_s if idx == 1 else 0.0),
             require_window=True,
             abort_path=abort_path,
+            backup_info=backup_info,
         )
         runs.append({
             "index": idx,
@@ -2000,6 +2374,7 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
         "host": c.host,
         "deploy": deploy_info,
         "integrity": verify_info,
+        "save_backup": backup_info,
         "lock_wait_s": round(lock_wait_s, 3),
         "device_time_s": round(time.monotonic() - t_dev0, 3),
         "aborted": aborted,
@@ -2310,8 +2685,16 @@ def run_ab(hosts, a):
         parse_window_spec(a.window)
     build_ab_schedules(hosts, order=a.order, pairs=a.pairs)
 
-    inputs_a = _resolve_state_inputs(meta, _merge_env(a.env, a.env_a))
-    inputs_b = _resolve_state_inputs(meta, _merge_env(a.env, a.env_b))
+    env_a_full = _merge_env(a.env, a.env_a)
+    env_b_full = _merge_env(a.env, a.env_b)
+    real_saves = bool(getattr(a, "real_saves", False))
+    for st_env in (env_a_full, env_b_full):
+        resolve_save_mode(
+            meta.title_id, list(meta.cfg_envs) + list(st_env),
+            clear_saves=bool(a.clear_saves), real_saves=real_saves, clear_real_saves=False,
+        )
+    inputs_a = _resolve_state_inputs(meta, env_a_full)
+    inputs_b = _resolve_state_inputs(meta, env_b_full)
     data_diffs = _diff_state_inputs(inputs_a, inputs_b)
     if data_diffs and not getattr(a, "allow_data_diff", False):
         raise device.Failed(
@@ -2319,6 +2702,7 @@ def run_ab(hosts, a):
             "different data packs intentionally):\n  " + "\n  ".join(data_diffs)
         )
 
+    backup_root = str(default_save_backup_root(a.out, getattr(a, "save_backup_dir", None)))
     out_root = Path(a.out) / time.strftime("%Y%m%d-%H%M%S-ab")
     out_root.mkdir(parents=True, exist_ok=False)
     t_wall0 = time.monotonic()
@@ -2333,12 +2717,14 @@ def run_ab(hosts, a):
             already_locked = False
         if already_locked:
             sched = build_ab_schedules(hosts, order=a.order, pairs=a.pairs)[hosts[0]]
+            a_local = argparse.Namespace(**vars(a))
+            a_local.save_backup_dir = backup_root
             c = device.Console(hosts[0])
             try:
                 device.settle_runs(c)
                 device.reconcile(c)
                 dev_res = _run_ab_on_console(
-                    c, meta, a, sched, out_root / _host_slug(hosts[0]),
+                    c, meta, a_local, sched, out_root / _host_slug(hosts[0]),
                     lock_wait_s=float(getattr(a, "lock_wait_s", 0.0) or 0.0),
                 )
             finally:
@@ -2388,6 +2774,8 @@ def run_ab(hosts, a):
             "label_b": a.label_b,
             "input": str(Path(a.input).resolve()) if a.input else None,
             "clear_saves": a.clear_saves,
+            "real_saves": real_saves,
+            "save_backup_dir": backup_root,
             "keep_cache": a.keep_cache,
             "no_install": a.no_install,
             "deploy": a.deploy,
@@ -2548,9 +2936,14 @@ def _parse_hosts(raw_hosts):
 
 def _validate_env_list(envs, flag="--env"):
     for e in envs:
-        if not re.fullmatch(r"RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+@-]*", e) or e.startswith(("RADICAL_RUN_ID=",
-                                                                                            "RADICAL_INPUT_SCRIPT=")):
-            sys.exit(f"{flag} takes RADICAL_NAME=value, and not RADICAL_RUN_ID or RADICAL_INPUT_SCRIPT: {e}")
+        if not re.fullmatch(r"RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+@-]*", e) or e.startswith((
+            "RADICAL_RUN_ID=",
+            "RADICAL_INPUT_SCRIPT=",
+            "RADICAL_SAVE_ROOT=",
+        )):
+            sys.exit(
+                f"{flag} takes RADICAL_NAME=value, and not RADICAL_RUN_ID, RADICAL_INPUT_SCRIPT or RADICAL_SAVE_ROOT: {e}"
+            )
 
 
 def main(argv=None):
@@ -2563,7 +2956,14 @@ def main(argv=None):
     g.add_argument("--frames", type=int)
     g.add_argument("--env", action="append", default=[])
     g.add_argument("--input")
-    g.add_argument("--clear-saves", action="store_true")
+    g.add_argument("--clear-saves", action="store_true",
+                   help="clear the sandboxed save folder before launch (never touches ux0:data/radical)")
+    g.add_argument("--real-saves", action="store_true",
+                   help="use real player saves under ux0:data/radical/ instead of the sandbox (backed up first)")
+    g.add_argument("--clear-real-saves", action="store_true",
+                   help="DANGER: back up ux0:data/radical/ then clear this game's real save folder before launch")
+    g.add_argument("--save-backup-dir",
+                   help="directory for pre-run backups of ux0:data/radical/ (default: <work>/save-backups)")
     g.add_argument("--deploy", choices=("auto", "full", "none"), default="auto")
     g.add_argument("--window", help="measurement window FIRST-LAST for frames.tsv summary")
     g.add_argument("--window-marker", default=DEFAULT_WINDOW_MARKER)
@@ -2582,7 +2982,12 @@ def main(argv=None):
     ab.add_argument("--label-a", default="A")
     ab.add_argument("--label-b", default="B")
     ab.add_argument("--input")
-    ab.add_argument("--clear-saves", action="store_true")
+    ab.add_argument("--clear-saves", action="store_true",
+                    help="clear the sandboxed save folder before each run (never touches ux0:data/radical)")
+    ab.add_argument("--real-saves", action="store_true",
+                    help="use real player saves under ux0:data/radical/ instead of the sandbox (backed up first)")
+    ab.add_argument("--save-backup-dir",
+                    help="directory for pre-run backups of ux0:data/radical/ (default: <work>/save-backups)")
     ab.add_argument("--deploy", choices=("auto", "full", "none"), default="auto")
     ab.add_argument("--order", default="auto", help="auto (ABBA on 1 console; AB + BA on 2) or explicit e.g. abba, ab")
     ab.add_argument("--pairs", type=int, default=2, help="number of balanced A/B pairs total (default 2 -> 4 runs)")
@@ -2608,6 +3013,12 @@ def main(argv=None):
     p.add_argument("--texture-pack")
     p.add_argument("--texture-pack-sha256")
 
+    rs = sub.add_parser("restore-saves")
+    rs.add_argument("backup_dir", help="backup folder created by run.py (or a manual save backup folder)")
+    rs.add_argument("--product", help="restore only this <product> folder (or target name for a manifestless folder)")
+    rs.add_argument("--clear-existing", action="store_true",
+                    help="empty the target ux0:data/radical/<product> folder before uploading backup files")
+
     for s in (g, ab, p):
         s.add_argument("--vpk", required=True)
         s.add_argument("--out", required=True)
@@ -2619,7 +3030,7 @@ def main(argv=None):
     hosts = _parse_hosts(a.host)
     if not hosts:
         sys.exit("no console host given")
-    if a.what in ("game", "probes", "_ab-worker") and len(hosts) != 1:
+    if a.what in ("game", "probes", "restore-saves", "_ab-worker") and len(hosts) != 1:
         sys.exit(f"{a.what} takes exactly one --host, got {len(hosts)}: {', '.join(hosts)}")
 
     _validate_env_list(getattr(a, "env", []), "--env")
@@ -2637,7 +3048,13 @@ def main(argv=None):
         c = device.Console(a.host)
         device.settle_runs(c)  # what earlier runs and stagings left, before anything else
         device.reconcile(c)
-        rc = run_game(c, a) if a.what == "game" else run_probes(c, a)
+        if a.what == "game":
+            rc = run_game(c, a)
+        elif a.what == "probes":
+            rc = run_probes(c, a)
+        else:
+            restore_saves(c, a.backup_dir, product=a.product, clear_existing=a.clear_existing)
+            rc = 0
         c.close()
     except (device.Failed, ValueError) as e:
         sys.exit(str(e))

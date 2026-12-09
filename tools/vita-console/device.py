@@ -84,8 +84,8 @@ DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LO
 
 OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "digest"}
 RETIRED_FILE = ".radical-retired"  # in a version put aside: when, so pruning removes the oldest first
-# Radical's own roots under ux0:data/ (saves, game runs, engine probes, console agent).
-DATA_ROOTS = ("radical", "radical-game", "radical-engine", "radical-console")
+# Radical's own roots under ux0:data/ (saves, sandboxed test saves, game runs, engine probes, console agent).
+DATA_ROOTS = ("radical", "radical-test", "radical-game", "radical-engine", "radical-console")
 AGENT_POLL_RETRIES = 10            # consecutive transient FTP drops allowed while waiting for the agent
 # A connection that broke, or a reply that never came: the command may or may not have run.
 LOST = (OSError, EOFError, ftplib.error_temp, ftplib.error_reply, ftplib.error_proto)
