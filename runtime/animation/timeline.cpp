@@ -62,28 +62,6 @@ bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, b
     return true;
 }
 
-bool timeline_clip_interval(const PlayableDirector::AnimationClipState& c, double prev_t, double t, double& prev_local,
-                            double& cur_local, bool& fresh) {
-    fresh = false;
-    if (!(prev_t >= 0.0) || prev_t > t || !(c.time_scale > 0.0)) return false;
-    auto in_body = [&](double x) { return x >= c.start && (c.infinite || x <= c.end); };
-    if (!in_body(t)) return false;
-    cur_local = (t - c.start) * c.time_scale + c.clip_in;
-    if (in_body(prev_t)) {
-        prev_local = (prev_t - c.start) * c.time_scale + c.clip_in;
-        return true;
-    }
-    // prev_t before the body: an entry only when the clip gave nothing at prev_t. A clip held or looped in
-    // pre-extrapolation was already sampled at remapped times, so the step is no single forward interval.
-    if (prev_t > c.start) return false;
-    double unused = 0.0;
-    float w = 0.0f;
-    if (c.infinite || timeline_clip_at(c, prev_t, false, unused, w)) return false;  // infinite: held at 0 before
-    prev_local = c.clip_in;
-    fresh = true;
-    return true;
-}
-
 Quaternion euler_degrees(const Vector3& e) {
     const float k = 3.14159265358979f / 360.0f;  // half angle, radians
     const Quaternion qx{std::sin(e.x * k), 0, 0, std::cos(e.x * k)};

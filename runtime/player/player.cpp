@@ -1621,7 +1621,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
 // The pose of each Animator the director's AnimationTracks drive at time t: every track bound to it, in track
 // order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
 // (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
-void evaluate_animation_tracks(PlayableDirector* pd, double prev_time, double t, bool sync) {
+void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
     const int32_t pd_id = pd->instance_id;
     const bool at_end = pd->duration > 0.0 && t >= pd->duration;
     std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
@@ -1647,17 +1647,6 @@ void evaluate_animation_tracks(PlayableDirector* pd, double prev_time, double t,
                     local = std::clamp(local, 0.0, len);
                 }
                 anim::TimelineSample smp{c.clip_id, float(local), w};
-                // The step's interval for replaying skipped activation pulses: only one played linearly inside the
-                // clip's body; extrapolated ends (Hold, Loop, PingPong) remap local time and get none.
-                double prev_local = 0.0, cur_local = 0.0;
-                bool fresh = false;
-                if (anim::timeline_clip_interval(c, prev_time, t, prev_local, cur_local, fresh)) {
-                    smp.prev_nt = float(prev_local / len);
-                    smp.cur_nt = float(cur_local / len);
-                    smp.loops = loops;
-                    smp.has_interval = true;
-                    smp.fresh = fresh;
-                }
                 smp.root_offset = c.root_offset;
                 smp.remove_start = c.remove_start;
                 smp.offset_pos = c.offset_pos;
@@ -1802,7 +1791,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         pd = live_director(pd_id);
         if (!pd || pd->destroying) return;
     }
-    evaluate_animation_tracks(pd, prev_time, cur_time, sync);
+    evaluate_animation_tracks(pd, cur_time, sync);
 }
 
 // Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.
