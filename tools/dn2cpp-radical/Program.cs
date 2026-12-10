@@ -13,6 +13,8 @@ bool measure = false;
 bool rootAll = true;
 bool trimReflection = false;
 bool keepUiToolkit = false;
+// --float-semantics mono: Unity Mono's double float32 intermediates (PC parity runs against the real game only).
+var floatSemantics = FloatSemantics.Ieee32;
 var references = new List<string>();
 var directPInvokes = new List<string>();
 var rootAssemblies = new List<string>();
@@ -34,6 +36,13 @@ for (int i = 0; i < args.Length; i++)
     else if (args[i] == "--no-root-all") rootAll = false;
     else if (args[i] == "--trim-reflection") trimReflection = true;
     else if (args[i] == "--keep-ui-toolkit") keepUiToolkit = true;
+    else if (args[i] == "--float-semantics" && i + 1 < args.Length)
+    {
+        string mode = args[++i];
+        if (mode == "mono") floatSemantics = FloatSemantics.Mono;
+        else if (mode == "ieee32") floatSemantics = FloatSemantics.Ieee32;
+        else { Console.Error.WriteLine($"error: --float-semantics takes mono or ieee32, not {mode}"); return 2; }
+    }
     else if (args[i] == "--reflection-root" && i + 1 < args.Length) reflectionRoots.Add(args[++i]);
     else if (args[i] == "--direct-pinvoke" && i + 1 < args.Length) directPInvokes.Add(args[++i]);
     else if (args[i] == "--root-assembly" && i + 1 < args.Length) rootAssemblies.Add(args[++i]);
@@ -50,7 +59,7 @@ for (int i = 0; i < args.Length; i++)
 
 if (string.IsNullOrEmpty(input))
 {
-    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--persistent-calls <file>] [--engine-classes <file>] [--direct-pinvoke '*'] [--keep-ui-toolkit] [--verbose]");
+    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--persistent-calls <file>] [--engine-classes <file>] [--direct-pinvoke '*'] [--keep-ui-toolkit] [--float-semantics mono|ieee32] [--verbose]");
     return 2;
 }
 
@@ -137,6 +146,7 @@ var options = new TranspileOptions
     UseILDiet = useILDiet,
     StrippingLevel = StrippingLevel.High,
     TrimReflection = trimReflection,
+    FloatSemantics = floatSemantics,
     ReflectionRoots = reflectionRoots,
     LinkXmlFiles = linkXml,
     DirectPInvokes = directPInvokes,

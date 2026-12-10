@@ -42,6 +42,7 @@ A standalone `.csproj` (`RadicalDn2Cpp.csproj`) targeting `Dn2Cpp.Transpiler` vi
   - Fast dirty-page bitmap scan for incremental Boehm GC (`MANUAL_VDB`, #286) and partitioned static array tail + flat hash table in `dn2cpp_find_array_ti_rank` (#326).
   - `CppEmitter.HasEmittedStruct` / `HasEmittedLayout` internal queries for `RadicalBackend`.
   - `Assembly.GetAssembly(Type)`: the type's assembly, as `Type.Assembly`, after the `ArgumentNullException` for a null type (Rewired).
+  - `--float-semantics mono` (`TranspileOptions.FloatSemantics`, default `ieee32`): Unity Mono's float32 evaluation, for PC parity runs against a game that shipped on Mono. See "Float semantics" below.
   - Unity 6 Mono game coverage: `TextInfo.ToTitleCase` (.NET's word walk over invariant casing, with a supplementary-plane `UnicodeCategory` table generated from .NET), `CultureInfo.DefaultThreadCurrent{,UI}Culture`, sub-word `Equals(T)` (`Char`/`Byte`/`SByte`/`Int16`/`UInt16`), `Exception.TargetSite`/`HelpLink`; devirtualized `constrained.` calls on value types honouring bounded (cut) methods; and the `sizeof` opcode forcing layout of structs named nowhere else (`UnsafeUtility.SizeOf<AlignOfHelper<T>>`).
 
 ### 3. Radical ↔ `dn2cpp` C ABI Bridge & PS Vita Layer (`runtime/dn2cpp/`)
@@ -52,6 +53,16 @@ A standalone `.csproj` (`RadicalDn2Cpp.csproj`) targeting `Dn2Cpp.Transpiler` vi
 - **`dn2cpp_vita_gc.c` & `dn2cpp_vita.cmake`:** Builds upstream MIT `bdwgc 8.2.8` paired with `runtime/dn2cpp/gc/vita_platform.inc` (`SCE_KERNEL_THREAD_ATTR_VM` stop-the-world + phycont-first `sceKernelAllocMemBlock` arena; [vita-gc.md](vita-gc.md)), `dn2cpp_vita_runtime`, and `radical_dn2cpp_generated(<target> <dir>)` (compiling generated C++ with `-g0` so large games don't overflow `vita-elf-create`'s 32-bit ELF `e_shoff`, while keeping `-g` on the engine/runtime and `.symtab` for all generated methods) — completely free of Unity's `libil2cpp`.
 - **`runtime/player/bench.{h,cpp}` (`RADICAL_BENCH_ENTRY`):** Generic microbenchmark entrypoint hook (`RADICAL_BENCH_ENTRY=Namespace.Class::Method`) supported on PC/Linux (`hosts/common/host_common.cpp`) and PS Vita (`hosts/vita/game_main.cpp`, `tools/vita-console/run.py`, `tools/recovered/vita_emu.sh`) that initializes the managed runtime and icalls, skips scene/asset loading, invokes the named static 0-arg managed method, writes `icall-report.txt`, logs memory/GC telemetry, and exits.
 - **`hosts/vita/game.cmake` (`RADICAL_AOT_BACKEND=dn2cpp`) & `tools/dn2cpp-radical/build_vita_game.sh`:** Builds full extended-memory (`ATTRIBUTE2=12`) safe PS Vita game `.vpk` packages directly from `dn2cpp`-generated C++ with zero `libil2cpp` and zero `global-metadata.dat`, using `tools/vita/relpack` to pack ARMv7 relocation tables ([vita-game.md](vita-game.md), "Packed relocations"). Optional IL2CPP bridge exports (`required == false`) are declared `__attribute__((weak))` in `hosts/vita/il2cpp_static.cpp`.
+
+## Float semantics (`--float-semantics mono`)
+
+Unity's Windows player starts Mono's JIT with `-O=-float32` (the string is in `UnityPlayer.dll`), so a float32 value on the evaluation stack is a double. It is rounded to float32 only when it is stored (a local, an argument, a field, an array element, through a pointer), passed as an argument, returned, boxed or converted by `conv.r4`. A comparison, a branch, a `conv.r8` or a conversion to an integer sees the double: `Time.time > start + 0.4f` can be true in Mono and false where `start + 0.4f` is rounded first. IL2CPP and dn2cpp's default (`ieee32`) round every operation to float32.
+
+`--float-semantics mono` (the backend's `RadicalDn2Cpp --float-semantics mono`, `build.py --dn2cpp-float-semantics mono`) emits float32 arithmetic of non-framework assemblies (the game, Unity's modules, plugins) in double, and rounds a float32 argument before any call or intrinsic consumes it; the stores already round. The BCL is CoreCLR's, not Mono's, so it stays float32. One Mono shortcut is not reproduced: Mono's JIT drops a `box` that is immediately unboxed, so that value keeps its double.
+
+The mode is for parity runs on PC against the real game: a lined-up comparison parts on such checks otherwise. It is off by default, the default's generated code is unchanged, and `build.py` refuses it for `--arch armv7` unless `RADICAL_VITA_MONO_FLOATS_MEASURE=1` is set for a cost measurement. The build record names it (`dn2cpp_float_semantics`), and a later stage refuses an il2cpp stage made with another setting. `tests/dn2cpp/float_semantics_test.py` (ctest `float_semantics`) checks it against values measured in a real Unity 6000.0 Mono player.
+
+What the mode leaves alone: an out-of-range or NaN float-to-integer conversion saturates (CoreCLR's rule; Mono on x64 gives `cvttsd2si`'s `INT_MIN`), and the math functions are the C library's (on PC they gave the same bits as Mono's for `Sin`, `Pow`, `Exp`, `Atan2` and `Log`).
 
 ## Setup (`dn2cpp` external checkout)
 
@@ -79,6 +90,8 @@ Radical ships two game-agnostic synthetic tests for the `dn2cpp` bridge, plus pi
    python -I tests/dn2cpp/test_dn2cpp_bridge.py
    ```
    Expected output ends with `DN2CPP_RADICAL_HOST_TEST_OK ...` and `ALL DN2CPP BRIDGE CHECKS PASSED!`.
+
+   `tests/dn2cpp/float_semantics_test.py` builds `GameAssembly.dll` the same way from `tests/dn2cpp/FloatSemanticsFixture.cs`, with and without `--float-semantics mono`, and runs it through `tests/dn2cpp/float_probe_host.cpp`.
 
 2. **PS Vita ARMv7 Bridge VPK (`tools/dn2cpp-radical/build_vita_test.sh`):**
    Cross-compiles `dn2cpp_vita_runtime` + `dn2cpp_vita_gc` + `UnityBridgeTest` with `vitasdk/vitasdk` (`arm-vita-eabi-g++`) into a safe PS Vita `.vpk`, runnable headless in Vita3K with Radical's one Vita3K runner, `bash tools/recovered/vita_emu.sh --probes --results radical-il2cpp-test --vpk <work>/out/radical_il2cpp_test.vpk --out <work>/emu` (`tools/vita-engine/emu.sh` is a thin wrapper over the same runner for the engine probe VPK). Expected output ends with `VITA_DN2CPP_OK ...` and `PASS`.

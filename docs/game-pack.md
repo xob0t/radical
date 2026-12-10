@@ -65,6 +65,8 @@ Paths:
 | `keep_ui_toolkit` | no | boolean (default `false`): keep `UnityEngine.UIElements` / UI Toolkit interop in `dn2cpp` builds even when no game assembly or serialized `MonoScript` references it (equivalent to `build.py --dn2cpp-keep-ui-toolkit`) |
 | `vita` | no | what the PS Vita target needs (`build.py --arch armv7`); see below |
 
+Float semantics is not a pack field: a pack builds the same game for every target, and Mono's double float32 intermediates (`build.py --dn2cpp-float-semantics mono`, [aot-runtime.md](aot-runtime.md#float-semantics---float-semantics-mono)) are for PC parity builds only. A port's parity build passes the flag.
+
 ### `game`
 
 Common keys:
