@@ -179,6 +179,7 @@ MANIFEST = {
         "com.unity.modules.director": "1.0.0",
         "com.unity.modules.jsonserialize": "1.0.0",
         "com.unity.modules.physics2d": "1.0.0",
+        "com.unity.modules.ui": "1.0.0",
     }
 }
 

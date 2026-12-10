@@ -62,6 +62,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | `float` | Mono's double float32 intermediates (radical#444): comparisons, stores, conversions such as `(int)(0.01f * 100f)` | `float` (`mono` build); `float-ieee32` (default build, xfail) |
 | `coroutine` | `StartCoroutine` returns null for a coroutine that is over after its first step (it never yielded), and the `if (c == null) c = StartCoroutine(...)` restart that relies on it | `coroutine` |
 | `message-coroutine` | Messages returning IEnumerator run as coroutines, the first step inside the call: `start` an `IEnumerator Start()`, `send` a `SendMessage` and a `BroadcastMessage` receiver, `order` both at once (the order the two resume in) | `message-coroutine-start`, `message-coroutine-send`; `message-coroutine-order` (xfail) |
+| `uivertex` | `CanvasRenderer.SplitUIVertexStreams` and `CreateUIVertexStream`, which uGUI's mesh effects (Shadow, Outline) go through: output lists replaced (not appended to), one index per vertex, one vertex per index | `uivertex` |
 | `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
 
 ### Known differences (xfail)

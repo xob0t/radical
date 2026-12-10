@@ -196,6 +196,7 @@ namespace RadicalConformance
             GameObject receiver = Child(messages.transform, "Receiver");
             receiver.AddComponent<CoroutineReceiver>();
             messages.AddComponent<MessageCoroutineProbe>().receiver = receiver;
+            ProbeRoot(probes, "uivertex").AddComponent<UIVertexStreamProbe>();
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;
