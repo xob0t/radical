@@ -2663,44 +2663,10 @@ bool find_matches(GameObject* go, std::string_view parents, bool has_parents, bo
     return !rooted || !t->parent;
 }
 
-// Whether `a` comes before `b` in a depth-first walk of the hierarchy (parents first, siblings in order); roots by
-// creation.
-bool hierarchy_before(GameObject* a, GameObject* b) {
-    Transform* ta = a->transform();
-    Transform* tb = b->transform();
-    if (!ta || !tb) return a->creation < b->creation;
-    auto depth = [](Transform* t) {
-        int d = 0;
-        for (; t->parent; t = t->parent) d++;
-        return d;
-    };
-    int da = depth(ta), db = depth(tb);
-    // Walk the deeper one up to the other's depth: if it lands on the other, the other is its ancestor (first).
-    Transform* ua = ta;
-    Transform* ub = tb;
-    for (; da > db; da--) ua = ua->parent;
-    for (; db > da; db--) ub = ub->parent;
-    if (ua == ub) return ta != tb && ua == ta;
-    while (ua->parent != ub->parent) {
-        ua = ua->parent;
-        ub = ub->parent;
-    }
-    if (!ua->parent) {
-        GameObject* ra = ua->game_object;
-        GameObject* rb = ub->game_object;
-        return ra && rb ? ra->creation < rb->creation : ra != nullptr;
-    }
-    for (Transform* ch : ua->parent->children) {
-        if (ch == ua) return true;
-        if (ch == ub) return false;
-    }
-    return false;
-}
-
 // Unity's order among matches: its active-object list, in the order objects became active.
 bool find_before(GameObject* a, GameObject* b) {
     if (a->activation_seq != b->activation_seq) return a->activation_seq < b->activation_seq;
-    return hierarchy_before(a, b);
+    return a->creation < b->creation;
 }
 }  // namespace
 
@@ -5912,6 +5878,7 @@ int run(const Options& options) {
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
         // Renderers no camera drew last frame turn invisible (OnBecameInvisible) before this frame's scripts run.
         render::visibility_frame_start();
+        managed::deliver_worker_logs();  // what other threads logged, to logMessageReceivedThreaded
         {
             static profile::Counter* const scene_ops = profile::counter("player: async scene ops");
             profile::Scope timed(scene_ops);

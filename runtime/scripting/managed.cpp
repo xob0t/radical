@@ -12,6 +12,7 @@
 #include "core/object.h"
 #include "core/profile.h"
 #include "scripting/icalls.h"
+#include "scripting/worker_log_queue.h"
 
 namespace radical::managed {
 
@@ -866,24 +867,43 @@ thread_local int t_dispatch_depth = 0;
 namespace {
 std::atomic<bool> g_log_callback_defined{false};
 // Application.CallLogCallback, resolved on the main thread (class lookups aren't for other threads).
-std::atomic<const MethodInfo*> g_call_log_callback{nullptr};
+const MethodInfo* g_call_log_callback = nullptr;
+bool g_call_log_callback_resolved = false;
 thread_local bool t_in_log_callback = false;
+WorkerLogQueue g_worker_logs;
 
+// Main thread only.
 const MethodInfo* call_log_callback_method() {
-    const MethodInfo* m = g_call_log_callback.load(std::memory_order_acquire);
-    if (m || !profile::on_main()) return m;
+    if (g_call_log_callback_resolved) return g_call_log_callback;
+    g_call_log_callback_resolved = true;
     Il2CppClass* k = find_class("UnityEngine", "Application");
-    m = k ? il2cpp::il2cpp_class_get_method_from_name(k, "CallLogCallback", 4) : nullptr;
+    const MethodInfo* m = k ? il2cpp::il2cpp_class_get_method_from_name(k, "CallLogCallback", 4) : nullptr;
     if (m && il2cpp::radical_method_invokable && !il2cpp::radical_method_invokable(m)) m = nullptr;
-    g_call_log_callback.store(m, std::memory_order_release);
+    g_call_log_callback = m;
     return m;
+}
+
+// Main thread: Application.CallLogCallback(condition, stackTrace, type, invokedOnMainThread).
+void call_log_callback(const std::string& condition, const std::string& stack_trace, int32_t log_type,
+                       bool on_main_thread) {
+    const MethodInfo* method = call_log_callback_method();
+    if (!method) return;
+    t_in_log_callback = true;
+    Il2CppString* text = il2cpp::il2cpp_string_new(condition.c_str());
+    Il2CppString* stack = il2cpp::il2cpp_string_new(stack_trace.c_str());
+    void* args[4] = {text, stack, &log_type, &on_main_thread};
+    Il2CppException* exc = nullptr;
+    il2cpp::il2cpp_runtime_invoke(method, nullptr, args, &exc);
+    t_in_log_callback = false;
+    if (exc) {
+        char message[1024] = {0};
+        il2cpp::il2cpp_format_exception(exc, message, sizeof message);
+        RWARN_ONCE("managed", "an Application.logMessageReceived handler threw: %s", message);
+    }
 }
 }  // namespace
 
-void set_log_callback_defined(bool defined) {
-    g_log_callback_defined.store(defined, std::memory_order_relaxed);
-    if (defined) call_log_callback_method();
-}
+void set_log_callback_defined(bool defined) { g_log_callback_defined.store(defined, std::memory_order_release); }
 
 std::string exception_log_condition(const char* formatted) {
     // il2cpp_format_exception writes "System.NullReferenceException: <message>"; Unity's log line, and the condition
@@ -897,27 +917,29 @@ std::string exception_log_condition(const char* formatted) {
 }
 
 void send_log_callback(const std::string& condition, const std::string& stack_trace, int32_t log_type) {
-    // Application.logMessageReceived(Threaded): Unity calls Application.CallLogCallback for every message, once a
-    // handler is set (SetLogCallbackDefined), on the thread that logged it, saying whether that is the main thread:
-    // logMessageReceived's handlers run only for the main thread's messages, logMessageReceivedThreaded's for every
-    // thread's (Unity doesn't queue other threads' messages for the main-thread event). Every caller here runs on a
-    // thread executing managed code (a Debug.Log* icall, or an exception from a managed call), so it may call back.
-    if (!g_log_callback_defined.load(std::memory_order_relaxed) || t_in_log_callback) return;
-    const MethodInfo* method = call_log_callback_method();
-    if (!method) return;
-    t_in_log_callback = true;
-    Il2CppString* text = il2cpp::il2cpp_string_new(condition.c_str());
-    Il2CppString* stack = il2cpp::il2cpp_string_new(stack_trace.c_str());
-    bool on_main_thread = profile::on_main();
-    void* args[4] = {text, stack, &log_type, &on_main_thread};
-    Il2CppException* exc = nullptr;
-    il2cpp::il2cpp_runtime_invoke(method, nullptr, args, &exc);
-    t_in_log_callback = false;
-    if (exc) {
-        char message[1024] = {0};
-        il2cpp::il2cpp_format_exception(exc, message, sizeof message);
-        RWARN_ONCE("managed", "an Application.logMessageReceived handler threw: %s", message);
+    // Application.logMessageReceived(Threaded): Unity calls Application.CallLogCallback for every message once a
+    // handler is set (SetLogCallbackDefined), saying whether it came from the main thread: logMessageReceived's
+    // handlers get the main thread's messages, logMessageReceivedThreaded's every thread's. A main-thread message is
+    // delivered now. Another thread's waits in g_worker_logs for the main thread (deliver_worker_logs, each frame),
+    // which calls CallLogCallback with invokedOnMainThread false, so only the threaded handlers get it: the handler
+    // fields are plain managed statics the main thread subscribes and unsubscribes, and a worker reading them would
+    // race those writes. Unity calls the threaded handlers on the logging thread itself; here they run on the main
+    // thread, at the start of the next frame.
+    if (!g_log_callback_defined.load(std::memory_order_acquire) || t_in_log_callback) return;
+    if (!profile::on_main()) {
+        g_worker_logs.push({condition, stack_trace, log_type});
+        return;
     }
+    call_log_callback(condition, stack_trace, log_type, true);
+}
+
+void deliver_worker_logs() {
+    static std::vector<WorkerLogQueue::Message> batch;
+    const uint64_t dropped = g_worker_logs.take(batch);
+    if (dropped) RWARN("managed", "%llu messages logged on other threads were dropped (more than 1024 waiting)",
+                       static_cast<unsigned long long>(dropped));
+    if (batch.empty() || !g_log_callback_defined.load(std::memory_order_acquire)) return;
+    for (const WorkerLogQueue::Message& m : batch) call_log_callback(m.condition, m.stack_trace, m.log_type, false);
 }
 
 [[gnu::noinline, gnu::cold]] void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what) {

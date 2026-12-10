@@ -1,6 +1,7 @@
 // GameObject.Find (player::find_game_object): active scene objects only, by name or by a '/' path (a leading '/' from a
 // root), of several the one active first (Unity's active list; tests/conformance's find probe records Unity's); the index follows objects made, destroyed, renamed, activated and deactivated.
 // Also times a call against the registry scan it replaced, with many objects (printed, not checked). Headless.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -97,6 +98,14 @@ int main() {
     enemies->set_active_self(false);
     enemies->set_active_self(true);
     expect(player::find_game_object("Enemy") == a, "a subtree activated at once: siblings in order");
+    // Reordered after: the order they were activated in stands (Unity's active list).
+    {
+        auto& kids = enemies->transform()->children;
+        auto ia = std::find(kids.begin(), kids.end(), a->transform());
+        auto ib = std::find(kids.begin(), kids.end(), b->transform());
+        std::iter_swap(ia, ib);
+    }
+    expect(player::find_game_object("Enemy") == a, "siblings reordered after activation: activation order stands");
 
     a->name = "Dead";
     expect(player::find_game_object("Enemy") == b && player::find_game_object("Dead") == a, "a rename");

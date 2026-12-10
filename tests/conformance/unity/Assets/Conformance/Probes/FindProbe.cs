@@ -1,6 +1,6 @@
 // GameObject.Find: active objects only, a name or a '/' path of names (a leading '/' from a root), which of several
 // same-named objects it returns (scene objects, objects made at run time, one deactivated and activated again), and
-// renamed and destroyed objects. The scene part is made by ConformanceBuild (FindTag marks each candidate).
+// renamed and destroyed objects, and siblings activated together and reordered after. The scene part is made by ConformanceBuild (FindTag marks each candidate).
 using UnityEngine;
 
 namespace RadicalConformance
@@ -8,8 +8,8 @@ namespace RadicalConformance
     public class FindProbe : Probe
     {
         public GameObject enemy1, enemy2, dup1;
-        GameObject m_runtimeDup, m_runtimeEnemy;
-        public override int Frames { get { return 8; } }
+        GameObject m_runtimeDup, m_runtimeEnemy, m_twin2;
+        public override int Frames { get { return 10; } }
 
         static string Id(GameObject go)
         {
@@ -80,6 +80,23 @@ namespace RadicalConformance
                     Log("Enemy");
                     Log("Dup");
                     Destroy(m_runtimeEnemy);
+                    break;
+                case 7:
+                {
+                    // Two same-named siblings activated together, then the second moved before the first.
+                    var twins = new GameObject("Twins");
+                    twins.SetActive(false);
+                    Made("Twin", "twin1").transform.SetParent(twins.transform, false);
+                    m_twin2 = Made("Twin", "twin2");
+                    m_twin2.transform.SetParent(twins.transform, false);
+                    twins.SetActive(true);
+                    Log("Twin");
+                    m_twin2.transform.SetSiblingIndex(0);
+                    Log("Twin");
+                    break;
+                }
+                case 8:
+                    Log("Twin");
                     Finish();
                     break;
             }

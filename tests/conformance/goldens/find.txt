@@ -27,4 +27,7 @@ find frame=5 query='Enemy' found=runtimeEnemy
 find frame=5 query='Dup' found=dup2
 find frame=6 query='Enemy' found=runtimeEnemy
 find frame=6 query='Dup' found=dup2
+find frame=7 query='Twin' found=twin1
+find frame=7 query='Twin' found=twin1
+find frame=8 query='Twin' found=twin1
 END

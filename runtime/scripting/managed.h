@@ -147,11 +147,13 @@ size_t object_header_size();
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
             Il2CppObject** result = nullptr);
 // Application.logMessageReceived: whether a handler is set (Application.SetLogCallbackDefined), and a message to send
-// it through Application.CallLogCallback (LogType: Error 0, Assert 1, Warning 2, Log 3, Exception 4), on the calling
-// thread, which must be one running managed code: logMessageReceived gets the main thread's messages,
-// logMessageReceivedThreaded every thread's. A message logged while a handler runs on that thread isn't sent again.
+// it through Application.CallLogCallback (LogType: Error 0, Assert 1, Warning 2, Log 3, Exception 4). From the main
+// thread it is delivered now; from another, it waits for deliver_worker_logs and reaches only
+// logMessageReceivedThreaded (scripting/worker_log_queue.h). A message logged while a handler runs isn't sent again.
 void set_log_callback_defined(bool defined);
 void send_log_callback(const std::string& condition, const std::string& stack_trace, int32_t log_type);
+// Main thread, once a frame: the messages other threads logged since, to logMessageReceivedThreaded.
+void deliver_worker_logs();
 // An exception's log condition as Unity writes it, "NullReferenceException: <message>", from
 // il2cpp_format_exception's "System.NullReferenceException: <message>".
 std::string exception_log_condition(const char* formatted);
