@@ -166,6 +166,13 @@ int main() {
         TextLayout l = run(u"A", s, &f);
         check(std::get<1>(f.requests.front()) == 32 && at(l, 0, -99, 2 * 20 - 24 + 20),
               "scale 2: glyphs at 32 px in a 200 x 80 px rect");
+        FakeFont g;
+        s = base();
+        s.font_size = 40;
+        s.scale_factor = 1280.0f / 1920.0f;  // 1280x720 against a 1920x1080 reference
+        run(u"A", s, &g);
+        check(std::get<1>(g.requests.front()) == 26, "scale 2/3: size 40 renders at 26 px (truncated, as Unity's), "
+              "not 27 (%d)", std::get<1>(g.requests.front()));
         s = base();
         s.best_fit = true;
         s.min_size = 10;

@@ -177,7 +177,9 @@ public:
     }
 
 private:
-    int to_px(float size) const { return std::clamp(int(std::floor(size * scale_ + 0.5f)), 1, 1000); }
+    // A dynamic font's pixel size at the canvas scale, truncated as Unity's TextGenerator does: a size-40 text on a
+    // canvas scaled by 2/3 (1280x720 against a 1920x1080 reference) renders at 26 px, not 27.
+    int to_px(float size) const { return std::clamp(int(size * scale_), 1, 1000); }
 
     // Items at a base pixel size: characters with their rich text state, tags marked.
     void build_items(int base_size) {
