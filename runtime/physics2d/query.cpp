@@ -402,7 +402,10 @@ std::vector<Collider2D*> overlap_collider(const Collider2D* self, const ContactF
         for (int32 cs = 0; cs < mine->GetShape()->GetChildCount(); cs++) {
             query_aabb(mine->GetAABB(cs), [&](b2Fixture* fx) {
                 Collider2D* c = collider_of(fx);
-                if (!c || c == self || seen.count(c) || !filter_collider(c, f) || !overlaps(mine->GetShape(), xf, fx))
+                // Unity leaves out the colliders on the caller's own Rigidbody2D (they never contact each other);
+                // a collider without one has a static body of its own, shared with nothing.
+                if (!c || c == self || c->host == self->host || seen.count(c) || !filter_collider(c, f) ||
+                    !overlaps(mine->GetShape(), xf, fx))
                     return;
                 seen.insert(c);
                 out.push_back(c);

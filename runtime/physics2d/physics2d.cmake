@@ -24,13 +24,37 @@ foreach(f
     dynamics/b2_gear_joint dynamics/b2_island dynamics/b2_joint dynamics/b2_motor_joint dynamics/b2_mouse_joint
     dynamics/b2_polygon_circle_contact dynamics/b2_polygon_contact dynamics/b2_prismatic_joint
     dynamics/b2_pulley_joint dynamics/b2_revolute_joint dynamics/b2_weld_joint dynamics/b2_wheel_joint
-    dynamics/b2_world dynamics/b2_world_callbacks
+    dynamics/b2_world_callbacks
     rope/b2_rope)
   list(APPEND RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/${f}.cpp)
 endforeach()
+# Unity's CollisionDetectionMode2D: a contact gets a time-of-impact pass only when one of its two bodies is Continuous
+# (a Box2D bullet), whatever the bodies' types. Box2D also runs it for every dynamic body against static and kinematic
+# ones, so a Discrete body stopped at a wall a step before Unity's contact. b2World::SolveTOI's pair test is changed
+# in a copy of b2_world.cpp made at configure time (the fetched sources stay as they are); the build fails if Box2D's
+# code no longer matches.
+file(READ ${box2d_SOURCE_DIR}/src/dynamics/b2_world.cpp RADICAL_B2_WORLD)
+foreach(side A B)
+  set(from "bool collide${side} = b${side}->IsBullet() || type${side} != b2_dynamicBody;")
+  string(FIND "${RADICAL_B2_WORLD}" "${from}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "Box2D's b2World::SolveTOI pair test changed: update runtime/physics2d/physics2d.cmake")
+  endif()
+  # Radical: Unity's rule, time of impact only for a pair with a Continuous (bullet) body.
+  string(REPLACE "${from}" "bool collide${side} = b${side}->IsBullet();" RADICAL_B2_WORLD "${RADICAL_B2_WORLD}")
+endforeach()
+set(RADICAL_B2_WORLD_COPY ${CMAKE_CURRENT_BINARY_DIR}/radical-box2d/b2_world.cpp)
+set(old "")
+if(EXISTS ${RADICAL_B2_WORLD_COPY})
+  file(READ ${RADICAL_B2_WORLD_COPY} old)
+endif()
+if(NOT old STREQUAL RADICAL_B2_WORLD)
+  file(WRITE ${RADICAL_B2_WORLD_COPY} "${RADICAL_B2_WORLD}")
+endif()
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_WORLD_COPY})
 add_library(radical_box2d STATIC ${RADICAL_BOX2D_SOURCES})
 target_include_directories(radical_box2d SYSTEM PUBLIC ${box2d_SOURCE_DIR}/include)
-target_include_directories(radical_box2d PRIVATE ${box2d_SOURCE_DIR}/src)
+target_include_directories(radical_box2d PRIVATE ${box2d_SOURCE_DIR}/src ${box2d_SOURCE_DIR}/src/dynamics)
 # Release asserts off (b2Assert is assert): the colliders Radical builds are checked before Box2D sees them
 # (physics2d/geometry.h).
 target_compile_definitions(radical_box2d PRIVATE NDEBUG)
