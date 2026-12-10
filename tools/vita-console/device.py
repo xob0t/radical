@@ -640,11 +640,13 @@ class Console:
 
     def rest(self):
         """The display off (screen="off"), once nothing of ours runs: the system turns it on again at the next button
-        press. Best effort: called from cleanup paths, it never raises."""
+        press. It sends awake()'s "nosleep on" with it: a display turned off this way must not let the console go to
+        standby (and drop Wi-Fi) any sooner than with the display on. Best effort: called from cleanup paths, it never
+        raises."""
         if self.screen != "off":
             return
         try:
-            self.cmd("screen off", timeout=2)
+            self.cmd("nosleep on; screen off", timeout=2)
         except (OSError, Failed):
             pass
 

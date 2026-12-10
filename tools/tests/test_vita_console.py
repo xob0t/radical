@@ -1271,7 +1271,7 @@ class Screen(Quick):
             for con in (off, on):
                 con.cmd = lambda chain, timeout=10, con=con: sent.append((con.screen, chain))
                 con.rest()
-            self.assertEqual(sent, [("off", "screen off")])
+            self.assertEqual(sent, [("off", "nosleep on; screen off")])
 
             def broken(chain, timeout=10):
                 raise OSError("no route")
@@ -1289,7 +1289,7 @@ class Screen(Quick):
         con._agent_answer = mock.Mock(side_effect=device.Failed("no answer"))
         with mock.patch.object(device.time, "sleep"), self.assertRaises(device.Failed):
             con.agent(["df ux0:"])
-        self.assertEqual(sent[-1], "screen off")
+        self.assertEqual(sent[-1], "nosleep on; screen off")
         self.assertIn("nosleep on; screen on", sent)  # the agent runs only while the display is on
 
 
