@@ -39,6 +39,7 @@ struct Settings {
     int32_t quality_level = 0;
     std::string quality_name;
     int32_t vsync_count = 1;
+    int32_t pixel_light_count = 4;  // the current level's pixelLightCount
     // GraphicsSettings, the desktop tier (Tier3): HDR cameras (allowHDR) draw in HDR only with useHDR, into hdrMode's
     // format (CameraHDRMode: 1 FP16, 2 R11G11B10).
     bool tier_use_hdr = true;

@@ -250,7 +250,12 @@ struct TimeManager {
 struct QualitySettings {
     static constexpr int32_t kClassId = 47;
     int32_t current_quality = 0;
-    struct Level { std::string name; int32_t vsync_count = 1; static const FieldTable kFields; };
+    struct Level {
+        std::string name;
+        int32_t vsync_count = 1;
+        int32_t pixel_light_count = 4;
+        static const FieldTable kFields;
+    };
     std::vector<Level> levels;
     int32_t current_vsync() const;
     static const FieldTable kFields;

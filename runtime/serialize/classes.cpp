@@ -285,6 +285,7 @@ double TimeManager::fixed_timestep() const {
 const Field kQualityLevelFields[] = {
     RF(QualitySettings::Level, "name", String, name),
     RF(QualitySettings::Level, "vSyncCount", I32, vsync_count),
+    RF_OPT(QualitySettings::Level, "pixelLightCount", I32, pixel_light_count),
 };
 TABLE(QualitySettings::Level, "QualitySetting", kQualityLevelFields);
 namespace {

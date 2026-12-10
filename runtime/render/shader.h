@@ -38,7 +38,8 @@ struct CBParam {
     // Lazily classified by renderer.cpp once per ProgramVariant for O(1) constant-buffer packing.
     mutable uint8_t builtin_kind = 0;
     mutable uint8_t derived_kind = 0;
-    mutable uint8_t fast_pack = 0;  // 0: general, 1..4: float1..4, 5: mat4 col-major, 6: mat4 row-major
+    mutable uint8_t fast_pack = 0;
+    mutable uint8_t light_kind = 0;  // a light uniform renderer.cpp writes in lit passes (0: none)  // 0: general, 1..4: float1..4, 5: mat4 col-major, 6: mat4 row-major
     mutable int32_t derived_base = -1;
 };
 
@@ -142,6 +143,11 @@ struct ProgramVariant {
     mutable bool materialized = true;
     // Set once by renderer.cpp when CBParam cached metadata (builtin_kind/derived_kind/fast_pack) is ready.
     mutable bool param_meta_ready = false;
+    // Which of Unity's light inputs the program reads (renderer.cpp, with the param meta): 1 a light's uniforms
+    // (_LightColor0, _WorldSpaceLightPos0, unity_WorldToLight, unity_4Light*, unity_LightColor), 2 the ambient SH
+    // (unity_SH*), 4 _LightTexture0 / _LightTextureB0, 8 the ambient colours (unity_Ambient*,
+    // glstate_lightmodel_ambient).
+    mutable uint8_t light_reads = 0;
 };
 
 // Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).
@@ -219,6 +225,8 @@ struct ShaderPass {
     PassState state;
     StageProgram vs, ps;
     std::string use_name;
+    // LightMode tag, classified once (render/lighting.h's light_mode_of): -1 not yet.
+    mutable int8_t light_mode = -1;
     // GrabPass: the texture it grabs the target into, which later passes sample by that name. Empty: _GrabTexture,
     // grabbed again for every object; named: grabbed once per frame (per target), for the first object to use it.
     std::string grab_name;

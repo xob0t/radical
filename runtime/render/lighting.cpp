@@ -1,0 +1,906 @@
+// Unity's built-in forward lighting (render/lighting.h): the Light and RenderSettings objects, their loading, and
+// which lights each renderer is drawn with.
+#include "render/lighting.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <strings.h>
+
+#include "assets/assets.h"
+#include "assets/settings.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/shader.h"
+#include "render/sprite.h"
+#include "serialize/asset_db.h"
+#include "serialize/classes.h"
+
+namespace radical::render {
+
+namespace {
+
+namespace ser = serialize;
+namespace u = serialize::unity;
+
+// Never destroyed: objects may outlive static destruction at exit.
+std::vector<Light*>& g_lights = *new std::vector<Light*>();                    // every live Light, in creation order
+std::vector<RenderSettings*>& g_render_settings = *new std::vector<RenderSettings*>();  // every live one, load order
+uint64_t g_lights_generation = 1;              // bumped when a light is made or destroyed
+
+const LightTarget* g_target = nullptr;
+
+uint64_t next_block_version() {
+    // Disjoint from the renderer's constant-buffer versions: these only key the light patches of a draw plan.
+    static uint64_t v = 1;
+    return ++v;
+}
+
+float srgb_to_linear(float c) {
+    if (c <= 0.04045f) return c / 12.92f;
+    if (c < 1.0f) return std::pow((c + 0.055f) / 1.055f, 2.4f);
+    return std::pow(c, 2.2f);
+}
+
+bool linear_space() { return assets::settings().active_color_space == 1; }
+
+}  // namespace
+
+// --- Light ---------------------------------------------------------------------------------------------------------
+
+Light::Light() : Behaviour(ClassID::Light, DeferRegister{}) {
+    register_object();
+    g_lights.push_back(this);
+    g_lights_generation++;
+}
+
+Light::~Light() {
+    auto it = std::find(g_lights.begin(), g_lights.end(), this);
+    if (it != g_lights.end()) g_lights.erase(it);
+    g_lights_generation++;
+    begin_destroy();
+}
+
+Texture* Light::cookie() const {
+    if (!cookie_id) return nullptr;
+    auto* t = dynamic_cast<Texture*>(find_object(cookie_id));
+    return t && !t->is_destroyed() ? t : nullptr;
+}
+
+RenderSettings::RenderSettings() : Object(ClassID::RenderSettings, DeferRegister{}) {
+    register_object();
+    g_render_settings.push_back(this);
+}
+
+RenderSettings::~RenderSettings() {
+    auto it = std::find(g_render_settings.begin(), g_render_settings.end(), this);
+    if (it != g_render_settings.end()) g_render_settings.erase(it);
+    begin_destroy();
+}
+
+void RenderSettings::changed() { g_lights_generation++; }
+
+RenderSettings& active_render_settings() {
+    static RenderSettings* defaults = nullptr;
+    const player::SceneRecord* active = player::find_scene(player::active_scene_handle());
+    RenderSettings* last = nullptr;
+    for (RenderSettings* rs : g_render_settings) {
+        if (rs->is_destroyed()) continue;
+        if (active && active->build_index >= 0 && rs->file == "level" + std::to_string(active->build_index)) return *rs;
+        last = rs;
+    }
+    if (last) return *last;
+    if (!defaults) {
+        defaults = new RenderSettings();
+        defaults->hide_flags = 61;
+        // Not a scene's: never picked over one.
+        g_render_settings.erase(std::find(g_render_settings.begin(), g_render_settings.end(), defaults));
+    }
+    return *defaults;
+}
+
+namespace {
+int32_t g_pixel_light_override = -1;
+}
+
+int32_t pixel_light_count() {
+    return g_pixel_light_override >= 0 ? g_pixel_light_override : std::max(0, assets::settings().pixel_light_count);
+}
+
+void set_pixel_light_count(int32_t n) {
+    g_pixel_light_override = std::max(0, n);
+    g_lights_generation++;
+}
+
+LightMode light_mode_of(const ShaderPass& pass) {
+    if (pass.light_mode >= 0) return LightMode(pass.light_mode);
+    LightMode m = LightMode::Unlit;
+    for (const auto& t : pass.tags) {
+        if (strcasecmp(t.first.c_str(), "LightMode") != 0) continue;
+        const char* v = t.second.c_str();
+        if (strcasecmp(v, "ForwardBase") == 0) m = LightMode::ForwardBase;
+        else if (strcasecmp(v, "ForwardAdd") == 0) m = LightMode::ForwardAdd;
+        else if (strcasecmp(v, "Always") == 0 || strcasecmp(v, "SRPDefaultUnlit") == 0) m = LightMode::Unlit;
+        else m = LightMode::NotDrawn;
+        break;
+    }
+    pass.light_mode = int8_t(m);
+    return m;
+}
+
+const char* add_kind_keyword(AddKind k) {
+    switch (k) {
+        case AddKind::Directional: return "DIRECTIONAL";
+        case AddKind::Point: return "POINT";
+        case AddKind::Spot: return "SPOT";
+        default: return "";
+    }
+}
+
+// --- pure helpers --------------------------------------------------------------------------------------------------
+
+float light_attenuation(float d2) {
+    // Unity's LightAttenuateNormalized: the vertex lights' falloff, faded to zero over the last part of the range.
+    if (!(d2 >= 0.0f)) return 0.0f;
+    if (d2 > 1.0f) return 0.0f;
+    float atten = 1.0f / (1.0f + 25.0f * d2);
+    const float kFadeStart = 0.8f * 0.8f;
+    if (d2 >= kFadeStart) atten *= 1.0f - (d2 - kFadeStart) / (1.0f - kFadeStart);
+    return atten;
+}
+
+void SHPoly::add_ambient(const float rgb[3]) {
+    for (int ch = 0; ch < 3; ch++) c[ch][0] += rgb[ch];
+}
+
+void SHPoly::add_directional(const Vector3& d, const float rgb[3]) {
+    // max(0, t) ~ 1/4 + t/2 + (5/32)(3t^2 - 1) (Legendre to order 2), whose peak is 17/16: Unity's SH lights are scaled
+    // by 16/17. With t = n.d and |n| = 1, t^2 written in the shader's basis (x^2 + y^2 = 1 - z^2).
+    const float k = 16.0f / 17.0f;
+    const float dx = d.x, dy = d.y, dz = d.z;
+    const float xx_yy = dx * dx + dy * dy;
+    // t^2 = xx_yy / 2 + z^2 (dz^2 - xx_yy / 2) + (dx^2 - dy^2) / 2 (x^2 - y^2) + 2 dx dy xy + 2 dy dz yz + 2 dz dx zx
+    const float q = 15.0f / 32.0f;  // (5/32) * 3
+    float poly[9];
+    poly[0] = 0.25f - 5.0f / 32.0f + q * xx_yy * 0.5f;
+    poly[1] = 0.5f * dx;
+    poly[2] = 0.5f * dy;
+    poly[3] = 0.5f * dz;
+    poly[4] = q * 2.0f * dx * dy;
+    poly[5] = q * 2.0f * dy * dz;
+    poly[6] = q * (dz * dz - xx_yy * 0.5f);
+    poly[7] = q * 2.0f * dz * dx;
+    poly[8] = q * 0.5f * (dx * dx - dy * dy);
+    for (int ch = 0; ch < 3; ch++)
+        for (int i = 0; i < 9; i++) c[ch][i] += k * rgb[ch] * poly[i];
+}
+
+void SHPoly::add_unity_probe(const float sh[27]) {
+    // Unity's SphericalHarmonicsL2 order: 0 const, 1 y, 2 z, 3 x, 4 xy, 5 yz, 6 (3z^2 - 1), 7 xz, 8 (x^2 - y^2).
+    for (int ch = 0; ch < 3; ch++) {
+        const float* s = sh + ch * 9;
+        c[ch][0] += s[0] - s[6];
+        c[ch][1] += s[3];
+        c[ch][2] += s[1];
+        c[ch][3] += s[2];
+        c[ch][4] += s[4];
+        c[ch][5] += s[5];
+        c[ch][6] += 3.0f * s[6];
+        c[ch][7] += s[7];
+        c[ch][8] += s[8];
+    }
+}
+
+void SHPoly::add_trilight(const float sky[3], const float equator[3], const float ground[3]) {
+    // E(y) = equator + (sky - ground) / 2 y + ((sky + ground) / 2 - equator) y^2, with y^2 = (1 - z^2 - (x^2 - y^2)) / 2.
+    for (int ch = 0; ch < 3; ch++) {
+        const float a = equator[ch], b = (sky[ch] - ground[ch]) * 0.5f, q = (sky[ch] + ground[ch]) * 0.5f - equator[ch];
+        c[ch][0] += a + q * 0.5f;
+        c[ch][2] += b;
+        c[ch][6] += -q * 0.5f;
+        c[ch][8] += -q * 0.5f;
+    }
+}
+
+void SHPoly::to_shader(float out[7][4]) const {
+    for (int ch = 0; ch < 3; ch++) {
+        out[ch][0] = c[ch][1];
+        out[ch][1] = c[ch][2];
+        out[ch][2] = c[ch][3];
+        out[ch][3] = c[ch][0];
+        out[3 + ch][0] = c[ch][4];
+        out[3 + ch][1] = c[ch][5];
+        out[3 + ch][2] = c[ch][6];
+        out[3 + ch][3] = c[ch][7];
+    }
+    out[6][0] = c[0][8];
+    out[6][1] = c[1][8];
+    out[6][2] = c[2][8];
+    out[6][3] = 1.0f;
+}
+
+float SHPoly::eval(int ch, const Vector3& n) const {
+    const float* k = c[ch];
+    return k[0] + k[1] * n.x + k[2] * n.y + k[3] * n.z + k[4] * n.x * n.y + k[5] * n.y * n.z + k[6] * n.z * n.z +
+           k[7] * n.z * n.x + k[8] * (n.x * n.x - n.y * n.y);
+}
+
+Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg) {
+    // lightCoord = (-x c/2, -y c/2, z, z) / range, c = cot(angle / 2): lightCoord.xy / w + 0.5 spans the cone over
+    // 0..1 (mirrored, as Unity's cookie), lightCoord.z > 0 in front, and dot(lightCoord.xyz) is the squared distance
+    // over range squared along the axis.
+    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * 3.14159265358979f / 180.0f;
+    const float cot = 1.0f / std::tan(half);
+    const float inv_r = range > 0.0f ? 1.0f / range : 0.0f;
+    Matrix4 p{};
+    std::memset(p.m, 0, sizeof p.m);
+    p.m[0] = -0.5f * cot * inv_r;   // (0, 0)
+    p.m[5] = -0.5f * cot * inv_r;   // (1, 1)
+    p.m[10] = inv_r;                // (2, 2)
+    p.m[11] = inv_r;                // (3, 2): w = z / range
+    return p * light_world_to_local;
+}
+
+void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_count, LightAssignment& out, uint32_t max_add) {
+    out.main = -1;
+    out.pixel.clear();
+    out.vertex.clear();
+    out.sh.clear();
+    // The base pass's light: the brightest directional light that may be per-pixel.
+    float best = -1.0f;
+    for (size_t i = 0; i < n; i++)
+        if (c[i].type == Light::Directional && c[i].render_mode != Light::ForceVertex && c[i].importance > best) {
+            best = c[i].importance;
+            out.main = int32_t(i);
+        }
+    // The rest in Unity's order: Important (ForcePixel) first, then by brightness.
+    static thread_local std::vector<uint32_t> order;
+    order.clear();
+    for (size_t i = 0; i < n; i++)
+        if (int32_t(i) != out.main) order.push_back(uint32_t(i));
+    // Stable insertion sort (no allocation; a renderer is reached by few lights).
+    auto before = [&](uint32_t a, uint32_t b) {
+        const bool ia = c[a].render_mode == Light::ForcePixel, ib = c[b].render_mode == Light::ForcePixel;
+        if (ia != ib) return ia;
+        return c[a].importance > c[b].importance;
+    };
+    for (size_t i = 1; i < order.size(); i++) {
+        const uint32_t v = order[i];
+        size_t j = i;
+        for (; j > 0 && before(v, order[j - 1]); j--) order[j] = order[j - 1];
+        order[j] = v;
+    }
+    int32_t pixels = out.main >= 0 ? 1 : 0;
+    for (uint32_t i : order) {
+        const LightCandidate& l = c[i];
+        const bool pixel = out.pixel.size() < max_add &&
+                           (l.render_mode == Light::ForcePixel || (l.render_mode == Light::Auto && pixels < pixel_count));
+        if (pixel) {
+            out.pixel.push_back(l.index);
+            pixels++;
+        } else if (l.type == Light::Point && out.vertex.size() < 4) {
+            out.vertex.push_back(l.index);
+        } else {
+            out.sh.push_back(l.index);
+        }
+    }
+    if (out.main >= 0) out.main = int32_t(c[out.main].index);
+}
+
+// --- per camera: the scene's lights --------------------------------------------------------------------------------
+
+namespace {
+
+struct FrameLight {
+    const Light* light = nullptr;
+    int32_t type = Light::Point;
+    int32_t render_mode = Light::Auto;
+    uint32_t mask = 0;
+    Vector3 pos{0, 0, 0};
+    Vector3 to_light{0, 0, -1};  // directional: unit vector towards the light (minus its forward)
+    float range = 10.0f;
+    float color[3] = {};        // the shader's: color x intensity, in the active colour space
+    float color_linear[3] = {};  // for the spherical harmonics, which are linear
+    float luminance = 0.0f;
+    Matrix4 world_to_local = Matrix4::identity();
+    float spot_angle = 30.0f;
+    Texture* cookie = nullptr;
+    bool add_ready = false;
+    LightBlock add;
+};
+
+struct FrameLights {
+    uint64_t serial = 0;  // the camera render it was gathered for (begin_camera_lighting)
+    int frame = -1;
+    const Camera* camera = nullptr;
+    uint64_t generation = 0;
+    bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
+    bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
+    uint64_t epoch = 0;
+    std::vector<FrameLight> lights;
+    float ambient_sh[7][4] = {};
+    SHPoly ambient;
+    float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {}, lightmodel[4] = {};
+    Texture* spot_cookie = nullptr;
+};
+FrameLights g_frame;
+uint64_t g_epoch = 1;
+uint64_t g_camera_serial = 1;  // bumped as each camera render starts
+
+struct DeviceTextures {
+    gfx::Device* dev = nullptr;
+    std::unique_ptr<gfx::Texture> attenuation;
+    std::unique_ptr<gfx::Texture> spot;
+};
+DeviceTextures& g_tex = *new DeviceTextures();  // never destroyed: the device may go first at exit
+
+void ensure_textures() {
+    gfx::Device* dev = device();
+    if (g_tex.dev == dev && g_tex.attenuation) return;
+    g_tex = DeviceTextures{};
+    g_tex.dev = dev;
+    if (!dev) return;
+    // The point and spot lights' falloff by squared distance over range squared (Unity's attenuation lookup).
+    constexpr int kW = 1024;
+    std::vector<uint8_t> px(size_t(kW) * 4);
+    for (int i = 0; i < kW; i++) {
+        const float d2 = (float(i) + 0.5f) / float(kW);
+        const uint8_t v = uint8_t(std::lround(std::clamp(light_attenuation(d2), 0.0f, 1.0f) * 255.0f));
+        px[size_t(i) * 4 + 0] = px[size_t(i) * 4 + 1] = px[size_t(i) * 4 + 2] = px[size_t(i) * 4 + 3] = v;
+    }
+    gfx::TextureDesc d;
+    d.width = kW;
+    d.height = 1;
+    g_tex.attenuation = dev->create_texture(d, px.data());
+    // A soft spot cookie for scenes without RenderSettings' (Unity's default "Soft": a disc fading to its edge).
+    constexpr int kS = 64;
+    std::vector<uint8_t> sp(size_t(kS) * kS * 4);
+    for (int y = 0; y < kS; y++)
+        for (int x = 0; x < kS; x++) {
+            const float fx = (float(x) + 0.5f) / kS * 2.0f - 1.0f, fy = (float(y) + 0.5f) / kS * 2.0f - 1.0f;
+            const float r = std::sqrt(fx * fx + fy * fy);
+            const float a = std::clamp((1.0f - r) / 0.5f, 0.0f, 1.0f);
+            const uint8_t v = uint8_t(std::lround(a * a * (3.0f - 2.0f * a) * 255.0f));
+            uint8_t* p = &sp[(size_t(y) * kS + size_t(x)) * 4];
+            p[0] = p[1] = p[2] = p[3] = v;
+        }
+    d.width = d.height = kS;
+    g_tex.spot = dev->create_texture(d, sp.data());
+}
+
+gfx::Sampler clamp_bilinear() {
+    gfx::Sampler s;
+    s.filter = gfx::Filter::Bilinear;
+    s.wrap_u = s.wrap_v = gfx::Wrap::Clamp;
+    return s;
+}
+
+bool light_live(const Light* l) {
+    if (!l || l->is_destroyed() || l->destroying || l->persistent_asset || !l->enabled) return false;
+    const GameObject* go = l->game_object;
+    return go && !go->is_destroyed() && !go->destroying && !go->persistent_asset && go->active_in_hierarchy();
+}
+
+float luminance(const float c[3]) { return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2]; }
+
+void gather(const Camera* cam) {
+    FrameLights& f = g_frame;
+    f.serial = g_camera_serial;
+    f.frame = frame_number();
+    f.camera = cam;
+    f.generation = g_lights_generation;
+    f.epoch = ++g_epoch;
+    f.lights.clear();
+    const bool lin = linear_space();
+    for (const Light* l : g_lights) {
+        if (!light_live(l)) continue;
+        if (l->type != Light::Directional && l->type != Light::Point && l->type != Light::Spot) continue;
+        if (!(l->intensity > 0.0f) || (l->color.r <= 0.0f && l->color.g <= 0.0f && l->color.b <= 0.0f)) continue;
+        if (l->type != Light::Directional && !(l->range > 0.0f)) continue;
+        FrameLight fl;
+        fl.light = l;
+        fl.type = l->type;
+        fl.render_mode = l->render_mode;
+        fl.mask = l->culling_mask;
+        fl.range = l->range;
+        fl.spot_angle = l->spot_angle;
+        const float rgb[3] = {l->color.r, l->color.g, l->color.b};
+        for (int i = 0; i < 3; i++) {
+            const float lc = srgb_to_linear(std::max(0.0f, rgb[i]));
+            fl.color[i] = (lin ? lc : rgb[i]) * l->intensity;
+            fl.color_linear[i] = lc * l->intensity;
+        }
+        fl.luminance = luminance(fl.color);
+        Transform* t = l->game_object->transform();
+        Quaternion q{0, 0, 0, 1};
+        if (t) {
+            fl.pos = t->position();
+            q = t->rotation();
+        }
+        const Vector3 fwd = rotate(q, Vector3{0, 0, 1});
+        fl.to_light = {-fwd.x, -fwd.y, -fwd.z};
+        fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
+        fl.cookie = l->cookie();
+        f.lights.push_back(fl);
+    }
+    // Ambient, as RenderSettings has it: the shader's SH are linear, ShadeSH9 turns them back in gamma space.
+    const RenderSettings& rs = active_render_settings();
+    f.ambient = SHPoly{};
+    auto lin3 = [](const Color& c, float k, float out[3]) {
+        out[0] = srgb_to_linear(std::max(0.0f, c.r)) * k;
+        out[1] = srgb_to_linear(std::max(0.0f, c.g)) * k;
+        out[2] = srgb_to_linear(std::max(0.0f, c.b)) * k;
+    };
+    float sky[3], eq[3], gr[3];
+    lin3(rs.ambient_sky, 1.0f, sky);
+    lin3(rs.ambient_equator, 1.0f, eq);
+    lin3(rs.ambient_ground, 1.0f, gr);
+    switch (rs.ambient_mode) {
+        case 1: f.ambient.add_trilight(sky, eq, gr); break;  // Trilight
+        case 3: f.ambient.add_ambient(sky); break;           // Flat
+        default: {  // Skybox, Custom: the probe, times the intensity multiplier (Unity's applies to it alone)
+            float probe[27];
+            for (int i = 0; i < 27; i++) probe[i] = rs.ambient_probe[i] * rs.ambient_intensity;
+            f.ambient.add_unity_probe(probe);
+            break;
+        }
+    }
+    auto store = [&](const Color& c, float out[4]) {
+        if (lin) {
+            lin3(c, 1.0f, out);
+        } else {
+            out[0] = c.r;
+            out[1] = c.g;
+            out[2] = c.b;
+        }
+        out[3] = c.a;
+    };
+    store(rs.ambient_sky, f.ambient_sky);
+    store(rs.ambient_equator, f.ambient_equator);
+    store(rs.ambient_ground, f.ambient_ground);
+    // UNITY_LIGHTMODEL_AMBIENT: the ambient as the legacy (non-SH) shaders read it, doubled as Unity sends it.
+    for (int i = 0; i < 3; i++) f.lightmodel[i] = f.ambient_sky[i] * 2.0f;
+    f.lightmodel[3] = 1.0f;
+    f.sh_zero = true;
+    for (int ch = 0; ch < 3; ch++)
+        for (int i = 0; i < 9; i++) f.sh_zero = f.sh_zero && f.ambient.c[ch][i] == 0.0f;
+    f.colors_zero = true;
+    for (int i = 0; i < 3; i++)
+        f.colors_zero = f.colors_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
+                        f.ambient_ground[i] == 0.0f;
+    f.spot_cookie = nullptr;
+    if (rs.spot_cookie_id)
+        if (auto* tex = dynamic_cast<Texture*>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
+            f.spot_cookie = tex;
+}
+
+FrameLights& frame_lights() {
+    const Camera* cam = current_camera();
+    // Gathered again for every camera render (lights may move, turn off or be disabled between two renders in a
+    // frame: Camera.Render), and when a script changes a light or the ambient during one.
+    if (g_frame.serial != g_camera_serial || g_frame.frame != frame_number() || g_frame.camera != cam ||
+        g_frame.generation != g_lights_generation)
+        gather(cam);
+    return g_frame;
+}
+
+void fill_ambient(LightBlock& b, const FrameLights& f, const SHPoly& sh) {
+    sh.to_shader(b.sh);
+    std::memcpy(b.ambient_sky, f.ambient_sky, sizeof b.ambient_sky);
+    std::memcpy(b.ambient_equator, f.ambient_equator, sizeof b.ambient_equator);
+    std::memcpy(b.ambient_ground, f.ambient_ground, sizeof b.ambient_ground);
+    std::memcpy(b.lightmodel_ambient, f.lightmodel, sizeof b.lightmodel_ambient);
+}
+
+const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
+    if (fl.add_ready) return fl.add;
+    LightBlock& b = fl.add;
+    b = LightBlock{};
+    ensure_textures();
+    if (fl.type == Light::Directional) {
+        b.light_pos[0] = fl.to_light.x;
+        b.light_pos[1] = fl.to_light.y;
+        b.light_pos[2] = fl.to_light.z;
+        b.light_pos[3] = 0.0f;
+        std::memcpy(b.world_to_light, fl.world_to_local.m, sizeof b.world_to_light);
+    } else {
+        b.light_pos[0] = fl.pos.x;
+        b.light_pos[1] = fl.pos.y;
+        b.light_pos[2] = fl.pos.z;
+        b.light_pos[3] = 1.0f;
+        if (fl.type == Light::Spot) {
+            const Matrix4 m = spot_world_to_light(fl.world_to_local, fl.range, fl.spot_angle);
+            std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
+            Texture* cookie = fl.cookie ? fl.cookie : f.spot_cookie;
+            gfx::Texture* g = cookie ? cookie->gpu() : nullptr;
+            b.tex0 = g ? g : g_tex.spot.get();
+            b.sampler0 = clamp_bilinear();
+            b.tex_b0 = g_tex.attenuation.get();
+            b.sampler_b0 = clamp_bilinear();
+        } else {
+            const float s = 1.0f / fl.range;
+            const Matrix4 m = Matrix4::scale(s, s, s) * fl.world_to_local;
+            std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
+            b.tex0 = g_tex.attenuation.get();
+            b.sampler0 = clamp_bilinear();
+        }
+    }
+    b.light_color[0] = fl.color[0];
+    b.light_color[1] = fl.color[1];
+    b.light_color[2] = fl.color[2];
+    b.light_color[3] = 1.0f;
+    fill_ambient(b, f, f.ambient);
+    b.version = next_block_version();
+    fl.add_ready = true;
+    return b;
+}
+
+// The base blocks of the last few renderers: one with the same contents keeps its version, so a draw plan rewrites
+// its light constants only when they change.
+constexpr int kBaseCache = 4;
+LightBlock g_base[kBaseCache];
+uint64_t g_base_epoch[kBaseCache] = {};
+int g_base_next = 0;
+
+const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
+    constexpr size_t kPayload = sizeof(LightBlock) - offsetof(LightBlock, light_pos);
+    const auto* src = reinterpret_cast<const uint8_t*>(&b) + offsetof(LightBlock, light_pos);
+    for (int i = 0; i < kBaseCache; i++)
+        if (g_base_epoch[i] == epoch &&
+            std::memcmp(reinterpret_cast<const uint8_t*>(&g_base[i]) + offsetof(LightBlock, light_pos), src, kPayload) == 0)
+            return &g_base[i];
+    const int slot = g_base_next;
+    g_base_next = (g_base_next + 1) % kBaseCache;
+    g_base[slot] = b;
+    g_base[slot].version = next_block_version();
+    g_base_epoch[slot] = epoch;
+    return &g_base[slot];
+}
+
+float dist2_point_aabb(const Vector3& p, const Vector3& c, const Vector3& e) {
+    float d2 = 0.0f;
+    const float pc[3] = {p.x, p.y, p.z}, cc[3] = {c.x, c.y, c.z}, ee[3] = {e.x, e.y, e.z};
+    for (int i = 0; i < 3; i++) {
+        const float lo = cc[i] - ee[i], hi = cc[i] + ee[i];
+        const float v = pc[i] < lo ? lo - pc[i] : pc[i] > hi ? pc[i] - hi : 0.0f;
+        d2 += v * v;
+    }
+    return d2;
+}
+
+}  // namespace
+
+void set_light_target(const LightTarget* t) { g_target = t; }
+
+void begin_camera_lighting() { g_camera_serial++; }
+
+bool lighting_matters(uint8_t reads) {
+    const FrameLights& f = frame_lights();
+    if (!f.lights.empty()) return true;
+    // Each ambient source matters only to a program that reads it: the SH (2), the colours (8).
+    return ((reads & 2) && !f.sh_zero) || ((reads & 8) && !f.colors_zero);
+}
+const LightTarget* light_target() { return g_target; }
+
+void forget_lighting_textures() {
+    g_tex = DeviceTextures{};
+    for (FrameLight& fl : g_frame.lights) fl.add_ready = false;
+    g_frame.frame = -1;
+}
+
+const ObjectLights& object_lights() {
+    static ObjectLights out;
+    static std::vector<LightCandidate> cands;
+    static std::vector<uint32_t> cand_light;  // candidate -> frame light
+    static LightAssignment assign;
+    static std::vector<const LightBlock*> add_blocks;
+    static std::vector<AddKind> add_kinds;
+    static LightBlock base;
+    FrameLights& f = frame_lights();
+    out = ObjectLights{};
+    cands.clear();
+
+    const LightTarget* t = g_target;
+    int32_t layer = 0;
+    bool have_bounds = false;
+    Vector3 bc{0, 0, 0}, be{0, 0, 0};
+    const Renderer* r = t ? t->renderer : nullptr;
+    if (r && !r->is_destroyed()) {
+        layer = r->game_object ? r->game_object->layer : 0;
+    } else if (t) {
+        layer = t->layer;
+    }
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    bool bounds_known = false;
+    for (uint32_t i = 0; i < f.lights.size(); i++) {
+        const FrameLight& fl = f.lights[i];
+        if (!(fl.mask & layer_bit)) continue;
+        float importance = fl.luminance;
+        if (fl.type != Light::Directional) {
+            if (!bounds_known) {
+                bounds_known = true;
+                if (r && !r->is_destroyed()) {
+                    r->compute_world_bounds(bc, be);
+                    have_bounds = true;
+                } else if (t && t->bounds) {
+                    t->bounds(t->ctx, bc, be);
+                    have_bounds = true;
+                }
+            }
+            if (!have_bounds) continue;  // no renderer and no bounds: only directional lights reach it
+            const float d2 = dist2_point_aabb(fl.pos, bc, be);
+            const float r2 = fl.range * fl.range;
+            if (d2 > r2) continue;
+            if (fl.type == Light::Spot) {
+                // Wholly behind the spot's plane: unlit by it.
+                const Vector3 fwd{-fl.to_light.x, -fl.to_light.y, -fl.to_light.z};
+                const float s = (bc.x - fl.pos.x) * fwd.x + (bc.y - fl.pos.y) * fwd.y + (bc.z - fl.pos.z) * fwd.z;
+                const float reach = std::fabs(be.x * fwd.x) + std::fabs(be.y * fwd.y) + std::fabs(be.z * fwd.z);
+                if (s + reach <= 0.0f) continue;
+            }
+            // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
+            const float cx = bc.x - fl.pos.x, cy = bc.y - fl.pos.y, cz = bc.z - fl.pos.z;
+            importance *= light_attenuation((cx * cx + cy * cy + cz * cz) / r2);
+        }
+        LightCandidate c;
+        c.type = fl.type;
+        c.render_mode = fl.render_mode;
+        c.importance = importance;
+        c.index = i;
+        cands.push_back(c);
+    }
+    assign_lights(cands.data(), cands.size(), pixel_light_count(), assign);
+
+    // The base pass: the main directional light, the vertex lights, and the rest in the spherical harmonics.
+    base = LightBlock{};
+    SHPoly sh = f.ambient;
+    if (assign.main >= 0) {
+        const FrameLight& m = f.lights[size_t(assign.main)];
+        base.light_pos[0] = m.to_light.x;
+        base.light_pos[1] = m.to_light.y;
+        base.light_pos[2] = m.to_light.z;
+        base.light_pos[3] = 0.0f;
+        std::memcpy(base.light_color, m.color, sizeof m.color);
+        base.light_color[3] = 1.0f;
+    } else {
+        base.light_pos[0] = 0.0f;
+        base.light_pos[1] = 0.0f;
+        base.light_pos[2] = 1.0f;
+    }
+    for (size_t k = 0; k < assign.vertex.size(); k++) {
+        const FrameLight& v = f.lights[assign.vertex[k]];
+        base.pos_x[k] = v.pos.x;
+        base.pos_y[k] = v.pos.y;
+        base.pos_z[k] = v.pos.z;
+        base.atten4[k] = 25.0f / (v.range * v.range);
+        std::memcpy(base.vertex_colors[k], v.color, sizeof v.color);
+    }
+    for (uint32_t li : assign.sh) {
+        const FrameLight& s = f.lights[li];
+        if (s.type == Light::Directional) {
+            sh.add_directional(s.to_light, s.color_linear);
+        } else {
+            Vector3 d{s.pos.x - bc.x, s.pos.y - bc.y, s.pos.z - bc.z};
+            const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+            const float atten = light_attenuation(len2 / (s.range * s.range));
+            if (atten <= 0.0f) continue;
+            const float inv = len2 > 0.0f ? 1.0f / std::sqrt(len2) : 0.0f;
+            d = {d.x * inv, d.y * inv, d.z * inv};
+            if (len2 <= 0.0f) d = {0, 0, -1};
+            const float rgb[3] = {s.color_linear[0] * atten, s.color_linear[1] * atten, s.color_linear[2] * atten};
+            sh.add_directional(d, rgb);
+        }
+    }
+    fill_ambient(base, f, sh);
+    out.base = intern_base(base, f.epoch);
+    out.vertex_lights = !assign.vertex.empty();
+
+    add_blocks.clear();
+    add_kinds.clear();
+    for (uint32_t li : assign.pixel) {
+        FrameLight& p = f.lights[li];
+        add_blocks.push_back(&add_block(f, p));
+        add_kinds.push_back(p.type == Light::Directional ? AddKind::Directional
+                            : p.type == Light::Spot      ? AddKind::Spot
+                                                         : AddKind::Point);
+    }
+    out.add_count = uint32_t(add_blocks.size());
+    out.add = add_blocks.data();
+    out.add_kind = add_kinds.data();
+    return out;
+}
+
+// --- loading -------------------------------------------------------------------------------------------------------
+
+namespace {
+
+#define FLD(T, path, kind, m) RADICAL_SER_FIELD_OPT(T, path, kind, m)
+#define PPTR(T, path, m) RADICAL_SER_STRUCT_OPT(T, path, m, &u::PPtr::kFields)
+#define COLOR(T, path, m) RADICAL_SER_STRUCT_OPT(T, path, m, &u::Color::kFields)
+#define TABLE(T, name, fields) const ser::FieldTable T = {name, fields, sizeof(fields) / sizeof(fields[0])}
+
+struct LightData {
+    u::PPtr game_object;
+    bool enabled = true;
+    int32_t type = Light::Point;
+    u::Color color{1, 1, 1, 1};
+    float intensity = 1.0f, range = 10.0f, spot_angle = 30.0f, inner_spot_angle = 21.80208f;
+    float cookie_size = 10.0f;
+    u::Vector2 cookie_size_2d{10.0f, 10.0f};
+    int32_t shadow_type = 0;
+    float shadow_strength = 1.0f, shadow_bias = 0.05f, shadow_normal_bias = 0.4f, shadow_near_plane = 0.2f;
+    u::PPtr cookie;
+    int32_t render_mode = Light::Auto;
+    uint32_t culling_mask = 0xffffffffu;
+    uint32_t rendering_layer_mask = 1;
+    float bounce_intensity = 1.0f, color_temperature = 6570.0f;
+    bool use_color_temperature = false;
+};
+const ser::Field kLightFields[] = {
+    PPTR(LightData, "m_GameObject", game_object),
+    FLD(LightData, "m_Enabled", Bool, enabled),
+    FLD(LightData, "m_Type", I32, type),
+    COLOR(LightData, "m_Color", color),
+    FLD(LightData, "m_Intensity", F32, intensity),
+    FLD(LightData, "m_Range", F32, range),
+    FLD(LightData, "m_SpotAngle", F32, spot_angle),
+    FLD(LightData, "m_InnerSpotAngle", F32, inner_spot_angle),
+    FLD(LightData, "m_CookieSize", F32, cookie_size),
+    RADICAL_SER_STRUCT_OPT(LightData, "m_CookieSize2D", cookie_size_2d, &u::Vector2::kFields),
+    FLD(LightData, "m_Shadows.m_Type", I32, shadow_type),
+    FLD(LightData, "m_Shadows.m_Strength", F32, shadow_strength),
+    FLD(LightData, "m_Shadows.m_Bias", F32, shadow_bias),
+    FLD(LightData, "m_Shadows.m_NormalBias", F32, shadow_normal_bias),
+    FLD(LightData, "m_Shadows.m_NearPlane", F32, shadow_near_plane),
+    PPTR(LightData, "m_Cookie", cookie),
+    FLD(LightData, "m_RenderMode", I32, render_mode),
+    FLD(LightData, "m_CullingMask.m_Bits", U32, culling_mask),
+    FLD(LightData, "m_RenderingLayerMask", U32, rendering_layer_mask),
+    FLD(LightData, "m_BounceIntensity", F32, bounce_intensity),
+    FLD(LightData, "m_ColorTemperature", F32, color_temperature),
+    FLD(LightData, "m_UseColorTemperature", Bool, use_color_temperature),
+};
+TABLE(kLightTable, "Light", kLightFields);
+
+Object* load_light(ser::ObjectHandle h) {
+    LightData d;
+    if (!assets::db().load_into(h, kLightTable, &d)) return nullptr;
+    auto* l = new Light();
+    l->managed_class = assets::engine_class(int32_t(ClassID::Light));
+    l->enabled = d.enabled;
+    l->type = d.type;
+    l->color = {d.color.r, d.color.g, d.color.b, d.color.a};
+    l->intensity = d.intensity;
+    l->range = d.range;
+    l->spot_angle = d.spot_angle;
+    l->inner_spot_angle = d.inner_spot_angle;
+    l->cookie_size = d.cookie_size_2d.x > 0.0f ? d.cookie_size_2d.x : d.cookie_size;
+    l->shadows = d.shadow_type;
+    l->shadow_strength = d.shadow_strength;
+    l->shadow_bias = d.shadow_bias;
+    l->shadow_normal_bias = d.shadow_normal_bias;
+    l->shadow_near_plane = d.shadow_near_plane;
+    l->render_mode = d.render_mode;
+    l->culling_mask = d.culling_mask;
+    l->rendering_layer_mask = d.rendering_layer_mask;
+    l->bounce_intensity = d.bounce_intensity;
+    l->color_temperature = d.color_temperature;
+    l->use_color_temperature = d.use_color_temperature;
+    assets::adopt(h, l);
+    if (!d.cookie.null())
+        if (Object* c = assets::load(h.file, d.cookie)) l->cookie_id = c->instance_id;
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return l;
+}
+
+struct RenderSettingsData {
+    bool fog = false;
+    u::Color fog_color{0.5f, 0.5f, 0.5f, 1};
+    int32_t fog_mode = 3;
+    float fog_density = 0.01f, fog_start = 0.0f, fog_end = 300.0f;
+    u::Color sky{0.212f, 0.227f, 0.259f, 1}, equator{0.114f, 0.125f, 0.133f, 1}, ground{0.047f, 0.043f, 0.035f, 1};
+    float ambient_intensity = 1.0f;
+    int32_t ambient_mode = 0;
+    float probe[27] = {};
+    u::PPtr spot_cookie;
+};
+
+#define PROBE(i, name) FLD(RenderSettingsData, "m_AmbientProbe." name, F32, probe[i])
+const ser::Field kRenderSettingsFields[] = {
+    FLD(RenderSettingsData, "m_Fog", Bool, fog),
+    COLOR(RenderSettingsData, "m_FogColor", fog_color),
+    FLD(RenderSettingsData, "m_FogMode", I32, fog_mode),
+    FLD(RenderSettingsData, "m_FogDensity", F32, fog_density),
+    FLD(RenderSettingsData, "m_LinearFogStart", F32, fog_start),
+    FLD(RenderSettingsData, "m_LinearFogEnd", F32, fog_end),
+    COLOR(RenderSettingsData, "m_AmbientSkyColor", sky),
+    COLOR(RenderSettingsData, "m_AmbientEquatorColor", equator),
+    COLOR(RenderSettingsData, "m_AmbientGroundColor", ground),
+    FLD(RenderSettingsData, "m_AmbientIntensity", F32, ambient_intensity),
+    FLD(RenderSettingsData, "m_AmbientMode", I32, ambient_mode),
+    PPTR(RenderSettingsData, "m_SpotCookie", spot_cookie),
+    PROBE(0, "sh[ 0]"), PROBE(1, "sh[ 1]"), PROBE(2, "sh[ 2]"), PROBE(3, "sh[ 3]"), PROBE(4, "sh[ 4]"),
+    PROBE(5, "sh[ 5]"), PROBE(6, "sh[ 6]"), PROBE(7, "sh[ 7]"), PROBE(8, "sh[ 8]"), PROBE(9, "sh[ 9]"),
+    PROBE(10, "sh[10]"), PROBE(11, "sh[11]"), PROBE(12, "sh[12]"), PROBE(13, "sh[13]"), PROBE(14, "sh[14]"),
+    PROBE(15, "sh[15]"), PROBE(16, "sh[16]"), PROBE(17, "sh[17]"), PROBE(18, "sh[18]"), PROBE(19, "sh[19]"),
+    PROBE(20, "sh[20]"), PROBE(21, "sh[21]"), PROBE(22, "sh[22]"), PROBE(23, "sh[23]"), PROBE(24, "sh[24]"),
+    PROBE(25, "sh[25]"), PROBE(26, "sh[26]"),
+};
+#undef PROBE
+TABLE(kRenderSettingsTable, "RenderSettings", kRenderSettingsFields);
+
+Object* load_render_settings(ser::ObjectHandle h) {
+    RenderSettingsData d;
+    if (!assets::db().load_into(h, kRenderSettingsTable, &d)) return nullptr;
+    auto* rs = new RenderSettings();
+    rs->managed_class = assets::engine_class(int32_t(ClassID::RenderSettings));
+    rs->file = h.file->name();
+    rs->fog = d.fog;
+    rs->fog_color = {d.fog_color.r, d.fog_color.g, d.fog_color.b, d.fog_color.a};
+    rs->fog_mode = d.fog_mode;
+    rs->fog_density = d.fog_density;
+    rs->fog_start = d.fog_start;
+    rs->fog_end = d.fog_end;
+    rs->ambient_sky = {d.sky.r, d.sky.g, d.sky.b, d.sky.a};
+    rs->ambient_equator = {d.equator.r, d.equator.g, d.equator.b, d.equator.a};
+    rs->ambient_ground = {d.ground.r, d.ground.g, d.ground.b, d.ground.a};
+    rs->ambient_intensity = d.ambient_intensity;
+    rs->ambient_mode = d.ambient_mode;
+    std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
+    assets::adopt(h, rs);
+    if (!d.spot_cookie.null())
+        if (Object* c = assets::load(h.file, d.spot_cookie)) rs->spot_cookie_id = c->instance_id;
+    g_lights_generation++;
+    RLOG("light", "%s: RenderSettings ambient mode %d, sky (%.3f, %.3f, %.3f)", rs->file.c_str(), rs->ambient_mode,
+         double(rs->ambient_sky.r), double(rs->ambient_sky.g), double(rs->ambient_sky.b));
+    return rs;
+}
+
+Component* make_light() {
+    auto* l = new Light();
+    l->managed_class = assets::engine_class(int32_t(ClassID::Light));
+    return l;
+}
+
+Component* clone_light(const Component* src_c) {
+    auto* src = static_cast<const Light*>(src_c);
+    auto* l = new Light();
+    l->managed_class = assets::engine_class(int32_t(ClassID::Light));
+    l->enabled = src->enabled;
+    l->type = src->type;
+    l->color = src->color;
+    l->intensity = src->intensity;
+    l->range = src->range;
+    l->spot_angle = src->spot_angle;
+    l->inner_spot_angle = src->inner_spot_angle;
+    l->cookie_size = src->cookie_size;
+    l->bounce_intensity = src->bounce_intensity;
+    l->color_temperature = src->color_temperature;
+    l->use_color_temperature = src->use_color_temperature;
+    l->render_mode = src->render_mode;
+    l->culling_mask = src->culling_mask;
+    l->rendering_layer_mask = src->rendering_layer_mask;
+    l->shadows = src->shadows;
+    l->shadow_strength = src->shadow_strength;
+    l->shadow_bias = src->shadow_bias;
+    l->shadow_normal_bias = src->shadow_normal_bias;
+    l->shadow_near_plane = src->shadow_near_plane;
+    l->cookie_id = src->cookie_id;
+    return l;
+}
+
+const bool g_registered = [] {
+    assets::register_factory(ClassID::Light, load_light);
+    assets::register_factory(ClassID::RenderSettings, load_render_settings);
+    player::register_component_maker("UnityEngine.Light", make_light, clone_light);
+    return true;
+}();
+
+}  // namespace
+
+void note_light_changed() { g_lights_generation++; }
+
+}  // namespace radical::render

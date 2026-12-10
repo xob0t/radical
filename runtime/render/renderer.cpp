@@ -22,6 +22,7 @@
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"
+#include "render/lighting.h"
 #include "render/material.h"
 #include "render/ring_space.h"
 #include "render/sprite.h"
@@ -341,6 +342,73 @@ const Builtins& builtins() {
     return b;
 }
 
+// Unity's light uniforms, which the engine sets for ForwardBase and ForwardAdd passes from the lights that reach the
+// object (render/lighting.h). Outside those passes they are ordinary properties.
+struct LightIds {
+    enum Kind : uint8_t {
+        None = 0, LightPos0, LightColor0, WorldToLight, PosX, PosY, PosZ, Atten4, VertexColors,
+        SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
+    };
+    int32_t tex0, tex_b0;
+    std::vector<uint8_t> kinds;
+    LightIds() {
+        auto reg = [&](const char* name, Kind k) {
+            const int32_t id = property_id(name);
+            if (id < 0) return;
+            if (size_t(id) >= kinds.size()) kinds.resize(size_t(id) + 1, None);
+            kinds[size_t(id)] = k;
+        };
+        reg("_WorldSpaceLightPos0", LightPos0);
+        reg("_LightColor0", LightColor0);
+        reg("unity_WorldToLight", WorldToLight);
+        reg("_LightMatrix0", WorldToLight);
+        reg("unity_4LightPosX0", PosX);
+        reg("unity_4LightPosY0", PosY);
+        reg("unity_4LightPosZ0", PosZ);
+        reg("unity_4LightAtten0", Atten4);
+        reg("unity_LightColor", VertexColors);
+        reg("unity_SHAr", SHAr);
+        reg("unity_SHAg", SHAg);
+        reg("unity_SHAb", SHAb);
+        reg("unity_SHBr", SHBr);
+        reg("unity_SHBg", SHBg);
+        reg("unity_SHBb", SHBb);
+        reg("unity_SHC", SHC);
+        reg("unity_AmbientSky", AmbientSky);
+        reg("unity_AmbientEquator", AmbientEquator);
+        reg("unity_AmbientGround", AmbientGround);
+        reg("glstate_lightmodel_ambient", LightModelAmbient);
+        tex0 = property_id("_LightTexture0");
+        tex_b0 = property_id("_LightTextureB0");
+    }
+    uint8_t kind_of(int32_t id) const { return (id >= 0 && size_t(id) < kinds.size()) ? kinds[size_t(id)] : uint8_t(None); }
+};
+const LightIds& light_ids() {
+    static LightIds ids;
+    return ids;
+}
+
+// The light block of the lit pass being drawn (render/lighting.h); null outside ForwardBase/ForwardAdd draws.
+const LightBlock* g_lit_block = nullptr;
+const LightBlock kNoLights{};
+
+// _LightTexture0 / _LightTextureB0 of the lit pass being drawn, or null for any other texture.
+bool light_texture(int32_t prop, const LightBlock& b, gfx::Texture*& tex, gfx::Sampler& smp) {
+    const LightIds& ids = light_ids();
+    if (prop < 0) return false;
+    if (prop == ids.tex0) {
+        tex = b.tex0;
+        smp = b.sampler0;
+        return true;
+    }
+    if (prop == ids.tex_b0) {
+        tex = b.tex_b0;
+        smp = b.sampler_b0;
+        return true;
+    }
+    return false;
+}
+
 // "_MainTex_ST" and friends: values derived from a texture property.
 struct Derived {
     enum Kind : uint8_t { None, ST, TexelSize, HDR } kind = None;
@@ -486,6 +554,9 @@ void ensure_param_meta(const ProgramVariant& v) {
         for (const CBParam& cp : cb.params) {
             const uint8_t bk = bi.kind_of(cp.prop);
             cp.builtin_kind = bk;
+            cp.light_kind = light_ids().kind_of(cp.prop);
+            if (cp.light_kind)
+                v.light_reads |= cp.light_kind >= LightIds::AmbientSky ? 8 : cp.light_kind >= LightIds::SHAr ? 2 : 1;
             if (bk == Builtins::None) {
                 const Derived& d = derived(cp.prop);
                 cp.derived_kind = uint8_t(d.kind);
@@ -512,7 +583,50 @@ void ensure_param_meta(const ProgramVariant& v) {
             cp.fast_pack = fp;
         }
     }
+    for (const TexBinding& tb : v.textures)
+        if (tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) v.light_reads |= 4;
     v.param_meta_ready = true;
+}
+
+// What a pass's programs, as selected, read of the light inputs (ProgramVariant::light_reads).
+uint8_t light_reads_of(const ProgramVariant* vs, const ProgramVariant* ps) {
+    uint8_t r = 0;
+    for (const ProgramVariant* v : {vs, ps})
+        if (v) {
+            ensure_param_meta(*v);
+            r |= v->light_reads;
+        }
+    return r;
+}
+
+// The keywords Unity's forward path enables for a ForwardBase pass of a renderer without lightmaps: DIRECTIONAL,
+// LIGHTPROBE_SH (its ambient and SH lights come from the probe), and VERTEXLIGHT_ON when it has vertex lights.
+void add_base_keywords(std::vector<std::string>& kw, bool vertex_lights) {
+    kw.emplace_back("DIRECTIONAL");
+    kw.emplace_back("LIGHTPROBE_SH");
+    if (vertex_lights) kw.emplace_back("VERTEXLIGHT_ON");
+}
+
+constexpr uint8_t kHasAddPass = 0x80;
+
+const ShaderPass* add_pass_of(const SubShader& sub);
+void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads);
+
+// What a ForwardBase pass reads of the light inputs as Unity's forward path draws it: its programs selected with the
+// base keywords (with and without VERTEXLIGHT_ON), plus kHasAddPass when its shader has a ForwardAdd pass. 0: the pass
+// is light-blind and draws as an unlit one.
+uint8_t classify_lit_pass(const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+                          const std::vector<std::string>& keywords) {
+    static std::vector<std::string> kw;
+    uint8_t r = 0;
+    for (bool vl : {false, true}) {
+        kw.assign(keywords.begin(), keywords.end());
+        add_base_keywords(kw, vl);
+        r |= light_reads_of(select_variant(sd, pass.vs, kw), select_variant(sd, pass.ps, kw));
+    }
+    if (add_pass_of(sub)) r |= kHasAddPass;
+    if (r) note_lit_shader(sd, pass, r);
+    return r;
 }
 
 inline void write_fast_vec(const CBParam& cp, const float v[4], uint8_t* buf, size_t size) {
@@ -663,6 +777,34 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
     }
 }
 
+// Writes a light uniform from a lit pass's light block.
+void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uint8_t* buf, size_t size) {
+    if (cp.offset < 0 || size_t(cp.offset) >= size) return;
+    switch (kind) {
+        case LightIds::LightPos0: write_fast_vec(cp, b.light_pos, buf, size); return;
+        case LightIds::LightColor0: write_fast_vec(cp, b.light_color, buf, size); return;
+        case LightIds::WorldToLight: write_fast_mat(cp, b.world_to_light, buf, size); return;
+        case LightIds::PosX: write_fast_vec(cp, b.pos_x, buf, size); return;
+        case LightIds::PosY: write_fast_vec(cp, b.pos_y, buf, size); return;
+        case LightIds::PosZ: write_fast_vec(cp, b.pos_z, buf, size); return;
+        case LightIds::Atten4: write_fast_vec(cp, b.atten4, buf, size); return;
+        case LightIds::VertexColors: {
+            const size_t n = std::min<size_t>(8, size_t(std::max(1, cp.array_size)));
+            pack_param(cp, &b.vertex_colors[0][0], n, buf + cp.offset, size - size_t(cp.offset));
+            return;
+        }
+        case LightIds::SHAr: case LightIds::SHAg: case LightIds::SHAb: case LightIds::SHBr: case LightIds::SHBg:
+        case LightIds::SHBb: case LightIds::SHC:
+            write_fast_vec(cp, b.sh[kind - LightIds::SHAr], buf, size);
+            return;
+        case LightIds::AmbientSky: write_fast_vec(cp, b.ambient_sky, buf, size); return;
+        case LightIds::AmbientEquator: write_fast_vec(cp, b.ambient_equator, buf, size); return;
+        case LightIds::AmbientGround: write_fast_vec(cp, b.ambient_ground, buf, size); return;
+        case LightIds::LightModelAmbient: write_fast_vec(cp, b.lightmodel_ambient, buf, size); return;
+        default: return;
+    }
+}
+
 bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
     const Builtins& b = builtins();
     const uint8_t kind = b.kind_of(id);
@@ -781,6 +923,10 @@ Texture* texture_of(int32_t id, const Props& p) {
 
 void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* buf, size_t size) {
     if (cp.offset < 0 || size_t(cp.offset) >= size) return;
+    if (cp.light_kind && g_lit_block) {
+        write_light_param(cp.light_kind, cp, *g_lit_block, buf, size);
+        return;
+    }
     if (cp.builtin_kind != Builtins::None) {
         write_builtin_param(cp.builtin_kind, cp, e.world, *e.cam, buf, size);
         return;
@@ -986,6 +1132,12 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
         out.constants.push_back({stage, cb.slot, off, size_t(cb.size), next_cb_version()});
     }
     for (const TexBinding& tb : v.textures) {
+        gfx::Texture* lt = nullptr;
+        gfx::Sampler ls;
+        if (g_lit_block && light_texture(tb.prop, *g_lit_block, lt, ls)) {
+            out.textures.push_back({stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop), tb.sampler_slot, ls});
+            continue;
+        }
         if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
             gfx::Texture* g = p.sub->gpu ? p.sub->gpu : default_for(p.shader, tb.prop);
             out.textures.push_back({stage, tb.slot, g, tb.sampler_slot, p.sub->sampler});
@@ -1122,6 +1274,13 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
         dev->set_constants(stage, cb.slot, dst, sz);
     }
     for (const TexBinding& tb : v.textures) {
+        gfx::Texture* lt = nullptr;
+        gfx::Sampler ls;
+        if (g_lit_block && light_texture(tb.prop, *g_lit_block, lt, ls)) {
+            dev->set_texture(stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop));
+            if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, ls);
+            continue;
+        }
         if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
             gfx::Texture* g = p.sub->gpu ? p.sub->gpu : default_for(p.shader, tb.prop);
             dev->set_texture(stage, tb.slot, g);
@@ -1172,14 +1331,110 @@ void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
     draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
 }
 
-bool pass_drawn_by_camera(const ShaderPass& p) {
-    for (auto& t : p.tags)
-        if (strcasecmp(t.first.c_str(), "LightMode") == 0) {
-            const std::string& m = t.second;
-            return strcasecmp(m.c_str(), "Always") == 0 || strcasecmp(m.c_str(), "ForwardBase") == 0 ||
-                   strcasecmp(m.c_str(), "SRPDefaultUnlit") == 0;
+// Sprite meshes have no normals: Unity's SpriteRenderer gives a lit shader the normal (0, 0, -1) and the tangent
+// (1, 0, 0, -1). A lit draw without them reads those from a constant stream (stride 0) rather than the device's zeros,
+// which a lit shader would normalize into NaN. `attribs` has room for 18.
+const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall& out, gfx::VertexAttrib* attribs) {
+    bool has_n = false, has_t = false;
+    for (int i = 0; i < in.attrib_count; i++) {
+        has_n = has_n || in.attribs[i].semantic == gfx::Semantic::Normal;
+        has_t = has_t || in.attribs[i].semantic == gfx::Semantic::Tangent;
+    }
+    if ((has_n && has_t) || in.stream_count >= 16 || in.stream_count < 0 || in.attrib_count > 16) return in;
+    gfx::Device* dev = device();
+    static gfx::Device* buf_dev = nullptr;
+    static std::unique_ptr<gfx::Buffer>& buf = *new std::unique_ptr<gfx::Buffer>();  // never destroyed (exit order)
+    if (buf_dev != dev || !buf) {
+        const float data[8] = {0, 0, -1, 0, 1, 0, 0, -1};
+        buf = dev ? dev->create_buffer(gfx::BufferKind::Vertex, sizeof data, data, gfx::BufferUsage::Static) : nullptr;
+        buf_dev = dev;
+    }
+    if (!buf) return in;
+    out = in;
+    int n = 0;
+    for (; n < in.attrib_count; n++) attribs[n] = in.attribs[n];
+    const uint8_t s = uint8_t(in.stream_count);
+    if (!has_n) attribs[n++] = {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, s, 0};
+    if (!has_t) attribs[n++] = {gfx::Semantic::Tangent, 0, gfx::AttribFormat::Float32, 4, s, 16};
+    out.attribs = attribs;
+    out.attrib_count = n;
+    out.streams[s] = {buf.get(), 0, 0};
+    out.stream_count = in.stream_count + 1;
+    return out;
+}
+
+const ShaderPass* add_pass_of(const SubShader& sub) {
+    for (const ShaderPass& p : sub.passes)
+        if (p.type == 0 && light_mode_of(p) == LightMode::ForwardAdd) return &p;
+    return nullptr;
+}
+
+// Whether a camera pass is drawn lit for this camera: a ForwardBase pass whose programs (as `keywords` select them)
+// read a light input, or whose shader adds light passes, while lighting can change it (lighting_matters).
+bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+                    const std::vector<std::string>& keywords) {
+    if (pass.type != 0 || light_mode_of(pass) != LightMode::ForwardBase) return false;
+    // Classified once per (material, pass, keywords): the unlit path costs a lookup, not a variant selection.
+    uint8_t reads = 0;
+    if (mat) {
+        if (!mat->pass_cache_) mat->pass_cache_ = std::make_unique<Material::PassCaches>();
+        Material::PassCaches& pcs = *mat->pass_cache_;
+        size_t kw_key = 0;
+        if (&keywords != &mat->keywords)
+            for (const std::string& k : keywords) kw_key = kw_key * 1099511628211ull ^ std::hash<std::string>()(k);
+        const uint64_t ggen = global_keywords_generation();
+        Material::LitClass* hit = nullptr;
+        for (Material::LitClass& c : pcs.lit_class)
+            if (c.pass == &pass && c.sd == &sd && c.mat_kw_ver == mat->keywords_version && c.ggen == ggen &&
+                c.kw_key == kw_key)
+                hit = &c;
+        if (!hit) {
+            hit = &pcs.lit_class[pcs.lit_class_next];
+            pcs.lit_class_next = uint8_t((pcs.lit_class_next + 1) % 2);
+            *hit = Material::LitClass{&pass, &sd, mat->keywords_version, ggen, kw_key,
+                                      classify_lit_pass(sd, sub, pass, keywords)};
         }
-    return true;
+        reads = hit->reads;
+    } else {
+        reads = classify_lit_pass(sd, sub, pass, keywords);
+    }
+    if (!reads) return false;
+    return lighting_matters(uint8_t(reads & ~kHasAddPass));
+}
+
+// Draws a ForwardBase pass as Unity's forward path does: the base pass with the object's ambient, main directional
+// light and vertex lights, then the shader's ForwardAdd pass once per further per-pixel light, each with that light's
+// keyword. The slow path (no compiled plan); the plans' is draw_lit.
+void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
+                   const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
+                   const gfx::DrawCall& call) {
+    if (!pass_drawn_lit(mat, sd, sub, base, keywords)) {
+        draw_pass(sd, base, props, keywords, env, call);
+        return;
+    }
+    const ObjectLights& ol = object_lights();
+    gfx::DrawCall nc;
+    gfx::VertexAttrib na[18];
+    const gfx::DrawCall& c = with_default_normals(call, nc, na);
+    static std::vector<std::string> kw;
+    kw.assign(keywords.begin(), keywords.end());
+    add_base_keywords(kw, ol.vertex_lights);
+    g_lit_block = ol.base;
+    draw_pass(sd, base, props, kw, env, c);
+    if (const ShaderPass* add = ol.add_count ? add_pass_of(sub) : nullptr) {
+        for (uint32_t i = 0; i < ol.add_count; i++) {
+            kw.assign(keywords.begin(), keywords.end());
+            kw.emplace_back(add_kind_keyword(ol.add_kind[i]));
+            g_lit_block = ol.add[i];
+            draw_pass(sd, *add, props, kw, env, c);
+        }
+    }
+    g_lit_block = nullptr;
+}
+
+bool pass_drawn_by_camera(const ShaderPass& p) {
+    const LightMode m = light_mode_of(p);
+    return m == LightMode::Unlit || m == LightMode::ForwardBase;
 }
 
 // A mesh draw call and the attribute list it points at.
@@ -1451,6 +1706,11 @@ void draw_item(Item& it) {
         if (!pass_drawn_by_camera(pass)) continue;
         const bool to_page = !copied || pass_binds(sd, pass, q.material->keywords, it.sub.prop);
         if (to_page ? !page_ok : !source_ok) continue;
+        if (light_mode_of(pass) == LightMode::ForwardBase) {
+            draw_pass_lit(q.material, sd, *sub, pass, p, q.material->keywords, env,
+                          to_page ? page_mc.call : source_mc.call);
+            continue;
+        }
         draw_pass(sd, pass, p, q.material->keywords, env, to_page ? page_mc.call : source_mc.call);
     }
 }
@@ -2392,14 +2652,38 @@ void draw_quad_run(Item& it, const DrawEnv& identity_env) {
         Props p = props_of(it, &sd);
         for (const ShaderPass& pass : sub->passes) {
             if (!pass_drawn_by_camera(pass)) continue;
+            if (light_mode_of(pass) == LightMode::ForwardBase) {
+                draw_pass_lit(q.material, sd, *sub, pass, p, q.material->keywords, identity_env, c);
+                continue;
+            }
             draw_pass(sd, pass, p, q.material->keywords, identity_env, c);
         }
     }
     release_item(it);
 }
 
+// A queued mesh's world bounds, for the point and spot lights that may reach it.
+void queued_bounds(const void* ctx, Vector3& center, Vector3& extents) {
+    const Queued& q = *static_cast<const Queued*>(ctx);
+    const Mesh* mesh = q.mesh;
+    if (!mesh || mesh->is_destroyed()) {
+        center = {q.matrix.m[12], q.matrix.m[13], q.matrix.m[14]};
+        extents = {0, 0, 0};
+        return;
+    }
+    const Matrix4& m = q.matrix;
+    const Vector3 lc = mesh->center, le = mesh->extents;
+    center = m.point(lc);
+    extents = {std::fabs(m.m[0]) * le.x + std::fabs(m.m[4]) * le.y + std::fabs(m.m[8]) * le.z,
+               std::fabs(m.m[1]) * le.x + std::fabs(m.m[5]) * le.y + std::fabs(m.m[9]) * le.z,
+               std::fabs(m.m[2]) * le.x + std::fabs(m.m[6]) * le.y + std::fabs(m.m[10]) * le.z};
+}
+
 void draw_items(Camera* cam, std::vector<Item>& items) {
     if (items.empty()) return;
+    // Each queued item is lit by its layer and bounds (Graphics.DrawMesh's layer).
+    LightTarget target;
+    ScopedLightTarget scoped_target(&target);
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
     if (Transform* t = cam->game_object ? cam->game_object->transform() : nullptr) {
         cam_pos = t->position();
@@ -2438,6 +2722,9 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         cand.clear();
         Item& it = *k.it;
         Queued& q = *it.q;
+        target.layer = q.layer;
+        target.bounds = q.quad_data ? nullptr : &queued_bounds;
+        target.ctx = &q;
         if (q.quad_data) {
             flush_batch(batch);
             draw_quad_run(it, identity_env);
@@ -2458,7 +2745,8 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 only = &pass;
             }
         uint32_t vc = 0, ic = 0;
-        if (!batching || passes != 1 || subshader_disables_batching(*sub) || !batchable_mesh(it.mesh, q.submesh, vc, ic)) {
+        if (!batching || passes != 1 || pass_drawn_lit(q.material, sd, *sub, *only, q.material->keywords) ||
+            subshader_disables_batching(*sub) || !batchable_mesh(it.mesh, q.submesh, vc, ic)) {
             flush_batch(batch);
             draw_item(it);
             release_item(it);
@@ -2529,6 +2817,7 @@ void render_camera_scene(Camera* cam) {
     auto* target = (cam->target_texture && !cam->target_texture->is_destroyed())
                        ? dynamic_cast<RenderTexture*>(cam->target_texture)
                        : nullptr;
+    begin_camera_lighting();
     std::vector<Item> items = resolve_queue(cam);
     g_active = target;
     bind_device_target(target);
@@ -2760,6 +3049,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             }
             scene = src;
         }
+        begin_camera_lighting();
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
@@ -3575,6 +3865,21 @@ bool is_cpu_affine_matrix(const Matrix4& m) { return cpu_affine_matrix(m); }
 
 namespace {
 
+// Logs, once per shader, a ForwardBase pass drawn lit and what its programs read.
+void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads) {
+    static std::unordered_map<const ShaderData*, bool> seen;
+    if (!seen.emplace(&sd, true).second) return;
+    RLOG("light", "%s: pass '%s' is lit (reads%s%s%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
+         (reads & 1) ? " light uniforms" : "", (reads & 2) ? " ambient SH" : "", (reads & 4) ? " light textures" : "",
+         (reads & 8) ? " ambient colours" : "", (reads & 0x0f) ? "" : " no light input",
+         (reads & kHasAddPass) ? "; has ForwardAdd" : "");
+}
+
+// A lit material's draws merge only when lighting can't change them for this camera (no light, and no non-zero
+// ambient its programs read): then each renderer is drawn exactly as an unlit one. Otherwise every renderer has its
+// own lights and is drawn on its own.
+bool lit_batches_now(const Material::PassCache& pc) { return !pc.lit_base || !lighting_matters(pc.light_reads); }
+
 // Resolves (and caches on Material) the single drawable pass's variants, paired programs, and
 // batching eligibility for (mat, extra_keywords, camera_pass_only). Returns nullptr when
 // extra_keywords has >1 entries (caller falls back to uncached lookup).
@@ -3615,6 +3920,8 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.allows_geom_batch = false;
         pc.drawable_pass_checked = false;
         pc.has_drawable_pass = false;
+        pc.lit_base = false;
+        pc.light_reads = 0;
         pc.vs_channel_mask = 0xffffu;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
@@ -3652,6 +3959,14 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
                 pc.valid_single_pass = true;
                 pc.single_pass_index = only_idx;
                 pc.grab_pass_index = grab_idx;
+                // Lit only where the camera draws it (other callers, uGUI, draw every pass as they find it), and only
+                // when the programs read a light input or the shader adds light passes: a ForwardBase pass that
+                // reads none (an unlit Shader Graph's) is an unlit pass.
+                if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
+                    const uint8_t r = classify_lit_pass(sd, *sub, pass, *kws);
+                    pc.light_reads = uint8_t(r & ~kHasAddPass);
+                    pc.lit_base = r != 0;
+                }
                 pc.vs = vs;
                 pc.ps = ps;
                 pc.programs = pp;
@@ -3681,6 +3996,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
     }
     if (need_batch_flags && !pc.batch_checked) {
         pc.batch_checked = true;
+        // Lit materials: see batches_now() (whether lights matter is the camera's, not the material's).
         if (pc.valid_single_pass && pc.grab_pass_index < 0 && !subshader_disables_batching(*sub) &&
             programs_allow_batching(pc.programs.vs, pc.programs.ps)) {
             pc.allows_geom_batch = true;
@@ -3708,7 +4024,7 @@ bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pas
     const SubShader* sub = sd.active();
     if (!sub) return false;
     const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, camera_pass_only, true);
-    if (!pc) return false;
+    if (!pc || !lit_batches_now(*pc)) return false;
     const bool ok = flip_is_identity ? pc->allows_sprite_cpu_xform : pc->allows_cpu_xform;
     if (ok && out_order) std::memcpy(out_order, pc->cpu_xform_order, 3);
     return ok;
@@ -3724,7 +4040,7 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
     if (!sub) return false;
     if (const Material::PassCache* pc =
             resolve_material_pass_cache(mat, sd, sub, extra_keywords, camera_pass_only, true)) {
-        return pc->allows_geom_batch;
+        return pc->allows_geom_batch && lit_batches_now(*pc);
     }
     if (subshader_disables_batching(*sub)) return false;
     const gfx::Device* dev = device();
@@ -4005,7 +4321,7 @@ struct Material::PassDrawPlan {
         const CBParam* cp = nullptr;
     };
     struct TexPlan {
-        enum Kind : uint8_t { SpriteMain, MatProp, Global, DefaultOnly } kind = DefaultOnly;
+        enum Kind : uint8_t { SpriteMain, MatProp, Global, DefaultOnly, LightTex0, LightTexB0 } kind = DefaultOnly;
         gfx::Stage stage = gfx::Stage::Fragment;
         int slot = 0;
         int sampler_slot = -1;
@@ -4069,6 +4385,8 @@ struct Material::PassDrawPlan {
     std::vector<EnvPatch> per_cam_env_patches;
     std::vector<EnvPatch> per_time_env_patches;
     std::vector<EnvPatch> per_draw_env_patches;
+    std::vector<EnvPatch> per_light_patches;  // lit plans: the light uniforms, rewritten when the light block changes
+    uint64_t last_light_ver = ~uint64_t(0);
     std::vector<MatPatch> mat_patches;
     std::vector<MatPatch> mat_st_patches;
     std::vector<TexelPatch> texel_patches;
@@ -4176,7 +4494,7 @@ enum class DrawPlanKind : uint8_t { Direct, PlainSprite, PlainParticle, PlainPar
 
 void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material, const ShaderData& sd,
                           const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
-                          DrawPlanKind kind) {
+                          DrawPlanKind kind, bool lit) {
     ensure_param_meta(vs);
     ensure_param_meta(ps);
     plan = Material::PassDrawPlan{};
@@ -4215,6 +4533,10 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
 
             for (const CBParam& cp : cb.params) {
                 if (cp.offset < 0 || size_t(cp.offset) >= sz) continue;
+                if (lit && cp.light_kind) {
+                    plan.per_light_patches.push_back({cb_idx, &cp});
+                    continue;
+                }
                 const uint8_t bk = cp.builtin_kind;
                 if (bk != Builtins::None) {
                     if (bk == Builtins::WorldTransformParams) {
@@ -4324,6 +4646,12 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
 
         for (const TexBinding& tb : v.textures) {
+            if (lit && tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) {
+                const auto k = tb.prop == light_ids().tex0 ? Material::PassDrawPlan::TexPlan::LightTex0
+                                                           : Material::PassDrawPlan::TexPlan::LightTexB0;
+                plan.textures.push_back({k, stage, tb.slot, tb.sampler_slot, -1, tb.prop, nullptr});
+                continue;
+            }
             rec_read_prop(tb.prop);
             if ((plain_sprite && sids.is_override(tb.prop)) || (plain_particle && is_particle_override(tb.prop))) {
                 const auto kind = (override_main_tex && tb.prop == sids.main_tex)
@@ -4442,7 +4770,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
     }
     if (need_build) {
         if (!plan_ptr) plan_ptr.reset(new Material::PassDrawPlan());
-        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, kind);
+        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, kind, pc.lit);
     }
 
     Material::PassDrawPlan& plan = *plan_ptr;
@@ -4540,7 +4868,32 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             plan.last_draw_cam_ver = cam.gl_ver;
         }
     }
+
+    if (!plan.per_light_patches.empty()) {
+        const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
+        if (plan.last_light_ver != lb.version) {
+            for (const auto& ep : plan.per_light_patches) {
+                auto& cb = plan.cbs[ep.cb_idx];
+                write_light_param(ep.cp->light_kind, *ep.cp, lb, cb.bytes.data(), cb.bytes.size());
+                cb.version = next_cb_version();
+            }
+            plan.last_light_ver = lb.version;
+        }
+    }
     return plan;
+}
+
+// A lit plan's _LightTexture0 / _LightTextureB0, from the light block being drawn.
+void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp) {
+    const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
+    const bool b0 = tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0;
+    gfx::Texture* g = b0 ? lb.tex_b0 : lb.tex0;
+    if (!g) {
+        if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+        g = tp.default_gpu;
+    }
+    dev->set_texture(tp.stage, tp.slot, g);
+    if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, b0 ? lb.sampler_b0 : lb.sampler0);
 }
 
 inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
@@ -4598,6 +4951,11 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
+                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+                bind_plan_light_texture(dev, sd, tp);
+                continue;
+            }
             Texture* t = nullptr;
             switch (tp.kind) {
                 case Material::PassDrawPlan::TexPlan::SpriteMain:
@@ -4615,6 +4973,8 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
                     }
                     break;
                 case Material::PassDrawPlan::TexPlan::DefaultOnly:
+                case Material::PassDrawPlan::TexPlan::LightTex0:
+                case Material::PassDrawPlan::TexPlan::LightTexB0:
                     break;
             }
             gfx::Texture* g = t ? t->gpu() : nullptr;
@@ -4903,6 +5263,11 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
+                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+                bind_plan_light_texture(dev, sd, tp);
+                continue;
+            }
             Texture* t = nullptr;
             if (const ActiveOvr* o = find_ovr(tp.prop)) {
                 Texture* bt = o->pv ? o->pv->texture() : o->tex;
@@ -4924,6 +5289,8 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                         }
                         break;
                     case Material::PassDrawPlan::TexPlan::DefaultOnly:
+                    case Material::PassDrawPlan::TexPlan::LightTex0:
+                    case Material::PassDrawPlan::TexPlan::LightTexB0:
                         break;
                 }
             }
@@ -4973,6 +5340,122 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
     dev->draw(geometry);
 }
 
+// --- lit draws ----------------------------------------------------------------------------------------------------
+
+}  // namespace
+
+// A lit material's passes as plans draw them: entry 0/1 the ForwardBase pass without/with VERTEXLIGHT_ON, 2.. the
+// ForwardAdd pass per AddKind. Each is a PassCache (variants, programs, plans) marked lit, resolved on first use.
+struct Material::LitPasses {
+    int32_t shader_id = 0;
+    const ShaderData* sd = nullptr;
+    const SubShader* sub = nullptr;
+    const gfx::Device* dev = nullptr;
+    uint64_t global_kw_gen = ~uint64_t(0);
+    uint64_t mat_kw_ver = 0;
+    size_t mat_kw_count = 0;
+    int base_index = -1;
+    int add_index = -1;
+    static constexpr int kEntries = 2 + int(AddKind::Count);
+    Material::PassCache entries[kEntries];
+    bool resolved[kEntries] = {};
+};
+
+void Material::LitPassesDeleter::operator()(Material::LitPasses* p) const { delete p; }
+
+namespace {
+
+Material::LitPasses& lit_passes(const Material* mat, const ShaderData& sd, const SubShader* sub, int base_index) {
+    if (!mat->pass_cache_) mat->pass_cache_ = std::make_unique<Material::PassCaches>();
+    auto& lp = mat->pass_cache_->lit;
+    if (!lp) lp.reset(new Material::LitPasses());
+    Material::LitPasses& l = *lp;
+    const gfx::Device* dev = device();
+    const uint64_t ggen = global_keywords_generation();
+    if (l.shader_id != mat->shader->instance_id || l.sd != &sd || l.sub != sub || l.dev != dev ||
+        l.global_kw_gen != ggen || l.mat_kw_ver != mat->keywords_version || l.mat_kw_count != mat->keywords.size() ||
+        l.base_index != base_index) {
+        l.shader_id = mat->shader->instance_id;
+        l.sd = &sd;
+        l.sub = sub;
+        l.dev = dev;
+        l.global_kw_gen = ggen;
+        l.mat_kw_ver = mat->keywords_version;
+        l.mat_kw_count = mat->keywords.size();
+        l.base_index = base_index;
+        const ShaderPass* add = add_pass_of(*sub);
+        l.add_index = add ? int(add - sub->passes.data()) : -1;
+        for (int i = 0; i < Material::LitPasses::kEntries; i++) {
+            l.entries[i] = Material::PassCache{};
+            l.resolved[i] = false;
+        }
+    }
+    return l;
+}
+
+Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, const ShaderData& sd, const SubShader* sub,
+                               int entry) {
+    Material::PassCache& pc = l.entries[entry];
+    if (!l.resolved[entry]) {
+        l.resolved[entry] = true;
+        pc.lit = true;
+        const int pass_index = entry < 2 ? l.base_index : l.add_index;
+        if (pass_index >= 0) {
+            static std::vector<std::string> kw;
+            kw.assign(mat->keywords.begin(), mat->keywords.end());
+            if (entry < 2) {
+                add_base_keywords(kw, entry == 1);
+            } else {
+                kw.emplace_back(add_kind_keyword(AddKind(entry - 2)));
+            }
+            const ShaderPass& pass = sub->passes[size_t(pass_index)];
+            const ProgramVariant* vs = select_variant(sd, pass.vs, kw);
+            const ProgramVariant* ps = select_variant(sd, pass.ps, kw);
+            if (vs && ps) {
+                const PairPrograms pp = pair_programs(*vs, *ps);
+                if (pp.vs && pp.ps) {
+                    pc.vs = vs;
+                    pc.ps = ps;
+                    pc.programs = pp;
+                    pc.single_pass_index = pass_index;
+                    pc.valid_single_pass = true;
+                }
+            }
+        }
+    }
+    return pc.valid_single_pass ? &pc : nullptr;
+}
+
+// Draws a lit material (its camera pass is ForwardBase, `base_index`) for the current light target: the base pass,
+// then one ForwardAdd pass per further per-pixel light. `exec(pass, pass_cache, call)` draws one of them the way the
+// caller's fast path draws its single pass.
+template <class Exec>
+void draw_lit(const Material* material, const ShaderData& sd, const SubShader* sub, Material::PassCache& base_pc,
+              const gfx::DrawCall& call, Exec&& exec) {
+    const int base_index = base_pc.single_pass_index;
+    if (!lighting_matters(base_pc.light_reads)) {
+        // No light and no ambient it reads: the unlit draw, as before lights existed.
+        exec(sub->passes[size_t(base_index)], base_pc, call);
+        return;
+    }
+    Material::LitPasses& lp = lit_passes(material, sd, sub, base_index);
+    const ObjectLights& ol = object_lights();
+    gfx::DrawCall nc;
+    gfx::VertexAttrib na[18];
+    const gfx::DrawCall& c = with_default_normals(call, nc, na);
+    if (Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0)) {
+        g_lit_block = ol.base;
+        exec(sub->passes[size_t(base_index)], *b, c);
+    }
+    for (uint32_t i = 0; i < ol.add_count && lp.add_index >= 0; i++) {
+        if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
+            g_lit_block = ol.add[i];
+            exec(sub->passes[size_t(lp.add_index)], *a, c);
+        }
+    }
+    g_lit_block = nullptr;
+}
+
 }  // namespace
 
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
@@ -4989,6 +5472,19 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
             resolve_material_pass_cache(material, sd, sub, extra_keywords, camera_pass_only, false);
         pc && pc->valid_single_pass) {
         if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+        if (pc->lit_base) {
+            const bool plan = !override_props && draw_plan_enabled();
+            Props props{override_props, &material->props, &sd, nullptr};
+            DrawEnv env = plan ? DrawEnv{} : make_env(world);
+            draw_lit(material, sd, sub, *pc, call,
+                     [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
+                         if (plan)
+                             execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr, world, c);
+                         else
+                             draw_pass_resolved(dev, pass, *lpc.vs, *lpc.ps, lpc.programs, props, env, c);
+                     });
+            return true;
+        }
         if (pc->programs.vs && pc->programs.ps) {
             if (!override_props && draw_plan_enabled()) {
                 execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
@@ -5007,6 +5503,10 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     for (const ShaderPass& pass : sub->passes) {
         if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, call);
+            continue;
+        }
         draw_pass(sd, pass, props, *kws, env, call);
     }
     return true;
@@ -5025,6 +5525,14 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+            if (pc->lit_base) {
+                draw_lit(material, sd, sub, *pc, call,
+                         [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
+                             execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::PlainSprite, main_tex,
+                                                    world, c, world_is_identity);
+                         });
+                return true;
+            }
             if (pc->programs.vs && pc->programs.ps) {
                 execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
                                        DrawPlanKind::PlainSprite, main_tex, world, call, world_is_identity);
@@ -5064,6 +5572,15 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+            if (pc->lit_base) {
+                draw_lit(material, sd, sub, *pc, call,
+                         [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
+                             execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, pass, lpc, main_tex,
+                                                                          alpha_tex, sec_tex, sec_count, mpb, world, c,
+                                                                          world_is_identity);
+                         });
+                return true;
+            }
             if (pc->programs.vs && pc->programs.ps) {
                 execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, sub->passes[size_t(pc->single_pass_index)],
                                                              *pc, main_tex, alpha_tex, sec_tex, sec_count, mpb, world,
@@ -5091,9 +5608,17 @@ bool submit_plain_particle_draw(Material* material, Texture* override_tex, const
         if (Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, true, false);
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
+            const DrawPlanKind kind = override_tex ? DrawPlanKind::PlainParticleTex : DrawPlanKind::PlainParticle;
+            if (pc->lit_base) {
+                draw_lit(material, sd, sub, *pc, call,
+                         [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
+                             execute_pass_draw_plan(dev, material, sd, pass, lpc, kind, override_tex,
+                                                    Matrix4::identity(), c, true);
+                         });
+                return true;
+            }
             if (pc->programs.vs && pc->programs.ps) {
-                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
-                                       override_tex ? DrawPlanKind::PlainParticleTex : DrawPlanKind::PlainParticle,
+                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc, kind,
                                        override_tex, Matrix4::identity(), call, true);
             }
             return true;
@@ -5664,6 +6189,10 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     DrawEnv env = make_env(world);
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
+        if (light_mode_of(pass) == LightMode::ForwardBase) {
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, mc.call);
+            continue;
+        }
         draw_pass(sd, pass, props, *kws, env, mc.call);
     }
 }

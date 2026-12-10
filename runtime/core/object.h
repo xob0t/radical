@@ -82,6 +82,9 @@ enum class ClassID : int32_t {
     CapsuleCollider2D = 70,
     PlatformEffector2D = 251,
     SpringJoint2D = 231,
+    // Lighting (runtime/render/lighting.h).
+    Light = 108,
+    RenderSettings = 104,
     // 3D colliders as data (bindings/box_collider.cpp).
     BoxCollider = 65,
     // ParticleSystem (runtime/particles).
@@ -1042,6 +1045,7 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::RenderTexture:
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
+        case ClassID::RenderSettings:
             return false;
         default:
             return true;
@@ -1073,6 +1077,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::CapsuleCollider2D:
         case ClassID::PlatformEffector2D:
         case ClassID::SpringJoint2D:
+        case ClassID::Light:
         case ClassID::BoxCollider:
             return true;
         default:

@@ -404,6 +404,12 @@ public:
         bool allows_geom_batch = false;
         bool drawable_pass_checked = false;
         bool has_drawable_pass = false;
+        // The single camera pass is a ForwardBase pass whose programs read a light input, or whose shader has a
+        // ForwardAdd pass: drawn lit (render/lighting.h) through LitPasses when lighting_matters(light_reads).
+        bool lit_base = false;
+        uint8_t light_reads = 0;  // the selected camera pass's ProgramVariant::light_reads
+        // A LitPasses entry: its plans write the light uniforms and bind the light textures.
+        bool lit = false;
         uint16_t vs_channel_mask = 0xffffu;
         uint8_t cpu_xform_order[3] = {1, 0, 2};
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
@@ -411,9 +417,28 @@ public:
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle_tex;
     };
+    // The lit passes of a material whose camera pass is ForwardBase (renderer.cpp): the base pass without and with
+    // VERTEXLIGHT_ON, and the ForwardAdd pass per light type.
+    struct LitPasses;
+    struct LitPassesDeleter {
+        void operator()(LitPasses*) const;
+    };
+    // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
+    // renderer.cpp's classify_lit_pass found it for these keywords.
+    struct LitClass {
+        const void* pass = nullptr;
+        const void* sd = nullptr;
+        uint64_t mat_kw_ver = 0;
+        uint64_t ggen = ~uint64_t(0);
+        size_t kw_key = 0;
+        uint8_t reads = 0;
+    };
     struct PassCaches {
         PassCache slots[2];
         std::string slot1_extra_kw;
+        std::unique_ptr<LitPasses, LitPassesDeleter> lit;
+        LitClass lit_class[2];
+        uint8_t lit_class_next = 0;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
 

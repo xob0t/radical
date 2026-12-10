@@ -418,6 +418,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
+  # Forward lighting: falloff, spherical harmonics, spot matrix, and pixel/vertex/SH light assignment.
+  radical_add_test(lighting SOURCES tests/render/lighting_test.cpp RUNTIME)
   # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
   radical_add_test(sprite_batch SOURCES tests/render/sprite_batch_test.cpp RUNTIME)
   # SpriteShapeRenderer static GPU geometry cache: Prepare upload, zero-write replay, tint reuse, invalidation.
