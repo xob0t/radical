@@ -2662,6 +2662,46 @@ bool find_matches(GameObject* go, std::string_view parents, bool has_parents, bo
     }
     return !rooted || !t->parent;
 }
+
+// Whether `a` comes before `b` in a depth-first walk of the hierarchy (parents first, siblings in order); roots by
+// creation.
+bool hierarchy_before(GameObject* a, GameObject* b) {
+    Transform* ta = a->transform();
+    Transform* tb = b->transform();
+    if (!ta || !tb) return a->creation < b->creation;
+    auto depth = [](Transform* t) {
+        int d = 0;
+        for (; t->parent; t = t->parent) d++;
+        return d;
+    };
+    int da = depth(ta), db = depth(tb);
+    // Walk the deeper one up to the other's depth: if it lands on the other, the other is its ancestor (first).
+    Transform* ua = ta;
+    Transform* ub = tb;
+    for (; da > db; da--) ua = ua->parent;
+    for (; db > da; db--) ub = ub->parent;
+    if (ua == ub) return ta != tb && ua == ta;
+    while (ua->parent != ub->parent) {
+        ua = ua->parent;
+        ub = ub->parent;
+    }
+    if (!ua->parent) {
+        GameObject* ra = ua->game_object;
+        GameObject* rb = ub->game_object;
+        return ra && rb ? ra->creation < rb->creation : ra != nullptr;
+    }
+    for (Transform* ch : ua->parent->children) {
+        if (ch == ua) return true;
+        if (ch == ub) return false;
+    }
+    return false;
+}
+
+// Unity's order among matches: its active-object list, in the order objects became active.
+bool find_before(GameObject* a, GameObject* b) {
+    if (a->activation_seq != b->activation_seq) return a->activation_seq < b->activation_seq;
+    return hierarchy_before(a, b);
+}
 }  // namespace
 
 GameObject* find_game_object(std::string_view path) {
@@ -2676,14 +2716,12 @@ GameObject* find_game_object(std::string_view path) {
     const size_t h = std::hash<std::string_view>()(name);
     auto it = std::lower_bound(g_find.named.begin(), g_find.named.end(), h,
                                [](const FindEntry& e, size_t v) { return e.hash < v; });
-    for (; it != g_find.named.end() && it->hash == h; ++it) {
-        if (it->go->name == name && find_matches(it->go, parents, has_parents, rooted)) {
+    for (; it != g_find.named.end() && it->hash == h; ++it)
+        if (it->go->name == name && (!best || find_before(it->go, best)) &&
+            find_matches(it->go, parents, has_parents, rooted))
             best = it->go;
-            break;
-        }
-    }
     for (GameObject* go : g_find.unnamed)
-        if (go->name == name && (!best || go->creation < best->creation) && find_matches(go, parents, has_parents, rooted))
+        if (go->name == name && (!best || find_before(go, best)) && find_matches(go, parents, has_parents, rooted))
             best = go;
     return best;
 }

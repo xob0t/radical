@@ -1,0 +1,88 @@
+// GameObject.Find: active objects only, a name or a '/' path of names (a leading '/' from a root), which of several
+// same-named objects it returns (scene objects, objects made at run time, one deactivated and activated again), and
+// renamed and destroyed objects. The scene part is made by ConformanceBuild (FindTag marks each candidate).
+using UnityEngine;
+
+namespace RadicalConformance
+{
+    public class FindProbe : Probe
+    {
+        public GameObject enemy1, enemy2, dup1;
+        GameObject m_runtimeDup, m_runtimeEnemy;
+        public override int Frames { get { return 8; } }
+
+        static string Id(GameObject go)
+        {
+            if (go == null) return "null";
+            FindTag t = go.GetComponent<FindTag>();
+            return t != null ? t.id : go.name;
+        }
+
+        void Log(string query)
+        {
+            Conf.Begin("find");
+            Conf.Add("frame", Frame);
+            Conf.Add("query", "'" + query + "'");
+            Conf.Add("found", Id(GameObject.Find(query)));
+            Conf.End();
+        }
+
+        GameObject Made(string name, string id)
+        {
+            var go = new GameObject(name);
+            go.AddComponent<FindTag>().id = id;
+            return go;
+        }
+
+        protected override void Step()
+        {
+            switch (Frame)
+            {
+                case 0:
+                    foreach (string q in new[]
+                             {
+                                 "Enemy", "Level/Enemies/Enemy", "Enemies/Enemy", "/Probes/find/Level/Enemies/Enemy",
+                                 "/Level/Enemies/Enemy", "Level/Enemy", "Ghost", "Deep", "Off/Deep", "Nobody", "Dup",
+                                 "Boss", "/Probes", "Probes", "find/HUD", "/HUD"
+                             })
+                        Log(q);
+                    break;
+                case 1:
+                    m_runtimeDup = Made("Dup", "runtimeDup");
+                    m_runtimeEnemy = Made("Enemy", "runtimeEnemy");
+                    Log("Dup");
+                    Log("Enemy");
+                    break;
+                case 2:
+                    dup1.SetActive(false);
+                    enemy1.SetActive(false);
+                    Log("Dup");
+                    Log("Enemy");
+                    break;
+                case 3:
+                    dup1.SetActive(true);
+                    enemy1.SetActive(true);
+                    Log("Dup");
+                    Log("Enemy");
+                    break;
+                case 4:
+                    enemy2.name = "Renamed";
+                    Log("Renamed");
+                    Log("Enemy");
+                    break;
+                case 5:
+                    Destroy(enemy1);
+                    Destroy(m_runtimeDup);
+                    Log("Enemy");
+                    Log("Dup");
+                    break;
+                case 6:
+                    Log("Enemy");
+                    Log("Dup");
+                    Destroy(m_runtimeEnemy);
+                    Finish();
+                    break;
+            }
+        }
+    }
+}

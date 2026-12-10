@@ -1135,9 +1135,18 @@ void notify_ui_structure_changed_for(const GameObject* go) {
     notify_ui_structure_changed();
 }
 
+namespace {
+std::atomic<uint32_t> g_activation_seq{0};
+// The number a refresh_active_in_hierarchy call gives every GameObject it activates (0: none taken yet).
+thread_local uint32_t t_activation_batch = 0;
+}  // namespace
+
+uint32_t next_activation_seq() noexcept { return g_activation_seq.fetch_add(1, std::memory_order_relaxed) + 1; }
+
 void GameObject::apply_active_in_hierarchy(bool v) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
+    if (changed && v) activation_seq = t_activation_batch ? t_activation_batch : next_activation_seq();
     if (changed && activity_observer_mask_ != 0) {
         if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         notify_activity_changed(this);
@@ -1162,7 +1171,12 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
         notify_activity_changed(this);
     }
     if (!changed && !force_children) return;
+    // One activation number for this GameObject and every descendant this activates.
+    const uint32_t outer_batch = t_activation_batch;
+    if (v && !outer_batch) t_activation_batch = next_activation_seq();
+    if (changed && v) activation_seq = t_activation_batch;
     propagate_active_to_children(transform(), v, force_children);
+    t_activation_batch = outer_batch;
 }
 
 void GameObject::set_active_self(bool active) {

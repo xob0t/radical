@@ -1,5 +1,5 @@
 // GameObject.Find (player::find_game_object): active scene objects only, by name or by a '/' path (a leading '/' from a
-// root), the earliest made of several; the index follows objects made, destroyed, renamed, activated and deactivated.
+// root), of several the one active first (Unity's active list; tests/conformance's find probe records Unity's); the index follows objects made, destroyed, renamed, activated and deactivated.
 // Also times a call against the registry scan it replaced, with many objects (printed, not checked). Headless.
 #include <chrono>
 #include <cstdio>
@@ -87,8 +87,16 @@ int main() {
     enemies->set_active_self(false);
     expect(player::find_game_object("Enemy") == nullptr, "nor those under an inactive parent");
     enemies->set_active_self(true);
+    expect(player::find_game_object("Enemy") == b, "activated together again: in hierarchy order");
     a->set_active_self(true);
-    expect(player::find_game_object("Enemy") == a, "active again");
+    expect(player::find_game_object("Enemy") == b, "one activated again goes after the others (Unity's active list)");
+    GameObject* late_enemy = make("Enemy");
+    expect(player::find_game_object("Enemy") == b, "a new one after those already active");
+    retire_object(late_enemy);
+    // A subtree activated at once: its objects in hierarchy order (parents first, siblings in order).
+    enemies->set_active_self(false);
+    enemies->set_active_self(true);
+    expect(player::find_game_object("Enemy") == a, "a subtree activated at once: siblings in order");
 
     a->name = "Dead";
     expect(player::find_game_object("Enemy") == b && player::find_game_object("Dead") == a, "a rename");

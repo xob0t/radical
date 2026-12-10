@@ -285,8 +285,9 @@ void note_cancellation_token_created(MonoBehaviour* mb);
 // GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag.
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag);
 // GameObject.Find: the first active scene GameObject named `path`; a path with '/' names its parents too (each part the
-// parent of the next), and a leading '/' means the first part is a root. Of several matches, the earliest made (a
-// scene's objects in load order). From a name index kept between calls: a call neither scans the object registry nor
+// parent of the next), and a leading '/' means the first part is a root. Of several matches, the one that became active
+// first (Unity's active-object list: an object deactivated and activated again goes after the others), objects activated
+// together in hierarchy order. From a name index kept between calls: a call neither scans the object registry nor
 // allocates (the index is rebuilt after a GameObject is made, destroyed or renamed).
 GameObject* find_game_object(std::string_view path);
 
