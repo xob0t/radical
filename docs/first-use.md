@@ -35,6 +35,11 @@ python -I tools/first_use.py make <trace>... -o radical-first-use.txt
 python -I tools/first_use.py audit <trace>... --min-ms 5 [--phases run]
 ```
 
+Trace on a device that draws (Windows' D3D11, hidden). A texture's texels are traced when they are first read for
+the device, and the null renderer (a device-less Linux or Colab run) draws nothing and never reads them, so its traces have no `tex`
+rows and a list made from them would leave every texture's first read to a visible frame. `make` refuses such traces
+(ones that load objects but read no texels) unless `--allow-no-textures`.
+
 `make` merges the traces of a port's routes. It writes one line per scene, kind, file and path ID
 (`scene \t obj|tex \t file \t path_id \t flags \t class \t size \t name`), in first-use order: the
 earliest frame any trace used the item in, then that trace's order. The flags:
