@@ -271,18 +271,22 @@ class Builder:
                     "key": "prebuilt", "env": {s["env"]: str(port / s["path"]) for s in rt.get("staged", [])}}
         # `staged`: files the port's build writes beside the GameAssembly that its runs need (Rubinite's FMOD events
         # table: without it the routes play differently). Kept with the GameAssembly, passed as their variables.
+        # `keep`: other build outputs kept with it, under <entry>/port/<the same path>: the linked assemblies the
+        # Colab tool builds its own GameAssembly from, so a Colab run never reads the gate's port worktree, which
+        # another gate may be rebuilding.
         key = subtree_key(REPO, commit, GA_INPUTS, game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
-                          json.dumps({k: v for k, v in rt.items() if k != "staged"}, sort_keys=True))
+                          json.dumps({k: v for k, v in rt.items() if k not in ("staged", "keep")}, sort_keys=True))
         out = self.cache / "ga" / game / key[:16]
-        staged = rt.get("staged", [])
+        staged = rt.get("staged", []) + [{"env": None, "path": k} for k in rt.get("keep", [])]
         ga = {"dir": out, "il2cpp_data": None, "key": key[:16],
-              "env": {s["env"]: str(out / "staged" / s["env"]) for s in staged}}
+              "env": {s["env"]: str(out / "staged" / s["env"]) for s in staged if s["env"]},
+              "kept": out / "port"}
         pwt = self.wt_root / entry["port"] / "gate-src"
         if (out / "GameAssembly.dll").is_file():
-            missing = [s for s in staged if not (out / "staged" / s["env"]).exists()]
+            missing = [s for s in staged if not self.staged_path(out, s).exists()]
             if missing and (pwt / ".git").exists() and git(pwt, "rev-parse", "HEAD") == port_commit \
                     and all((pwt / s["path"]).exists() for s in missing):
-                self.stage(missing, pwt, out)  # an entry cached before `staged` was listed
+                self.stage(missing, pwt, out)  # an entry cached before `staged`/`keep` listed them
                 missing = []
             if not missing:
                 log(f"{game} GameAssembly for {commit[:10]}: cached ({key[:12]})")
@@ -313,13 +317,17 @@ class Builder:
         return ga
 
     @staticmethod
+    def staged_path(dest, s):
+        return dest / "staged" / s["env"] if s.get("env") else dest / "port" / s["path"]
+
+    @staticmethod
     def stage(items, pwt, dest):
         for s in items:
-            src, to = pwt / s["path"], dest / "staged" / s["env"]
+            src, to = pwt / s["path"], Builder.staged_path(dest, s)
             if not src.exists():
                 if s.get("optional"):
                     continue
-                raise SystemExit(f"the port's build wrote no {src}; the routes need it ({s['env']})")
+                raise SystemExit(f"the port's build wrote no {src}; the routes need it ({s['env'] or 'keep'})")
             to.parent.mkdir(parents=True, exist_ok=True)
             shutil.rmtree(to, ignore_errors=True) if to.is_dir() else to.unlink(missing_ok=True)
             (shutil.copytree if src.is_dir() else shutil.copy2)(src, to)
@@ -515,7 +523,10 @@ def colab_route(job):
         cmd += ["--upload-env", f"{k}={v}"]
     for p in job["traces"]:
         cmd += ["--trace-prefix", p]
+    if job.get("linked"):
+        cmd += ["--linked", str(job["linked"])]
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    env["PYTHONIOENCODING"] = "utf-8"  # its log goes to a file; a console code page can't print what it logs
     out.mkdir(parents=True, exist_ok=True)
     with open(out.parent / f"{out.name}-colab.log", "wb") as so:
         rc = subprocess.run(cmd, env=env, stdout=so, stderr=subprocess.STDOUT).returncode
@@ -649,15 +660,23 @@ def main(argv=None):
             exe = b.exe(commit)
             gas = {g: b.game_assembly(g, e, port, pc, commit) for g, e, port, pc, _ in local_games}
             built[side] = (exe, gas)
-        if colab_games:  # the port's own worktree, at the port commit, for colab_build.py
-            for g, e, port, pc, _ in plan:
-                if g in colab_games:
-                    pwt = ensure_worktree(port, b.wt_root / e["port"] / "gate-src", pc)
-                    for st in e.get("runtime", {}).get("staged", []):
-                        if not (pwt / st["path"]).exists() and not st.get("optional"):
-                            raise SystemExit(
-                                f"{g}: --colab needs {pwt / st['path']} ({st['env']}), which the port's build writes; "
-                                f"run the gate on {g} once without --colab to build it")
+        colab_info = {}
+        for g, e, port, pc, _ in plan:
+            if g not in colab_games:
+                continue
+            # The Colab tool builds its own GameAssembly from the linked assemblies kept with the base side's cached
+            # one (built here once), and reads the pack and routes from a worktree of the port at that commit that
+            # nothing rebuilds: the gate's gate-src worktree may be reset or rebuilt by another gate meanwhile.
+            ga = b.game_assembly(g, e, port, pc, base_commit)
+            rt = e.get("runtime", {})
+            linked = ga["kept"] / rt["colab_linked"] if rt.get("colab_linked") else None
+            if linked is not None and not linked.is_dir():
+                raise SystemExit(f"{g}: no {linked}; the port's build didn't write {rt['colab_linked']}")
+            view = b.wt_root / e["port"] / f"gate-{pc[:12]}"
+            if not (view / ".git").exists():
+                ensure_worktree(port, view, pc)
+            colab_info[g] = {"port_wt": view, "linked": linked,
+                             "staged": {k: v for k, v in ga["env"].items() if Path(v).exists()}}
     runtime = ", ".join(f"{g} GA {built['base'][1][g]['key']}" + (
         "" if built['base'][1][g]['key'] == built['candidate'][1][g]['key'] else f"→{built['candidate'][1][g]['key']}")
         for g, *_ in plan if g not in colab_games) or "colab"
@@ -667,10 +686,7 @@ def main(argv=None):
         for rn, r in routes.items():
             if g in colab_games:
                 colab_jobs.append({"game": g, "name": rn, "route": r, "env": e.get("env", {}),
-                                   "traces": e.get("traces", []), "port_wt": b.wt_root / e["port"] / "gate-src",
-                                   "staged": {st["env"]: str(b.wt_root / e["port"] / "gate-src" / st["path"])
-                                              for st in e.get("runtime", {}).get("staged", [])
-                                              if (b.wt_root / e["port"] / "gate-src" / st["path"]).exists()},
+                                   "traces": e.get("traces", []), **colab_info[g],
                                    "radical": REPO if a.candidate == "WORKTREE" else (
                                        Path(a.candidate) if Path(a.candidate).is_dir() else REPO),
                                    "base_ref": base_commit,

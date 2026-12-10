@@ -52,9 +52,13 @@ Builds take a lock in the gate cache, so two gates on one PC build one at a time
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
 (`--no-dxvk`), so its rows compare traces, death frames and exit codes; they are never compared with Windows runs.
 
-The gate uploads a game's `staged` files with the Colab tool's `--upload-env` (Rubinite's FMOD events table:
-without it Colab's runs never reach a boss either). They come from the gate's worktree of the port, so run the gate on
-the game once without `--colab` first. The Colab tool reuses a port's `work/recovered/*/linked` only when its
+The Colab tool builds its own GameAssembly on the VM. The gate hands it the game's linked assemblies with
+`--linked` and its `staged` files with `--upload-env` (Rubinite's FMOD events table: without it Colab's runs never
+reach a boss either), both from the base side's cached GameAssembly (`keep` and `staged` in the runtime entry,
+`colab_linked` names the linked folder), and the pack and routes from a worktree of the port at the port's commit
+(`<worktrees>/<port>/gate-<commit>`) that nothing rebuilds. So a Colab run never reads the gate's `gate-src`
+worktrees, which another gate may be resetting or rebuilding. The base side's GameAssembly is built here once when it
+isn't cached. The Colab tool reuses a port's `work/recovered/*/linked` only when its
 `link-provenance.json` names the current game pack; a `linked/` made before a game update is rebuilt, or refused when
 given with `--linked`.
 
@@ -104,6 +108,8 @@ over it; no private details go in this repo):
   as `{"env": <variable>, "path": <file or folder in the port worktree>}` (`"optional": true` when a run can do
   without it). They are kept beside the cached GameAssembly and passed to every run as those variables. Rubinite's
   FMOD events table is one: without `RUBINITE_FMOD_EVENTS`, its routes play differently and no boss dies.
+  `keep` lists more build outputs to keep with it (paths in the port worktree, mirrored under the cache entry's
+  `port/`), and `colab_linked` the one of them that is the linked assemblies `--colab` hands the Colab tool.
 - `env`: the game's deterministic settings. Every run also gets hidden, null audio and `RADICAL_STATE_HASH=1`.
 - `traces`: log prefixes whose lines are compared in order (the first differing line gives the frame from its `f=`).
   `death`: the trace prefix whose first `dead=True` line is the boss's death frame.
