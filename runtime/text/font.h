@@ -28,6 +28,7 @@
 #include "serialize/classes.h"
 #include "serialize/program.h"
 #include "text/layout.h"
+#include "text/raster.h"
 
 namespace radical::serialize {
 class SerializedFile;
@@ -43,6 +44,7 @@ class FontFace;
 
 constexpr int kInitialAtlasSide = 256;
 constexpr int kMaxAtlasSide = 2048;
+constexpr int kMaxPadding = 16;  // m_CharacterPadding beyond this is corrupt data
 
 class Font final : public Object, public GlyphSource {
 public:
@@ -100,6 +102,7 @@ public:
     int base_size() const override { return std::max(1, int(font_size + 0.5f)); }
     void line_metrics(int size, float& asc, float& desc, float& line_height) override;
     bool glyph(uint32_t codepoint, int size, int style, GlyphQuad& out) override;
+    bool measure(uint32_t codepoint, int size, int style, GlyphQuad& out) override;
     float kerning(uint32_t left, uint32_t right, int size) override;
 
     // Font.HasCharacter: the font file (or a fallback's) has a glyph for it; a custom font, a rect.
@@ -110,9 +113,16 @@ public:
     bool character_info(uint32_t codepoint, int size, int style, CharacterRect& out, int& out_size, int& out_style);
     // Whether the texture was rebuilt (its coordinates changed) since the last call; clears the flag.
     bool take_rebuilt();
+    // Bumped whenever texture coordinates change (the texture grew or was rebuilt).
+    uint64_t atlas_generation() const { return generation_; }
 
     // TEST-ONLY: glyphs held, and the texture's size.
     size_t glyph_count_for_test() const { return glyphs_.size(); }
+    size_t placed_count_for_test() const {
+        size_t n = 0;
+        for (const auto& [k, g] : glyphs_) n += g.rendered && g.x >= 0;
+        return n;
+    }
     void atlas_size_for_test(int& w, int& h) const { w = atlas_w_, h = atlas_h_; }
     void set_texture_for_test(render::Texture2D* t);
 
@@ -122,7 +132,8 @@ private:
         float advance = 0;
         int left = 0, top = 0, width = 0, height = 0;  // the bitmap box (top: above the baseline)
         int x = -1, y = -1;                            // in the texture, bottom-left, rows bottom first
-        uint64_t last_use = 0;
+        uint64_t last_use = 0;  // the frame it was last drawn (glyphs only measured don't count)
+        bool rendered = false;  // in the texture (or nothing to draw); false: measured only, or left out of a rebuild
         Font* source = nullptr;  // the font whose file drew it (this one or a fallback)
         uint32_t glyph_index = 0;
     };
@@ -130,7 +141,10 @@ private:
         return uint64_t(cp) | uint64_t(uint32_t(size) & 0xffff) << 32 | uint64_t(style & 3) << 48;
     }
     FontFace* face();
+    Glyph* entry(uint32_t cp, int size, int style);
     Glyph* find_or_render(uint32_t cp, int size, int style);
+    static RasterParams raster_params(const Font& source, int size, int style);
+    int padding() const;
     bool render_into_atlas(Glyph& g, uint32_t cp, int size, int style);
     bool place(int w, int h, int& x, int& y);
     void setup_texture();
@@ -152,6 +166,7 @@ private:
     std::vector<Shelf> shelves_;
     int atlas_w_ = 0, atlas_h_ = 0;
     bool rebuilt_ = false;
+    uint64_t generation_ = 0;
     bool resetting_ = false;
 };
 
@@ -165,4 +180,10 @@ namespace radical::text {
 // Raises Font.textureRebuilt for a font whose texture was rebuilt (Font.InvokeTextureRebuilt_Internal, or the event's
 // delegate where the backend didn't keep that method). Call outside any layout in progress.
 void notify_texture_rebuilt(Font* font);
+
+// TextGenerator.Populate on a font: lays the text out, raises Font.textureRebuilt if that moved the font's glyphs, and
+// lays it out again when the handlers (other texts regenerating) moved them once more, so the texture coordinates it
+// returns are current. `notify` is notify_texture_rebuilt but for tests.
+void populate(Font& font, std::u16string_view text, const TextSettings& settings, TextLayout& out,
+              void (*notify)(Font*) = notify_texture_rebuilt);
 }  // namespace radical::text

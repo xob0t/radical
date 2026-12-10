@@ -8,8 +8,10 @@
 //   5 'E': a composite of 'A' moved by (100, 50) (TrueType only)
 //   6 'F': a quadratic bump: on (0,0), off (250,700), on (500,0) (TrueType only)
 //   7 ' ': no outline
+//   8 'G': a composite of eight 9s, each a composite of eight 'A's (73 glyphs to read: over the reader's budget)
 // Advances: 600 for every glyph, 300 for the space. 'kern': A then B is -50.
-// The CFF font has glyphs 1, 2 and 7 ('A' and 'B' as squares drawn with a local subroutine) and 3 'C' as a cubic.
+// The CFF font has glyphs 1, 2 and 7 ('A' and 'B' as squares drawn with a local subroutine), 3 'C' as a cubic, and
+// 4 'D' whose charstring arithmetic overflows (30000 * 30000 * 30000) before a moveto.
 #pragma once
 
 #include <cstdint>
@@ -149,7 +151,7 @@ inline std::vector<uint8_t> simple_glyph(const std::vector<std::vector<P>>& cont
 }
 
 inline std::vector<uint8_t> make_ttf() {
-    std::vector<std::vector<uint8_t>> glyphs(8);
+    std::vector<std::vector<uint8_t>> glyphs(10);
     const std::vector<P> cw = {{0, 0}, {0, 700}, {500, 700}, {500, 0}};
     const std::vector<P> ccw = {{0, 0}, {500, 0}, {500, 700}, {0, 700}};
     glyphs[1] = simple_glyph({cw});
@@ -163,6 +165,14 @@ inline std::vector<uint8_t> make_ttf() {
         glyphs[5] = c.b;
     }
     glyphs[6] = simple_glyph({{{0, 0}, {250, 700, false}, {500, 0}}});
+    auto fan = [](int component) {
+        Buf c;
+        c.i16(-1), c.i16(0), c.i16(0), c.i16(500), c.i16(700);
+        for (int i = 0; i < 8; i++) c.u16(0x0001 | 0x0002 | (i < 7 ? 0x0020 : 0)), c.u16(component), c.i16(0), c.i16(0);
+        return c.b;
+    };
+    glyphs[8] = fan(9);
+    glyphs[9] = fan(1);
     Buf glyf, loca;
     for (auto& g : glyphs) {
         loca.u32(uint32_t(glyf.b.size()));
@@ -171,14 +181,14 @@ inline std::vector<uint8_t> make_ttf() {
     }
     loca.u32(uint32_t(glyf.b.size()));
     return sfnt(0x00010000,
-                {{"cmap", common_cmap({{' ', 7}, {'A', 1}, {'B', 2}, {'C', 3}, {'D', 4}, {'E', 5}, {'F', 6}})},
+                {{"cmap", common_cmap({{' ', 7}, {'A', 1}, {'B', 2}, {'C', 3}, {'D', 4}, {'E', 5}, {'F', 6}, {'G', 8}})},
                  {"glyf", glyf.b},
                  {"head", common_head(true)},
-                 {"hhea", common_hhea(8)},
-                 {"hmtx", common_hmtx(8, 7)},
+                 {"hhea", common_hhea(10)},
+                 {"hmtx", common_hmtx(10, 7)},
                  {"kern", common_kern()},
                  {"loca", loca.b},
-                 {"maxp", common_maxp(8, false)}});
+                 {"maxp", common_maxp(10, false)}});
 }
 
 // --- CFF -------------------------------------------------------------------------------------------------------------
@@ -226,8 +236,12 @@ inline std::vector<uint8_t> make_cff_table() {
     cff_num(curve, 0), cff_num(curve, 700), cff_num(curve, 500), cff_num(curve, 0), cff_num(curve, 0),
         cff_num(curve, -700), curve.u8(8);
     curve.u8(14);
+    Buf overflow;  // 30000 30000 mul 30000 mul 0 rmoveto endchar
+    cff_num(overflow, 30000), cff_num(overflow, 30000), overflow.u8(12), overflow.u8(24);
+    cff_num(overflow, 30000), overflow.u8(12), overflow.u8(24);
+    cff_num(overflow, 0), overflow.u8(21), overflow.u8(14);
     const std::vector<std::vector<uint8_t>> charstrings = {notdef.b, square(false, true), square(true, false), curve.b,
-                                                           std::vector<uint8_t>(), std::vector<uint8_t>(),
+                                                           overflow.b, std::vector<uint8_t>(),
                                                            std::vector<uint8_t>(), space.b};
     std::vector<std::vector<uint8_t>> cs = charstrings;
     for (auto& c : cs)
@@ -274,7 +288,7 @@ inline std::vector<uint8_t> make_cff_table() {
 inline std::vector<uint8_t> make_otf() {
     return sfnt(0x4F54544F,  // 'OTTO'
                 {{"CFF ", make_cff_table()},
-                 {"cmap", common_cmap({{' ', 7}, {'A', 1}, {'B', 2}, {'C', 3}})},
+                 {"cmap", common_cmap({{' ', 7}, {'A', 1}, {'B', 2}, {'C', 3}, {'D', 4}})},
                  {"head", common_head(false)},
                  {"hhea", common_hhea(8)},
                  {"hmtx", common_hmtx(8, 7)},

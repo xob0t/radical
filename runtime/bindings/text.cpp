@@ -340,8 +340,7 @@ RADICAL_ICALL("UnityEngine.TextGenerator::Populate_Internal_Injected(System.IntP
         if (font_size != 0) *error |= 1;  // CustomSizeOnNonDynamicFont
         if (style != 0) *error |= 2;      // CustomStyleOnNonDynamicFont
     }
-    text::layout_text(*f, span_u16(str), s, h->layout);
-    after_font_work(f);
+    text::populate(*f, span_u16(str), s, h->layout);
     return true;
 }
 

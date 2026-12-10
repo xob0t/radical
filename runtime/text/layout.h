@@ -50,6 +50,11 @@ public:
     // The glyph at a size and style, made ready to draw (a dynamic font renders and places it in its texture). Its
     // texture coordinates are valid until the next call that makes a glyph.
     virtual bool glyph(uint32_t codepoint, int size, int style, GlyphQuad& out) = 0;
+    // The glyph's metrics and box without making it ready to draw (texture coordinates unset): what measuring lines
+    // and best-fit trials use, so only the glyphs drawn take room in a font's texture.
+    virtual bool measure(uint32_t codepoint, int size, int style, GlyphQuad& out) {
+        return glyph(codepoint, size, style, out);
+    }
     virtual float kerning(uint32_t left, uint32_t right, int size) = 0;
 };
 

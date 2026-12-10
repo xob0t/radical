@@ -191,6 +191,8 @@ int main() {
         check(g.seen.count({'A', 32, 0}) && g.seen.count({'B', 16, 3}), "<size=N>, nested <b><i>");
         check(run(u"<b>A", base()).verts.size() == 16, "an unclosed tag is drawn as text");
         check(run(u"<q>A</q>", base()).verts.size() == 32, "an unknown tag is drawn as text");
+        check(run(u"<b>A<b>B</b>", base()).verts.size() == 20,
+              "one closing tag closes one opening tag: the first <b> is drawn as text");
         TextSettings s = base();
         s.rich_text = false;
         check(run(u"<b>A</b>", s).verts.size() == 32, "richText off: tags are text");

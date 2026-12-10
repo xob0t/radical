@@ -24,6 +24,10 @@ struct PathCmd {
 };
 using Path = std::vector<PathCmd>;
 
+// Limits on what one glyph may cost to read (corrupt data): the glyphs a composite may visit, and its commands.
+constexpr int kMaxGlyphParts = 64;
+constexpr size_t kMaxOutlineCommands = 1 << 16;
+
 struct FaceMetrics {
     int units_per_em = 1000;
     int ascender = 0;   // hhea
@@ -52,7 +56,7 @@ public:
 private:
     FontFace() = default;
     bool init();
-    bool glyf_outline(uint32_t glyph, Path& out, int depth) const;
+    bool glyf_outline(uint32_t glyph, Path& out, int depth, int& budget) const;
     bool cff_outline(uint32_t glyph, Path& out) const;
     bool init_cff();
 
@@ -64,6 +68,7 @@ private:
     uint32_t loca_ = 0, loca_len_ = 0, glyf_ = 0, glyf_len_ = 0;
     bool loca_long_ = false;
     uint32_t cmap_sub_ = 0;  // offset of the chosen cmap subtable, 0 if none
+    uint32_t cmap_sub_len_ = 0;
     uint16_t cmap_format_ = 0;
     uint32_t kern_pairs_ = 0, kern_count_ = 0;  // format 0 pairs (6 bytes each)
     // CFF

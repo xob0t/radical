@@ -4,7 +4,9 @@
 // - the asset texture the font fills is no longer its asset's data: Resources.UnloadAsset leaves the glyphs alone;
 // - a glyph asked for again costs nothing; a full texture grows (and says so: Font.textureRebuilt), keeping its
 //   glyphs; full at the largest size, it is rebuilt with the current frame's glyphs only;
-// - layout through the font: missing characters, line metrics from the font file.
+// - layout through the font: missing characters, line metrics from the font file;
+// - populate: a second label growing the texture during the first's populate (Font.textureRebuilt) doesn't leave
+//   the first with stale texture coordinates; best fit renders only the size it picks; corrupt padding is clamped.
 #include <cstdio>
 #include <string>
 
@@ -22,6 +24,39 @@
 using namespace radical;
 using namespace radical::text;
 using radical::test::check;
+
+namespace {
+
+Font* new_font() {
+    auto* f = new Font();
+    f->name = "test";
+    f->data_bytes = test_fonts::make_ttf();
+    return f;
+}
+
+TextSettings big_text(int size) {
+    TextSettings s;
+    s.font_size = size;
+    s.extents_x = 2000;
+    s.extents_y = 1000;
+    s.horizontal_overflow = 1;
+    s.vertical_overflow = 1;
+    return s;
+}
+
+// A second label sharing the font, regenerating when Font.textureRebuilt is raised (as UI.Text does through
+// FontUpdateTracker during a canvas rebuild): its glyphs grow the texture again while the first label is mid-populate.
+int g_notified = 0;
+uint64_t g_gen_before = 0, g_gen_after = 0;
+TextLayout g_second;
+void second_label(Font* f) {
+    if (g_notified++ > 0) return;
+    g_gen_before = f->atlas_generation();
+    populate(*f, u"BCDEF", big_text(400), g_second, second_label);
+    g_gen_after = f->atlas_generation();
+}
+
+}  // namespace
 
 int main() {
     auto* font = new Font();
@@ -97,5 +132,39 @@ int main() {
     TextLayout l;
     layout_text(*font, u"AZ B", s, l);
     check(l.verts.size() == 8, "'Z' isn't in the font: two glyphs drawn (%d vertices)", int(l.verts.size()));
+    // Two labels sharing a font: the first's texture coordinates survive the second growing the texture under it.
+    {
+        Font* f = new_font();
+        TextLayout first;
+        populate(*f, u"A", big_text(400), first, second_label);
+        GlyphQuad now;
+        f->glyph('A', 400, 0, now);
+        check(g_notified >= 1 && g_gen_after != g_gen_before, "the second label grew the texture during the first's populate");
+        check(first.verts.size() == 4 && first.verts[0].uv0[0] == now.u[0] && first.verts[0].uv0[1] == now.v[0] &&
+                  first.verts[2].uv0[0] == now.u[2] && first.verts[2].uv0[1] == now.v[2],
+              "the first label's texture coordinates are the glyph's current ones (laid out again after the growth)");
+    }
+    // Best fit measures many sizes but renders only the one it picks.
+    {
+        Font* f = new_font();
+        TextSettings s = big_text(0);
+        s.best_fit = true;
+        s.min_size = 10;
+        s.max_size = 300;
+        s.extents_x = 1000;
+        s.extents_y = 100;
+        TextLayout l;
+        populate(*f, u"AB", s, l, nullptr);
+        check(l.font_size_used == 100 && f->placed_count_for_test() == 2,
+              "best fit: size %d, %d glyphs in the texture (only the chosen size's)", l.font_size_used,
+              int(f->placed_count_for_test()));
+    }
+    // Corrupt padding is clamped: placement math stays in range.
+    {
+        Font* f = new_font();
+        f->character_padding = 0x7fffffff;
+        GlyphQuad q;
+        check(f->glyph('A', 21, 0, q) && q.u[0] == float(kMaxPadding) / 256, "a corrupt character padding is clamped");
+    }
     return test::summary("font_atlas");
 }

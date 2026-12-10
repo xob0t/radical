@@ -35,7 +35,12 @@ struct RasterParams {
     RasterMode mode = RasterMode::Smooth;
     bool oblique = false;   // synthetic italic: FreeType's FT_GlyphSlot_Oblique shear
     bool embolden = false;  // synthetic bold: widened by a 24th of the size, as FT_GlyphSlot_Embolden does
+    // The largest bitmap side made: a glyph whose box is larger draws nothing (checked before allocating).
+    int max_side = 2048;
 };
+
+// Outlines with more commands than this are refused (corrupt data).
+constexpr size_t kMaxPathCommands = 1 << 16;
 
 // FreeType's 16.16 scale for a pixel size (FT_DivFix(size * 64, units_per_em)).
 int32_t scale_16_16(int pixel_size, int units_per_em);
@@ -46,6 +51,10 @@ float advance_pixels(int advance_units, int pixel_size, int units_per_em);
 // The extra advance synthetic bold adds, in pixels.
 int embolden_pixels(int pixel_size);
 
+// The bitmap box rasterize would make (left, top, width, height), without rasterizing. False when it would make none.
+bool glyph_box(const Path& path, int units_per_em, const RasterParams& params, int& left, int& top, int& width,
+               int& height);
+// Coverage is computed a strip of rows at a time: the scratch is (width + 2) x 64 doubles at most.
 void rasterize(const Path& path, int units_per_em, const RasterParams& params, GlyphBitmap& out);
 
 }  // namespace radical::text

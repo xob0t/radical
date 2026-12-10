@@ -138,7 +138,12 @@ bool FontFace::init() {
         if (unicode) score = format == 12 ? 4 : 3;
         else if (platform == 3 && encoding == 0) score = 2;  // symbol: codes at U+F0xx
         else if (platform == 1 && encoding == 0) score = 1;  // Mac Roman: the ASCII half is the same
-        if (score > best) best = score, cmap_sub_ = off, cmap_format_ = format;
+        if (score > best) {
+            // The subtable's own declared length, within the cmap table: lookups read nothing past it.
+            const uint32_t declared = format == 12 ? r.u32(off + 4) : r.u16(off + 2);
+            best = score, cmap_sub_ = off, cmap_format_ = format;
+            cmap_sub_len_ = std::min(declared, cmap + cmap_len - off);
+        }
     }
     if (!cmap_sub_) return false;
 
@@ -151,7 +156,7 @@ bool FontFace::init() {
             const uint16_t coverage = r.u16(at + 4);
             if ((coverage >> 8) == 0 && (coverage & 0x1) && !(coverage & 0x4) && r.has(at + 6, 8)) {
                 const uint32_t n = r.u16(at + 6);
-                if (r.has(at + 14, n * 6) && kern_count_ == 0) {
+                if (r.has(at + 14, n * 6) && at + 14 + n * 6 <= kern + kern_len && kern_count_ == 0) {
                     kern_pairs_ = at + 14;
                     kern_count_ = n;
                 }
@@ -165,9 +170,9 @@ bool FontFace::init() {
 }
 
 uint32_t FontFace::glyph_index(uint32_t cp) const {
-    const Reader r{data_.data(), uint32_t(data_.size())};
+    const Reader r{data_.data() + cmap_sub_, cmap_sub_len_};
     auto look = [&](uint32_t c) -> uint32_t {
-        const uint32_t s = cmap_sub_;
+        const uint32_t s = 0;
         switch (cmap_format_) {
             case 0:
                 return c < 256 ? r.u8(s + 6 + c) : 0;
@@ -242,13 +247,16 @@ int FontFace::kerning(uint32_t left, uint32_t right) const {
 bool FontFace::outline(uint32_t glyph, Path& out) const {
     out.clear();
     if (glyph >= num_glyphs_) return false;
-    return cff_ ? cff_outline(glyph, out) : glyf_outline(glyph, out, 0);
+    int budget = kMaxGlyphParts;
+    return cff_ ? cff_outline(glyph, out) : glyf_outline(glyph, out, 0, budget);
 }
 
 // --- glyf ----------------------------------------------------------------------------------------------------------
 
-bool FontFace::glyf_outline(uint32_t glyph, Path& out, int depth) const {
-    if (depth > 8) return false;
+// `budget`: the glyphs this outline may still read, shared by all its components (a corrupt font's composites can
+// fan out exponentially within the depth limit).
+bool FontFace::glyf_outline(uint32_t glyph, Path& out, int depth, int& budget) const {
+    if (depth > 8 || --budget < 0) return false;
     const Reader r{data_.data(), uint32_t(data_.size())};
     uint32_t start, end;
     if (loca_long_) {
@@ -401,7 +409,7 @@ bool FontFace::glyf_outline(uint32_t glyph, Path& out, int depth) const {
             dx = tx, dy = ty;
         }
         Path sub;
-        if (!glyf_outline(comp, sub, depth + 1)) return false;
+        if (!glyf_outline(comp, sub, depth + 1, budget) || out.size() + sub.size() > kMaxOutlineCommands) return false;
         for (PathCmd& cmd : sub) {
             for (int i = 0; i < 3; i++) {
                 const float x = cmd.x[i], y = cmd.y[i];
@@ -522,6 +530,7 @@ bool parse_dict(const uint8_t* p, uint32_t n, std::vector<DictEntry>& out) {
         } else {
             return false;
         }
+        if (!std::isfinite(v) || std::fabs(v) > 1e9f) return false;  // offsets and sizes go through uint32_t
         if (sp < 48) stack[sp++] = v;
     }
     return true;
@@ -534,7 +543,7 @@ bool FontFace::cff_read_private(uint32_t dict_start, uint32_t dict_end, PrivateD
     if (!parse_dict(data_.data() + dict_start, dict_end - dict_start, d)) return false;
     for (const DictEntry& e : d) {
         if (e.op == 21 && e.nargs >= 1) out.nominal_width = e.args[0];
-        if (e.op == 19 && e.nargs >= 1 && e.args[0] > 0) {
+        if (e.op == 19 && e.nargs >= 1 && e.args[0] > 0 && e.args[0] < float(cff_len_)) {
             uint32_t next;
             if (!cff_read_index(dict_start + uint32_t(e.args[0]), out.subrs, next)) out.subrs = Index{};
         }
@@ -689,6 +698,9 @@ bool FontFace::cff_outline(uint32_t glyph, Path& out) const {
             continue;
         }
         f.pos++;
+        for (int i = 0; i < sp; i++)  // arithmetic can make inf/NaN or huge values: never let them reach a cast
+            if (!std::isfinite(stack[i]) || std::fabs(stack[i]) > 1e7f) return false;
+        if (out.size() > kMaxOutlineCommands) return false;
         switch (v) {
             case 1:   // hstem
             case 3:   // vstem

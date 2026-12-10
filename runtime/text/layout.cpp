@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 
 namespace radical::text {
@@ -81,14 +82,25 @@ bool parse_tag(std::u16string_view t, int at, Tag& tag) {
     return true;
 }
 
-bool closed_later(std::u16string_view t, int from, const std::string& name) {
-    const int n = int(t.size());
-    for (int i = from; i + 2 < n; i++) {
-        if (t[i] != u'<' || t[i + 1] != u'/') continue;
+// The opening tags that a closing tag of their kind closes later: each closer pairs with the nearest open tag of its
+// kind before it (one pass, so a closer can't count for several openers).
+std::vector<bool> closed_openers(std::u16string_view t) {
+    std::vector<bool> closed(t.size(), false);
+    std::map<std::string, std::vector<int>> open;  // per kind, the unclosed openers' positions
+    for (int i = 0, n = int(t.size()); i < n; i++) {
+        if (t[i] != u'<') continue;
         Tag tag;
-        if (parse_tag(t, i, tag) && tag.name == name) return true;
+        if (!parse_tag(t, i, tag)) continue;
+        std::vector<int>& stack = open[tag.name];
+        if (!tag.closing) {
+            stack.push_back(i);
+        } else if (!stack.empty()) {
+            closed[size_t(stack.back())] = true;
+            stack.pop_back();
+        }
+        i = tag.end - 1;
     }
-    return false;
+    return closed;
 }
 
 bool parse_color(const std::string& v, uint8_t out[4]) {
@@ -178,6 +190,7 @@ private:
                                             color_byte(s_.color.a)}};
         std::vector<std::pair<std::string, State>> stack;  // the open tags, each with the state before it
         const int n = int(text_.size());
+        const std::vector<bool> closed = s_.rich_text ? closed_openers(text_) : std::vector<bool>();
         for (int i = 0; i < n;) {
             if (s_.rich_text && text_[i] == u'<') {
                 Tag tag;
@@ -187,7 +200,7 @@ private:
                         cur = stack.back().second;
                         stack.pop_back();
                         taken = true;
-                    } else if (!tag.closing && closed_later(text_, tag.end, tag.name)) {
+                    } else if (!tag.closing && closed[size_t(i)]) {
                         State next = cur;
                         if (tag.name == "b") next.style |= kStyleBold;
                         else if (tag.name == "i") next.style |= kStyleItalic;
@@ -233,7 +246,7 @@ private:
             // would take the glyph from an operating system font instead, which Radical doesn't have.
             if (const char* plain = ascii_stand_in(c)) {
                 GlyphQuad probe;
-                if (!font_.glyph(c, it.size, it.style, probe) || !probe.found) {
+                if (!font_.measure(c, it.size, it.style, probe) || !probe.found) {
                     for (const char* p = plain; *p; p++) {
                         Item sub = it;
                         sub.cp = uint32_t(uint8_t(*p));
@@ -254,7 +267,7 @@ private:
         build_items(size);
         placed_.assign(items_.size(), Placed{});
         for (size_t k = 0; k < items_.size(); k++)
-            if (drawable(items_[k])) font_.glyph(items_[k].cp, items_[k].size, items_[k].style, placed_[k].g);
+            if (drawable(items_[k])) font_.measure(items_[k].cp, items_[k].size, items_[k].style, placed_[k].g);
         lines_.clear();
         const bool wrap = s_.horizontal_overflow == 0 && width_ > 0;
         const int n = int(items_.size());
@@ -375,6 +388,15 @@ private:
         if (valign == 1) top = rect_bottom + height_ * 0.5f + total * 0.5f;
         else if (valign == 2) top = rect_bottom + total;
 
+        // Every glyph to draw is made ready first; their texture coordinates are read after, once none can move.
+        for (size_t li = 0; li < lines_.size() && li < kept; li++)
+            for (int k = lines_[li].first; k < lines_[li].end && k < int(items_.size()); k++) {
+                const Item& it = items_[size_t(k)];
+                if (!drawable(it) || !placed_[size_t(k)].g.found || placed_[size_t(k)].g.empty()) continue;
+                GlyphQuad ready;
+                font_.glyph(it.cp, it.size, it.style, ready);
+            }
+
         out.chars.assign(text_.size() + 1, UICharInfo{0, 0, 0});
         float block_left = 0, block_width = 0;
         bool any_line = false;
@@ -413,7 +435,7 @@ private:
                 for (int u = 0; u < it.len && size_t(it.src + u) < text_.size(); u++)
                     out.chars[size_t(it.src + u)] = UICharInfo{cx, line_top, u == 0 ? adv : 0};
                 if (!shown || !drawable(it) || !p.g.found || p.g.empty()) continue;
-                GlyphQuad g;  // again, for texture coordinates valid after every glyph of the text is in place
+                GlyphQuad g;  // its texture coordinates, now that every glyph of the text is in place
                 if (!font_.glyph(it.cp, it.size, it.style, g) || g.empty()) continue;
                 const float xs[4] = {cx + g.x0, cx + g.x1, cx + g.x1, cx + g.x0};
                 const float ys[4] = {base + g.y1, base + g.y1, base + g.y0, base + g.y0};

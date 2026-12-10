@@ -5,8 +5,9 @@
 // - coverage against an independent oracle: every pixel's exact area inside the outline, clipped polygon by polygon,
 //   as floor(area * 256) clamped to 255 for clockwise outlines and one less on exact multiples of 1/256 for
 //   counter-clockwise ones (FreeType's gray_hline), exactly for axis-aligned edges and within a level for slopes;
-// - holes, Mono mode, the synthetic italic shear and bold's widening;
-// - malformed data refused, not read out of bounds.
+// - holes, Mono mode, the synthetic italic shear and bold's widening; glyphs taller than a coverage strip;
+// - malformed data refused, not read out of bounds: truncated files, a composite fanning out past the budget, CFF
+//   arithmetic overflowing, a box larger than the allowed bitmap (refused before allocating).
 // Parity with FreeType itself on real fonts was checked outside the tests (see the PR): four TrueType pixel fonts
 // identical glyph for glyph, a CFF font within 3 levels on sloped edges.
 #include <algorithm>
@@ -198,6 +199,28 @@ int main() {
               "bold: widened by a 24th of the size");
     }
 
+    {
+        // Taller than a coverage strip (64 rows): strips join seamlessly.
+        GlyphBitmap bm = render(*ttf, 'C', 300);
+        check(bm.height == 210 && max_diff(bm, oracle({kSquareCw, {{100, 100}, {400, 100}, {400, 600}, {100, 600}}}, 300,
+                                                    bm.left, bm.top, bm.width, bm.height)) == 0,
+              "a glyph over several coverage strips is exact (height %d)", bm.height);
+        RasterParams small;
+        small.max_side = 100;
+        GlyphBitmap big = render(*ttf, 'A', 200, small);
+        int l, t, w, h;
+        Path p;
+        ttf->outline(1, p);
+        small.pixel_size = 200;
+        check(big.width == 0 && big.coverage.empty() && !glyph_box(p, 1000, small, l, t, w, h),
+              "a box over max_side is refused before anything is allocated");
+        small.pixel_size = 100;
+        check(glyph_box(p, 1000, small, l, t, w, h) && w == 50 && h == 70 && t == 70,
+              "glyph_box: the box rasterize makes, without rasterizing");
+        Path fan;
+        check(!ttf->outline(8, fan), "a composite fanning out past the glyph budget is refused");
+    }
+
     // --- CFF -----------------------------------------------------------------------------------------------------
     auto otf = FontFace::parse(test_fonts::make_otf());
     check(otf != nullptr && otf->is_cff(), "the OpenType CFF font parses");
@@ -216,6 +239,7 @@ int main() {
         check(c.top == 28 && peak_row == 7, "CFF cubic: control box 28 px tall, ink from 21 px up (row %d)", peak_row);
         Path p;
         check(otf->outline(7, p) && p.empty(), "CFF space: endchar only");
+        check(!otf->outline(4, p), "CFF charstring arithmetic overflowing to a huge value is refused");
     }
 
     // --- malformed data --------------------------------------------------------------------------------------------

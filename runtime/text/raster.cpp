@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 
 namespace radical::text {
@@ -13,7 +14,7 @@ int32_t mul_fix(int64_t a, int64_t b) {
     int s = 1;
     if (a < 0) a = -a, s = -s;
     if (b < 0) b = -b, s = -s;
-    const int64_t c = (a * b + 0x8000) >> 16;
+    const int64_t c = std::min<int64_t>((a * b + 0x8000) >> 16, int64_t(1) << 30);  // corrupt data: stay in range
     return int32_t(s > 0 ? c : -c);
 }
 
@@ -23,12 +24,16 @@ struct Pt {
 
 // Exact-area coverage accumulation (non-zero fill for the outlines fonts have). Each line adds, to the cells of the
 // rows it crosses, the change in "area right of the edge" from one pixel to the next; a prefix sum along a row then
-// gives each pixel its signed covered area.
+// gives each pixel its signed covered area. It works on a strip of kStripRows rows at a time, so its scratch stays
+// small whatever the glyph's height.
+constexpr int kStripRows = 64;
+
 class Coverage {
 public:
     Coverage(int w, int h) : w_(w), h_(h), stride_(w + 2), acc_(size_t(w + 2) * size_t(h), 0.0) {}
+    void clear() { std::fill(acc_.begin(), acc_.end(), 0.0); }
 
-    // A line in bitmap pixels (x right, y down).
+    // A line in pixels of the strip (x right, y down; rows outside the strip are skipped).
     void line(double x0, double y0, double x1, double y1) {
         if (y0 == y1) return;
         double dir = 1.0;
@@ -48,10 +53,9 @@ public:
         }
     }
 
-    // FreeType's 8-bit value of each pixel (see raster.h).
-    void resolve(std::vector<uint8_t>& out) const {
-        out.assign(size_t(w_) * size_t(h_), 0);
-        for (int y = 0; y < h_; y++) {
+    // FreeType's 8-bit value of each pixel (see raster.h), for the strip's first `rows` rows into out from row `at`.
+    void resolve(std::vector<uint8_t>& out, int at, int rows) const {
+        for (int y = 0; y < rows && y < h_; y++) {
             const double* a = &acc_[size_t(y) * stride_];
             double s = 0;
             for (int x = 0; x < w_; x++) {
@@ -62,7 +66,7 @@ public:
                 int c;
                 if (v >= 0) c = v >= 255.0 ? 255 : int(v);
                 else c = v <= -256.0 ? 255 : int(-v) - 1;  // ~v
-                out[size_t(y) * w_ + x] = uint8_t(c);
+                out[size_t(at + y) * w_ + x] = uint8_t(c);
             }
         }
     }
@@ -106,10 +110,14 @@ private:
     std::vector<double> acc_;
 };
 
-// Flattens the scaled outline into the coverage, in FreeType's steps.
+struct Segment {
+    double x0, y0, x1, y1;  // bitmap pixels, y down
+};
+
+// Flattens the scaled outline into line segments, in FreeType's steps.
 class Flattener {
 public:
-    Flattener(Coverage& cov, int left, int top) : cov_(cov), left_(left), top_(top) {}
+    Flattener(std::vector<Segment>& out, int left, int top) : out_(out), left_(left), top_(top) {}
 
     void move(Pt p) {
         close();
@@ -177,16 +185,15 @@ private:
     }
     void emit(Pt a, Pt b) { emitd(a.x, a.y, b.x, b.y); }
     void emitd(double ax, double ay, double bx, double by) {
-        cov_.line(ax / 64.0 - left_, top_ - ay / 64.0, bx / 64.0 - left_, top_ - by / 64.0);
+        if (ay == by) return;  // horizontal: no coverage
+        out_.push_back(Segment{ax / 64.0 - left_, top_ - ay / 64.0, bx / 64.0 - left_, top_ - by / 64.0});
     }
 
-    Coverage& cov_;
+    std::vector<Segment>& out_;
     int left_, top_;
     Pt cur_{0, 0}, start_{0, 0};
     bool open_ = false;
 };
-
-constexpr int kMaxSide = 4096;
 
 }  // namespace
 
@@ -198,8 +205,10 @@ int32_t scale_16_16(int pixel_size, int units_per_em) {
 
 int32_t to_26_6(float units, int32_t scale) {
     const double u = units;
+    if (!std::isfinite(u)) return 0;  // a corrupt font's value: the box check rejects the glyph
     if (u == std::floor(u) && std::fabs(u) < 1e9) return mul_fix(int64_t(u), scale);
-    const double v = u * double(scale) / 65536.0;  // CFF's fractional coordinates
+    double v = u * double(scale) / 65536.0;  // CFF's fractional coordinates
+    v = std::clamp(v, -1e9, 1e9);
     return int32_t(v < 0 ? -std::floor(-v + 0.5) : std::floor(v + 0.5));
 }
 
@@ -209,40 +218,61 @@ float advance_pixels(int advance_units, int pixel_size, int units_per_em) {
 
 int embolden_pixels(int pixel_size) { return std::max(1, (pixel_size + 12) / 24); }
 
-void rasterize(const Path& path, int units_per_em, const RasterParams& params, GlyphBitmap& out) {
-    out = GlyphBitmap{};
-    if (path.empty() || params.pixel_size <= 0) return;
+namespace {
+
+struct Cmd {
+    PathCmd::Kind kind;
+    Pt p[3];
+};
+
+// The outline scaled to 26.6 and its bitmap box (the control box out to whole pixels). False for no outline, or a
+// box over params.max_side on a side (checked before anything that size is allocated).
+bool scale_outline(const Path& path, int units_per_em, const RasterParams& params, std::vector<Cmd>* cmds, int& left,
+                   int& top, int& w, int& h) {
+    if (path.empty() || params.pixel_size <= 0 || path.size() > kMaxPathCommands) return false;
     const int32_t scale = scale_16_16(params.pixel_size, units_per_em);
-    auto tr = [&](float x, float y) {
-        Pt p{to_26_6(x, scale), to_26_6(y, scale)};
-        if (params.oblique) p.x += mul_fix(p.y, 0x0366A);
-        return p;
-    };
-    struct Cmd {
-        PathCmd::Kind kind;
-        Pt p[3];
-    };
-    std::vector<Cmd> cmds;
-    cmds.reserve(path.size());
-    int32_t xmin = INT32_MAX, ymin = INT32_MAX, xmax = INT32_MIN, ymax = INT32_MIN;
+    int64_t xmin = INT64_MAX, ymin = INT64_MAX, xmax = INT64_MIN, ymax = INT64_MIN;
+    if (cmds) cmds->reserve(path.size());
     for (const PathCmd& c : path) {
-        Cmd s{c.kind, {}};
+        Cmd sc{c.kind, {}};
         const int n = c.kind == PathCmd::Close ? 0 : c.kind == PathCmd::Quad ? 2 : c.kind == PathCmd::Cubic ? 3 : 1;
         for (int i = 0; i < n; i++) {
-            s.p[i] = tr(c.x[i], c.y[i]);
-            xmin = std::min(xmin, s.p[i].x), xmax = std::max(xmax, s.p[i].x);
-            ymin = std::min(ymin, s.p[i].y), ymax = std::max(ymax, s.p[i].y);
+            Pt q{to_26_6(c.x[i], scale), to_26_6(c.y[i], scale)};
+            if (params.oblique) q.x = int32_t(std::clamp<int64_t>(int64_t(q.x) + mul_fix(q.y, 0x0366A), -(1 << 30), 1 << 30));
+            sc.p[i] = q;
+            xmin = std::min<int64_t>(xmin, q.x), xmax = std::max<int64_t>(xmax, q.x);
+            ymin = std::min<int64_t>(ymin, q.y), ymax = std::max<int64_t>(ymax, q.y);
         }
-        cmds.push_back(s);
+        if (cmds) cmds->push_back(sc);
     }
-    if (xmin > xmax) return;
-    // The control box, out to whole pixels.
-    const int left = xmin >> 6, right = (xmax + 63) >> 6, bottom = ymin >> 6, top = (ymax + 63) >> 6;
-    const int w = right - left, h = top - bottom;
-    if (w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) return;
+    if (xmin > xmax) return false;
+    const int64_t l = xmin >> 6, r = (xmax + 63) >> 6, b = ymin >> 6, t = (ymax + 63) >> 6;
+    const int64_t extra = params.embolden ? embolden_pixels(params.pixel_size) : 0;
+    if (r - l <= 0 || t - b <= 0 || r - l + extra > params.max_side || t - b > params.max_side) return false;
+    left = int(l);
+    top = int(t);
+    w = int(r - l);
+    h = int(t - b);
+    return true;
+}
 
-    Coverage cov(w, h);
-    Flattener fl(cov, left, top);
+}  // namespace
+
+bool glyph_box(const Path& path, int units_per_em, const RasterParams& params, int& left, int& top, int& width,
+               int& height) {
+    if (!scale_outline(path, units_per_em, params, nullptr, left, top, width, height)) return false;
+    if (params.embolden) width += embolden_pixels(params.pixel_size);
+    return true;
+}
+
+void rasterize(const Path& path, int units_per_em, const RasterParams& params, GlyphBitmap& out) {
+    out = GlyphBitmap{};
+    std::vector<Cmd> cmds;
+    int left, top, w, h;
+    if (!scale_outline(path, units_per_em, params, &cmds, left, top, w, h)) return;
+
+    std::vector<Segment> segs;
+    Flattener fl(segs, left, top);
     for (const Cmd& c : cmds) {
         switch (c.kind) {
             case PathCmd::Move: fl.move(c.p[0]); break;
@@ -258,7 +288,17 @@ void rasterize(const Path& path, int units_per_em, const RasterParams& params, G
     out.height = h;
     out.left = left;
     out.top = top;
-    cov.resolve(out.coverage);
+    out.coverage.assign(size_t(w) * size_t(h), 0);
+    // Strip by strip: each sees every segment, shifted to its rows.
+    Coverage cov(w, std::min(h, kStripRows));
+    for (int y0 = 0; y0 < h; y0 += kStripRows) {
+        cov.clear();
+        for (const Segment& sg : segs) {
+            if (std::max(sg.y0, sg.y1) <= y0 || std::min(sg.y0, sg.y1) >= y0 + kStripRows) continue;
+            cov.line(sg.x0, sg.y0 - y0, sg.x1, sg.y1 - y0);
+        }
+        cov.resolve(out.coverage, y0, std::min(kStripRows, h - y0));
+    }
     if (params.mode == RasterMode::Mono)
         for (uint8_t& v : out.coverage) v = v >= 128 ? 255 : 0;
     if (params.embolden) {  // widened to the right by the extra advance bold gets

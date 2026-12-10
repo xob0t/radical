@@ -161,15 +161,19 @@ void Font::sync_texture(bool resized) {
         t->tex.reset();
         t->upload_failed_frame = INT64_MIN;
         render::bump_texture_state_generation();
+        generation_++;
     }
     t->dirty = true;
 }
 
+int Font::padding() const { return std::clamp(character_padding, 0, kMaxPadding); }
+
 bool Font::place(int w, int h, int& x, int& y) {
-    const int pad = std::max(0, character_padding);
+    const int pad = padding();
+    if (w <= 0 || h <= 0 || int64_t(w) + 2 * pad > atlas_w_ || int64_t(h) + 2 * pad > atlas_h_) return false;
     Shelf* best = nullptr;
     for (Shelf& s : shelves_)
-        if (s.height >= h && s.x + w + pad <= atlas_w_ && (!best || s.height < best->height)) best = &s;
+        if (s.height >= h && int64_t(s.x) + w + pad <= atlas_w_ && (!best || s.height < best->height)) best = &s;
     if (best && best->height <= h + h / 2 + 2) {
         x = best->x;
         y = best->y;
@@ -177,12 +181,12 @@ bool Font::place(int w, int h, int& x, int& y) {
         return true;
     }
     // A new shelf, a little taller than the glyph so the next ones of about its size share it.
-    const int sh = std::min((h + 7) & ~7, std::max(h, atlas_h_ - pad));
-    const int sy = shelves_.empty() ? pad : shelves_.back().y + shelves_.back().height + pad;
-    if (sy + sh + pad <= atlas_h_ && pad + w + pad <= atlas_w_) {
-        shelves_.push_back(Shelf{sy, sh, pad + w + pad});
+    const int sh = std::min((h + 7) & ~7, std::max(h, atlas_h_ - 2 * pad));
+    const int64_t sy = shelves_.empty() ? pad : int64_t(shelves_.back().y) + shelves_.back().height + pad;
+    if (sy + sh + pad <= atlas_h_) {
+        shelves_.push_back(Shelf{int(sy), sh, pad + w + pad});
         x = pad;
-        y = sy;
+        y = int(sy);
         return true;
     }
     if (best) {  // a taller shelf than ideal still beats a rebuild
@@ -213,24 +217,35 @@ void Font::grow_or_reset() {
         sync_texture(true);
         return;
     }
-    // Full at the largest size: start over with the glyphs this frame uses.
+    // Full at the largest size: start over with the glyphs this frame uses, in a fixed order (by key: character,
+    // size, style), so the result doesn't depend on the map's. Those that don't fit stay unplaced and are tried again
+    // when next asked for.
     const uint64_t frame = uint64_t(player::state.frame_count);
     RLOG("text", "Font '%s': glyph texture full at %dx%d; rebuilt with this frame's glyphs", name.c_str(), atlas_w_,
          atlas_h_);
     std::fill(t->pixels.begin(), t->pixels.end(), 0);
     shelves_.clear();
+    generation_++;
     std::vector<std::pair<uint64_t, Glyph>> keep;
     for (auto& [k, g] : glyphs_)
         if (g.last_use >= frame) keep.emplace_back(k, g);
+    std::sort(keep.begin(), keep.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     glyphs_.clear();
     resetting_ = true;
+    size_t unplaced = 0;
     for (auto& [k, g] : keep) {
+        const bool was_drawn = g.rendered && g.x >= 0;  // one being rendered right now is placed by its caller
         Glyph& ng = glyphs_[k] = g;
         ng.x = ng.y = -1;
-        if (ng.width > 0 && ng.height > 0)
-            render_into_atlas(ng, uint32_t(k & 0xffffffffu), int((k >> 32) & 0xffff), int((k >> 48) & 3));
+        ng.rendered = !(ng.found && ng.width > 0 && ng.height > 0);
+        if (was_drawn &&
+            !render_into_atlas(ng, uint32_t(k & 0xffffffffu), int((k >> 32) & 0xffff), int((k >> 48) & 3)))
+            unplaced++;
     }
     resetting_ = false;
+    if (unplaced)
+        RWARN_ONCE("text", "Font '%s': this frame's glyphs don't all fit a %dx%d texture; %zu left out", name.c_str(),
+                   atlas_w_, atlas_h_, unplaced);
     sync_texture(false);
 }
 
@@ -247,18 +262,17 @@ bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
     if (!f) return false;
     Path path;
     if (!f->outline(g.glyph_index, path)) return false;
-    RasterParams p;
-    p.pixel_size = size;
-    p.mode = g.source->rendering_mode == 2 ? RasterMode::Mono : RasterMode::Smooth;
-    p.oblique = (style & kStyleItalic) != 0;
-    p.embolden = (style & kStyleBold) != 0;
+    const RasterParams p = raster_params(*g.source, size, style);
     GlyphBitmap bm;
     rasterize(path, f->metrics().units_per_em, p, bm);
     g.left = bm.left;
     g.top = bm.top;
     g.width = bm.width;
     g.height = bm.height;
-    if (bm.width <= 0 || bm.height <= 0) return true;
+    if (bm.width <= 0 || bm.height <= 0) {
+        g.rendered = true;  // nothing to place (a space, or a glyph too large to draw)
+        return true;
+    }
     if (atlas_w_ == 0 || !texture()) setup_texture();
     render::Texture2D* tex = texture();
     if (!tex || tex->pixels.size() != size_t(atlas_w_) * size_t(atlas_h_)) {  // changed under us: start over
@@ -267,6 +281,12 @@ bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
         rebuilt_ = true;
     }
     int x, y;
+    const int pad = padding();
+    if (int64_t(bm.width) + 2 * pad > kMaxAtlasSide || int64_t(bm.height) + 2 * pad > kMaxAtlasSide) {
+        RWARN_ONCE("text", "Font '%s': a %dx%d glyph is larger than the glyph texture can be", name.c_str(), bm.width,
+                   bm.height);
+        return false;  // never fits: not worth a rebuild
+    }
     if (!place(bm.width, bm.height, x, y)) {
         if (resetting_) return false;
         grow_or_reset();
@@ -279,9 +299,13 @@ bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
             grow_or_reset();
         }
     }
+    tex = texture();
+    if (!tex || x < 0 || y < 0 || int64_t(x) + bm.width > atlas_w_ || int64_t(y) + bm.height > atlas_h_ ||
+        tex->pixels.size() != size_t(atlas_w_) * size_t(atlas_h_))
+        return false;
     g.x = x;
     g.y = y;
-    tex = texture();
+    g.rendered = true;
     uint8_t* px = tex->pixels.data();
     for (int r = 0; r < bm.height; r++)  // bitmap rows top first, texture rows bottom first
         std::memcpy(px + size_t(y + bm.height - 1 - r) * atlas_w_ + x, &bm.coverage[size_t(r) * bm.width],
@@ -291,16 +315,12 @@ bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
     return true;
 }
 
-Font::Glyph* Font::find_or_render(uint32_t cp, int size, int style) {
+// The glyph's entry: whether some font has it, its advance and its bitmap box. Made on first ask, without rendering.
+Font::Glyph* Font::entry(uint32_t cp, int size, int style) {
     size = std::clamp(size, 1, 1000);
     const uint64_t k = key(cp, size, style);
-    const uint64_t frame = uint64_t(player::state.frame_count);
-    if (auto it = glyphs_.find(k); it != glyphs_.end()) {
-        it->second.last_use = frame;
-        return &it->second;
-    }
+    if (auto it = glyphs_.find(k); it != glyphs_.end()) return &it->second;
     Glyph g;
-    g.last_use = frame;
     // This font's file, then its fallbacks'.
     Font* src = nullptr;
     uint32_t gi = 0;
@@ -324,10 +344,54 @@ Font::Glyph* Font::find_or_render(uint32_t cp, int size, int style) {
         float adv = advance_pixels(f->advance(gi), size, f->metrics().units_per_em);
         if (style & kStyleBold) adv += float(embolden_pixels(size));
         g.advance = round_advance ? std::floor(adv + 0.5f) : adv;
+        Path path;
+        if (f->outline(gi, path)) {
+            RasterParams p = raster_params(*src, size, style);
+            if (!glyph_box(path, f->metrics().units_per_em, p, g.left, g.top, g.width, g.height))
+                g.left = g.top = g.width = g.height = 0;
+        }
     }
-    // Rendered before it joins the map: a rebuild while it is placed re-renders the map's glyphs, not this one.
-    if (src) render_into_atlas(g, cp, size, style);
     return &(glyphs_[k] = g);
+}
+
+RasterParams Font::raster_params(const Font& source, int size, int style) {
+    RasterParams p;
+    p.pixel_size = size;
+    p.mode = source.rendering_mode == 2 ? RasterMode::Mono : RasterMode::Smooth;
+    p.oblique = (style & kStyleItalic) != 0;
+    p.embolden = (style & kStyleBold) != 0;
+    p.max_side = kMaxAtlasSide;
+    return p;
+}
+
+// The glyph, used this frame: rendered into the texture if it isn't yet (or was left out of a rebuild).
+Font::Glyph* Font::find_or_render(uint32_t cp, int size, int style) {
+    Glyph* g = entry(cp, size, style);
+    g->last_use = uint64_t(player::state.frame_count);
+    if (g->found && !g->rendered && !resetting_) {
+        // Rendered on a copy: a rebuild while it is placed re-renders the map's glyphs, not this one.
+        Glyph copy = *g;
+        const uint64_t k = key(cp, std::clamp(size, 1, 1000), style);
+        render_into_atlas(copy, cp, std::clamp(size, 1, 1000), style);
+        g = &(glyphs_[k] = copy);
+    }
+    return g;
+}
+
+bool Font::measure(uint32_t cp, int size, int style, GlyphQuad& out) {
+    out = GlyphQuad{};
+    if (!dynamic()) return glyph(cp, size, style, out);
+    if (!face()) return false;
+    const Glyph* g = entry(cp, size, style);
+    out.found = g->found;
+    out.advance = g->advance;
+    if (g->width > 0 && g->height > 0) {
+        out.x0 = float(g->left);
+        out.x1 = float(g->left + g->width);
+        out.y1 = float(g->top);
+        out.y0 = float(g->top - g->height);
+    }
+    return g->found;
 }
 
 void Font::quad_of(const Glyph& g, GlyphQuad& out) const {
@@ -483,6 +547,17 @@ void notify_texture_rebuilt(Font* font) {
         } catch (...) {
             RERROR("text", "exception in a Font.textureRebuilt handler");
         }
+    }
+}
+
+void populate(Font& font, std::u16string_view text, const TextSettings& settings, TextLayout& out,
+              void (*notify)(Font*)) {
+    for (int pass = 0;; pass++) {
+        layout_text(font, text, settings, out);
+        const uint64_t laid_out_at = font.atlas_generation();
+        if (!font.take_rebuilt()) return;
+        if (notify) notify(&font);  // texts sharing the font regenerate; they may grow its texture again
+        if (font.is_destroyed() || font.atlas_generation() == laid_out_at || pass >= 3) return;
     }
 }
 
