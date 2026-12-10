@@ -901,6 +901,20 @@ constexpr uint32_t kMallinfoPeriod = 60;
 uint32_t g_mallinfo_frame = 0;
 float g_last_c_heap_used_mib = 0.0f, g_last_c_heap_taken_mib = 0.0f;
 
+// What the screen showed over the run (gxm::take_display_figures, frames.tsv's disp_ columns), for the end's line.
+uint64_t g_disp_flips = 0, g_disp_vblanks = 0, g_disp_missed = 0, g_disp_lost = 0;
+double g_disp_max_ms = 0;
+
+void log_display() {
+    if (!g_disp_flips) return;
+    const double minutes = double(g_disp_vblanks) / 59.94 / 60.0;
+    RLOG("host", "display: %llu flips over %llu vblanks; %llu vblanks repeated a frame (%.1f dropped frames a minute); "
+         "the longest frame on screen %.1f ms%s",
+         (unsigned long long)g_disp_flips, (unsigned long long)g_disp_vblanks, (unsigned long long)g_disp_missed,
+         minutes > 0 ? double(g_disp_missed) / minutes : 0.0, g_disp_max_ms,
+         g_disp_lost ? (", " + std::to_string(g_disp_lost) + " flips not recorded").c_str() : "");
+}
+
 // The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC since the row before: the collections
 // finished (gc_collections), the collector's own time (gc_ms) and the world stopped (gc_pause_ms), as on_gc_event
 // counts them; the stops (gc_stops) and the longest (gc_stop_max_ms); the player's frame slice (gc_slice_ms,
@@ -921,7 +935,8 @@ void add_heap_columns() {
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
          "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms", "gc_stops", "gc_stop_max_ms", "gc_slice_ms",
-         "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms"},
+         "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms",
+         "disp_flips", "disp_vblanks", "disp_missed", "disp_max_ms"},
         [](std::vector<float>& out) {
             if (g_mallinfo_frame % kMallinfoPeriod == 0) {
                 struct mallinfo mi = mallinfo();
@@ -958,6 +973,16 @@ void add_heap_columns() {
             out.push_back(float(gx.blocks_released));
             out.push_back(float(gx.block_seconds * 1000.0));
             out.push_back(float(gx.clear_seconds * 1000.0));
+            const gfx::gxm::DisplayFigures disp = gfx::gxm::take_display_figures();
+            out.push_back(float(disp.flips));
+            out.push_back(float(disp.vblanks));
+            out.push_back(float(disp.missed_vblanks));
+            out.push_back(float(disp.max_interval_ms));
+            g_disp_flips += disp.flips;
+            g_disp_vblanks += disp.vblanks;
+            g_disp_missed += disp.missed_vblanks;
+            g_disp_lost += disp.flips_lost;
+            g_disp_max_ms = std::max(g_disp_max_ms, disp.max_interval_ms);
         });
 }
 
@@ -1661,6 +1686,7 @@ int run_game() {
     struct mallinfo mi = mallinfo();
     log_gc();
     log_gc_profile();
+    log_display();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
          mib(mi.arena));
     return rc;

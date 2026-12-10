@@ -36,6 +36,12 @@ class FramesTest(unittest.TestCase):
                 rc = frames.main([str(p), *args])
         return rc, out.getvalue()
 
+    def rows(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "frames.tsv"
+            p.write_text(text, encoding="utf-8", newline="\n")
+            return frames.read(str(p))
+
     def test_complete(self):
         rc, out = self.run_main(HEADER + "".join(row(i, 10 + i % 5, loads=3 if i == 20 else 0) for i in range(40)))
         self.assertEqual(rc, 0)
@@ -114,6 +120,38 @@ class FramesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("main thread 1 ms opening files, 2 ms reading, 4 ms SHA-256, 6 ms decoding; worker 3 ms opening "
                       "files, 8 ms reading, 10 ms SHA-256, 12 ms decoding, 5 ms held back", out)
+
+    def test_stutter_from_frame_interval(self):
+        # A record with frame_ms and no display columns: the dropped frames are estimated from the frame interval.
+        header = "frame\twork_ms\tframe_ms\n"
+        rows = "".join(f"{i}\t{12.0}\t{16.68 if i != 50 else 70.0}\n" for i in range(10, 210))
+        st = frames.stutter(self.rows(header + rows))
+        self.assertEqual(st['interval_col'], 'frame_ms')
+        self.assertEqual(st['dropped_source'], 'estimated')
+        self.assertEqual(st['dropped'], 3)  # 70 ms is four vblanks: three past the first
+        self.assertEqual(st['over_33'], 1)
+        self.assertAlmostEqual(st['frame_max'], 70.0)
+        self.assertAlmostEqual(st['low1_fps'], 1000.0 / ((70.0 + 16.68) / 2), places=3)  # the slowest 2 of 200
+        rc, out = self.run_main(header + rows)
+        self.assertIn("stutter: frame interval (frame_ms) p50 16.68", out)
+        self.assertIn("3 dropped frames (estimated)", out)
+
+    def test_stutter_from_display(self):
+        # The Vita's display columns: the repeats the display counted, and the longest picture on screen.
+        header = "frame\twork_ms\tframe_ms\tdisp_flips\tdisp_vblanks\tdisp_missed\tdisp_max_ms\n"
+        rows = []
+        for i in range(10, 3610):  # 3600 frames, one a vblank: a minute
+            missed = 2 if i in (100, 2000) else 0
+            rows.append(f"{i}\t15\t16.68\t1\t1\t{missed}\t{16.68 * (1 + missed):.2f}\n")
+        rc, out = self.run_main(header + "".join(rows))
+        self.assertEqual(rc, 0)
+        self.assertIn("4 dropped frames (display), 4.0 a minute, the longest on screen 50.0 ms", out)
+        self.assertNotIn("disp_missed", out)  # not listed among the peaks
+
+    def test_stutter_old_record(self):
+        # A record from before frame_ms: the work time stands in for the interval.
+        rc, out = self.run_main(HEADER + "".join(row(i, 10 + i % 5) for i in range(40)))
+        self.assertIn("stutter: frame interval (work_ms)", out)
 
     def test_range_without_frames(self):
         rc, out = self.run_main(HEADER + row(0, 5), "100-200")

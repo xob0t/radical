@@ -452,6 +452,30 @@ struct DisplayData {
     int vsync;
 };
 
+// What reached the screen (gxm::take_display_figures): the display queue's callback notes, for each flip, the vblank
+// its buffer latched at and how many vblanks the buffer before it stayed on screen. Only the callback's thread
+// writes the ring and the head; the main thread reads entries up to the head (acquire) and keeps its own tail.
+struct FlipRecord {
+    uint32_t interval;  // vblanks the previous flip was shown for (0 for the run's first flip)
+    uint32_t expected;  // vblanks a flip is meant to show for: the present's vsync, at least 1
+};
+constexpr uint32_t kFlipRing = 256;
+FlipRecord g_flip_ring[kFlipRing];
+std::atomic<uint32_t> g_flip_head{0};
+uint32_t g_flip_last_vblank = 0;  // the callback's thread only
+bool g_flip_any = false;          // the callback's thread only
+uint32_t g_flip_tail = 0;         // the main thread only
+
+void note_flip(uint32_t latched, int vsync) {
+    const uint32_t expected = uint32_t(std::max(1, vsync));
+    const uint32_t interval = g_flip_any ? latched - g_flip_last_vblank : 0;
+    g_flip_last_vblank = latched;
+    g_flip_any = true;
+    const uint32_t head = g_flip_head.load(std::memory_order_relaxed);
+    g_flip_ring[head % kFlipRing] = {interval, expected};
+    g_flip_head.store(head + 1, std::memory_order_release);
+}
+
 // RADICAL_VITA_SCREEN=off (tools/vita-console/run.py sets it for agent runs; docs/vita-console.md, "The screen"):
 // every flip shows one all-black frame buffer instead of the frame, so the OLED's pixels stay dark while the run goes
 // on. Everything else is as with the screen on: the scene renders into the display ring as before (read-backs and
@@ -522,6 +546,8 @@ void display_callback(const void* data) {
         }
         if (d->vsync > 0) sceDisplayWaitVblankStartMulti(unsigned(d->vsync));
         else sceDisplayWaitSetFrameBuf();
+        // The same flips and vblanks as with the screen on: the display figures count them alike.
+        note_flip(uint32_t(sceDisplayGetVcount()) - uint32_t(std::max(0, d->vsync - 1)), d->vsync);
         return;
     }
     const SceDisplayFrameBuf fb = frame_buf(d->address, kDisplayStride, kDisplayWidth, kDisplayHeight);
@@ -531,6 +557,9 @@ void display_callback(const void* data) {
     // renders into the buffer still being scanned out.
     if (d->vsync > 0) sceDisplayWaitVblankStartMulti(unsigned(d->vsync));
     else sceDisplayWaitSetFrameBuf();
+    // Both waits return at the start of a vblank: the one the buffer latched at (WaitSetFrameBuf, and a wait of one
+    // vblank), or the vsync-th from now, vsync - 1 after it latched.
+    note_flip(uint32_t(sceDisplayGetVcount()) - uint32_t(std::max(0, d->vsync - 1)), d->vsync);
 }
 
 void* patcher_alloc(void*, unsigned int size) { return std::malloc(size); }
@@ -3824,6 +3853,29 @@ FrameFigures take_frame_figures() {
     g_blocks = BlockFigures();
     g_blocks_ignored = BlockFigures();
     g_clear_seconds = 0;
+    return f;
+}
+
+DisplayFigures take_display_figures() {
+    DisplayFigures f;
+    const uint32_t head = g_flip_head.load(std::memory_order_acquire);
+    // A gap longer than the ring (no reader for 256 flips) keeps the newest entries.
+    if (head - g_flip_tail > kFlipRing) {
+        f.flips_lost = head - g_flip_tail - kFlipRing;
+        g_flip_tail = head - kFlipRing;
+    }
+    static const double vblank_ms = [] {
+        float hz = 0;
+        return (sceDisplayGetRefreshRate(&hz) >= 0 && hz > 1.0f) ? 1000.0 / double(hz) : 1000.0 / 59.94;
+    }();
+    for (; g_flip_tail != head; g_flip_tail++) {
+        const FlipRecord r = g_flip_ring[g_flip_tail % kFlipRing];
+        f.flips++;
+        if (r.interval == 0) continue;  // the run's first flip: nothing was shown before it
+        f.vblanks += r.interval;
+        if (r.interval > r.expected) f.missed_vblanks += r.interval - r.expected;
+        f.max_interval_ms = std::max(f.max_interval_ms, double(r.interval) * vblank_ms);
+    }
     return f;
 }
 

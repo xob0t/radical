@@ -25,6 +25,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "audio/audio.h"
+#include "core/frame_counts.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/platform.h"
@@ -3438,6 +3439,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     // pointer here is checked with `destroyed` after a callback rather than dereferenced blindly.
     if (!original || original->destroyed) return nullptr;
     if (parent && parent->destroyed) parent = nullptr;
+    // frames.tsv's instantiated column, and the profile's counter (its total takes in the clones' Awake and OnEnable).
+    frame_counts::add(frame_counts::Instantiated);
+    static profile::Counter* const c_instantiate = profile::counter("player: Instantiate");
+    profile::Scope timed(profile::enabled() ? c_instantiate : nullptr);
     GameObject* root_go = nullptr;
     if (original->class_id == ClassID::GameObject) {
         root_go = static_cast<GameObject*>(original);
@@ -5704,6 +5709,7 @@ int run(const Options& options) {
             state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;
         }
+        frame_counts::add(frame_counts::FixedSteps, uint32_t(steps));
         state.in_fixed_update = false;
         player_loop::end_fixed_steps();
         {
