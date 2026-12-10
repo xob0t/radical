@@ -133,6 +133,19 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.B
     m->set_loop(s->source, loop);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_loop_Injected(System.IntPtr)", bool, audio_source_get_loop, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return s ? s->source.loop : false;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_volume_Injected(System.IntPtr)", float, audio_source_get_volume,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return s ? s->source.volume : 1.0f;
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::get_ignoreListenerPause_Injected(System.IntPtr)", bool,
               audio_source_get_ignore_listener_pause, (intptr_t self)) {
     audio::MainCall timed;

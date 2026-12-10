@@ -236,6 +236,7 @@ RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log_Injected(UnityEngine.Lo
     if (type == 0 || type == 1 || type == 4) RERROR("Debug", "%s", text.c_str());
     else if (type == 2) RWARN("Debug", "%s", text.c_str());
     else RLOG("Debug", "%s", text.c_str());
+    managed::send_log_callback(text, std::string(), type);
 }
 
 RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(System.Exception,System.IntPtr)", void,
@@ -244,6 +245,12 @@ RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(Syste
     if (exception) il2cpp::il2cpp_format_exception(exception, message, sizeof message);
     std::string trace = managed::exception_stack_trace(exception);
     RERROR("Debug", "LogException [%s]: %s\n%s", icalls::current_phase().c_str(), message, trace.c_str());
+    managed::send_log_callback(managed::exception_log_condition(message), trace, 4);
+}
+
+RADICAL_ICALL("UnityEngine.Application::SetLogCallbackDefined(System.Boolean)", void, application_set_log_callback_defined,
+              (bool defined)) {
+    managed::set_log_callback_defined(defined);
 }
 
 // --- SystemInfo --------------------------------------------------------------------------

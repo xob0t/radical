@@ -146,6 +146,14 @@ size_t object_header_size();
 // (message and managed stack); all are counted for the report. Returns false on exception.
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
             Il2CppObject** result = nullptr);
+// Application.logMessageReceived: whether a handler is set (Application.SetLogCallbackDefined), and a message to send
+// it through Application.CallLogCallback (LogType: Error 0, Assert 1, Warning 2, Log 3, Exception 4). Main thread only;
+// a message logged while a handler runs isn't sent again.
+void set_log_callback_defined(bool defined);
+void send_log_callback(const std::string& condition, const std::string& stack_trace, int32_t log_type);
+// An exception's log condition as Unity writes it, "NullReferenceException: <message>", from
+// il2cpp_format_exception's "System.NullReferenceException: <message>".
+std::string exception_log_condition(const char* formatted);
 // Logs and records a managed exception returned by a direct backend invocation (same format/dedup as invoke()).
 void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what);
 

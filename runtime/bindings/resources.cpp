@@ -606,6 +606,38 @@ RADICAL_ICALL("UnityEngine.GameObject::FindGameObjectsWithTag_Injected(UnityEngi
     return object_array(std::vector<Object*>(found.begin(), found.end()), managed::classes.game_object);
 }
 
+// GameObject.Find(name): the first active GameObject (scene objects only) named `name`. A name with '/' is a path of
+// names, the last one the object's and each before it its parent's; a leading '/' means the path starts at a root.
+// Several matches: the earliest made (lowest instance ID), which is what a scene's own objects load in.
+RADICAL_ICALL("UnityEngine.GameObject::Find_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,
+              game_object_find, (ManagedSpanWrapper* name_span)) {
+    std::string path = managed::to_utf8(name_span);
+    const bool rooted = !path.empty() && path[0] == '/';
+    std::vector<std::string> parts;
+    for (size_t pos = rooted ? 1 : 0; pos <= path.size();) {
+        size_t slash = path.find('/', pos);
+        if (slash == std::string::npos) slash = path.size();
+        parts.push_back(path.substr(pos, slash - pos));
+        pos = slash + 1;
+    }
+    if (parts.empty()) return 0;
+    GameObject* best = nullptr;
+    for (Object* o : all_objects()) {
+        auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
+        if (!go || go->persistent_asset || go->name != parts.back() || !player::active_in_hierarchy(go)) continue;
+        if (best && best->instance_id < go->instance_id) continue;
+        Transform* t = go->transform();
+        bool ok = t != nullptr;
+        for (size_t i = parts.size() - 1; ok && i-- > 0;) {
+            t = t->parent;
+            ok = t && t->game_object && t->game_object->name == parts[i];
+        }
+        if (ok && rooted && t && t->parent) ok = false;
+        if (ok) best = go;
+    }
+    return managed::return_object(best);
+}
+
 RADICAL_ICALL("UnityEngine.Object::FindObjectsOfType(System.Type,System.Boolean)", Il2CppArray*,
               object_find_objects_of_type, (Il2CppReflectionType* type, bool include_inactive)) {
     return object_find_objects_by_type(type, include_inactive ? 1 : 0, 1);

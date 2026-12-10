@@ -111,6 +111,18 @@ RADICAL_ICALL("UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)", bool, input_g
     return v;
 }
 
+RADICAL_ICALL("UnityEngine.Input::GetKeyDownInt(UnityEngine.KeyCode)", bool, input_get_key_down_int, (int32_t key)) {
+    bool v = input::get_key_down(key);
+    trace_key("GetKeyDown", key, v);
+    return v;
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetKeyUpInt(UnityEngine.KeyCode)", bool, input_get_key_up_int, (int32_t key)) {
+    bool v = input::get_key_up(key);
+    trace_key("GetKeyUp", key, v);
+    return v;
+}
+
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, input_get_key_string, (ManagedSpanWrapper* name)) {
     char buf[128];
@@ -131,6 +143,20 @@ RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyDownString__Unmana
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyUpString__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_key_up_string_u8, (const uint8_t* name, int32_t len)) {
     return key_by_name(utf8_view(name, len), 2);
+}
+
+RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyDownString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              bool, input_get_key_down_string, (ManagedSpanWrapper* name)) {
+    char buf[128];
+    std::string spill;
+    return key_by_name(span_to_view(name, buf, spill), 1);
+}
+
+RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyUpString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              bool, input_get_key_up_string, (ManagedSpanWrapper* name)) {
+    char buf[128];
+    std::string spill;
+    return key_by_name(span_to_view(name, buf, spill), 2);
 }
 
 // --- axes and buttons ----------------------------------------------------------------------
@@ -172,6 +198,28 @@ RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonDown_Injected(U
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonUp__Unmanaged(System.Byte*,System.Int32)", bool,
               input_get_button_up_u8, (const uint8_t* name, int32_t len)) {
     return button(utf8_view(name, len), 2);
+}
+
+// The _Injected forms are what Mono builds call (the __Unmanaged ones IL2CPP's); every name has both.
+RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxis_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              float, input_get_axis, (ManagedSpanWrapper* name)) {
+    char buf[128];
+    std::string spill;
+    return axis(span_to_view(name, buf, spill), false);
+}
+
+RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButton_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              bool, input_get_button, (ManagedSpanWrapper* name)) {
+    char buf[128];
+    std::string spill;
+    return button(span_to_view(name, buf, spill), 0);
+}
+
+RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetButtonUp_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              bool, input_get_button_up, (ManagedSpanWrapper* name)) {
+    char buf[128];
+    std::string spill;
+    return button(span_to_view(name, buf, spill), 2);
 }
 
 // --- mouse -------------------------------------------------------------------------------
