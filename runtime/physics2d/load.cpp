@@ -287,6 +287,60 @@ Object* load_effector(ser::ObjectHandle h) {
     return e;
 }
 
+// --- SpringJoint2D ----------------------------------------------------------------------------------------------
+
+struct JointData {
+    u::PPtr game_object;
+    bool enabled = true, enable_collision = false;
+    u::PPtr connected_body;
+    float break_force = std::numeric_limits<float>::infinity(), break_torque = std::numeric_limits<float>::infinity();
+    int32_t break_action = 3;
+    bool auto_configure_connected_anchor = true;
+    u::Vector2 anchor, connected_anchor;
+    bool auto_configure_distance = true;
+    float distance = 1, damping_ratio = 0, frequency = 1;
+};
+const ser::Field kJointFields[] = {
+    PPTR(JointData, "m_GameObject", game_object),
+    FLD(JointData, "m_Enabled", Bool, enabled),
+    FLD(JointData, "m_EnableCollision", Bool, enable_collision),
+    PPTR(JointData, "m_ConnectedRigidBody", connected_body),
+    FLD(JointData, "m_BreakForce", F32, break_force),
+    FLD(JointData, "m_BreakTorque", F32, break_torque),
+    FLD(JointData, "m_BreakAction", I32, break_action),
+    FLD(JointData, "m_AutoConfigureConnectedAnchor", Bool, auto_configure_connected_anchor),
+    VEC2(JointData, "m_Anchor", anchor),
+    VEC2(JointData, "m_ConnectedAnchor", connected_anchor),
+    FLD(JointData, "m_AutoConfigureDistance", Bool, auto_configure_distance),
+    FLD(JointData, "m_Distance", F32, distance),
+    FLD(JointData, "m_DampingRatio", F32, damping_ratio),
+    FLD(JointData, "m_Frequency", F32, frequency),
+};
+TABLE(kJointTable, "SpringJoint2D", kJointFields);
+
+Object* load_joint(ser::ObjectHandle h) {
+    JointData d;
+    if (!assets::db().load_into(h, kJointTable, &d)) return nullptr;
+    auto* j = new Joint2D(ClassID::SpringJoint2D);
+    j->managed_class = assets::engine_class(int32_t(ClassID::SpringJoint2D));
+    j->enabled = d.enabled;
+    j->enable_collision = d.enable_collision;
+    j->break_force = d.break_force;
+    j->break_torque = d.break_torque;
+    j->break_action = d.break_action;
+    j->auto_configure_connected_anchor = d.auto_configure_connected_anchor;
+    j->anchor = {d.anchor.x, d.anchor.y};
+    j->connected_anchor = {d.connected_anchor.x, d.connected_anchor.y};
+    j->auto_configure_distance = d.auto_configure_distance;
+    j->distance = d.distance;
+    j->damping_ratio = d.damping_ratio;
+    j->frequency = d.frequency;
+    assets::adopt(h, j);
+    j->connected_body_id = load_id(h, d.connected_body);
+    attach(h, d.game_object);
+    return j;
+}
+
 // --- AddComponent and Instantiate -------------------------------------------------------------------------------
 
 template <ClassID K>
@@ -298,6 +352,7 @@ Component* make_collider() {
 }
 Component* make_body() { return new Rigidbody2D(); }
 Component* make_effector() { return new PlatformEffector2D(); }
+Component* make_spring_joint() { return new Joint2D(ClassID::SpringJoint2D); }
 
 const bool g_registered = [] {
     assets::register_factory(ClassID::PhysicsMaterial2D, load_material);
@@ -306,6 +361,7 @@ const bool g_registered = [] {
                        ClassID::CompositeCollider2D, ClassID::EdgeCollider2D, ClassID::CapsuleCollider2D})
         assets::register_factory(id, load_collider);
     assets::register_factory(ClassID::PlatformEffector2D, load_effector);
+    assets::register_factory(ClassID::SpringJoint2D, load_joint);
     player::register_component_maker("UnityEngine.Rigidbody2D", make_body, clone_component);
     player::register_component_maker("UnityEngine.CircleCollider2D", make_collider<ClassID::CircleCollider2D>,
                                      clone_component);
@@ -320,6 +376,7 @@ const bool g_registered = [] {
     player::register_component_maker("UnityEngine.CapsuleCollider2D", make_collider<ClassID::CapsuleCollider2D>,
                                      clone_component);
     player::register_component_maker("UnityEngine.PlatformEffector2D", make_effector, clone_component);
+    player::register_component_maker("UnityEngine.SpringJoint2D", make_spring_joint, clone_component);
     return true;
 }();
 
@@ -394,6 +451,23 @@ Component* clone_component(const Component* src) {
         d->use_side_friction = s->use_side_friction;
         d->use_side_bounce = s->use_side_bounce;
         d->side_arc = s->side_arc;
+        return d;
+    }
+    if (auto* s = dynamic_cast<const Joint2D*>(src)) {
+        auto* d = new Joint2D(s->class_id);
+        d->enabled = s->enabled;
+        d->enable_collision = s->enable_collision;
+        d->connected_body_id = s->connected_body_id;  // the instantiating code remaps it into the clone
+        d->break_force = s->break_force;
+        d->break_torque = s->break_torque;
+        d->break_action = s->break_action;
+        d->auto_configure_connected_anchor = s->auto_configure_connected_anchor;
+        d->anchor = s->anchor;
+        d->connected_anchor = s->connected_anchor;
+        d->auto_configure_distance = s->auto_configure_distance;
+        d->distance = s->distance;
+        d->damping_ratio = s->damping_ratio;
+        d->frequency = s->frequency;
         return d;
     }
     return nullptr;

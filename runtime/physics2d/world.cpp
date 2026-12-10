@@ -39,6 +39,8 @@ std::unordered_set<Object*> g_pending;
 bool g_stepping = false;  // inside a step or its dispatch: Physics2D.Simulate refuses
 std::vector<Rigidbody2D*> g_bodies;
 std::vector<Collider2D*> g_colliders;
+std::vector<Joint2D*> g_joints;
+b2Body* g_ground = nullptr;  // the static body world-anchored joints hold to (Box2D's joints join two bodies)
 // The registries' members that are in the Box2D world (a body with its b2Body, a collider with a host), in registry
 // order: the per-step passes walk these instead of every registered component. A pooled game keeps hundreds or
 // thousands of inactive Rigidbody2Ds and Collider2Ds registered (Rubinite's PlagueRootLevel: ~1,050 bodies and ~1,870
@@ -435,6 +437,7 @@ void PhysicsMaterial2D::on_retire() { Object::on_retire(); }
 namespace {
 void destroy_body(Rigidbody2D* rb);
 void destroy_fixtures(Collider2D* c);
+void destroy_joint(Joint2D* j);
 }  // namespace
 
 Rigidbody2D::Rigidbody2D() : Component(ClassID::Rigidbody2D, DeferRegister{}) {
@@ -487,6 +490,21 @@ void Collider2D::changed() {
 PlatformEffector2D::PlatformEffector2D() : Behaviour(ClassID::PlatformEffector2D, DeferRegister{}) { register_object(); }
 PlatformEffector2D::~PlatformEffector2D() { begin_destroy(); }
 void PlatformEffector2D::on_retire() { Behaviour::on_retire(); }
+
+Joint2D::Joint2D(ClassID kind) : Behaviour(kind, DeferRegister{}) {
+    registry_add(g_joints, this);
+    register_object();
+}
+Joint2D::~Joint2D() {
+    begin_destroy();
+    destroy_joint(this);
+    registry_remove(g_joints, this);
+}
+void Joint2D::on_retire() {
+    destroy_joint(this);
+    registry_remove(g_joints, this);
+    Behaviour::on_retire();
+}
 
 bool is_collider(ClassID id) {
     switch (id) {
@@ -901,6 +919,9 @@ void destroy_body(Rigidbody2D* rb) {
         }
     rb->velocity = {b->GetLinearVelocity().x, b->GetLinearVelocity().y};
     rb->angular_velocity = b->GetAngularVelocity() / kDeg;
+    // Box2D destroys a body's joints with it: ours leave first, so none is left pointing at a freed joint.
+    for (Joint2D* j : g_joints)
+        if (j->joint && (j->joint_a == b || j->joint_b == b)) destroy_joint(j);
     g_world->DestroyBody(b);
     rb->body = nullptr;
     g_live_dirty = true;
@@ -1010,6 +1031,76 @@ void structural() {
     std::sort(colliders.begin(), colliders.end(), by_creation);
     colliders.erase(std::unique(colliders.begin(), colliders.end()), colliders.end());
     for (Collider2D* c : colliders) update_collider(c);
+}
+
+// --- Joints -----------------------------------------------------------------------------------------------------
+
+void destroy_joint(Joint2D* j) {
+    if (j->joint && g_world) g_world->DestroyJoint(j->joint);
+    j->joint = nullptr;
+    j->joint_a = j->joint_b = nullptr;
+}
+
+Rigidbody2D* body_on(GameObject* go) {
+    if (!go) return nullptr;
+    for (Component* comp : go->components)
+        if (comp && comp->class_id == ClassID::Rigidbody2D && alive(comp)) return static_cast<Rigidbody2D*>(comp);
+    return nullptr;
+}
+
+b2Body* ground_body() {
+    if (!g_ground) {
+        b2BodyDef bd;
+        bd.type = b2_staticBody;
+        g_ground = g_world->CreateBody(&bd);
+    }
+    return g_ground;
+}
+
+// Each joint is in the world exactly when it is enabled and active and both its bodies are; a joint whose bodies
+// changed (a body left and came back, connectedBody set) or whose settings changed is made again.
+void sync_joints() {
+    for (Joint2D* j : g_joints) {
+        Rigidbody2D* rb = nullptr;
+        Rigidbody2D* other = nullptr;
+        bool want = scene_object(j) && !j->destroying && j->enabled && player::active_in_hierarchy(j->game_object);
+        if (want) {
+            rb = body_on(j->game_object);
+            want = rb && rb->body;
+        }
+        if (want && j->connected_body_id) {
+            Object* o = find_object(j->connected_body_id);
+            other = o && o->class_id == ClassID::Rigidbody2D && alive(o) ? static_cast<Rigidbody2D*>(o) : nullptr;
+            want = other && other->body && other != rb;
+        }
+        b2Body* a = want ? rb->body : nullptr;
+        b2Body* b = want ? (other ? other->body : ground_body()) : nullptr;
+        if (j->joint && (!want || j->joint_a != a || j->joint_b != b || j->built_version != j->config_version))
+            destroy_joint(j);
+        if (!want || j->joint) continue;
+        b2DistanceJointDef def;
+        def.bodyA = a;
+        def.bodyB = b;
+        def.localAnchorA = {j->anchor.x, j->anchor.y};
+        def.localAnchorB = {j->connected_anchor.x, j->connected_anchor.y};
+        def.collideConnected = j->enable_collision;
+        def.length = std::max(j->distance, b2_linearSlop);
+        if (j->frequency > 0) {
+            // A spring about `distance`, unlimited both ways (Unity's SpringJoint2D: Box2D 2.3's soft distance joint).
+            def.minLength = 0;
+            def.maxLength = 100000.0f * b2_lengthUnitsPerMeter;  // b2_huge
+            b2LinearStiffness(def.stiffness, def.damping, j->frequency, j->damping_ratio, a, b);
+        } else {
+            def.minLength = def.maxLength = def.length;  // rigid
+        }
+        def.userData.pointer = reinterpret_cast<uintptr_t>(j);
+        j->joint = g_world->CreateJoint(&def);
+        j->joint_a = a;
+        j->joint_b = b;
+        j->built_version = j->config_version;
+        a->SetAwake(true);
+        b->SetAwake(true);
+    }
 }
 
 // Wakes the collider's body and every body whose fixtures overlap its fixtures: a contact that a shape change makes
@@ -1129,6 +1220,7 @@ void sync(bool poses) {
         profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
         structural();
         apply_pending_shapes();
+        sync_joints();
     }
     if (poses) pose_sync();
 }
@@ -2913,6 +3005,11 @@ void reset_for_test() {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;
     }
+    for (Joint2D* j : g_joints) {
+        j->joint = nullptr;
+        j->joint_a = j->joint_b = nullptr;
+    }
+    g_ground = nullptr;
     g_live_dirty = true;
     delete g_world;
     g_world = nullptr;
