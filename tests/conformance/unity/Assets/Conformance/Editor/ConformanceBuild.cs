@@ -1,0 +1,221 @@
+// Builds the conformance player: makes the probes' assets (clips, an AnimatorController, timelines) and the one scene
+// from code, then builds a Windows x64 Mono player of it. Nothing here is checked in as Unity data: the repo holds this
+// script and the probes, and tools/conformance/conformance.py runs it in the editor in batch mode:
+//   Unity.exe -batchmode -nographics -quit -projectPath <project> -executeMethod RadicalConformance.ConformanceBuild.Player
+//             -confOut <player folder>
+using System.IO;
+using UnityEditor;
+using UnityEditor.Animations;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Playables;
+using UnityEngine.Timeline;
+
+namespace RadicalConformance
+{
+    public static class ConformanceBuild
+    {
+        const string Gen = "Assets/Generated";
+        public const string ProductName = "RadicalConformance";
+
+        static string Arg(string name)
+        {
+            string[] args = System.Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+                if (args[i] == name) return args[i + 1];
+            return null;
+        }
+
+        public static void Player()
+        {
+            string output = Arg("-confOut");
+            if (string.IsNullOrEmpty(output)) throw new System.Exception("-confOut <player folder> is required");
+            Settings();
+            string scene = MakeScene();
+            var options = new BuildPlayerOptions
+            {
+                scenes = new[] { scene },
+                locationPathName = Path.Combine(output, ProductName + ".exe"),
+                target = BuildTarget.StandaloneWindows64,
+                options = BuildOptions.None,
+            };
+            var report = BuildPipeline.BuildPlayer(options);
+            if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+                throw new System.Exception("build failed: " + report.summary.result);
+        }
+
+        static void Settings()
+        {
+            PlayerSettings.productName = ProductName;
+            PlayerSettings.companyName = "Radical";
+            PlayerSettings.SetScriptingBackend(UnityEditor.Build.NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
+            PlayerSettings.SetApiCompatibilityLevel(UnityEditor.Build.NamedBuildTarget.Standalone,
+                ApiCompatibilityLevel.NET_Unity_4_8);
+            PlayerSettings.SplashScreen.show = false;
+            PlayerSettings.runInBackground = true;
+            PlayerSettings.fullScreenMode = FullScreenMode.Windowed;
+            PlayerSettings.defaultScreenWidth = 320;
+            PlayerSettings.defaultScreenHeight = 180;
+            PlayerSettings.usePlayerLog = true;
+            PlayerSettings.colorSpace = ColorSpace.Gamma;
+            // Unity's audio off in the player: the probes are silent anyway (Runner also mutes the listener).
+            Object audio = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/AudioManager.asset")[0];
+            var so = new SerializedObject(audio);
+            so.FindProperty("m_DisableAudio").boolValue = true;
+            so.ApplyModifiedPropertiesWithoutUndo();
+            // The defaults the probes assume (Time probe): a 0.02 s fixed step, 1/3 s maximum delta.
+            // Time's setters in the editor write the TimeManager asset.
+            Time.fixedDeltaTime = 0.02f;
+            Time.maximumDeltaTime = 1f / 3f;
+            Time.timeScale = 1f;
+            AssetDatabase.SaveAssets();
+        }
+
+        // A clip on the child "Body" (not the root, so no root motion or Timeline offsets apply) of Body.x.
+        static AnimationClip Clip(string name, float length, float from, float to)
+        {
+            var clip = new AnimationClip { name = name };
+            var curve = AnimationCurve.Linear(0f, from, length, to);
+            clip.SetCurve("Body", typeof(Transform), "m_LocalPosition.x", curve);
+            return clip;
+        }
+
+        static void Save(Object asset, string file)
+        {
+            string path = Gen + "/" + file;
+            AssetDatabase.DeleteAsset(path);
+            AssetDatabase.CreateAsset(asset, path);
+        }
+
+        static AnimatorController Controller()
+        {
+            AnimationClip still = Clip("Still", 1f, 5f, 5f);
+            AnimationClip pulse = Clip("Pulse", 1f, 0f, 1f);
+            var active = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(0.1f, 0f), new Keyframe(1f, 0f));
+            for (int i = 0; i < active.length; i++)
+            {
+                AnimationUtility.SetKeyLeftTangentMode(active, i, AnimationUtility.TangentMode.Constant);
+                AnimationUtility.SetKeyRightTangentMode(active, i, AnimationUtility.TangentMode.Constant);
+            }
+            pulse.SetCurve("Flag", typeof(GameObject), "m_IsActive", active);
+            AnimationUtility.SetAnimationEvents(pulse, new[]
+            {
+                new AnimationEvent { time = 0f, functionName = "OnEvent", intParameter = 1 },
+                new AnimationEvent { time = 0.5f, functionName = "OnEvent", intParameter = 2 },
+            });
+            AnimationClip other = Clip("Other", 0.5f, 10f, 20f);
+            Save(still, "Still.anim");
+            Save(pulse, "Pulse.anim");
+            Save(other, "Other.anim");
+
+            string path = Gen + "/Probe.controller";
+            AssetDatabase.DeleteAsset(path);
+            AnimatorController c = AnimatorController.CreateAnimatorControllerAtPath(path);
+            AnimatorStateMachine sm = c.layers[0].stateMachine;
+            AnimatorState idle = sm.AddState("Idle");
+            idle.motion = still;
+            sm.AddState("Move").motion = pulse;
+            sm.AddState("Other").motion = other;
+            sm.defaultState = idle;
+            return c;
+        }
+
+        static TimelineAsset Timeline(string name, AnimationClip clip)
+        {
+            var t = ScriptableObject.CreateInstance<TimelineAsset>();
+            t.name = name;
+            Save(t, name + ".playable");
+            AnimationTrack track = t.CreateTrack<AnimationTrack>(null, "Body");
+            TimelineClip c = track.CreateClip(clip);
+            c.start = 0;
+            c.duration = clip.length;
+            EditorUtility.SetDirty(t);
+            return t;
+        }
+
+        static GameObject Child(Transform parent, string name)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            return go;
+        }
+
+        // Probes/<name>, inactive until the Runner picks it.
+        static GameObject ProbeRoot(Transform probes, string name)
+        {
+            GameObject go = Child(probes, name);
+            go.SetActive(false);
+            return go;
+        }
+
+        static Animator Actor(Transform parent, string name, RuntimeAnimatorController controller, out Transform body)
+        {
+            GameObject go = Child(parent, name);
+            Animator a = go.AddComponent<Animator>();
+            a.runtimeAnimatorController = controller;
+            a.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            a.updateMode = AnimatorUpdateMode.Normal;
+            a.applyRootMotion = false;
+            body = Child(go.transform, "Body").transform;
+            return a;
+        }
+
+        static PlayableDirector Director(GameObject go, TimelineAsset t, Animator bound, bool playOnAwake,
+                                         DirectorWrapMode wrap)
+        {
+            PlayableDirector d = go.AddComponent<PlayableDirector>();
+            d.playableAsset = t;
+            d.playOnAwake = playOnAwake;
+            d.extrapolationMode = wrap;
+            d.timeUpdateMode = DirectorUpdateMode.GameTime;
+            foreach (PlayableBinding b in t.outputs)
+                d.SetGenericBinding(b.sourceObject, bound);
+            return d;
+        }
+
+        static string MakeScene()
+        {
+            if (!AssetDatabase.IsValidFolder(Gen)) AssetDatabase.CreateFolder("Assets", "Generated");
+            AnimatorController controller = Controller();
+            AnimationClip slide = Clip("Slide", 1f, 0f, 2f);
+            Save(slide, "Slide.anim");
+
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            GameObject cam = new GameObject("Camera");
+            cam.AddComponent<Camera>().clearFlags = CameraClearFlags.SolidColor;
+            Transform probes = new GameObject("Probes").transform;
+            GameObject runner = new GameObject("Runner");
+            runner.AddComponent<Runner>().probes = probes;
+
+            ProbeRoot(probes, "time").AddComponent<TimeProbe>();
+            ProbeRoot(probes, "float").AddComponent<FloatProbe>();
+            ProbeRoot(probes, "random").AddComponent<RandomProbe>();
+            ProbeRoot(probes, "physics2d").AddComponent<Physics2DProbe>();
+
+            GameObject anim = ProbeRoot(probes, "animator");
+            Transform body;
+            Animator actor = Actor(anim.transform, "Actor", controller, out body);
+            actor.gameObject.AddComponent<AnimatorEvents>();
+            GameObject flag = Child(actor.transform, "Flag");
+            AnimatorProbe ap = anim.AddComponent<AnimatorProbe>();
+            ap.actor = actor;
+            ap.body = body;
+            ap.flag = flag;
+
+            GameObject tl = ProbeRoot(probes, "timeline");
+            TimelineProbe tp = tl.AddComponent<TimelineProbe>();
+            Animator manual = Actor(tl.transform, "Manual", null, out tp.manualBody);
+            Animator auto = Actor(tl.transform, "Auto", null, out tp.autoBody);
+            Animator chained = Actor(tl.transform, "Chained", null, out tp.chainedBody);
+            tp.manual = Director(manual.gameObject, Timeline("ManualTimeline", slide), manual, false, DirectorWrapMode.Hold);
+            tp.auto = Director(auto.gameObject, Timeline("AutoTimeline", slide), auto, true, DirectorWrapMode.None);
+            tp.chained = Director(chained.gameObject, Timeline("ChainedTimeline", slide), chained, false,
+                                  DirectorWrapMode.None);
+            AssetDatabase.SaveAssets();
+
+            string path = Gen + "/Conformance.unity";
+            EditorSceneManager.SaveScene(scene, path);
+            return path;
+        }
+    }
+}

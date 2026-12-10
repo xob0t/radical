@@ -1,0 +1,524 @@
+"""The Unity conformance suite: small probes run once in Unity's own player to record what Unity does (the goldens,
+checked in), and in Radical on every test run, compared line by line. docs/conformance.md.
+
+    python -I tools/conformance/conformance.py player            # Unity's editor builds the probes' player
+    python -I tools/conformance/conformance.py goldens [ID...]   # Unity's player writes tests/conformance/goldens
+    python -I tools/conformance/conformance.py build [--variant default|mono|all]   # Radical's dn2cpp build of it
+    python -I tools/conformance/conformance.py test [ID...]      # radical.exe runs the probes and compares (ctest)
+    python -I tools/conformance/conformance.py list
+
+Unity is only the oracle: `player` and `goldens` need the Unity editor; `build` and `test` need only the player that
+`player` made (its scene data and its managed assemblies) and Radical. Nothing of the player is checked in: it holds
+Unity's engine modules and class libraries.
+
+Where things are: the probes' Unity sources in tests/conformance/unity, the runs in tests/conformance/probes.json, the
+goldens in tests/conformance/goldens, everything built or run in <work> (--work, default this checkout's
+work/conformance). The player is looked for in --player, RADICAL_CONFORMANCE_PLAYER, <work>/player, then the main
+checkout's work/conformance/player (worktrees share it), and must have been built from the probe sources as they are now.
+The Unity editor: --unity, RADICAL_UNITY_EDITOR, else the version's standard install folders. Mono.Cecil (Radical's
+build): --cecil, else the vita-port-kit's (VITA_PORT_KIT_HOME, else %LOCALAPPDATA%/vita-port-kit).
+
+`test` exits 0 when every run matches its golden and every xfail run differs, 1 otherwise, and 77 (ctest's skip) when
+nothing could run: no player or no Radical build of it.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SUITE = ROOT / "tests" / "conformance"
+UNITY_SRC = SUITE / "unity"
+GOLDENS = SUITE / "goldens"
+UNITY_VERSION = "6000.3.23f1"
+PRODUCT = "RadicalConformance"
+DATA = PRODUCT + "_Data"
+MANAGED = DATA + "/Managed"
+STAMP = "conformance-player.json"
+SKIP = 77
+# Windows process flags: below-normal / idle priority (the PC is shared), no console window.
+BELOW_NORMAL, IDLE, NO_WINDOW = 0x00004000, 0x00000040, 0x08000000
+# The pack's assemblies, the dn2cpp root first.
+PACK_ASSEMBLIES = ["Assembly-CSharp", "Unity.Timeline"]
+
+
+def fail(msg, code=1):
+    print(f"conformance: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def flags(priority):
+    return priority | NO_WINDOW if os.name == "nt" else 0
+
+
+def main_checkout():
+    try:
+        out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return Path(out).parent
+    except (OSError, subprocess.CalledProcessError):
+        return ROOT
+
+
+def runs():
+    return json.loads((SUITE / "probes.json").read_text(encoding="utf-8"))["runs"]
+
+
+def pick(ids):
+    all_runs = runs()
+    if not ids:
+        return all_runs
+    known = {r["id"] for r in all_runs}
+    bad = [i for i in ids if i not in known]
+    if bad:
+        fail(f"unknown run {', '.join(bad)} (known: {', '.join(sorted(known))})")
+    return [r for r in all_runs if r["id"] in ids]
+
+
+def sources_digest():
+    """The probes' Unity sources: every file under tests/conformance/unity, by path and bytes."""
+    h = hashlib.sha256()
+    for f in sorted(p for p in UNITY_SRC.rglob("*") if p.is_file()):
+        h.update(f.relative_to(UNITY_SRC).as_posix().encode() + b"\0")
+        h.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---- locating things ------------------------------------------------------------------------------------------------
+
+def unity_editor(arg):
+    cands = [arg, os.environ.get("RADICAL_UNITY_EDITOR")]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        cands.append(str(Path(local) / "Unity" / "Editors" / UNITY_VERSION / "Editor" / "Unity.exe"))
+    cands.append(str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Unity" / "Hub" / "Editor" /
+                     UNITY_VERSION / "Editor" / "Unity.exe"))
+    for c in cands:
+        if c and Path(c).is_file():
+            return Path(c)
+    fail(f"no Unity {UNITY_VERSION} editor: pass --unity or set RADICAL_UNITY_EDITOR")
+
+
+def cecil(arg):
+    if arg:
+        return Path(arg)
+    kit = os.environ.get("VITA_PORT_KIT_HOME")
+    if not kit and os.environ.get("LOCALAPPDATA"):
+        kit = str(Path(os.environ["LOCALAPPDATA"]) / "vita-port-kit")
+    if kit:
+        for d in sorted(Path(kit).glob("mono.cecil-*"), reverse=True):
+            if (d / "Mono.Cecil.dll").is_file():
+                return d / "Mono.Cecil.dll"
+    fail("no Mono.Cecil.dll: pass --cecil (Mono.Cecil 0.10.0-beta6, docs/game-pack.md)")
+
+
+def player_ok(p):
+    stamp = p / STAMP
+    if not (p / (PRODUCT + ".exe")).is_file() or not stamp.is_file():
+        return False
+    return json.loads(stamp.read_text(encoding="utf-8")).get("sources") == sources_digest()
+
+
+def find_player(a, required=True):
+    """The player built from the current probe sources."""
+    cands = []
+    if a.player:
+        cands.append(Path(a.player))
+    elif os.environ.get("RADICAL_CONFORMANCE_PLAYER"):
+        cands.append(Path(os.environ["RADICAL_CONFORMANCE_PLAYER"]))
+    else:
+        cands += [a.work / "player", main_checkout() / "work" / "conformance" / "player"]
+    for c in cands:
+        if player_ok(c):
+            return c.resolve()
+    if required:
+        stale = [str(c) for c in cands if (c / STAMP).is_file()]
+        why = f" ({', '.join(stale)}: built from other probe sources)" if stale else ""
+        fail(f"no conformance player{why}: run `conformance.py player` (needs Unity {UNITY_VERSION})", SKIP)
+    return None
+
+
+def schemas(arg):
+    cands = [Path(arg)] if arg else [ROOT / "work" / "typetrees", main_checkout() / "work" / "typetrees"]
+    for c in cands:
+        if (c / f"{UNITY_VERSION}.bin").is_file():
+            return c
+    fail(f"no {UNITY_VERSION}.bin type-tree schema: python -I tools/typetrees/gen_schema.py {UNITY_VERSION}, "
+         "or pass --schemas", SKIP)
+
+
+def radical_exe(arg):
+    p = Path(arg) if arg else ROOT / "build" / ("radical.exe" if os.name == "nt" else "radical")
+    if not p.is_file():
+        fail(f"no {p}: build Radical (cmake --build build), or pass --radical-exe", SKIP)
+    return p
+
+
+# ---- player: Unity's editor builds the probes ------------------------------------------------------------------------
+
+MANIFEST = {
+    "dependencies": {
+        "com.unity.timeline": "1.8.13",
+        "com.unity.modules.animation": "1.0.0",
+        "com.unity.modules.audio": "1.0.0",
+        "com.unity.modules.director": "1.0.0",
+        "com.unity.modules.jsonserialize": "1.0.0",
+        "com.unity.modules.physics2d": "1.0.0",
+    }
+}
+
+
+def sync_tree(src, dst):
+    """dst mirrors src (Unity's own .meta files for files still there are kept)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    keep = set()
+    for f in src.rglob("*"):
+        rel = f.relative_to(src)
+        keep.add(rel)
+        out = dst / rel
+        if f.is_dir():
+            out.mkdir(parents=True, exist_ok=True)
+        elif not out.is_file() or out.read_bytes() != f.read_bytes():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, out)
+    for f in sorted(dst.rglob("*"), reverse=True):
+        rel = f.relative_to(dst)
+        base = rel.with_suffix("") if rel.suffix == ".meta" else rel
+        if rel not in keep and base not in keep:
+            shutil.rmtree(f) if f.is_dir() else f.unlink()
+
+
+def write_if_changed(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+
+
+def cmd_player(a):
+    editor = unity_editor(a.unity)
+    proj = a.work / "unity-project"
+    sync_tree(UNITY_SRC / "Assets" / "Conformance", proj / "Assets" / "Conformance")
+    write_if_changed(proj / "Packages" / "manifest.json", json.dumps(MANIFEST, indent=2) + "\n")
+    write_if_changed(proj / "ProjectSettings" / "ProjectVersion.txt", f"m_EditorVersion: {UNITY_VERSION}\n")
+    out = a.work / "player.new"
+    if out.exists():
+        shutil.rmtree(out)
+    logs = a.work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / "editor-build.log"
+    cmd = [str(editor), "-batchmode", "-nographics", "-quit", "-projectPath", str(proj), "-buildTarget", "win64",
+           "-job-worker-count", "4", "-executeMethod", "RadicalConformance.ConformanceBuild.Player",
+           "-confOut", str(out), "-logFile", str(log)]
+    print(f"player: Unity {UNITY_VERSION} builds {proj} (log {log})")
+    t = time.time()
+    rc = subprocess.run(cmd, creationflags=flags(BELOW_NORMAL)).returncode
+    if rc != 0 or not (out / (PRODUCT + ".exe")).is_file():
+        fail(f"the editor failed ({rc}): see {log}")
+    # A MonoBehaviour in a file of another name has no MonoScript: the build succeeds, the scene's reference to it is
+    # dropped and Unity's player then refuses the scene as corrupted.
+    missing = [l for l in log.read_text(encoding="utf-8", errors="replace").splitlines()
+               if "is missing or no valid script is attached" in l]
+    if missing:
+        fail("scripts missing from the scene (each MonoBehaviour needs a file of its own name):\n  " +
+             "\n  ".join(missing))
+    (out / STAMP).write_text(json.dumps({"sources": sources_digest(), "unity": UNITY_VERSION}, indent=1) + "\n",
+                             encoding="utf-8")
+    final = a.work / "player"
+    if final.exists():
+        shutil.rmtree(final)
+    out.rename(final)
+    print(f"player: {final} ({time.time() - t:.0f} s)")
+
+
+# ---- goldens: Unity's player runs each probe -------------------------------------------------------------------------
+
+def check_output(text):
+    """Problems with a run's output: no END, ERROR lines, exceptions logged."""
+    lines = text.splitlines()
+    bad = [l for l in lines if l.startswith("ERROR") or l.startswith("LOG ")]
+    if not lines or lines[-1] != "END":
+        bad.append("(no END line: the probe didn't finish)")
+    return bad
+
+
+def cmd_goldens(a):
+    player = find_player(a)
+    exe = player / (PRODUCT + ".exe")
+    logs = a.work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    GOLDENS.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for r in pick(a.ids):
+        if "golden" in r:
+            continue  # another run's golden
+        out = GOLDENS / f"{r['id']}.txt"
+        tmp = a.work / "goldens.tmp" / f"{r['id']}.txt"
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.unlink(missing_ok=True)
+        # -batchmode -nographics: no window, no GPU; the project has Unity's audio off and the Runner mutes the
+        # listener. The player's working directory is the run folder.
+        cmd = [str(exe), "-batchmode", "-nographics", "-logFile", str(logs / f"unity-{r['id']}.log"),
+               "-conf-probe", r["probe"], "-conf-case", r.get("case", "default"), "-conf-out", str(tmp),
+               "-conf-fps", str(r["fps"])]
+        try:
+            subprocess.run(cmd, cwd=str(tmp.parent), timeout=180, creationflags=flags(BELOW_NORMAL))
+        except subprocess.TimeoutExpired:
+            print(f"  {r['id']}: Unity's player timed out")
+            failed += 1
+            continue
+        text = tmp.read_text(encoding="utf-8") if tmp.is_file() else ""
+        bad = check_output(text)
+        if bad:
+            print(f"  {r['id']}: not written: " + "; ".join(bad[:5]))
+            failed += 1
+            continue
+        old = out.read_text(encoding="utf-8") if out.is_file() else None
+        out.write_text(text, encoding="utf-8", newline="\n")
+        print(f"  {r['id']}: {len(text.splitlines())} lines" + ("" if old is None else
+                                                               " (unchanged)" if old == text else " (CHANGED)"))
+    sys.exit(1 if failed else 0)
+
+
+# ---- build: Radical's direct-Mono pipeline and dn2cpp on the player's assemblies -------------------------------------
+
+def variants(r):
+    return r.get("build", "default")
+
+
+def build_dir(a, variant):
+    return a.work / f"radical-{variant}"
+
+
+def game_assembly(a, variant):
+    return build_dir(a, variant) / "recovered-build" / "x64-dn2cpp" / "GameAssembly.dll"
+
+
+def managed_files(player):
+    return {f"{MANAGED}/{f.name}": sha256(f) for f in sorted((player / MANAGED).glob("*.dll"))}
+
+
+def write_pack(a, player, variant):
+    """The game pack for the player as it is (docs/game-pack.md): its Managed/*.dll pinned by SHA-256."""
+    files = managed_files(player)
+    stamp = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
+    pack = {
+        "format": 1,
+        "name": "unity-conformance",
+        "game": {"scripting": "mono", "managed_dir": MANAGED, "install": str(player),
+                 "builds": [{"name": f"conformance player {stamp}", "files": files}]},
+        "assemblies": [{"name": n} for n in PACK_ASSEMBLIES],
+    }
+    out = build_dir(a, variant) / "pack"
+    out.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(pack, indent=2) + "\n"
+    write_if_changed(out / "game-pack.json", text)
+    return out
+
+
+def cmd_build(a):
+    player = find_player(a)
+    todo = ["default", "mono"] if a.variant == "all" else [a.variant]
+    for v in todo:
+        pack = write_pack(a, player, v)
+        cmd = [sys.executable, "-I", str(ROOT / "tools" / "recovered" / "build.py"), "--pack", str(pack),
+               "--work", str(build_dir(a, v)), "--game", str(player), "--backend", "dn2cpp", "--arch", "x64",
+               "--cecil", str(cecil(a.cecil))]
+        if v == "mono":
+            cmd += ["--dn2cpp-float-semantics", "mono"]
+        print(f"build {v}: tools/recovered/build.py (log {build_dir(a, v) / 'build.log'}) ...", flush=True)
+        t = time.time()
+        env = dict(os.environ)
+        env.setdefault("RADICAL_BUILD_JOBS", "8")
+        log = build_dir(a, v) / "build.log"
+        with log.open("wb") as out:
+            rc = subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                creationflags=flags(IDLE)).returncode
+        if rc != 0:
+            tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+            fail(f"build {v} failed ({rc}), {log}:\n" + "\n".join(tail))
+        print(f"build {v}: {game_assembly(a, v)} ({time.time() - t:.0f} s)")
+
+
+# ---- test: radical.exe runs each probe and compares ------------------------------------------------------------------
+
+def decode(tok):
+    """A value as the golden writes it, made readable: f:/d: bits as numbers, p: as 1e-4 units."""
+    try:
+        if tok.startswith("f:"):
+            return repr(struct.unpack("<f", struct.pack("<I", int(tok[2:], 16)))[0])
+        if tok.startswith("d:"):
+            return repr(struct.unpack("<d", struct.pack("<Q", int(tok[2:], 16)))[0])
+        if tok.startswith("p:"):
+            return str(int(tok[2:]) / 10000)
+    except (ValueError, struct.error):
+        pass
+    return tok
+
+
+def readable(line):
+    out = []
+    for word in line.split(" "):
+        k, sep, v = word.partition("=")
+        vals = v.split(",") if sep else []
+        out.append(k + sep + ",".join(decode(x) for x in vals) if sep else decode(word))
+    return " ".join(out)
+
+
+def float_key(tok):
+    """A float's bits as an integer that orders like the float (for ULP distances)."""
+    v = int(tok[2:], 16)
+    return v if v < 0x80000000 else 0x80000000 - v
+
+
+def same_line(gl, rl, ulps):
+    """Equal, or (ulps > 0) equal but for f: values at most `ulps` apart."""
+    if gl == rl:
+        return True
+    if not ulps:
+        return False
+    gt, rt = gl.replace(",", " ").split(" "), rl.replace(",", " ").split(" ")
+    if len(gt) != len(rt):
+        return False
+    for a, b in zip(gt, rt):
+        if a == b:
+            continue
+        ka, _, va = a.rpartition("=")
+        kb, _, vb = b.rpartition("=")
+        if ka != kb or not (va.startswith("f:") and vb.startswith("f:")):
+            return False
+        try:
+            if abs(float_key(va) - float_key(vb)) > ulps:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def differences(golden, got, ulps=0, limit=12):
+    g, r = golden.splitlines(), got.splitlines()
+    diffs = []
+    for i in range(max(len(g), len(r))):
+        gl = g[i] if i < len(g) else "(none)"
+        rl = r[i] if i < len(r) else "(none)"
+        if not same_line(gl, rl, ulps):
+            diffs.append(i)
+    lines = []
+    for i in diffs[:limit]:
+        gl = g[i] if i < len(g) else "(none)"
+        rl = r[i] if i < len(r) else "(none)"
+        lines.append(f"    line {i + 1}:\n      unity:   {readable(gl)}\n      radical: {readable(rl)}")
+    if len(diffs) > limit:
+        lines.append(f"    ... {len(diffs) - limit} more differing lines")
+    return len(diffs), lines
+
+
+def cmd_test(a):
+    player = find_player(a)
+    exe = radical_exe(a.radical_exe)
+    sch = schemas(a.schemas)
+    current = managed_files(player)
+    results = {"pass": [], "fail": [], "xfail": [], "xpass": [], "skip": []}
+    for r in pick(a.ids):
+        rid, variant = r["id"], variants(r)
+        golden_file = GOLDENS / f"{r.get('golden', rid)}.txt"
+        ga = game_assembly(a, variant)
+        pack = build_dir(a, variant) / "pack" / "game-pack.json"
+        if not golden_file.is_file():
+            print(f"  {rid}: FAIL: no golden {golden_file.name} (conformance.py goldens {rid})")
+            results["fail"].append(rid)
+            continue
+        if not ga.is_file() or not pack.is_file():
+            print(f"  {rid}: skipped: no Radical build '{variant}' (conformance.py build --variant {variant})")
+            results["skip"].append(rid)
+            continue
+        built = json.loads(pack.read_text(encoding="utf-8"))["game"]["builds"][0]["files"]
+        if built != current:
+            print(f"  {rid}: FAIL: Radical build '{variant}' is of another player (conformance.py build "
+                  f"--variant {variant})")
+            results["fail"].append(rid)
+            continue
+        run_dir = a.work / "runs" / rid
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        run_dir.mkdir(parents=True)
+        out = run_dir / "out.txt"
+        golden = golden_file.read_text(encoding="utf-8")
+        frames = len([l for l in golden.splitlines() if l.startswith("frame ")]) + 40
+        frames = max(frames, 200)
+        env = dict(os.environ, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT=str(r["fps"]))
+        cmd = [str(exe), "--game", str(player), "--game-assembly", str(ga), "--work", str(run_dir / "work"),
+               "--schemas", str(sch), "--frames", str(frames), "--",
+               "-conf-probe", r["probe"], "-conf-case", r.get("case", "default"), "-conf-out", str(out)]
+        with (run_dir / "stdout.txt").open("wb") as so:
+            try:
+                rc = subprocess.run(cmd, env=env, stdout=so, stderr=subprocess.STDOUT, timeout=300,
+                                    creationflags=flags(IDLE)).returncode
+            except subprocess.TimeoutExpired:
+                rc = "timeout"
+        got = out.read_text(encoding="utf-8") if out.is_file() else ""
+        n, lines = differences(golden, got, r.get("ulps", 0))
+        if "xfail" in r:
+            if n:
+                print(f"  {rid}: xfail ({n} lines differ): {r['xfail']}")
+                results["xfail"].append(rid)
+            else:
+                print(f"  {rid}: XPASS: matches Unity now; remove its xfail in probes.json")
+                results["xpass"].append(rid)
+            continue
+        if n == 0:
+            print(f"  {rid}: pass")
+            results["pass"].append(rid)
+        else:
+            print(f"  {rid}: FAIL ({n} lines differ; exit {rc}; {run_dir})")
+            print("\n".join(lines))
+            results["fail"].append(rid)
+    summary = ", ".join(f"{len(v)} {k}" for k, v in results.items() if v)
+    print(f"conformance: {summary}")
+    if results["fail"] or results["xpass"]:
+        sys.exit(1)
+    if not (results["pass"] or results["xfail"]):
+        sys.exit(SKIP)
+
+
+def cmd_list(a):
+    for r in runs():
+        extra = f" build={r['build']}" if "build" in r else ""
+        extra += f" golden={r['golden']}" if "golden" in r else ""
+        extra += f" xfail: {r['xfail']}" if "xfail" in r else ""
+        extra = (f" case={r['case']}" if "case" in r else "") + (f" ulps={r['ulps']}" if "ulps" in r else "") + extra
+        print(f"{r['id']:<18} probe={r['probe']} fps={r['fps']}{extra}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["player", "goldens", "build", "test", "list"])
+    ap.add_argument("ids", nargs="*", help="goldens/test: only these runs (probes.json ids)")
+    ap.add_argument("--work", type=Path, default=ROOT / "work" / "conformance")
+    ap.add_argument("--player", help="the conformance player folder")
+    ap.add_argument("--unity", help=f"Unity {UNITY_VERSION}'s Unity.exe (player)")
+    ap.add_argument("--cecil", help="Mono.Cecil.dll (build)")
+    ap.add_argument("--variant", choices=["default", "mono", "all"], default="all", help="build: which Radical build")
+    ap.add_argument("--radical-exe", help="test: radical.exe (default: build/radical.exe)")
+    ap.add_argument("--schemas", help="test: the type-tree schemas folder")
+    a = ap.parse_args(argv)
+    a.work = a.work.resolve()
+    {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list}[a.command](a)
+
+
+if __name__ == "__main__":
+    main()

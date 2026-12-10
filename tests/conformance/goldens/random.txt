@@ -1,0 +1,49 @@
+BEGIN random default
+seed 0
+r value=f:3F158A2D int=46 neg=2 float=f:BF08739C sphere=f:BF73C6AD,f:3C33CF90,f:BE9C38D4
+r value=f:3E9EF249 int=92 neg=-9 float=f:3F42F3F4 sphere=f:BE9A37B7,f:3F470D2A,f:3F0D4F94
+r value=f:3EE1F0E2 int=13 neg=11 float=f:3F751990 sphere=f:BF7B2D1B,f:BE3E9DEB,f:3D540460
+r value=f:3E2BCDC1 int=13 neg=-16 float=f:BF28D75C sphere=f:BF7A3C01,f:BE57F690,f:BBF7D500
+r value=f:3EF1D8DA int=46 neg=-34 float=f:BE523978 sphere=f:3DECCF5B,f:3F5166E8,f:BF10423C
+r value=f:3EAAB299 int=78 neg=19 float=f:BEFAEC7C sphere=f:3ED17451,f:BF6961C2,f:3D20E560
+r value=f:3F3C7DF1 int=92 neg=-42 float=f:3F01E7C4 sphere=f:3D9CB24A,f:3F728D8F,f:BE9F0084
+r value=f:3E7BBB0A int=65 neg=-44 float=f:3CD640C0 sphere=f:BF0800E0,f:BF504092,f:3E725328
+seed 1
+r value=f:3F7FEB56 int=18 neg=16 float=f:3DA1F8B0 sphere=f:3EBA462A,f:BED9B1CB,f:BF542A1C
+r value=f:3F565540 int=59 neg=38 float=f:3F12E6EC sphere=f:3D130EB4,f:BF71A8D5,f:BEA7F474
+r value=f:3E50272A int=63 neg=33 float=f:BF0A97D8 sphere=f:BF68736A,f:BD958D95,f:3ED3377F
+r value=f:3F3F37B9 int=62 neg=8 float=f:3F428168 sphere=f:BF1F0801,f:3F470EEE,f:3DC75570
+r value=f:3E7AB8AA int=3 neg=-13 float=f:3D0DF860 sphere=f:BE914753,f:3ECBE056,f:3F5F4FD0
+r value=f:3EA7E7F5 int=57 neg=2 float=f:BF1FD6B0 sphere=f:BE19C2A0,f:3DCBA7DA,f:3F7BD064
+r value=f:3E6A26EA int=25 neg=-12 float=f:BF32211C sphere=f:BEC7D79F,f:3F0DEFF1,f:BF3C29E8
+r value=f:3F4A662A int=30 neg=-37 float=f:BE86106C sphere=f:3F46EDA6,f:3D65B522,f:3F207DBC
+seed 42
+r value=f:3A60D802 int=62 neg=45 float=f:3E1A3648 sphere=f:BF758C5D,f:BE87EA04,f:BDC7D1F0
+r value=f:3C8250C1 int=95 neg=-49 float=f:BF7DBB74 sphere=f:BF7EE12F,f:BB172376,f:BDBF5630
+r value=f:3D467342 int=8 neg=41 float=f:BE208E18 sphere=f:BF1A5AB1,f:BF4BD03B,f:3D512520
+r value=f:3E8DBA91 int=16 neg=-38 float=f:3F4D15B8 sphere=f:3E6E7AB6,f:BF4B80FC,f:BF0F6A10
+r value=f:3F3E0ED3 int=93 neg=-18 float=f:3EEFE787 sphere=f:3F24DF60,f:3EC6BF83,f:BF28C0F8
+r value=f:3F26664B int=81 neg=49 float=f:BF78ED6C sphere=f:3D95D8E1,f:BC372F3C,f:BF7F4C3C
+r value=f:3F0FC9F3 int=91 neg=19 float=f:3F01A24C sphere=f:3F5E0DDB,f:BDE8F6B3,f:3EF8082F
+r value=f:3EF2F0C2 int=52 neg=43 float=f:3E4EFFE8 sphere=f:3F5BF12D,f:3ED81F8F,f:BE941C34
+seed -7
+r value=f:3F2E5DE1 int=74 neg=12 float=f:3F5D2D68 sphere=f:3E63DA2F,f:3F614FFD,f:3ED6B6BF
+r value=f:3E259CD1 int=78 neg=-8 float=f:3F34D25C sphere=f:BE8F6193,f:3F24B9A8,f:3F366100
+r value=f:3F463DF2 int=27 neg=15 float=f:3F1DF924 sphere=f:3EFB5178,f:BF4C3E46,f:BEB339D4
+r value=f:3D4146C2 int=99 neg=-25 float=f:BE9D89E4 sphere=f:3F28F2B4,f:3F39B886,f:BE480388
+r value=f:3CCCAA02 int=1 neg=-26 float=f:3F68D1A0 sphere=f:3EF1B33B,f:BEAA64C9,f:3F50FAF4
+r value=f:3DC3E6E2 int=3 neg=-36 float=f:3F7BA4E8 sphere=f:3E85A365,f:3F6E2A00,f:3E83E527
+r value=f:3F1C3AD1 int=44 neg=-49 float=f:3F6EA184 sphere=f:3F43C0B7,f:3F1C4C3F,f:3E533328
+r value=f:3E56CE1A int=73 neg=20 float=f:BE723F88 sphere=f:BE9CCFC4,f:3F24FDA9,f:BF3359B0
+seed 123456789
+r value=f:3F7729E6 int=45 neg=-27 float=f:BF3CDEE0 sphere=f:3F492F6F,f:3E1E31FA,f:BF194908
+r value=f:3F31C2EF int=62 neg=-22 float=f:3ED449BF sphere=f:3ED63E01,f:3F0B324E,f:3F3A3D7C
+r value=f:3E929F11 int=54 neg=10 float=f:3F0DA0B0 sphere=f:3F06BB83,f:BED709FA,f:3F3D44D8
+r value=f:3DD67AC2 int=3 neg=-12 float=f:3F6C5644 sphere=f:3ED06257,f:BF51D062,f:BECE79E4
+r value=f:3F4B98EE int=35 neg=-30 float=f:3E57EA08 sphere=f:BF08C0D0,f:3D3008B1,f:3F582214
+r value=f:3F312DC1 int=97 neg=28 float=f:3F70BFD0 sphere=f:BF363704,f:BEA9C522,f:BF1E84DC
+r value=f:3F1A8983 int=54 neg=34 float=f:3F4DD428 sphere=f:BF4444CF,f:3F164C4C,f:BE850ADC
+r value=f:3F44B178 int=47 neg=41 float=f:BE1930A8 sphere=f:BDA974C2,f:BF067C06,f:BF58CC38
+edges int_empty=3 int_reversed=3 float_reversed=f:BE0AE068
+state a=f:3EE8ECFE b=f:3EE8ECFE skip=f:3F2EEA4F
+END

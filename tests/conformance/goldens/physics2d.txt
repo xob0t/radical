@@ -1,0 +1,20 @@
+BEGIN physics2d default
+tunnel step=1 discrete=p:0 continuous=p:0 dvx=p:1000000 cvx=p:1000000
+tunnel step=2 discrete=p:20000 continuous=p:20000 dvx=p:1000000 cvx=p:1000000
+overlap count=1 names=Other
+overlap_point count=3
+tunnel step=3 discrete=p:40000 continuous=p:40000 dvx=p:1000000 cvx=p:1000000
+tunnel step=4 discrete=p:60000 continuous=p:46956 dvx=p:1000000 cvx=p:0
+tunnel step=5 discrete=p:80000 continuous=p:46955 dvx=p:1000000 cvx=p:0
+tunnel step=6 discrete=p:100000 continuous=p:46954 dvx=p:1000000 cvx=p:0
+tunnel step=7 discrete=p:120000 continuous=p:46953 dvx=p:1000000 cvx=p:0
+trigger step=7 event=enter other=Zone x=p:1994000
+tunnel step=8 discrete=p:140000 continuous=p:46953 dvx=p:1000000 cvx=p:0
+trigger step=8 event=stay other=Zone x=p:1996000
+trigger step=9 event=stay other=Zone x=p:1998000
+trigger step=10 event=stay other=Zone x=p:2000000
+trigger step=11 event=stay other=Zone x=p:2002000
+trigger step=12 event=stay other=Zone x=p:2004000
+trigger step=13 event=stay other=Zone x=p:2006000
+trigger step=14 event=exit other=Zone x=p:2008000
+END

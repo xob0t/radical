@@ -1,0 +1,21 @@
+BEGIN float default
+cmp_expr=1
+cmp_local=0
+cmp_field=0
+cmp_element=0
+cmp_arg=0
+cmp_arg_inlined=0
+cmp_return=0
+cmp_conv_r4=0
+cmp_join=1
+cmp_reloaded=1
+chain_store=f:3F800001
+chain_cmp=1
+compound_field=f:3F800001
+compound_byref=f:3F800001
+conv_i4=0
+conv_r8=d:3FDA9FBE7E000000
+arg_max=0
+arg_abs=0
+mathf_floor=1
+END

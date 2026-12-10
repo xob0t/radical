@@ -1,0 +1,120 @@
+# Unity conformance suite
+
+Small probes check single Unity behaviours, independent of any game. Each probe is run once in Unity's own player,
+which records what Unity does (the **golden**, checked in). Radical runs the same probe on every test run and is
+compared with the golden line by line. A difference shows up here before it shows up in a game.
+
+```
+python -I tools/conformance/conformance.py player     # Unity's editor builds the probes' player (needs Unity)
+python -I tools/conformance/conformance.py goldens    # Unity's player records tests/conformance/goldens (needs Unity)
+python -I tools/conformance/conformance.py build      # Radical's direct-Mono pipeline + dn2cpp builds the player's code
+python -I tools/conformance/conformance.py test       # radical.exe runs every probe and compares (ctest unity_conformance)
+```
+
+## Unity is only the oracle
+
+Unity's editor and player are used for two things only: building the probes' player and recording the goldens. Radical
+never needs Unity to run. `build` and `test` need the player that `player` built, plus Radical. Only the probes' C#
+sources and the goldens (small text files of our own probes' output) are checked in. The player itself stays in
+`work/`, because it holds Unity's engine modules and class libraries.
+
+The scene and every asset the probes use (animation clips, an AnimatorController, timelines) are made in code by
+`tests/conformance/unity/Assets/Conformance/Editor/ConformanceBuild.cs`. No Unity-serialized data is checked in.
+
+The editor is Unity 6000.3.23f1 (Windows x64, Mono, .NET Framework API level, Gamma, Unity's audio off). `player` runs
+it as `-batchmode -nographics -quit` at below-normal priority. `goldens` runs the player as `-batchmode -nographics`:
+no window, no GPU, and no sound, since the project disables Unity's audio and the runner mutes the listener.
+
+## How a run works
+
+`tests/conformance/probes.json` lists the runs. Each run is a probe and one of its cases at a frame rate, against one of
+Radical's builds:
+
+| Field | Meaning |
+|---|---|
+| `id` | the run's name; its golden is `goldens/<id>.txt` |
+| `probe` | the probe root `Probes/<probe>` in the scene |
+| `case` | what the probe does and logs (`Conf.Case`, default `default`). A probe splits into cases so that a known difference in one part doesn't hide regressions in the rest |
+| `fps` | game time per frame: Unity's `Time.captureFramerate`, Radical's `RADICAL_FIXED_DT=<fps>` |
+| `ulps` | float values (`f:`) may differ by up to this many units in the last place. Use it for values evaluated from curves, never for times or counts |
+| `build` | `default` (dn2cpp's default float semantics), or `mono` (`--dn2cpp-float-semantics mono`) |
+| `golden` | use another run's golden (the same probe against another build) |
+| `xfail` | why Radical is known to differ. The run must then differ, and a match fails the test until the mark is removed |
+
+The runner (`Runner.cs`, with `Conf.cs`) reads `-conf-probe`, `-conf-case`, `-conf-out` and, in Unity only,
+`-conf-fps` from the command line. `radical.exe` passes everything after `--` to the game. The runner activates the
+probe's root, and the probe's lines go to the output file. Once the probe calls `Finish()`, lines from later frames are
+dropped, so the output doesn't depend on which script runs last in the final frame. On the next frame the runner
+writes `END` and quits. Errors and exceptions the engine logs become `LOG` lines, so they are compared too.
+
+Values are written exactly: `f:<8 hex digits>` is a float's bits, `d:<16 hex digits>` a double's, and `p:<n>` is a
+physics position in 1e-4 units (Box2D builds can differ in the last bits of a solved position). When a run differs,
+`test` prints the differing lines with these decoded.
+
+## The probes
+
+| Probe | What it checks | Runs |
+|---|---|---|
+| `time` | `deltaTime`, `time`, `fixedTime`, `fixedDeltaTime`, `timeSinceLevelLoad` and the FixedUpdates per frame, through `timeScale` 0 and 0.5 and a `fixedDeltaTime` change (Unity's tick clock, radical#430). `default` logs absolute values from the first frame, plus `frameCount`, `inFixedTimeStep` and a `maximumDeltaTime` below the frame's delta. `relative` counts frames from the first one whose time is past 0 and logs only what doesn't depend on where the clock started | `time-50` (xfail); `time-relative-30/50/60/144` |
+| `animator` | `play`: `Play` on the first frame, `Play` at a normalized time, the playing state re-entered (twice, three frames apart), with the animated position, an activation curve, the state, its normalized time, and AnimationEvents at t = 0 and 0.5 (radical#423). `crossfade`: `CrossFadeInFixedTime` to a state without the activation curve | `animator-play`; `animator-crossfade` (xfail) |
+| `timeline` | `manual`: a director played from `Update`, then `Stop` + `Play` (radical#432). `chain`: a `playOnAwake` director with wrap mode None, and one played from its `stopped` event | `timeline-manual`; `timeline-chain` (xfail) |
+| `physics2d` | Discrete vs Continuous bodies against a thin wall (radical#433), `Collider2D.Overlap` without the caller's own body, `OverlapPoint`, and the steps of trigger enter/stay/exit | `physics2d` |
+| `float` | Mono's double float32 intermediates (radical#444): comparisons, stores, conversions such as `(int)(0.01f * 100f)` | `float` (`mono` build); `float-ieee32` (default build, xfail) |
+| `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
+
+### Known differences (xfail)
+
+What the suite found on its first run, each left for its own fix:
+
+- **Time, first frame:** Unity's first `Update` has `Time.frameCount` 1, a delta of one capture step, and two
+  FixedUpdates. Radical's has `frameCount` 0, a delta of 0, and one FixedUpdate. Radical's clock runs one frame behind
+  Unity's from then on.
+- **Time icalls:** `Time.maximumDeltaTime` (getter and setter) and `Time.inFixedTimeStep` have no icalls. They read 0
+  and false, and the setter is ignored. Unity also raises a `maximumDeltaTime` below `fixedDeltaTime` to it.
+- **Animator:** in a crossfade from a state with an activation curve to one without, Unity writes the object's default
+  (active). Radical keeps the source state's value.
+- **Timeline:** a director with wrap mode None stops, and sends `stopped`, one frame early. A director played from
+  another director's `stopped` event holds its start time for two frames in Unity and one in Radical.
+- **Random:** `insideUnitCircle` and `insideUnitSphere` differ for the same state. `rotation` sometimes comes back as
+  the negated quaternion (the same rotation, different values).
+- **Float semantics:** expected. dn2cpp's default is IEEE float32, which the Vita uses. `--dn2cpp-float-semantics
+  mono` matches Unity.
+
+`timeline-manual` allows 16 ULPs: after `Stop` + `Play`, Radical's positions are up to about 7 ULPs off Unity's
+(1e-7 units), though the director times match exactly.
+
+## Adding a probe
+
+1. Write `tests/conformance/unity/Assets/Conformance/Probes/<Name>Probe.cs`: a `Probe` subclass that logs with
+   `Conf.Begin/Add/End` (or `Conf.Line`) and calls `Finish()` when done. It must finish before `Frames` + 10 frames
+   have run. Log exact values (`Conf.F`, `Conf.D`), never formatted floats. Put every MonoBehaviour that the scene
+   holds in a file of its own name. Unity drops a scene's reference to one that isn't, and its player then refuses
+   the scene as corrupted (`player` checks the editor log for this).
+2. In `ConformanceBuild.MakeScene`, add its root, `ProbeRoot(probes, "<name>")`, with the probe component. Make any
+   assets it needs in code there.
+3. Add its runs to `probes.json`.
+4. `conformance.py player`, then `conformance.py goldens <id>`, then `conformance.py build` and `conformance.py test
+   <id>`. Check the golden looks like what the probe meant to measure before trusting it.
+5. Commit the probe, its `probes.json` entry and the golden. If Radical doesn't match yet and the fix is out of scope,
+   mark the run `xfail` with the reason.
+
+Keep a probe to one behaviour, and keep it game-independent. A probe for a bug found in a game should reproduce the
+bug's Unity rule, not the game's case.
+
+## Regenerating goldens
+
+Any change to `tests/conformance/unity` changes the player. `player` stamps the player with a digest of those sources,
+and `test` refuses a player built from other sources. After such a change, rebuild the player, rerun `goldens`, and
+look at what changed: `goldens` prints `(CHANGED)` per run. A golden that changes without its probe changing means the
+Unity side isn't deterministic, so fix the probe.
+
+The player is looked for in `--player`, `RADICAL_CONFORMANCE_PLAYER`, this checkout's `work/conformance/player`,
+then the main checkout's, so worktrees share one player. The Radical builds (`work/conformance/radical-<variant>`)
+are per checkout, because they depend on its dn2cpp. `test` checks only that a build is of the current player. Rerun
+`build` after changing dn2cpp or `tools/recovered`.
+
+## ctest
+
+`unity_conformance` (label `conformance`) runs `conformance.py test` with the build's `radical.exe`. It is skipped
+(77) when the player or the Radical builds aren't there: CI and checkouts without Unity skip it. It isn't part of
+`ctest -L contract`.

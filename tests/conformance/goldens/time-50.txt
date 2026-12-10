@@ -1,0 +1,196 @@
+BEGIN time default
+fixed n=1 time=f:00000000 fixedTime=f:00000000 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+fixed n=2 time=f:3CA3D706 fixedTime=f:3CA3D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=0 frameCount=1 fixedSteps=2 time=f:3CA3D706 dt=f:3CA3D706 fixedTime=f:3CA3D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3CA3D706
+fixed n=3 time=f:3D23D706 fixedTime=f:3D23D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=1 frameCount=2 fixedSteps=1 time=f:3D23D706 dt=f:3CA3D706 fixedTime=f:3D23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3D23D706
+fixed n=4 time=f:3D75C28A fixedTime=f:3D75C28A dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=2 frameCount=3 fixedSteps=1 time=f:3D75C28A dt=f:3CA3D706 fixedTime=f:3D75C28A fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3D75C28A
+fixed n=5 time=f:3DA3D706 fixedTime=f:3DA3D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=3 frameCount=4 fixedSteps=1 time=f:3DA3D706 dt=f:3CA3D706 fixedTime=f:3DA3D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3DA3D706
+fixed n=6 time=f:3DCCCCC8 fixedTime=f:3DCCCCC8 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=4 frameCount=5 fixedSteps=1 time=f:3DCCCCC8 dt=f:3CA3D706 fixedTime=f:3DCCCCC8 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3DCCCCC8
+fixed n=7 time=f:3DF5C28A fixedTime=f:3DF5C28A dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=5 frameCount=6 fixedSteps=1 time=f:3DF5C28A dt=f:3CA3D706 fixedTime=f:3DF5C28A fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3DF5C28A
+fixed n=8 time=f:3E0F5C26 fixedTime=f:3E0F5C26 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=6 frameCount=7 fixedSteps=1 time=f:3E0F5C26 dt=f:3CA3D706 fixedTime=f:3E0F5C26 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E0F5C26
+fixed n=9 time=f:3E23D706 fixedTime=f:3E23D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=7 frameCount=8 fixedSteps=1 time=f:3E23D706 dt=f:3CA3D706 fixedTime=f:3E23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E23D706
+fixed n=10 time=f:3E3851E7 fixedTime=f:3E3851E7 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=8 frameCount=9 fixedSteps=1 time=f:3E3851E7 dt=f:3CA3D706 fixedTime=f:3E3851E7 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E3851E7
+fixed n=11 time=f:3E4CCCC8 fixedTime=f:3E4CCCC8 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=9 frameCount=10 fixedSteps=1 time=f:3E4CCCC8 dt=f:3CA3D706 fixedTime=f:3E4CCCC8 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E4CCCC8
+fixed n=12 time=f:3E6147A9 fixedTime=f:3E6147A9 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=10 frameCount=11 fixedSteps=1 time=f:3E6147A9 dt=f:3CA3D706 fixedTime=f:3E6147A9 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E6147A9
+fixed n=13 time=f:3E75C28A fixedTime=f:3E75C28A dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=11 frameCount=12 fixedSteps=1 time=f:3E75C28A dt=f:3CA3D706 fixedTime=f:3E75C28A fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E75C28A
+fixed n=14 time=f:3E851EB5 fixedTime=f:3E851EB5 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=12 frameCount=13 fixedSteps=1 time=f:3E851EB5 dt=f:3CA3D706 fixedTime=f:3E851EB5 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E851EB5
+fixed n=15 time=f:3E8F5C26 fixedTime=f:3E8F5C26 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=13 frameCount=14 fixedSteps=1 time=f:3E8F5C26 dt=f:3CA3D706 fixedTime=f:3E8F5C26 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E8F5C26
+fixed n=16 time=f:3E999996 fixedTime=f:3E999996 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=14 frameCount=15 fixedSteps=1 time=f:3E999996 dt=f:3CA3D706 fixedTime=f:3E999996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3E999996
+fixed n=17 time=f:3EA3D706 fixedTime=f:3EA3D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=15 frameCount=16 fixedSteps=1 time=f:3EA3D706 dt=f:3CA3D706 fixedTime=f:3EA3D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EA3D706
+fixed n=18 time=f:3EAE1477 fixedTime=f:3EAE1477 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=16 frameCount=17 fixedSteps=1 time=f:3EAE1477 dt=f:3CA3D706 fixedTime=f:3EAE1477 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EAE1477
+fixed n=19 time=f:3EB851E7 fixedTime=f:3EB851E7 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=17 frameCount=18 fixedSteps=1 time=f:3EB851E7 dt=f:3CA3D706 fixedTime=f:3EB851E7 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EB851E7
+fixed n=20 time=f:3EC28F58 fixedTime=f:3EC28F58 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=18 frameCount=19 fixedSteps=1 time=f:3EC28F58 dt=f:3CA3D706 fixedTime=f:3EC28F58 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EC28F58
+fixed n=21 time=f:3ECCCCC8 fixedTime=f:3ECCCCC8 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=19 frameCount=20 fixedSteps=1 time=f:3ECCCCC8 dt=f:3CA3D706 fixedTime=f:3ECCCCC8 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3ECCCCC8
+fixed n=22 time=f:3ED70A38 fixedTime=f:3ED70A38 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=20 frameCount=21 fixedSteps=1 time=f:3ED70A38 dt=f:3CA3D706 fixedTime=f:3ED70A38 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3ED70A38
+fixed n=23 time=f:3EE147A9 fixedTime=f:3EE147A9 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=21 frameCount=22 fixedSteps=1 time=f:3EE147A9 dt=f:3CA3D706 fixedTime=f:3EE147A9 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EE147A9
+fixed n=24 time=f:3EEB8519 fixedTime=f:3EEB8519 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=22 frameCount=23 fixedSteps=1 time=f:3EEB8519 dt=f:3CA3D706 fixedTime=f:3EEB8519 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EEB8519
+fixed n=25 time=f:3EF5C28A fixedTime=f:3EF5C28A dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=23 frameCount=24 fixedSteps=1 time=f:3EF5C28A dt=f:3CA3D706 fixedTime=f:3EF5C28A fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EF5C28A
+fixed n=26 time=f:3EFFFFFA fixedTime=f:3EFFFFFA dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=24 frameCount=25 fixedSteps=1 time=f:3EFFFFFA dt=f:3CA3D706 fixedTime=f:3EFFFFFA fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3EFFFFFA
+fixed n=27 time=f:3F051EB5 fixedTime=f:3F051EB5 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=25 frameCount=26 fixedSteps=1 time=f:3F051EB5 dt=f:3CA3D706 fixedTime=f:3F051EB5 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F051EB5
+fixed n=28 time=f:3F0A3D6D fixedTime=f:3F0A3D6D dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=26 frameCount=27 fixedSteps=1 time=f:3F0A3D6D dt=f:3CA3D706 fixedTime=f:3F0A3D6D fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F0A3D6D
+fixed n=29 time=f:3F0F5C26 fixedTime=f:3F0F5C26 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=27 frameCount=28 fixedSteps=1 time=f:3F0F5C26 dt=f:3CA3D706 fixedTime=f:3F0F5C26 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F0F5C26
+fixed n=30 time=f:3F147ADE fixedTime=f:3F147ADE dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=28 frameCount=29 fixedSteps=1 time=f:3F147ADE dt=f:3CA3D706 fixedTime=f:3F147ADE fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F147ADE
+fixed n=31 time=f:3F199996 fixedTime=f:3F199996 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=29 frameCount=30 fixedSteps=1 time=f:3F199996 dt=f:3CA3D706 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F199996
+frame i=30 frameCount=31 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=31 frameCount=32 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=32 frameCount=33 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=33 frameCount=34 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=34 frameCount=35 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=35 frameCount=36 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=36 frameCount=37 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=37 frameCount=38 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=38 frameCount=39 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=39 frameCount=40 fixedSteps=0 time=f:3F199996 dt=f:00000000 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:3F199996
+frame i=40 frameCount=41 fixedSteps=0 time=f:3F1C28F2 dt=f:3C23D703 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F1C28F2
+frame i=41 frameCount=42 fixedSteps=0 time=f:3F1EB84E dt=f:3C23D703 fixedTime=f:3F199996 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F1EB84E
+fixed n=32 time=f:3F1EB84E fixedTime=f:3F1EB84E dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=42 frameCount=43 fixedSteps=1 time=f:3F2147AA dt=f:3C23D703 fixedTime=f:3F1EB84E fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F2147AA
+frame i=43 frameCount=44 fixedSteps=0 time=f:3F23D706 dt=f:3C23D703 fixedTime=f:3F1EB84E fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F23D706
+fixed n=33 time=f:3F23D706 fixedTime=f:3F23D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=44 frameCount=45 fixedSteps=1 time=f:3F266662 dt=f:3C23D703 fixedTime=f:3F23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F266662
+frame i=45 frameCount=46 fixedSteps=0 time=f:3F28F5BE dt=f:3C23D703 fixedTime=f:3F23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F28F5BE
+fixed n=34 time=f:3F28F5BF fixedTime=f:3F28F5BF dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=46 frameCount=47 fixedSteps=1 time=f:3F2B851A dt=f:3C23D703 fixedTime=f:3F28F5BF fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F2B851A
+frame i=47 frameCount=48 fixedSteps=0 time=f:3F2E1476 dt=f:3C23D703 fixedTime=f:3F28F5BF fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F2E1476
+fixed n=35 time=f:3F2E1477 fixedTime=f:3F2E1477 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=48 frameCount=49 fixedSteps=1 time=f:3F30A3D2 dt=f:3C23D703 fixedTime=f:3F2E1477 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F30A3D2
+frame i=49 frameCount=50 fixedSteps=0 time=f:3F33332E dt=f:3C23D703 fixedTime=f:3F2E1477 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3F33332E
+fixed n=36 time=f:3F3258BB fixedTime=f:3F3258BB dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=37 time=f:3F369CFF fixedTime=f:3F369CFF dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=50 frameCount=51 fixedSteps=2 time=f:3F3851E7 dt=f:3CA3D706 fixedTime=f:3F369CFF fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F3851E7
+fixed n=38 time=f:3F3AE144 fixedTime=f:3F3AE144 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=51 frameCount=52 fixedSteps=1 time=f:3F3D709F dt=f:3CA3D706 fixedTime=f:3F3AE144 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F3D709F
+fixed n=39 time=f:3F3F2588 fixedTime=f:3F3F2588 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=52 frameCount=53 fixedSteps=1 time=f:3F428F57 dt=f:3CA3D706 fixedTime=f:3F3F2588 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F428F57
+fixed n=40 time=f:3F4369CC fixedTime=f:3F4369CC dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=53 frameCount=54 fixedSteps=1 time=f:3F47AE0F dt=f:3CA3D706 fixedTime=f:3F4369CC fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F47AE0F
+fixed n=41 time=f:3F47AE10 fixedTime=f:3F47AE10 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=42 time=f:3F4BF255 fixedTime=f:3F4BF255 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=54 frameCount=55 fixedSteps=2 time=f:3F4CCCC7 dt=f:3CA3D706 fixedTime=f:3F4BF255 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F4CCCC7
+fixed n=43 time=f:3F503699 fixedTime=f:3F503699 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=55 frameCount=56 fixedSteps=1 time=f:3F51EB80 dt=f:3CA3D706 fixedTime=f:3F503699 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F51EB80
+fixed n=44 time=f:3F547ADD fixedTime=f:3F547ADD dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=56 frameCount=57 fixedSteps=1 time=f:3F570A38 dt=f:3CA3D706 fixedTime=f:3F547ADD fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F570A38
+fixed n=45 time=f:3F58BF22 fixedTime=f:3F58BF22 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=57 frameCount=58 fixedSteps=1 time=f:3F5C28F0 dt=f:3CA3D706 fixedTime=f:3F58BF22 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F5C28F0
+fixed n=46 time=f:3F5D0366 fixedTime=f:3F5D0366 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=58 frameCount=59 fixedSteps=1 time=f:3F6147A8 dt=f:3CA3D706 fixedTime=f:3F5D0366 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F6147A8
+fixed n=47 time=f:3F6147AA fixedTime=f:3F6147AA dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=48 time=f:3F658BEE fixedTime=f:3F658BEE dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=59 frameCount=60 fixedSteps=2 time=f:3F666660 dt=f:3CA3D706 fixedTime=f:3F658BEE fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F666660
+fixed n=49 time=f:3F69D033 fixedTime=f:3F69D033 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=60 frameCount=61 fixedSteps=1 time=f:3F6B8519 dt=f:3CA3D706 fixedTime=f:3F69D033 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F6B8519
+fixed n=50 time=f:3F6E1477 fixedTime=f:3F6E1477 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=61 frameCount=62 fixedSteps=1 time=f:3F70A3D1 dt=f:3CA3D706 fixedTime=f:3F6E1477 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F70A3D1
+fixed n=51 time=f:3F7258BB fixedTime=f:3F7258BB dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=62 frameCount=63 fixedSteps=1 time=f:3F75C289 dt=f:3CA3D706 fixedTime=f:3F7258BB fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F75C289
+fixed n=52 time=f:3F769CFF fixedTime=f:3F769CFF dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=63 frameCount=64 fixedSteps=1 time=f:3F7AE141 dt=f:3CA3D706 fixedTime=f:3F769CFF fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F7AE141
+fixed n=53 time=f:3F7AE144 fixedTime=f:3F7AE144 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=54 time=f:3F7F2588 fixedTime=f:3F7F2588 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=64 frameCount=65 fixedSteps=2 time=f:3F7FFFF9 dt=f:3CA3D706 fixedTime=f:3F7F2588 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F7FFFF9
+fixed n=55 time=f:3F81B4E6 fixedTime=f:3F81B4E6 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=65 frameCount=66 fixedSteps=1 time=f:3F828F59 dt=f:3CA3D706 fixedTime=f:3F81B4E6 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F828F59
+fixed n=56 time=f:3F83D708 fixedTime=f:3F83D708 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=66 frameCount=67 fixedSteps=1 time=f:3F851EB5 dt=f:3CA3D706 fixedTime=f:3F83D708 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F851EB5
+fixed n=57 time=f:3F85F92A fixedTime=f:3F85F92A dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=67 frameCount=68 fixedSteps=1 time=f:3F87AE11 dt=f:3CA3D706 fixedTime=f:3F85F92A fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F87AE11
+fixed n=58 time=f:3F881B4C fixedTime=f:3F881B4C dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=68 frameCount=69 fixedSteps=1 time=f:3F8A3D6D dt=f:3CA3D706 fixedTime=f:3F881B4C fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F8A3D6D
+fixed n=59 time=f:3F8A3D6F fixedTime=f:3F8A3D6F dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=60 time=f:3F8C5F91 fixedTime=f:3F8C5F91 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=69 frameCount=70 fixedSteps=2 time=f:3F8CCCC9 dt=f:3CA3D706 fixedTime=f:3F8C5F91 fdt=f:3C888889 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3F8CCCC9
+fixed n=61 time=f:3F8E81B3 fixedTime=f:3F8E81B3 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=70 frameCount=71 fixedSteps=1 time=f:3F8F5C25 dt=f:3CA3D706 fixedTime=f:3F8E81B3 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F8F5C25
+fixed n=62 time=f:3F90A3D5 fixedTime=f:3F90A3D5 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=71 frameCount=72 fixedSteps=1 time=f:3F91EB81 dt=f:3CA3D706 fixedTime=f:3F90A3D5 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F91EB81
+fixed n=63 time=f:3F92C5F7 fixedTime=f:3F92C5F7 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=72 frameCount=73 fixedSteps=1 time=f:3F947ADE dt=f:3CA3D706 fixedTime=f:3F92C5F7 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F947ADE
+fixed n=64 time=f:3F94E819 fixedTime=f:3F94E819 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=73 frameCount=74 fixedSteps=1 time=f:3F970A3A dt=f:3CA3D706 fixedTime=f:3F94E819 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F970A3A
+fixed n=65 time=f:3F970A3B fixedTime=f:3F970A3B dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=66 time=f:3F992C5E fixedTime=f:3F992C5E dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=74 frameCount=75 fixedSteps=2 time=f:3F999996 dt=f:3CA3D706 fixedTime=f:3F992C5E fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F999996
+fixed n=67 time=f:3F9B4E80 fixedTime=f:3F9B4E80 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=75 frameCount=76 fixedSteps=1 time=f:3F9C28F2 dt=f:3CA3D706 fixedTime=f:3F9B4E80 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F9C28F2
+fixed n=68 time=f:3F9D70A2 fixedTime=f:3F9D70A2 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=76 frameCount=77 fixedSteps=1 time=f:3F9EB84E dt=f:3CA3D706 fixedTime=f:3F9D70A2 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3F9EB84E
+fixed n=69 time=f:3F9F92C4 fixedTime=f:3F9F92C4 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=77 frameCount=78 fixedSteps=1 time=f:3FA147AA dt=f:3CA3D706 fixedTime=f:3F9F92C4 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FA147AA
+fixed n=70 time=f:3FA1B4E6 fixedTime=f:3FA1B4E6 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=78 frameCount=79 fixedSteps=1 time=f:3FA3D706 dt=f:3CA3D706 fixedTime=f:3FA1B4E6 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FA3D706
+fixed n=71 time=f:3FA3D708 fixedTime=f:3FA3D708 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=72 time=f:3FA5F92A fixedTime=f:3FA5F92A dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=79 frameCount=80 fixedSteps=2 time=f:3FA66662 dt=f:3CA3D706 fixedTime=f:3FA5F92A fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FA66662
+fixed n=73 time=f:3FA81B4C fixedTime=f:3FA81B4C dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=80 frameCount=81 fixedSteps=1 time=f:3FA8F5BE dt=f:3CA3D706 fixedTime=f:3FA81B4C fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FA8F5BE
+fixed n=74 time=f:3FAA3D6F fixedTime=f:3FAA3D6F dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=81 frameCount=82 fixedSteps=1 time=f:3FAB851A dt=f:3CA3D706 fixedTime=f:3FAA3D6F fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FAB851A
+fixed n=75 time=f:3FAC5F91 fixedTime=f:3FAC5F91 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=82 frameCount=83 fixedSteps=1 time=f:3FAE1477 dt=f:3CA3D706 fixedTime=f:3FAC5F91 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FAE1477
+fixed n=76 time=f:3FAE81B3 fixedTime=f:3FAE81B3 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=83 frameCount=84 fixedSteps=1 time=f:3FB0A3D3 dt=f:3CA3D706 fixedTime=f:3FAE81B3 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FB0A3D3
+fixed n=77 time=f:3FB0A3D5 fixedTime=f:3FB0A3D5 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=78 time=f:3FB2C5F7 fixedTime=f:3FB2C5F7 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=84 frameCount=85 fixedSteps=2 time=f:3FB3332F dt=f:3CA3D706 fixedTime=f:3FB2C5F7 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FB3332F
+fixed n=79 time=f:3FB4E819 fixedTime=f:3FB4E819 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=85 frameCount=86 fixedSteps=1 time=f:3FB5C28B dt=f:3CA3D706 fixedTime=f:3FB4E819 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FB5C28B
+fixed n=80 time=f:3FB70A3B fixedTime=f:3FB70A3B dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=86 frameCount=87 fixedSteps=1 time=f:3FB851E7 dt=f:3CA3D706 fixedTime=f:3FB70A3B fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FB851E7
+fixed n=81 time=f:3FB92C5E fixedTime=f:3FB92C5E dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=87 frameCount=88 fixedSteps=1 time=f:3FBAE143 dt=f:3CA3D706 fixedTime=f:3FB92C5E fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FBAE143
+fixed n=82 time=f:3FBB4E80 fixedTime=f:3FBB4E80 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=88 frameCount=89 fixedSteps=1 time=f:3FBD709F dt=f:3CA3D706 fixedTime=f:3FBB4E80 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FBD709F
+fixed n=83 time=f:3FBD70A2 fixedTime=f:3FBD70A2 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+fixed n=84 time=f:3FBF92C4 fixedTime=f:3FBF92C4 dt=f:3C888889 fdt=f:3C888889 inFixed=1
+frame i=89 frameCount=90 fixedSteps=2 time=f:3FBFFFFB dt=f:3CA3D706 fixedTime=f:3FBF92C4 fdt=f:3C888889 maxDt=f:3C888889 scale=f:3F800000 sinceLoad=f:3FBFFFFB
+fixed n=85 time=f:3FC22220 fixedTime=f:3FC22220 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=90 frameCount=91 fixedSteps=1 time=f:3FC28F57 dt=f:3CA3D706 fixedTime=f:3FC22220 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FC28F57
+fixed n=86 time=f:3FC4B17C fixedTime=f:3FC4B17C dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=91 frameCount=92 fixedSteps=1 time=f:3FC51EB3 dt=f:3CA3D706 fixedTime=f:3FC4B17C fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FC51EB3
+fixed n=87 time=f:3FC740D8 fixedTime=f:3FC740D8 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=92 frameCount=93 fixedSteps=1 time=f:3FC7AE10 dt=f:3CA3D706 fixedTime=f:3FC740D8 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FC7AE10
+fixed n=88 time=f:3FC9D034 fixedTime=f:3FC9D034 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=93 frameCount=94 fixedSteps=1 time=f:3FCA3D6C dt=f:3CA3D706 fixedTime=f:3FC9D034 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FCA3D6C
+fixed n=89 time=f:3FCC5F90 fixedTime=f:3FCC5F90 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=94 frameCount=95 fixedSteps=1 time=f:3FCCCCC8 dt=f:3CA3D706 fixedTime=f:3FCC5F90 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FCCCCC8
+fixed n=90 time=f:3FCEEEED fixedTime=f:3FCEEEED dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=95 frameCount=96 fixedSteps=1 time=f:3FCF5C24 dt=f:3CA3D706 fixedTime=f:3FCEEEED fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FCF5C24
+fixed n=91 time=f:3FD17E49 fixedTime=f:3FD17E49 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=96 frameCount=97 fixedSteps=1 time=f:3FD1EB80 dt=f:3CA3D706 fixedTime=f:3FD17E49 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FD1EB80
+fixed n=92 time=f:3FD40DA5 fixedTime=f:3FD40DA5 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=97 frameCount=98 fixedSteps=1 time=f:3FD47ADC dt=f:3CA3D706 fixedTime=f:3FD40DA5 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FD47ADC
+fixed n=93 time=f:3FD69D01 fixedTime=f:3FD69D01 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=98 frameCount=99 fixedSteps=1 time=f:3FD70A38 dt=f:3CA3D706 fixedTime=f:3FD69D01 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FD70A38
+fixed n=94 time=f:3FD92C5D fixedTime=f:3FD92C5D dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=99 frameCount=100 fixedSteps=1 time=f:3FD99994 dt=f:3CA3D706 fixedTime=f:3FD92C5D fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F800000 sinceLoad=f:3FD99994
+END
