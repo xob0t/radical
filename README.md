@@ -57,6 +57,19 @@ Logs and the icall report go to `work/run/`, and saves go to a sandbox in `work/
 
 [AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, store-agnostic engine (store APIs belong in each port), hidden and silent test runs, one topic per pull request.
 
+## Acknowledgements
+
+Radical stands on a lot of open-source work. Thank you to the people behind:
+
+- **[dn2cpp](https://github.com/takuma-komatsu/dn2cpp)**, the .NET-to-C++ ahead-of-time compiler that turns a game's managed code into native code for the PS Vita and PC, and **[bdwgc](https://github.com/ivmai/bdwgc)** (Boehm–Demers–Weiser GC), its garbage collector.
+- **[VitaSDK](https://vitasdk.org)**, the open PS Vita toolchain and libraries every Vita build uses, and **[Vita3K](https://vita3k.org)**, the emulator that runs our Vita tests without a console.
+- **[Box2D](https://github.com/erincatto/box2d)**, which runs Physics2D.
+- **[DXVK](https://github.com/doitsujin/dxvk)** and Mesa's **lavapipe**, which run the D3D11 renderer headless on Linux for our tests.
+- **[stb](https://github.com/nothings/stb)**, **[Wuffs](https://github.com/google/wuffs)**, **[bcdec](https://github.com/iOrange/bcdec)**, **[LZ4](https://github.com/lz4/lz4)**, **[xxHash](https://github.com/Cyan4973/xxHash)**, **[libogg and libvorbis](https://xiph.org)**, for image, texture, compression, hashing and audio decoding.
+- **[Mono.Cecil](https://github.com/jbevain/cecil)**, **[UnityPy](https://github.com/K0lb3/UnityPy)** and **[AssetRipper](https://github.com/AssetRipper/AssetRipper)**, which our build and data tools use to read game assemblies and Unity data, and **[vgmstream](https://github.com/vgmstream/vgmstream)**, the reference we check our audio decoders against.
+
+Licences and exact versions of everything compiled into a build are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+
 ## Licence
 
 MIT ([LICENSE](LICENSE)). The libraries fetched at build time are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). PS Vita VPKs built with `--backend dn2cpp` use open-source components only (`vitasdk`, `dn2cpp`, upstream MIT `bdwgc`); Unity's `libil2cpp`, Baselib and IL2CPP tools are only read from your own Unity installation if you opt into the PC-only legacy `--backend il2cpp` backend, and are never part of this repository.
