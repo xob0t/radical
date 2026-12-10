@@ -863,6 +863,7 @@ private:
     size_t transient_head_ = 0;
     std::deque<std::pair<std::pair<size_t, size_t>, uint64_t>> transient_frames_;  // ([start, end), fence)
     size_t transient_frame_start_ = 0;
+    size_t renamed_frame_bytes_ = 0;  // texture memory update_texture renamed this frame (reset at present)
 
     // Memory waiting for its fence, ordered by scene so an active scene never blocks older entries.
     gxm::RetiredQueue<Allocation> retired_;
@@ -1666,28 +1667,35 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     if (!t || !data || mip != 0 || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     // Draws in flight may still read the old texels. An upload writes the whole of mip 0, so, as update_buffer
-    // does, it goes to fresh memory and the old memory is retired behind the last scene that read it: the texture's
+    // does, it can go to fresh memory, the old memory retired behind the last scene that read it: the texture's
     // descriptor points at the new texels for later draws, the draws already recorded keep the old ones (what they
     // saw when they were made), and the CPU doesn't wait for the GPU. A texture changed every frame (Texture2D.Apply
-    // in an Update) otherwise drains the GPU each time. Render targets keep their memory (their surfaces point at
-    // it); a texture over kRenameMaxBytes, or fresh memory not to be had without evicting, waits as before.
-    constexpr size_t kRenameMaxBytes = size_t(4) << 20;
-    if (t->last_use && !fence_done(t->last_use) && !t->is_color_target && !t->is_depth_target && !t->tiled &&
-        t->mem.size <= kRenameMaxBytes) {
-        Allocation fresh = alloc(0, t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT, !t->desc.fast_memory_only,
-                                 AllocKind::Texture, false);
-        if (fresh) {
-            sceGxmTextureSetData(&t->tex, fresh.ptr);
-            // The units it is bound to hold the old descriptor: the next draw binds it again.
-            for (int s = 0; s < 2; s++)
-                for (int u = 0; u < kSlots; u++)
-                    if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
-            retire(t->mem, t->last_use);
-            t->mem = fresh;
-            t->last_use = 0;
-            if (counters().texture_renames++ == 0)
-                RLOG("gxm", "texture upload while draws in flight read it (%dx%d): fresh memory, no wait", w, h);
+    // in an Update) otherwise drains the GPU each time. Only when it's cheap (gxm::may_rename_upload): not a render
+    // target (their surfaces point at the memory), at most kRenameFrameBytes a frame, and only inside a shared CDRAM
+    // block the heap already has (no new kernel block, no LPDDR, no eviction). Otherwise it waits, as before.
+    constexpr size_t kRenameFrameBytes = size_t(4) << 20;
+    if (t->last_use && !fence_done(t->last_use)) {
+        const bool target = t->is_color_target || t->is_depth_target || t->tiled;
+        if (gxm::may_rename_upload(target, t->mem.size, renamed_frame_bytes_, kRenameFrameBytes,
+                                   heaps_[0]->can_fit_shared(t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT))) {
+            Allocation fresh = alloc(0, t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT, false, AllocKind::Texture, false);
+            if (fresh) {
+                sceGxmTextureSetData(&t->tex, fresh.ptr);
+                // The units it is bound to hold the old descriptor: the next draw binds it again.
+                for (int s = 0; s < 2; s++)
+                    for (int u = 0; u < kSlots; u++)
+                        if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+                retire(t->mem, t->last_use);
+                t->mem = fresh;
+                t->last_use = 0;
+                renamed_frame_bytes_ += fresh.size;
+                if (counters().texture_renames++ == 0)
+                    RLOG("gxm", "texture upload while draws in flight read it (%dx%d): fresh memory, no wait", w, h);
+            }
         }
+        if (t->last_use && counters().texture_rename_waits++ == 0)
+            RLOG("gxm", "texture upload while draws in flight read it (%dx%d, %zu KiB): no fresh CDRAM in a shared "
+                 "block or over this frame's cap; waits for the GPU", w, h, t->mem.size >> 10);
     }
     // Otherwise wait for the last scene that could read it.
     if (t->last_use && !fence_done(t->last_use) && (!finish() || !fence_done(t->last_use))) {
@@ -3261,6 +3269,7 @@ void GxmDevice::present(int vsync) {
         transient_frames_.push_back({{transient_frame_start_, transient_head_}, ended_scenes_});
         transient_frame_start_ = transient_head_;
     }
+    renamed_frame_bytes_ = 0;
     collect_retired();
     bind(c, d);
     viewport_ = vp;
