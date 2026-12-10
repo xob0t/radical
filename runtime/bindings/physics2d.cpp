@@ -1941,11 +1941,12 @@ JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision, k
 JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force, kNone, false, false, false)
 JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque, kNone, false, false, false)
 JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action, kNone, false, false, false)
-// Turning auto configuration on configures again (anchor first, then the distance between the anchors).
+// Turning autoConfigureConnectedAnchor on configures again (the anchor, then the distance between the anchors); turning
+// autoConfigureDistance on alone doesn't (Unity: the distance follows at the next anchor or body change).
 JOINT_PROP(AnchoredJoint2D, bool, "System.Boolean", autoConfigureConnectedAnchor, auto_configure_connected_anchor,
            kInPlace, v, v, false)
-JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance, kInPlace, false, v,
-           false)
+JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance, kInPlace, false,
+           false, false)
 JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance, kInPlace, false, false, true)
 JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false, false)
 JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false, false)

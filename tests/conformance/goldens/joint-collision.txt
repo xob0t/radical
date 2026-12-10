@@ -1,0 +1,5 @@
+BEGIN joint collision
+contact step=1 collision HungOn/FloorOn
+contact step=1 trigger HungOn/ZoneOn
+contact step=1 trigger PairA/PairC
+END

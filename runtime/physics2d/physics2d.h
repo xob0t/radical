@@ -223,10 +223,12 @@ public:
 //   joint_params_changed).
 // - With enableCollision off, its two bodies make no contacts, solid or trigger; with no connected body (Unity's
 //   static ground body) that is every collider with no Rigidbody2D.
-// - Auto-configured connected anchor and distance, as Unity configures them when it makes a joint: the anchor's world
-//   point in the connected body's Transform's space (or the world's), then the distance between the two anchors; each
-//   time the Box2D joint is made (loaded, added or cloned, enabled or activated again, connected to another body), when
-//   an anchor changes, and when auto configuration is turned on. A value a script sets in between is kept until then.
+// - Auto-configured connected anchor and distance, when Unity configures them (tests/conformance's joint-autoconfig
+//   probe records Unity's): the connected anchor at the anchor's world point (in the connected body's Transform's space,
+//   or the world's), then the distance between the two anchors' world points, at least 0.005; each time the Box2D joint
+//   is made (loaded, added or cloned, enabled or activated again, connected to another body), when an anchor is set,
+//   and when autoConfigureConnectedAnchor is turned on. Not continuously, and not when autoConfigureDistance alone is
+//   turned on. A value a script sets in between is kept until then.
 // - Anchors are in the space of their body's Transform, scale and mirroring included.
 // - Breaking: after a step whose reaction force or torque exceeds breakForce or breakTorque, breakAction is applied
 //   (OnJointBreak2D, then disabled or destroyed).
@@ -244,7 +246,7 @@ public:
     float break_force = std::numeric_limits<float>::infinity();
     float break_torque = std::numeric_limits<float>::infinity();
     int32_t break_action = 3;  // JointBreakAction2D: Ignore, CallbackOnly, Disable, Destroy
-    bool auto_configure_connected_anchor = true;
+    bool auto_configure_connected_anchor = false;  // Unity's for a joint made at run time (AddComponent)
     Vector2 anchor{0, 0};            // in the joint's body's Transform's space
     Vector2 connected_anchor{0, 0};  // in the connected body's Transform's space, or the world's
     bool auto_configure_distance = true;

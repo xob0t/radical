@@ -3125,7 +3125,7 @@ void configure_joint(Joint2D* j) {
     if (j->auto_distance_pending && j->auto_configure_distance) {
         const Vector2 world_b = tb ? world_affine(tb).apply(j->connected_anchor) : j->connected_anchor;
         const Vector2 d = sub(world_a, world_b);
-        j->distance = std::sqrt(d.x * d.x + d.y * d.y);
+        j->distance = std::max(std::sqrt(d.x * d.x + d.y * d.y), b2_linearSlop);  // Unity's least, 0.005
     }
     j->auto_anchor_pending = j->auto_distance_pending = false;
 }

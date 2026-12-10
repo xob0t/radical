@@ -1883,7 +1883,7 @@ int main() {
         steps(1);
         expect(std::fabs(j->connected_anchor.x - 2.5f) < 1e-4f && std::fabs(j->connected_anchor.y - 3) < 1e-4f,
                "auto connected anchor: the anchor's world point");
-        expect(j->distance < 1e-4f, "auto distance: 0 between coinciding anchors");
+        expect(std::fabs(j->distance - 0.005f) < 1e-6f, "auto distance: Unity's least (0.005) between coinciding anchors");
         j->auto_configure_connected_anchor = false;
         j->connected_anchor = {0, 0};
         j->connected_body_id = orb->instance_id;  // another body: made and configured again
