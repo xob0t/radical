@@ -205,6 +205,8 @@ Settings read_settings(ser::AssetDatabase& d) {
         if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
             s.quality_name = qs->levels[size_t(qs->current_quality)].name;
         s.vsync_count = qs->current_vsync();
+        if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
+            s.pixel_light_count = qs->levels[size_t(qs->current_quality)].pixel_light_count;
     } else {
         RWARN("settings", "no QualitySettings");
     }
@@ -237,8 +239,8 @@ Settings read_settings(ser::AssetDatabase& d) {
     RLOG("settings", "TimeManager: fixedDeltaTime %.9g (%.4f Hz), maximumDeltaTime %.9g, timeScale %g",
          s.fixed_delta_time, s.fixed_delta_time > 0 ? 1.0 / s.fixed_delta_time : 0.0, s.maximum_delta_time,
          s.time_scale);
-    RLOG("settings", "QualitySettings: level %d '%s', vSyncCount %d", s.quality_level, s.quality_name.c_str(),
-         s.vsync_count);
+    RLOG("settings", "QualitySettings: level %d '%s', vSyncCount %d, pixelLightCount %d", s.quality_level,
+         s.quality_name.c_str(), s.vsync_count, s.pixel_light_count);
     RLOG("settings", "GraphicsSettings: desktop tier HDR %s, %s", s.tier_use_hdr ? "on" : "off",
          s.tier_hdr_mode == 2 ? "R11G11B10" : "FP16");
     RLOG("settings",

@@ -19,6 +19,7 @@
 #include "core/profile.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/lighting.h"
 #include "render/material.h"
 #include "render/renderer.h"
 #include "render/tilemap.h"
@@ -3842,11 +3843,15 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         }
     };
 
+    // The renderer each draw is for: a lit shader is lit by its layer and bounds (render/lighting.h).
+    LightTarget light_target;
+    ScopedLightTarget scoped_light_target(&light_target);
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
             const Drawable& d = list[i];
+            light_target.renderer = d.kind == Drawable::CanvasC ? nullptr : static_cast<const Renderer*>(d.obj);
             switch (d.kind) {
                 case Drawable::SpriteR: {
                     auto* sr0 = static_cast<SpriteRenderer*>(d.obj);

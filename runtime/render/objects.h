@@ -404,6 +404,10 @@ public:
         bool allows_geom_batch = false;
         bool drawable_pass_checked = false;
         bool has_drawable_pass = false;
+        // The single camera pass is a ForwardBase pass: drawn lit (render/lighting.h), through LitPasses.
+        bool lit_base = false;
+        // A LitPasses entry: its plans write the light uniforms and bind the light textures.
+        bool lit = false;
         uint16_t vs_channel_mask = 0xffffu;
         uint8_t cpu_xform_order[3] = {1, 0, 2};
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
@@ -411,9 +415,16 @@ public:
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle_tex;
     };
+    // The lit passes of a material whose camera pass is ForwardBase (renderer.cpp): the base pass without and with
+    // VERTEXLIGHT_ON, and the ForwardAdd pass per light type.
+    struct LitPasses;
+    struct LitPassesDeleter {
+        void operator()(LitPasses*) const;
+    };
     struct PassCaches {
         PassCache slots[2];
         std::string slot1_extra_kw;
+        std::unique_ptr<LitPasses, LitPassesDeleter> lit;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
 

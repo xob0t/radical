@@ -1,0 +1,206 @@
+// Unity's built-in forward lighting: the Light component, the scene's RenderSettings (ambient), and which lights
+// light each renderer, as the built-in render pipeline's forward path picks them.
+//
+// Per renderer (its layer against each light's culling mask, its world bounds against each point and spot light's
+// range), Unity sorts the lights that reach it and splits them:
+//   - the brightest directional light that isn't NotImportant is the base pass's light (ForwardBase);
+//   - Important lights are always per-pixel, then Auto lights in order of brightness until there are
+//     QualitySettings.pixelLightCount per-pixel lights; each per-pixel light but the base pass's draws one additive
+//     ForwardAdd pass;
+//   - of the rest, up to four point lights are per-vertex (VERTEXLIGHT_ON, unity_4LightPos*), and everything else is
+//     folded into the ambient spherical harmonics (unity_SH*), with RenderSettings' ambient.
+// A LightBlock holds what one pass reads: the base pass's (per renderer) or one per-pixel light's (per light).
+// The renderer finds the renderer it draws through set_light_target; nothing here runs for a material without a
+// ForwardBase pass.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+#include "render/matrix.h"
+#include "gfx/device.h"
+
+namespace radical::render {
+
+class Texture;
+class Renderer;
+
+class Light final : public Behaviour {
+public:
+    Light();
+    ~Light() override;
+    enum Type : int32_t { Spot = 0, Directional = 1, Point = 2, Rectangle = 3, Disc = 4 };
+    enum RenderMode : int32_t { Auto = 0, ForcePixel = 1, ForceVertex = 2 };
+    int32_t type = Point;
+    Color color{1, 1, 1, 1};
+    float intensity = 1.0f;
+    float range = 10.0f;
+    float spot_angle = 30.0f;
+    float inner_spot_angle = 21.80208f;
+    float cookie_size = 10.0f;
+    float bounce_intensity = 1.0f;
+    float color_temperature = 6570.0f;
+    bool use_color_temperature = false;
+    int32_t render_mode = Auto;
+    uint32_t culling_mask = 0xffffffffu;
+    uint32_t rendering_layer_mask = 1;
+    int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft (kept for the API; no shadows are drawn)
+    float shadow_strength = 1.0f;
+    float shadow_bias = 0.05f;
+    float shadow_normal_bias = 0.4f;
+    float shadow_near_plane = 0.2f;
+    int32_t cookie_id = 0;  // the cookie texture's instance id (0: none)
+    Texture* cookie() const;
+};
+
+// A scene's RenderSettings (class 104): its ambient, fog and spot cookie. The active scene's is the one drawn with.
+class RenderSettings final : public Object {
+public:
+    RenderSettings();
+    ~RenderSettings() override;
+    std::string file;  // the serialized file it came from ("level3"); empty when made at run time
+    int32_t ambient_mode = 0;  // AmbientMode: 0 Skybox, 1 Trilight, 3 Flat, 4 Custom
+    Color ambient_sky{0.212f, 0.227f, 0.259f, 1};
+    Color ambient_equator{0.114f, 0.125f, 0.133f, 1};
+    Color ambient_ground{0.047f, 0.043f, 0.035f, 1};
+    float ambient_intensity = 1.0f;
+    float ambient_probe[27] = {};  // m_AmbientProbe: SphericalHarmonicsL2, 9 per channel
+    bool fog = false;
+    int32_t fog_mode = 3;
+    Color fog_color{0.5f, 0.5f, 0.5f, 1};
+    float fog_density = 0.01f;
+    float fog_start = 0.0f;
+    float fog_end = 300.0f;
+    int32_t spot_cookie_id = 0;
+    void changed();  // after a script changes the ambient
+};
+
+// The RenderSettings drawn with: the active scene's, else the last one loaded, else defaults.
+RenderSettings& active_render_settings();
+
+// QualitySettings.pixelLightCount (the current quality level's until a script sets it).
+int32_t pixel_light_count();
+void set_pixel_light_count(int32_t n);
+
+// What one pass reads of Unity's light uniforms. `version` changes whenever the values do, so cached constant
+// buffers are rewritten only then.
+struct LightBlock {
+    uint64_t version = 0;
+    float light_pos[4] = {0, 0, 1, 0};  // _WorldSpaceLightPos0: direction to the light (w 0) or its position (w 1)
+    float light_color[4] = {};          // _LightColor0
+    float world_to_light[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};  // unity_WorldToLight, column-major
+    float pos_x[4] = {}, pos_y[4] = {}, pos_z[4] = {};  // unity_4LightPosX0/Y0/Z0
+    float atten4[4] = {1, 1, 1, 1};                     // unity_4LightAtten0
+    float vertex_colors[8][4] = {};                     // unity_LightColor
+    float sh[7][4] = {};                                // unity_SHAr, Ag, Ab, Br, Bg, Bb, C
+    float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {};  // unity_Ambient*
+    float lightmodel_ambient[4] = {};                                            // glstate_lightmodel_ambient
+    gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
+    gfx::Sampler sampler0;
+    gfx::Texture* tex_b0 = nullptr;  // _LightTextureB0: a spot light's attenuation
+    gfx::Sampler sampler_b0;
+};
+
+// A pass's LightMode, as the forward path draws it.
+enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, NotDrawn };
+struct ShaderPass;
+LightMode light_mode_of(const ShaderPass& pass);
+
+// The keyword a ForwardAdd pass is drawn with for one light.
+enum class AddKind : uint8_t { Directional, Point, Spot, Count };
+const char* add_kind_keyword(AddKind k);
+
+// The lights one renderer is drawn with.
+struct ObjectLights {
+    const LightBlock* base = nullptr;  // the ForwardBase pass's
+    bool vertex_lights = false;        // the base pass needs VERTEXLIGHT_ON
+    uint32_t add_count = 0;            // ForwardAdd passes, one per further per-pixel light
+    const LightBlock* const* add = nullptr;
+    const AddKind* add_kind = nullptr;
+};
+
+// The renderer the next draws are for (Unity lights each renderer by its layer and world bounds). Set by the scene
+// drawing loops around each renderer; nullptr: no renderer (ambient only, no lights).
+struct LightTarget {
+    const Renderer* renderer = nullptr;  // bounds and layer from it, computed only if a lit pass is drawn
+    int32_t layer = 0;                   // when renderer is null
+    // When renderer is null: the world bounds, asked for only if a point or spot light could reach it (null: none,
+    // only directional lights light it).
+    void (*bounds)(const void* ctx, Vector3& center, Vector3& extents) = nullptr;
+    const void* ctx = nullptr;
+};
+void set_light_target(const LightTarget* t);
+const LightTarget* light_target();
+struct ScopedLightTarget {
+    explicit ScopedLightTarget(const LightTarget* t) : saved_(light_target()) { set_light_target(t); }
+    ~ScopedLightTarget() { set_light_target(saved_); }
+    ScopedLightTarget(const ScopedLightTarget&) = delete;
+    ScopedLightTarget& operator=(const ScopedLightTarget&) = delete;
+
+private:
+    const LightTarget* saved_;
+};
+
+// The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
+const ObjectLights& object_lights();
+
+// A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
+void note_light_changed();
+// Drops the textures made on the device (device loss, shutdown).
+void forget_lighting_textures();
+
+// --- pure helpers (unit-tested) ---------------------------------------------------------------------------------
+
+// Unity's point-light falloff for a squared distance over range squared: 1 / (1 + 25 d2), faded to 0 from 0.8 to 1.
+float light_attenuation(float dist2_norm);
+
+// Spherical harmonics as ShadeSH9 evaluates them, per channel (linear colour):
+//   E(n) = c[0] + c[1] x + c[2] y + c[3] z + c[4] xy + c[5] yz + c[6] z^2 + c[7] zx + c[8] (x^2 - y^2),
+// which is unity_SHA* (x, y, z, constant), unity_SHB* (xy, yz, zz, zx) and unity_SHC (x^2 - y^2).
+struct SHPoly {
+    float c[3][9] = {};
+    void add_ambient(const float rgb[3]);
+    // A light from unit direction `d` (towards the light) of colour `rgb`: Unity's SH light, the clamped cosine lobe
+    // to order 2, scaled so its peak is `rgb` (16/17 of the plain projection).
+    void add_directional(const Vector3& d, const float rgb[3]);
+    // Unity's SphericalHarmonicsL2 (9 coefficients per channel, Unity's order) as an ambient probe.
+    void add_unity_probe(const float sh[27]);
+    // A gradient ambient: sky above, equator at the horizon, ground below.
+    void add_trilight(const float sky[3], const float equator[3], const float ground[3]);
+    void to_shader(float out[7][4]) const;  // unity_SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC
+    float eval(int channel, const Vector3& n) const;
+};
+
+// The unity_WorldToLight of a spot light: lightCoord.xy / lightCoord.w + 0.5 is the cookie coordinate (the cone's
+// edge at 0 and 1), dot(lightCoord.xyz) the squared distance over range squared, lightCoord.z > 0 in front.
+Matrix4 spot_world_to_light(const Matrix4& light_world_to_local, float range, float spot_angle_deg);
+
+// Unity's forward light assignment for one renderer, on candidates already known to reach it.
+struct LightCandidate {
+    int32_t type = Light::Point;
+    int32_t render_mode = Light::Auto;
+    float importance = 0.0f;  // brightness at the renderer
+    uint32_t index = 0;       // the caller's
+};
+struct LightAssignment {
+    int32_t main = -1;                  // candidate index of the base pass's directional light, or -1
+    std::vector<uint32_t> pixel;        // further per-pixel lights (one ForwardAdd pass each), in draw order
+    std::vector<uint32_t> vertex;       // up to four point lights, per vertex
+    std::vector<uint32_t> sh;           // the rest, into the spherical harmonics
+};
+// At most kMaxAddPasses further per-pixel lights per renderer (Unity has no limit for Important lights): the
+// brightest at the renderer keep their pass, the rest become vertex or SH lights. It bounds the passes one draw can
+// take; it is above what games light one renderer with (Mother Russia Bleeds: 25 in a club scene, where folding all
+// but 8 into SH/vertex lights visibly washes the light pools out).
+constexpr uint32_t kMaxAddPasses = 32;
+void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_light_count, LightAssignment& out,
+                   uint32_t max_add = kMaxAddPasses);
+
+}  // namespace radical::render
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(render::Light, ClassID::Light);
+RADICAL_OBJECT_CAST_CLASS_ID(render::RenderSettings, ClassID::RenderSettings);
+}  // namespace radical
