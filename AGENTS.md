@@ -39,6 +39,8 @@ The user works on this PC while agents run.
 - Work in your own git worktree, on a branch named `<area>/<short-topic>` (for example `input/keyboard-gamepad`).
 - When the work is verified, push the branch and open a PR against `main` with `gh pr create`. The description says what changed, how you verified it (commands and results), and what's left. The orchestrator reviews and merges.
 - If a PR changes what is drawn and you already have before/after screenshots from verifying it, attach them to the PR with `gh pr create --attach <file>` or `gh pr edit <n> --attach <file>` (alt text after `#`, e.g. `--attach "after.png#TitleMenu after"`). Never commit screenshots to the branch. Don't take screenshots only for the PR.
+- Gate every engine change with `python -I tools/gate/gate.py --tier fast --base <merge-base>` (`--tier full` when it can change behaviour: timing, physics, animation, scripting, rendering) and paste its table into the PR ([docs/gate.md](docs/gate.md)). It A/Bs your change against the base on every registered game; don't hand-run routes instead. `--colab` runs it on Colab.
+- When you fix a behaviour difference from Unity, add a probe to the Unity conformance suite ([docs/conformance.md](docs/conformance.md), ctest `unity_conformance`) so it stays fixed. To find where two runs part, use `RADICAL_STATE_HASH=1` and `tools/state_diff.py` ([docs/run-harness.md](docs/run-harness.md)).
 - Keep each PR to one topic. If your work depends on another open PR, branch from it and say so in the description.
 
 ## Shared hardware
