@@ -82,6 +82,8 @@ add_library(radical_runtime OBJECT
   runtime/player/test_calls.cpp
   runtime/player/stats.cpp
   runtime/player/frame_record.cpp
+  runtime/player/state_hash.cpp
+  runtime/player/state_hash_core.cpp
   runtime/bindings/core.cpp
   runtime/bindings/playables.cpp
   runtime/bindings/camera.cpp
@@ -341,6 +343,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(frame_record
     SOURCES tests/core/frame_record_test.cpp runtime/player/frame_record.cpp
     LIBS radical_native_thread BUILD_DIR)
+  radical_add_test(state_hash SOURCES tests/player/state_hash_test.cpp runtime/player/state_hash_core.cpp)
   radical_add_test(bench SOURCES tests/core/bench_test.cpp)
   radical_add_test(win32_shim_logic SOURCES tests/core/win32_shim_logic_test.cpp)
   radical_add_test(openssl_aes SOURCES tests/dn2cpp/openssl_aes_test.cpp runtime/dn2cpp/dn2cpp_openssl_aes.cpp)
@@ -547,6 +550,7 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
   if(RADICAL_TEST_PYTHON)
+    add_test(NAME state_diff COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/player/state_diff_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)

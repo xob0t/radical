@@ -4411,6 +4411,18 @@ void clip_weights(Animator* a, int32_t layer, bool next, std::vector<ClipWeight>
         if (AnimationClip* c = a->controller->resolve_clip(l.clip_index)) out.push_back({c, l.weight * sw});
 }
 
+void peek_layer_states(const Animator* a, void (*fn)(void* ctx, int32_t layer, int32_t full_path_hash, float time),
+                       void* ctx) {
+    const AnimatorRuntime* rt = a ? a->runtime.get() : nullptr;
+    if (!rt || !rt->data) return;
+    for (size_t layer = 0; layer < rt->data->layers.size(); layer++) {
+        const uint32_t m = rt->data->layers[layer].state_machine;
+        if (m >= rt->machines.size() || m >= rt->data->state_machines.size()) continue;
+        const State* st = state_at(rt->data->state_machines[m], rt->machines[m].cur.state);
+        if (st) fn(ctx, int32_t(layer), int32_t(st->full_path_hash), rt->machines[m].cur.time);
+    }
+}
+
 int32_t layer_count(Animator* a) {
     AnimatorRuntime* rt = runtime(a);
     return rt ? int32_t(rt->data->layers.size()) : 0;

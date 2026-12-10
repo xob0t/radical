@@ -30,6 +30,8 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
 | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
 | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277) | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
+| `RADICAL_STATE_HASH=1` or `=fixed` | a checksum of the simulated state after every frame (`=fixed`: after every FixedUpdate step too) in `run/state.tsv` ("State hash" below); off by default | `runtime/player/state_hash.h` |
+| `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` | on those frames, every value the hash covers, by object, in `state.tsv` too | `runtime/player/state_hash.h` |
 | `RADICAL_PHYSICS2D_LOG=1` | every Physics2D trigger and collision event (Stay too) in the log; without it, the first 64 Enter/Exit events | `runtime/physics2d/world.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | wraps implemented icalls in counting thunks for `icall-report.txt` (default `1` on PC; default `0` on PS Vita where implemented icalls are bound directly; `RADICAL_ICALL_TRACE` forces counting on; stubbed icalls are always counted) | `runtime/scripting/icalls.cpp` |
 | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
@@ -40,7 +42,44 @@ Relative paths in these are resolved against the folder radical.exe is started f
 
 ## What a run leaves
 
-Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), the sandbox the game saved into (`sandbox/`), and the screenshots.
+Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), `run/frames.tsv` (per-frame times), `run/state.tsv` with `RADICAL_STATE_HASH`, the sandbox the game saved into (`sandbox/`), and the screenshots.
+
+## State hash
+
+A game-agnostic gate for behaviour changes: run the same route twice (two builds, or the same build twice) under `RADICAL_FIXED_DT` and compare the state of the game frame by frame, with no trace code in the game or its port.
+
+With `RADICAL_STATE_HASH=1`, the engine hashes the simulated state after each frame's update (after LateUpdate and the frame's pending destroys, before rendering) and writes one line to `run/state.tsv`:
+
+```
+STATE f=<frame> h=<64-bit hash, 16 hex digits> n=<entries hashed>
+```
+
+`RADICAL_STATE_HASH=fixed` also writes one line after every FixedUpdate step (after its physics and `WaitForFixedUpdate` coroutines), before that frame's `STATE` line; `s` counts the frame's steps from 0:
+
+```
+FIXED f=<frame> s=<step> h=<hash> n=<entries>
+```
+
+The hash covers, sorted by kind and then instance id (never by pointer or table slot, so the same run gives the same order), with every value as its exact float bits:
+
+- the globals: `Time.frameCount`, `time`, `fixedTime`, and `UnityEngine.Random`'s state;
+- every active GameObject: its world position, rotation and scale (composed from the local values root first; the scale is the product of the local scales);
+- every simulated Rigidbody2D on an active GameObject: position, angle, velocity and angular velocity, as the physics world has them;
+- every enabled Animator on an active GameObject: per layer, the current state's full path hash and normalized time.
+
+Reading this state changes nothing a game can see: no managed code runs, and no Animator or physics state is made or advanced. A game that keeps its state in its own managed objects (a GameMaker-style runner drawing from scripts, say) shows little of it here; such a port still needs its own trace.
+
+`RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` adds, on those frames, one line per entry after its record's `STATE` or `FIXED` line, with the values that went into the hash; the GameObject's path (names from the root, joined by `/`) goes last, since names may hold spaces:
+
+```
+DETAIL f=<frame> s=<step or -> <kind> id=<instance id> sub=<layer> <field>=<value> ... path=<path>
+```
+
+Kinds and fields: `globals` (`frame_count time fixed_time rng0 rng1 rng2 rng3`), `go` (`px py pz rx ry rz rw sx sy sz`), `rb2d` (`x y angle vx vy av`; the angle in radians, `av` in degrees per second), `anim` (`state t`, `sub` the layer). Floats print with 9 significant digits, doubles with 17: both exact.
+
+`tools/state_diff.py A B` compares two runs (each a `state.tsv`, a `--work` folder or its `run/` folder). It prints the first frame or FixedUpdate step whose hash differs, or where one run stops. If both runs dumped that record, it names the first differing object (and, when that is the globals, the first differing GameObject, Rigidbody2D or Animator too), its path and its fields; otherwise it uses the first later record both dumped, and says which `RADICAL_STATE_HASH_DETAIL` frame to run again with. Exit status 0 when the runs match, 1 when they differ, 2 on bad input.
+
+The cost when on is logged at the end of the run (`state hash: <n> records, cost p50 ... ms`); in Rubinite's BeastLevel (about 1,400 entries) the median is about 0.5 ms a record on PC. When off, the frame loop pays one branch.
 
 ## Reading saves
 

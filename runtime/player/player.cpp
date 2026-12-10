@@ -39,6 +39,7 @@
 #include "player/runtime_init.h"
 #include "player/screen.h"
 #include "player/stats.h"
+#include "player/state_hash.h"
 #include "player/test_calls.h"
 #include "player/timing.h"
 #include "render/line.h"
@@ -5443,6 +5444,8 @@ int run(const Options& options) {
         const size_t slash = options.report_path.find_last_of("/\\");
         stats::set_frames_file((slash == std::string::npos ? std::string() : options.report_path.substr(0, slash + 1)) +
                                "frames.tsv");
+        // state.tsv too, when RADICAL_STATE_HASH asks for it (state_hash.h).
+        state_hash::init(slash == std::string::npos ? std::string(".") : options.report_path.substr(0, slash));
     }
     init_player_settings();  // already done by engine_managed_init, the hosts' path
     if (input::script_failed()) {
@@ -5647,6 +5650,7 @@ int run(const Options& options) {
                 tick_coroutines(WaitKind::FixedUpdate, where);
             }
             player_loop::end_fixed_step();
+            state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;
         }
         state.in_fixed_update = false;
@@ -5693,6 +5697,7 @@ int run(const Options& options) {
             profile::Scope timed(destroys);
             flush_pending_destroys();
         }
+        state_hash::frame_end(frame);  // RADICAL_STATE_HASH only: the frame's simulated state, before rendering
         {
             profile::Scope timed(rendering);
             player_loop::run_to(player_loop::Native::FinishFrameRendering);
@@ -5755,6 +5760,7 @@ int run(const Options& options) {
     audio::shutdown();
     first_use::shutdown();
     stats::run_end();
+    state_hash::shutdown();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

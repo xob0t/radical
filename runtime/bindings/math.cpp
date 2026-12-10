@@ -13,6 +13,7 @@
 
 #include "core/math.h"
 #include "core/unity_math.h"
+#include "player/player.h"
 #include "player/timing.h"
 #include "render/matrix.h"
 #include "scripting/icalls.h"
@@ -37,6 +38,11 @@ um::RandomState& rng() {
 }
 
 }  // namespace
+
+void radical::player::random_state_words(uint32_t out[4]) {
+    const um::RandomState& st = rng();
+    for (int i = 0; i < 4; i++) out[i] = st.s[i];
+}
 
 // --- Quaternion -----------------------------------------------------------------------------------
 

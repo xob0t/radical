@@ -111,6 +111,11 @@ struct ClipWeight {
 void clip_weights(Animator* a, int32_t layer, bool next, std::vector<ClipWeight>& out);
 
 int32_t layer_count(Animator* a);
+// For observers (player/state_hash.h): each layer's current state (full path hash) and normalized time, read from the
+// runtime the Animator already has, without making, dropping or advancing one (state_info may make one). Calls
+// fn(layer, full_path_hash, normalized_time) per layer with a current state; nothing when there is no runtime.
+void peek_layer_states(const Animator* a, void (*fn)(void* ctx, int32_t layer, int32_t full_path_hash, float time),
+                       void* ctx);
 float layer_weight(Animator* a, int32_t layer);
 void set_layer_weight(Animator* a, int32_t layer, float weight);
 int32_t layer_index(Animator* a, const std::string& name);
