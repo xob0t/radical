@@ -814,9 +814,13 @@ void Mixer::collect() {
         std::lock_guard<std::mutex> lock(streams_mutex_);
         for (const auto& s : streams_)
             if (s->has_report()) reports.push_back(s);
-        streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
-                                      [](const std::shared_ptr<Stream>& s) { return s.use_count() == 1; }),
-                       streams_.end());
+        // With worker threads, each worker frees the streams it owns once nothing else holds them
+        // (take_unreferenced_locked): a stream's decoder and ring (up to seconds of audio) are not freed on the main
+        // thread. Without them (frame-driven runs), the streams are freed here.
+        if (config_.frame_driven)
+            streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
+                                          [](const std::shared_ptr<Stream>& s) { return s.use_count() == 1; }),
+                           streams_.end());
     }
     for (const auto& s : reports) s->report();  // the log's write outside the lock the streamer takes
 }
@@ -2179,16 +2183,35 @@ bool Mixer::open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener
     return true;
 }
 
+// Under streams_mutex_: moves out of streams_ the streams `who` owns that nothing else holds (no source, voice or worker
+// list) and that have no report waiting for collect(). The caller drops them after unlocking, on its own thread. Only
+// streams_ can hand out a new reference and it is locked, so a count of one can't go back up meanwhile.
+void Mixer::take_unreferenced_locked(Stream::Owner who, std::vector<std::shared_ptr<Stream>>& dead) {
+    size_t w = 0;
+    for (size_t r = 0; r < streams_.size(); ++r) {
+        std::shared_ptr<Stream>& s = streams_[r];
+        if (s.use_count() == 1 && s->owner() == who && !s->has_report()) {
+            dead.push_back(std::move(s));
+        } else {
+            if (w != r) streams_[w] = std::move(s);
+            ++w;
+        }
+    }
+    streams_.resize(w);
+}
+
 void Mixer::mem_worker_main() {
     WorkerThreadLogs worker_logs;
     std::vector<std::shared_ptr<Stream>> opening;
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> fills;
+    std::vector<std::shared_ptr<Stream>> dead;
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
     while (!quit_.load()) {
         opening.clear();
         fills.clear();
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
+            take_unreferenced_locked(Stream::Owner::MemWorker, dead);
             for (const auto& s : streams_) {
                 if (s.use_count() <= 1 || s->released.load()) continue;
                 if (s->owner() != Stream::Owner::MemWorker) continue;
@@ -2199,6 +2222,7 @@ void Mixer::mem_worker_main() {
                 }
             }
         }
+        dead.clear();  // frees their decoders and rings here, outside the lock
         if (!opening.empty() && has_mem_worker_open_hook_.load(std::memory_order_relaxed)) {
             std::function<void()> hook;
             {
@@ -2241,7 +2265,7 @@ void Mixer::streamer_main() {
     // The streams to top up, with what each held when looked at: older ones below half, new ones (not topped up since
     // they opened), and the older ones at half or more.
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> urgent, fresh, rest;
-    std::vector<std::shared_ptr<Stream>> opening, cached;
+    std::vector<std::shared_ptr<Stream>> opening, cached, dead;
     int opens_held = 0;  // passes an open waited for the streams that play
     // Streams whose first part is in memory open before anything else: such an open reads no file (from memory: one
     // that finds its first part isn't all there stops short of the file, and opens later as any other), and its voice
@@ -2286,8 +2310,9 @@ void Mixer::streamer_main() {
         run_scan_hook(false);
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
+            take_unreferenced_locked(Stream::Owner::Streamer, dead);
             for (const auto& s : streams_) {
-                // Released (the mixer is done with it) or no longer referenced: collect() frees it.
+                // Released (the mixer is done with it) or no longer referenced: freed by take_unreferenced_locked.
                 if (s.use_count() <= 1 || s->released.load()) continue;
                 // Only touch streams owned by streamer_; streams owned by mem_worker_ stay there permanently.
                 if (s->owner() != Stream::Owner::Streamer) continue;
@@ -2298,6 +2323,7 @@ void Mixer::streamer_main() {
                 }
             }
         }
+        dead.clear();  // frees their decoders and rings here, outside the lock
         // The top-ups, each list the emptiest first (sorted on what they held when looked at: the mixer reads them
         // meanwhile). First the older streams below half: a voice hears a refill that comes late, and a new stream's
         // first top-up, which may read the card for a long while, must not come before them. Then the new streams'

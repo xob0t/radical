@@ -680,6 +680,32 @@ void test_mixer_thread_no_alloc_destroy() {
           int(alive_after_render), (unsigned long long)allocs, (unsigned long long)frees, int(freed_by_collect));
 }
 
+void test_unreferenced_streams_freed_by_worker() {
+    // A finished stream that only the mixer's list still holds is freed by the worker that owns it, not by collect() on
+    // the main thread: its decoder and ring can be seconds of audio, a long free on a console.
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.frame_driven = false;
+    Mixer m(cfg);
+    auto clip = ramp_clip("short", 300, 44100, 1);
+    Source s;
+    m.set_clip(s, clip);
+    m.play(s);
+    std::weak_ptr<Stream> weak = s.stream;
+    std::vector<float> buf(1024 * 2);
+    // Until the voice has ended and collect() has deleted it (it held the stream too): the mixer's list and the
+    // source are the last holders.
+    const bool ended = wait_for([&] {
+        m.render(buf.data(), 1024);
+        m.collect();
+        return !m.is_playing(s) && weak.use_count() <= 2;
+    });
+    m.set_clip(s, nullptr);  // the source lets go of the finished stream: only the mixer's list holds it now
+    const bool freed = wait_for([&] { return weak.expired(); });  // no collect() meanwhile
+    check(ended && freed, "a finished stream nothing holds is freed by its worker without collect() (ended=%d, freed=%d)",
+          int(ended), int(freed));
+}
+
 void test_mixer_thread_no_alloc_voice_finish() {
     // 1b. More than 1,024 voices finishing between collect() calls must not allocate on the mixer thread.
     MixerConfig cfg;
@@ -1645,6 +1671,7 @@ int main() {
     first_play_review_tests();
     start_record_tests();
     test_mixer_thread_no_alloc_destroy();
+    test_unreferenced_streams_freed_by_worker();
     test_mixer_thread_no_alloc_voice_finish();
     test_compressed_in_memory_vorbis_no_alloc();
     test_loader_to_streamer_handoff();

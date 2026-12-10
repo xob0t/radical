@@ -316,8 +316,9 @@ public:
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
     double dsp_time() const { return double(dsp_frames()) / double(config_.rate); }
 
-    // Frees streams the mixer released, and logs what streams met (Stream::report). Main thread, any time
-    // (also done by the other calls).
+    // Frees the voices and commands the mixer is done with, and logs what streams met (Stream::report). Main
+    // thread, any time (also done by the other calls). Streams nothing holds any more are freed by the worker that owns
+    // them, or here in a frame-driven run (no workers).
     void collect();
     // Stops the streamer and the loader and waits for them (audio::shutdown, before the files and the trace
     // they use go away). Streams that aren't opened yet stay so. Main thread.
@@ -445,6 +446,7 @@ private:
     bool voice_better(const Voice& a, const Voice& b) const;
     void admit_voice(Voice* v);
     void apply(Command& c);
+    void take_unreferenced_locked(Stream::Owner who, std::vector<std::shared_ptr<Stream>>& dead);
     void streamer_main();
     void mem_worker_main();
     bool ensure_mem_worker();
