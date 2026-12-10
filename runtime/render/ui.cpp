@@ -174,8 +174,8 @@ void invoke_dn2cpp_void_delegate(Il2CppObject* del) {
     auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
     if (prev) invoke_dn2cpp_void_delegate(prev);
     if (!method) return;
-    if (target) reinterpret_cast<void (*)(void*)>(method)(target);
-    else reinterpret_cast<void (*)()>(method)();
+    // The target goes first even when null: a static handler's generated adapter (dgadap_*) takes and drops it.
+    reinterpret_cast<void (*)(void*)>(method)(target);
 }
 
 void invoke_canvas_static_event(int slot, const char* method_name, const char* field_name, const char* phase_name) {
