@@ -217,25 +217,36 @@ public:
 
 // SpringJoint2D: a Box2D distance joint between its GameObject's Rigidbody2D and the connected one (or a point of the
 // world), soft at `frequency` (Hz) and `damping_ratio`, rigid at frequency 0. It joins the world when it is enabled,
-// active and both bodies are in it, and leaves before either body does; a change to it remakes it at the next sync.
-// Not modelled: break force and torque (a joint never breaks), auto-configured anchors and distance (taken as
-// serialized).
+// active and both bodies are in it, and leaves before either body does.
+// - A change of its bodies or of enableCollision remakes the Box2D joint at the next sync; anchors, distance and the
+//   spring are changed in place (impulses kept), and the setters skip writes that change nothing (joint_changed,
+//   joint_params_changed).
+// - With enableCollision off, its two bodies make no contacts, solid or trigger; with no connected body (Unity's
+//   static ground body) that is every collider with no Rigidbody2D.
+// - Auto-configured connected anchor and distance, as Unity configures them when it makes a joint: the anchor's world
+//   point in the connected body's Transform's space (or the world's), then the distance between the two anchors; each
+//   time the Box2D joint is made (loaded, added or cloned, enabled or activated again, connected to another body), when
+//   an anchor changes, and when auto configuration is turned on. A value a script sets in between is kept until then.
+// - Anchors are in the space of their body's Transform, scale and mirroring included.
+// - Breaking: after a step whose reaction force or torque exceeds breakForce or breakTorque, breakAction is applied
+//   (OnJointBreak2D, then disabled or destroyed).
 class Joint2D final : public Behaviour {
 public:
     explicit Joint2D(ClassID kind);
     ~Joint2D() override;
     void on_retire() override;
-    void changed() { config_version++; }
+    void changed() { config_version++; }        // remade at the next sync
+    void params_changed() { params_version++; }  // changed in place at the next sync
 
     // Joint2D, AnchoredJoint2D and SpringJoint2D's serialized fields, Unity's defaults.
     bool enable_collision = false;
     int32_t connected_body_id = 0;  // Rigidbody2D by instance id; 0: the joint holds to a point of the world
     float break_force = std::numeric_limits<float>::infinity();
     float break_torque = std::numeric_limits<float>::infinity();
-    int32_t break_action = 3;
+    int32_t break_action = 3;  // JointBreakAction2D: Ignore, CallbackOnly, Disable, Destroy
     bool auto_configure_connected_anchor = true;
-    Vector2 anchor{0, 0};            // in the joint's body's space
-    Vector2 connected_anchor{0, 0};  // in the connected body's space, or the world's
+    Vector2 anchor{0, 0};            // in the joint's body's Transform's space
+    Vector2 connected_anchor{0, 0};  // in the connected body's Transform's space, or the world's
     bool auto_configure_distance = true;
     float distance = 1;
     float damping_ratio = 0;
@@ -246,8 +257,20 @@ public:
     b2Body* joint_a = nullptr;
     b2Body* joint_b = nullptr;
     uint32_t config_version = 1, built_version = 0;
+    uint32_t params_version = 1, built_params = 0;
+    // Auto configuration waiting for the joint's next making (or a getter): connected anchor, distance.
+    bool auto_anchor_pending = true, auto_distance_pending = true;
+    bool broken = false;      // broke with breakAction Destroy: out of the world until its destruction
+    Vector2 built_anchor_a{0, 0}, built_anchor_b{0, 0};  // the bodies' local anchors given to Box2D
     size_t registry_index = SIZE_MAX;
 };
+
+// Auto configuration now if it is waiting (AnchoredJoint2D.connectedAnchor and SpringJoint2D.distance getters).
+void configure_joint(Joint2D* j);
+// What a joint's breaking does beyond Box2D: OnJointBreak2D (bindings/physics2d.cpp sets it); a test replaces it.
+using JointBreakSink = void (*)(Joint2D* j);
+void set_joint_break_sink(JointBreakSink sink);
+void set_default_joint_break_sink(JointBreakSink sink);
 
 bool is_collider(ClassID id);
 Rigidbody2D* rigidbody_of(const Collider2D* c);  // attached Rigidbody2D, null if none or gone

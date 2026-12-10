@@ -56,7 +56,8 @@ function(radical_box2d_write rel text)
   endif()
 endfunction()
 
-set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_dynamic_tree.h include/box2d/b2_world.h)
+set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
+  include/box2d/b2_dynamic_tree.h include/box2d/b2_world.h)
 file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
 list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
 foreach(h ${RADICAL_B2_HEADERS})
@@ -74,6 +75,28 @@ foreach(side A B)
     "bool collide${side} = b${side}->IsBullet() || type${side} != b2_dynamicBody;"
     "bool collide${side} = b${side}->IsBullet();")
 endforeach()
+
+# b2DistanceJoint, as Unity's SpringJoint2D (Box2D 2.3's soft distance joint) has it:
+# - SetSpringFrequency: a spring given by frequency and damping ratio. Each step's InitVelocityConstraints turns them
+#   into stiffness and damping from that step's effective mass along the joint (both bodies' masses and inertias at the
+#   anchors' leverage), as Box2D 2.3 did; v2.4's b2LinearStiffness converts once, from the masses alone.
+# - SetLocalAnchors: the anchors move in place (a Transform's scale or mirroring changed, a script set an anchor),
+#   keeping the joint's accumulated impulses, as its length already can.
+radical_box2d_read(RADICAL_B2_DISTANCE_JOINT_H include/box2d/b2_distance_joint.h)
+radical_box2d_replace(RADICAL_B2_DISTANCE_JOINT_H include/box2d/b2_distance_joint.h
+  "\tfloat SetLength(float length);"
+  "\tfloat SetLength(float length);\n\n\t/// Radical: set both local anchors (relative to each body's origin).\n\tvoid SetLocalAnchors(const b2Vec2& anchorA, const b2Vec2& anchorB) { m_localAnchorA = anchorA; m_localAnchorB = anchorB; }\n\n\t/// Radical: a spring at this frequency (Hz) and damping ratio, its stiffness and damping taken from each step's\n\t/// effective mass (Box2D 2.3's soft distance joint). 0 Hz: stiffness and damping as set.\n\tvoid SetSpringFrequency(float frequencyHz, float dampingRatio) { m_frequencyHz = frequencyHz; m_dampingRatio = dampingRatio; }")
+radical_box2d_replace(RADICAL_B2_DISTANCE_JOINT_H include/box2d/b2_distance_joint.h
+  "\tb2Vec2 m_localAnchorA;"
+  "\tfloat m_frequencyHz = 0.0f;\n\tfloat m_dampingRatio = 0.0f;\n\tb2Vec2 m_localAnchorA;")
+radical_box2d_write(include/box2d/b2_distance_joint.h "${RADICAL_B2_DISTANCE_JOINT_H}")
+radical_box2d_read(RADICAL_B2_DISTANCE_JOINT_CPP src/dynamics/b2_distance_joint.cpp)
+radical_box2d_replace(RADICAL_B2_DISTANCE_JOINT_CPP src/dynamics/b2_distance_joint.cpp
+  "\tm_mass = invMass != 0.0f ? 1.0f / invMass : 0.0f;"
+  "\tm_mass = invMass != 0.0f ? 1.0f / invMass : 0.0f;\n\n\t// Radical: Box2D 2.3's spring, from this step's effective mass.\n\tif (m_frequencyHz > 0.0f)\n\t{\n\t\tfloat omega = 2.0f * b2_pi * m_frequencyHz;\n\t\tm_stiffness = m_mass * omega * omega;\n\t\tm_damping = 2.0f * m_mass * m_dampingRatio * omega;\n\t}")
+radical_box2d_write(src/dynamics/b2_distance_joint.cpp "${RADICAL_B2_DISTANCE_JOINT_CPP}")
+list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_distance_joint.cpp)
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_distance_joint.cpp)
 
 # No-pair sensor proxies: b2World::SetSensorPairs(false) keeps sensor fixtures in the broad-phase tree (queries and
 # ray casts find them) but out of pair finding, for a contact filter that rejects every pair with a sensor (Radical's

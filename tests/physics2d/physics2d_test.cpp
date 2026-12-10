@@ -15,11 +15,15 @@
 // - layerOverridePriority settles conflicting include/exclude; simulationLayers hold bodies still;
 // - overlaps by increasing z, the distance normal from B to A, a capsule's mass, SetActive leaving queries at once;
 // - Box2D's no-pair sensor proxies (physics2d.cmake): no sensor contacts, queries still find sensors.
+// - joints: enableCollision off keeps the joined bodies (or, with no connected body, the body and every collider
+//   without a Rigidbody2D) apart, solid and trigger; auto-configured connected anchor and distance; anchors under a
+//   mirrored, scaled Transform; the spring from each step's effective mass; in-place changes; breaking.
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
+#include "box2d/b2_distance_joint.h"
 #include "box2d/box2d.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
@@ -79,6 +83,29 @@ Rigidbody2D* add_body(GameObject* go, int32_t type = 0) {
     mark_dirty();
     return rb;
 }
+
+Joint2D* add_spring(GameObject* go, Rigidbody2D* connected, Vector2 anchor, Vector2 connected_anchor, float distance,
+                    float frequency, bool enable_collision) {
+    auto* j = new Joint2D(ClassID::SpringJoint2D);
+    j->connected_body_id = connected ? connected->instance_id : 0;
+    j->anchor = anchor;
+    j->connected_anchor = connected_anchor;
+    j->auto_configure_connected_anchor = false;
+    j->auto_configure_distance = false;
+    j->distance = distance;
+    j->frequency = frequency;
+    j->enable_collision = enable_collision;
+    go->add_component(j);
+    return j;
+}
+
+void set_scale(GameObject* go, Vector3 s) {
+    go->transform()->local_scale = s;
+    go->transform()->mark_transform_changed();
+}
+
+std::vector<int32_t> g_broke;
+void break_sink(Joint2D* j) { g_broke.push_back(j->instance_id); }
 
 void steps(int n, float dt = 0.02f) {
     for (int i = 0; i < n; i++) fixed_update(dt);
@@ -1782,6 +1809,169 @@ int main() {
         late.w.Step(1.0f / 60, 8, 3);
         expect(late.w.GetContactCount() == 0 && late.found() == 1,
                "Box2D: SetSensorPairs(false) applies to sensors already in the world");
+    }
+
+
+    // Joints.
+    // a. enableCollision off with no connected body: no contacts, solid or trigger, with colliders without a
+    //    Rigidbody2D (Unity's static ground body); on: both.
+    for (bool collide : {false, true}) {
+        begin();
+        GameObject* ground = make_go("ground", {0, 0, 0});
+        Collider2D* gc = add_box(ground, {20, 1});
+        GameObject* zone = make_go("zone", {0, 1, 0});
+        Collider2D* zc = add_box(zone, {1, 1}, true);
+        GameObject* box = make_go("box", {0, 0.8f, 0});
+        Collider2D* bc = add_box(box, {1, 1});
+        Rigidbody2D* rb = add_body(box);
+        rb->constraints = 4;
+        add_spring(box, nullptr, {0, 0}, {0, 0.8f}, 0, 0, collide);  // pinned where it is
+        steps(5);
+        const bool solid = count(EventKind::CollisionEnter, gc->instance_id, bc->instance_id) > 0;
+        const bool trigger = count(EventKind::TriggerEnter, zc->instance_id, bc->instance_id) > 0;
+        expect(solid == collide && trigger == collide,
+               collide ? "joint to the world, enableCollision on: contacts with static colliders"
+                       : "joint to the world, enableCollision off: no contacts with static colliders");
+        expect(std::fabs(box->transform()->position().y - 0.8f) < 0.05f, "and the joint holds the box");
+        destroy(box);
+        destroy(zone);
+        destroy(ground);
+    }
+    // b. enableCollision off between two bodies: no trigger contacts between them; a third body still meets both.
+    {
+        begin();
+        GameObject* a = make_go("a", {0, 0, 0});
+        Collider2D* ac = add_box(a, {1, 1}, true);
+        Rigidbody2D* ra = add_body(a, 1);
+        GameObject* b = make_go("b", {0.5f, 0, 0});
+        Collider2D* bc = add_box(b, {1, 1});
+        add_body(b, 1);
+        GameObject* c = make_go("c", {-0.5f, 0, 0});
+        Collider2D* cc = add_box(c, {1, 1});
+        add_body(c, 1);
+        Joint2D* j = add_spring(a, nullptr, {0, 0}, {0, 0}, 0, 0, false);
+        j->connected_body_id = static_cast<Rigidbody2D*>(b->components[2])->instance_id;
+        (void)ra;
+        steps(2);
+        expect(count(EventKind::TriggerEnter, ac->instance_id, bc->instance_id) == 0,
+               "joined bodies, enableCollision off: no trigger contact");
+        expect(count(EventKind::TriggerEnter, ac->instance_id, cc->instance_id) == 1, "another body's still is");
+        // Destroying the joint lets them meet at the next step.
+        retire_object(j);
+        flush_graveyard();
+        steps(1);
+        expect(count(EventKind::TriggerEnter, ac->instance_id, bc->instance_id) == 1,
+               "the joint gone: the trigger contact begins");
+        destroy(c);
+        destroy(b);
+        destroy(a);
+    }
+    // c. Auto configuration when the joint is made: the connected anchor at the anchor's world point, the distance
+    //    between the anchors.
+    {
+        begin();
+        GameObject* box = make_go("box", {2, 3, 0});
+        add_box(box, {1, 1});
+        Rigidbody2D* rb = add_body(box);
+        rb->gravity_scale = 0;
+        GameObject* other = make_go("other", {2, 6, 0});
+        set_scale(other, {2, 2, 1});
+        Rigidbody2D* orb = add_body(other, 2);
+        Joint2D* j = add_spring(box, nullptr, {0.5f, 0}, {0, 0}, 1, 2, true);
+        j->auto_configure_connected_anchor = true;
+        j->auto_configure_distance = true;
+        steps(1);
+        expect(std::fabs(j->connected_anchor.x - 2.5f) < 1e-4f && std::fabs(j->connected_anchor.y - 3) < 1e-4f,
+               "auto connected anchor: the anchor's world point");
+        expect(j->distance < 1e-4f, "auto distance: 0 between coinciding anchors");
+        j->auto_configure_connected_anchor = false;
+        j->connected_anchor = {0, 0};
+        j->connected_body_id = orb->instance_id;  // another body: made and configured again
+        j->changed();
+        steps(1);
+        expect(std::fabs(j->distance - std::sqrt(0.25f + 9.0f)) < 1e-3f,
+               "auto distance to another body's anchor (its Transform's scale and position)");
+        j->auto_configure_connected_anchor = true;
+        j->auto_anchor_pending = j->auto_distance_pending = true;
+        configure_joint(j);
+        expect(std::fabs(j->connected_anchor.x - 0.25f) < 1e-4f && std::fabs(j->connected_anchor.y + 1.5f) < 1e-4f,
+               "auto connected anchor in the connected body's (scaled) space");
+        destroy(other);
+        destroy(box);
+    }
+    // d. Anchors in the Transform's space, scale and mirroring included: a box pinned by its anchor (1, 0) under a
+    //    scale of (-2, 1) hangs with its centre 2 to the right of the pin.
+    {
+        begin();
+        GameObject* box = make_go("box", {0, 5, 0});
+        set_scale(box, {-2, 1, 1});
+        add_box(box, {1, 1});
+        Rigidbody2D* rb = add_body(box);
+        rb->constraints = 4;
+        add_spring(box, nullptr, {1, 0}, {0, 5}, 0, 0, true);
+        steps(50);
+        const Vector3 p = box->transform()->position();
+        expect(std::fabs(p.x - 2) < 0.02f && std::fabs(p.y - 5) < 0.02f,
+               ("a mirrored, scaled anchor (centre " + std::to_string(p.x) + ", " + std::to_string(p.y) + ")").c_str());
+        // Unmirrored: the anchor moves in place and the box swings to the other side.
+        Joint2D* j = static_cast<Joint2D*>(box->components.back());
+        b2Joint* before = j->joint;
+        set_scale(box, {2, 1, 1});
+        steps(150);
+        const Vector3 q = box->transform()->position();
+        expect(j->joint == before && q.x < -1.5f, "unmirrored: the same joint, its anchor moved");
+        destroy(box);
+    }
+    // e. The spring from each step's effective mass (Box2D 2.3's soft distance joint): a mass change re-tunes it.
+    {
+        begin();
+        GameObject* box = make_go("box", {0, 0, 0});
+        Rigidbody2D* rb = add_body(box);
+        rb->use_auto_mass = false;
+        rb->mass = 2;
+        rb->gravity_scale = 0;
+        rb->constraints = 4;
+        Joint2D* j = add_spring(box, nullptr, {0, 0}, {0, 1}, 0.5f, 3, true);
+        steps(1);
+        const float omega = 2 * 3.14159265359f * 3;
+        auto* dj = static_cast<b2DistanceJoint*>(j->joint);
+        expect(dj && std::fabs(dj->GetStiffness() - 2 * omega * omega) < 1e-2f, "spring stiffness: mass x omega^2");
+        rb->mass = 4;
+        body_changed(rb);
+        steps(1);
+        expect(std::fabs(dj->GetStiffness() - 4 * omega * omega) < 1e-2f, "and follows a mass change");
+        // In place: a new distance and frequency keep the Box2D joint.
+        j->distance = 2;
+        j->frequency = 0;
+        j->params_changed();
+        steps(1);
+        expect(j->joint == dj && dj->GetLength() == 2 && dj->GetMinLength() == 2 && dj->GetMaxLength() == 2,
+               "distance and frequency change the joint in place (rigid at 0 Hz)");
+        destroy(box);
+    }
+    // f. Breaking: Destroy takes the joint out of the world and calls back once; CallbackOnly keeps it; Ignore
+    //    neither.
+    for (int32_t action : {0, 1, 3}) {
+        begin();
+        g_broke.clear();
+        set_joint_break_sink(break_sink);
+        GameObject* box = make_go("box", {0, 0, 0});
+        add_box(box, {1, 1});
+        Rigidbody2D* rb = add_body(box);
+        rb->constraints = 4;
+        Joint2D* j = add_spring(box, nullptr, {0, 0}, {0, 1}, 1, 0, true);  // hung 1 below a point
+        j->break_force = 1;  // gravity on a unit box is ~10 N
+        j->break_action = action;
+        steps(3);
+        const char* what = action == 0 ? "breakAction Ignore: no callback, the joint stays"
+                          : action == 1 ? "breakAction CallbackOnly: a callback each step, the joint stays"
+                                        : "breakAction Destroy: one callback, the joint leaves the world";
+        const bool ok = action == 0   ? g_broke.empty() && j->joint
+                        : action == 1 ? g_broke.size() >= 2 && j->joint
+                                      : g_broke.size() == 1 && !j->joint && j->broken;
+        expect(ok, what);
+        set_joint_break_sink(nullptr);
+        destroy(box);
     }
 
     if (g_failures) {
