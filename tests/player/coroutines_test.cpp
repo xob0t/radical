@@ -4,6 +4,7 @@
 //   and timeScale==0 pause), WaitForFixedUpdate (resumes inside FixedUpdate, pauses at timeScale==0),
 //   WaitForEndOfFrame (resumes same frame after LateUpdate);
 // - StartCoroutine returns null for a coroutine that ends in its first MoveNext, as Unity's does;
+// - SendMessage to a method returning IEnumerator runs it as a coroutine;
 // - nested IEnumerator and yield return Coroutine (waiting on a child coroutine);
 // - StopCoroutine (by handle, by IEnumerator, by method name, cross-owner isolation) and StopAllCoroutines
 //   (sibling-component isolation);
@@ -109,6 +110,7 @@ struct FakeMethod {
     FakeClass* owner = nullptr;
     std::vector<const FakeType*> params;
     std::function<Il2CppObject*(void* self, void** args)> impl;
+    const FakeType* ret = nullptr;  // null: void
 };
 struct FakeField {
     const char* name = "";
@@ -330,6 +332,8 @@ int g_destroyed_mb_coro_ticks = 0;
 int g_destroyed_go_coro_ticks = 0;
 int g_deferred_go_coro_ticks = 0;
 int g_inactive_start_ticks = 0;
+int g_message_coro_ticks = 0;
+int g_message_coro_ticks_at_send = 0;
 bool g_disabled_mb_start_ran_step0 = false;
 int g_disabled_mb_start_ticks = 0;
 
@@ -518,6 +522,15 @@ void on_scene_loaded(int32_t) {
     }));
     expect(inactive_res == nullptr && g_inactive_start_ticks == 0,
            "StartCoroutine on inactive GameObject returns null and does not run MoveNext");
+
+    // 5c''. SendMessage to a method returning IEnumerator starts it as a coroutine (Unity's
+    // InvokeMethodOrCoroutineChecked): its first step runs inside the call, the rest on the following frames.
+    {
+        GameObject* go = make_go("MessageCoroutineGO");
+        attach_worker(go, true);
+        player::send_message(go, "LaunchRoutine", nullptr, 1);
+        g_message_coro_ticks_at_send = g_message_coro_ticks;
+    }
 
     // 5c'. A coroutine that ends in its synchronous first step gets no handle (Unity returns null); one that yields
     // does. Games rely on it: `if (c == null) c = StartCoroutine(...)` restarts only once the last run is over.
@@ -739,6 +752,18 @@ void install_fake_runtime() {
             return true;
         });
     });
+    add_method(g_worker_script, "LaunchRoutine", [](void*, void**) -> Il2CppObject* {
+        return make_enumerator([](FakeEnumerator& e) {
+            g_message_coro_ticks++;
+            if (e.step++ >= 2) return false;
+            e.current = nullptr;
+            return true;
+        });
+    });
+    {
+        static FakeType ienumerator_type{IL2CPP_TYPE_CLASS, &g_sys_ienumerator, false};
+        g_worker_script.methods.back().ret = &ienumerator_type;
+    }
     add_method(g_worker_script, "OneShot", [](void*, void**) -> Il2CppObject* {
         g_oneshot_times.push_back(player::state.time);
         return nullptr;
@@ -878,6 +903,9 @@ void install_fake_runtime() {
         return reinterpret_cast<const Il2CppType*>(as_method(m)->params[i]);
     };
     il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+    il2cpp::il2cpp_method_get_return_type = [](const MethodInfo* m) -> const Il2CppType* {
+        return m ? reinterpret_cast<const Il2CppType*>(as_method(m)->ret) : nullptr;
+    };
     il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
         const size_t sz = (k && as_fake(k)->instance_size > 0) ? size_t(as_fake(k)->instance_size) : 64;
         void* o = std::calloc(1, sz);
@@ -933,6 +961,9 @@ int main() {
     const int rc = player::run(opts);
     player::set_scene_loaded_observer_for_test(nullptr);
     expect_eq(rc, 0, "player::run completed 14 deterministic frames");
+
+    expect_eq(g_message_coro_ticks_at_send, 1, "SendMessage runs a coroutine receiver's first step inside the call");
+    expect_eq(g_message_coro_ticks, 3, "and its later steps as a coroutine on the next frames");
 
     // 1. yield return null & WaitForSeconds
     {
