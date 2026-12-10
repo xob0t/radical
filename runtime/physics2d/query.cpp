@@ -317,9 +317,13 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
             h.fraction = fraction;
             h.distance = fraction * dist;
             keep_nearest(*out, mark, h);
-            // Clipped, a later fixture is reported only at or before this fraction (ties still come, for the
-            // instance-id order); 0 would end the ray, so the smallest positive fraction stands for it.
-            return first ? std::max(fraction, std::numeric_limits<float>::min()) : 1;
+            // Clipped a little past this hit: a later fixture is reported only near or before it. The margin keeps
+            // ties coming for the instance-id order: Box2D tests a fixture against the clip in its own arithmetic
+            // (a circle checks a <= maxFraction * rr, then returns a / rr, which can round below a), so a clip at
+            // exactly this fraction can reject an identical fixture. Never past the ray's end; 0 would end the ray.
+            if (!first) return 1;
+            const float clip = fraction + std::max(fraction * 1e-4f, 1e-6f);
+            return std::min(clip, 1.0f);
         }
     } cb;
     cb.f = &f;

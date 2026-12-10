@@ -258,6 +258,62 @@ int main() {
         destroy(sensor);
     }
 
+    // 3b. The one-hit raycast is raycast()'s first hit, ties included: two identical colliders in the same place, the
+    // lower instance id first whichever the tree visits first (each pair is checked again after the first collider's
+    // fixture is made again), along rays whose hit fraction rounds (Box2D's circle test checks a <= maxFraction * rr,
+    // then returns a / rr).
+    {
+        auto check = [](const char* what, Collider2D* a, Collider2D* b, float x0, float y0) {
+            Collider2D* lo = a->instance_id < b->instance_id ? a : b;
+            ContactFilter all;
+            int bad = 0, both = 0;
+            for (int i = 0; i < 400; i++) {
+                const float dist = 2.0f + 0.0371f * float(i);
+                const Vector2 origin{x0 - dist * 0.61f, y0 + 0.013f * float(i % 7)};
+                std::vector<Hit> hits = raycast(origin, {1, 0}, dist, all);
+                Hit first;
+                const bool any = raycast_first(origin, {1, 0}, dist, all, first);
+                if (hits.empty() != !any) {
+                    bad++;
+                    continue;
+                }
+                if (hits.empty()) continue;
+                if (hits.size() >= 2) both++;
+                if (first.collider != hits.front().collider || first.fraction != hits.front().fraction ||
+                    first.collider != lo)
+                    bad++;
+            }
+            expect(bad == 0 && both > 0, (std::string(what) + ": one-hit raycast = raycast().front(), the lower id (" +
+                                          std::to_string(bad) + " off, " + std::to_string(both) + " ties)").c_str());
+        };
+        begin();
+        GameObject* ga = make_go("circle a", {3.7f, 1.3f, 0});
+        Collider2D* ca = add_circle(ga, 0.75f);
+        GameObject* gb = make_go("circle b", {3.7f, 1.3f, 0});
+        Collider2D* cb = add_circle(gb, 0.75f);
+        steps(1);
+        check("coincident circles", ca, cb, 3.7f, 1.3f);
+        // The first collider's fixture made again: now it is the newer proxy in the tree.
+        ca->radius = 0.75f;
+        collider_changed(ca);
+        steps(1);
+        check("coincident circles, rebuilt", ca, cb, 3.7f, 1.3f);
+        destroy(ga);
+        destroy(gb);
+        GameObject* gc = make_go("box c", {-2.3f, 0.7f, 0});
+        Collider2D* cc = add_box(gc, {1.3f, 0.9f});
+        GameObject* gd = make_go("box d", {-2.3f, 0.7f, 0});
+        Collider2D* cd = add_box(gd, {1.3f, 0.9f});
+        steps(1);
+        check("coincident boxes", cc, cd, -2.3f, 0.7f);
+        cc->size = {1.3f, 0.9f};
+        collider_changed(cc);
+        steps(1);
+        check("coincident boxes, rebuilt", cc, cd, -2.3f, 0.7f);
+        destroy(gc);
+        destroy(gd);
+    }
+
     // 4. The layer matrix: a box on layer 8 falls through ground on layer 9 when 8 and 9 don't collide.
     {
         begin();
