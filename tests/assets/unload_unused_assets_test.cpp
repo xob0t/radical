@@ -328,7 +328,8 @@ std::vector<uint8_t> build_serialized_file(const std::vector<ObjSpec>& objs) {
     return out;
 }
 
-std::vector<uint8_t> make_texture2d_payload(const std::string& name, int w, int h, const std::vector<uint8_t>& rgba) {
+std::vector<uint8_t> make_texture2d_payload(const std::string& name, int w, int h, const std::vector<uint8_t>& rgba,
+                                            bool readable = false) {
     std::vector<uint8_t> p;
     push_unity_str(p, name);
     push_le32(p, uint32_t(w));
@@ -336,7 +337,7 @@ std::vector<uint8_t> make_texture2d_payload(const std::string& name, int w, int 
     push_le32(p, uint32_t(rgba.size()));
     push_le32(p, uint32_t(render::fmt::tex::RGBA32));
     push_le32(p, 1);
-    p.push_back(0);  // non-readable
+    p.push_back(readable ? 1 : 0);
     while (p.size() % 4) p.push_back(0);
     push_le32(p, uint32_t(rgba.size()));
     p.insert(p.end(), rgba.begin(), rgba.end());
@@ -754,6 +755,7 @@ int main() {
         write_bytes(data_dir / "sharedassets0.assets",
                     build_serialized_file({
                         {100, 28, make_texture2d_payload("ReloadableTex", 4, 4, rgba)},
+                        {101, 28, make_texture2d_payload("ReadableTex", 4, 4, rgba, true)},
                         {200, 49, make_text_payload("ReloadableTxt", text_body)},
                         {300, 1, {}},    // serialized prefab GameObject handle for Test 7
                         {301, 114, {}},  // serialized prefab MonoBehaviour handle for Test 7
@@ -791,6 +793,24 @@ int main() {
                 expect(g2 != nullptr && g2->mip0 == rgba && dev.live_textures == 1,
                        "reloaded Texture2D uploads byte-identical RGBA data");
                 expect(x2->bytes == text_body, "reloaded TextAsset reads identical text bytes");
+            }
+        }
+
+        // Resources.UnloadAsset on a readable texture, then a partial CPU write (SetPixel): the untouched pixels are
+        // the asset's, read back in, not zeros.
+        {
+            auto* rt = dynamic_cast<render::Texture2D*>(assets::load(assets::db().find(sf, 101)));
+            expect(rt != nullptr && rt->readable, "the readable texture loads");
+            if (rt) {
+                std::vector<uint8_t> before;
+                expect(rt->read_rgba8(0, 0, 4, 4, before) && before == rgba, "its pixels are the asset's");
+                expect(rt->unload_asset_data() && rt->pixels.empty(), "UnloadAsset drops its pixels");
+                rt->cpu_rgba8();
+                std::memcpy(rt->pixels.data(), "\x01\x02\x03\x04", 4);  // SetPixel(0, 0)
+                std::vector<uint8_t> want = rgba;
+                std::memcpy(want.data(), "\x01\x02\x03\x04", 4);
+                expect(rt->pixels == want, "a write after UnloadAsset keeps the asset's other pixels");
+                expect(!rt->unload_asset_data(), "and the written texture is a script's now: UnloadAsset keeps it");
             }
         }
 

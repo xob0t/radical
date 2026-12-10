@@ -554,6 +554,9 @@ bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out
 }
 
 bool Texture2D::cpu_rgba8() {
+    // A texture whose asset data isn't read in (never yet, or dropped by Resources.UnloadAsset) reads it first: the
+    // write changes some pixels and keeps the others, which come from the asset, not zeros.
+    if (source && !source_loaded) load_source();
     revoke_prewarm_eviction();
     const size_t want = size_t(width) * size_t(height) * 4;
     if (!stored_width && pixels.size() == want && pixel_format == gfx::Format::RGBA8) return false;

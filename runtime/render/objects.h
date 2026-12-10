@@ -100,8 +100,10 @@ public:
     }
 
     // Resources.UnloadAsset: frees the device copy and the CPU pixels of a texture that is still its asset's data (a
-    // serialized source no script has changed), so the next use reads and uploads it again, as Unity reloads an
-    // unloaded asset. The object, its size and every reference to it stay. False, with nothing changed, for a texture
+    // serialized source no script has changed), so the next use reads and uploads it again. The object, its size and
+    // every reference to it stay valid, and anything that reads it (a draw, GetPixels, a SetPixels write) brings the
+    // data back. This differs on purpose from Unity's documentation, which says an unloaded asset's existing
+    // references become invalid: here they keep working. False, with nothing changed, for a texture
     // with no asset to come back from (made at run time, or changed by a script), a texture pack stand-in, or one a
     // pass being drawn holds.
     bool unload_asset_data();
