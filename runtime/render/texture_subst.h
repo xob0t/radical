@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "serialize/classes.h"
@@ -74,6 +75,16 @@ using SourceHasher = std::function<bool(uint8_t out_sha256[32])>;
 // exactly the texels' bytes. Loaded also clears `tex.readable`; Failed leaves `tex` as it was.
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
           const SourceHasher& hash_source);
+
+// First-use read-ahead (player/first_use.h). find_listed: the manifest's index of the texture (file, path ID), and its
+// stored bytes' size; -1 when the pack doesn't list it. prefetch_stored: reads the entry's stored bytes and checks
+// their SHA-256, on any thread, and holds them until load() takes them (prefetched_bytes() counts them), unless
+// serialize::prefetch::generation() has moved on from `gen` by then.
+// drop_prefetched: frees what nothing took (but the indices in `keep`); returns the bytes.
+long find_listed(const std::string& file, int64_t path_id, uint64_t* stored_bytes);
+bool prefetch_stored(long index, uint64_t gen);
+size_t drop_prefetched(const std::unordered_set<long>* keep = nullptr);
+size_t prefetched_bytes();
 
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();

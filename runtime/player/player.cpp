@@ -32,6 +32,7 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#include "player/first_use.h"
 #include "player/player_loop.h"
 #include "player/player_test_hooks.h"
 #include "player/report.h"
@@ -4414,6 +4415,8 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         bool is_root = false;
         if ((o->hide_flags & kDontUnloadUnusedAsset) != 0) {
             is_root = true;
+        } else if (o->preload_pinned) {
+            is_root = true;  // loaded ahead of its first use (player/first_use.h)
         } else if (o->class_id == ClassID::Shader || o->class_id == ClassID::MonoScript) {
             is_root = true;
         } else if (o == active_rt) {
@@ -4901,6 +4904,7 @@ bool unload_scene_runtime(int32_t handle) {
     SceneOpScope scope;
     std::string name = it->name;
     RLOG("scene", "UnloadScene(%d '%s')", handle, name.c_str());
+    first_use::scene_unloaded(handle);
     std::vector<GameObject*> roots = scene_root_game_objects(handle);
     std::vector<int32_t> root_ids;
     root_ids.reserve(roots.size());
@@ -4991,12 +4995,15 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         for (int32_t h : to_unload) unload_scene_runtime(h);
         unloaded_single_scenes = !to_unload.empty();
     }
+    if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
+        first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
         if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
         return 0;
     }
+    first_use::scene_objects_loaded();
     SceneRecord rec;
     rec.handle = ++g_next_scene_handle;
     rec.build_index = idx;
@@ -5037,60 +5044,6 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
 
 }  // namespace
 
-namespace {
-
-// RADICAL_PRELOAD_RESOURCES="<scene>:<path>,<path>;<scene>:<path>": Resources paths a port knows the game loads lazily
-// soon after <scene> is up (a menu's first open, say), loaded at the end of the scene's own load instead, in the frame
-// that is already the load's hitch, so the later Resources.Load finds them loaded. Every object at a path is loaded,
-// as Resources.Load would load one of them; nothing runs a script's message that loading the asset wouldn't have run.
-std::vector<std::string> preload_resources_for_scene(const std::string& scene) {
-    std::vector<std::string> out;
-    const char* env = std::getenv("RADICAL_PRELOAD_RESOURCES");
-    if (!env || !*env || scene.empty()) return out;
-    const std::string spec(env);
-    size_t pos = 0;
-    while (pos <= spec.size()) {
-        size_t end = spec.find(';', pos);
-        if (end == std::string::npos) end = spec.size();
-        const std::string entry = spec.substr(pos, end - pos);
-        pos = end + 1;
-        const size_t colon = entry.find(':');
-        if (colon == std::string::npos || entry.compare(0, colon, scene) != 0 || colon != scene.size()) continue;
-        size_t p = colon + 1;
-        while (p <= entry.size()) {
-            size_t comma = entry.find(',', p);
-            if (comma == std::string::npos) comma = entry.size();
-            if (comma > p) out.push_back(entry.substr(p, comma - p));
-            p = comma + 1;
-        }
-    }
-    return out;
-}
-
-void preload_scene_resources(int32_t handle) {
-    const SceneRecord* rec = handle > 0 ? find_scene(handle) : nullptr;
-    if (!rec || !assets::is_open()) return;
-    const std::vector<std::string> paths = preload_resources_for_scene(rec->name);
-    if (paths.empty()) return;
-    static profile::Counter* const c_preload = profile::counter("scene: preload resources");
-    profile::Scope timed(c_preload);
-    const double t0 = platform::now();
-    size_t loaded = 0, missing = 0;
-    for (const std::string& path : paths) {
-        std::vector<serialize::ObjectHandle> found = assets::db().find_resources(path);
-        if (found.empty()) missing++;
-        for (serialize::ObjectHandle h : found) {
-            if (assets::is_loaded(h)) continue;
-            serialize::BlockCache::boost_shared_for_frame();
-            if (assets::load(h)) loaded++;
-        }
-    }
-    RLOG("scene", "preloaded %zu Resources objects for '%s' (%zu paths, %zu not found) in %.1f ms", loaded,
-         rec->name.c_str(), paths.size(), missing, (platform::now() - t0) * 1000.0);
-}
-
-}  // namespace
-
 int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
     int32_t idx = resolve_build_index(name_or_path, build_index);
     if (idx < 0) {
@@ -5099,7 +5052,8 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
     }
     const int32_t handle = run_scene_load(
         idx, name_or_path, load_mode, [&](assets::LoadedScene& loaded) { return assets::load_scene(idx, loaded); }, {});
-    preload_scene_resources(handle);
+    // The scene's first-use list (player/first_use.h): loaded now, in the frame that is already the load's hitch.
+    if (const SceneRecord* rec = handle > 0 ? find_scene(handle) : nullptr) first_use::scene_load_end(handle, rec->name);
     return handle;
 }
 
@@ -5527,7 +5481,10 @@ int run(const Options& options) {
         bool loaded;
         {
             profile::Scope timed(profile::counter("player: first scene load"));
+            if (!assets::settings().scenes.empty())
+                first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[0]));
             loaded = assets::load_scene(0, scene);
+            first_use::scene_objects_loaded();
         }
         if (!loaded) {
             RERROR("player", "cannot load the first scene");
@@ -5583,6 +5540,8 @@ int run(const Options& options) {
     render::warmup_scene_shaders();
     render::prewarm_scene_tilemaps();
     render::prewarm_scene_textures(initial_scene_handle, &initial_scene_gos, &initial_scene_standalone);
+    if (const SceneRecord* rec = initial_scene_handle > 0 ? find_scene(initial_scene_handle) : nullptr)
+        first_use::scene_load_end(initial_scene_handle, rec->name);
     g_post_start_shader_warmup = true;
     queue_post_start_prewarm(initial_scene_handle, initial_scene_gos);
     probe_progress("after scene Awake/OnEnable");
@@ -5794,6 +5753,7 @@ int run(const Options& options) {
     flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();
+    first_use::shutdown();
     stats::run_end();
     probe_progress("end of run");
     report::write(options.report_path);

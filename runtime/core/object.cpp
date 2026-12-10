@@ -644,6 +644,7 @@ Object::Object(ClassID id, DeferRegister)
       persistent_asset(false),
       from_scene_file(false),
       asset_finished(false),
+      preload_pinned(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
@@ -651,6 +652,7 @@ Object::Object(ClassID id)
       persistent_asset(false),
       from_scene_file(false),
       asset_finished(false),
+      preload_pinned(false),
       deferred_register_(false) {
     register_object();
 }

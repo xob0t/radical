@@ -19,6 +19,9 @@ public:
     virtual uint64_t size() const = 0;
     // Reads exactly len bytes at offset. False on a short read or an I/O error.
     virtual bool read(uint64_t offset, void* dst, size_t len) = 0;
+    // Whether read() may run on two threads at once (positional reads). A file that can't (a stdio stream: a seek,
+    // then a read) is read by one thread at a time, under its owner's lock.
+    virtual bool concurrent_reads() const { return false; }
 };
 
 class IFileSystem {
@@ -52,6 +55,7 @@ public:
     explicit MemoryFile(std::vector<uint8_t> data) : data_(std::move(data)) {}
     uint64_t size() const override { return data_.size(); }
     bool read(uint64_t offset, void* dst, size_t len) override;
+    bool concurrent_reads() const override { return true; }
     const std::vector<uint8_t>& data() const { return data_; }
 
 private:

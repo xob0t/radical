@@ -86,7 +86,8 @@ size_t estimate_texture_gpu_bytes(const Texture2D* tex, gfx::Device* dev, bool* 
 
 }  // namespace
 
-ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle) {
+ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle,
+                                           bool speculative_roots) {
     ScenePrewarmStats stats;
     if (!prewarm_enabled()) return stats;
     gfx::Device* dev = device();
@@ -208,7 +209,9 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
     };
 
     for (Object* r : roots) {
-        if (is_scene_inactive_go(r)) {
+        if (speculative_roots) {
+            enqueue_inactive_component(r);
+        } else if (is_scene_inactive_go(r)) {
             auto* go = static_cast<GameObject*>(r);
             for (Component* c : go->components) {
                 if (c && !c->is_destroyed() && is_prewarmable_inactive_component(c->class_id)) {

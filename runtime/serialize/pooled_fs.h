@@ -77,6 +77,11 @@ void external_descriptor_opened();
 void external_descriptor_closed();
 bool shed_descriptor();
 
+// Time this thread spent in the loader's reads (pooled files) and in reads others add (add_this_thread_io_ns: the
+// texture substitution pack's), in ns, since the thread started: first-use traces take differences of it.
+uint64_t this_thread_io_ns();
+void add_this_thread_io_ns(uint64_t ns);
+
 // The size_t value of an environment variable, or 0.
 size_t env_count(const char* name);
 

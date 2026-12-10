@@ -16,6 +16,7 @@
 
 #include "serialize/block_cache.h"
 #include "serialize/io.h"
+#include "serialize/prefetch.h"
 #include "serialize/typetree.h"
 
 namespace radical::serialize {
@@ -123,6 +124,18 @@ public:
     // Reads any byte range of the underlying file (small reads through the shared block cache, block_cache.h).
     bool read_range(uint64_t offset, void* dst, size_t len) const;
 
+    // Read-ahead (prefetch.h): reads `ranges` as few long reads (gaps up to `gap` bytes read through, each read at
+    // most `max_run` bytes) and holds them, so read_range() serves them from memory until each object has been read
+    // or drop_prefetched(). Safe from another thread while the loader reads the file. Returns the bytes read; stops
+    // early (false in *ok) on a failed read or allocation.
+    // Each read is kept only while prefetch::generation() is still `gen` (UINT64_MAX: the current one).
+    size_t prefetch_ranges(const std::vector<prefetch::Range>& ranges, uint64_t gap, uint64_t max_run, bool* ok = nullptr,
+                           uint64_t gen = UINT64_MAX);
+    size_t drop_prefetched() { return prefetched_.clear(); }
+    size_t prefetched_bytes() const { return prefetched_.bytes(); }
+    uint64_t prefetch_served() const { return prefetched_.served(); }
+    bool prefetch_holds(uint64_t offset, uint64_t len) const { return prefetched_.holds(offset, len); }
+
     // Layout for an object: its embedded type tree if the file has one, else the schema's.
     void set_schema(const Schema* schema) { schema_ = schema; }
     const Schema* schema() const { return schema_; }
@@ -187,7 +200,8 @@ private:
     // Small reads go through the shared block cache (block_cache.h) under this key.
     const uint64_t cache_owner_ = BlockCache::new_owner();
     mutable BlockCache::ReadAhead read_ahead_;
-    mutable std::mutex io_mutex_;  // a read of file_ through the cache
+    mutable std::mutex io_mutex_;  // a read of file_ through the cache (and any read, if file_ can't take two at once)
+    mutable prefetch::Store prefetched_;
 };
 
 }  // namespace radical::serialize

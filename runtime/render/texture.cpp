@@ -8,6 +8,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/sha256.h"
+#include "player/first_use.h"
 #include "player/player.h"
 #include "render/bc_decode.h"
 #include "render/formats.h"
@@ -310,6 +311,7 @@ void Texture2D::load_source_pixels(serialize::AssetDatabase& db, const serialize
 void Texture2D::load_source() {
     if (source_loaded || !source) return;
     source_loaded = true;
+    first_use::TexelsScope traced(source.file, source.path_id, name.c_str());
     serialize::AssetDatabase& db = assets::db();
     ScopedObjectTable table(db, source.file);
     serialize::ObjectHandle h = db.find(source.file, source.path_id);
@@ -347,6 +349,7 @@ void log_if_spilled(const char* kind, const std::string& name, gfx::Device* dev,
 bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_reclaim) {
     // Direct non-readable upload from source stream/blob straight into the GPU texture mip by mip
     // (or via row-by-row BC decode), avoiding buffering the full mip chain or compressed blocks in CPU RAM.
+    first_use::TexelsScope traced(source.file, source.path_id, name.c_str());
     serialize::AssetDatabase& db = assets::db();
     ScopedObjectTable table(db, source.file);
     serialize::ObjectHandle h = db.find(source.file, source.path_id);

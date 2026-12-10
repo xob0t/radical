@@ -316,6 +316,9 @@ public:
     bool from_scene_file : 1;
     // Set once assets::finish() has registered this object's persistent id and metadata.
     bool asset_finished : 1;
+    // Loaded ahead of its first use by the scene load's first-use list (player/first_use.h) and not used yet: kept
+    // loaded through UnloadUnusedAssets until then.
+    bool preload_pinned : 1;
 
     bool is_destroyed() const { return destroyed; }
     bool is_component() const;

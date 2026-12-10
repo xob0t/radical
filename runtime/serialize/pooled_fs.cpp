@@ -12,6 +12,7 @@ namespace radical::serialize {
 namespace {
 
 std::atomic<PooledFileSystem*> g_pooled{nullptr};
+thread_local uint64_t t_io_ns = 0;
 
 uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -25,6 +26,8 @@ public:
         : pool_(pool), ops_(ops), counts_(counts), slot_(slot), size_(size) {}
     ~PooledFile() override { pool_.remove(slot_); }
     uint64_t size() const override { return size_; }
+    // Positional reads (DescriptorOps::pread): several threads may read one descriptor.
+    bool concurrent_reads() const override { return true; }
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (offset > size_ || len > size_ - offset) return false;
         if (len == 0) return true;
@@ -54,7 +57,9 @@ public:
             len -= size_t(n);
         }
         pool_.release(slot_);
-        counts_.ns += now_ns() - t0;
+        const uint64_t spent = now_ns() - t0;
+        counts_.ns += spent;
+        t_io_ns += spent;
         return ok;
     }
 
@@ -67,6 +72,9 @@ private:
 };
 
 }  // namespace
+
+uint64_t this_thread_io_ns() { return t_io_ns; }
+void add_this_thread_io_ns(uint64_t ns) { t_io_ns += ns; }
 
 PooledFileSystem::PooledFileSystem(size_t cap, size_t limit, DescriptorOps ops)
     : ops_(std::move(ops)),

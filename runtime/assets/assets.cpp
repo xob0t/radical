@@ -12,6 +12,7 @@
 #include "assets/scene.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "player/first_use.h"
 #include "scripting/managed.h"
 #include "serialize/classes.h"
 
@@ -504,11 +505,15 @@ Object* load(ser::ObjectHandle h) {
                       h.file->name().c_str(), (long long)h.info->path_id, cid);
                 return nullptr;
             }
-            if (*existing) return *existing;
+            if (*existing) {
+                if ((*existing)->preload_pinned) first_use::note_used(*existing);
+                return *existing;
+            }
         }
         g_cache.upsert(h.file, h.info->path_id) = kLoadingSentinel();
     }
     Object* o = nullptr;
+    first_use::LoadScope traced(h);
     auto f = registry().factories.find(cid);
     if (f != registry().factories.end()) {
         profile::Scope timed(profile::enabled() ? load_counter(cid) : nullptr);
@@ -537,6 +542,7 @@ Object* load(ser::ObjectHandle h) {
         slot = o;
     }
     finish(h, o, sc);
+    traced.done(o);
     return o;
 }
 

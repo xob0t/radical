@@ -42,8 +42,11 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
 
 // Core entry point operating on an explicit list of root objects (also used by unit tests).
 // When `scope_scene_handle > 0`, GameObjects and attached Components belonging to a different
-// non-prefab scene are not traversed.
-ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle = 0);
+// non-prefab scene are not traversed. With `speculative_roots`, everything the roots reach is prewarmed as
+// inactive-only textures are: within the speculative budget, and reclaimed first under pressure (the first-use list's
+// textures, player/first_use.h).
+ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, int32_t scope_scene_handle = 0,
+                                           bool speculative_roots = false);
 
 // Evicts reloadable, never-drawn prewarmed textures from fast texture memory under pressure
 // (inactive-only first, largest first, older scene handle first) before anything spills to slower
