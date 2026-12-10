@@ -863,12 +863,56 @@ int g_main_dispatch_depth = 0;
 thread_local int t_dispatch_depth = 0;
 }  // namespace
 
+namespace {
+std::atomic<bool> g_log_callback_defined{false};
+thread_local bool t_in_log_callback = false;
+}  // namespace
+
+void set_log_callback_defined(bool defined) { g_log_callback_defined.store(defined, std::memory_order_relaxed); }
+
+std::string exception_log_condition(const char* formatted) {
+    // il2cpp_format_exception writes "System.NullReferenceException: <message>"; Unity's log line, and the condition
+    // logMessageReceived gets, names the type without its namespace.
+    std::string s = formatted ? formatted : "";
+    const size_t colon = s.find(": ");
+    const size_t name_end = colon == std::string::npos ? s.size() : colon;
+    if (s.find(' ') < name_end) return s;  // not "<type>: ..."
+    const size_t dot = s.rfind('.', name_end);
+    return dot == std::string::npos ? s : s.substr(dot + 1);
+}
+
+void send_log_callback(const std::string& condition, const std::string& stack_trace, int32_t log_type) {
+    // Application.logMessageReceived(Threaded): Unity calls Application.CallLogCallback for every message, once a
+    // handler is set (SetLogCallbackDefined). Main thread only here: the handlers it reaches are main-thread ones.
+    if (!g_log_callback_defined.load(std::memory_order_relaxed) || t_in_log_callback || !profile::on_main()) return;
+    static const MethodInfo* method = [] () -> const MethodInfo* {
+        Il2CppClass* k = find_class("UnityEngine", "Application");
+        return k ? il2cpp::il2cpp_class_get_method_from_name(k, "CallLogCallback", 4) : nullptr;
+    }();
+    if (!method || (il2cpp::radical_method_invokable && !il2cpp::radical_method_invokable(method))) return;
+    t_in_log_callback = true;
+    Il2CppString* text = il2cpp::il2cpp_string_new(condition.c_str());
+    Il2CppString* stack = il2cpp::il2cpp_string_new(stack_trace.c_str());
+    bool on_main_thread = true;
+    void* args[4] = {text, stack, &log_type, &on_main_thread};
+    Il2CppException* exc = nullptr;
+    il2cpp::il2cpp_runtime_invoke(method, nullptr, args, &exc);
+    t_in_log_callback = false;
+    if (exc) {
+        char message[1024] = {0};
+        il2cpp::il2cpp_format_exception(exc, message, sizeof message);
+        RWARN_ONCE("managed", "an Application.logMessageReceived handler threw: %s", message);
+    }
+}
+
 [[gnu::noinline, gnu::cold]] void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what) {
     char message[4096] = {0};
     char trace[8192] = {0};
     il2cpp::il2cpp_format_exception(exc, message, sizeof message);
     std::string stack = exception_stack_trace(exc);
     std::snprintf(trace, sizeof trace, "%s", stack.c_str());
+    // Unity logs an exception a script call throws through Debug.LogException: logMessageReceived sees every one.
+    send_log_callback(exception_log_condition(message), stack, 4);
     std::string method_name;
     if (method) {
         Il2CppClass* k = il2cpp::il2cpp_method_get_class(method);

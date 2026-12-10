@@ -67,14 +67,23 @@ std::string shot_out_dir() {
 
 bool g_render_shot_failed = false;
 
+bool save_png_of(const std::string& path, RenderTexture* rt, int w, int h);
+
 void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
+    std::string path = shot_out_dir() + file;
+    bool ok = save_png_of(path, rt, w, h);
+    if (!ok) g_render_shot_failed = true;
+    std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
+                       std::to_string(h) + ")";
+    if (ok) RLOG("render-probe", "%s", line.c_str());
+    else RERROR("render-probe", "%s", line.c_str());
+    report::note_probe(line);
+}
+
+// The target (the back buffer for null) as a PNG at `path`. False if it couldn't be read or written.
+bool save_png_of(const std::string& path, RenderTexture* rt, int w, int h) {
     std::vector<uint8_t> rgba;
-    if (!read_back(rt, 0, 0, w, h, rgba)) {
-        std::string line = std::string("FAIL render: read back for ") + file;
-        RERROR("render-probe", "%s", line.c_str());
-        report::note_probe(line);
-        return;
-    }
+    if (!read_back(rt, 0, 0, w, h, rgba)) return false;
     // Rows come bottom first; PNG wants top first.
     std::vector<uint8_t> flipped(rgba.size());
     size_t row = size_t(w) * 4;
@@ -84,14 +93,28 @@ void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
     if (!rt) {
         for (size_t i = 3; i < flipped.size(); i += 4) flipped[i] = 255;
     }
-    std::string path = shot_out_dir() + file;
-    bool ok = image::write_png(path, flipped.data(), w, h);
-    if (!ok) g_render_shot_failed = true;
-    std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
-                       std::to_string(h) + ")";
-    if (ok) RLOG("render-probe", "%s", line.c_str());
-    else RERROR("render-probe", "%s", line.c_str());
-    report::note_probe(line);
+    return image::write_png(path, flipped.data(), w, h);
+}
+
+// ScreenCapture.CaptureScreenshot's requests: written after this frame's cameras, as Unity writes them at the end of
+// the frame.
+std::vector<std::string> g_screenshot_requests;
+
+void write_requested_screenshots() {
+    if (g_screenshot_requests.empty()) return;
+    std::vector<std::string> paths;
+    paths.swap(g_screenshot_requests);
+    if (!device()) {
+        RWARN("screenshot", "no GPU device: %zu ScreenCapture.CaptureScreenshot request(s) dropped", paths.size());
+        return;
+    }
+    profile::Excluded tooling;
+    int bw = 0, bh = 0;
+    device()->backbuffer_size(bw, bh);
+    for (const std::string& path : paths) {
+        if (save_png_of(path, nullptr, bw, bh)) RLOG("screenshot", "wrote %s (%dx%d)", path.c_str(), bw, bh);
+        else RWARN("screenshot", "couldn't write %s", path.c_str());
+    }
 }
 
 // RADICAL_RENDER_SHOT=n,m,...: saves the back buffer after the cameras of those frames, as
@@ -2877,6 +2900,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         dev->gpu_frame_end();
     }
     capture_render_shots(cams);
+    write_requested_screenshots();
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
     if (dev) {
         static profile::Counter* const c_present = profile::counter("render: present");
@@ -2906,6 +2930,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
 // --- immediate drawing -----------------------------------------------------------------------
 
 RenderTexture* active_target() { return g_active; }
+
+void request_screenshot(const std::string& path) { g_screenshot_requests.push_back(path); }
 
 void set_active_target(RenderTexture* rt) {
     g_active = rt;

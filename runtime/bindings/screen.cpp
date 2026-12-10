@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "player/screen.h"
+#include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -107,4 +108,14 @@ RADICAL_ICALL("UnityEngine.Display::RelativeMouseAtImpl(System.Int32,System.Int3
 
 RADICAL_ICALL("UnityEngineInternal.DisplayInternal::PrimaryDisplayIndex()", int32_t, display_primary_index, ()) {
     return 0;
+}
+
+// --- ScreenCapture ---------------------------------------------------------------------------------
+
+// The back buffer at the end of the frame as a PNG (a relative path is the working directory's). superSize and the
+// stereo mode are ignored: the shot is the back buffer's own size.
+RADICAL_ICALL("UnityEngine.ScreenCapture::CaptureScreenshot_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,UnityEngine.ScreenCapture/StereoScreenCaptureMode)",
+              void, screen_capture_screenshot, (managed::ManagedSpanWrapper* filename, int32_t /*super_size*/, int32_t /*stereo*/)) {
+    std::string path = managed::to_utf8(filename);
+    if (!path.empty()) render::request_screenshot(path);
 }

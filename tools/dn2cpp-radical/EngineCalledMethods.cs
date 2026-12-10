@@ -39,6 +39,8 @@ internal static class EngineCalledMethods
         // has no intrinsic for, so it can't be compiled; engine init skips it when it has no invoker.)
         "UnityEngine.UnitySynchronizationContext::InitializeSynchronizationContext",
         "UnityEngine.UnitySynchronizationContext::ExecuteTasks",
+        // runtime/scripting/managed.cpp: send_log_callback (Application.logMessageReceived).
+        "UnityEngine.Application::CallLogCallback",
         // runtime/render/ui.cpp: invoke_canvas_static_event.
         "UnityEngine.Canvas::SendPreWillRenderCanvases",
         "UnityEngine.Canvas::SendWillRenderCanvases",
