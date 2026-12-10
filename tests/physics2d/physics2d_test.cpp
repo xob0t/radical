@@ -189,6 +189,16 @@ int main() {
         only9.layer_mask = 1 << 9;
         hits = raycast({0, 0}, {1, 0}, 100, only9);
         expect(hits.size() == 1 && hits[0].collider == sc, "layer mask keeps layer 9 only");
+        // A layer change shows in the next query, before any step (queries filter fixtures by a copy of the layer).
+        wall->layer = 9;
+        bump_layer_generation();
+        expect(raycast({0, 0}, {1, 0}, 100, only9).size() == 2, "the wall moved to layer 9");
+        std::vector<Collider2D*> on9;
+        overlap_shape(1, {5, 0}, {0.5f, 0.5f}, 0, 0, only9, on9);
+        expect(on9.size() == 1 && on9[0] == wc, "overlap sees the wall on layer 9");
+        wall->layer = 8;
+        bump_layer_generation();
+        expect(raycast({0, 0}, {1, 0}, 100, only9).size() == 1, "and back on layer 8");
         expect(raycast({0, 0}, {-1, 0}, 100, all).empty(), "ray the other way misses");
         expect(raycast({0, 0}, {1, 0}, 1, all).empty(), "short ray misses");
         expect(raycast({0, 10}, {1, 0}, 100, all).empty(), "ray above misses");

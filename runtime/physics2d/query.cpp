@@ -129,6 +129,15 @@ b2AABB point_box(b2Vec2 p) {
 
 bool fixture_test_point(b2Fixture* f, b2Vec2 p) { return f->TestPoint(p); }
 
+// What the filter can say from the fixture alone (sensor, layer), before its collider is read: a query's candidates are
+// every fixture whose fattened box is in the way, often arena-wide triggers on other layers, and on the Vita reading
+// each one's collider and GameObject costs more than the rest of the test. filter_collider still decides the rest.
+bool fixture_may_pass(const b2Fixture* fx, const ContactFilter& f) {
+    if (!f.use_triggers && fx->IsSensor()) return false;
+    if (f.use_layer_mask && !((uint32_t(f.layer_mask) >> detail::fixture_layer(fx)) & 1u)) return false;
+    return true;
+}
+
 // Whether two boxes overlap, `slop` apart counting: b2TestOverlap counts shapes closer than 10 epsilon as overlapping.
 bool boxes_touch(const b2AABB& a, const b2AABB& b) {
     constexpr float slop = 10.0f * b2_epsilon;
@@ -186,6 +195,7 @@ void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t
             b2AABB swept;
             swept.Combine(a0, a1);
             query_aabb(swept, [&](b2Fixture* fx) {
+                if (!fixture_may_pass(fx, f)) return;
                 Collider2D* c = collider_of(fx);
                 if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
                 for (int32 ct = 0; ct < fx->GetShape()->GetChildCount(); ct++) {
@@ -280,6 +290,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
     const b2Vec2 p1 = to_b2(origin);
     if (settings().queries_start_in_colliders) {
         query_aabb(point_box(p1), [&](b2Fixture* fx) {
+            if (!fixture_may_pass(fx, f)) return;
             Collider2D* c = collider_of(fx);
             if (!c || !filter_collider(c, f) || !fixture_test_point(fx, p1)) return;
             Hit h;
@@ -317,8 +328,30 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
     cb.mark = mark;
     cb.out = &out;
     // A start-in hit (fraction 0) already beats every ray hit but an equal one.
-    const b2Vec2 p2 = p1 + dist * d;
-    detail::world()->RayCast(&cb, p1, p2);
+    // b2World::RayCast's walk, with the fixture test after fixture_may_pass instead of before (a rejected fixture's
+    // ReportFixture would return -1: the ray goes on unclipped either way).
+    struct Walk {
+        const b2BroadPhase* bp;
+        const ContactFilter* f;
+        Cb* cb;
+        float RayCastCallback(const b2RayCastInput& input, int32 proxy_id) {
+            const auto* proxy = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id));
+            b2Fixture* fx = proxy->fixture;
+            if (!fixture_may_pass(fx, *f)) return input.maxFraction;
+            b2RayCastOutput o;
+            if (!fx->RayCast(&o, input, proxy->childIndex)) return input.maxFraction;
+            const b2Vec2 point = (1.0f - o.fraction) * input.p1 + o.fraction * input.p2;
+            return cb->ReportFixture(fx, point, o.normal, o.fraction);
+        }
+    } walk;
+    walk.bp = &detail::world()->GetContactManager().m_broadPhase;
+    walk.f = &f;
+    walk.cb = &cb;
+    b2RayCastInput input;
+    input.maxFraction = 1.0f;
+    input.p1 = p1;
+    input.p2 = p1 + dist * d;
+    walk.bp->RayCast(&walk, input);
 }
 
 bool ray_args(Vector2 origin, Vector2 dir, b2Vec2& d) {
@@ -431,6 +464,7 @@ std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, i
     std::vector<Hit> out;
     const uint32_t mark = next_mark();
     query_aabb(box, [&](b2Fixture* fx) {
+        if (!((uint32_t(layer_mask) >> detail::fixture_layer(fx)) & 1u)) return;
         Collider2D* c = collider_of(fx);
         if (!c || !detail::in_world(c) || !((uint32_t(layer_mask) >> (detail::layer_of(c) & 31)) & 1u)) return;
         // Where the ray crosses the collider's plane (its Transform's z).
@@ -462,6 +496,7 @@ void overlap_point(Vector2 p, const ContactFilter& f, std::vector<Collider2D*>& 
     if (!detail::world()) return;
     const uint32_t mark = next_mark();
     query_aabb(point_box(to_b2(p)), [&](b2Fixture* fx) {
+        if (!fixture_may_pass(fx, f)) return;
         Collider2D* c = collider_of(fx);
         if (!c || c->query_mark == mark || !filter_collider(c, f) || !fx->TestPoint(to_b2(p))) return;
         add_once(out, mark, c);
@@ -490,6 +525,7 @@ void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int caps
             b2AABB box;
             s->ComputeAABB(&box, xf, cs);
             query_aabb(box, [&](b2Fixture* fx) {
+                if (!fixture_may_pass(fx, f)) return;
                 Collider2D* c = collider_of(fx);
                 if (!c || c->query_mark == mark || !filter_collider(c, f) || !overlaps(s, cs, box, xf, fx)) return;
                 add_once(out, mark, c);
@@ -516,11 +552,12 @@ void overlap_collider(const Collider2D* self, const ContactFilter& f, std::vecto
         for (int32 cs = 0; cs < mine->GetShape()->GetChildCount(); cs++) {
             const b2AABB& box = mine->GetAABB(cs);
             query_aabb(box, [&](b2Fixture* fx) {
-                Collider2D* c = collider_of(fx);
                 // Unity leaves out the colliders on the caller's own Rigidbody2D (they never contact each other);
-                // a collider without one has a static body of its own, shared with nothing.
-                if (!c || c == self || c->host == self->host || c->query_mark == mark || !filter_collider(c, f) ||
-                    !overlaps(mine->GetShape(), cs, box, xf, fx))
+                // a collider without one has a static body of its own, shared with nothing. (A collider's fixtures
+                // are on its host body, so the fixture's body tells it.)
+                if (fx->GetBody() == mine->GetBody() || !fixture_may_pass(fx, f)) return;
+                Collider2D* c = collider_of(fx);
+                if (!c || c->query_mark == mark || !filter_collider(c, f) || !overlaps(mine->GetShape(), cs, box, xf, fx))
                     return;
                 add_once(out, mark, c);
             });
