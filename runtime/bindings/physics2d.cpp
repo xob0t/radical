@@ -1823,3 +1823,111 @@ MATERIAL_PROP(int32_t, "UnityEngine.PhysicsMaterialCombine2D", bounceCombine, bo
 #undef MATERIAL_PROP
 
 }  // namespace radical
+
+namespace radical {
+
+// --- Joint2D, AnchoredJoint2D, SpringJoint2D --------------------------------------------------------------------------
+// physics2d::Joint2D; a change remakes the Box2D joint at the next sync.
+
+namespace {
+using namespace physics2d;
+using JointT = physics2d::Joint2D;
+JointT* joint(intptr_t p) { return object_cast<JointT>(p); }
+}  // namespace
+
+#define JOINT_PROP(cls, type, cstype, name, member)                                                                  \
+    RADICAL_ICALL("UnityEngine." #cls "::get_" #name "_Injected(System.IntPtr)", type, cls##_get_##name,            \
+                  (intptr_t self)) {                                                                                 \
+        JointT* j = joint(self);                                                                                    \
+        return j ? type(j->member) : type{};                                                                         \
+    }                                                                                                                \
+    RADICAL_ICALL("UnityEngine." #cls "::set_" #name "_Injected(System.IntPtr," cstype ")", void, cls##_set_##name, \
+                  (intptr_t self, type v)) {                                                                         \
+        if (JointT* j = joint(self)) {                                                                              \
+            j->member = decltype(j->member)(v);                                                                      \
+            j->changed();                                                                                            \
+        }                                                                                                            \
+    }
+JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision)
+JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force)
+JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque)
+JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action)
+JOINT_PROP(AnchoredJoint2D, bool, "System.Boolean", autoConfigureConnectedAnchor, auto_configure_connected_anchor)
+JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance)
+JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance)
+JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio)
+JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency)
+#undef JOINT_PROP
+
+RADICAL_ICALL("UnityEngine.Joint2D::get_attachedRigidbody_Injected(System.IntPtr)", intptr_t, joint2d_attached_body,
+              (intptr_t self)) {
+    JointT* j = joint(self);
+    if (!j || !j->game_object) return 0;
+    for (Component* c : j->game_object->components)
+        if (c && c->class_id == ClassID::Rigidbody2D && !c->destroyed && !c->destroying) return managed::return_object(c);
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.Joint2D::get_connectedBody_Injected(System.IntPtr)", intptr_t, joint2d_get_connected_body,
+              (intptr_t self)) {
+    JointT* j = joint(self);
+    Object* o = j && j->connected_body_id ? find_object(j->connected_body_id) : nullptr;
+    return o && o->class_id == ClassID::Rigidbody2D && !o->destroyed ? managed::return_object(o) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Joint2D::set_connectedBody_Injected(System.IntPtr,System.IntPtr)", void,
+              joint2d_set_connected_body, (intptr_t self, intptr_t value)) {
+    if (JointT* j = joint(self)) {
+        radical::physics2d::Rigidbody2D* rb = body(value);
+        j->connected_body_id = rb ? rb->instance_id : 0;
+        j->changed();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              anchored_joint2d_get_anchor, (intptr_t self, Vector2* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? j->anchor : Vector2{0, 0};
+}
+RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              anchored_joint2d_set_anchor, (intptr_t self, const Vector2* v)) {
+    if (JointT* j = joint(self); j && v) {
+        j->anchor = *v;
+        j->changed();
+    }
+}
+RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              anchored_joint2d_get_connected_anchor, (intptr_t self, Vector2* ret)) {
+    JointT* j = joint(self);
+    if (ret) *ret = j ? j->connected_anchor : Vector2{0, 0};
+}
+RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              anchored_joint2d_set_connected_anchor, (intptr_t self, const Vector2* v)) {
+    if (JointT* j = joint(self); j && v) {
+        j->connected_anchor = *v;
+        j->changed();
+    }
+}
+
+// The force and torque the joint applied in the last step, per second of it (Box2D's, at the step's inverse dt).
+RADICAL_ICALL("UnityEngine.Joint2D::GetReactionForce_Injected(System.IntPtr,System.Single,UnityEngine.Vector2&)", void,
+              joint2d_get_reaction_force_dt, (intptr_t self, float time_step, Vector2* ret)) {
+    JointT* j = joint(self);
+    b2Vec2 f = j && j->joint && time_step > 0 ? j->joint->GetReactionForce(1.0f / time_step) : b2Vec2{0, 0};
+    if (ret) *ret = {f.x, f.y};
+}
+RADICAL_ICALL("UnityEngine.Joint2D::GetReactionTorque_Injected(System.IntPtr,System.Single)", float,
+              joint2d_get_reaction_torque_dt, (intptr_t self, float time_step)) {
+    JointT* j = joint(self);
+    return j && j->joint && time_step > 0 ? j->joint->GetReactionTorque(1.0f / time_step) : 0.0f;
+}
+RADICAL_ICALL("UnityEngine.Joint2D::get_reactionForce_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              joint2d_get_reaction_force, (intptr_t self, Vector2* ret)) {
+    joint2d_get_reaction_force_dt(self, player::state.fixed_delta_time, ret);
+}
+RADICAL_ICALL("UnityEngine.Joint2D::get_reactionTorque_Injected(System.IntPtr)", float, joint2d_get_reaction_torque,
+              (intptr_t self)) {
+    return joint2d_get_reaction_torque_dt(self, player::state.fixed_delta_time);
+}
+
+}  // namespace radical

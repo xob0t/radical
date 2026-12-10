@@ -36,7 +36,7 @@ ENGINE_CLASSES = {
     210: "UnityEngine.Rendering.SortingGroup", 212: "UnityEngine.SpriteRenderer", 213: "UnityEngine.Sprite",
     221: "UnityEngine.AnimatorOverrideController", 222: "UnityEngine.CanvasRenderer", 223: "UnityEngine.Canvas",
     224: "UnityEngine.RectTransform", 225: "UnityEngine.CanvasGroup", 241: "UnityEngine.Audio.AudioMixer",
-    243: "UnityEngine.Audio.AudioMixerGroup", 251: "UnityEngine.PlatformEffector2D",
+    231: "UnityEngine.SpringJoint2D", 243: "UnityEngine.Audio.AudioMixerGroup", 251: "UnityEngine.PlatformEffector2D",
     320: "UnityEngine.Playables.PlayableDirector", 328: "UnityEngine.Video.VideoPlayer",
     329: "UnityEngine.Video.VideoClip", 331: "UnityEngine.SpriteMask", 156049354: "UnityEngine.Grid",
     483693784: "UnityEngine.Tilemaps.TilemapRenderer", 1839735485: "UnityEngine.Tilemaps.Tilemap",

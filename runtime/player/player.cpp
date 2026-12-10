@@ -3685,6 +3685,12 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 particles::remap_references(static_cast<particles::ParticleSystem*>(c), remap_instance_id, &clone_map);
                 continue;
             }
+            if (c->class_id == ClassID::SpringJoint2D) {
+                auto* j = static_cast<physics2d::Joint2D*>(c);
+                j->connected_body_id = remap_instance_id(j->connected_body_id, &clone_map);
+                j->changed();
+                continue;
+            }
             if (c->class_id != ClassID::PlayableDirector) continue;
             auto* dpd = static_cast<PlayableDirector*>(c);
             for (auto& b : dpd->scene_bindings) {

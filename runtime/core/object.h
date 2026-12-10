@@ -81,6 +81,7 @@ enum class ClassID : int32_t {
     EdgeCollider2D = 68,
     CapsuleCollider2D = 70,
     PlatformEffector2D = 251,
+    SpringJoint2D = 231,
     // 3D colliders as data (bindings/box_collider.cpp).
     BoxCollider = 65,
     // ParticleSystem (runtime/particles).
@@ -1068,6 +1069,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
         case ClassID::PlatformEffector2D:
+        case ClassID::SpringJoint2D:
         case ClassID::BoxCollider:
             return true;
         default:

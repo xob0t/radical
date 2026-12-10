@@ -39,6 +39,7 @@
 
 class b2Body;
 class b2Fixture;
+class b2Joint;
 
 namespace radical::physics2d {
 
@@ -210,6 +211,40 @@ public:
     bool use_side_friction = false;
     bool use_side_bounce = false;
     float side_arc = 1;  // degrees
+};
+
+// SpringJoint2D: a Box2D distance joint between its GameObject's Rigidbody2D and the connected one (or a point of the
+// world), soft at `frequency` (Hz) and `damping_ratio`, rigid at frequency 0. It joins the world when it is enabled,
+// active and both bodies are in it, and leaves before either body does; a change to it remakes it at the next sync.
+// Not modelled: break force and torque (a joint never breaks), auto-configured anchors and distance (taken as
+// serialized).
+class Joint2D final : public Behaviour {
+public:
+    explicit Joint2D(ClassID kind);
+    ~Joint2D() override;
+    void on_retire() override;
+    void changed() { config_version++; }
+
+    // Joint2D, AnchoredJoint2D and SpringJoint2D's serialized fields, Unity's defaults.
+    bool enable_collision = false;
+    int32_t connected_body_id = 0;  // Rigidbody2D by instance id; 0: the joint holds to a point of the world
+    float break_force = std::numeric_limits<float>::infinity();
+    float break_torque = std::numeric_limits<float>::infinity();
+    int32_t break_action = 3;
+    bool auto_configure_connected_anchor = true;
+    Vector2 anchor{0, 0};            // in the joint's body's space
+    Vector2 connected_anchor{0, 0};  // in the connected body's space, or the world's
+    bool auto_configure_distance = true;
+    float distance = 1;
+    float damping_ratio = 0;
+    float frequency = 1;
+
+    // Run time.
+    b2Joint* joint = nullptr;
+    b2Body* joint_a = nullptr;
+    b2Body* joint_b = nullptr;
+    uint32_t config_version = 1, built_version = 0;
+    size_t registry_index = SIZE_MAX;
 };
 
 bool is_collider(ClassID id);
@@ -414,4 +449,5 @@ inline bool class_is_collider2d_base(ClassID id) {
 }
 RADICAL_OBJECT_CAST_PRED(physics2d::Collider2D, class_is_collider2d_base);
 RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PlatformEffector2D, ClassID::PlatformEffector2D);
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::Joint2D, ClassID::SpringJoint2D);
 }  // namespace radical
