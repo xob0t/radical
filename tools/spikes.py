@@ -15,7 +15,9 @@ frames before (the display queue holds two). Each spike's time over the window's
   gc            the collector: the world stopped (gc_pause_ms, the Vita) or its time (gc_ms)
   instantiate   Object.Instantiate (player: Instantiate, its total: the clones' Awake and OnEnable), scene activation
                 (player: Awake and OnEnable, player: Start, player: async scene ops, scene: ...)
-  catch-up      FixedUpdate steps past the first in the frame (fixed_steps > 1): the share of player: FixedUpdate
+  catch-up      FixedUpdate steps past the first in the frame (fixed_steps > 1; in a record from before that column, the
+                profile's player: coroutines FixedUpdate calls): that share of everything the steps ran
+  physics       Physics2D outside a catch-up (physics2d: ...)
   ui            canvas rebuilds (render: prepare_canvases, render: overlay_canvases)
   gpu-memory    device memory: GXM blocks made and buffers cleared (gxm_block_ms, gxm_clear_ms), texture prewarm
   audio         the main thread's audio calls and the frame's mix (au_main_ms less its reads, player: audio frame end)
@@ -42,8 +44,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import frames as frames_tsv  # noqa: E402
 
-CLASSES = ('gpu-wait', 'io', 'gc', 'instantiate', 'catch-up', 'ui', 'gpu-memory', 'audio', 'script', 'render', 'destroy',
-           'other', 'unexplained')
+CLASSES = ('gpu-wait', 'io', 'gc', 'instantiate', 'catch-up', 'physics', 'ui', 'gpu-memory', 'audio', 'script', 'render',
+           'destroy', 'other', 'unexplained')
 
 PROFILE_HEAD = re.compile(r'profile\s+frame (\d+): ([0-9.]+) ms of work;')
 PROFILE_LINE = re.compile(r'profile\s+([0-9.]+) ms self\s+([0-9.]+) ms total\s+(\d+) calls\s+(.+?)\s*$')
@@ -93,6 +95,8 @@ def counter_class(name):
         return 'ui'
     if name.startswith('render: scene_texture_prewarm'):
         return 'gpu-memory'
+    if name.startswith('physics2d:'):
+        return 'physics'
     if name.startswith('player: audio frame end'):
         return 'audio'
     if name.startswith('script:'):
@@ -117,14 +121,10 @@ def classify(row, prof, median):
     top_script = None
     if prof and prof['counters']:
         counters = prof['counters']
-        fixed_steps = int(row.get('fixed_steps', 1) or 1)
+        steps = int(row['fixed_steps']) if 'fixed_steps' in row else int(
+            counters.get('player: coroutines FixedUpdate', (0, 0, 1))[2])
         for name, (self_ms, total_ms, _calls) in counters.items():
             cls = counter_class(name)
-            if name == 'player: FixedUpdate' and fixed_steps > 1:
-                # The steps past the first are the catch-up: their share of everything FixedUpdate ran.
-                shares['catch-up'] += total_ms * (fixed_steps - 1) / fixed_steps
-                shares['other'] += self_ms * 1 / fixed_steps
-                continue
             if name == 'render: present' and row.get('gpu_wait_ms', 0):
                 continue  # its waits are gpu_wait_ms
             if cls == 'io' and (row.get('tp_main_load_ms', 0) or row.get('au_read_ms', 0)) and name.startswith(
@@ -134,17 +134,24 @@ def classify(row, prof, median):
             if cls == 'script' and (top_script is None or self_ms > top_script[1]):
                 top_script = (name[len('script: '):], self_ms)
         shares['other'] += prof.get('rest_ms', 0.0)
-        if fixed_steps > 1 and 'player: FixedUpdate' in counters:
-            # What the catch-up's steps ran is in their scripts' and physics' counters too: take it back from them,
-            # in proportion, so it counts once (as catch-up).
-            fu_total = counters['player: FixedUpdate'][1]
-            inner = fu_total - counters['player: FixedUpdate'][0]
-            inner_classes = ('script', 'other', 'render', 'io')
-            pool = sum(shares[c] for c in inner_classes)
-            if inner > 0 and pool > 0:
-                catch = min(pool, inner * (fixed_steps - 1) / fixed_steps)
-                for cls in inner_classes:
+        if steps > 1:
+            # Everything the steps ran (scripts' FixedUpdate, physics, fixed coroutines): the steps past the first are
+            # the catch-up. FixedUpdate's work is the FixedUpdate counter's total when it was timed, else the fixed
+            # step's own counters' (physics2d: fixed_update, the fixed coroutines, FixedUpdate dispatch).
+            fu = counters.get('player: FixedUpdate')
+            if fu:
+                step_work = fu[1]
+            else:
+                step_work = sum(counters.get(n, (0, 0, 0))[1] for n in (
+                    'physics2d: fixed_update', 'player: coroutines FixedUpdate', 'player: FixedUpdate dispatch'))
+            catch = step_work * (steps - 1) / steps
+            pool_classes = ('script', 'physics', 'other', 'render', 'io', 'instantiate')
+            pool = sum(shares[c] for c in pool_classes)
+            if catch > 0 and pool > 0:
+                catch = min(pool, catch)
+                for cls in pool_classes:
                     shares[cls] -= catch * shares[cls] / pool
+                shares['catch-up'] += catch
     known = sum(v for k, v in shares.items() if k != 'unexplained')
     total = max(excess, 0.0)
     if known > total and known > 0:
@@ -244,7 +251,7 @@ def main(argv=None):
                 parts = ', '.join(f'{k} {v:.1f}' for k, v in sorted(shares.items(), key=lambda kv: -kv[1]) if v >= 0.5)
                 extra = f' (script {top_script[0]} {top_script[1]:.1f} ms)' if top_script else ''
                 prof = '' if f in profiles and profiles[f]['counters'] else ' [no profile]'
-                print(f'  f{f}: work {r["work_ms"]:.1f} ms (+{excess:.1f}), fixed steps {int(r.get("fixed_steps", 0))}, '
+                print(f'  f{f}: work {r["work_ms"]:.1f} ms (+{excess:.1f}), fixed steps {int(r.get("fixed_steps", -1))}, '
                       f'instantiated {int(r.get("instantiated", 0))}, loaded {int(r.get("objects_loaded", 0))}: '
                       f'{cls}; {parts}{extra}{prof}')
     ranked = sorted((c for c in CLASSES if totals[c]['count']), key=lambda c: -totals[c]['ms'])

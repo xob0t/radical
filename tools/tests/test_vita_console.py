@@ -1848,6 +1848,11 @@ class AbRunner(Quick):
         self.assertAlmostEqual(m["phases"]["lock_wait_s"], 1.2, places=3)
         self.assertAlmostEqual(m["phases"]["deploy_s"], 7.5, places=3)
 
+        # Stutter (tools/frames.py): no frame_ms column, so the work time stands in; 60 ms is four vblanks.
+        self.assertEqual(m["stutter"]["interval_col"], "work_ms")
+        self.assertEqual(m["stutter"]["dropped"], 3 * 3 + 17 * 1)  # 40 ms rounds to two vblanks: one dropped
+        self.assertAlmostEqual(m["stutter"]["frame_max"], 60.0)
+
         # Explicit --window overrides log marker
         m2 = run.parse_run_metrics(d, window="20-36", stall_ms=50.0)
         self.assertEqual(m2["frames_range"], "20-36")
@@ -1894,6 +1899,19 @@ class AbRunner(Quick):
         self.assertIn("Within-device delta (on - off on 192.0.2.11)", text)
         self.assertIn("Combined within-device delta (on - off, 2 consoles, 2 balanced pairs)", text)
         self.assertIn("phases: lock=", text)
+        self.assertNotIn("dropped=", text)  # runs without stutter figures (records from before them) show none
+
+        # With stutter figures: each state's dropped frames a minute and 1% low, and their delta.
+        def st(dropped, low):
+            return {"interval_col": "frame_ms", "frame_p50": 16.7, "frame_p99": 30.0, "frame_max": 50.0,
+                    "low1_fps": low, "over_33": 1, "over_50": 0, "dropped_source": "display", "dropped": dropped,
+                    "dropped_per_min": dropped, "shown_max_ms": 50.0, "seconds": 60.0}
+        for dev, vals in ((dev1, ((10, 30.0), (4, 40.0))), (dev2, ((2, 45.0), (8, 35.0)))):
+            for r, (dropped, low) in zip(dev["runs"], vals):
+                r["metrics"]["stutter"] = st(dropped, low)
+        text = run.format_ab_summary(run.summarize_ab([dev1, dev2], label_a="off", label_b="on"))
+        self.assertIn("dropped=10.0/min (display) 1%low=30.0fps", text)
+        self.assertIn("dropped -6.0/min, 1% low +10.0 fps", text)
 
     def test_single_console_ab_deploys_once_and_switches_env_only(self):
         c = SizedFakeConsole()
