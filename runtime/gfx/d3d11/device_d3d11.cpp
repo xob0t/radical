@@ -2,7 +2,8 @@
 //
 // On Windows: one window, one flip-model swap chain (R8G8B8A8_UNORM, stretched into the client area when
 // the window is resized), immediate context only. On Linux (DXVK-native): headless offscreen color + depth
-// textures with no window or swapchain, backed by Vulkan (hardware or Mesa lavapipe). State objects, input
+// textures, backed by Vulkan (hardware or Mesa lavapipe); the only swap chain is a tiny hidden one presented once a
+// frame so DXVK sees frame boundaries (create_frame_swap_chain), nothing is drawn into it. State objects, input
 // layouts, samplers and constant buffers are cached by value; resources are plain D3D11 objects behind the gfx types.
 #ifdef _WIN32
 #include <windows.h>
@@ -45,6 +46,86 @@ inline void sleep_ms(unsigned ms) {
 #include "gfx/device.h"
 
 namespace radical::gfx {
+
+#ifndef _WIN32
+// DXVK's own presenter interfaces (dxvk src/dxgi/dxgi_interfaces.h; same IIDs and the same methods in the same
+// order from v2.0 to master), which DXVK-native does not install. The D3D11 device makes a presenter from a surface
+// factory without going through DXGI's swap chain: DXGI's Present reads the monitor's refresh rate, and on a display
+// without one (Xvfb reports 0 Hz) it divides by zero (DxgiOutput::CacheMonitorData). Vulkan handles are pointers on
+// 64-bit, so they are void* here. Declared outside the anonymous namespace: with internal linkage and no
+// implementation in this file, GCC proves the only overrider of the interfaces DXVK implements is the pure
+// virtual and turns the calls into __cxa_pure_virtual.
+namespace dxvk_interop {
+
+const GUID kIidDxvkSurfaceFactory = {0x1e7895a1, 0x1bc3, 0x4f9c, {0xa6, 0x70, 0x29, 0x0a, 0x4b, 0xc9, 0x58, 0x1a}};
+const GUID kIidDxvkSwapChainFactory = {0xe7d6c3ca, 0x23a0, 0x4e08, {0x9f, 0x2f, 0xea, 0x52, 0x31, 0xdf, 0x66, 0x33}};
+const GUID kIidUnknown = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+inline bool same_iid(REFIID a, const GUID& b) { return std::memcmp(&a, &b, sizeof b) == 0; }
+
+struct IDxvkSurfaceFactory : public IUnknown {
+    virtual int32_t STDMETHODCALLTYPE CreateSurface(void* instance, void* adapter, void** surface) = 0;
+};
+
+struct IDxvkSwapChain : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC1* desc) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAdapter(REFIID riid, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetImage(UINT buffer, REFIID riid, void** out) = 0;
+    virtual UINT STDMETHODCALLTYPE GetImageIndex() = 0;
+    virtual UINT STDMETHODCALLTYPE GetFrameLatency() = 0;
+    virtual HANDLE STDMETHODCALLTYPE GetFrameLatencyEvent() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ChangeProperties(const DXGI_SWAP_CHAIN_DESC1* desc, const UINT* node_masks,
+                                                       IUnknown* const* present_queues) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPresentRegion(const RECT* region) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetGammaControl(UINT count, const void* points) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetFrameLatency(UINT max_latency) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags,
+                                              const DXGI_PRESENT_PARAMETERS* params) = 0;
+    virtual UINT STDMETHODCALLTYPE CheckColorSpaceSupport(UINT space) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetColorSpace(UINT space) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetHDRMetaData(const void* metadata) = 0;
+};
+
+struct IDxvkSwapChainFactory : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateSwapChain(IDxvkSurfaceFactory* surfaces, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                      IDxvkSwapChain** out) = 0;
+};
+
+// Makes the presenter's Vulkan surface on an SDL2 window (SDL_Vulkan_CreateSurface). DXVK holds a reference and
+// asks again whenever it recreates the surface.
+class SdlSurfaceFactory final : public IDxvkSurfaceFactory {
+public:
+    // SDL_Vulkan_CreateSurface: SDL_bool (SDL_Window*, VkInstance, VkSurfaceKHR*)
+    using CreateSurfaceFn = int (*)(void* window, void* instance, void** surface);
+    SdlSurfaceFactory(void* window, CreateSurfaceFn create) : window_(window), create_(create) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!same_iid(riid, kIidUnknown) && !same_iid(riid, kIidDxvkSurfaceFactory)) return E_NOINTERFACE;
+        AddRef();
+        *out = this;
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+    int32_t STDMETHODCALLTYPE CreateSurface(void* instance, void* /*adapter*/, void** surface) override {
+        constexpr int32_t kVkErrorInitializationFailed = -3;
+        return create_(window_, instance, surface) ? 0 : kVkErrorInitializationFailed;
+    }
+
+private:
+    void* window_;
+    CreateSurfaceFn create_;
+    std::atomic<ULONG> refs_{1};
+};
+}  // namespace dxvk_interop
+#endif
 
 namespace {
 
@@ -380,6 +461,21 @@ private:
     ID3D11DeviceContext1* ctx1_ = nullptr;
 #ifdef _WIN32
     IDXGISwapChain1* swap_ = nullptr;
+#else
+    // DXVK ends a frame only in a swap chain's Present (D3D11ImmediateContext::EndFrame). Until then a context keeps
+    // every descriptor set it allocated and recycles none of them, so a run that only flushes grows its sets for
+    // tens of thousands of draws (to about 2 x 49152 before DXVK submits the pool by size), and nothing keeps the CPU
+    // from running any number of frames ahead of the GPU. On Mesa lavapipe each set is its own 4 KiB memfd mapping,
+    // so a long run reached vm.max_map_count (65530), lavapipe's mmap failed and vkAllocateDescriptorSets wrote to
+    // MAP_FAILED. A tiny hidden window's swap chain, presented once a frame, gives DXVK the frame boundary a game has:
+    // sets are recycled each frame and the CPU stays within DXVK's frame latency of the GPU, as with a window on
+    // Windows. Nothing is drawn into it. Null when SDL2 or the swap chain is unavailable: present() then only
+    // flushes, as before.
+    void create_frame_swap_chain();
+    dxvk_interop::IDxvkSwapChain* frame_swap_ = nullptr;
+    void* frame_window_ = nullptr;
+    void (*sdl_destroy_window_)(void*) = nullptr;
+    bool frame_swap_failed_ = false;
 #endif
     ID3D11RenderTargetView* bb_rtv_ = nullptr;
     ID3D11Texture2D* bb_tex_ = nullptr;
@@ -661,6 +757,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
     }
     release(adapter);
     release(dxgi_dev);
+    create_frame_swap_chain();
 #endif
     if (!create_backbuffer_views(width, height)) return false;
 
@@ -699,6 +796,64 @@ bool D3D11Device::init(int width, int height, const char* title) {
     return true;
 }
 
+#ifndef _WIN32
+void D3D11Device::create_frame_swap_chain() {
+    // DXVK-native's SDL2 WSI is the default; with another WSI driver present() keeps flushing only.
+    const char* wsi = std::getenv("DXVK_WSI_DRIVER");
+    if (!wsi || std::strcmp(wsi, "SDL2") != 0) {
+        RWARN("d3d11", "DXVK_WSI_DRIVER=%s: no frame swap chain, so DXVK never ends a frame (descriptor sets grow)",
+              wsi ? wsi : "");
+        return;
+    }
+    void* sdl = ::dlopen("libSDL2-2.0.so.0", RTLD_LAZY | RTLD_GLOBAL | RTLD_NOLOAD);
+    if (!sdl) return;
+    using CreateWindowFn = void* (*)(const char*, int, int, int, int, uint32_t);
+    using GetErrorFn = const char* (*)();
+    auto create_window = reinterpret_cast<CreateWindowFn>(::dlsym(sdl, "SDL_CreateWindow"));
+    auto create_surface = reinterpret_cast<dxvk_interop::SdlSurfaceFactory::CreateSurfaceFn>(
+        ::dlsym(sdl, "SDL_Vulkan_CreateSurface"));
+    auto get_err = reinterpret_cast<GetErrorFn>(::dlsym(sdl, "SDL_GetError"));
+    sdl_destroy_window_ = reinterpret_cast<void (*)(void*)>(::dlsym(sdl, "SDL_DestroyWindow"));
+    if (!create_window || !create_surface || !sdl_destroy_window_) return;
+    constexpr uint32_t kSdlWindowHidden = 0x00000008u, kSdlWindowVulkan = 0x10000000u;
+    constexpr int kSdlPosUndefined = 0x1FFF0000;
+    constexpr int kSize = 16;
+    frame_window_ = create_window("Radical", kSdlPosUndefined, kSdlPosUndefined, kSize, kSize,
+                                  kSdlWindowHidden | kSdlWindowVulkan);
+    if (!frame_window_) {
+        RWARN("d3d11", "SDL_CreateWindow for the frame swap chain failed: %s; DXVK never ends a frame",
+              get_err ? get_err() : "unknown error");
+        return;
+    }
+    dxvk_interop::IDxvkSwapChainFactory* factory = nullptr;
+    HRESULT hr = dev_->QueryInterface(dxvk_interop::kIidDxvkSwapChainFactory, reinterpret_cast<void**>(&factory));
+    if (SUCCEEDED(hr) && factory) {
+        DXGI_SWAP_CHAIN_DESC1 sd = {};
+        sd.Width = kSize;
+        sd.Height = kSize;
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2;
+        sd.Scaling = DXGI_SCALING_STRETCH;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        auto* surfaces = new dxvk_interop::SdlSurfaceFactory(frame_window_, create_surface);
+        hr = factory->CreateSwapChain(surfaces, &sd, &frame_swap_);
+        surfaces->Release();  // the swap chain keeps its own reference
+    }
+    release(factory);
+    if (FAILED(hr) || !frame_swap_) {
+        RWARN("d3d11", "frame swap chain failed (0x%08x); DXVK never ends a frame", static_cast<unsigned int>(hr));
+        frame_swap_ = nullptr;
+        sdl_destroy_window_(frame_window_);
+        frame_window_ = nullptr;
+        return;
+    }
+    RLOG("d3d11", "frame swap chain on a hidden %dx%d window (DXVK ends a frame at each present)", kSize, kSize);
+}
+#endif
+
 D3D11Device::~D3D11Device() {
     if (g_device == this) g_device = nullptr;
     for (GpuFrameSlot& slot : gpu_ring_) {
@@ -725,6 +880,10 @@ D3D11Device::~D3D11Device() {
     release(bb_tex_);
 #ifdef _WIN32
     release(swap_);
+#else
+    release(frame_swap_);
+    if (frame_window_ && sdl_destroy_window_) sdl_destroy_window_(frame_window_);
+    frame_window_ = nullptr;
 #endif
     release(ctx1_);
     release(ctx_);
@@ -1431,6 +1590,14 @@ void D3D11Device::present(int vsync) {
     targets_dirty_ = true;
 #else
     (void)vsync;
+    if (frame_swap_ && !frame_swap_failed_) {
+        // Ends DXVK's frame and flushes (D3D11SwapChain::PresentImage), even when the window can't be presented to.
+        HRESULT hr = frame_swap_->Present(0, 0, nullptr);
+        if (SUCCEEDED(hr)) return;
+        RWARN("d3d11", "frame swap chain Present failed (0x%08x); flushing only from now on",
+              static_cast<unsigned int>(hr));
+        frame_swap_failed_ = true;
+    }
     if (ctx_) ctx_->Flush();
 #endif
 }
