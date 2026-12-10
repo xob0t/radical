@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "_doc": "Games tools/gate/gate.py A/Bs an engine change on (docs/gate.md). Paths are relative to the game's port checkout; machine paths and private ports come from the local config's gate section.",
+  "games": {
+    "rubinite": {
+      "port": "rubinite-radical",
+      "game_install": {"pack": "recovered/game-pack.json"},
+      "runtime": {
+        "kind": "dn2cpp",
+        "build": ["{python}", "-I", "recovered/build.py", "--arch", "x64", "--backend", "dn2cpp"],
+        "game_assembly": "work/recovered-build/x64-dn2cpp"
+      },
+      "env": {
+        "RADICAL_FIXED_DT": "50",
+        "RADICAL_SYSTEM_LANGUAGE": "English",
+        "RUBINITE_TRACE_EXACT": "1"
+      },
+      "traces": ["RUB_DET ", "RUB_TRACE "],
+      "death": "RUB_TRACE",
+      "colab": true,
+      "routes": {
+        "beast-1500": {"tier": "fast", "input": "tools/reference-capture/routes/beast-win.txt",
+                       "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 1500, "shots": [1000, 1500]},
+        "eyes-tree-1500": {"tier": "fast", "input": "tools/reference-capture/routes/eyes-tree-win.txt",
+                           "calls": "tools/reference-capture/routes/eyes-tree-win-calls.txt", "frames": 1500, "shots": [1000, 1500]},
+        "beast-win": {"tier": "full", "input": "tools/reference-capture/routes/beast-win.txt",
+                      "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 16025, "death": 2765, "shots": [1500, 2900]},
+        "witch-win": {"tier": "full", "input": "tools/reference-capture/routes/witch-win.txt",
+                      "calls": "tools/reference-capture/routes/witch-win-calls.txt", "frames": 10000, "death": 6248, "shots": [1500, 6400]},
+        "plague-root-win": {"tier": "full", "input": "tools/reference-capture/routes/plague-root-win.txt",
+                            "calls": "tools/reference-capture/routes/plague-root-win-calls.txt", "frames": 8000, "death": 5591, "shots": [1500, 5700]},
+        "queen-win": {"tier": "full", "input": "tools/reference-capture/routes/queen-win.txt",
+                      "calls": "tools/reference-capture/routes/queen-win-calls.txt", "frames": 10200, "death": 6017, "shots": [1500, 6100]},
+        "nestling-win": {"tier": "full", "input": "tools/reference-capture/routes/nestling-win.txt",
+                         "calls": "tools/reference-capture/routes/nestling-win-calls.txt", "frames": 9200, "death": 6539, "shots": [1500, 6600]},
+        "eyes-tree-win": {"tier": "full", "input": "tools/reference-capture/routes/eyes-tree-win.txt",
+                          "calls": "tools/reference-capture/routes/eyes-tree-win-calls.txt", "frames": 5600, "death": 2969, "shots": [1500, 3000]},
+        "master-win": {"tier": "full", "input": "tools/reference-capture/routes/master-win.txt",
+                       "calls": "tools/reference-capture/routes/master-win-calls.txt", "frames": 8600, "death": 6512, "shots": [1500, 6600]},
+        "ghost-win": {"tier": "full", "input": "tools/reference-capture/routes/ghost-win.txt",
+                      "calls": "tools/reference-capture/routes/ghost-win-calls.txt", "frames": 13100, "death": 7520, "shots": [1500, 7600]},
+        "guardian-win": {"tier": "full", "input": "tools/reference-capture/routes/guardian-win.txt",
+                         "calls": "tools/reference-capture/routes/guardian-win-calls.txt", "frames": 13100, "death": 7529, "shots": [1500, 7600]}
+      }
+    },
+    "t2d": {
+      "port": "t2d-radical",
+      "game_install": {"pack": "recovered/game-pack.json"},
+      "runtime": {
+        "kind": "prebuilt",
+        "game_assembly": "work/recovered-build/x64",
+        "il2cpp_data": "work/recovered-build/x64/Data/il2cpp_data"
+      },
+      "env": {"RADICAL_FIXED_DT": "1"},
+      "traces": [],
+      "colab": false,
+      "routes": {
+        "level1": {"tier": "fast full", "input": "scripts/input/t2d-level1-pause.txt", "frames": 3100,
+                   "shots": [300, 950, 1950, 2600, 2880, 3050]}
+      }
+    }
+  }
+}
