@@ -1,0 +1,24 @@
+{
+  "comment": "docs/conformance.md. Each run: a probe (Probes/<probe> in the conformance scene) and its case, at a capture frame rate (Unity's Time.captureFramerate, Radical's RADICAL_FIXED_DT), against a Radical build (default, or mono: --dn2cpp-float-semantics mono). Golden: goldens/<id>.txt, or another run's (golden). ulps: float values may differ by that many units in the last place. xfail: why Radical is known to differ; the run must then differ.",
+  "runs": [
+    {"id": "time-50", "probe": "time", "fps": 50,
+     "xfail": "Unity's first Update has Time.frameCount 1, deltaTime one capture step and two FixedUpdates (at 0 and one step); Radical's has frameCount 0, deltaTime 0 and one. Time.maximumDeltaTime (getter and setter) and Time.inFixedTimeStep have no icalls: they read 0 and false and the setter is ignored (Unity also raises maximumDeltaTime to fixedDeltaTime)"},
+    {"id": "time-relative-30", "probe": "time", "case": "relative", "fps": 30},
+    {"id": "time-relative-50", "probe": "time", "case": "relative", "fps": 50},
+    {"id": "time-relative-60", "probe": "time", "case": "relative", "fps": 60},
+    {"id": "time-relative-144", "probe": "time", "case": "relative", "fps": 144},
+    {"id": "animator-play", "probe": "animator", "case": "play", "fps": 50, "ulps": 4},
+    {"id": "animator-crossfade", "probe": "animator", "case": "crossfade", "fps": 50, "ulps": 4,
+     "xfail": "during a crossfade from a state with an activation (m_IsActive) curve to one without, Unity writes the object's default (active); Radical keeps the source state's value (inactive)"},
+    {"id": "timeline-manual", "probe": "timeline", "case": "manual", "fps": 50, "ulps": 16},
+    {"id": "timeline-chain", "probe": "timeline", "case": "chain", "fps": 50, "ulps": 4,
+     "xfail": "a director with wrap mode None stops (and sends stopped) a frame early: Unity shows its last time on one more frame; and a director played from another's stopped event holds its start time for two frames in Unity, one in Radical"},
+    {"id": "physics2d", "probe": "physics2d", "fps": 50},
+    {"id": "float", "probe": "float", "fps": 50, "build": "mono"},
+    {"id": "float-ieee32", "probe": "float", "fps": 50, "golden": "float",
+     "xfail": "dn2cpp's default float semantics are IEEE float32 (the Vita's); Unity's Mono keeps float32 intermediates in double, which only --dn2cpp-float-semantics mono reproduces (radical#444)"},
+    {"id": "random", "probe": "random", "fps": 50},
+    {"id": "random-shapes", "probe": "random", "case": "shapes", "fps": 50,
+     "xfail": "Random.insideUnitCircle and insideUnitSphere differ from Unity's for the same state (the same number of draws), and Random.rotation sometimes returns the negated quaternion"}
+  ]
+}

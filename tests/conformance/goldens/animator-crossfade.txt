@@ -1,0 +1,38 @@
+BEGIN animator crossfade
+event frame=5 id=1
+frame i=5 x=f:00000000 flag=1 state=Move norm=f:00000000 trans=0
+frame i=6 x=f:3CA3D706 flag=1 state=Move norm=f:3CA3D706 trans=0
+frame i=7 x=f:3D23D706 flag=1 state=Move norm=f:3D23D706 trans=0
+frame i=8 x=f:3D75C289 flag=1 state=Move norm=f:3D75C289 trans=0
+frame i=9 x=f:3DA3D706 flag=1 state=Move norm=f:3DA3D706 trans=0
+frame i=10 x=f:3DCCCCC8 flag=1 state=Move norm=f:3DCCCCC8 trans=0
+frame i=11 x=f:3DF5C28A flag=0 state=Move norm=f:3DF5C28A trans=0
+frame i=12 x=f:3E0F5C26 flag=0 state=Move norm=f:3E0F5C26 trans=0
+frame i=13 x=f:3E23D707 flag=0 state=Move norm=f:3E23D707 trans=0
+frame i=14 x=f:3E3851E8 flag=0 state=Move norm=f:3E3851E8 trans=0
+frame i=15 x=f:3E4CCCC9 flag=0 state=Move norm=f:3E4CCCC9 trans=0
+frame i=16 x=f:3E6147AA flag=0 state=Move norm=f:3E6147AA trans=0
+frame i=17 x=f:3E75C28B flag=0 state=Move norm=f:3E75C28B trans=0
+frame i=18 x=f:3E851EB6 flag=0 state=Move norm=f:3E851EB6 trans=0
+frame i=19 x=f:3E8F5C26 flag=0 state=Move norm=f:3E8F5C26 trans=0
+frame i=20 x=f:400F5C25 flag=1 state=Move norm=f:3E999996 trans=1 next=Other nextNorm=f:00000000
+frame i=21 x=f:408B4391 flag=1 state=Move norm=f:3EA3D706 trans=1 next=Other nextNorm=f:3D23D706
+frame i=22 x=f:40D3B63F flag=1 state=Move norm=f:3EAE1476 trans=1 next=Other nextNorm=f:3DA3D706
+frame i=23 x=f:4110830F flag=1 state=Move norm=f:3EB851E6 trans=1 next=Other nextNorm=f:3DF5C289
+frame i=24 x=f:41399994 flag=1 state=Move norm=f:3EC28F56 trans=1 next=Other nextNorm=f:3E23D706
+frame i=25 x=f:413FFFFF flag=1 state=Other norm=f:3E4CCCC8 trans=0
+frame i=26 x=f:41466666 flag=1 state=Other norm=f:3E75C28A trans=0
+frame i=27 x=f:414CCCCC flag=1 state=Other norm=f:3E8F5C26 trans=0
+frame i=28 x=f:41533332 flag=1 state=Other norm=f:3EA3D707 trans=0
+frame i=29 x=f:41599998 flag=1 state=Other norm=f:3EB851E8 trans=0
+frame i=30 x=f:415FFFFF flag=1 state=Other norm=f:3ECCCCC9 trans=0
+frame i=31 x=f:41666665 flag=1 state=Other norm=f:3EE147AA trans=0
+frame i=32 x=f:416CCCCC flag=1 state=Other norm=f:3EF5C28B trans=0
+frame i=33 x=f:41733332 flag=1 state=Other norm=f:3F051EB6 trans=0
+frame i=34 x=f:41799998 flag=1 state=Other norm=f:3F0F5C26 trans=0
+frame i=35 x=f:417FFFFE flag=1 state=Other norm=f:3F199996 trans=0
+frame i=36 x=f:41833332 flag=1 state=Other norm=f:3F23D706 trans=0
+frame i=37 x=f:41866665 flag=1 state=Other norm=f:3F2E1476 trans=0
+frame i=38 x=f:41899998 flag=1 state=Other norm=f:3F3851E6 trans=0
+frame i=39 x=f:418CCCCB flag=1 state=Other norm=f:3F428F56 trans=0
+END

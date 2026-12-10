@@ -1,0 +1,45 @@
+BEGIN animator play
+event frame=0 id=1
+frame i=0 x=f:00000000 flag=1 state=Move norm=f:00000000 trans=0
+frame i=1 x=f:3CA3D706 flag=1 state=Move norm=f:3CA3D706 trans=0
+frame i=2 x=f:3D23D706 flag=1 state=Move norm=f:3D23D706 trans=0
+frame i=3 x=f:3D75C289 flag=1 state=Move norm=f:3D75C289 trans=0
+frame i=4 x=f:3DA3D706 flag=1 state=Move norm=f:3DA3D706 trans=0
+frame i=5 x=f:3DCCCCC8 flag=1 state=Move norm=f:3DCCCCC8 trans=0
+frame i=6 x=f:3DF5C28A flag=0 state=Move norm=f:3DF5C28A trans=0
+frame i=7 x=f:3E0F5C26 flag=0 state=Move norm=f:3E0F5C26 trans=0
+frame i=8 x=f:3E23D707 flag=0 state=Move norm=f:3E23D707 trans=0
+frame i=9 x=f:3E3851E8 flag=0 state=Move norm=f:3E3851E8 trans=0
+frame i=10 x=f:3E4CCCC9 flag=0 state=Move norm=f:3E4CCCC9 trans=0
+frame i=11 x=f:3E6147AA flag=0 state=Move norm=f:3E6147AA trans=0
+frame i=12 x=f:3E75C28B flag=0 state=Move norm=f:3E75C28B trans=0
+frame i=13 x=f:3E851EB6 flag=0 state=Move norm=f:3E851EB6 trans=0
+frame i=14 x=f:3E8F5C26 flag=0 state=Move norm=f:3E8F5C26 trans=0
+frame i=15 x=f:3E800000 flag=0 state=Move norm=f:3E800000 trans=0
+frame i=16 x=f:3E8A3D70 flag=0 state=Move norm=f:3E8A3D70 trans=0
+frame i=17 x=f:3E947AE0 flag=0 state=Move norm=f:3E947AE0 trans=0
+frame i=18 x=f:3E9EB850 flag=0 state=Move norm=f:3E9EB850 trans=0
+frame i=19 x=f:3EA8F5C0 flag=0 state=Move norm=f:3EA8F5C0 trans=0
+frame i=20 x=f:3EB33330 flag=0 state=Move norm=f:3EB33330 trans=0
+frame i=21 x=f:3EBD70A0 flag=0 state=Move norm=f:3EBD70A0 trans=0
+frame i=22 x=f:3EC7AE10 flag=0 state=Move norm=f:3EC7AE10 trans=0
+frame i=23 x=f:3ED1EB80 flag=0 state=Move norm=f:3ED1EB80 trans=0
+frame i=24 x=f:3EDC28F0 flag=0 state=Move norm=f:3EDC28F0 trans=0
+event frame=25 id=1
+frame i=25 x=f:00000000 flag=1 state=Move norm=f:00000000 trans=0
+frame i=26 x=f:3CA3D706 flag=1 state=Move norm=f:3CA3D706 trans=0
+frame i=27 x=f:3D23D706 flag=1 state=Move norm=f:3D23D706 trans=0
+event frame=28 id=1
+frame i=28 x=f:00000000 flag=1 state=Move norm=f:00000000 trans=0
+frame i=29 x=f:3CA3D706 flag=1 state=Move norm=f:3CA3D706 trans=0
+frame i=30 x=f:3D23D706 flag=1 state=Move norm=f:3D23D706 trans=0
+frame i=31 x=f:3D75C289 flag=1 state=Move norm=f:3D75C289 trans=0
+frame i=32 x=f:3DA3D706 flag=1 state=Move norm=f:3DA3D706 trans=0
+frame i=33 x=f:3DCCCCC8 flag=1 state=Move norm=f:3DCCCCC8 trans=0
+frame i=34 x=f:3DF5C28A flag=0 state=Move norm=f:3DF5C28A trans=0
+frame i=35 x=f:3E0F5C26 flag=0 state=Move norm=f:3E0F5C26 trans=0
+frame i=36 x=f:3E23D707 flag=0 state=Move norm=f:3E23D707 trans=0
+frame i=37 x=f:3E3851E8 flag=0 state=Move norm=f:3E3851E8 trans=0
+frame i=38 x=f:3E4CCCC9 flag=0 state=Move norm=f:3E4CCCC9 trans=0
+frame i=39 x=f:3E6147AA flag=0 state=Move norm=f:3E6147AA trans=0
+END

@@ -559,6 +559,11 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
     add_test(NAME float_semantics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/float_semantics_test.py
              --work ${CMAKE_BINARY_DIR}/float-semantics)
     set_tests_properties(float_semantics PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # The Unity conformance suite (docs/conformance.md): the probes in radical.exe against goldens recorded in Unity's
+    # player; skipped (77) until the probes' player and its Radical build exist (tools/conformance/conformance.py).
+    add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
+             test --radical-exe $<TARGET_FILE:radical>)
+    set_tests_properties(unity_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 1800)
   endif()
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.
