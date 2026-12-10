@@ -213,6 +213,7 @@ namespace RadicalConformance
             ProbeRoot(probes, "random").AddComponent<RandomProbe>();
             ProbeRoot(probes, "physics2d").AddComponent<Physics2DProbe>();
             ProbeRoot(probes, "coroutine").AddComponent<CoroutineProbe>();
+            ProbeRoot(probes, "coroutine-name").AddComponent<CoroutineNameProbe>();
             GameObject messages = ProbeRoot(probes, "message-coroutine");
             GameObject receiver = Child(messages.transform, "Receiver");
             receiver.AddComponent<CoroutineReceiver>();
