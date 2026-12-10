@@ -105,6 +105,10 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly bool _trimEngineMetadata;
     private readonly bool _stripUiToolkit;
     private readonly List<(string Assembly, string Type)>? _persistentCallArgTypes;
+    // The engine classes of the native objects in the game's data (--engine-classes, tools/recovered/engine_classes.py).
+    // Radical gives each such object the managed class of its class ID; the game's IL needn't name it (a particle
+    // system's GetComponent<Renderer>() never names ParticleSystemRenderer), so these are kept like the core classes.
+    private readonly HashSet<string> _dataEngineClasses = new(StringComparer.Ordinal);
     private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PreserveRule> _preserveRules = new();
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
@@ -160,8 +164,12 @@ internal sealed class RadicalBackend : IEmitBackend
         bool trimEngineMetadata = false,
         string? invokerUnitDir = null,
         bool stripUiToolkit = false,
-        IEnumerable<(string Assembly, string Type)>? persistentCallArgTypes = null)
+        IEnumerable<(string Assembly, string Type)>? persistentCallArgTypes = null,
+        IEnumerable<string>? dataEngineClasses = null)
     {
+        if (dataEngineClasses is not null)
+            foreach (string n in dataEngineClasses)
+                if (!string.IsNullOrWhiteSpace(n)) _dataEngineClasses.Add(n.Trim());
         _rootAllAppMethods = rootAllAppMethods;
         _invokerUnitDir = invokerUnitDir;
         _trimEngineMetadata = trimEngineMetadata;
@@ -636,7 +644,8 @@ internal sealed class RadicalBackend : IEmitBackend
                 // in unused modules (UIElements, Terrain, VFX, XR) via CachedInvokableCall<T>.
                 if (IsCoreUnityEngineModule(asmName)
                     && !s_unityEngineCoreClasses.Contains(cls.FullName)
-                    && !s_engineLookupClasses.Contains(cls.FullName))
+                    && !s_engineLookupClasses.Contains(cls.FullName)
+                    && !_dataEngineClasses.Contains(cls.FullName))
                     continue;
                 if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
                 var reader = cls.Module.Reader;
@@ -807,7 +816,7 @@ internal sealed class RadicalBackend : IEmitBackend
 
             if (IsStrippedUiToolkitClass(cls)) continue;
             bool isCoreUnity = IsCoreUnityEngineModule(asmName);
-            bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
+            bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName) || _dataEngineClasses.Contains(cls.FullName);
             bool isRootAsm = IsRootAssembly(c, cls);
             bool isPreserved = IsClassPreserved(cls);
             bool isGameScript = !isCoreUnity && (
@@ -985,7 +994,7 @@ internal sealed class RadicalBackend : IEmitBackend
             bool isPlayableAsset = !isCoreUnity && InheritsFrom(cls, "UnityEngine.Playables.PlayableAsset");
             bool isSerCallback = !isCoreUnity && ImplementsInterface(cls, "UnityEngine.ISerializationCallbackReceiver");
             bool isRootModule = _rootAllAppMethods && IsRootAssembly(c, cls);
-            bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
+            bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName) || _dataEngineClasses.Contains(cls.FullName);
             bool isPreservedCls = IsClassPreserved(cls);
 
             foreach (var m in cls.Methods.ToList())
@@ -1430,6 +1439,7 @@ internal sealed class RadicalBackend : IEmitBackend
             {
                 bool keep = s_unityEngineCoreClasses.Contains(cls.FullName)
                     || s_engineLookupClasses.Contains(cls.FullName)
+                    || _dataEngineClasses.Contains(cls.FullName)
                     || fieldReferenced.Contains(cls)
                     || cls.Methods.Any(HasRuntimeInitializeOnLoadMethod);
                 if (_trimEngineMetadata && IsCoreUnityEngineModule(asmName))
