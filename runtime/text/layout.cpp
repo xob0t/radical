@@ -16,9 +16,10 @@ uint8_t color_byte(float c) {  // Color -> Color32: Mathf.Round(Clamp01(c) * 255
     return uint8_t(std::nearbyint(std::clamp(c, 0.0f, 1.0f) * 255.0f));
 }
 
-// Whole pixels, halves down: a centred line of odd width lands on the left pixel, as in the Unity 6 player (measured on
-// Mother Russia Bleeds' chapter cards, which match it exactly so).
-float round_px(float v) { return std::ceil(v - 0.5f); }
+// Whole pixels, down (with a hair of slack for float noise): line origins and baselines land where the Unity 6 player
+// puts them, measured on Mother Russia Bleeds' chapter card (Molot, centred) and HUD name (PIXELA CYR, right-aligned,
+// middle), which then match it pixel for pixel.
+float snap_px(float v) { return std::floor(v + 1e-4f); }
 
 struct Item {
     uint32_t cp = 0;
@@ -349,19 +350,19 @@ private:
         float block_left = 0, block_width = 0;
         bool any_line = false;
         float baseline = top;
-        float pen_end_x = rect_left, pen_end_y = round_px(top);
+        float pen_end_x = rect_left, pen_end_y = snap_px(top);
         for (size_t li = 0; li < lines_.size(); li++) {
             const Line& l = lines_[li];
             const bool shown = li < kept;
             // Baselines: the first an ascent below the top, then each line's height times the spacing.
             baseline = li == 0 ? top - l.ascent : baseline - l.height * s_.line_spacing;
-            const float base = round_px(baseline);
+            const float base = snap_px(baseline);
             const float width = s_.align_by_geometry && l.has_ink ? l.ink_right - l.ink_left : l.width;
             float x = rect_left;
             if (halign == 1) x += (width_ - width) * 0.5f;
             else if (halign == 2) x += width_ - width;
             if (s_.align_by_geometry && l.has_ink) x -= l.ink_left;
-            x = round_px(x);
+            x = snap_px(x);
             const float line_top = base + l.ascent;
             if (shown) {
                 out.lines.push_back(UILineInfo{l.first < int(items_.size()) ? items_[size_t(l.first)].src

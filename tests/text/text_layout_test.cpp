@@ -110,9 +110,9 @@ int main() {
         check(at(l, 0, 35, -6), "lower right");
         s.anchor = 1;
         s.pivot_x = 0;
-        s.extents_x = 17;  // centred at 0.5: on to whole pixels
+        s.extents_x = 17;  // centred at 0.5: floored
         l = run(u"AB", s);
-        check(at(l, 0, 1, 18), "line origins on whole pixels, halves down");
+        check(at(l, 0, 1, 18), "line origins floored to whole pixels");
     }
     {
         TextSettings s = base();
