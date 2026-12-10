@@ -3503,6 +3503,89 @@ int main() {
         }
     }
 
+    // 29. A disabled Animator a script steps by hand (Animator.Update with keepAnimatorStateOnDisable, as reduced-rate
+    //     updaters do) keeps its binding and its state across the frame's passes: no rebind on each manual step.
+    {
+        auto data = std::make_shared<anim::ClipData>();
+        anim::Binding b;
+        b.path = h("child");
+        b.type_id = 4;
+        b.attribute = anim::kTransformPosition;
+        b.curves = 3;
+        data->bindings = {b};
+        data->constants = {3, 0, 0};
+        auto* clip = make_clip("manual29", 1, true, data);
+        anim::StateMachine machine;
+        machine.states = {state("Loop29", 0)};
+        auto* ctrl29 = make_ctrl({clip}, {}, {machine}, {anim::Layer{}});
+        for (int keep = 0; keep < 2; keep++) {
+            auto* a29 = make_animator("manual", ctrl29);
+            auto* original = make_go("child", a29->game_object->transform())->transform();
+            a29->keep_state_on_disable = keep != 0;
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            anim::update_one(a29, 0.1f);
+            const size_t indexed = anim::active_animator_index_size();
+            // Swap the bound child for a same-named one: only a rebind would find the new one.
+            original->game_object->name = "renamed";
+            auto* replacement = make_go("child", a29->game_object->transform())->transform();
+            for (int i = 0; i < 3; i++) {
+                step(1, 0.1f);
+                anim::update_one(a29, 0.1f);
+            }
+            anim::StateInfo info{};
+            anim::state_info(a29, 0, false, &info);
+            expect(near(original->local_position.x, 3) && near(replacement->local_position.x, 0),
+                   keep ? "manual 29: a kept-state disabled Animator stepped by hand keeps its binding"
+                        : "manual 29: a disabled Animator stepped by hand keeps its binding");
+            expect(near(info.normalized_time, 0.4f), "manual 29: its state advances across the manual steps");
+            expect(anim::active_animator_index_size() == indexed, "manual 29: it stays out of the frame's pass");
+            retire_object(replacement->game_object);
+            retire_object(original->game_object);
+            retire_object(a29->game_object);
+            retire_object(a29);
+            flush_graveyard();
+        }
+        // 29b. Disabled and enabled again with keepAnimatorStateOnDisable (an idle Animator put to sleep and woken):
+        //      the binding stays while the hierarchy under it is the same, and is made again when it changed.
+        for (int restructure = 0; restructure < 2; restructure++) {
+            auto* a29 = make_animator("sleeper", ctrl29);
+            auto* original = make_go("child", a29->game_object->transform())->transform();
+            a29->keep_state_on_disable = true;
+            step(2, 0.1f);
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            Transform* replacement = nullptr;
+            if (restructure) {
+                original->game_object->name = "renamed";
+                original->bump_subtree_structure();
+                replacement = make_go("child", a29->game_object->transform())->transform();
+            }
+            a29->enabled = true;
+            anim::behaviour_enabled_changed(a29);
+            original->local_position = {0, 0, 0};
+            step(1, 0.1f);
+            anim::StateInfo info{};
+            anim::state_info(a29, 0, false, &info);
+            if (!restructure) {
+                expect(near(original->local_position.x, 3), "sleep 29b: woken with the same hierarchy, the binding stays");
+            } else {
+                expect(near(replacement->local_position.x, 3) && near(original->local_position.x, 0),
+                       "sleep 29b: woken after the hierarchy changed, it binds again");
+            }
+            expect(near(info.normalized_time, 0.3f), "sleep 29b: the kept state goes on from where it stopped");
+            if (replacement) retire_object(replacement->game_object);
+            retire_object(original->game_object);
+            retire_object(a29->game_object);
+            retire_object(a29);
+            flush_graveyard();
+        }
+        retire_object(ctrl29);
+        retire_object(clip);
+        flush_graveyard();
+    }
+
     delete move;
     delete a;
     delete ctrl;
