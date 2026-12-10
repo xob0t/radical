@@ -25,6 +25,11 @@
 //   otherwise uses the property's default from the shader's Properties block.
 // - Keywords are defined as the variant has them (UNITY_UI_CLIP_RECT, UNITY_UI_ALPHACLIP, PIXELSNAP_ON,
 //   ETC1_EXTERNAL_ALPHA, OUTLINE_ON, UNDERLAY_ON, UNDERLAY_INNER, GLOW_ON).
+// - Colour arithmetic in fragment programs is half precision, as Unity's own sources write it (fixed4 and half4, which
+//   Unity's PS Vita compiler made half): texture results, vertex colours and what is computed from them. Texture
+//   coordinates, clip-rect pixel distances and the SDF math stay float. On the Vita's GPU a float4 texture result
+//   costs about twice the half one: a 960x544 Sprites/Default pass 0.79 ms against 0.63 ms, two textures 1.25 against
+//   0.81 (hosts/vita/gpu_bench.cpp). Uniforms stay float; the programs convert them.
 // - Radical renders in gamma space, so UI/Default's _UIVertexColorAlwaysGammaSpace changes nothing.
 // - Blending, depth and colour masks are the pass's render state, which the renderer applies from the game's own
 //   shader data; a program writes the colour that state expects (premultiplied for Sprites/Default, UI/Default, the
@@ -138,9 +143,9 @@ uniform float _Cutoff;
 #else
 #define _Cutoff 0.5
 #endif
-float4 main(float2 texcoord : TEXCOORD0) : COLOR {
-    float4 c = tex2D(_MainTex, texcoord);
-    clip(c.a - _Cutoff);
+half4 main(float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, texcoord);
+    clip(c.a - (half)_Cutoff);
     return c;
 }
 )";
@@ -251,9 +256,9 @@ const char* kNoTint = R"(
 // GUI/Text Shader: the colour, with the font texture's alpha.
 const char* kGuiTextFragment = R"(
 uniform sampler2D _MainTex;
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    float4 c = color;
-    c.a *= tex2D(_MainTex, texcoord).a;
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = color;
+    c.a *= (half)tex2D(_MainTex, texcoord).a;
     return c;
 }
 )";
@@ -261,8 +266,8 @@ float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
 // Particles/Alpha Blended: twice the tinted colour times the texture, alpha clamped (Unity's fix for HDR targets).
 const char* kParticleAlphaFragment = R"(
 uniform sampler2D _MainTex;
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    float4 c = 2.0 * color * tex2D(_MainTex, texcoord);
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = half(2.0) * color * (half4)tex2D(_MainTex, texcoord);
     c.a = saturate(c.a);
     return c;
 }
@@ -276,8 +281,8 @@ uniform float4 _TintColor;
 #else
 #define _TintColor float4(0.5, 0.5, 0.5, 0.5)
 #endif
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    float4 c = 2.0 * color * _TintColor * tex2D(_MainTex, texcoord);
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = half(2.0) * color * (half4)_TintColor * (half4)tex2D(_MainTex, texcoord);
     c.a = saturate(c.a);
     return c;
 }
@@ -286,16 +291,16 @@ float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
 // Mobile/Particles/Additive and Alpha Blended (fixed function: "combine texture * primary"): texture times colour.
 const char* kTextureTimesColorFragment = R"(
 uniform sampler2D _MainTex;
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    return tex2D(_MainTex, texcoord) * color;
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    return (half4)tex2D(_MainTex, texcoord) * color;
 }
 )";
 
 // Particles/Alpha Blended Premultiply: colour times texture, premultiplied by the vertex alpha.
 const char* kParticlePremultiplyFragment = R"(
 uniform sampler2D _MainTex;
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    return color * tex2D(_MainTex, texcoord) * color.a;
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    return color * (half4)tex2D(_MainTex, texcoord) * color.a;
 }
 )";
 
@@ -346,12 +351,12 @@ uniform float _EnableExternalAlpha;
 #define _EnableExternalAlpha 0.0
 #endif
 #endif
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    float4 t = tex2D(_MainTex, texcoord);
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 t = (half4)tex2D(_MainTex, texcoord);
 #ifdef ETC1_EXTERNAL_ALPHA
-    t.a = lerp(t.a, tex2D(_AlphaTex, texcoord).r, _EnableExternalAlpha);
+    t.a = lerp(t.a, (half)tex2D(_AlphaTex, texcoord).r, (half)_EnableExternalAlpha);
 #endif
-    float4 c = t * color;
+    half4 c = t * color;
     c.rgb *= c.a;
     return c;
 }
@@ -378,13 +383,13 @@ uniform float _EnableExternalAlpha;
 #define _EnableExternalAlpha 0.0
 #endif
 #endif
-float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
-    float4 t = tex2D(_MainTex, texcoord);
+half4 main(float2 texcoord : TEXCOORD0) : COLOR {
+    half4 t = (half4)tex2D(_MainTex, texcoord);
 #ifdef ETC1_EXTERNAL_ALPHA
-    t.a = lerp(t.a, tex2D(_AlphaTex, texcoord).r, _EnableExternalAlpha);
+    t.a = lerp(t.a, (half)tex2D(_AlphaTex, texcoord).r, (half)_EnableExternalAlpha);
 #endif
-    clip(t.a - _Cutoff);
-    return _Color;
+    clip(t.a - (half)_Cutoff);
+    return (half4)_Color;
 }
 )";
 
@@ -453,20 +458,20 @@ uniform float4 _ClipRect;
 #else
 #define _ClipRect float4(-32767.0, -32767.0, 32767.0, 32767.0)
 #endif
-float4 main(float4 color_in : COLOR0, float2 texcoord : TEXCOORD0, float4 mask : TEXCOORD1) : COLOR {
-    float4 color = color_in;
-    color.a = round(color.a * 255.0) * (1.0 / 255.0);
+half4 main(half4 color_in : COLOR0, float2 texcoord : TEXCOORD0, float4 mask : TEXCOORD1) : COLOR {
+    half4 color = color_in;
+    color.a = round(color.a * half(255.0)) * half(1.0 / 255.0);
 #ifdef RADICAL_UI_ETC1
-    color *= float4(tex2D(_MainTex, texcoord).rgb, tex2D(_AlphaTex, texcoord).r) + _TextureSampleAdd;
+    color *= half4((half3)tex2D(_MainTex, texcoord).rgb, (half)tex2D(_AlphaTex, texcoord).r) + (half4)_TextureSampleAdd;
 #else
-    color *= tex2D(_MainTex, texcoord) + _TextureSampleAdd;
+    color *= (half4)tex2D(_MainTex, texcoord) + (half4)_TextureSampleAdd;
 #endif
 #ifdef UNITY_UI_CLIP_RECT
     float2 m = saturate((_ClipRect.zw - _ClipRect.xy - abs(mask.xy)) * mask.zw);
-    color.a *= m.x * m.y;
+    color.a *= (half)(m.x * m.y);
 #endif
 #ifdef UNITY_UI_ALPHACLIP
-    clip(color.a - 0.001);
+    clip(color.a - half(0.001));
 #endif
 #ifndef RADICAL_UI_STRAIGHT
     color.rgb *= color.a;

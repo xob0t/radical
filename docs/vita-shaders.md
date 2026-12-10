@@ -98,6 +98,16 @@ The constant names were checked against Rubinite's (Unity 6000.3) reflection dat
 | `Hidden/Internal-Colored` | Vertex colour times `_Color` |
 | `Hidden/PostProcessing/Uber` | Lightweight PPv2 subset restricted via `allowed_keywords` to `VIGNETTE` (classic and masked, Gamma-space `m^(1/2.2)` approximation) and `FINALPASS` (dithering skipped) plus passthrough; excludes expensive variants (`BLOOM`, `COLOR_GRADING_*`, `GRAIN`, `DISTORT`, `CHROMATIC_ABERRATION*`). Any variant mixing `VIGNETTE` with an excluded keyword (such as `BLOOM` or `COLOR_GRADING_*`) has no Cg program, so its draw is dropped and the target shows black (`BlitFullscreenTriangle` already cleared it) |
 
+### Precision
+
+A fragment program's colour arithmetic is half precision: texture results (`(half4)tex2D(...)`), vertex colours (`half4 color : COLOR0`) and what is computed from them, as Unity's own shader sources write it (`fixed4`/`half4`, which Unity's PS Vita compiler made half). Texture coordinates, anything in pixels or world units, `_Time` and the SDF math stay `float`. Uniforms stay `float` and are converted where they're used. A port's own programs should follow the same rule.
+
+What it buys, on a console at 222 MHz (`tools/vita-engine/build.sh --gpu-bench`, below): a 960x544 pass of Sprites/Default's shape costs 0.79 ms with `float4` texture results and 0.63 ms with `half4`; with two textures it's 1.25 ms against 0.81. Cutting precision any other way doesn't work:
+- The compiler's `fastprecision` option gives the same speed, but it also lowers UV, uniform and world-coordinate math: readbacks differ from the full-precision program by up to 255 levels (`frac(uv.x * 512)`, `sin(_Time * 3000)`, world positions).
+- A `float4` result cast through `half4` (`(float4)(half4)tex2D(...)`) changes nothing: the compiler drops the cast.
+
+The program has to do its arithmetic in half.
+
 Blending, depth, cull and colour mask come from the pass's render state in the game's own shader data. A program writes the colour that state expects: premultiplied for `Sprites/Default`, `UI/Default` and the TMP SDF shaders, straight for `TextMeshPro/Sprite`.
 
 Not done:
@@ -111,6 +121,8 @@ Not done:
 TMP's programs assume Unity 6's TMP meshes: `TEXCOORD0` is (u, v, 0, scale), negative scale for bold, and `TEXCOORD1` is the face texture's UV. Their vertex stage passes the same interpolants under every keyword, so any vertex variant pairs with any fragment variant.
 
 ## Verifying
+
+- `tools/vita-engine/build.sh --gpu-bench` builds the GXM fill benchmark (`hosts/vita/gpu_bench.cpp`) in place of the probes, and `tools/vita-console/run.py probes` runs it on a console. It measures what a 960x544 pass costs the GPU by shader shape (constant, Sprites/Default, two textures, dependent read, alpha cut, arithmetic, Amplify Color's LUT), by precision (as written, `fastprecision`, half), by source (size, BC3, linear, render target, point vs bilinear), by target (depth/stencil in CDRAM or LPDDR, none, R8, the back buffer), and what a scene costs on its own. It also reads back the precision probes. Only a console's times mean anything; Vita3K checks that it draws.
 
 - `ctest --test-dir build -R cg_programs` checks:
   - the manifest's rules;

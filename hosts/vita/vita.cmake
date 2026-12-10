@@ -42,6 +42,13 @@ if(RADICAL_VITA_PROBE_DATA AND (NOT RADICAL_VITA_PROBE_DATA MATCHES "^ux0:radica
 endif()
 target_compile_definitions(radical_vita PRIVATE "RADICAL_VITA_PROBE_DATA=\"${RADICAL_VITA_PROBE_DATA}\""
                            $<$<BOOL:${RADICAL_VITA_PROBE_FULL_CG}>:RADICAL_VITA_PROBE_FULL_CG=1>)
+# The GXM fill benchmark (hosts/vita/gpu_bench.cpp) in place of the probes: -DRADICAL_VITA_GPU_BENCH=ON.
+option(RADICAL_VITA_GPU_BENCH "run the GXM fill benchmark instead of the probes" OFF)
+if(RADICAL_VITA_GPU_BENCH)
+  target_sources(radical_vita PRIVATE hosts/vita/gpu_bench.cpp)
+  target_compile_definitions(radical_vita PRIVATE RADICAL_VITA_GPU_BENCH=1)
+  target_link_libraries(radical_vita PRIVATE ScePower_stub)
+endif()
 # Every new thread gets at least 256 KiB of stack (see main.cpp); a link map for size reports.
 # __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends;
 # without it the link fails at some code sizes ("segment 1 overlaps"), as the game VPK's does.

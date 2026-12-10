@@ -46,6 +46,11 @@ void log_heap_layout(const char* when);
 // For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no
 // limit). Textures then reclaim (gfx::reclaim_memory) and go to LPDDR as when CDRAM is full.
 void limit_cdram_for_tests(size_t free_bytes);
+// For the GPU benchmark (hosts/vita/gpu_bench.cpp): ends the scene in progress and waits until the GPU has finished
+// everything submitted. False if it didn't (a lost device).
+bool finish_for_tests();
+// For the GPU benchmark: depth/stencil targets made from now on go to CDRAM (true) or LPDDR (false, the default).
+void set_depth_memory_for_tests(bool cdram);
 // TEST-ONLY, before the device starts: the CDRAM heap's kernel blocks may hold `bytes` at most, 0 for no cap; a block
 // past it fails as a refused sceKernelAllocMemBlock does. Vita3K hands out more CDRAM than it reports free, so this is
 // how a run there meets a console's limit. Only a host built with test controls sets it (hosts/vita/game_main.cpp).
@@ -148,6 +153,10 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
 // device rejected.
 bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out,
              bool recompile = false);
+// For the GPU benchmark (hosts/vita/gpu_bench.cpp): compiles with the given fastmath and fastprecision options, never
+// from or into a cache. Loads the compiler module.
+bool compile_for_tests(Stage stage, const std::string& source, const std::vector<std::string>& defines, int fastmath,
+                       int fastprecision, CompileResult& out);
 // Enables sceCommonDialogUpdate() during present() for host-owned OS dialogs (e.g., SceMsgDialog on boot errors).
 void set_common_dialog_active(bool active);
 
