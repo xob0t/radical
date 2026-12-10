@@ -53,6 +53,7 @@ const Dn2CppTypeInfo dn2cpp_void_type = {};
 const Dn2CppTypeInfo dn2cpp_array_ref_type = {};
 
 void dn2cpp_diag_printf(const char*, ...) {}
+Dn2CppString* dn2cpp_exception_stacktrace(Dn2CppObject*) { return nullptr; }
 void dn2cpp_threadstatic_release() {}
 void dn2cpp_sync_ctx_release() {}
 void dn2cpp_gc_init() { GC_INIT(); }

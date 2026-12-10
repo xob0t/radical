@@ -233,10 +233,18 @@ index 66149bc..2f41f4c 100644
  Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
  Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_exceptions.cpp b/runtime/core/dn2cpp_exceptions.cpp
-index e49904d..43d2040 100644
+index e49904d..6737dfd 100644
 --- a/runtime/core/dn2cpp_exceptions.cpp
 +++ b/runtime/core/dn2cpp_exceptions.cpp
-@@ -188,8 +188,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
+@@ -6,6 +6,7 @@
+ #include "dn2cpp_core.h"
+ #include <algorithm>
+ #include <chrono>  // DateTime.Now/UtcNow wall clock
++#include <deque>   // stack-trace index rows: grow without reallocation copies
+ #include <ctime>   // localtime_r for DateTime.Now local components
+ #include <string>  // Path/File/Environment helpers
+ #include <vector>  // Path.GetFullPath segment stack
+@@ -188,8 +189,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
          if ((*pp)->obj == obj)
          {
              Dn2CppInflightExcNode* dead = *pp;
@@ -246,6 +254,106 @@ index e49904d..43d2040 100644
              dead->next = nullptr;
              g_inflight_exc_count--;
              return;
+@@ -1330,57 +1331,72 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
+     static Dn2CppExcFrameIndex& state = dn2cpp_never_destroyed<Dn2CppExcFrameIndex>();
+     std::call_once(state.once, []
+     {
+-        std::vector<Dn2CppExcFrameEntry> rows;
+-        auto add = [&rows](Dn2CppMetadataTable<Dn2CppMethodInfo> table, int32_t count)
++        // Packed metadata decodes a row on every handle dereference: decode
++        // each type's reflection and each method row once here, and sort on
++        // the copied keys (the names point into static pools). A deque holds
++        // the rows so growth never keeps two copies alive, and the index is
++        // reserved at its exact size: the peak is one row per method plus
++        // one entry per distinct body.
++        struct Row
++        {
++            uintptr_t fn;
++            Dn2CppMetadataHandle<Dn2CppMethodInfo> mi;
++            const char* decl;
++            const char* name;
++            int32_t paramCount;
++        };
++        std::deque<Row> rows;
++        auto add = [&rows](Dn2CppMetadataHandle<Dn2CppMethodInfo> handle)
+         {
+-            for (int32_t i = 0; i < count; i++)
+-                if (table[i]->fnPtr != nullptr)
+-                    rows.push_back({ reinterpret_cast<uintptr_t>(table[i]->fnPtr), table[i], false });
++            const Dn2CppMethodInfo m = *handle;
++            if (m.fnPtr == nullptr)
++                return;
++            const char* decl = m.declaringType != nullptr ? m.declaringType->name : nullptr;
++            rows.push_back({ reinterpret_cast<uintptr_t>(m.fnPtr), handle,
++                decl != nullptr ? decl : "", m.name != nullptr ? m.name : "", m.paramCount });
+         };
+         for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
+         {
+-            const Dn2CppTypeInfo* ti = dn2cpp_type_registry[k].type;
+-            add(ti->reflection().methods, ti->reflection().methodCount);
+-            add(ti->reflection().ctors, ti->reflection().ctorCount);
+-            const auto initializer = ti->reflection().initializer;
+-            if (initializer != nullptr && initializer->fnPtr != nullptr)
+-                rows.push_back({ reinterpret_cast<uintptr_t>(initializer->fnPtr), initializer, false });
++            const Dn2CppTypeReflection r = dn2cpp_type_registry[k].type->reflection();
++            for (int32_t i = 0; i < r.methodCount; i++)
++                add(r.methods[i]);
++            for (int32_t i = 0; i < r.ctorCount; i++)
++                add(r.ctors[i]);
++            if (r.initializer != nullptr)
++                add(r.initializer);
+         }
+-        auto nameOf = [](Dn2CppMetadataHandle<Dn2CppMethodInfo> mi, bool decl)
+-        {
+-            const char* s = decl
+-                ? (mi->declaringType != nullptr ? mi->declaringType->name : nullptr)
+-                : mi->name;
+-            return s != nullptr ? s : "";
+-        };
+         // Sort by fnPtr, ties by (declaringType, name, paramCount): the FIRST
+         // row per fnPtr is then the deterministic representative, independent
+         // of emit/registry order.
+-        std::sort(rows.begin(), rows.end(),
+-            [&nameOf](const Dn2CppExcFrameEntry& a, const Dn2CppExcFrameEntry& b)
++        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b)
+             {
+                 if (a.fn != b.fn)
+                     return a.fn < b.fn;
+-                int c = std::strcmp(nameOf(a.mi, true), nameOf(b.mi, true));
++                int c = std::strcmp(a.decl, b.decl);
+                 if (c != 0)
+                     return c < 0;
+-                c = std::strcmp(nameOf(a.mi, false), nameOf(b.mi, false));
++                c = std::strcmp(a.name, b.name);
+                 if (c != 0)
+                     return c < 0;
+-                return a.mi->paramCount < b.mi->paramCount;
++                return a.paramCount < b.paramCount;
+             });
++        size_t distinct = 0;
++        for (size_t i = 0; i < rows.size(); i++)
++            if (i == 0 || rows[i - 1].fn != rows[i].fn)
++                distinct++;
++        state.entries.reserve(distinct);
+         for (size_t i = 0; i < rows.size(); i++)
+         {
+-            if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
++            if (i > 0 && rows[i - 1].fn == rows[i].fn)
+             {
+                 // A second row naming the same body: keep the representative,
+                 // note the collapse when it is a genuinely different identity.
+-                if (std::strcmp(nameOf(state.entries.back().mi, true), nameOf(rows[i].mi, true)) != 0
+-                    || std::strcmp(nameOf(state.entries.back().mi, false), nameOf(rows[i].mi, false)) != 0)
++                if (std::strcmp(rows[i - 1].decl, rows[i].decl) != 0
++                    || std::strcmp(rows[i - 1].name, rows[i].name) != 0)
+                     state.entries.back().collapsed = true;
+                 continue;
+             }
+-            state.entries.push_back(rows[i]);
++            state.entries.push_back({ rows[i].fn, rows[i].mi, false });
+         }
+     });
+     return state.entries;
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
 index e4dd0c8..7304ce0 100644
 --- a/runtime/core/dn2cpp_gc.cpp
