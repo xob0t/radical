@@ -52,6 +52,7 @@
 #include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "render/visibility.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -82,6 +83,8 @@ struct Messages {
     const MethodInfo* on_render_image = nullptr;
     const MethodInfo* on_application_focus = nullptr;
     const MethodInfo* on_application_pause = nullptr;
+    const MethodInfo* on_became_visible = nullptr;
+    const MethodInfo* on_became_invisible = nullptr;
     std::string full_name;
     report::MessageSlot* ctor_slot = nullptr;
     report::MessageSlot* awake_slot = nullptr;
@@ -161,6 +164,10 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_render_image = find_message(klass, "OnRenderImage", 2);
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
     m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
+    m.on_became_visible = find_message(klass, "OnBecameVisible", 0);
+    m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
+    // The renderers' visible set and its messages are kept only for games that have them (render/visibility.h).
+    if (m.on_became_visible || m.on_became_invisible) render::visibility_track_became_messages();
     if (m.default_ctor) m.ctor_slot = report::message_slot(m.full_name + "..ctor");
     if (m.awake) m.awake_slot = report::message_slot(m.full_name + ".Awake");
     if (m.on_enable) m.on_enable_slot = report::message_slot(m.full_name + ".OnEnable");
@@ -189,7 +196,8 @@ const Messages& messages_of(Il2CppClass* klass) {
         {"OnPreCull", m.on_pre_cull}, {"OnPreRender", m.on_pre_render}, {"OnRenderObject", m.on_render_object},
         {"OnPostRender", m.on_post_render},
         {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
-        {"OnApplicationPause", m.on_application_pause}};
+        {"OnApplicationPause", m.on_application_pause}, {"OnBecameVisible", m.on_became_visible},
+        {"OnBecameInvisible", m.on_became_invisible}};
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
     RLOG("player", "messages of %s: %s", m.full_name.c_str(), found.empty() ? "(none)" : found.c_str());
@@ -2135,7 +2143,42 @@ void init_camera_callbacks() {
     }
 }
 
+// OnBecameVisible / OnBecameInvisible (render/visibility.h) to every script on `go`, enabled or not, as Unity sends
+// them; one returning IEnumerator runs as a coroutine.
+void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
+    const bool visible = which == render::VisibilityMessage::BecameVisible;
+    const MethodInfo* Messages::*member = visible ? &Messages::on_became_visible : &Messages::on_became_invisible;
+    const char* name = visible ? "OnBecameVisible" : "OnBecameInvisible";
+    if (!go || go->is_destroyed()) return;
+    int32_t ids[16];
+    std::vector<int32_t> more;
+    size_t n = 0;
+    for (Component* c : go->components) {
+        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroyed) continue;
+        auto* mb = static_cast<MonoBehaviour*>(c);
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        if (!klass || !(messages_of(klass).*member)) continue;
+        if (n < 16) ids[n++] = mb->instance_id;
+        else more.push_back(mb->instance_id);
+    }
+    if (n == 0) return;
+    const std::string saved = icalls::current_phase();
+    auto deliver = [&](int32_t id) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (!mb || mb->destroyed) return;
+        const MethodInfo* m = messages_of(mb->managed_class).*member;
+        if (!m) return;
+        icalls::set_phase(managed::class_full_name(mb->managed_class.load()) + "." + name);
+        send(mb, m, name, nullptr, true);
+    };
+    for (size_t i = 0; i < n; i++) deliver(ids[i]);
+    for (int32_t id : more) deliver(id);
+    icalls::set_phase(saved);
+}
+
 void render_cameras(const std::string& where) {
+    static const bool visibility_hook = (render::set_visibility_message_hook(send_visibility_message), true);
+    (void)visibility_hook;
     // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
     // first, then the rest, each group by depth. Per camera it calls back here for Unity's
     // messages, in Unity's order: OnPreCull, OnPreRender, (scene), OnRenderObject on every script,
@@ -3891,6 +3934,9 @@ void destroy_immediate(Object* obj) {
             cancel_invoke(mb);
             send_disable(mb);
         }
+        // A visible renderer in the tree turns invisible: OnBecameInvisible to its (now disabled) scripts.
+        for (int32_t id : tree_ids)
+            if (GameObject* g = live_game_object(id)) render::visibility_game_object_off(g);
         for (MonoBehaviour* mb : scripts_in_tree) send_destroy(mb);
         // Directors' graphs go with them: their post-playback actions run (targets in this tree are skipped).
         for (int32_t id : tree_ids)
@@ -3919,6 +3965,7 @@ void destroy_immediate(Object* obj) {
         }
         if (c->class_id == ClassID::MonoBehaviour) disable_and_destroy_script(static_cast<MonoBehaviour*>(c));
         if (c->class_id == ClassID::PlayableDirector) director_destroyed(static_cast<PlayableDirector*>(c));
+        if (auto* r = dynamic_cast<render::Renderer*>(c)) render::visibility_renderer_off(r);
         retire(c);
         return;
     }
@@ -5693,6 +5740,8 @@ int run(const Options& options) {
         player_loop::run_to(player_loop::Native::UpdateInputManager);
         input::begin_frame(frame, state.unscaled_delta_time);
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
+        // Renderers no camera drew last frame turn invisible (OnBecameInvisible) before this frame's scripts run.
+        render::visibility_frame_start();
         {
             static profile::Counter* const scene_ops = profile::counter("player: async scene ops");
             profile::Scope timed(scene_ops);

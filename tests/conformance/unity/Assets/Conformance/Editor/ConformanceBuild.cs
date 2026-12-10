@@ -197,6 +197,7 @@ namespace RadicalConformance
             receiver.AddComponent<CoroutineReceiver>();
             messages.AddComponent<MessageCoroutineProbe>().receiver = receiver;
             ProbeRoot(probes, "uivertex").AddComponent<UIVertexStreamProbe>();
+            ProbeRoot(probes, "visibility").AddComponent<VisibilityProbe>();
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;

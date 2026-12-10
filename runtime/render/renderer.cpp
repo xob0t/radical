@@ -1,4 +1,5 @@
 #include "render/renderer.h"
+#include "render/visibility.h"
 
 #include <algorithm>
 #include <cctype>
@@ -2851,6 +2852,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
+    visibility_begin_frame();
+    struct EndVisibility {
+        ~EndVisibility() { visibility_end_frame(); }
+    } end_visibility;
     if (!dev) {
         RERROR_ONCE("render", "no GPU device available; rendering skipped (on headless Linux with DXVK-native, run under xvfb-run)");
     }
@@ -3079,6 +3084,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
+        // OnBecameVisible for what this camera drew first, still within its render as in Unity.
+        visibility_after_camera();
         if (hooks.render_object) {
             gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             hooks.render_object(cam);

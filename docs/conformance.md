@@ -23,7 +23,9 @@ The scene and every asset the probes use (animation clips, an AnimatorController
 
 The editor is Unity 6000.3.23f1 (Windows x64, Mono, .NET Framework API level, Gamma, Unity's audio off). `player` runs
 it as `-batchmode -nographics -quit` at below-normal priority. `goldens` runs the player as `-batchmode -nographics`:
-no window, no GPU, and no sound, since the project disables Unity's audio and the runner mutes the listener.
+no window, no GPU, and no sound, since the project disables Unity's audio and the runner mutes the listener. A run
+marked `graphics` needs cameras that render (renderer visibility), so its player gets a GPU and a 320x180 window on a
+Windows desktop of its own that nobody sees (`tools/conformance/hidden_launch.py`), still silent.
 
 ## How a run works
 
@@ -39,6 +41,7 @@ Radical's builds:
 | `ulps` | float values (`f:`) may differ by up to this many units in the last place. Use it for values evaluated from curves, never for times or counts |
 | `build` | `default` (dn2cpp's default float semantics), or `mono` (`--dn2cpp-float-semantics mono`) |
 | `golden` | use another run's golden (the same probe against another build) |
+| `graphics` | Unity's player renders for this run (`goldens` only; Radical always renders) |
 | `xfail` | why Radical is known to differ. The run must then differ, and a match fails the test until the mark is removed |
 
 The runner (`Runner.cs`, with `Conf.cs`) reads `-conf-probe`, `-conf-case`, `-conf-out` and, in Unity only,
@@ -63,6 +66,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | `coroutine` | `StartCoroutine` returns null for a coroutine that is over after its first step (it never yielded), and the `if (c == null) c = StartCoroutine(...)` restart that relies on it | `coroutine` |
 | `message-coroutine` | Messages returning IEnumerator run as coroutines, the first step inside the call: `start` an `IEnumerator Start()`, `send` a `SendMessage` and a `BroadcastMessage` receiver, `order` both at once (the order the two resume in) | `message-coroutine-start`, `message-coroutine-send`; `message-coroutine-order` (xfail) |
 | `uivertex` | `CanvasRenderer.SplitUIVertexStreams` and `CreateUIVertexStream`, which uGUI's mesh effects (Shadow, Outline) go through: output lists replaced (not appended to), one index per vertex, one vertex per index | `uivertex` |
+| `visibility` | `Renderer.isVisible` and `OnBecameVisible`/`OnBecameInvisible`, with each line's frame and phase (Awake, Start, Update, LateUpdate, a camera's cull or post-render, end of frame). `default`: one camera; in and out of view from the start, moved out (in Update and in LateUpdate) and back, a renderer disabled and enabled, one starting disabled, a GameObject deactivated and activated, one made in Update. `destroy`: a visible renderer's GameObject destroyed, and a renderer destroyed alone. `cameras`: two cameras and culling masks, a camera disabled, a mask cleared, a RenderTexture camera. `coroutine`: the messages returning IEnumerator. `willrender`: `OnWillRenderObject` per camera | `visibility`, `visibility-cameras`, `visibility-coroutine`; `visibility-destroy`, `visibility-willrender` (xfail) |
 | `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
 
 ### Known differences (xfail)
@@ -83,6 +87,11 @@ What the suite found on its first run, each left for its own fix:
 - **Coroutine order:** coroutines waiting on `yield return null` resume in the order they last yielded in Unity, so
   one that yielded during `Update` resumes before one that yielded in the previous frame's coroutine pass. Radical
   resumes them in the order they were started.
+- **Destroy timing:** `Destroy` from `Update` takes effect after the Update pass, before `LateUpdate`, in Unity (a
+  destroyed script's `enabled` already reads false then); in Radical after `LateUpdate`. Seen in `visibility-destroy`
+  through the `OnBecameInvisible` a destroyed visible renderer gets.
+- **OnWillRenderObject:** not sent yet. Unity calls it on the renderer's scripts for each camera that draws it, before
+  the draw.
 - **Float semantics:** expected. dn2cpp's default is IEEE float32, which the Vita uses. `--dn2cpp-float-semantics
   mono` matches Unity.
 

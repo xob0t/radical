@@ -10,6 +10,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -297,12 +298,14 @@ RADICAL_ICALL("UnityEngine.Renderer::get_enabled_Injected(System.IntPtr)", bool,
 
 RADICAL_ICALL("UnityEngine.Renderer::set_enabled_Injected(System.IntPtr,System.Boolean)", void, renderer_set_enabled,
               (intptr_t self, bool v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->enabled = v;
+    if (auto* r = object_cast<Renderer>(self)) {
+        r->enabled = v;
+        if (!v) render::visibility_renderer_off(r);  // OnBecameInvisible at once, as Unity's
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_isVisible_Injected(System.IntPtr)", bool, renderer_get_is_visible, (intptr_t self)) {
-    auto* r = object_cast<Renderer>(self);
-    return r && r->enabled && !r->force_rendering_off && r->game_object && player::active_in_hierarchy(r->game_object);
+    return render::renderer_is_visible(object_cast<Renderer>(self));
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_forceRenderingOff_Injected(System.IntPtr)", bool, renderer_get_force_off,

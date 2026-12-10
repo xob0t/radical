@@ -105,6 +105,9 @@ public:
     bool enabled = true;
     bool force_rendering_off = false;
     bool receive_shadows = true;
+    // Visibility (visibility.h): the last frame a camera drew it (0: never), its place in the visible set (-1: out).
+    uint32_t seen_frame = 0;
+    int32_t visible_slot = -1;
     bool has_property_block = false;
     bool has_custom_bounds = false;
     bool has_primary_shared_ = false;

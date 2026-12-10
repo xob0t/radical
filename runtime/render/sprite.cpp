@@ -24,11 +24,21 @@
 #include "render/renderer.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "render/visibility.h"
 #include "serialize/classes.h"
 
 namespace radical::render {
 
 namespace {
+
+// A camera's cull took `r` in (visibility.h): the frame stamp isVisible reads, and the visible set's bookkeeping only
+// when a game has visibility messages.
+inline void note_culled_in(Renderer* r) {
+    const detail::VisibilityState& v = detail::g_visibility;
+    if (r->seen_frame == v.frame) return;
+    r->seen_frame = v.frame;
+    if (v.track && r->visible_slot < 0) [[unlikely]] detail::visibility_entered(r);
+}
 
 int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
 int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
@@ -285,6 +295,7 @@ Renderer::Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {
 
 void Renderer::on_retire() {
     remove_active_renderer(this);
+    visibility_forget(this);
     clear_materials();
     clear_property_block();
     has_custom_bounds = false;
@@ -3375,6 +3386,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
 
     auto push_drawable = [&](Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
                              int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie) {
+        if (kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
         if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
         const uint32_t idx = uint32_t(raw_items.size());
         raw_items.push_back({kind, obj, world_idx, sub});
