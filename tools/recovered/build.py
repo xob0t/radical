@@ -1608,6 +1608,28 @@ def persistent_calls_list(p):
     return {"path": out.as_posix(), "sha256": sha256(out), "targets": len(targets)}
 
 
+def engine_classes_list(p):
+    """The engine classes of the native objects in the game's data (engine_classes.py), written to
+    <arch>/engine-classes.txt for RadicalDn2Cpp's --engine-classes: {"path", "sha256", "classes"}. None when the pack
+    names no data folder or the install isn't there."""
+    import engine_classes
+    game = p.game
+    if not game or p.pack is None or p.pack.data is None:
+        log("  engine classes: no game data folder; only the IL's")
+        return None
+    data = Path(game) / p.pack.data
+    if not data.is_dir():
+        log(f"  engine classes: no {data}; only the IL's")
+        return None
+    names, unreadable = engine_classes.scan(data)
+    for name, why in unreadable:
+        log(f"  engine classes: {name} unreadable ({why})")
+    out = p.arch_dir / "engine-classes.txt"
+    engine_classes.write_list(names, out)
+    log(f"  engine classes: {len(names)} in {data.name}'s class tables")
+    return {"path": out.as_posix(), "sha256": sha256(out), "classes": len(names)}
+
+
 def _explicit_keep_ui_toolkit(p, a):
     return bool(getattr(a, "dn2cpp_keep_ui_toolkit", False)) or bool(getattr(p.pack, "keep_ui_toolkit", False))
 
@@ -1686,6 +1708,10 @@ def dn2cpp_transpile(p, a):
     p.persistent_calls = persistent_calls_list(p)
     if p.persistent_calls:
         cmd += ["--persistent-calls", p.persistent_calls["path"]]
+    # Radical gives each native object of the data its class ID's managed class, which the IL needn't name.
+    p.engine_classes = engine_classes_list(p)
+    if p.engine_classes:
+        cmd += ["--engine-classes", p.engine_classes["path"]]
     run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
     for entry in preserve_entries:
         pl_path = Path(entry["path"])
@@ -1764,6 +1790,8 @@ def dn2cpp_convert_vita(p, a, after):
         extra["preserve_list"] = preserve_entries
     if getattr(p, "persistent_calls", None):
         extra["persistent_calls"] = p.persistent_calls
+    if getattr(p, "engine_classes", None):
+        extra["engine_classes"] = p.engine_classes
     if getattr(a, "dn2cpp_trim_reflection", False):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
@@ -2057,6 +2085,8 @@ def dn2cpp_build_pc(p, a, after):
         extra["preserve_list"] = preserve_entries
     if getattr(p, "persistent_calls", None):
         extra["persistent_calls"] = p.persistent_calls
+    if getattr(p, "engine_classes", None):
+        extra["engine_classes"] = p.engine_classes
     if getattr(a, "dn2cpp_trim_reflection", False):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):

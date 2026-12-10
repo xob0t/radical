@@ -19,6 +19,7 @@ var rootAssemblies = new List<string>();
 var preserveLists = new List<string>();
 var reflectionRoots = new List<string>();
 string? persistentCalls = null;
+string? engineClasses = null;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -38,6 +39,7 @@ for (int i = 0; i < args.Length; i++)
     else if (args[i] == "--root-assembly" && i + 1 < args.Length) rootAssemblies.Add(args[++i]);
     else if (args[i] == "--preserve-list" && i + 1 < args.Length) preserveLists.Add(args[++i]);
     else if (args[i] == "--persistent-calls" && i + 1 < args.Length) persistentCalls = args[++i];
+    else if (args[i] == "--engine-classes" && i + 1 < args.Length) engineClasses = args[++i];
     else if (!args[i].StartsWith("-", StringComparison.Ordinal) && string.IsNullOrEmpty(input)) input = args[i];
     else
     {
@@ -48,7 +50,7 @@ for (int i = 0; i < args.Length; i++)
 
 if (string.IsNullOrEmpty(input))
 {
-    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--persistent-calls <file>] [--direct-pinvoke '*'] [--keep-ui-toolkit] [--verbose]");
+    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--persistent-calls <file>] [--engine-classes <file>] [--direct-pinvoke '*'] [--keep-ui-toolkit] [--verbose]");
     return 2;
 }
 
@@ -105,6 +107,11 @@ bool stripUiToolkit = !keepUiToolkit && !AnyGameAssemblyReferencesUiElements(inp
 if (stripUiToolkit)
     Console.Error.WriteLine("ui toolkit: stripping unused UnityEngine.UIElements interop (pass --keep-ui-toolkit to keep)");
 
+if (engineClasses is not null && !File.Exists(engineClasses))
+{
+    Console.Error.WriteLine($"error: --engine-classes file not found: {engineClasses}");
+    return 2;
+}
 if (persistentCalls is not null && !File.Exists(persistentCalls))
 {
     Console.Error.WriteLine($"error: --persistent-calls file not found: {persistentCalls}");
@@ -137,7 +144,8 @@ var options = new TranspileOptions
     Verbose = verbose,
     Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists,
         trimEngineMetadata: trimReflection, invokerUnitDir: outDir, stripUiToolkit: stripUiToolkit,
-        persistentCallArgTypes: persistentCallArgTypes),
+        persistentCallArgTypes: persistentCallArgTypes,
+        dataEngineClasses: engineClasses is null ? null : File.ReadAllLines(engineClasses)),
 };
 
 return TranspileDriver.Run(options);
