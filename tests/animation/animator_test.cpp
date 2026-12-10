@@ -3581,6 +3581,114 @@ int main() {
             retire_object(a29);
             flush_graveyard();
         }
+        // 29c. An override switched while it sleeps: woken, it binds to the new override's curves. The old one's scale
+        //      curve leaves no slot behind to write its default over the script's scale.
+        {
+            auto curve = [](const char* name, uint32_t attr, float v) {
+                auto d = std::make_shared<anim::ClipData>();
+                anim::Binding b;
+                b.path = h("child");
+                b.type_id = 4;
+                b.attribute = attr;
+                b.curves = 3;
+                d->bindings = {b};
+                d->constants = {v, v, v};
+                return make_clip(name, 1, true, d);
+            };
+            AnimationClip* base_clip = curve("base29c", anim::kTransformPosition, 1);
+            AnimationClip* scale_clip = curve("scale29c", anim::kTransformScale, 2);
+            AnimationClip* pos_clip = curve("pos29c", anim::kTransformPosition, 3);
+            anim::StateMachine m;
+            m.states = {state("Loop29c", 0)};
+            auto* base = make_ctrl({base_clip}, {}, {m}, {anim::Layer{}});
+            auto make_ov = [&](AnimationClip* to) {
+                auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+                ov->base_controller = base;
+                ov->overrides = {{base_clip, to}};
+                return ov;
+            };
+            auto* ov_scale = make_ov(scale_clip);
+            auto* ov_pos = make_ov(pos_clip);
+            auto* a29 = make_animator("override sleeper", ov_scale);
+            auto* child = make_go("child", a29->game_object->transform())->transform();
+            a29->keep_state_on_disable = true;
+            step(2, 0.1f);
+            const bool scaled = near(child->local_scale.x, 2);
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            anim::set_controller(a29, ov_pos);
+            a29->enabled = true;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            child->local_scale = {5, 5, 5};
+            step(1, 0.1f);
+            anim::StateInfo info{};
+            anim::state_info(a29, 0, false, &info);
+            expect(scaled && near(child->local_position.x, 3) && near(child->local_scale.x, 5),
+                   "sleep 29c: an override switched while asleep is bound on waking, with no stale slot left");
+            expect(near(info.normalized_time, 0.4f), "sleep 29c: the state machine keeps its progress");
+            retire_object(child->game_object);
+            retire_object(a29->game_object);
+            retire_object(a29);
+            retire_object(ov_scale);
+            retire_object(ov_pos);
+            retire_object(base);
+            retire_object(base_clip);
+            retire_object(scale_clip);
+            retire_object(pos_clip);
+            flush_graveyard();
+        }
+
+        // 29d. A material curve that found no property binds again on waking: the renderer got a material with the
+        //      property while the Animator slept, which doesn't change the hierarchy's version.
+        {
+            const int32_t fade_id = render::property_id("_Fade");
+            auto* plain = new render::Material();
+            auto* fading = new render::Material();
+            fading->props.set_float(fade_id, 1.0f);
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = h("fx");
+            b.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+            b.type_id = int32_t(ClassID::SpriteRenderer);
+            b.custom_type = anim::kCustomRendererMaterial;
+            d->bindings = {b};
+            d->constants = {0.35f};
+            AnimationClip* mclip = make_clip("fade29d", 1, true, d);
+            anim::StateMachine m;
+            m.states = {state("Fade29d", 0)};
+            auto* mctrl = make_ctrl({mclip}, {}, {m}, {anim::Layer{}});
+            auto* a29 = make_animator("material sleeper", mctrl);
+            auto* sr = new render::SpriteRenderer();
+            sr->push_shared_material(plain);
+            GameObject* fx = make_go("fx", a29->game_object->transform());
+            fx->add_component(sr);
+            a29->keep_state_on_disable = true;
+            step(1, 0.1f);
+            const bool unbound = sr->property_block_if_any() == nullptr;
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            sr->set_shared_material(0, fading);
+            a29->enabled = true;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            const render::PropertySheet* pb = sr->property_block_if_any();
+            const render::PropValue* pv = pb ? pb->find(fade_id) : nullptr;
+            expect(unbound && pv && near(pv->as_float(), 0.35f),
+                   "sleep 29d: a material curve unbound before the sleep binds to the new material on waking");
+            retire_object(sr);
+            retire_object(fx);
+            retire_object(a29->game_object);
+            retire_object(a29);
+            retire_object(mctrl);
+            retire_object(mclip);
+            retire_object(plain);
+            retire_object(fading);
+            flush_graveyard();
+        }
+
         retire_object(ctrl29);
         retire_object(clip);
         flush_graveyard();

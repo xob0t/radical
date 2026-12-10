@@ -2835,13 +2835,19 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const float step = dt * a->speed;
     if (rt->revalidate) {
         // Back after a stretch of not running with its state kept. While the hierarchy under the Animator (children,
-        // components, names) and root motion are as they were, the binding resolves to the same slots: only what a
-        // fresh bind reads from the scene is taken again (rebind_values). Otherwise it binds again.
+        // components, names), root motion and the controller's binding plan (an override set or edited meanwhile
+        // gives another plan) are as they were, the binding resolves to the same slots: only what a fresh bind reads
+        // from the scene is taken again (rebind_values). Otherwise it binds again; the state machines keep their
+        // progress either way. Material curves always bind again: they resolve against the renderer's materials,
+        // which change without moving the hierarchy's version (as the bind cache leaves them out).
         rt->revalidate = false;
         const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
-        if (rt->bound && root && root->instance_id == rt->bound_root_id &&
-            root->subtree_structure_version == rt->bound_root_version &&
-            a->apply_root_motion == rt->bound_apply_root_motion) {
+        bool keep = rt->bound && root && root->instance_id == rt->bound_root_id &&
+                    root->subtree_structure_version == rt->bound_root_version &&
+                    a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
+                    !rt->compiled_plan->has_material_bindings && controller_live(a);
+        if (keep) keep = compiled_controller_bindings(a->controller).get() == rt->compiled_plan.get();
+        if (keep) {
             rebind_values(*rt, flush_epoch);
         } else {
             rt->bound = false;
