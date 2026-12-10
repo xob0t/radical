@@ -344,8 +344,8 @@ def run_route(job):
     cmd += ["--work", str(work), "--schemas", str(job["schemas"]), "--frames", str(r["frames"])]
     if r.get("args"):
         cmd += ["--"] + [expand_vars(str(a), ctx) for a in r["args"]]
-    (out / "cmd.json").write_text(json.dumps({"cmd": cmd, "env": {k: env[k] for k in env if k.startswith(
-        ("RADICAL_", "RUBINITE_", "MRB_"))}}, indent=1) + "\n", encoding="utf-8")
+    (out / "cmd.json").write_text(json.dumps({"cmd": cmd, "env": {k: env[k] for k in env if k.startswith("RADICAL_")
+                                                     or k in job["env"]}}, indent=1) + "\n", encoding="utf-8")
     t0 = time.time()
     timeout = max(900, r["frames"] * 0.1)
     with open(out / "stdout.txt", "wb") as so:
