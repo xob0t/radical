@@ -76,6 +76,8 @@ struct State {
     std::string streaming_assets_path;
 };
 extern State state;
+// UnityEngine.Random's four state words (bindings/math.cpp), for observers such as player/state_hash.h.
+void random_state_words(uint32_t out[4]);
 
 // Creates a GameObject with a Transform. When `managed` is given (new GameObject(...) in
 // script code), binds it as the wrapper; otherwise a wrapper is made on demand.
