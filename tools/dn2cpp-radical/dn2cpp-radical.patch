@@ -233,10 +233,18 @@ index 66149bc..2f41f4c 100644
  Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
  Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_exceptions.cpp b/runtime/core/dn2cpp_exceptions.cpp
-index e49904d..49691f0 100644
+index e49904d..6737dfd 100644
 --- a/runtime/core/dn2cpp_exceptions.cpp
 +++ b/runtime/core/dn2cpp_exceptions.cpp
-@@ -188,8 +188,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
+@@ -6,6 +6,7 @@
+ #include "dn2cpp_core.h"
+ #include <algorithm>
+ #include <chrono>  // DateTime.Now/UtcNow wall clock
++#include <deque>   // stack-trace index rows: grow without reallocation copies
+ #include <ctime>   // localtime_r for DateTime.Now local components
+ #include <string>  // Path/File/Environment helpers
+ #include <vector>  // Path.GetFullPath segment stack
+@@ -188,8 +189,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
          if ((*pp)->obj == obj)
          {
              Dn2CppInflightExcNode* dead = *pp;
@@ -246,7 +254,7 @@ index e49904d..49691f0 100644
              dead->next = nullptr;
              g_inflight_exc_count--;
              return;
-@@ -1330,58 +1330,67 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
+@@ -1330,57 +1331,72 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
      static Dn2CppExcFrameIndex& state = dn2cpp_never_destroyed<Dn2CppExcFrameIndex>();
      std::call_once(state.once, []
      {
@@ -254,7 +262,10 @@ index e49904d..49691f0 100644
 -        auto add = [&rows](Dn2CppMetadataTable<Dn2CppMethodInfo> table, int32_t count)
 +        // Packed metadata decodes a row on every handle dereference: decode
 +        // each type's reflection and each method row once here, and sort on
-+        // the copied keys (the names point into static pools).
++        // the copied keys (the names point into static pools). A deque holds
++        // the rows so growth never keeps two copies alive, and the index is
++        // reserved at its exact size: the peak is one row per method plus
++        // one entry per distinct body.
 +        struct Row
 +        {
 +            uintptr_t fn;
@@ -263,7 +274,7 @@ index e49904d..49691f0 100644
 +            const char* name;
 +            int32_t paramCount;
 +        };
-+        std::vector<Row> rows;
++        std::deque<Row> rows;
 +        auto add = [&rows](Dn2CppMetadataHandle<Dn2CppMethodInfo> handle)
          {
 -            for (int32_t i = 0; i < count; i++)
@@ -319,7 +330,11 @@ index e49904d..49691f0 100644
 -                return a.mi->paramCount < b.mi->paramCount;
 +                return a.paramCount < b.paramCount;
              });
-+        state.entries.reserve(rows.size());
++        size_t distinct = 0;
++        for (size_t i = 0; i < rows.size(); i++)
++            if (i == 0 || rows[i - 1].fn != rows[i].fn)
++                distinct++;
++        state.entries.reserve(distinct);
          for (size_t i = 0; i < rows.size(); i++)
          {
 -            if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
@@ -337,10 +352,8 @@ index e49904d..49691f0 100644
 -            state.entries.push_back(rows[i]);
 +            state.entries.push_back({ rows[i].fn, rows[i].mi, false });
          }
-+        state.entries.shrink_to_fit();
      });
      return state.entries;
- }
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
 index e4dd0c8..7304ce0 100644
 --- a/runtime/core/dn2cpp_gc.cpp

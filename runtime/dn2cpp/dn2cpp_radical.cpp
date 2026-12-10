@@ -1922,10 +1922,17 @@ RADICAL_DN2CPP_EXPORT void il2cpp_format_stack_trace(const Il2CppException* ex, 
     if (!ex) return;
     // The trace dn2cpp stamped at throw (function entries from the unwinder), resolved against the reflection
     // method table only now, when it is printed: a throw costs one stack capture, a run without one costs nothing.
-    Dn2CppString* trace = dn2cpp_exception_stacktrace(reinterpret_cast<Dn2CppObject*>(const_cast<Il2CppException*>(ex)));
-    if (!trace) return;
-    std::string s = utf16_to_utf8(trace->chars, trace->length);
-    std::snprintf(output, static_cast<size_t>(output_size), "%s", s.c_str());
+    // Called while reporting an exception the caller already caught: the first call builds dn2cpp's frame index, and
+    // a failure there (out of memory, malformed metadata) must not escape into that report.
+    try {
+        Dn2CppString* trace =
+            dn2cpp_exception_stacktrace(reinterpret_cast<Dn2CppObject*>(const_cast<Il2CppException*>(ex)));
+        if (!trace) return;
+        std::string s = utf16_to_utf8(trace->chars, trace->length);
+        std::snprintf(output, static_cast<size_t>(output_size), "%s", s.c_str());
+    } catch (...) {
+        std::snprintf(output, static_cast<size_t>(output_size), "%s", "(no stack)");
+    }
 }
 
 RADICAL_DN2CPP_EXPORT void il2cpp_raise_exception(Il2CppException* ex) {
