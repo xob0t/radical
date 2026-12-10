@@ -887,6 +887,8 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
 
 // dn2cpp delegates are called straight through their method pointer, so they count as managed
 // dispatch here (managed::DispatchScope) as managed::invoke does.
+// A dn2cpp delegate's method always takes the target first: an instance method's `this`, or, for a static method,
+// the null target its generated adapter (dgadap_*) drops before calling the method.
 void invoke_dn2cpp_scene_cb1(Il2CppObject* del, int32_t a) {
     if (!del) return;
     managed::DispatchScope dispatch;
@@ -897,8 +899,7 @@ void invoke_dn2cpp_scene_cb1(Il2CppObject* del, int32_t a) {
     auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
     if (prev) invoke_dn2cpp_scene_cb1(prev, a);
     if (!method) return;
-    if (target) reinterpret_cast<void (*)(void*, int32_t)>(method)(target, a);
-    else reinterpret_cast<void (*)(int32_t)>(method)(a);
+    reinterpret_cast<void (*)(void*, int32_t)>(method)(target, a);
 }
 
 void invoke_dn2cpp_scene_cb2(Il2CppObject* del, int32_t a, int32_t b) {
@@ -911,8 +912,7 @@ void invoke_dn2cpp_scene_cb2(Il2CppObject* del, int32_t a, int32_t b) {
     auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
     if (prev) invoke_dn2cpp_scene_cb2(prev, a, b);
     if (!method) return;
-    if (target) reinterpret_cast<void (*)(void*, int32_t, int32_t)>(method)(target, a, b);
-    else reinterpret_cast<void (*)(int32_t, int32_t)>(method)(a, b);
+    reinterpret_cast<void (*)(void*, int32_t, int32_t)>(method)(target, a, b);
 }
 
 SceneLoadedObserver g_scene_loaded_observer = nullptr;
@@ -1430,11 +1430,8 @@ void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg) {
     auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
     if (prev) invoke_dn2cpp_action1(prev, arg);
     if (!method) return;
-    if (target) {
-        reinterpret_cast<void (*)(void*, void*)>(method)(target, arg);
-    } else {
-        reinterpret_cast<void (*)(void*)>(method)(arg);
-    }
+    // The target goes first even when null (a static handler's adapter), as invoke_dn2cpp_scene_cb1 says.
+    reinterpret_cast<void (*)(void*, void*)>(method)(target, arg);
 }
 
 void send_director_event(PlayableDirector* pd, const char* method_name, const char* field_name) {

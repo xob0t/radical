@@ -240,8 +240,8 @@ std::string join(const std::vector<std::string>& v) {
     return out;
 }
 
-// dn2cpp static delegate targets (no target pointer -> signature void(Il2CppObject*)).
-void dn2cpp_pre_cull_sub1(Il2CppObject* cam_wrapper) {
+// dn2cpp static delegate targets: f_method takes the (unused, null) target first, as dn2cpp's dgadap_* adapters do.
+void dn2cpp_pre_cull_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
     const std::string name = cam_name_of_wrapper(cam_wrapper);
     record(name + ":dn.onPreCull1");
     if (g_frame_idx == 3 && name == "CamA") {
@@ -250,15 +250,15 @@ void dn2cpp_pre_cull_sub1(Il2CppObject* cam_wrapper) {
     }
 }
 
-void dn2cpp_pre_cull_sub2(Il2CppObject* cam_wrapper) {
+void dn2cpp_pre_cull_sub2(void* /*target*/, Il2CppObject* cam_wrapper) {
     record(cam_name_of_wrapper(cam_wrapper) + ":dn.onPreCull2");
 }
 
-void dn2cpp_pre_render_sub1(Il2CppObject* cam_wrapper) {
+void dn2cpp_pre_render_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
     record(cam_name_of_wrapper(cam_wrapper) + ":dn.onPreRender");
 }
 
-void dn2cpp_post_render_sub1(Il2CppObject* cam_wrapper) {
+void dn2cpp_post_render_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
     record(cam_name_of_wrapper(cam_wrapper) + ":dn.onPostRender");
 }
 
