@@ -261,6 +261,34 @@ int main() {
         t->source = {};
     }
 
+    // Resources.UnloadAsset: a texture that is still its asset's data drops its pixels and stored texels and reads them
+    // again on next use; one made or changed at run time has nothing to come back from and keeps them.
+    {
+        auto* t = new Texture2D();
+        t->source = serialize::ObjectRef{reinterpret_cast<serialize::SerializedFile*>(&w), 1};
+        t->source_loaded = true;
+        t->readable = false;
+        t->width = t->height = 4;
+        t->stored_width = t->stored_height = 2;
+        t->stored_mips = 1;
+        t->pixels.assign(16, 7);
+        t->dirty = false;
+        expect(t->unload_asset_data(), "UnloadAsset: an asset texture unloads");
+        expect(t->pixels.empty() && !t->source_loaded && t->dirty && t->stored_width == 0 && t->stored_mips == 0 &&
+                   t->width == 4 && t->source,
+               "UnloadAsset: pixels and stored texels go; size and source stay, so the next use reads it again");
+        expect(t->unload_asset_data(), "UnloadAsset: unloading an unloaded texture is fine");
+        t->source = {};
+
+        auto* r = new Texture2D();
+        r->reinitialize(2, 2, false, 0xffffffffu);
+        expect(!r->unload_asset_data() && r->pixels.size() == 16, "UnloadAsset: a run-time texture keeps its pixels");
+        r->source = serialize::ObjectRef{reinterpret_cast<serialize::SerializedFile*>(&w), 1};
+        r->source_loaded = false;
+        r->reinitialize(2, 2, false, 0);  // a script's write detaches the asset
+        expect(!r->unload_asset_data() && r->pixels.size() == 16, "UnloadAsset: a texture a script changed keeps it");
+    }
+
     fs::remove_all(root);
     if (g_failed) return 1;
     std::printf("texture_subst: all passed\n");

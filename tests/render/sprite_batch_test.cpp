@@ -4769,5 +4769,20 @@ int main() {
         set_device_for_test(nullptr);
     }
 
+    // Mesh::positions_collapsed: all vertices at one point (an emptied TextMeshPro mesh) draw nothing; one apart, or
+    // a mesh with no vertices, doesn't count; the answer follows the mesh's revision.
+    {
+        auto* m = new Mesh();
+        expect(!m->positions_collapsed(), "positions_collapsed: no vertices");
+        const Vector3 same[4] = {{2, 3, 0}, {2, 3, 0}, {2, 3, 0}, {2, 3, 0}};
+        m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(same), 4);
+        expect(m->positions_collapsed(), "positions_collapsed: four vertices at one point");
+        const Vector3 apart[4] = {{2, 3, 0}, {2, 3, 0}, {2, 3, 1}, {2, 3, 0}};
+        m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(apart), 4);
+        expect(!m->positions_collapsed(), "positions_collapsed: one vertex apart (new revision)");
+        retire_object(m);
+        flush_graveyard();
+    }
+
     return radical::test::summary("sprite_batch");
 }
