@@ -189,6 +189,16 @@ int main() {
         only9.layer_mask = 1 << 9;
         hits = raycast({0, 0}, {1, 0}, 100, only9);
         expect(hits.size() == 1 && hits[0].collider == sc, "layer mask keeps layer 9 only");
+        // A layer change shows in the next query, before any step (queries filter fixtures by a copy of the layer).
+        wall->layer = 9;
+        bump_layer_generation();
+        expect(raycast({0, 0}, {1, 0}, 100, only9).size() == 2, "the wall moved to layer 9");
+        std::vector<Collider2D*> on9;
+        overlap_shape(1, {5, 0}, {0.5f, 0.5f}, 0, 0, only9, on9);
+        expect(on9.size() == 1 && on9[0] == wc, "overlap sees the wall on layer 9");
+        wall->layer = 8;
+        bump_layer_generation();
+        expect(raycast({0, 0}, {1, 0}, 100, only9).size() == 1, "and back on layer 8");
         expect(raycast({0, 0}, {-1, 0}, 100, all).empty(), "ray the other way misses");
         expect(raycast({0, 0}, {1, 0}, 1, all).empty(), "short ray misses");
         expect(raycast({0, 10}, {1, 0}, 100, all).empty(), "ray above misses");
@@ -207,6 +217,33 @@ int main() {
                 std::to_string(cast[0].distance) + ", n " + std::to_string(cast[0].normal.x)) + ")").c_str());
         cast = shape_cast(1, {0, 0}, {1, 1}, 0, 0, {1, 0}, 100, no_triggers);
         expect(cast.size() == 1 && std::fabs(cast[0].distance - 4.0f) < 0.03f, "BoxCast");
+        // The first hit (Physics2D.Raycast's), the ray clipped as it goes, is raycast()'s first.
+        Hit first;
+        expect(raycast_first({0, 0}, {1, 0}, 100, all, first) && first.collider == sc &&
+                   std::fabs(first.distance - 1.5f) < 0.02f && std::fabs(first.fraction - 0.015f) < 1e-3f,
+               "first hit: the trigger");
+        expect(raycast_first({0, 0}, {1, 0}, 100, no_triggers, first) && first.collider == wc, "first hit: the wall");
+        expect(raycast_first({5, 0}, {1, 0}, 100, no_triggers, first) && first.collider == wc && first.fraction == 0,
+               "first hit from inside");
+        expect(!raycast_first({0, 10}, {1, 0}, 100, all, first), "first hit: none above");
+        // The legacy queries' depth range -inf..inf keeps every z; a finite range still filters by z.
+        ContactFilter legacy = all;
+        legacy.use_depth = true;
+        expect(raycast({0, 0}, {1, 0}, 100, legacy).size() == 2, "depth -inf..inf keeps all");
+        legacy.use_outside_depth = true;
+        expect(raycast({0, 0}, {1, 0}, 100, legacy).empty(), "nothing is outside -inf..inf");
+        legacy.use_outside_depth = false;
+        legacy.min_depth = 1;
+        legacy.max_depth = 2;
+        expect(raycast({0, 0}, {1, 0}, 100, legacy).empty(), "depth 1..2 leaves out z 0");
+        // A query's output vector is reused: cleared, then filled.
+        std::vector<Collider2D*> found{wc, wc, wc};
+        overlap_shape(0, {3.5f, 0}, {1.1f, 1.1f}, 0, 0, all, found);
+        expect(found.size() == 2, "overlap into a used vector");
+        overlap_collider(sc, all, found);
+        expect(found.empty(), "the sensor overlaps nothing");
+        overlap_shape(1, {5, 0}, {0.5f, 0.5f}, 0, 0, all, found);
+        expect(found.size() == 1 && found[0] == wc, "a box inside the wall");
         Vector2 lo, hi;
         expect(collider_bounds(wc, lo, hi) && std::fabs(lo.x - 4.5f) < 1e-3f && std::fabs(hi.y - 2) < 1e-3f, "bounds");
         // A disabled collider leaves queries at once.

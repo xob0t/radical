@@ -850,6 +850,9 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
         b2FixtureDef fd;
         fd.shape = s.shape.get();
         fd.isSensor = c->is_trigger;
+        // The collider's layer, for queries to reject a fixture without reading its collider (detail::fixture_layer).
+        // Contacts never read it: Filter::ShouldCollide decides them.
+        fd.filter.groupIndex = int16(detail::layer_of(c) & 31);
         fd.density =
             c->is_trigger ? 0.0f : s.density * (rb && rb->use_auto_mass ? std::max(0.0f, c->density) : 1.0f);
         fd.friction = c->friction;
@@ -2766,7 +2769,10 @@ void frame_update(float dt, double time) {
 
 void sync_transforms() { sync(true); }
 
-void prepare_query() { sync(settings().auto_sync_transforms); }
+void prepare_query() {
+    sync(settings().auto_sync_transforms);
+    detail::sync_fixture_layers();
+}
 
 void mark_dirty() { g_dirty_all = true; }
 
@@ -3047,6 +3053,19 @@ Collider2D* collider_of(const b2Fixture* f) {
     return f ? reinterpret_cast<Collider2D*>(f->GetUserData().pointer) : nullptr;
 }
 const std::vector<Collider2D*>& colliders() { return g_colliders; }
+
+// The layer build_fixtures put in each fixture's filter groupIndex, brought up to date after GameObject.layer changes
+// (written in place: b2Fixture::SetFilterData would also refilter contacts and touch proxies, changing the step).
+uint64_t g_fixture_layer_gen = 0;
+void sync_fixture_layers() {
+    const uint64_t gen = layer_generation();
+    if (gen == g_fixture_layer_gen) return;
+    g_fixture_layer_gen = gen;
+    for (Collider2D* c : g_colliders) {
+        const int16 layer = int16(layer_of(c) & 31);
+        for (b2Fixture* f : c->fixtures) const_cast<b2Filter&>(f->GetFilterData()).groupIndex = layer;
+    }
+}
 const std::vector<Rigidbody2D*>& bodies() { return g_bodies; }
 bool in_world(const Collider2D* c) { return c && c->host && !c->fixtures.empty() && c->host->IsEnabled(); }
 int32_t layer_of(const Collider2D* c) { return c && c->game_object ? c->game_object->layer : 0; }

@@ -3,6 +3,7 @@
 
 #include <vector>
 
+#include "box2d/b2_fixture.h"
 #include "physics2d/physics2d.h"
 
 class b2World;
@@ -18,5 +19,9 @@ const std::vector<Rigidbody2D*>& bodies();
 bool in_world(const Collider2D* c);
 int32_t layer_of(const Collider2D* c);
 float depth_of(const Collider2D* c);  // its Transform's world z
+// Before a query reads fixture_layer: every fixture's layer as its collider's GameObject has it now.
+void sync_fixture_layers();
+// A fixture's collider's layer (kept in its filter's groupIndex), read without touching the collider.
+inline int32_t fixture_layer(const b2Fixture* f) { return f->GetFilterData().groupIndex & 31; }
 
 }  // namespace radical::physics2d::detail
