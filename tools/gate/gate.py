@@ -447,8 +447,10 @@ def compare(base, cand, route):
             firsts.append(min(fr))
         notes.append(f"{len(bad)}/{len(set(shots_b) | set(shots_c))} shots differ ({', '.join(bad[:3])}"
                      + (", ..." if len(bad) > 3 else "") + ")")
-    elif route.get("shots") and not shots_b:
-        notes.append("no shots written")
+    want = set(route.get("shots") or [])
+    got = {shot_frame(n) for n in set(shots_b) | set(shots_c)}
+    if want - got:
+        notes.append(f"no shot at {', '.join(str(f) for f in sorted(want - got))}")
     if base["death"] != cand["death"]:
         notes.append(f"death frame {base['death']}→{cand['death']}")
         if base["death"] and cand["death"]:
@@ -562,6 +564,9 @@ def main(argv=None):
     ap.add_argument("--list", action="store_true", help="print the registered games and routes and exit")
     a = ap.parse_args(argv)
     t_start = time.time()
+    for stream in (sys.stdout, sys.stderr):  # the table has arrows; a Windows console may be cp1251/cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
     cfg = local_config.load()
     reg = load_registry(cfg)

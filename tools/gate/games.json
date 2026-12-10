@@ -20,9 +20,9 @@
       "colab": true,
       "routes": {
         "beast-1500": {"tier": "fast", "input": "tools/reference-capture/routes/beast-win.txt",
-                       "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 1500, "shots": [1000, 1500]},
+                       "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 1500, "shots": [1000, 1499]},
         "eyes-tree-1500": {"tier": "fast", "input": "tools/reference-capture/routes/eyes-tree-win.txt",
-                           "calls": "tools/reference-capture/routes/eyes-tree-win-calls.txt", "frames": 1500, "shots": [1000, 1500]},
+                           "calls": "tools/reference-capture/routes/eyes-tree-win-calls.txt", "frames": 1500, "shots": [1000, 1499]},
         "beast-win": {"tier": "full", "input": "tools/reference-capture/routes/beast-win.txt",
                       "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 16025, "death": 2765, "shots": [1500, 2900]},
         "witch-win": {"tier": "full", "input": "tools/reference-capture/routes/witch-win.txt",
