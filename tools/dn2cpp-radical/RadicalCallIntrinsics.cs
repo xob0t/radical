@@ -92,15 +92,22 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         return $"static_cast<{targetCpp}>({entry.Expr})";
     }
 
-    private static bool TryEmitBinaryFormatterCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
-    {
-        if (callee.IsStatic)
-            return false;
-        if (callee.DeclaringClass.FullName != "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter")
-            return false;
+    private static bool IsBinaryFormatterSerialize(MethodInfo callee) =>
+        !callee.IsStatic
+        && callee.DeclaringClass.FullName == "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter"
+        && callee.Name == "Serialize" && callee.Signature.ParameterTypes.Length is 2 or 3;
 
+    private static bool IsBinaryFormatterDeserialize(MethodInfo callee) =>
+        !callee.IsStatic
+        && callee.DeclaringClass.FullName == "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter"
+        && callee.Name is "Deserialize" or "UnsafeDeserialize"
+        && callee.Signature.ParameterTypes.Length is 1 or 2
+        && !callee.Signature.ReturnType.IsVoid;
+
+    private static void EmitBinaryFormatterCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
+    {
         var ps = callee.Signature.ParameterTypes;
-        if (callee.Name == "Serialize" && (ps.Length == 2 || ps.Length == 3))
+        if (IsBinaryFormatterSerialize(callee))
         {
             StackEntry? headers = ps.Length == 3 ? mc.Pop() : null;
             StackEntry graph = mc.Pop();
@@ -117,12 +124,9 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 sb.Append("dn2cpp_null_check(_bf_self); ");
             sb.Append("dn2cpp_radical_bf_serialize(_bf_stream, _bf_graph); }");
             mc.Emit(sb.ToString());
-            return true;
+            return;
         }
 
-        if ((callee.Name == "Deserialize" || callee.Name == "UnsafeDeserialize")
-            && (ps.Length == 1 || ps.Length == 2)
-            && !callee.Signature.ReturnType.IsVoid)
         {
             StackEntry? handler = ps.Length == 2 ? mc.Pop() : null;
             StackEntry stream = mc.Pop();
@@ -138,20 +142,22 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 sb.Append("dn2cpp_null_check(_bf_self); ");
             sb.Append("return dn2cpp_radical_bf_deserialize(_bf_stream); }())");
             mc.Push(StackKind.Ref, "Dn2CppObject*", sb.ToString());
-            return true;
         }
-
-        return false;
     }
 
-    public bool TryEmitCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
+    // Selecting a lowering emits nothing: dn2cpp also asks it for the methods a delegate, an address or reflection
+    // binds, and replays the lowering as that method's own body.
+    public Action<MethodCompiler>? ResolveCall(MethodInfo callee, bool isCallvirt)
     {
-        if (TryEmitBinaryFormatterCall(mc, callee, isCallvirt))
-            return true;
-
+        if (IsBinaryFormatterSerialize(callee) || IsBinaryFormatterDeserialize(callee))
+            return mc => EmitBinaryFormatterCall(mc, callee, isCallvirt);
         if (!IsRadicalInternalCall(callee.DeclaringClass, callee))
-            return false;
+            return null;
+        return mc => EmitIcall(mc, callee);
+    }
 
+    private void EmitIcall(MethodCompiler mc, MethodInfo callee)
+    {
         var sig = callee.Signature;
         int argc = sig.ParameterTypes.Length;
         var popped = new StackEntry[argc];
@@ -214,8 +220,6 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 $"return {retExpr}; }}())";
             mc.Push(CppTypes.KindOf(sig.ReturnType), dnCpp, lambda);
         }
-
-        return true;
     }
 
     public bool TryEmitNewobj(MethodCompiler mc, MethodInfo ctor) => false;

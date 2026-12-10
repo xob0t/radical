@@ -1,32 +1,8 @@
-diff --git a/gates/fixtures/console-handles.cpp b/gates/fixtures/console-handles.cpp
-index f7fa1a5..a6a4ab6 100644
---- a/gates/fixtures/console-handles.cpp
-+++ b/gates/fixtures/console-handles.cpp
-@@ -13,6 +13,7 @@ const std::size_t dn2cpp_metadata_block_count = 0;
- // This native probe supplies the empty generated-image tables required by the runtime.
- const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
-diff --git a/gates/fixtures/reflection-metadata-codec.cpp b/gates/fixtures/reflection-metadata-codec.cpp
-index 35b63f6..e40b0c8 100644
---- a/gates/fixtures/reflection-metadata-codec.cpp
-+++ b/gates/fixtures/reflection-metadata-codec.cpp
-@@ -1165,6 +1165,7 @@ const std::size_t dn2cpp_metadata_block_count = 129;
- // This native probe supplies the empty generated-image tables required by the runtime.
- const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
 diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
-index 822188c..79cb1d3 100644
+index e90fae7..64ce095 100644
 --- a/runtime/CMakeLists.txt
 +++ b/runtime/CMakeLists.txt
-@@ -471,7 +471,16 @@ else()
+@@ -487,7 +487,16 @@ else()
          else()
              set(_dn2cpp_gc_root "${DN2CPP_ROOT}/third_party/bdwgc")
          endif()
@@ -45,10 +21,10 @@ index 822188c..79cb1d3 100644
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 66149bc..2f41f4c 100644
+index d0c882a..31fb104 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
-@@ -35,12 +35,13 @@
+@@ -36,12 +36,13 @@
  #endif
  
  // Placement qualifier for a data-segment global that can hold a live pointer to
@@ -66,15 +42,17 @@ index 66149bc..2f41f4c 100644
  #define DN2CPP_GC_STATIC_ROOT __attribute__((section("dn2cpp_roots")))
  #else
  #define DN2CPP_GC_STATIC_ROOT
-@@ -2057,6 +2058,7 @@ struct Dn2CppTypeRegEntry
+@@ -2150,6 +2151,9 @@ struct Dn2CppTypeRegistryInfo
+     const Dn2CppTypeForwarder* forwarders;
+     const char* namePool;
+     const char* const* literalNames;
++    // Rows [arrayStart, count) hold the static array types, the only rows
++    // dn2cpp_find_array_ti_rank indexes. 0 (a zero-initialized info) indexes all.
++    int32_t arrayStart;
  };
- extern const Dn2CppTypeRegEntry dn2cpp_type_registry[];
- extern const int32_t dn2cpp_type_registry_count;
-+extern const int32_t dn2cpp_type_registry_array_start;
- struct Dn2CppTypeForwarder
- {
-     const char* name;
-@@ -3570,6 +3572,14 @@ void dn2cpp_gc_set_incremental_default(int on);
+ extern const Dn2CppTypeRegistryInfo dn2cpp_type_registry_info;
+ inline const char* Dn2CppTypeRegEntry::plain_name() const
+@@ -3672,6 +3676,14 @@ void dn2cpp_gc_set_incremental_default(int on);
  // dn2cpp_runtime_init. Passing 0 or 1 selects the mode, while any other value
  // clears the override. The platform's force-off policy still applies last.
  void dn2cpp_gc_set_incremental_startup_override(int on);
@@ -89,7 +67,7 @@ index 66149bc..2f41f4c 100644
  // Default the collector to Apple self-roots mode (default off): disable Boehm's
  // dynamic-library scanning and register only the runtime image's __DATA as
  // static roots. The Godot hosts call this with 1 before managed init — a
-@@ -4781,10 +4791,16 @@ void* dn2cpp_alloc_atomic(size_t size);
+@@ -4937,10 +4949,16 @@ void* dn2cpp_alloc_atomic(size_t size);
  void* dn2cpp_alloc_pinned(size_t size);
  void dn2cpp_free_pinned(void* p);
  
@@ -110,7 +88,7 @@ index 66149bc..2f41f4c 100644
  //
  // Barrier every managed-reference store rather than reasoning about the
  // target's colour: a just-allocated object is not reliably white, since mark
-@@ -4797,19 +4813,19 @@ void dn2cpp_gc_write_barrier_if_heap(void* address);
+@@ -4953,19 +4971,19 @@ void dn2cpp_gc_write_barrier_if_heap(void* address);
  template <typename T>
  inline void dn2cpp_gc_store_ref(T** slot, T* value)
  {
@@ -133,7 +111,7 @@ index 66149bc..2f41f4c 100644
  }
  
  // Reference-bearing bulk moves must use this rather than raw memmove.
-@@ -5438,6 +5454,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
+@@ -5594,6 +5612,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
  // value (0..29) from a two-level BMP table generated from the real .NET
  // data (dn2cpp_unicode_category.cpp); exact for every BMP code point.
  int32_t dn2cpp_char_unicode_category(char16_t c);
@@ -142,7 +120,7 @@ index 66149bc..2f41f4c 100644
  
  // Common System.String members (ordinal). UTF-16 code-unit based; the
  // ignore-case comparisons use the exact BMP ordinal fold, and ToUpper/
-@@ -5501,6 +5519,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
+@@ -5657,6 +5677,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
  int32_t dn2cpp_str_lastindexofany(Dn2CppString* s, const char16_t* set, int32_t setLen,
                                    int32_t start, int32_t count);
  Dn2CppString* dn2cpp_str_to_case(Dn2CppString* s, int32_t toUpper);
@@ -150,7 +128,7 @@ index 66149bc..2f41f4c 100644
  Dn2CppString* dn2cpp_str_replace_char(Dn2CppString* s, char16_t oldc, char16_t newc);
  Dn2CppString* dn2cpp_str_replace_str(Dn2CppString* s, Dn2CppString* oldValue, Dn2CppString* newValue);
  // Replace(string, string, StringComparison): Ordinal (4) / OrdinalIgnoreCase
-@@ -6230,17 +6249,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
+@@ -6386,17 +6407,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
          dn2cpp_throw_argument_null_param("callBack");
      auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
          dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
@@ -171,7 +149,7 @@ index 66149bc..2f41f4c 100644
      return dn2cpp_threadpool_queue(del, nullptr);
  }
  // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
-@@ -7346,6 +7365,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7502,6 +7523,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -187,7 +165,7 @@ index 66149bc..2f41f4c 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7354,14 +7382,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7510,14 +7540,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -208,7 +186,7 @@ index 66149bc..2f41f4c 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -7771,7 +7805,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -7927,7 +7963,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -219,7 +197,7 @@ index 66149bc..2f41f4c 100644
      return arr;
  }
  
-@@ -8604,6 +8641,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
+@@ -8762,6 +8801,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
  // setter, as .NET's OS-installed-language answer is.
  const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui();
  void dn2cpp_culture_set_current_ui(const Dn2CppNumberFormatInfo* c);
@@ -233,18 +211,10 @@ index 66149bc..2f41f4c 100644
  Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
  Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_exceptions.cpp b/runtime/core/dn2cpp_exceptions.cpp
-index e49904d..6737dfd 100644
+index ac7145b..1e86e72 100644
 --- a/runtime/core/dn2cpp_exceptions.cpp
 +++ b/runtime/core/dn2cpp_exceptions.cpp
-@@ -6,6 +6,7 @@
- #include "dn2cpp_core.h"
- #include <algorithm>
- #include <chrono>  // DateTime.Now/UtcNow wall clock
-+#include <deque>   // stack-trace index rows: grow without reallocation copies
- #include <ctime>   // localtime_r for DateTime.Now local components
- #include <string>  // Path/File/Environment helpers
- #include <vector>  // Path.GetFullPath segment stack
-@@ -188,8 +189,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
+@@ -190,8 +190,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
          if ((*pp)->obj == obj)
          {
              Dn2CppInflightExcNode* dead = *pp;
@@ -254,82 +224,49 @@ index e49904d..6737dfd 100644
              dead->next = nullptr;
              g_inflight_exc_count--;
              return;
-@@ -1330,57 +1331,72 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
-     static Dn2CppExcFrameIndex& state = dn2cpp_never_destroyed<Dn2CppExcFrameIndex>();
+@@ -1373,14 +1373,14 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
      std::call_once(state.once, []
      {
--        std::vector<Dn2CppExcFrameEntry> rows;
--        auto add = [&rows](Dn2CppMetadataTable<Dn2CppMethodInfo> table, int32_t count)
-+        // Packed metadata decodes a row on every handle dereference: decode
-+        // each type's reflection and each method row once here, and sort on
-+        // the copied keys (the names point into static pools). A deque holds
-+        // the rows so growth never keeps two copies alive, and the index is
-+        // reserved at its exact size: the peak is one row per method plus
-+        // one entry per distinct body.
-+        struct Row
-+        {
-+            uintptr_t fn;
-+            Dn2CppMetadataHandle<Dn2CppMethodInfo> mi;
-+            const char* decl;
-+            const char* name;
-+            int32_t paramCount;
-+        };
-+        std::deque<Row> rows;
-+        auto add = [&rows](Dn2CppMetadataHandle<Dn2CppMethodInfo> handle)
+         std::vector<Dn2CppExcFrameEntry> rows;
++        // A packed row decodes on every dereference: decode each method row
++        // and each type's reflection once.
+         auto addMethod = [&rows](Dn2CppMetadataHandle<Dn2CppMethodInfo> mi)
          {
--            for (int32_t i = 0; i < count; i++)
--                if (table[i]->fnPtr != nullptr)
--                    rows.push_back({ reinterpret_cast<uintptr_t>(table[i]->fnPtr), table[i], false });
-+            const Dn2CppMethodInfo m = *handle;
-+            if (m.fnPtr == nullptr)
-+                return;
-+            const char* decl = m.declaringType != nullptr ? m.declaringType->name : nullptr;
-+            rows.push_back({ reinterpret_cast<uintptr_t>(m.fnPtr), handle,
-+                decl != nullptr ? decl : "", m.name != nullptr ? m.name : "", m.paramCount });
+-            if (mi->fnPtr != nullptr)
+-            {
+-                const auto* owner = mi->declaringType;
+-                rows.push_back({ reinterpret_cast<uintptr_t>(mi->fnPtr),
+-                    owner, nullptr, mi->name, false });
+-            }
++            const Dn2CppMethodInfo m = *mi;
++            if (m.fnPtr != nullptr)
++                rows.push_back({ reinterpret_cast<uintptr_t>(m.fnPtr),
++                    m.declaringType, nullptr, m.name, false });
          };
-         for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
+         auto add = [&addMethod](Dn2CppMetadataTable<Dn2CppMethodInfo> table, int32_t count)
+         {
+@@ -1389,12 +1389,11 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
+         };
+         for (int32_t k = 0; k < dn2cpp_type_registry_info.count; k++)
          {
 -            const Dn2CppTypeInfo* ti = dn2cpp_type_registry[k].type;
 -            add(ti->reflection().methods, ti->reflection().methodCount);
 -            add(ti->reflection().ctors, ti->reflection().ctorCount);
 -            const auto initializer = ti->reflection().initializer;
--            if (initializer != nullptr && initializer->fnPtr != nullptr)
--                rows.push_back({ reinterpret_cast<uintptr_t>(initializer->fnPtr), initializer, false });
+-            if (initializer != nullptr)
+-                addMethod(initializer);
 +            const Dn2CppTypeReflection r = dn2cpp_type_registry[k].type->reflection();
-+            for (int32_t i = 0; i < r.methodCount; i++)
-+                add(r.methods[i]);
-+            for (int32_t i = 0; i < r.ctorCount; i++)
-+                add(r.ctors[i]);
++            add(r.methods, r.methodCount);
++            add(r.ctors, r.ctorCount);
 +            if (r.initializer != nullptr)
-+                add(r.initializer);
++                addMethod(r.initializer);
          }
--        auto nameOf = [](Dn2CppMetadataHandle<Dn2CppMethodInfo> mi, bool decl)
--        {
--            const char* s = decl
--                ? (mi->declaringType != nullptr ? mi->declaringType->name : nullptr)
--                : mi->name;
--            return s != nullptr ? s : "";
--        };
-         // Sort by fnPtr, ties by (declaringType, name, paramCount): the FIRST
-         // row per fnPtr is then the deterministic representative, independent
-         // of emit/registry order.
--        std::sort(rows.begin(), rows.end(),
--            [&nameOf](const Dn2CppExcFrameEntry& a, const Dn2CppExcFrameEntry& b)
-+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b)
-             {
-                 if (a.fn != b.fn)
-                     return a.fn < b.fn;
--                int c = std::strcmp(nameOf(a.mi, true), nameOf(b.mi, true));
-+                int c = std::strcmp(a.decl, b.decl);
-                 if (c != 0)
-                     return c < 0;
--                c = std::strcmp(nameOf(a.mi, false), nameOf(b.mi, false));
-+                c = std::strcmp(a.name, b.name);
-                 if (c != 0)
-                     return c < 0;
--                return a.mi->paramCount < b.mi->paramCount;
-+                return a.paramCount < b.paramCount;
-             });
+         if (const auto* image = g_stack_names.load(std::memory_order_acquire))
+         {
+@@ -1426,6 +1425,11 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
+         // Stable within one function: no type-name reconstruction to sort the index.
+         std::stable_sort(rows.begin(), rows.end(),
+             [](const Dn2CppExcFrameEntry& a, const Dn2CppExcFrameEntry& b) { return a.fn < b.fn; });
 +        size_t distinct = 0;
 +        for (size_t i = 0; i < rows.size(); i++)
 +            if (i == 0 || rows[i - 1].fn != rows[i].fn)
@@ -337,25 +274,9 @@ index e49904d..6737dfd 100644
 +        state.entries.reserve(distinct);
          for (size_t i = 0; i < rows.size(); i++)
          {
--            if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
-+            if (i > 0 && rows[i - 1].fn == rows[i].fn)
-             {
-                 // A second row naming the same body: keep the representative,
-                 // note the collapse when it is a genuinely different identity.
--                if (std::strcmp(nameOf(state.entries.back().mi, true), nameOf(rows[i].mi, true)) != 0
--                    || std::strcmp(nameOf(state.entries.back().mi, false), nameOf(rows[i].mi, false)) != 0)
-+                if (std::strcmp(rows[i - 1].decl, rows[i].decl) != 0
-+                    || std::strcmp(rows[i - 1].name, rows[i].name) != 0)
-                     state.entries.back().collapsed = true;
-                 continue;
-             }
--            state.entries.push_back(rows[i]);
-+            state.entries.push_back({ rows[i].fn, rows[i].mi, false });
-         }
-     });
-     return state.entries;
+             if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index e4dd0c8..7304ce0 100644
+index f41a460..399fe5c 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -560,7 +481,7 @@ index e4dd0c8..7304ce0 100644
              return;
          }
      }
-@@ -2105,7 +2216,30 @@ void dn2cpp_finalizer_thread_main()
+@@ -2104,7 +2215,30 @@ void dn2cpp_finalizer_thread_main()
                  dn2cpp_scrub_stack();
                  ranSinceIdle = false;
              }
@@ -591,7 +512,7 @@ index e4dd0c8..7304ce0 100644
              continue;
          }
          // Clear the slot before running the finalizer: a wrapped producer can
-@@ -2138,6 +2272,10 @@ void dn2cpp_ensure_finalizer_thread()
+@@ -2137,6 +2271,10 @@ void dn2cpp_ensure_finalizer_thread()
      std::call_once(once, [] {
          g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
              GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
@@ -602,7 +523,7 @@ index e4dd0c8..7304ce0 100644
      });
      // Manual-drain mode (Godot): no background thread — the ring is drained
      // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
-@@ -2172,6 +2310,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
+@@ -2171,6 +2309,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
              return 0;
      }
      g_finalizer_stop.store(1, std::memory_order_release);
@@ -612,7 +533,7 @@ index e4dd0c8..7304ce0 100644
      while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
      {
          if (!infinite && std::chrono::steady_clock::now() >= deadline)
-@@ -2368,6 +2509,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
+@@ -2367,6 +2508,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
  }
  #endif
  
@@ -630,7 +551,7 @@ index e4dd0c8..7304ce0 100644
  void dn2cpp_gc_collect()
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -2828,8 +2980,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
+@@ -2827,8 +2979,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
      // The ephemeron read contract: the dependent is handed out only while the
      // target is still alive (a collected/nulled target yields (null, null)).
      Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
@@ -641,7 +562,7 @@ index e4dd0c8..7304ce0 100644
      return target;
  }
  
-@@ -3060,3 +3213,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3059,3 +3212,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
@@ -838,10 +759,10 @@ index e4dd0c8..7304ce0 100644
 +    dn2cpp_diag_emit(1, line);
 +}
 diff --git a/runtime/core/dn2cpp_metadata.cpp b/runtime/core/dn2cpp_metadata.cpp
-index ed669ea..493edc9 100644
+index b367263..46fd08a 100644
 --- a/runtime/core/dn2cpp_metadata.cpp
 +++ b/runtime/core/dn2cpp_metadata.cpp
-@@ -234,8 +234,35 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
+@@ -226,8 +226,35 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
              dn2cpp_throw_invalid_operation();
          return metadata_index(table, stride, index);
      }
@@ -879,7 +800,7 @@ index ed669ea..493edc9 100644
      {
          auto* cursor = record;
          read_unsigned(cursor);
-@@ -244,6 +271,12 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
+@@ -236,6 +263,12 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
              dn2cpp_throw_invalid_operation();
          record = metadata_add(record, length);
      }
@@ -892,10 +813,11 @@ index ed669ea..493edc9 100644
      return metadata_add(record, 1);
  }
  
-@@ -378,6 +411,63 @@ void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const vo
+@@ -401,3 +434,81 @@ void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const vo
+             | (method->genericParamCount != 0 ? DN2CPP_MTHA_GENERIC : 0);
      }
  }
- 
++
 +void dn2cpp_metadata_method_name_vtable(const void* handle, const char*& outName, int32_t& outVtableSlot)
 +{
 +    outName = nullptr;
@@ -915,6 +837,8 @@ index ed669ea..493edc9 100644
 +        outVtableSlot = m->vtableSlot;
 +        return;
 +    }
++    // The fields dn2cpp_metadata_decode reads for a method's name (0), vtableSlot (6)
++    // and shared shape (14), decoded by the same rules; the other fields are skipped.
 +    const auto* record = metadata_subtract(handle, 1);
 +    auto* cursor = record;
 +    uint64_t block = read_unsigned(cursor);
@@ -931,36 +855,51 @@ index ed669ea..493edc9 100644
 +    else if (block >= dn2cpp_metadata_block_count)
 +        dn2cpp_throw_invalid_operation();
 +    uint64_t presence = read_unsigned(cursor, end);
-+    // Schema fields 0..6 of Dn2CppMethodInfo: 0=name, 1..5=declaring/ret/params/paramCount/attrs, 6=vtableSlot.
-+    if ((presence & 1u) != 0)
++    const auto& source = localBlock != nullptr ? *localBlock : dn2cpp_metadata_blocks[block];
++    const auto* text = localBlock == nullptr ? dn2cpp_metadata_blocks[0].text : nullptr;
++    for (std::size_t i = 0; i <= 14; i++)
 +    {
++        if ((presence & (uint64_t(1) << i)) == 0)
++            continue;
 +        uint64_t value = read_unsigned(cursor, end);
-+        if (value != 0)
++        if (i == 0 && value != 0)
 +        {
-+            const auto& source = localBlock != nullptr ? *localBlock : dn2cpp_metadata_blocks[block];
-+            const auto* slot = metadata_index(source.pointers, sizeof(void*), value - 1);
-+            std::memcpy(&outName, slot, sizeof(outName));
++            if (text != nullptr && text->nameOffsets != nullptr)
++            {
++                if (value > text->nameCount)
++                    dn2cpp_throw_invalid_operation();
++                outName = text->names + text->nameOffsets[value - 1];
++            }
++            else
++            {
++                const auto* slot = metadata_index(source.pointers, sizeof(void*), value - 1);
++                std::memcpy(&outName, slot, sizeof(outName));
++            }
++        }
++        else if (i == 6)
++        {
++            if (value > UINT32_MAX)
++                dn2cpp_throw_invalid_operation();
++            outVtableSlot = static_cast<int32_t>((value >> 1) ^ (uint64_t(0) - (value & 1)));
++        }
++        else if (i == 14 && (value & 1) != 0 && localBlock == nullptr)
++        {
++            if (value > UINT32_MAX || text == nullptr || (value >> 1) >= text->methodShapeCount)
++                dn2cpp_throw_invalid_operation();
++            const auto& shape = text->methodShapes[value >> 1];
++            uint32_t name = shape.nameAndModifierFlag >> 1;
++            if (name == 0 || name > text->nameCount)
++                dn2cpp_throw_invalid_operation();
++            outName = text->names + text->nameOffsets[name - 1];
++            outVtableSlot = shape.vtableSlot;
 +        }
 +    }
-+    if ((presence & (uint64_t(1) << 6)) == 0)
-+        return;
-+    for (std::size_t i = 1; i < 6; i++)
-+        if ((presence & (uint64_t(1) << i)) != 0)
-+            read_unsigned(cursor, end);
-+    uint64_t value = read_unsigned(cursor, end);
-+    if (value > UINT32_MAX)
-+        dn2cpp_throw_invalid_operation();
-+    outVtableSlot = static_cast<int32_t>((value >> 1) ^ (uint64_t(0) - (value & 1)));
 +}
-+
- Dn2CppString* dn2cpp_metadata_string(const char* display)
- {
-     const auto* start = reinterpret_cast<const uint8_t*>(display);
 diff --git a/runtime/core/dn2cpp_metadata.h b/runtime/core/dn2cpp_metadata.h
-index cd88523..1382329 100644
+index c168538..02adbde 100644
 --- a/runtime/core/dn2cpp_metadata.h
 +++ b/runtime/core/dn2cpp_metadata.h
-@@ -60,6 +60,8 @@ DN2CPP_METADATA_KIND(Dn2CppEnumMember, EnumMember);
+@@ -84,6 +84,8 @@ DN2CPP_METADATA_KIND(Dn2CppEnumMember, EnumMember);
  void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const void* handle);
  const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind, std::size_t stride, std::size_t index);
  bool dn2cpp_metadata_is_image_method(const void* handle);
@@ -970,7 +909,7 @@ index cd88523..1382329 100644
  inline bool dn2cpp_metadata_is_method_delta(const void* data)
  {
 diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp
-index cd785a9..df5f404 100644
+index 2272a35..ee44782 100644
 --- a/runtime/core/dn2cpp_tasks.cpp
 +++ b/runtime/core/dn2cpp_tasks.cpp
 @@ -36,7 +36,9 @@
@@ -1065,7 +1004,7 @@ index cd785a9..df5f404 100644
      dn2cpp_gc_store_ref(&t->exception, exception);
      dn2cpp_gc_store_ref(&t->exceptionAggregate, aggregate);
      dn2cpp_task_publish_status_locked(t, status);
-@@ -3248,7 +3249,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
+@@ -3263,7 +3264,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
  // source keeps Dn2CppCancelSource a plain GC block with no members needing a constructor
  // (contrast Dn2CppManagedTimer, which is placement-new'd for exactly that reason); the
  // spurious wakeups cost a predicate re-test on a handful of threads.
@@ -1074,7 +1013,7 @@ index cd785a9..df5f404 100644
  
  extern const Dn2CppType dn2cpp_cancel_source_type_obj;
  Dn2CppTypeInfo dn2cpp_cancel_source_type =
-@@ -4750,7 +4751,7 @@ struct Dn2CppWorkItem
+@@ -4765,7 +4766,7 @@ struct Dn2CppWorkItem
  };
  
  static std::mutex& g_pool_mtx = dn2cpp_never_destroyed<std::mutex>();
@@ -1083,7 +1022,7 @@ index cd785a9..df5f404 100644
  static std::deque<Dn2CppWorkItem>& g_pool_q = dn2cpp_never_destroyed<std::deque<Dn2CppWorkItem>>();
  // Worker handles are retained, not detached: a host that unloads this library
  // (dlclose unmaps the code the workers execute) must be able to stop and join
-@@ -4781,8 +4782,8 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
+@@ -4796,8 +4797,8 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
      {
          if (*pp == node)
          {
@@ -1206,7 +1145,7 @@ index 689bd02..b9be5ad 100644
      }
  };
 diff --git a/runtime/core/intrinsics/dn2cpp_system_array.cpp b/runtime/core/intrinsics/dn2cpp_system_array.cpp
-index 6ef22a1..42aa684 100644
+index b4b0956..fb6d846 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_array.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_array.cpp
 @@ -33,6 +33,8 @@ void dn2cpp_array_reverse_i4(Dn2CppArrayI4* a, int32_t start, int32_t count)
@@ -1319,7 +1258,7 @@ index 6ef22a1..42aa684 100644
          return dn2cpp_str_compare_ordinal(reinterpret_cast<Dn2CppString*>(x), reinterpret_cast<Dn2CppString*>(y)) < 0;
      });
 diff --git a/runtime/core/intrinsics/dn2cpp_system_decimal.cpp b/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
-index 873abc8..236cc50 100644
+index a92dfb4..124783b 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
 @@ -17,7 +17,7 @@
@@ -1332,7 +1271,7 @@ index 873abc8..236cc50 100644
  #else
  // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension
 diff --git a/runtime/core/intrinsics/dn2cpp_system_globalization.cpp b/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
-index 60f8c66..a5fb1cb 100644
+index 10c8a49..a42353f 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
 @@ -9,6 +9,7 @@
@@ -1387,10 +1326,10 @@ index 60f8c66..a5fb1cb 100644
  }
  
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-index 1680e56..72c3a09 100644
+index fa05e80..7002988 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-@@ -80,7 +80,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
+@@ -83,7 +83,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
  // directory-enumeration PAL, which both use '\'); on POSIX only '/' is a
  // separator, unchanged. This is the natural completion of the Windows path
  // PAL that dn2cpp_path_get_full_path (GetFullPathNameW, below) already began.
@@ -1414,7 +1353,7 @@ index 1680e56..72c3a09 100644
  static constexpr char16_t kDn2CppDirSep = u'\\';
  static inline bool dn2cpp_is_dir_sep(char16_t c) { return c == u'/' || c == u'\\'; }
  static inline bool dn2cpp_is_dir_sep(char c) { return c == '/' || c == '\\'; }
-@@ -108,21 +123,66 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
+@@ -111,21 +126,66 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
  }
  #endif
  
@@ -1486,7 +1425,7 @@ index 1680e56..72c3a09 100644
      return dn2cpp_string_from_chars(p->chars + start, p->length - start);
  }
  
-@@ -131,27 +191,21 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
+@@ -134,27 +194,21 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
      // Mirrors .NET GetDirectoryNameOffset: null for null/empty/root, else the
      // span up to (excluding) the last separator, trailing separators trimmed.
      if (p == nullptr || p->length == 0) return nullptr;
@@ -1519,7 +1458,7 @@ index 1680e56..72c3a09 100644
      std::vector<char16_t> buf(p->chars, p->chars + end);
      for (char16_t& c : buf)
          if (c == u'/') c = kDn2CppDirSep;
-@@ -180,7 +234,7 @@ Dn2CppString* dn2cpp_path_get_extension(Dn2CppString* p)
+@@ -183,7 +237,7 @@ Dn2CppString* dn2cpp_path_get_extension(Dn2CppString* p)
  Dn2CppString* dn2cpp_path_get_filename_without_extension(Dn2CppString* p)
  {
      if (p == nullptr) return nullptr;
@@ -1528,7 +1467,7 @@ index 1680e56..72c3a09 100644
      int32_t end = p->length;
      for (int32_t i = p->length - 1; i >= start; i--)
          if (p->chars[i] == u'.') { end = i; break; }
-@@ -406,6 +460,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+@@ -409,6 +463,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
      dn2cpp_path_check_resolvable(p);
      // Lexical normalization preserves managed code units; only the OS cwd is decoded.
      std::u16string combined;
@@ -1581,7 +1520,7 @@ index 1680e56..72c3a09 100644
      if (p->chars[0] == u'/')
      {
          combined.assign(p->chars, p->length);
-@@ -440,6 +540,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+@@ -443,6 +543,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
      }
      if (endsSep && !stack.empty()) out += u'/';
      return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));
@@ -1589,7 +1528,7 @@ index 1680e56..72c3a09 100644
  }
  #endif // _WIN32
  
-@@ -616,9 +717,20 @@ void dn2cpp_file_delete(Dn2CppString* path)
+@@ -625,9 +726,20 @@ void dn2cpp_file_delete(Dn2CppString* path)
      }
  }
  
@@ -1610,7 +1549,7 @@ index 1680e56..72c3a09 100644
      // A read-only open of a directory succeeds on POSIX; .NET refuses it.
      if (dn2cpp_file_path_kind(path) == DN2CPP_PAL_PATH_DIR)
          dn2cpp_throw_sr1(&dn2cpp_unauthorized_access_exception_type,
-@@ -708,6 +820,46 @@ static void dn2cpp_file_write_and_close(Dn2CppFile& fp, Dn2CppString* path, cons
+@@ -717,6 +829,46 @@ static void dn2cpp_file_write_and_close(Dn2CppFile& fp, Dn2CppString* path, cons
  void dn2cpp_file_write_all_text(Dn2CppString* path, Dn2CppString* contents)
  {
      dn2cpp_file_open_path(path);
@@ -1657,7 +1596,7 @@ index 1680e56..72c3a09 100644
      Dn2CppFile fp = dn2cpp_file_open_write(path);
      // .NET: UTF-8, no BOM. null contents writes an empty file.
      std::string utf8;
-@@ -728,6 +880,12 @@ void dn2cpp_file_write_all_bytes(Dn2CppString* path, Dn2CppArrayN* bytes)
+@@ -737,6 +889,12 @@ void dn2cpp_file_write_all_bytes(Dn2CppString* path, Dn2CppArrayN* bytes)
      // .NET checks the bytes before the path.
      if (bytes == nullptr) dn2cpp_throw_argument_null_param("bytes");
      dn2cpp_file_open_path(path);
@@ -1725,7 +1664,7 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 350544e..0fe4f28 100644
+index 8fe0aa0..9bf91b4 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 @@ -17,6 +17,7 @@
@@ -1736,11 +1675,11 @@ index 350544e..0fe4f28 100644
  #include <unordered_map>
  #include <unordered_set>
  #include <vector>
-@@ -312,11 +313,32 @@ const void* const* dn2cpp_rgctx_synth(const Dn2CppTypeInfo* t, const Dn2CppTypeI
+@@ -323,11 +324,32 @@ DN2CPP_NOINLINE const void* const* dn2cpp_rgctx_inherited(const Dn2CppTypeInfo*
  static const Dn2CppTypeInfo* dn2cpp_find_aot_instantiation(
      const Dn2CppTypeInfo* def, const Dn2CppTypeInfo* const* args, int32_t argc)
  {
--    for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
+-    for (int32_t k = 0; k < dn2cpp_type_registry_info.count; k++)
 +    using Map = std::unordered_map<const Dn2CppTypeInfo*, std::vector<const Dn2CppTypeInfo*>>;
 +    static std::atomic<const Map*> s_map{nullptr};
 +    const Map* map = s_map.load(std::memory_order_acquire);
@@ -1752,7 +1691,7 @@ index 350544e..0fe4f28 100644
 +        if (map == nullptr)
 +        {
 +            auto* built = new Map;
-+            for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
++            for (int32_t k = 0; k < dn2cpp_type_registry_info.count; k++)
 +            {
 +                const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
 +                if (cand != nullptr && cand->genericDef != nullptr && (cand->flags & DN2CPP_TF_GENERICDEF) == 0)
@@ -1773,7 +1712,7 @@ index 350544e..0fe4f28 100644
          if (cand->genericArgCount != argc)
              continue;
          bool match = true;
-@@ -1712,6 +1734,60 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
+@@ -1707,6 +1729,61 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
          || (std::strncmp(candidate, parentName, parentLen) == 0 && candidate[parentLen] == '+');
  }
  
@@ -1793,9 +1732,10 @@ index 350544e..0fe4f28 100644
 +        if (rows == nullptr)
 +        {
 +            auto* built = new Rows;
-+            built->reserve(static_cast<size_t>(dn2cpp_type_registry_count));
-+            for (int32_t i = 0; i < dn2cpp_type_registry_count; i++)
-+                (*built)[std::string_view(dn2cpp_type_registry[i].name)].push_back(i);
++            built->reserve(static_cast<size_t>(dn2cpp_type_registry_info.count));
++            for (int32_t i = 0; i < dn2cpp_type_registry_info.count; i++)
++                if (dn2cpp_type_registry[i].has_name())
++                    (*built)[std::string_view(dn2cpp_type_registry[i].plain_name())].push_back(i);
 +            s_rows.store(built, std::memory_order_release);
 +            rows = built;
 +        }
@@ -1834,34 +1774,39 @@ index 350544e..0fe4f28 100644
  static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* name, size_t len,
      int32_t ignoreCase, const char* assembly, const char* parentName,
      const char* parentAssembly, int32_t depth, bool canonicalParentsOnly)
-@@ -1722,16 +1798,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1717,18 +1794,20 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
      const Dn2CppTypeInfo* found = nullptr;
      int32_t firstToken = INT32_MAX;
      int32_t lastRank = -1;
--    for (int32_t i = 0; i < dn2cpp_type_registry_count; i++)
+-    for (int32_t i = 0; i < dn2cpp_type_registry_info.count; i++)
 +    // The name tests come before the assembly tests, which decode metadata; all of them are pure.
 +    auto consider = [&](int32_t i)
      {
          const Dn2CppTypeRegEntry& row = dn2cpp_type_registry[i];
--        if (!dn2cpp_type_assembly_eq(dn2cpp_ti_assembly_name(row.type), assembly)
+-        if (!row.has_name() || !dn2cpp_type_assembly_eq(dn2cpp_ti_assembly_name(row.type), assembly)
 -            || (parentAssembly != nullptr
 -                && !dn2cpp_type_assembly_eq(dn2cpp_ti_assembly_name(row.type), parentAssembly))
--            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner)
-+        if (!dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0)
-             || !dn2cpp_type_parent_eq(row.name, parentName, parentLen)
--            || !dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0))
+-            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner()))
 -            continue;
-+            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner)
++        if (!row.has_name())
++            return;
+         const char* rowName = row.plain_name();
+-        if (!dn2cpp_type_parent_eq(rowName, parentName, parentLen)
+-            || !dn2cpp_type_name_eq(rowName, name, len, ignoreCase != 0))
+-            continue;
++        if (!dn2cpp_type_name_eq(rowName, name, len, ignoreCase != 0)
++            || !dn2cpp_type_parent_eq(rowName, parentName, parentLen)
++            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner())
 +            || !dn2cpp_type_assembly_eq(dn2cpp_ti_assembly_name(row.type), assembly)
 +            || (parentAssembly != nullptr
 +                && !dn2cpp_type_assembly_eq(dn2cpp_ti_assembly_name(row.type), parentAssembly)))
 +            return;
          int32_t token = row.type->reflection().metadataToken;
-         if (found == nullptr || row.caseFoldRank > lastRank
-             || (row.caseFoldRank == lastRank && token > 0 && token < firstToken))
-@@ -1740,6 +1817,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+         if (found == nullptr || row.caseFoldRank() > lastRank
+             || (row.caseFoldRank() == lastRank && token > 0 && token < firstToken))
+@@ -1737,6 +1816,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
              firstToken = token > 0 ? token : INT32_MAX;
-             lastRank = row.caseFoldRank;
+             lastRank = row.caseFoldRank();
          }
 +    };
 +    if (ignoreCase == 0 && std::memchr(name, '\0', len) == nullptr)
@@ -1872,23 +1817,26 @@ index 350544e..0fe4f28 100644
 +    }
 +    else
 +    {
-+        for (int32_t i = 0; i < dn2cpp_type_registry_count; i++)
++        for (int32_t i = 0; i < dn2cpp_type_registry_info.count; i++)
 +            consider(i);
      }
      if (found == nullptr)
          for (const Dn2CppDynTypeReg* e = dn2cpp_type_registry_dynamic_head(); e != nullptr; e = e->next)
-@@ -1755,21 +1843,32 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
-         ? nullptr : dn2cpp_type_registry[0].forwarders;
-     int32_t forwarderCount = dn2cpp_type_registry_count == 0
-         ? 0 : dn2cpp_type_registry[0].forwarderCount;
--    for (int32_t i = 0; i < forwarderCount; i++)
+@@ -1748,21 +1838,34 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+                 return e->type;
+     const Dn2CppTypeForwarder* forward = nullptr;
+     int32_t forwardRank = -1;
+-    for (int32_t i = 0; i < dn2cpp_type_registry_info.forwarderCount; i++)
++    const Dn2CppTypeForwarder* forwarders = dn2cpp_type_registry_info.forwarders;
++    int32_t forwarderCount = dn2cpp_type_registry_info.forwarderCount;
 +    auto considerForwarder = [&](int32_t i)
      {
-         const Dn2CppTypeForwarder& row = forwarders[i];
+-        const Dn2CppTypeForwarder& row = dn2cpp_type_registry_info.forwarders[i];
 -        if (!dn2cpp_type_assembly_eq(row.sourceAssembly, assembly)
 -            || (parentAssembly != nullptr
 -                && !dn2cpp_type_assembly_eq(row.sourceAssembly, parentAssembly))
 -            || (canonicalParentsOnly && ignoreCase != 0 && !row.caseFoldPathWinner)
++        const Dn2CppTypeForwarder& row = forwarders[i];
 +        if (!dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0)
              || !dn2cpp_type_parent_eq(row.name, parentName, parentLen)
 -            || !dn2cpp_type_name_eq(row.name, name, len, ignoreCase != 0))
@@ -1917,7 +1865,7 @@ index 350544e..0fe4f28 100644
      }
      if (forward == nullptr || forwardRank <= lastRank
          || dn2cpp_type_assembly_eq(forward->targetAssembly, assembly))
-@@ -5067,6 +5166,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
+@@ -5330,6 +5433,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
          for (int32_t i = 0; i < reflection.methodCount; i++)
          {
              const auto mi = reflection.methods[i];
@@ -1930,7 +1878,7 @@ index 350544e..0fe4f28 100644
              const auto row = mi.operator->();
              if (!dn2cpp_member_matches(row->attrs, bindingFlags, inherited))
                  continue;
-@@ -5778,9 +5883,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
+@@ -6053,9 +6162,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
          if (cell == nullptr)
              continue;
          const auto* header = reinterpret_cast<const Dn2CppInvokeCell*>(cell);
@@ -1942,7 +1890,7 @@ index 350544e..0fe4f28 100644
      }
  }
  
-@@ -6788,7 +6894,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
+@@ -7064,7 +7174,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
      for (int32_t i = 0; i < reflection.methodCount; i++)
      {
          const auto mi = reflection.methods[i];
@@ -1954,7 +1902,7 @@ index 350544e..0fe4f28 100644
              return mi;
      }
      return nullptr;
-@@ -7062,12 +7171,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
+@@ -7341,12 +7454,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type carries no reflected Invoke row in this image");
      void* tramp = nullptr;
@@ -1989,7 +1937,7 @@ index 350544e..0fe4f28 100644
      if (tramp == nullptr)
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type is not in this image's reflection-bind registry "
-@@ -9930,6 +10057,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
+@@ -10277,6 +10408,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
  {
      if (name == nullptr)
          return true;
@@ -2013,7 +1961,7 @@ index 350544e..0fe4f28 100644
      char16_t local[128];
      std::vector<char16_t> spill;
      int32_t bytes = static_cast<int32_t>(std::strlen(candidate));
-@@ -11662,15 +11806,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
+@@ -12016,15 +12164,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
      if (row.constructorArguments == nullptr)
          dn2cpp_throw_platform_not_supported("CustomAttributeData.ConstructorArguments: argument type metadata is unavailable");
      auto* arguments = row.constructorArguments();
@@ -2033,12 +1981,12 @@ index 350544e..0fe4f28 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -11950,13 +12093,76 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
+@@ -12288,13 +12435,77 @@ Dn2CppType* dn2cpp_type_make_array_type_rank(Dn2CppType* t, int32_t rank)
  // `new T[,]` of the shape, keeping the identity unique per (elem, rank).
  const Dn2CppTypeInfo* dn2cpp_find_array_ti_rank(const Dn2CppTypeInfo* elem, int32_t rank, bool nonSz)
  {
--    for (int32_t k = 0; k < dn2cpp_type_registry_count; k++)
-+    // Index only the static array tail [dn2cpp_type_registry_array_start, dn2cpp_type_registry_count)
+-    for (int32_t k = 0; k < dn2cpp_type_registry_info.count; k++)
++    // Index only the static array tail [dn2cpp_type_registry_info.arrayStart, .count)
 +    // once into a flat open-addressed table: scanning the full registry faults in tens of thousands
 +    // of non-array Dn2CppTypeInfo structs across .rdata on the very first il2cpp_array_new call.
 +    auto hash_key = [](const Dn2CppTypeInfo* e, int32_t r, bool ns) -> size_t
@@ -2067,10 +2015,11 @@ index 350544e..0fe4f28 100644
 +        if (table == nullptr)
 +        {
 +            auto* built = new ArrayTable;
-+            int32_t start = dn2cpp_type_registry_array_start;
-+            if (start < 0 || start > dn2cpp_type_registry_count)
++            const int32_t count = dn2cpp_type_registry_info.count;
++            int32_t start = dn2cpp_type_registry_info.arrayStart;
++            if (start < 0 || start > count)
 +                start = 0;
-+            const int32_t span = dn2cpp_type_registry_count - start;
++            const int32_t span = count - start;
 +            if (span > 0)
 +            {
 +                size_t cap = 16;
@@ -2079,7 +2028,7 @@ index 350544e..0fe4f28 100644
 +                    cap <<= 1;
 +                built->slots = new const Dn2CppTypeInfo*[cap]();
 +                built->mask = cap - 1;
-+                for (int32_t k = start; k < dn2cpp_type_registry_count; k++)
++                for (int32_t k = start; k < count; k++)
 +                {
 +                    const Dn2CppTypeInfo* cand = dn2cpp_type_registry[k].type;
 +                    if (cand == nullptr || (cand->flags & DN2CPP_TF_ARRAY) == 0)
@@ -2115,7 +2064,7 @@ index 350544e..0fe4f28 100644
      }
      return nullptr;
  }
-@@ -13063,8 +13269,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -13396,8 +13607,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind >= 1 && kind <= 3)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -2125,7 +2074,7 @@ index 350544e..0fe4f28 100644
  }
  
  void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
-@@ -13131,8 +13337,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
+@@ -13464,8 +13675,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
      // Any other value type (struct / IntPtr / decimal / …): exact type, bitwise.
      if (v->type != elem)
          dn2cpp_throw_array_store_mismatch();
@@ -2135,7 +2084,7 @@ index 350544e..0fe4f28 100644
  }
  
  // Box the element of `elem` stored at `src` (`elemSize` bytes) — the
-@@ -13375,7 +13581,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13708,7 +13919,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -2145,7 +2094,7 @@ index 350544e..0fe4f28 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13473,8 +13680,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13806,8 +14018,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              Dn2CppObject* b = dn2cpp_array_box_element(
                  se, sp + static_cast<size_t>(k) * s.stride, static_cast<int32_t>(s.stride), false);
              char* slot = dp + static_cast<size_t>(k) * d.stride;
@@ -2155,7 +2104,7 @@ index 350544e..0fe4f28 100644
          }
          return;
      }
-@@ -13505,6 +13712,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13838,6 +14050,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -2163,7 +2112,7 @@ index 350544e..0fe4f28 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13517,7 +13725,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13850,7 +14063,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  std::memcpy(slot, v + 1, d.stride);
              }
@@ -3615,59 +3564,11 @@ index 26376f9..3435c1a 100644
 +    uint32_t page = (scalar >> 8) - 0x100u;
 +    return s_supplementaryCategoryPages[s_supplementaryCategoryPageIndex[page]][scalar & 0xFFu];
 +}
-diff --git a/samples/native/gcbarrier/gcbarrier.cpp b/samples/native/gcbarrier/gcbarrier.cpp
-index 8c1eab9..73704b7 100644
---- a/samples/native/gcbarrier/gcbarrier.cpp
-+++ b/samples/native/gcbarrier/gcbarrier.cpp
-@@ -47,6 +47,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
- const std::size_t dn2cpp_metadata_block_count = 1;
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
-diff --git a/samples/native/godotanchorchurn/churn.cpp b/samples/native/godotanchorchurn/churn.cpp
-index b9e6958..e518fb5 100644
---- a/samples/native/godotanchorchurn/churn.cpp
-+++ b/samples/native/godotanchorchurn/churn.cpp
-@@ -56,6 +56,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
- const std::size_t dn2cpp_metadata_block_count = 1;
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
-diff --git a/samples/native/godotshutdown/shutdown.cpp b/samples/native/godotshutdown/shutdown.cpp
-index 075ccaf..df08d70 100644
---- a/samples/native/godotshutdown/shutdown.cpp
-+++ b/samples/native/godotshutdown/shutdown.cpp
-@@ -18,6 +18,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
- const std::size_t dn2cpp_metadata_block_count = 1;
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
-diff --git a/samples/native/stringguards/stringguards.cpp b/samples/native/stringguards/stringguards.cpp
-index d0257ed..1c0b68c 100644
---- a/samples/native/stringguards/stringguards.cpp
-+++ b/samples/native/stringguards/stringguards.cpp
-@@ -16,6 +16,7 @@ const Dn2CppTypeRegEntry dn2cpp_type_registry[] = { {} };
- const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = { {} };
- const std::size_t dn2cpp_metadata_block_count = 1;
- const int32_t dn2cpp_type_registry_count = 0;
-+const int32_t dn2cpp_type_registry_array_start = 0;
- const Dn2CppTypeBind dn2cpp_type_binds[] = { {} };
- const int32_t dn2cpp_type_bind_count = 0;
- const Dn2CppAssemblyRegEntry dn2cpp_assembly_registry[] = { {} };
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-index cda334f..7b440d7 100644
+index 97f8acd..79878a4 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-@@ -3620,9 +3620,9 @@ internal sealed partial class Compilation
+@@ -4034,9 +4034,9 @@ internal sealed partial class Compilation
          ReachUsedVirtual(ed.GetEnumerator);
          ReachUsedVirtual(ed.GetCurrent);
          ReachUsedVirtual(ed.MoveNext);
@@ -3680,7 +3581,7 @@ index cda334f..7b440d7 100644
      }
  
      /// <summary><see cref="ReachEnumeration"/> for a lowered foreach (the Join/Concat/
-@@ -3631,7 +3631,7 @@ internal sealed partial class Compilation
+@@ -4045,7 +4045,7 @@ internal sealed partial class Compilation
      {
          ReachEnumeration(ed);
          ReachUsedVirtual(ed.Dispose);
@@ -3689,7 +3590,7 @@ index cda334f..7b440d7 100644
      }
  
      /// <summary>Resolves the non-generic <c>System.Collections.IEnumerable</c> + its
-@@ -3651,7 +3651,7 @@ internal sealed partial class Compilation
+@@ -4065,7 +4065,7 @@ internal sealed partial class Compilation
          if (ge is null || ge.VtableSlot < 0)
              return null;
          ReachUsedVirtual(ge);
@@ -3698,7 +3599,7 @@ index cda334f..7b440d7 100644
          return (itf, ge);
      }
  
-@@ -3665,7 +3665,7 @@ internal sealed partial class Compilation
+@@ -4079,7 +4079,7 @@ internal sealed partial class Compilation
              return null;
          NoteArrayInterfaceDispatch(itf);
          ReachUsedVirtual(clone);
@@ -3707,7 +3608,7 @@ index cda334f..7b440d7 100644
          return (itf, clone);
      }
  
-@@ -3771,7 +3771,7 @@ internal sealed partial class Compilation
+@@ -4185,7 +4185,7 @@ internal sealed partial class Compilation
          // (Add/Insert/Remove/...) stay unreached unless the program dispatches them,
          // and an unused IList<T>.Contains doesn't drag EqualityComparer<T> in.
          foreach (var itf in cls.Interfaces)
@@ -3717,7 +3618,7 @@ index cda334f..7b440d7 100644
          // queue now to pull in the transitive closure of the just-reached wrapper
          // members (e.g. Contains -> IndexOf -> EqualityComparer<T>); the emit fixpoint
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs b/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
-index 9d2afda..3875165 100644
+index 9d2afda..3df8590 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
 @@ -136,7 +136,7 @@ internal sealed partial class Compilation
@@ -3725,7 +3626,7 @@ index 9d2afda..3875165 100644
              }
              _reflectionDefinitionFormats[name] = !CompressMetadata
 -                || (selected ?? (attributed || _nativeReflectionDefinitions.Contains(name)));
-+                || (selected ?? (attributed || (!_trimReflection && _nativeReflectionDefinitions.Contains(name))));
++                || (selected ?? (attributed || (!TrimsReflection && _nativeReflectionDefinitions.Contains(name))));
          }
          _reflectionDefinitionsPrepared = true;
      }
@@ -3734,15 +3635,15 @@ index 9d2afda..3875165 100644
          bool? selected = ReflectionMetadataOverride(MetadataTypeName(type), MetadataAssemblyName(type), identity);
          return !CompressMetadata || (selected ?? (HasUncompressedMetadata(type)
 -            || _nativeReflectionMetadata.Contains(identity)));
-+            || (!_trimReflection && _nativeReflectionMetadata.Contains(identity))));
++            || (!TrimsReflection && _nativeReflectionMetadata.Contains(identity))));
      }
  
      internal bool UsesNativeReflectionMetadata(string definitionName)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
-index 2af3e1c..9d99db2 100644
+index 88ab7b4..59285d3 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
-@@ -1486,6 +1486,20 @@ internal sealed partial class Compilation
+@@ -1488,6 +1488,20 @@ internal sealed partial class Compilation
                  IsStatic = true,
              };
          }
@@ -3764,37 +3665,37 @@ index 2af3e1c..9d99db2 100644
              throw new NotSupportedException(
                  $"field '{name}' not found on {cls.FullName} "
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index fc88de2..7e68361 100644
+index d57e8f0..75104ba 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
-@@ -549,6 +549,7 @@ internal sealed partial class Compilation
-         _noAdoptAsync = options.NoAdoptAsync ?? Array.Empty<string>();
-         _cliCutMethods = (options.CutMethods ?? Array.Empty<string>()).Select(ParseCutSpec).ToHashSet();
-         _trimReflection = options.TrimReflection;
+@@ -559,6 +559,7 @@ internal sealed partial class Compilation
+         if (!reflectionTrimLevel.IsValid())
+             throw new NotSupportedException("Unknown reflection trim level: " + reflectionTrimLevel);
+         _reflectionTrimLevel = _hotUpdatePosture ? ReflectionTrimLevel.None : reflectionTrimLevel;
 +        MonoFloatSemantics = options.FloatSemantics == FloatSemantics.Mono;
-         _reflectionRoots = new HashSet<string>(options.ReflectionRoots ?? Array.Empty<string>(), StringComparer.Ordinal);
-         CompressMetadata = options.CompressMetadata;
-         ConfigureReflectionMetadata(options.ReflectionMetadataFormats);
-@@ -1255,6 +1256,9 @@ internal sealed partial class Compilation
-     /// <see cref="KeepsReflectionMetadata"/> does not keep.</summary>
-     public bool TrimsReflection => _trimReflection;
+         _reflectionRoots = (options.ReflectionRoots ?? Array.Empty<string>()).Distinct(StringComparer.Ordinal)
+             .Select(text => (text, Dn2Cpp.ReflectionTypeName.Parse(text)
+                 ?? throw new NotSupportedException("--reflection-root: invalid CLR type name " + text))).ToArray();
+@@ -1258,6 +1259,9 @@ internal sealed partial class Compilation
+ 
+     public bool TrimsReflection => _reflectionTrimLevel != ReflectionTrimLevel.None;
  
 +    /// <summary><see cref="FloatSemantics.Mono"/> was requested.</summary>
 +    internal bool MonoFloatSemantics { get; }
 +
      /// <summary>Materializes the reflection keep-set. Called by the emitter immediately
-     /// before <c>EmitTypeInfos</c>, and it must not run earlier: <c>ComputeEmitted</c>'s
-     /// delegate-invoker pass still appends to <see cref="ReferencedTypes"/>, which is a
-@@ -1299,6 +1303,8 @@ internal sealed partial class Compilation
-             // loudly instead of answering empty.
-             else if (ReferencedTypes.Contains(cls) && !_identityOnlyReferences.Contains(cls))
+     /// before <c>EmitTypeInfos</c>, after <c>ComputeEmitted</c>'s delegate-invoker pass
+     /// has finalized <see cref="ReferencedTypes"/> for Conservative. Selected delegate
+@@ -1286,6 +1290,8 @@ internal sealed partial class Compilation
+             if (cls.IsDelegate || conservative && (cls.Module == AppModule
+                 || ReferencedTypes.Contains(cls) && !_identityOnlyReferences.Contains(cls)))
                  keep.Add(cls);
 +            else if (_backend?.KeepReflectionMetadata(cls) == true)
 +                keep.Add(cls);
              // The escape hatch. rootsHit records the ROOT that matched, not the class, because
              // that is what the typo check below is asking about.
-             if (_reflectionRoots.Count > 0 && ReflectionRootMatching(cls) is { } hit)
-@@ -3482,7 +3488,7 @@ internal sealed partial class Compilation
+             foreach (var root in _reflectionRoots)
+@@ -3546,7 +3552,7 @@ internal sealed partial class Compilation
                  return false;
              var itf = Instantiate(cands[0].Item1, cands[0].Item2, new[] { element });
              EnsureCompleted(itf);
@@ -3803,7 +3704,7 @@ index fc88de2..7e68361 100644
              itfs.Add(itf);
          }
          ArrayGenericItfRowElements[key] = itfs;
-@@ -3539,7 +3545,7 @@ internal sealed partial class Compilation
+@@ -3603,7 +3609,7 @@ internal sealed partial class Compilation
                  continue;
              result.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3812,7 +3713,7 @@ index fc88de2..7e68361 100644
          }
          return result;
      }
-@@ -3611,7 +3617,7 @@ internal sealed partial class Compilation
+@@ -3742,7 +3748,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3821,7 +3722,7 @@ index fc88de2..7e68361 100644
          }
          StringInterfaces = new StringInterfaceInfo(strCls, dispatches);
          // The enumeration triple over char: GetEnumerator/get_Current/MoveNext are
-@@ -3686,7 +3692,7 @@ internal sealed partial class Compilation
+@@ -3817,7 +3823,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3830,7 +3731,7 @@ index fc88de2..7e68361 100644
          }
          EnumInterfaces = new EnumInterfaceInfo(enCls, dispatches);
          // Join System.Enum into the used-virtual cross product (interface slots only —
-@@ -5074,7 +5080,7 @@ internal sealed partial class Compilation
+@@ -5177,7 +5183,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3839,7 +3740,7 @@ index fc88de2..7e68361 100644
          }
          MdArrayInterfaces = new MdArrayItfInfo(cls, ctor, dispatches);
          // Wiring happens during body compilation; drain now so the emit fixpoint
-@@ -5166,7 +5172,7 @@ internal sealed partial class Compilation
+@@ -5269,7 +5275,7 @@ internal sealed partial class Compilation
              itfs.Add(cls);
          }
          foreach (var itf in itfs)
@@ -3849,10 +3750,10 @@ index fc88de2..7e68361 100644
          return true;
      }
 diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
-index 29c54f0..49df120 100644
+index e0971c2..3cd2704 100644
 --- a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
 +++ b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
-@@ -1687,6 +1687,7 @@ internal static partial class CoreIntrinsics
+@@ -1733,6 +1733,7 @@ internal static partial class CoreIntrinsics
          // CppTypes.KindOf special: the C++ type string is what the arms agree
          // on; the stack kind is arm-divergent (see there).
          ["System.RuntimeTypeHandle"] = "const Dn2CppTypeInfo*",
@@ -3861,10 +3762,10 @@ index 29c54f0..49df120 100644
          // The degraded stack-trace objects and the Parallel.For/ForEach result
          // struct referenced without their defining IL (a signature naming them
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.MetadataEncoding.cs b/src/Dn2Cpp.Transpiler/CppEmitter.MetadataEncoding.cs
-index 0707a01..ed4e0fa 100644
+index 7835bbc..d1b71ac 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.MetadataEncoding.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.MetadataEncoding.cs
-@@ -66,25 +66,34 @@ internal sealed partial class CppEmitter
+@@ -63,24 +63,33 @@ internal sealed partial class CppEmitter
      private sealed class MetadataBlock
      {
          internal readonly int Id;
@@ -3885,6 +3786,7 @@ index 0707a01..ed4e0fa 100644
 +    private MetadataBlock? _chunkPointerBlock;
 +    private bool _chunkedMetadataPointers;
      private int _metadataBlockCount;
+     private bool _metadataBlockOpen;
      private bool _metadataNativeRows;
 +    private readonly List<int> _metadataPointerOwners = new();
      private readonly List<(string Symbol, int Size)> _metadataMethodRanges = new();
@@ -3894,15 +3796,13 @@ index 0707a01..ed4e0fa 100644
 -    private MetadataBlock NewMetadataBlock()
 +    private MetadataBlock NewMetadataBlock(int? pointerBlockId = null)
      {
-         if (_metadataDisplayBlock >= 0)
-             throw new InvalidOperationException("Metadata pointer blocks must precede the display dictionary.");
 -        var block = new MetadataBlock(_metadataBlockCount++);
 +        var block = new MetadataBlock(_metadataBlockCount++, pointerBlockId);
 +        _metadataPointerOwners.Add(block.PointerBlockId);
          _metadataMethodRanges.Add(("nullptr", 0));
          _metadataCtorRanges.Add(("nullptr", 0));
          return block;
-@@ -92,6 +101,29 @@ internal sealed partial class CppEmitter
+@@ -88,6 +97,29 @@ internal sealed partial class CppEmitter
  
      private MetadataBlock RootMetadataBlock => _metadataRootBlock ??= NewMetadataBlock();
  
@@ -3931,67 +3831,53 @@ index 0707a01..ed4e0fa 100644
 +
      private void BeginMetadataBlock(bool native)
      {
-         native |= !_c.CompressMetadata;
-@@ -99,16 +131,19 @@ internal sealed partial class CppEmitter
-         if (!native)
-         {
-             _ = RootMetadataBlock;
--            _metadataActiveBlock = NewMetadataBlock();
-+            _metadataActiveBlock = _chunkedMetadataPointers ? null : NewMetadataBlock();
-         }
-     }
- 
-     private void EndMetadataBlock(StringBuilder sb)
+         if (_metadataBlockOpen)
+@@ -100,7 +132,8 @@ internal sealed partial class CppEmitter
      {
+         if (!_metadataBlockOpen)
+             throw new InvalidOperationException("No active metadata block.");
 -        if (_metadataActiveBlock is { } block)
--            EmitMetadataPointers(sb, block);
--        else if (!_metadataNativeRows)
--            throw new InvalidOperationException("No active metadata block.");
-+        if (!_chunkedMetadataPointers)
-+        {
-+            if (_metadataActiveBlock is { } block)
-+                EmitMetadataPointers(sb, block);
-+            else if (!_metadataNativeRows)
-+                throw new InvalidOperationException("No active metadata block.");
-+        }
++        // A chunk's shared pointer pool is written when the chunk is flushed.
++        if (!_chunkedMetadataPointers && _metadataActiveBlock is { } block)
+             EmitMetadataPointers(sb, block);
          _metadataActiveBlock = null;
-         _metadataNativeRows = false;
-     }
-@@ -138,7 +173,7 @@ internal sealed partial class CppEmitter
+         _metadataBlockOpen = false;
+@@ -134,7 +167,7 @@ internal sealed partial class CppEmitter
+                 sb.AppendLine($"extern const uint8_t {ctors.Symbol}[{ctors.Size}];");
+         sb.AppendLine("const Dn2CppMetadataBlock dn2cpp_metadata_blocks[] = {");
          for (int i = 0; i < _metadataBlockCount; i++)
-             sb.AppendLine(i == _metadataDisplayBlock
-                 ? "    { nullptr, md_display_tokens, nullptr, 0 },"
--                : $"    {{ md_ptr_{i}, nullptr, {_metadataMethodRanges[i].Symbol}, {_metadataMethodRanges[i].Size}, "
-+                : $"    {{ md_ptr_{_metadataPointerOwners[i]}, nullptr, {_metadataMethodRanges[i].Symbol}, {_metadataMethodRanges[i].Size}, "
+-            sb.AppendLine($"    {{ md_ptr_{i}, {(i == 0 && _metadataHasPackedText ? "&md_image_text" : "nullptr")}, {_metadataMethodRanges[i].Symbol}, {_metadataMethodRanges[i].Size}, "
++            sb.AppendLine($"    {{ md_ptr_{_metadataPointerOwners[i]}, {(i == 0 && _metadataHasPackedText ? "&md_image_text" : "nullptr")}, {_metadataMethodRanges[i].Symbol}, {_metadataMethodRanges[i].Size}, "
                      + $"{_metadataCtorRanges[i].Symbol}, {_metadataCtorRanges[i].Size} }},");
          sb.AppendLine("};");
          sb.AppendLine($"const std::size_t dn2cpp_metadata_block_count = {_metadataBlockCount};");
-@@ -185,7 +220,22 @@ internal sealed partial class CppEmitter
-             EmitNativeMetadataTable(sb, rowType, symbol, rows, external);
-             return;
+@@ -184,7 +217,23 @@ internal sealed partial class CppEmitter
          }
--        MetadataBlock block = _metadataActiveBlock ?? RootMetadataBlock;
+         // An owner that emits only shared or native rows needs no registry slot.
+         var root = RootMetadataBlock;
+-        MetadataBlock block = useRootBlock || !_metadataBlockOpen ? root : _metadataActiveBlock ??= NewMetadataBlock();
 +        var ranges = rowType != "Dn2CppMethodInfo" ? null
 +            : symbol.StartsWith("methtab_", System.StringComparison.Ordinal) ? _metadataMethodRanges
 +            : symbol.StartsWith("ctortab_", System.StringComparison.Ordinal) ? _metadataCtorRanges
 +            : null;
-+        MetadataBlock pointerPool;
 +        MetadataBlock block;
-+        if (_chunkedMetadataPointers)
++        MetadataBlock pointerPool;
++        if (useRootBlock || !_metadataBlockOpen)
++            block = pointerPool = root;
++        else if (_chunkedMetadataPointers)
 +        {
++            // One pointer pool per metadata chunk; a block of its own only where a
++            // method or constructor table needs its registered extent.
 +            pointerPool = _chunkPointerBlock ??= NewMetadataBlock();
 +            block = ranges is not null ? (_metadataActiveBlock ??= NewMetadataBlock(pointerPool.Id)) : pointerPool;
 +        }
 +        else
-+        {
-+            block = _metadataActiveBlock ?? RootMetadataBlock;
-+            pointerPool = block;
-+        }
++            block = pointerPool = _metadataActiveBlock ??= NewMetadataBlock();
          var bytes = new List<byte>();
          var addresses = new string[rows.Count];
          string recordSymbol = "md_record_" + symbol;
-@@ -219,11 +269,11 @@ internal sealed partial class CppEmitter
-                 if (pointer is { } reference)
+@@ -232,11 +281,11 @@ internal sealed partial class CppEmitter
+                 else if (value.Pointer is { } reference)
                  {
                      reference = MetadataPointer(reference);
 -                    if (!block.PointerIndices.TryGetValue(reference, out encoded))
@@ -4006,7 +3892,7 @@ index 0707a01..ed4e0fa 100644
                      }
                  }
                  if (encoded == 0 && !value.Present)
-@@ -248,15 +298,11 @@ internal sealed partial class CppEmitter
+@@ -261,15 +310,11 @@ internal sealed partial class CppEmitter
              bytes.AddRange(payload);
              while (bytes.Count - start < totalLength)
                  bytes.Add(0);
@@ -4024,7 +3910,7 @@ index 0707a01..ed4e0fa 100644
          {
              if (ranges[block.Id].Size != 0)
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.MetadataValidation.cs b/src/Dn2Cpp.Transpiler/CppEmitter.MetadataValidation.cs
-index d781f29..3d60adc 100644
+index 469335c..a1ad66a 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.MetadataValidation.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.MetadataValidation.cs
 @@ -26,13 +26,13 @@ internal sealed partial class CppEmitter
@@ -4044,10 +3930,10 @@ index d781f29..3d60adc 100644
          int end = start + (int)length;
          ulong presence = ReadMetadataUnsigned(bytes, ref position, end);
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.TypeMetadataEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.TypeMetadataEmitter.cs
-index eaf2f71..f67e741 100644
+index a9407e7..3e34450 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.TypeMetadataEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.TypeMetadataEmitter.cs
-@@ -2059,6 +2059,7 @@ internal sealed partial class CppEmitter
+@@ -2088,6 +2088,7 @@ internal sealed partial class CppEmitter
              Dictionary<string, string>? primarySlotStubs = null;
              Dictionary<string, string>? primaryInvokerMissStubs = null;
              var block = new StringBuilder();
@@ -4055,7 +3941,7 @@ index eaf2f71..f67e741 100644
              foreach (var cls in _e.TopoOrder())
              {
                  if (cls.IsEnum)
-@@ -2074,6 +2075,7 @@ internal sealed partial class CppEmitter
+@@ -2103,6 +2104,7 @@ internal sealed partial class CppEmitter
                  block.Clear();
                  if (_o.MetadataWillRoll)
                  {
@@ -4063,7 +3949,7 @@ index eaf2f71..f67e741 100644
                      // Intrinsic metadata has already emitted local helpers in Data.
                      // Save that TU's state before entering the first separate chunk.
                      primaryInvokers ??= new(_invokerThunks, StringComparer.Ordinal);
-@@ -2095,6 +2097,7 @@ internal sealed partial class CppEmitter
+@@ -2126,6 +2128,7 @@ internal sealed partial class CppEmitter
                  if (block.Length > 0)
                      _o.AppendMetadata(block.ToString());
              }
@@ -4071,7 +3957,7 @@ index eaf2f71..f67e741 100644
  
              // Catalogs return to Data, whose intrinsic helpers precede the chunks.
              // With no chunk roll, the primary state has remained active throughout.
-@@ -3315,7 +3318,7 @@ internal sealed partial class CppEmitter
+@@ -3475,7 +3478,7 @@ internal sealed partial class CppEmitter
              {
                  if (m is not null && _c.Reachable.Contains(m))
                      return $"(const void*)&{m.Emittable.CppName}";
@@ -4080,7 +3966,7 @@ index eaf2f71..f67e741 100644
                      && !_e.SkipsCanonicalMetadata(m.DeclaringClass)
                      && _e.TypeInfoSymbolDefined(m.DeclaringClass.CppTypeInfoName))
                      targets.Add((i, m));
-@@ -3558,7 +3561,7 @@ internal sealed partial class CppEmitter
+@@ -3718,7 +3721,7 @@ internal sealed partial class CppEmitter
                      _itfPools[slotsInit] = tn;
                      slotSyms[itf] = tn;
                  }
@@ -4089,7 +3975,7 @@ index eaf2f71..f67e741 100644
                  {
                      string targetSymbol = $"itfmethods_{cls.CppName}_{itf.CppName}";
                      _sb.AppendLine($"static const Dn2CppInterfaceMethodTarget {targetSymbol}[] = {{ {string.Join(", ", targets)} }};");
-@@ -4006,23 +4009,14 @@ internal sealed partial class CppEmitter
+@@ -4184,23 +4187,14 @@ internal sealed partial class CppEmitter
                      // A null value stores the default. The dispatcher converts null
                      // through the row's field type, which reads Object for a value type
                      // the image emits no type-info for.
@@ -4118,10 +4004,10 @@ index eaf2f71..f67e741 100644
                      // SetValue that runs the getter to initialize the type reports it.
                      if (uninitialized is not null)
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 2aab79c..772a81f 100644
+index c5e8663..00f5e3a 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-@@ -3564,6 +3564,30 @@ internal sealed partial class CppEmitter
+@@ -3596,6 +3596,30 @@ internal sealed partial class CppEmitter
      /// epilogue references type-infos only for types that are really there.</summary>
      internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
  
@@ -4152,7 +4038,7 @@ index 2aab79c..772a81f 100644
      /// <summary>The noted SZArray element types, keyed by the mangle that names
      /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
      /// epilogue can register the precise array type-infos of this compilation.</summary>
-@@ -5603,7 +5627,7 @@ internal sealed partial class CppEmitter
+@@ -5419,7 +5443,7 @@ internal sealed partial class CppEmitter
                  ? $"o->{f.CppName} = ({cppT})({val});"
                  : $"o->{f.CppName} = {val};";
              return f.Type.ContainsGcReferences()
@@ -4161,7 +4047,7 @@ index 2aab79c..772a81f 100644
                  : store;
          }
          var setter = cls.InstanceMethodOnBaseChain("set_" + name);
-@@ -5814,10 +5838,10 @@ internal sealed partial class CppEmitter
+@@ -5630,10 +5654,10 @@ internal sealed partial class CppEmitter
              pre.Add(tagged
                  ? $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref_t({elemExprs.Count}, {ti});"
                  : $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref({elemExprs.Count});");
@@ -4174,7 +4060,7 @@ index 2aab79c..772a81f 100644
          }
          else if (hdr == "Dn2CppArrayI4*")
          {
-@@ -5957,9 +5981,9 @@ internal sealed partial class CppEmitter
+@@ -5773,9 +5797,9 @@ internal sealed partial class CppEmitter
  
      // This pointer spelling is a value payload, not a managed object reference.
      private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
@@ -4186,7 +4072,7 @@ index 2aab79c..772a81f 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -6437,7 +6461,10 @@ internal sealed partial class CppEmitter
+@@ -6251,7 +6275,10 @@ internal sealed partial class CppEmitter
              Add(Compilation.GenericDefinitionName(defName), "&" + sym, _c.OpenGenericDefHandleByName(defName)?.Module.AssemblyName);
          // Per-element array type names: Type.GetType("System.Int32[]") etc.
          // resolve to the emitted ti_arr_ handle. Populated by EmitArrayTypeInfos (run by
@@ -4197,16 +4083,17 @@ index 2aab79c..772a81f 100644
 +        int arrayStart = rows.Count;
          foreach (var (name, handle) in _arrayTypeSyms)
              Add(name, handle);
-         var forwarders = BuildTypeForwarders(caseRanks,
-@@ -6467,6 +6494,7 @@ internal sealed partial class CppEmitter
-         }
-         sb.AppendLine(" };");
-         sb.AppendLine($"const int32_t dn2cpp_type_registry_count = {rows.Count};");
-+        sb.AppendLine($"const int32_t dn2cpp_type_registry_array_start = {arrayStart};");
+         foreach (string handle in _structuralArrayTypeRefs)
+@@ -6299,7 +6326,7 @@ internal sealed partial class CppEmitter
+             sb.AppendLine("static const char* const dn2cpp_type_name_literals[] = { " + string.Join(", ", literalNames) + " };");
+         string forwarderTable = forwarders.Count == 0 ? "nullptr" : "dn2cpp_type_forwarders";
+         string literalTable = literalNames.Count == 0 ? "nullptr" : "dn2cpp_type_name_literals";
+-        sb.AppendLine($"const Dn2CppTypeRegistryInfo dn2cpp_type_registry_info = {{ {rows.Count}, {forwarders.Count}, {forwarderTable}, md_name_pool, {literalTable} }};");
++        sb.AppendLine($"const Dn2CppTypeRegistryInfo dn2cpp_type_registry_info = {{ {rows.Count}, {forwarders.Count}, {forwarderTable}, md_name_pool, {literalTable}, {arrayStart} }};");
          sb.AppendLine();
      }
  
-@@ -7612,10 +7640,11 @@ internal sealed partial class CppEmitter
+@@ -7493,10 +7520,11 @@ internal sealed partial class CppEmitter
              sb.AppendLine("    intptr_t ip = (intptr_t)p;");
              sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
              sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
@@ -4220,7 +4107,7 @@ index 2aab79c..772a81f 100644
              sb.AppendLine("    return (Dn2CppObject*)dg;");
              sb.AppendLine("}");
          }
-@@ -8224,12 +8253,10 @@ internal sealed partial class CppEmitter
+@@ -8212,12 +8240,10 @@ internal sealed partial class CppEmitter
              // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
              o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
              o.Data.AppendLine("{");
@@ -4235,7 +4122,7 @@ index 2aab79c..772a81f 100644
              o.Data.AppendLine("}");
          }
          o.Header.AppendLine();
-@@ -9117,6 +9144,8 @@ internal sealed partial class CppEmitter
+@@ -9123,6 +9149,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.
@@ -4244,7 +4131,7 @@ index 2aab79c..772a81f 100644
          if (taskCache)
          {
              switch (ct)
-@@ -10157,6 +10186,11 @@ internal sealed class CppOutput
+@@ -10178,6 +10206,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  
@@ -4277,10 +4164,10 @@ index fc9798b..0881a71 100644
          // ParallelLoopResult lives in the optional Parallel facade, so a CoreLib-only
          // transpile sees an External TypeRef. Its special C++ mapping is still a by-value
 diff --git a/src/Dn2Cpp.Transpiler/IEmitBackend.cs b/src/Dn2Cpp.Transpiler/IEmitBackend.cs
-index 7ffcc7c..e4f83ca 100644
+index fe708b4..0b4c665 100644
 --- a/src/Dn2Cpp.Transpiler/IEmitBackend.cs
 +++ b/src/Dn2Cpp.Transpiler/IEmitBackend.cs
-@@ -124,6 +124,11 @@ internal interface IEmitBackend
+@@ -125,6 +125,11 @@ internal interface IEmitBackend
      /// <see cref="AttributeReadClasses"/>. Default: none.</summary>
      IEnumerable<Module> AttributeReadAssemblies(Compilation c) => Array.Empty<Module>();
  
@@ -4293,10 +4180,19 @@ index 7ffcc7c..e4f83ca 100644
      /// <see cref="CoreIntrinsics"/> (see <see cref="Compilation.IsBoundedMethod"/>):
      /// each (declaring type full name, method name) pair names a method whose
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-index 6db71ed..5f98f87 100644
+index a3a3c39..5566c43 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-@@ -937,11 +937,11 @@ internal sealed partial class MethodCompiler
+@@ -195,7 +195,7 @@ internal sealed partial class MethodCompiler
+     /// floats as unordered-or; otherwise the comparison is ordered. Equality
+     /// keeps the ordinary IEEE NaN behavior.</item>
+     /// </list></summary>
+-    private static string CompareCond(StackEntry a, StackEntry b, string op, bool unsigned)
++    private string CompareCond(StackEntry a, StackEntry b, string op, bool unsigned)
+     {
+         if (a.Kind == StackKind.Ref || b.Kind == StackKind.Ref)
+         {
+@@ -920,11 +920,11 @@ internal sealed partial class MethodCompiler
              ArrRep.Ref => $"{arrT}->data[{i}] = (Dn2CppObject*)({vt})",
              _ => $"*({st}*)({arrT}->data + (size_t){i} * {arrT}->elemSize) = ({st})({vt})",
          };
@@ -4311,7 +4207,7 @@ index 6db71ed..5f98f87 100644
      }
  
      // ---- element ordering: Array.Sort / Array.BinarySearch / MemoryExtensions.Sort ----
-@@ -1605,9 +1605,9 @@ internal sealed partial class MethodCompiler
+@@ -1577,9 +1577,9 @@ internal sealed partial class MethodCompiler
                  string sp = SpanPtr(Pop(), spanCt);
                  string vt = NewTemp(elemCt);
                  Emit($"{vt} = {Cast(value, elemCt)};");
@@ -4322,7 +4218,7 @@ index 6db71ed..5f98f87 100644
                  return true;
              }
              case "CopyTo":
-@@ -1655,12 +1655,12 @@ internal sealed partial class MethodCompiler
+@@ -1627,12 +1627,12 @@ internal sealed partial class MethodCompiler
                  };
                  string bt = NewTemp(elemSt + "*");
                  // Compute the base (the N path bounds-checks index 0) only when non-empty.
@@ -4337,7 +4233,7 @@ index 6db71ed..5f98f87 100644
                  _stack.Add(arr);
                  return true;
              }
-@@ -1918,13 +1918,19 @@ internal sealed partial class MethodCompiler
+@@ -1890,13 +1890,19 @@ internal sealed partial class MethodCompiler
                  string ct = CppTypes.Of(element);
                  string st = CppTypes.StorageOf(element);
                  string addr = ElemAddr(arr, idx);
@@ -4359,7 +4255,7 @@ index 6db71ed..5f98f87 100644
                  break;
              }
          }
-@@ -2094,8 +2100,8 @@ internal sealed partial class MethodCompiler
+@@ -2086,8 +2092,8 @@ internal sealed partial class MethodCompiler
          var val = Pop();
          var p = Pop();
          string slot = RefSlotCppType(p);
@@ -4369,7 +4265,7 @@ index 6db71ed..5f98f87 100644
      }
  
      /// <summary>The canonical <c>f_method</c> spelling of one delegate position: a
-@@ -2382,8 +2388,8 @@ internal sealed partial class MethodCompiler
+@@ -2385,8 +2391,8 @@ internal sealed partial class MethodCompiler
                      Emit($"dn2cpp_volatile_write_r8((double*)({p}), (double)({v}));"); return;
              }
          }
@@ -4379,9 +4275,9 @@ index 6db71ed..5f98f87 100644
      }
  
      private void CondBranch(Instruction insn, string op, bool unsigned)
-@@ -2394,7 +2400,61 @@ internal sealed partial class MethodCompiler
-         BranchTo((int)insn.Operand, emitGoto: true, CompareCond(a, b, op, unsigned));
-     }
+@@ -2404,7 +2410,61 @@ internal sealed partial class MethodCompiler
+         _ => "uint32_t",
+     };
  
 -    private static (StackKind, string) Promote(StackEntry a, StackEntry b)
 +    /// <summary><see cref="FloatSemantics.Mono"/>: a float32 parameter receives its
@@ -4442,20 +4338,20 @@ index 6db71ed..5f98f87 100644
      {
          if (a.Kind == StackKind.Struct || b.Kind == StackKind.Struct)
              throw new NotSupportedException("Arithmetic on struct stack entries is not supported");
-@@ -2407,7 +2467,7 @@ internal sealed partial class MethodCompiler
+@@ -2417,7 +2477,7 @@ internal sealed partial class MethodCompiler
          if (a.Kind == StackKind.Ptr || b.Kind == StackKind.Ptr)
              return (StackKind.I8, "uintptr_t");
          if (a.Kind == StackKind.R8 || b.Kind == StackKind.R8)
 -            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision ? "float" : "double");
 +            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision && !_monoFloat ? "float" : "double");
-         if (a.Kind == StackKind.I8 || b.Kind == StackKind.I8)
+         if ((a.Kind == StackKind.I8 && !a.IsNativeWidth)
+             || (b.Kind == StackKind.I8 && !b.IsNativeWidth))
              return (StackKind.I8, "int64_t");
-         return (StackKind.I4, "int32_t");
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-index 59a080a..2c9ba59 100644
+index 0b6e516..f448476 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-@@ -434,6 +434,7 @@ internal sealed partial class MethodCompiler
+@@ -467,6 +467,7 @@ internal sealed partial class MethodCompiler
          _callIsVirtual = isCallvirt;
          if (_unsupportedAlignedEdges is not null && TryEmitUnsupportedAlignedEdge(insn)) return;
          var handle = SRME.EntityHandle(insn.Token);
@@ -4463,7 +4359,7 @@ index 59a080a..2c9ba59 100644
          TaintCanonicalVectorOperation(handle);
          TaintCanonicalFixedVectorValueOperation(handle);
          if (_constrained?.Class is { } vectorReceiver) TaintCanonicalVectorOwner(vectorReceiver);
-@@ -3779,6 +3780,25 @@ internal sealed partial class MethodCompiler
+@@ -3722,6 +3723,25 @@ internal sealed partial class MethodCompiler
                  }
                  return;
              }
@@ -4490,7 +4386,7 @@ index 59a080a..2c9ba59 100644
              // folded literal below must not skip.
              if (impl.DeclaringClass == c.Class)
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs
-index d4632e7..e34a64e 100644
+index 025ab41..2dee24e 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.AwaitersTasks.cs
 @@ -349,8 +349,8 @@ internal sealed partial class MethodCompiler
@@ -4515,7 +4411,7 @@ index d4632e7..e34a64e 100644
                  return true;
              }
              case ("System.Threading.Tasks.ValueTask", "GetAwaiter"):
-@@ -569,8 +571,10 @@ internal sealed partial class MethodCompiler
+@@ -572,8 +574,10 @@ internal sealed partial class MethodCompiler
              {
                  string value = EmitCancellationTokenCtorExpr(sig);
                  var self = Pop(); // ref this
@@ -4551,7 +4447,7 @@ index 8d6033c..22124d9 100644
                  return true;
              }
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.EnumArray.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.EnumArray.cs
-index d32b6f2..4f13803 100644
+index 5f63cec..9a8ca92 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.EnumArray.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.EnumArray.cs
 @@ -185,8 +185,8 @@ internal sealed partial class MethodCompiler
@@ -4575,10 +4471,10 @@ index d32b6f2..4f13803 100644
                  return true;
              }
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
-index 621685d..d7a44bf 100644
+index a523da6..cda7a82 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Interop.cs
-@@ -247,9 +247,9 @@ internal sealed partial class MethodCompiler
+@@ -248,9 +248,9 @@ internal sealed partial class MethodCompiler
                  var dest = Pop();
                  NoteBuiltStructLayout(ga[0]);
                  string st = CppTypes.StorageOf(ga[0]);
@@ -4589,7 +4485,7 @@ index 621685d..d7a44bf 100644
                  return true;
              }
              case "WriteUnaligned": // WriteUnaligned<T>(void*|ref byte destination, T value)
-@@ -260,9 +260,9 @@ internal sealed partial class MethodCompiler
+@@ -261,9 +261,9 @@ internal sealed partial class MethodCompiler
                  string st = CppTypes.StorageOf(ga[0]);
                  string tmp = NewTemp(st);
                  Emit($"{tmp} = {Cast(val, st)};");
@@ -4600,7 +4496,7 @@ index 621685d..d7a44bf 100644
                  return true;
              }
              case "Copy": // Copy<T>(void* dest, ref T src) / Copy<T>(ref T dest, void* src)
-@@ -272,9 +272,9 @@ internal sealed partial class MethodCompiler
+@@ -273,9 +273,9 @@ internal sealed partial class MethodCompiler
                  // Pointer operands and a bare sizeof(T) — the SizeOf<T> shape exactly.
                  NoteBuiltStructLayout(ga[0]);
                  string st = CppTypes.StorageOf(ga[0]);
@@ -4612,10 +4508,10 @@ index 621685d..d7a44bf 100644
              }
              // NB: CopyBlock/InitBlock are non-generic, so they arrive on the
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs
-index f279e17..77ecf52 100644
+index 69ec283..18ce73b 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.InterpString.cs
-@@ -168,10 +168,10 @@ internal sealed partial class MethodCompiler
+@@ -169,10 +169,10 @@ internal sealed partial class MethodCompiler
                  var size = Pop();
                  var src = Pop();
                  var dest = Pop();
@@ -4628,7 +4524,7 @@ index f279e17..77ecf52 100644
                  return true;
              }
              case ("System.Runtime.CompilerServices.Unsafe", "InitBlock"):
-@@ -180,9 +180,9 @@ internal sealed partial class MethodCompiler
+@@ -181,9 +181,9 @@ internal sealed partial class MethodCompiler
                  var size = Pop();
                  var val = Pop();
                  var dest = Pop();
@@ -4640,10 +4536,10 @@ index f279e17..77ecf52 100644
              }
  
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
-index 09d1cc3..037275b 100644
+index f4f1059..5b23752 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
-@@ -178,12 +178,12 @@ internal sealed partial class MethodCompiler
+@@ -164,12 +164,12 @@ internal sealed partial class MethodCompiler
                          inner = Cast(a, "Dn2CppObject*");
                  }
                  string recv = Cast(Pop(), "Dn2CppExceptionObject*");
@@ -4658,7 +4554,7 @@ index 09d1cc3..037275b 100644
                  return true;
              }
              // System.Exception.set_HResult: store the int32 onto the hresult slot of
-@@ -409,6 +409,23 @@ internal sealed partial class MethodCompiler
+@@ -394,6 +394,23 @@ internal sealed partial class MethodCompiler
                  Push(StackKind.Ref, "Dn2CppString*", "nullptr");
                  return true;
              }
@@ -4682,7 +4578,7 @@ index 09d1cc3..037275b 100644
              // System.Exception.GetType (and any derived exception's GetType, which
              // routes here via the Exception opaque base): the runtime Type from the
              // object header, identical to Object.GetType.
-@@ -880,6 +897,14 @@ internal sealed partial class MethodCompiler
+@@ -865,6 +882,14 @@ internal sealed partial class MethodCompiler
                  Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current()");
                  Top = Top with { StaticType = sig.ReturnType };
                  return true;
@@ -4697,7 +4593,7 @@ index 09d1cc3..037275b 100644
              case ("System.Globalization.NumberFormatInfo", "get_CurrentInfo"):
                  Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*",
                      "dn2cpp_culture_number_format(dn2cpp_culture_current())");
-@@ -896,6 +921,13 @@ internal sealed partial class MethodCompiler
+@@ -881,6 +906,13 @@ internal sealed partial class MethodCompiler
              case ("System.Globalization.CultureInfo", "set_CurrentUICulture"):
                  Emit($"dn2cpp_culture_set_current_ui({Cast(Pop(), "const Dn2CppNumberFormatInfo*")});");
                  return true;
@@ -4711,7 +4607,7 @@ index 09d1cc3..037275b 100644
              case ("System.Globalization.CultureInfo", "GetCultureInfo")
                      when sig.ParameterTypes is [{ IsString: true }]:
              {
-@@ -1345,8 +1377,10 @@ internal sealed partial class MethodCompiler
+@@ -1330,8 +1362,10 @@ internal sealed partial class MethodCompiler
                  Comp.NoteArrayElementType(cultElem); // emit ti_arr_CultureInfo (no IL newarr notes it)
                  string arr = NewTemp("Dn2CppArrayRef*");
                  Emit($"{arr} = dn2cpp_newarr_ref_t(1, {PreciseArrayTypeInfoExpr(cultElem)});");
@@ -4723,7 +4619,7 @@ index 09d1cc3..037275b 100644
                  Push(StackKind.Ref, "Dn2CppArrayRef*", arr, TypeDesc.MakeSZArray(cultElem));
                  return true;
              }
-@@ -1423,6 +1457,18 @@ internal sealed partial class MethodCompiler
+@@ -1408,6 +1442,18 @@ internal sealed partial class MethodCompiler
                  Push(StackKind.Ref, "Dn2CppString*", $"dn2cpp_str_to_case({Cast(s, "Dn2CppString*")}, 1)");
                  return true;
              }
@@ -4742,7 +4638,7 @@ index 09d1cc3..037275b 100644
              case ("System.Globalization.TextInfo", "ToLower")
                  or ("System.Globalization.TextInfo", "ToLowerInvariant")
                  or ("System.Globalization.TextInfo", "ToLowerAsciiInvariant")
-@@ -1949,6 +1995,23 @@ internal sealed partial class MethodCompiler
+@@ -1934,6 +1980,23 @@ internal sealed partial class MethodCompiler
                      $"((({DerefReceiver(SubWordCppType(declType))}) != 0 ? 1 : 0) == ({other}) ? 1 : 0)");
                  return true;
              }
@@ -4767,10 +4663,10 @@ index 09d1cc3..037275b 100644
              case ("System.Int32", "GetHashCode") when sig.ParameterTypes.Length == 0:
                  Push(StackKind.I4, "int32_t", $"({DerefReceiver("int32_t")})");
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
-index 335a4d7..d4d3b31 100644
+index a3198e1..b8f1c7c 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
-@@ -503,6 +503,17 @@ internal sealed partial class MethodCompiler
+@@ -504,6 +504,17 @@ internal sealed partial class MethodCompiler
                      $"dn2cpp_assembly_get_types({AssemblyNameOf(a)})", sig.ReturnType);
                  return true;
              }
@@ -4902,10 +4798,10 @@ index 64c10d0..1746366 100644
          "(" + string.Join(", ", sig.ParameterTypes.Select(p => p.ToString())) + ")";
  
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EnumAsync.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EnumAsync.cs
-index 7fbfd8b..66e3838 100644
+index 95e3e7c..0052c26 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EnumAsync.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EnumAsync.cs
-@@ -269,10 +269,10 @@ internal sealed partial class MethodCompiler
+@@ -265,10 +265,10 @@ internal sealed partial class MethodCompiler
                  _c.NoteArrayElementType(strElem);
                  string arr = NewTemp("Dn2CppArrayRef*");
                  Emit($"{arr} = dn2cpp_newarr_ref_t({ordered.Count}, {PreciseArrayTypeInfoExpr(strElem)});");
@@ -4918,7 +4814,7 @@ index 7fbfd8b..66e3838 100644
                  Push(StackKind.Ref, "Dn2CppArrayRef*", arr);
                  _stack[^1] = _stack[^1] with { StaticType = TypeDesc.MakeSZArray(strElem) };
                  return;
-@@ -830,9 +830,9 @@ internal sealed partial class MethodCompiler
+@@ -806,9 +806,9 @@ internal sealed partial class MethodCompiler
                  Emit(sm.IsValueType
                      ? $"{{ {smCpp}* __sm = ({smCpp}*)({smRef.Expr}); " +
                        $"if (__sm->{builderField.CppName}.boxed == nullptr) {{ " +
@@ -4931,7 +4827,7 @@ index 7fbfd8b..66e3838 100644
                        $"{resume} }}"
                      : $"{{ {smCpp}* __sm = {StateMachinePtr(sm, smRef)}; {resume} }}");
                  return;
-@@ -883,10 +883,10 @@ internal sealed partial class MethodCompiler
+@@ -859,10 +859,10 @@ internal sealed partial class MethodCompiler
          string act = action.CppStructName;
          string build = $"{act}* __act = ({act}*)dn2cpp_alloc(sizeof({act})); "
               + $"((Dn2CppObject*)__act)->type = &{action.CppTypeInfoName}; "
@@ -4945,10 +4841,10 @@ index 7fbfd8b..66e3838 100644
          // an awaiter interface) only declares the registration method — on
          // itself or an inherited INotifyCompletion — so dispatch it through
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
-index 646af68..74bc153 100644
+index 9ad7f4d..aab04ec 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
-@@ -1586,10 +1586,10 @@ internal sealed partial class MethodCompiler
+@@ -1561,10 +1561,10 @@ internal sealed partial class MethodCompiler
                  ArrayOperandKind.Unchecked, ArrayOperandKind.Unchecked,
                  sameElementByConstruction: true, elementType: t);
              Emit("}");
@@ -4960,7 +4856,7 @@ index 646af68..74bc153 100644
              Emit("}");
              return;
          }
-@@ -1615,6 +1615,50 @@ internal sealed partial class MethodCompiler
+@@ -1590,6 +1590,50 @@ internal sealed partial class MethodCompiler
              return;
          }
  
@@ -5012,7 +4908,7 @@ index 646af68..74bc153 100644
          // — every generic overload. The real bodies route through ArraySortHelper<T>.Default
          // (CreateInstanceForAnotherGenericParameter: a runtime type-loader operation with no
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
-index 3806712..c9d0b1d 100644
+index b323abe..3ad48c4 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 @@ -493,8 +493,10 @@ internal sealed partial class MethodCompiler
@@ -5035,7 +4931,7 @@ index 3806712..c9d0b1d 100644
          TaintCanonicalVectorOperation(handle);
          var promiseCtor = handle.Kind == HandleKind.MemberReference
              ? _c.TryResolveTaskLifecycleReference(_module, (MemberReferenceHandle)handle, _method.Context)
-@@ -2124,6 +2127,8 @@ internal sealed partial class MethodCompiler
+@@ -2125,6 +2128,8 @@ internal sealed partial class MethodCompiler
                      $"{_method.DeclaringClass.FullName}.{_method.Name}: a delegate target without a preserved method identity is not supported");
              string dg = NewTemp(cls.CppStructName + "*");
              Emit($"{dg} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
@@ -5044,7 +4940,7 @@ index 3806712..c9d0b1d 100644
              Emit($"((Dn2CppObject*){dg})->type = &{cls.CppTypeInfoName};");
              Emit($"{dg}->f_target = {Cast(target, "Dn2CppObject*")};");
              Emit($"{dg}->f_method = {Cast(fnPtr, "void*")};");
-@@ -2299,7 +2304,6 @@ internal sealed partial class MethodCompiler
+@@ -2300,7 +2305,6 @@ internal sealed partial class MethodCompiler
                      _c.NoteTypeIdentityClosure(arg, keepSeed: false);
                  Emit($"{dg}->f_identity = &{_c.NoteDelegateIdentity(delegateMethod, fnPtr.DelegateVirtual)};");
              }
@@ -5053,10 +4949,10 @@ index 3806712..c9d0b1d 100644
              return;
          }
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Operands.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Operands.cs
-index 1a4e154..897f50e 100644
+index 9ff71e0..2a57068 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Operands.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Operands.cs
-@@ -902,9 +902,9 @@ internal sealed partial class MethodCompiler
+@@ -910,9 +910,9 @@ internal sealed partial class MethodCompiler
                  elems[i] = Cast(Pop(), "Dn2CppObject*");
              string arr = NewTemp("Dn2CppArrayRef*");
              Emit($"{arr} = dn2cpp_newarr_ref({n});");
@@ -5068,7 +4964,7 @@ index 1a4e154..897f50e 100644
          }
          throw new NotSupportedException(
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.RuntimeAsync.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.RuntimeAsync.cs
-index 20ac8c3..72d7b43 100644
+index a761e18..33e8e39 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.RuntimeAsync.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.RuntimeAsync.cs
 @@ -335,11 +335,11 @@ internal sealed partial class MethodCompiler
@@ -5085,10 +4981,10 @@ index 20ac8c3..72d7b43 100644
          // value returned to the caller is settled first and nothing but it is read after.
          sb.AppendLine("    if (__ainit) { dn2cpp_async_task_suspend(__atask); "
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Tokens.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Tokens.cs
-index 79e95dd..e7157af 100644
+index c0b1eed..26fbd85 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Tokens.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Tokens.cs
-@@ -483,10 +483,11 @@ internal sealed partial class MethodCompiler
+@@ -489,10 +489,11 @@ internal sealed partial class MethodCompiler
                          break;
                      default:
                      {
@@ -5103,7 +4999,7 @@ index 79e95dd..e7157af 100644
                          break;
                      }
                  }
-@@ -585,11 +586,16 @@ internal sealed partial class MethodCompiler
+@@ -591,11 +592,16 @@ internal sealed partial class MethodCompiler
              {
                  // Narrow the int32 stack value into the packed slot; st == ct for
                  // every non-sub-word element, so the cast is the original one.
@@ -5123,10 +5019,10 @@ index 79e95dd..e7157af 100644
          }
          else if (name == "Address")
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-index ff096f1..5aac7cd 100644
+index cc6bff3..ab5038e 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-@@ -502,8 +502,12 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -516,8 +516,12 @@ internal sealed partial class MethodCompiler : IEvalStack
          _backend = backend;
          _intrinsics = backend?.CallIntrinsics;
          _nullReceiverDictionaryChecks = nullReceiverDictionaryChecks;
@@ -5139,7 +5035,7 @@ index ff096f1..5aac7cd 100644
      /// <summary>Marks <paramref name="cls"/> and its base chain as referenced so
      /// their type-infos are emitted. Used by call intrinsics that materialize a
      /// managed instance of a type which may not otherwise appear in a reachable
-@@ -1600,8 +1604,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -1533,8 +1537,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string result = NewTemp("Dn2CppType*");
                  Emit($"{result} = dn2cpp_type_is_generic_type_definition(dn2cpp_type_require({owner})) ? {owner} : dn2cpp_type_get_generic_type_definition({owner});");
                  // Match stfld: publish only after lookup succeeds, then mark the actual cache object.
@@ -5149,7 +5045,7 @@ index ff096f1..5aac7cd 100644
                  Push(StackKind.Ref, "Dn2CppType*", result);
                  return true;
              }, "managed generic-definition cache helper");
-@@ -3287,6 +3291,27 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3265,6 +3269,27 @@ internal sealed partial class MethodCompiler : IEvalStack
                      Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
                      break;
                  }
@@ -5177,7 +5073,7 @@ index ff096f1..5aac7cd 100644
                  NoteFieldOwnerLayout(cls);
                  var obj = Pop();
                  // A shared-layout member is declared with the owner's erased
-@@ -3318,12 +3343,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3296,12 +3321,19 @@ internal sealed partial class MethodCompiler : IEvalStack
              {
                  var (cls, fld) = ResolveField(insn.Token, op);
                  if (TryTaskSchedulerIdStorage(fld, op)) break;
@@ -5198,7 +5094,7 @@ index ff096f1..5aac7cd 100644
                      break;
                  }
                  NoteFieldOwnerLayout(cls);
-@@ -3340,6 +3372,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3318,6 +3350,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // Store with the member's declared spelling — the owner's erased
                  // type when the declaring class shares its struct layout.
                  string storeType = LayoutFieldType(cls, fld);
@@ -5214,7 +5110,7 @@ index ff096f1..5aac7cd 100644
                  if (TryVectorStorageFieldStore(cls, fld, obj, val))
                  {
                      if (obj.Kind == StackKind.Struct) break;
-@@ -3355,13 +3396,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3333,13 +3374,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  }
                  else
                      Emit($"{FieldAccess(cls, fld, obj)} = {Cast(val, storeType)};");
@@ -5228,7 +5124,7 @@ index ff096f1..5aac7cd 100644
                  break;
              }
              case ILOpCode.Ldflda:
-@@ -3524,9 +3558,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3502,9 +3536,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                  EnsureCctorBefore(fld.DeclaringClass);
                  _c.NoteForceEmit(fld.DeclaringClass);
                  var staticValue = Pop();
@@ -5239,7 +5135,7 @@ index ff096f1..5aac7cd 100644
                  break;
              }
  
-@@ -3582,6 +3616,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3560,6 +3594,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string mt = CppTypes.StorageOf(t);
                  var val = Pop();
                  var p = Pop();
@@ -5248,7 +5144,7 @@ index ff096f1..5aac7cd 100644
                  if (_c.ContainsVectorStorage(t))
                  {
                      string value = NewTemp(mt);
-@@ -3591,8 +3627,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3569,8 +3605,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  else Emit(mt == ct
                      ? $"*(({ct}*)({p.Expr})) = {Cast(val, ct)};"
                      : $"*(({mt}*)({p.Expr})) = ({mt})({Cast(val, ct)});");
@@ -5257,7 +5153,7 @@ index ff096f1..5aac7cd 100644
                  break;
              }
  
-@@ -3641,8 +3675,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3619,8 +3653,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  var size = Pop();
                  var src = Pop();
                  var dest = Pop();
@@ -5267,7 +5163,7 @@ index ff096f1..5aac7cd 100644
                  break;
              }
              case ILOpCode.Initblk:
-@@ -3703,6 +3737,10 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3681,6 +3715,10 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // non-sub-word type, so other sizes are unchanged.
                  var szt = ResolveTypeToken(insn.Token);
                  TaintIfCanonAnyValue(szt, "sizeof");
@@ -5279,21 +5175,21 @@ index ff096f1..5aac7cd 100644
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
 diff --git a/src/Dn2Cpp.Transpiler/TranspileOptions.cs b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
-index 7df0180..eca9fad 100644
+index 5c9970a..f722aab 100644
 --- a/src/Dn2Cpp.Transpiler/TranspileOptions.cs
 +++ b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
-@@ -122,6 +122,10 @@ public sealed record TranspileOptions
-     /// never an environment variable — it changes the emitted C++.</summary>
-     public bool TrimReflection { get; init; }
+@@ -128,6 +128,10 @@ public sealed record TranspileOptions
+     /// for patch binding regardless of this option.</summary>
+     public ReflectionTrimLevel? ReflectionTrimLevel { get; init; }
  
 +    /// <summary><c>--float-semantics</c>: how float32 arithmetic in user assemblies
 +    /// is evaluated. It changes the emitted C++.</summary>
 +    public FloatSemantics FloatSemantics { get; init; } = FloatSemantics.Ieee32;
 +
-     /// <summary>Types whose reflection metadata is kept under
-     /// <c>--trim-reflection</c> (<c>--reflection-root</c>, repeatable). A root
+     /// <summary>Types whose reflection metadata is kept when trimming is enabled
+     /// (<c>--reflection-root</c>, repeatable). A root
      /// matching no loaded type is a hard error.</summary>
-@@ -227,3 +231,18 @@ public sealed record TranspileOptions
+@@ -233,3 +237,18 @@ public sealed record TranspileOptions
      /// (default) transpiles normally.</summary>
      public string? IsaSurfaceDump { get; init; }
  }

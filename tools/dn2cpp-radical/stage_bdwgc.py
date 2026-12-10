@@ -16,7 +16,11 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-DEFAULT_BASE = "3b0e3120ad13f2494f74ad3c3caa4a84843e0312"
+import re
+
+# The pin: tools/recovered/vita.py's DN2CPP_BASE, read rather than imported (vita.py pulls in the build tooling).
+DEFAULT_BASE = re.search(r'^DN2CPP_BASE = "([0-9a-f]{40})"', (Path(__file__).resolve().parents[1] / "recovered" / "vita.py")
+                         .read_text(encoding="utf-8"), re.M)[1]
 PREFIX = "third_party/bdwgc-upstream/"
 
 
