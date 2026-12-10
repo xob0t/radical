@@ -543,9 +543,11 @@ public:
     bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
     bool started_initial = false;
     bool tracks_parsed = false;
-    // The frame Play() last started it: Unity's director doesn't advance on that frame (time is 0 at its LateUpdate,
-    // whether Play came from Awake/playOnAwake, Start, Update or another director's stopped event).
-    int32_t play_frame = -1;
+    // The directors' pass (player.cpp's update_directors) it holds its start time on after Play(): Unity's director
+    // doesn't advance on its first update after Play, so time is 0 at LateUpdate on the frame it is played from
+    // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
+    // event.
+    int64_t hold_pass = -1;
 
     Object* playable_asset() const;
     void set_playable_asset(Object* o);
@@ -575,6 +577,7 @@ public:
         std::vector<Clip> clips;
     };
     std::vector<ActivationTrackState> activation_tracks;
+    bool has_activation_track = false;  // any unmuted ActivationTrack, bound or not (director_advance)
 
     // An AnimationTrack (TimelineClips of AnimationPlayableAssets, or its recorded infinite clip) and its override
     // tracks, driving the Animator it is bound to.

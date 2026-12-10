@@ -200,6 +200,9 @@ namespace RadicalConformance
             AnimatorController controller = Controller();
             AnimationClip slide = Clip("Slide", 1f, 0f, 2f);
             Save(slide, "Slide.anim");
+            // 59/60 s: a timeline whose end isn't on the 0.02 s frame grid (the frame crossing it overshoots).
+            AnimationClip slideOdd = Clip("SlideOdd", 59f / 60f, 0f, 2f);
+            Save(slideOdd, "SlideOdd.anim");
 
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             GameObject cam = new GameObject("Camera");
@@ -250,6 +253,25 @@ namespace RadicalConformance
             tp.auto = Director(auto.gameObject, Timeline("AutoTimeline", slide), auto, true, DirectorWrapMode.None);
             tp.chained = Director(chained.gameObject, Timeline("ChainedTimeline", slide), chained, false,
                                   DirectorWrapMode.None);
+            Animator odd = Actor(tl.transform, "Odd", null, out tp.oddBody);
+            Animator oddChained = Actor(tl.transform, "OddChained", null, out tp.oddChainedBody);
+            tp.odd = Director(odd.gameObject, Timeline("OddTimeline", slideOdd), odd, true, DirectorWrapMode.None);
+            tp.oddChained = Director(oddChained.gameObject, Timeline("OddChainedTimeline", slideOdd), oddChained, false,
+                                     DirectorWrapMode.None);
+            // As odd, plus an ActivationTrack (a child switched on for the first 0.5 s): Unity stops a None timeline
+            // with one on the update it reaches its end.
+            Animator act = Actor(tl.transform, "Act", null, out tp.actBody);
+            Animator actChained = Actor(tl.transform, "ActChained", null, out tp.actChainedBody);
+            TimelineAsset actTimeline = Timeline("ActTimeline", slideOdd);
+            ActivationTrack activation = actTimeline.CreateTrack<ActivationTrack>(null, "Activation");
+            TimelineClip shown = activation.CreateDefaultClip();
+            shown.start = 0;
+            shown.duration = 0.5;
+            EditorUtility.SetDirty(actTimeline);
+            tp.act = Director(act.gameObject, actTimeline, act, true, DirectorWrapMode.None);
+            tp.act.SetGenericBinding(activation, Child(act.transform, "Shown"));
+            tp.actChained = Director(actChained.gameObject, Timeline("ActChainedTimeline", slideOdd), actChained, false,
+                                     DirectorWrapMode.None);
             AssetDatabase.SaveAssets();
 
             string path = Gen + "/Conformance.unity";

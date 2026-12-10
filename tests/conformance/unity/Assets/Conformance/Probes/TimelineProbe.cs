@@ -5,7 +5,10 @@
 //   manual  playOnAwake off, wrap Hold; Play() from this probe's Update on frame 5, Stop() and Play() on frame 70
 //   auto    playOnAwake on, wrap None: plays from the first frame and stops at its end (the stopped event is logged)
 //   chained playOnAwake off, wrap None: Play() from auto's stopped event
-// Cases (Conf.Case): "manual" logs the manual director; "chain" logs auto and chained and the stopped events.
+//   odd, oddChained  as auto and chained, with a 59/60 s clip: the timeline's end isn't on the 0.02 s frame grid
+//   act, actChained  as odd and oddChained, act's timeline with an ActivationTrack too (its child Shown, 0 - 0.5 s)
+// Cases (Conf.Case): "manual" logs the manual director; "chain" logs auto and chained and their stopped events;
+// "chain-odd" logs odd and oddChained, "chain-activation" act and actChained, and their stopped events.
 using UnityEngine;
 using UnityEngine.Playables;
 
@@ -13,8 +16,8 @@ namespace RadicalConformance
 {
     public class TimelineProbe : Probe
     {
-        public PlayableDirector manual, auto, chained;
-        public Transform manualBody, autoBody, chainedBody;
+        public PlayableDirector manual, auto, chained, odd, oddChained, act, actChained;
+        public Transform manualBody, autoBody, chainedBody, oddBody, oddChainedBody, actBody, actChainedBody;
 
         public override int Frames { get { return 120; } }
 
@@ -22,6 +25,10 @@ namespace RadicalConformance
         {
             auto.stopped += OnAutoStopped;
             chained.stopped += d => Event("stopped", "chained");
+            odd.stopped += d => { Event("stopped", "odd"); oddChained.Play(); };
+            oddChained.stopped += d => Event("stopped", "oddChained");
+            act.stopped += d => { Event("stopped", "act"); actChained.Play(); };
+            actChained.stopped += d => Event("stopped", "actChained");
         }
 
         void OnAutoStopped(PlayableDirector d)
@@ -32,7 +39,9 @@ namespace RadicalConformance
 
         void Event(string what, string who)
         {
-            if (Conf.Case == "manual") return;
+            // Each case logs its own directors' events.
+            string mine = who.StartsWith("odd") ? "chain-odd" : who.StartsWith("act") ? "chain-activation" : "chain";
+            if (Conf.Case != mine) return;
             Conf.Begin("event");
             Conf.Add("frame", Frame);
             Conf.Add("what", what);
@@ -61,6 +70,16 @@ namespace RadicalConformance
             if (Conf.Case == "manual")
             {
                 Add("manual", manual, manualBody);
+            }
+            else if (Conf.Case == "chain-activation")
+            {
+                Add("act", act, actBody);
+                Add("actChained", actChained, actChainedBody);
+            }
+            else if (Conf.Case == "chain-odd")
+            {
+                Add("odd", odd, oddBody);
+                Add("oddChained", oddChained, oddChainedBody);
             }
             else
             {

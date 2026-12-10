@@ -1805,6 +1805,8 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         return;
     }
     bool is_activation = tname && std::strcmp(tname, "ActivationTrack") == 0;
+    // Any ActivationTrack, bound or not, changes when wrap mode None stops (director_advance).
+    if (is_activation && !muted) pd->has_activation_track = true;
 
     Il2CppObject* clips_list = nullptr;
     read_field_val(track_obj, "m_Clips", &clips_list);
@@ -1854,6 +1856,7 @@ void ensure_director_parsed(PlayableDirector* pd) {
     release_animation_tracks(pd);
     if (live_director(pd_id) != pd) return;
     pd->activation_tracks.clear();
+    pd->has_activation_track = false;
     pd->animation_tracks.clear();
     pd->duration = 0.0;
     Object* playable_asset = pd->playable_asset();
@@ -1913,7 +1916,12 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
 // Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.
 void update_animators() { anim::update(state.delta_time, state.unscaled_delta_time, state.time_scale); }
 
+namespace {
+int64_t g_director_pass = 0;  // update_directors passes so far (the current one, while it runs)
+}  // namespace
+
 void update_directors(const std::string& where) {
+    ++g_director_pass;
     std::vector<PlayableDirector*> dirs = objects_of_class<PlayableDirector>(ClassID::PlayableDirector);
     dirs.erase(std::remove_if(dirs.begin(), dirs.end(),
                               [](const PlayableDirector* pd) {
@@ -1933,14 +1941,18 @@ void update_directors(const std::string& where) {
             continue;
         if (!pd->started_initial) {
             pd->started_initial = true;
-            if (pd->initial_state == 1) director_play(pd);
+            if (pd->initial_state == 1) {
+                director_play(pd);
+                // As if played when it was activated, just before this pass: it holds on this pass only.
+                if (PlayableDirector* p = live_director(id)) p->hold_pass = g_director_pass;
+            }
         }
         pd = live_director(id);
         // DirectorUpdateMode.Manual: only the game's Evaluate() moves it; the pass leaves its pose alone.
         if (!pd || pd->destroying || pd->play_state != 1 || pd->update_mode == 3) continue;
-        // Played this frame: it holds its start time until the next frame, as Unity's (a 16.5 s Timeline played on
-        // frame N at 50 fps stops on frame N + 826, not N + 825).
-        if (pd->play_frame == state.frame_count) continue;
+        // The first pass after Play() holds its start time, as Unity's (a 16.5 s Timeline played on frame N at 50 fps
+        // stops on frame N + 826, not N + 825; director_play).
+        if (pd->hold_pass >= g_director_pass) continue;
         double dt = 0.0;
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
         else if (pd->update_mode == 2) dt = double(state.unscaled_delta_time);
@@ -2475,10 +2487,13 @@ bool window_closed() {
 double timeline_asset_duration(int32_t duration_mode, double fixed_duration, double clips_end) {
     if (duration_mode == 1) return fixed_duration > 0.0 ? fixed_duration : clips_end;  // FixedLength
     // BasedOnClips: Unity's TimelineAsset.duration is the clips' end one DiscreteTime tick (1e-12 s) before it, so
-    // that the last clip is still evaluated at the end.
+    // that the last clip is still evaluated at the end, in Timeline's own arithmetic: the end rounded to ticks
+    // (DiscreteTime.DoubleToDiscreteTime, time / 1e-12 + 0.5 truncated), one tick off, times 1e-12 (ToDouble).
+    // A 59/60 s clip (float) ends at 0.983333349227, not 0.9833333492269 (tests/conformance timeline-chain-odd).
     if (clips_end <= 0.0) return 0.0;
-    const double before = clips_end - 1e-12;
-    return before < clips_end ? before : std::nextafter(clips_end, 0.0);  // a tick below a double's precision
+    const double ticks = clips_end / 1e-12 + 0.5;
+    if (!(ticks < 9.2233720368547758e18)) return clips_end;
+    return double(int64_t(ticks) - 1) * 1e-12;
 }
 
 namespace {
@@ -4067,7 +4082,10 @@ void director_play(PlayableDirector* pd) {
     if (!pd->graph_active) new_graph(pd);
     pd->play_state = 1;
     pd->started_initial = true;
-    pd->play_frame = state.frame_count;
+    // The next directors' pass holds its start time, as Unity's first update of a played graph: the pass of this frame
+    // when it is played before it (Awake, Start, Update), the next frame's when it is played during it (another
+    // director's stopped event: tests/conformance timeline-chain) or after it.
+    pd->hold_pass = g_director_pass + 1;
     pd->time = pd->initial_time;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
@@ -4111,6 +4129,13 @@ void director_advance(PlayableDirector* pd, double dt) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
     ensure_director_parsed(pd);
+    // DirectorWrapMode.None: a timeline that reached its end shows its last time on that frame and stops on the next
+    // update, as Unity's (tests/conformance timeline-chain); with an ActivationTrack it stops on the update it gets
+    // there (below).
+    if (pd->wrap_mode == 2 && pd->duration > 0.0 && pd->time >= pd->duration) {
+        if (pd->play_state == 1) director_stop(pd);
+        return;
+    }
     const double prev = pd->time;
     pd->time += dt * (pd->root_paused ? 0.0 : pd->root_speed);
     const double dur = pd->duration;
@@ -4124,18 +4149,18 @@ void director_advance(PlayableDirector* pd, double dt) {
     }
     if (pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
     if (dur > 0.0 && pd->time >= dur) {
-        if (pd->wrap_mode == 0) {
-            pd->time = dur;
-            evaluate_director_interval(pd, prev, pd->time);
-        } else {
-            // DirectorWrapMode.None: trigger any end-of-timeline clips, then stop.
-            evaluate_director_interval(pd, prev, dur);
+        pd->time = dur;  // Hold stays there; None stops on its next update (above)
+        evaluate_director_interval(pd, prev, pd->time);
+        // Unity stops a None timeline with an ActivationTrack (any: bound or not, muted ones aside) on the update it
+        // reaches its end, sending stopped before LateUpdate (tests/conformance timeline-chain-activation; Rubinite's
+        // cutscenes in the real game).
+        if (pd->wrap_mode == 2 && (pd->has_activation_track || !pd->activation_tracks.empty())) {
             pd = live_director(pd_id);
             if (pd && !pd->destroying && pd->play_state == 1) director_stop(pd);
         }
-    } else {
-        evaluate_director_interval(pd, prev, pd->time);
+        return;
     }
+    evaluate_director_interval(pd, prev, pd->time);
 }
 
 double director_duration(PlayableDirector* pd) {

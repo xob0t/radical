@@ -173,7 +173,10 @@ int main() {
         pd->wrap_mode = 2;
         pd->time = 1.5;
         player::director_advance(pd, 1.0);
-        expect(pd->play_state == 0 && player::director_graph(pd).handle == 0, "None: past the end stops");
+        expect(near(pd->time, 2.0) && pd->play_state == 1,
+               "None (no ActivationTrack): past the end shows the end on that update, still playing");
+        player::director_advance(pd, 1.0);
+        expect(pd->play_state == 0 && player::director_graph(pd).handle == 0, "None: stops on the next update");
     }
 
     // 4. The icalls scripts reach the graph through.
