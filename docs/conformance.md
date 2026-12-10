@@ -60,6 +60,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | `timeline` | `manual`: a director played from `Update`, then `Stop` + `Play` (radical#432). `chain`: a `playOnAwake` director with wrap mode None, and one played from its `stopped` event | `timeline-manual`; `timeline-chain` (xfail) |
 | `physics2d` | Discrete vs Continuous bodies against a thin wall (radical#433), `Collider2D.Overlap` without the caller's own body, `OverlapPoint`, and the steps of trigger enter/stay/exit | `physics2d` |
 | `float` | Mono's double float32 intermediates (radical#444): comparisons, stores, conversions such as `(int)(0.01f * 100f)` | `float` (`mono` build); `float-ieee32` (default build, xfail) |
+| `coroutine` | `StartCoroutine` returns null for a coroutine that is over after its first step (it never yielded), and the `if (c == null) c = StartCoroutine(...)` restart that relies on it | `coroutine` |
 | `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
 
 ### Known differences (xfail)

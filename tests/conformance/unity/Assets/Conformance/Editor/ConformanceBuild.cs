@@ -191,6 +191,7 @@ namespace RadicalConformance
             ProbeRoot(probes, "float").AddComponent<FloatProbe>();
             ProbeRoot(probes, "random").AddComponent<RandomProbe>();
             ProbeRoot(probes, "physics2d").AddComponent<Physics2DProbe>();
+            ProbeRoot(probes, "coroutine").AddComponent<CoroutineProbe>();
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;
