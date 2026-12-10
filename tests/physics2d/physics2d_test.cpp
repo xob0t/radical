@@ -585,6 +585,23 @@ int main() {
         simulate(0.02f, 1u << 3);
         expect(std::fabs(m->transform()->position().x - 0.02f) < 1e-5f, "inside them it does");
         destroy(m);
+        // A MovePosition/MoveRotation asked while the body is held by the layer mask waits for a step that runs it.
+        GameObject* km = make_go("masked kinematic", {0, 0, 0}, 3);
+        add_box(km, {1, 1});
+        Rigidbody2D* krb = add_body(km, 1);
+        steps(1);
+        krb->move_position = true;
+        krb->move_target = {0.5f, 0};
+        krb->move_rotation = true;
+        krb->move_angle = 0.25f;
+        note_move(krb, true, true);
+        simulate(0.02f, 0);
+        simulate(0.02f, 0);
+        expect(km->transform()->position().x == 0, "a held body's MovePosition waits");
+        simulate(0.02f, 1u << 3);
+        expect(std::fabs(km->transform()->position().x - 0.5f) < 1e-3f, "and lands when a step runs the body");
+        expect(std::fabs(krb->body->GetAngle() - 0.25f) < 1e-3f, "MoveRotation too");
+        destroy(km);
     }
 
     // 14. Overlaps by increasing z; distance normal from B to A; capsule mass; SetActive leaves queries at once.
