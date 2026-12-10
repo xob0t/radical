@@ -39,6 +39,18 @@ std::unordered_set<Object*> g_pending;
 bool g_stepping = false;  // inside a step or its dispatch: Physics2D.Simulate refuses
 std::vector<Rigidbody2D*> g_bodies;
 std::vector<Collider2D*> g_colliders;
+// The registries' members that are in the Box2D world (a body with its b2Body, a collider with a host), in registry
+// order: the per-step passes walk these instead of every registered component. A pooled game keeps hundreds or
+// thousands of inactive Rigidbody2Ds and Collider2Ds registered (Rubinite's PlagueRootLevel: ~1,050 bodies and ~1,870
+// colliders against ~25 bodies and ~100 colliders in the world), and each pass over the registries touched every one
+// of them. Rebuilt (refresh_live) at the start of a pass when a body or host was made or destroyed, or the registries
+// changed, never inside a pass.
+std::vector<Rigidbody2D*> g_live_bodies;
+std::vector<Collider2D*> g_live_colliders;
+bool g_live_dirty = true;
+// Steps begun (step's prep): a MovePosition/MoveRotation requested before a step its body missed (no b2Body then) is
+// dropped, as that step's prep would have dropped it.
+uint32_t g_prep_serial = 0;
 Settings g_settings;
 bool g_settings_read = false;
 EventSink g_sink = nullptr;
@@ -212,6 +224,7 @@ uint64_t pair_key(int32_t a, int32_t b) {
 
 template <class T>
 void registry_add(std::vector<T*>& v, T* o) {
+    g_live_dirty = true;
     o->registry_index = v.size();
     v.push_back(o);
 }
@@ -219,10 +232,22 @@ template <class T>
 void registry_remove(std::vector<T*>& v, T* o) {
     const size_t i = o->registry_index;
     if (i >= v.size() || v[i] != o) return;
+    g_live_dirty = true;
     v[i] = v.back();
     v[i]->registry_index = i;
     v.pop_back();
     o->registry_index = SIZE_MAX;
+}
+
+void refresh_live() {
+    if (!g_live_dirty) return;
+    g_live_dirty = false;
+    g_live_bodies.clear();
+    for (Rigidbody2D* rb : g_bodies)
+        if (rb->body) g_live_bodies.push_back(rb);
+    g_live_colliders.clear();
+    for (Collider2D* c : g_colliders)
+        if (c->host) g_live_colliders.push_back(c);
 }
 
 float wrap_angle(float a) {
@@ -742,11 +767,13 @@ void destroy_fixtures(Collider2D* c) {
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
     c->trigger_cache.valid = false;
+    c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
     g_pose_sync_dirty = true;
     if (!c->host) {
         c->fixtures.clear();
         return;
     }
+    g_live_dirty = true;
     b2Body* host = c->host;
     for (b2Fixture* f : c->fixtures) host->DestroyFixture(f);
     c->fixtures.clear();
@@ -762,6 +789,7 @@ void destroy_fixtures(Collider2D* c) {
 void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
     Transform* t = transform_of(c);
     if (!t) return;
+    g_live_dirty = true;
     const Affine w = world_affine(t);
     Pose host_pose;
     if (rb && rb->body) {
@@ -851,6 +879,7 @@ void create_body(Rigidbody2D* rb) {
     bd.enabled = rb->simulated;
     bd.userData.pointer = reinterpret_cast<uintptr_t>(rb);
     rb->body = g_world->CreateBody(&bd);
+    g_live_dirty = true;
     rb->synced = p;
     rb->has_synced = true;
     rb->synced_transform_version = 0;
@@ -863,8 +892,9 @@ void create_body(Rigidbody2D* rb) {
 void destroy_body(Rigidbody2D* rb) {
     if (!rb->body) return;
     b2Body* b = rb->body;
-    // Its colliders become static colliders of their own at the next sync.
-    for (Collider2D* c : g_colliders)
+    // Its colliders become static colliders of their own at the next sync. Only colliders in the world can be on it.
+    refresh_live();
+    for (Collider2D* c : g_live_colliders)
         if (c->host == b) {
             destroy_fixtures(c);
             g_pending.insert(c);
@@ -873,6 +903,8 @@ void destroy_body(Rigidbody2D* rb) {
     rb->angular_velocity = b->GetAngularVelocity() / kDeg;
     g_world->DestroyBody(b);
     rb->body = nullptr;
+    g_live_dirty = true;
+    rb->interp_valid = false;  // as write_pose leaves a body out of the world
     rb->has_synced = false;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
@@ -1023,7 +1055,8 @@ void pose_sync() {
         return;
     }
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
-    for (Rigidbody2D* rb : g_bodies) {
+    refresh_live();
+    for (Rigidbody2D* rb : g_live_bodies) {
         if (!rb->body) continue;
         Transform* t = transform_of(rb);
         if (!t) continue;
@@ -1039,7 +1072,7 @@ void pose_sync() {
         }
         if (cache_on) rb->synced_transform_version = wv;
     }
-    for (Collider2D* c : g_colliders) {
+    for (Collider2D* c : g_live_colliders) {
         if (!c->host) continue;
         Transform* t = transform_of(c);
         if (!t) continue;
@@ -1301,7 +1334,10 @@ void build_step_cols() {
     g_override_ct_moving_count = 0;
     const bool cache_on = substep_cache_enabled();
     const bool check_msgs = !g_sink && g_default_sink != nullptr;
-    for (Collider2D* c : g_colliders) {
+    // A collider out of the world was left with step_idx -1 and its trigger cache invalid when its fixtures went
+    // (destroy_fixtures): only the ones in it are walked.
+    refresh_live();
+    for (Collider2D* c : g_live_colliders) {
         if (!c || !c->host || c->fixtures.empty() || !c->host->IsEnabled()) {
             if (c) {
                 c->step_idx = -1;
@@ -2460,8 +2496,13 @@ void step(float dt, uint32_t layers) {
     {
         static profile::Counter* p_prep = nullptr;
         profile::Scope timed(physics_counter(p_prep, "physics2d: step prep/post"));
-        for (Rigidbody2D* rb : g_bodies) {
+        refresh_live();
+        for (Rigidbody2D* rb : g_live_bodies) {
             b2Body* b = rb->body;
+            // Asked before a step this body wasn't in the world for: that step dropped it (a body out of the world
+            // keeps its flags here until it comes back).
+            if (rb->move_position_prep != g_prep_serial) rb->move_position = false;
+            if (rb->move_rotation_prep != g_prep_serial) rb->move_rotation = false;
             if (!b || !b->IsEnabled() || b->GetType() == b2_staticBody) {
                 rb->move_position = rb->move_rotation = false;
                 continue;
@@ -2498,6 +2539,7 @@ void step(float dt, uint32_t layers) {
             if (rb->constraints & 4) b->SetAngularVelocity(0);
             g_saved_bodies.push_back(s);
         }
+        g_prep_serial++;
     }
     {
         static profile::Counter* p_b2 = nullptr;
@@ -2540,7 +2582,9 @@ void step(float dt, uint32_t layers) {
         static profile::Counter* p_write = nullptr;
         profile::Scope timed(physics_counter(p_write, "physics2d: write_pose"));
         g_write_order.clear();
-        for (Rigidbody2D* rb : g_bodies) {
+        // A body out of the world had interp_valid cleared when its b2Body went (destroy_body).
+        refresh_live();
+        for (Rigidbody2D* rb : g_live_bodies) {
             b2Body* b = rb->body;
             if (!b || b->GetType() == b2_staticBody || !b->IsEnabled()) {
                 rb->interp_valid = false;
@@ -2596,7 +2640,8 @@ void interpolate(double time) {
     static profile::Counter* p_interp = nullptr;
     profile::Scope timed(physics_counter(p_interp, "physics2d: interpolate"));
     const float t = float(std::clamp((time - g_step_time) / g_step_dt, 0.0, 1.0));
-    for (Rigidbody2D* rb : g_bodies) {
+    refresh_live();
+    for (Rigidbody2D* rb : g_live_bodies) {
         if (!rb->interp_valid || !rb->body || !rb->body->IsEnabled()) continue;
         const Pose& a = rb->interp_from;
         const Pose& b = rb->interp_to;
@@ -2723,15 +2768,23 @@ void set_body_angular_velocity(Rigidbody2D* rb, float deg) {
     if (rb->body && rb->body->GetType() != b2_staticBody) rb->body->SetAngularVelocity(deg * kDeg);
 }
 
+void note_move(Rigidbody2D* rb, bool position, bool rotation) {
+    if (!rb) return;
+    if (position) rb->move_position_prep = g_prep_serial;
+    if (rotation) rb->move_rotation_prep = g_prep_serial;
+}
+
 void body_changed(Rigidbody2D* rb, bool material) {
     if (!rb) return;
     if (rb->body) {
         const b2BodyType before = rb->body->GetType();
         apply_body_settings(rb);
-        if (before != rb->body->GetType())  // how its colliders meet others changed
-            for (Collider2D* c : g_colliders)
+        if (before != rb->body->GetType()) {  // how its colliders meet others changed
+            refresh_live();
+            for (Collider2D* c : g_live_colliders)
                 if (c->host == rb->body)
                     for (b2Fixture* f : c->fixtures) f->Refilter();
+        }
     }
     if (material)  // the body's material reaches its colliders through a rebuild
         for (Collider2D* c : g_colliders)
@@ -2853,6 +2906,7 @@ void reset_for_test() {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;
     }
+    g_live_dirty = true;
     delete g_world;
     g_world = nullptr;
     g_pairs.clear();
