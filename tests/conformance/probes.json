@@ -20,6 +20,7 @@
     {"id": "joint-spring", "probe": "joint", "case": "spring", "fps": 50},
     {"id": "find", "probe": "find", "fps": 50},
     {"id": "anim-event-coroutine", "probe": "anim-event-coroutine", "fps": 50},
+    {"id": "typename", "probe": "typename", "fps": 50},
     {"id": "float", "probe": "float", "fps": 50, "build": "mono"},
     {"id": "float-ieee32", "probe": "float", "fps": 50, "golden": "float",
      "xfail": "dn2cpp's default float semantics are IEEE float32 (the Vita's); Unity's Mono keeps float32 intermediates in double, which only --dn2cpp-float-semantics mono reproduces (radical#444)"},
