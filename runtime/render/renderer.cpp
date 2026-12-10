@@ -555,7 +555,8 @@ void ensure_param_meta(const ProgramVariant& v) {
             const uint8_t bk = bi.kind_of(cp.prop);
             cp.builtin_kind = bk;
             cp.light_kind = light_ids().kind_of(cp.prop);
-            if (cp.light_kind) v.light_reads |= cp.light_kind >= LightIds::SHAr ? 2 : 1;
+            if (cp.light_kind)
+                v.light_reads |= cp.light_kind >= LightIds::AmbientSky ? 8 : cp.light_kind >= LightIds::SHAr ? 2 : 1;
             if (bk == Builtins::None) {
                 const Derived& d = derived(cp.prop);
                 cp.derived_kind = uint8_t(d.kind);
@@ -595,6 +596,36 @@ uint8_t light_reads_of(const ProgramVariant* vs, const ProgramVariant* ps) {
             ensure_param_meta(*v);
             r |= v->light_reads;
         }
+    return r;
+}
+
+// The keywords Unity's forward path enables for a ForwardBase pass of a renderer without lightmaps: DIRECTIONAL,
+// LIGHTPROBE_SH (its ambient and SH lights come from the probe), and VERTEXLIGHT_ON when it has vertex lights.
+void add_base_keywords(std::vector<std::string>& kw, bool vertex_lights) {
+    kw.emplace_back("DIRECTIONAL");
+    kw.emplace_back("LIGHTPROBE_SH");
+    if (vertex_lights) kw.emplace_back("VERTEXLIGHT_ON");
+}
+
+constexpr uint8_t kHasAddPass = 0x80;
+
+const ShaderPass* add_pass_of(const SubShader& sub);
+void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads);
+
+// What a ForwardBase pass reads of the light inputs as Unity's forward path draws it: its programs selected with the
+// base keywords (with and without VERTEXLIGHT_ON), plus kHasAddPass when its shader has a ForwardAdd pass. 0: the pass
+// is light-blind and draws as an unlit one.
+uint8_t classify_lit_pass(const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+                          const std::vector<std::string>& keywords) {
+    static std::vector<std::string> kw;
+    uint8_t r = 0;
+    for (bool vl : {false, true}) {
+        kw.assign(keywords.begin(), keywords.end());
+        add_base_keywords(kw, vl);
+        r |= light_reads_of(select_variant(sd, pass.vs, kw), select_variant(sd, pass.ps, kw));
+    }
+    if (add_pass_of(sub)) r |= kHasAddPass;
+    if (r) note_lit_shader(sd, pass, r);
     return r;
 }
 
@@ -1340,20 +1371,44 @@ const ShaderPass* add_pass_of(const SubShader& sub) {
 
 // Whether a camera pass is drawn lit for this camera: a ForwardBase pass whose programs (as `keywords` select them)
 // read a light input, or whose shader adds light passes, while lighting can change it (lighting_matters).
-bool pass_drawn_lit(const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
                     const std::vector<std::string>& keywords) {
     if (pass.type != 0 || light_mode_of(pass) != LightMode::ForwardBase) return false;
-    const uint8_t reads = light_reads_of(select_variant(sd, pass.vs, keywords), select_variant(sd, pass.ps, keywords));
-    if (!reads && !add_pass_of(sub)) return false;
-    return lighting_matters(reads);
+    // Classified once per (material, pass, keywords): the unlit path costs a lookup, not a variant selection.
+    uint8_t reads = 0;
+    if (mat) {
+        if (!mat->pass_cache_) mat->pass_cache_ = std::make_unique<Material::PassCaches>();
+        Material::PassCaches& pcs = *mat->pass_cache_;
+        size_t kw_key = 0;
+        if (&keywords != &mat->keywords)
+            for (const std::string& k : keywords) kw_key = kw_key * 1099511628211ull ^ std::hash<std::string>()(k);
+        const uint64_t ggen = global_keywords_generation();
+        Material::LitClass* hit = nullptr;
+        for (Material::LitClass& c : pcs.lit_class)
+            if (c.pass == &pass && c.sd == &sd && c.mat_kw_ver == mat->keywords_version && c.ggen == ggen &&
+                c.kw_key == kw_key)
+                hit = &c;
+        if (!hit) {
+            hit = &pcs.lit_class[pcs.lit_class_next];
+            pcs.lit_class_next = uint8_t((pcs.lit_class_next + 1) % 2);
+            *hit = Material::LitClass{&pass, &sd, mat->keywords_version, ggen, kw_key,
+                                      classify_lit_pass(sd, sub, pass, keywords)};
+        }
+        reads = hit->reads;
+    } else {
+        reads = classify_lit_pass(sd, sub, pass, keywords);
+    }
+    if (!reads) return false;
+    return lighting_matters(uint8_t(reads & ~kHasAddPass));
 }
 
 // Draws a ForwardBase pass as Unity's forward path does: the base pass with the object's ambient, main directional
 // light and vertex lights, then the shader's ForwardAdd pass once per further per-pixel light, each with that light's
 // keyword. The slow path (no compiled plan); the plans' is draw_lit.
-void draw_pass_lit(const ShaderData& sd, const SubShader& sub, const ShaderPass& base, const Props& props,
-                   const std::vector<std::string>& keywords, const DrawEnv& env, const gfx::DrawCall& call) {
-    if (!pass_drawn_lit(sd, sub, base, keywords)) {
+void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
+                   const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
+                   const gfx::DrawCall& call) {
+    if (!pass_drawn_lit(mat, sd, sub, base, keywords)) {
         draw_pass(sd, base, props, keywords, env, call);
         return;
     }
@@ -1363,8 +1418,7 @@ void draw_pass_lit(const ShaderData& sd, const SubShader& sub, const ShaderPass&
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
     static std::vector<std::string> kw;
     kw.assign(keywords.begin(), keywords.end());
-    kw.emplace_back("DIRECTIONAL");
-    if (ol.vertex_lights) kw.emplace_back("VERTEXLIGHT_ON");
+    add_base_keywords(kw, ol.vertex_lights);
     g_lit_block = ol.base;
     draw_pass(sd, base, props, kw, env, c);
     if (const ShaderPass* add = ol.add_count ? add_pass_of(sub) : nullptr) {
@@ -1653,7 +1707,8 @@ void draw_item(Item& it) {
         const bool to_page = !copied || pass_binds(sd, pass, q.material->keywords, it.sub.prop);
         if (to_page ? !page_ok : !source_ok) continue;
         if (light_mode_of(pass) == LightMode::ForwardBase) {
-            draw_pass_lit(sd, *sub, pass, p, q.material->keywords, env, to_page ? page_mc.call : source_mc.call);
+            draw_pass_lit(q.material, sd, *sub, pass, p, q.material->keywords, env,
+                          to_page ? page_mc.call : source_mc.call);
             continue;
         }
         draw_pass(sd, pass, p, q.material->keywords, env, to_page ? page_mc.call : source_mc.call);
@@ -2598,7 +2653,7 @@ void draw_quad_run(Item& it, const DrawEnv& identity_env) {
         for (const ShaderPass& pass : sub->passes) {
             if (!pass_drawn_by_camera(pass)) continue;
             if (light_mode_of(pass) == LightMode::ForwardBase) {
-                draw_pass_lit(sd, *sub, pass, p, q.material->keywords, identity_env, c);
+                draw_pass_lit(q.material, sd, *sub, pass, p, q.material->keywords, identity_env, c);
                 continue;
             }
             draw_pass(sd, pass, p, q.material->keywords, identity_env, c);
@@ -2690,7 +2745,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 only = &pass;
             }
         uint32_t vc = 0, ic = 0;
-        if (!batching || passes != 1 || pass_drawn_lit(sd, *sub, *only, q.material->keywords) ||
+        if (!batching || passes != 1 || pass_drawn_lit(q.material, sd, *sub, *only, q.material->keywords) ||
             subshader_disables_batching(*sub) || !batchable_mesh(it.mesh, q.submesh, vc, ic)) {
             flush_batch(batch);
             draw_item(it);
@@ -3814,9 +3869,10 @@ namespace {
 void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads) {
     static std::unordered_map<const ShaderData*, bool> seen;
     if (!seen.emplace(&sd, true).second) return;
-    RLOG("light", "%s: pass '%s' is drawn lit (reads%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
-         (reads & 1) ? " light uniforms" : "", (reads & 2) ? " ambient" : "", (reads & 4) ? " light textures" : "",
-         reads ? "" : " no light input; the shader has ForwardAdd passes");
+    RLOG("light", "%s: pass '%s' is lit (reads%s%s%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
+         (reads & 1) ? " light uniforms" : "", (reads & 2) ? " ambient SH" : "", (reads & 4) ? " light textures" : "",
+         (reads & 8) ? " ambient colours" : "", (reads & 0x0f) ? "" : " no light input",
+         (reads & kHasAddPass) ? "; has ForwardAdd" : "");
 }
 
 // A lit material's draws merge only when lighting can't change them for this camera (no light, and no non-zero
@@ -3906,10 +3962,11 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
                 // Lit only where the camera draws it (other callers, uGUI, draw every pass as they find it), and only
                 // when the programs read a light input or the shader adds light passes: a ForwardBase pass that
                 // reads none (an unlit Shader Graph's) is an unlit pass.
-                pc.light_reads = light_reads_of(vs, ps);
-                pc.lit_base = camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase &&
-                              (pc.light_reads != 0 || add_pass_of(*sub) != nullptr);
-                if (pc.lit_base) note_lit_shader(sd, pass, pc.light_reads);
+                if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
+                    const uint8_t r = classify_lit_pass(sd, *sub, pass, *kws);
+                    pc.light_reads = uint8_t(r & ~kHasAddPass);
+                    pc.lit_base = r != 0;
+                }
                 pc.vs = vs;
                 pc.ps = ps;
                 pc.programs = pp;
@@ -5347,8 +5404,7 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
             static std::vector<std::string> kw;
             kw.assign(mat->keywords.begin(), mat->keywords.end());
             if (entry < 2) {
-                kw.emplace_back("DIRECTIONAL");
-                if (entry == 1) kw.emplace_back("VERTEXLIGHT_ON");
+                add_base_keywords(kw, entry == 1);
             } else {
                 kw.emplace_back(add_kind_keyword(AddKind(entry - 2)));
             }
@@ -5448,7 +5504,7 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
     for (const ShaderPass& pass : sub->passes) {
         if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
-            draw_pass_lit(sd, *sub, pass, props, *kws, env, call);
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, call);
             continue;
         }
         draw_pass(sd, pass, props, *kws, env, call);
@@ -6134,7 +6190,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
         if (light_mode_of(pass) == LightMode::ForwardBase) {
-            draw_pass_lit(sd, *sub, pass, props, *kws, env, mc.call);
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, mc.call);
             continue;
         }
         draw_pass(sd, pass, props, *kws, env, mc.call);

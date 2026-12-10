@@ -423,10 +423,22 @@ public:
     struct LitPassesDeleter {
         void operator()(LitPasses*) const;
     };
+    // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
+    // renderer.cpp's classify_lit_pass found it for these keywords.
+    struct LitClass {
+        const void* pass = nullptr;
+        const void* sd = nullptr;
+        uint64_t mat_kw_ver = 0;
+        uint64_t ggen = ~uint64_t(0);
+        size_t kw_key = 0;
+        uint8_t reads = 0;
+    };
     struct PassCaches {
         PassCache slots[2];
         std::string slot1_extra_kw;
         std::unique_ptr<LitPasses, LitPassesDeleter> lit;
+        LitClass lit_class[2];
+        uint8_t lit_class_next = 0;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
 

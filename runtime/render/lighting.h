@@ -152,8 +152,9 @@ void note_light_changed();
 // off since the last render, Camera.Render included).
 void begin_camera_lighting();
 // Whether drawing a ForwardBase pass lit can change anything for a program reading `reads` (ProgramVariant::
-// light_reads): a light is active for this camera, or the program reads a non-zero ambient. When it can't, the pass
-// is drawn as an unlit one, exactly as before lights existed, and batches as one.
+// light_reads): a light is active for this camera, or the program reads an ambient source that is non-zero (the SH,
+// bit 2; the ambient colours, bit 8). When it can't, the pass is drawn as an unlit one, exactly as before lights
+// existed, and batches as one.
 bool lighting_matters(uint8_t reads);
 // Drops the textures made on the device (device loss, shutdown).
 void forget_lighting_textures();

@@ -317,7 +317,8 @@ struct FrameLights {
     int frame = -1;
     const Camera* camera = nullptr;
     uint64_t generation = 0;
-    bool ambient_zero = true;  // every ambient input a shader can read is zero
+    bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
+    bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
     uint64_t epoch = 0;
     std::vector<FrameLight> lights;
     float ambient_sh[7][4] = {};
@@ -463,12 +464,13 @@ void gather(const Camera* cam) {
     // UNITY_LIGHTMODEL_AMBIENT: the ambient as the legacy (non-SH) shaders read it, doubled as Unity sends it.
     for (int i = 0; i < 3; i++) f.lightmodel[i] = f.ambient_sky[i] * 2.0f;
     f.lightmodel[3] = 1.0f;
-    f.ambient_zero = true;
+    f.sh_zero = true;
     for (int ch = 0; ch < 3; ch++)
-        for (int i = 0; i < 9; i++) f.ambient_zero = f.ambient_zero && f.ambient.c[ch][i] == 0.0f;
+        for (int i = 0; i < 9; i++) f.sh_zero = f.sh_zero && f.ambient.c[ch][i] == 0.0f;
+    f.colors_zero = true;
     for (int i = 0; i < 3; i++)
-        f.ambient_zero = f.ambient_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
-                         f.ambient_ground[i] == 0.0f;
+        f.colors_zero = f.colors_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
+                        f.ambient_ground[i] == 0.0f;
     f.spot_cookie = nullptr;
     if (rs.spot_cookie_id)
         if (auto* tex = dynamic_cast<Texture*>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
@@ -578,7 +580,8 @@ void begin_camera_lighting() { g_camera_serial++; }
 bool lighting_matters(uint8_t reads) {
     const FrameLights& f = frame_lights();
     if (!f.lights.empty()) return true;
-    return (reads & 2) && !f.ambient_zero;
+    // Each ambient source matters only to a program that reads it: the SH (2), the colours (8).
+    return ((reads & 2) && !f.sh_zero) || ((reads & 8) && !f.colors_zero);
 }
 const LightTarget* light_target() { return g_target; }
 
