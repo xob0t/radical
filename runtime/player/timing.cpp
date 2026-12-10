@@ -28,7 +28,10 @@ double g_fixed_step = 0;          // deterministic mode: seconds per frame (RADI
 double g_frame_start = 0;         // real time the current frame started
 double g_next_deadline = 0;       // targetFrameRate pacing
 float g_frame_time_scale = 1.0f;  // state.time_scale sampled at advance_frame_time
-double g_frame_fixed_elapsed = 0; // fixed-time advance already executed in the current frame
+bool g_fixed_dt_project = false;  // deterministic mode on the project's Fixed Timestep (RADICAL_FIXED_DT=1)
+int64_t g_frame_fixed_elapsed = 0;  // fixed-time advance (ticks) already executed in the current frame
+float g_fixed_delta_seen = -1;    // state.fixed_delta_time when g_fixed_delta_ticks was taken
+int64_t g_fixed_delta_ticks = 0;  // Time.fixedDeltaTime in ticks
 bool g_scene_loaded = false;      // synchronous scene load ran on the previous frame
 
 // Stats for the log: real frame times over a window.
@@ -38,6 +41,19 @@ int g_stat_fixed_steps_base = 0;
 double g_stat_game_base = 0;
 
 double now() { return platform::now() - g_start; }
+
+// Seconds to ticks as Unity converts them: truncated, in double precision (0.02f is 2822399 ticks, 0.016f 2257920).
+// A value that already is a whole number of ticks (a RationalTime from the TimeManager asset, read as a double) keeps
+// it rather than losing one to the double's rounding.
+int64_t to_ticks(double seconds) {
+    if (!(seconds > 0)) return 0;
+    const double x = seconds * double(kTicksPerSecond);
+    const double whole = std::nearbyint(x);
+    return std::fabs(x - whole) < 1e-6 ? int64_t(whole) : int64_t(x);
+}
+double from_ticks(int64_t ticks) { return double(ticks) / double(kTicksPerSecond); }
+// state.time and state.fixed_time always hold a whole number of ticks (or a value a test wrote): read them back.
+int64_t ticks_of(double seconds) { return std::llround(seconds * double(kTicksPerSecond)); }
 
 void sleep_until(double deadline) { platform::sleep_until(deadline + g_start); }
 
@@ -88,6 +104,7 @@ void begin_frame(int frame) {
     g_scene_loaded = false;
     double t = now();
     float dt;
+    int64_t ticks = -1;  // the frame's delta in ticks, when it isn't dt's
     if (frame == 0) {
         dt = 0;
         g_next_deadline = t;
@@ -101,10 +118,14 @@ void begin_frame(int frame) {
             // a slow motion (0.016 * timeScale), and the cadence must not follow it.
             double project = assets::is_open() ? assets::settings().fixed_delta_time : state.fixed_delta_time;
             g_fixed_step = project >= 0.0001 ? project : 0.02;
+            g_fixed_dt_project = true;
             RLOG("time", "deterministic time (RADICAL_FIXED_DT): the project's fixedDeltaTime, %s s per frame, no pacing",
                  std::to_string(g_fixed_step).c_str());
         }
         dt = float(g_fixed_step);
+        // RADICAL_FIXED_DT=<n>: Unity's captureFramerate, a float 1/n truncated to ticks (50 fps: 2822399). The
+        // project's step: its own ticks (a 2822399-tick Fixed Timestep is a 2822399-tick frame, one step a frame).
+        ticks = g_fixed_dt_project ? to_ticks(g_fixed_step) : to_ticks(double(dt));
     } else {
         dt = float(t - g_frame_start);
         if (had_scene_load) {
@@ -117,7 +138,7 @@ void begin_frame(int frame) {
     }
     const double real_dt = t - g_frame_start;
     g_frame_start = t;
-    advance_frame_time(frame, dt);
+    advance_frame_time(frame, dt, ticks);
 
     // A line every 300 frames: real frame rate and FixedUpdate rate.
     if (frame == 1) {
@@ -148,22 +169,38 @@ void begin_frame(int frame) {
     }
 }
 
-void advance_frame_time(int frame, float dt) {
+void set_fixed_delta_time(double seconds) {
+    g_fixed_delta_ticks = std::max<int64_t>(1, to_ticks(seconds));
+    state.fixed_delta_time = float(from_ticks(g_fixed_delta_ticks));
+    g_fixed_delta_seen = state.fixed_delta_time;
+}
+
+int64_t fixed_delta_ticks() {
+    // A direct write to state.fixed_delta_time (settings, tests) is taken as Time.fixedDeltaTime's setter would.
+    if (state.fixed_delta_time != g_fixed_delta_seen) set_fixed_delta_time(state.fixed_delta_time);
+    return g_fixed_delta_ticks;
+}
+
+void advance_frame_time(int frame, float dt, int64_t ticks) {
     state.frame_count = frame;
     state.unscaled_delta_time = dt;
     g_frame_time_scale = state.time_scale;
-    g_frame_fixed_elapsed = 0.0;
-    // maximumDeltaTime caps the scaled delta (Time.deltaTime), and with it how far game time and
-    // so the FixedUpdate catch-up can run in one frame. unscaledDeltaTime stays the real delta.
-    state.delta_time = std::min(dt * state.time_scale, state.maximum_delta_time);
+    g_frame_fixed_elapsed = 0;
+    // Game time in ticks, as Unity's: the frame's delta truncated to ticks, scaled by timeScale (truncated), capped
+    // at maximumDeltaTime, which also bounds how far the FixedUpdate catch-up runs in one frame. unscaledDeltaTime
+    // stays the frame's delta.
+    const int64_t unscaled = ticks >= 0 ? ticks : to_ticks(dt);
+    const int64_t scaled = std::min(int64_t(double(unscaled) * double(state.time_scale)), to_ticks(state.maximum_delta_time));
+    state.delta_time = float(from_ticks(scaled));
     state.unscaled_time += dt;
-    state.time += state.delta_time;
+    state.time = from_ticks(ticks_of(state.time) + scaled);
 }
 
 double frame_work_seconds() { return now() - g_frame_start; }
 
 bool step_fixed_time() {
     if (!(state.fixed_delta_time > 0)) return false;
+    const int64_t step = fixed_delta_ticks();
     // Paused frames skip FixedUpdate entirely, even if fixedDeltaTime was lowered with a
     // leftover partial-step remainder from an earlier frame.
     if (!(g_frame_time_scale > 0.0f)) return false;
@@ -173,21 +210,21 @@ bool step_fixed_time() {
     // a step while g_frame_fixed_elapsed <= M + 1e-9 preserves constant-step schedules identically
     // (including fixedDeltaTime > maximumDeltaTime, since step 1 starts at 0) while capping a
     // shrunk-step catch-up burst to maximumDeltaTime + one step per frame.
-    const double max_dt = double(state.maximum_delta_time);
-    if (g_frame_fixed_elapsed > max_dt + 1e-9) return false;
+    if (g_frame_fixed_elapsed > to_ticks(state.maximum_delta_time)) return false;
     // The first fixed step runs at time 0 (when time moves); every subsequent step evaluates
     // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
     // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
     // waiting on a step time pre-committed with the old fixedDeltaTime.
-    const float step_dt = state.fixed_delta_time;
-    const double advance = state.fixed_steps == 0 ? 0.0 : double(step_dt);
-    const double next = state.fixed_steps == 0 ? 0.0 : state.fixed_time + advance;
-    const bool due = next < state.time - 1e-9 ||
-                     (next <= state.time + 1e-9 && state.time_scale > 0);
+    // In ticks, so a step lands on a frame exactly as in Unity (a 50 fps frame is 2822399 ticks, a 0.016 step
+    // 2257920: five steps outlast four frames by 4 ticks, and the fifth waits for the next frame).
+    const int64_t time = ticks_of(state.time);
+    const int64_t advance = state.fixed_steps == 0 ? 0 : step;
+    const int64_t next = state.fixed_steps == 0 ? 0 : ticks_of(state.fixed_time) + advance;
+    const bool due = next < time || (next == time && state.time_scale > 0);
     if (!due) return false;
     // Publish Time.fixedTime and snapshot this step's delta before FixedUpdate dispatch.
-    state.fixed_time = next;
-    state.fixed_step_delta_time = step_dt;
+    state.fixed_time = from_ticks(next);
+    state.fixed_step_delta_time = state.fixed_delta_time;
     state.fixed_steps++;
     g_frame_fixed_elapsed += advance;
     return true;

@@ -18,16 +18,26 @@
 // fixes the class libraries' random seeds then, see hosts/pc/main.cpp).
 //
 // RADICAL_VSYNC=<0..4> overrides vSyncCount for pacing, as a driver's vsync setting would.
+//
+// Game time, fixed time and Time.fixedDeltaTime are kept in Unity's ticks (1/141120000 s), as Unity's own clock: a
+// frame's delta and fixedDeltaTime are truncated to whole ticks (Time.fixedDeltaTime = 0.02f reads back as
+// 0.0199999921), and a fixed step is due once fixedTime + fixedDeltaTime <= time, compared in ticks. Which frame a
+// FixedUpdate lands on then matches Unity's to the frame (a 50 fps frame is 2822399 ticks, a 0.016 s step 2257920).
 #pragma once
 
+#include <cstdint>
+
 namespace radical::player::timing {
+
+constexpr int64_t kTicksPerSecond = 141120000;
 
 void init();                 // at start, after the settings are in player::state
 void begin_frame(int frame); // sets the frame's time in player::state
 // Applies one frame's unscaled delta to player::state (sampling timeScale, capping scaled
 // deltaTime at maximumDeltaTime, and resetting the per-frame fixed-step budget). Called by
 // begin_frame and directly by unit tests that drive synthetic frame deltas.
-void advance_frame_time(int frame, float unscaled_dt);
+// `ticks`, when given, is the delta in ticks (timing.h's top), for a delta a float can't hold exactly.
+void advance_frame_time(int frame, float unscaled_dt, int64_t ticks = -1);
 // Fixed-step catch-up check following Unity's documented Time.fixedDeltaTime, Time.timeScale
 // and Time.maximumDeltaTime rules: evaluates the next step against state.time using the current
 // state.fixed_delta_time (rather than a timestamp pre-committed with the previous step's
@@ -36,6 +46,8 @@ void advance_frame_time(int frame, float unscaled_dt);
 // When due, publishes state.fixed_time, snapshots state.fixed_step_delta_time for the in-flight
 // step, increments state.fixed_steps, and returns true; returns false when caught up.
 bool step_fixed_time();
+// Time.fixedDeltaTime's setter: the value truncated to ticks (state.fixed_delta_time reads it back as Unity's does).
+void set_fixed_delta_time(double seconds);
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
 // Real seconds since the current frame started: its own work so far, before any pacing sleep.
 double frame_work_seconds();

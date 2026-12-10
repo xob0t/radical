@@ -4,6 +4,7 @@
 // - a game that scales fixedDeltaTime with a slow motion doesn't change the cadence, so a 0.02 s hit-stop timed in
 //   unscaled time ends after two 0.016 s frames, not 50 times later or sooner.
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -222,96 +223,52 @@ int main() {
         expect(dt_outside == state.delta_time, "outside FixedUpdate, Time.deltaTime returns frame deltaTime");
     }
 
-    // Exact bit-identity test: for constant fixedDeltaTime, the new loop produces bit-identical
-    // fixed timestamps and step counts to the previous pre-committed next_fixed_time loop across
-    // zero-step frames, catch-up frames, hitch frames, paused frames, and exact step boundaries.
-    auto check_constant_identity = [&](float fdt, float max_dt, const char* label) {
-        struct FrameSpec {
-            float dt;
-            float ts;
-        };
-        const FrameSpec seq[] = {
-            {0.0f, 1.0f},     // frame 0: initial step at 0.0
-            {0.005f, 1.0f},   // zero-step frame (partial remainder)
-            {0.007f, 1.0f},   // still partial (or crosses if fdt <= 0.012)
-            {0.008f, 1.0f},   // hits exact 0.020 boundary for fdt = 0.02
-            {0.020f, 1.0f},   // exact 1-step boundary
-            {0.040f, 1.0f},   // exact 2-step boundary
-            {0.016f, 1.0f},   // exact 1-step boundary for fdt = 0.016
-            {0.032f, 1.0f},   // exact 2-step boundary for fdt = 0.016
-            {0.011f, 1.0f},   // partial
-            {0.016f, 0.0f},   // paused frame with leftover partial remainder -> 0 steps
-            {0.050f, 0.0f},   // second paused frame -> 0 steps
-            {0.013f, 1.0f},   // resume
-            {0.075f, 1.0f},   // multi-step catch-up
-            {0.500f, 1.0f},   // hitch capped at maximumDeltaTime
-            {0.019f, 1.0f},   // partial before another hitch
-            {1.000f, 1.0f},   // hitch capped at maximumDeltaTime with large leftover
-            {0.016f, 0.25f},  // slow motion with constant fixedDeltaTime
-            {0.016f, 0.25f},  // slow motion zero-step
-            {0.100f, 0.25f},  // slow motion step
-            {0.020f, 0.0f},   // pause right after step
-            {0.020f, 1.0f},   // resume
-        };
-
-        // Reference: previous pre-committed next_fixed_time / step_due algorithm.
-        double ref_time = 0.0;
-        double ref_fixed_time = 0.0;
-        double ref_next_fixed_time = 0.0;
-        std::vector<std::vector<double>> ref_log;
-        for (const auto& f : seq) {
-            float ref_dt = std::min(f.dt * f.ts, max_dt);
-            ref_time += ref_dt;
-            std::vector<double> stamps;
-            auto old_step_due = [&] {
-                if (!(fdt > 0)) return false;
-                if (ref_next_fixed_time < ref_time - 1e-9) return true;
-                return ref_next_fixed_time <= ref_time + 1e-9 && f.ts > 0;
-            };
-            while (old_step_due()) {
-                ref_fixed_time = ref_next_fixed_time;
-                ref_next_fixed_time += fdt;
-                stamps.push_back(ref_fixed_time);
-            }
-            ref_log.push_back(std::move(stamps));
-        }
-
-        // New loop: advance_frame_time + step_fixed_time.
-        reset_clock(fdt, 1.0f, max_dt);
+    // Unity's clock is in ticks (1/141120000 s). Measured in the real Rubinite at captureFramerate 50: a frame is
+    // 2822399 ticks (0.02f truncated), a 0.016 s fixed step 2257920 (Time.fixedDeltaTime = 0.016f), and the fixed
+    // steps per frame run 1,1,1,2 with the double step on the frame where the leftover first reaches a whole step;
+    // Time.fixedDeltaTime = 0.02f reads back as 0.0199999921 (2822399 ticks).
+    if (set_fixed_dt && get_fixed_dt) {
+        set_fixed_dt(0.02f);
+        expect(get_fixed_dt() == float(2822399.0 / 141120000.0), "fixedDeltaTime 0.02f reads back as 2822399 ticks");
+        // The TimeManager asset's RationalTime (2822399 ticks), read as a double, keeps its tick.
+        player::timing::set_fixed_delta_time(2822399.0 / 141120000.0);
+        expect(get_fixed_dt() == float(2822399.0 / 141120000.0), "a whole-tick project timestep keeps its tick");
+        set_fixed_dt(0.016f * 0.02f);
+        expect(get_fixed_dt() == float(45158.0 / 141120000.0), "fixedDeltaTime 0.016 * 0.02 reads back as 45158 ticks");
+    }
+    {
+        reset_clock(0.016f, 1.0f);
+        const int64_t frame_ticks = 2822399, step_ticks = 2257920;
+        int64_t time = 0, fixed = -step_ticks;
         bool identical = true;
-        int fidx = 0;
-        for (const auto& f : seq) {
-            state.time_scale = f.ts;
-            player::timing::advance_frame_time(fidx, f.dt);
-            std::vector<double> stamps;
-            while (player::timing::step_fixed_time()) stamps.push_back(state.fixed_time);
-            const auto& ref_stamps = ref_log[fidx];
-            if (stamps.size() != ref_stamps.size()) {
-                std::printf("  [%s] frame %d step count mismatch: got %zu, ref %zu\n",
-                            label, fidx, stamps.size(), ref_stamps.size());
+        for (int f = 0; f < 3000 && identical; f++) {
+            player::timing::advance_frame_time(f, f == 0 ? 0.0f : 0.02f);
+            if (f > 0) time += frame_ticks;
+            int want = 0;
+            while (fixed + step_ticks <= time) { fixed += step_ticks; want++; }
+            int got = drain_steps();
+            if (got != want || std::llround(state.time * 141120000.0) != time ||
+                std::llround(state.fixed_time * 141120000.0) != fixed) {
+                std::printf("  frame %d: %d steps (want %d), time %.17g, fixed %.17g\n", f, got, want, state.time,
+                            state.fixed_time);
                 identical = false;
-                break;
             }
-            for (size_t i = 0; i < stamps.size(); i++) {
-                if (std::memcmp(&stamps[i], &ref_stamps[i], sizeof(double)) != 0) {
-                    std::printf("  [%s] frame %d step %zu timestamp mismatch: got %.17g, ref %.17g\n",
-                                label, fidx, i, stamps[i], ref_stamps[i]);
-                    identical = false;
-                    break;
-                }
-            }
-            if (!identical) break;
-            fidx++;
         }
-        expect(identical, label);
-    };
-
-    check_constant_identity(0.02f, 1.0f / 3.0f,
-                            "constant fixedDeltaTime=0.02 (max=1/3) is bit-identical to previous loop");
-    check_constant_identity(0.016f, 0.10f,
-                            "constant fixedDeltaTime=0.016 (max=0.10) is bit-identical to previous loop");
-    check_constant_identity(0.25f, 0.10f,
-                            "constant fixedDeltaTime=0.25 (> max=0.10) is bit-identical to previous loop");
+        expect(identical, "50 fps frames with 0.016 s fixed steps land on Unity's frames for 3000 frames");
+        expect(state.delta_time == float(2822399.0 / 141120000.0), "a 50 fps frame's deltaTime is 2822399 ticks");
+    }
+    {
+        // A hit-stop at timeScale 0.02f: the scaled delta is truncated (56447 ticks), fixedDeltaTime 45158 ticks.
+        reset_clock(0.016f, 1.0f);
+        player::timing::advance_frame_time(0, 0.0f);
+        drain_steps();
+        state.time_scale = 0.02f;
+        state.fixed_delta_time = 0.016f * 0.02f;
+        player::timing::advance_frame_time(1, 0.02f);
+        int n = drain_steps();
+        expect(std::llround(state.time * 141120000.0) == 56447 && n == 1,
+               "timeScale 0.02f: 56447 ticks of game time, one 45158-tick step");
+    }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
