@@ -145,7 +145,9 @@ var options = new TranspileOptions
     DefaultRefDir = AppContext.BaseDirectory,
     UseILDiet = useILDiet,
     StrippingLevel = StrippingLevel.High,
-    TrimReflection = trimReflection,
+    // --trim-reflection is dn2cpp's Conservative level (game assemblies, delegates and the types IL names keep their
+    // tables); without it nothing is trimmed. Set either way: StrippingLevel.High alone would mean Aggressive.
+    ReflectionTrimLevel = trimReflection ? ReflectionTrimLevel.Conservative : ReflectionTrimLevel.None,
     FloatSemantics = floatSemantics,
     ReflectionRoots = reflectionRoots,
     LinkXmlFiles = linkXml,

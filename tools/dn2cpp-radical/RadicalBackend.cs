@@ -943,7 +943,7 @@ internal sealed class RadicalBackend : IEmitBackend
             if (FindStreamSyncOverride(allocated, read: true) is { } rm) methods.Add(rm);
             if (FindStreamSyncOverride(allocated, read: false) is { } wm) methods.Add(wm);
             if (methods.Count > 0)
-                return new BackendAllocationRoots(methods, Array.Empty<ClassInfo>());
+                return new BackendAllocationRoots(methods, Array.Empty<ClassInfo>(), Array.Empty<FieldInfo>());
         }
         return null;
     }
