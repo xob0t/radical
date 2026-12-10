@@ -261,11 +261,18 @@ void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_count, Light
     order.clear();
     for (size_t i = 0; i < n; i++)
         if (int32_t(i) != out.main) order.push_back(uint32_t(i));
-    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    // Stable insertion sort (no allocation; a renderer is reached by few lights).
+    auto before = [&](uint32_t a, uint32_t b) {
         const bool ia = c[a].render_mode == Light::ForcePixel, ib = c[b].render_mode == Light::ForcePixel;
         if (ia != ib) return ia;
         return c[a].importance > c[b].importance;
-    });
+    };
+    for (size_t i = 1; i < order.size(); i++) {
+        const uint32_t v = order[i];
+        size_t j = i;
+        for (; j > 0 && before(v, order[j - 1]); j--) order[j] = order[j - 1];
+        order[j] = v;
+    }
     int32_t pixels = out.main >= 0 ? 1 : 0;
     for (uint32_t i : order) {
         const LightCandidate& l = c[i];
@@ -306,9 +313,11 @@ struct FrameLight {
 };
 
 struct FrameLights {
+    uint64_t serial = 0;  // the camera render it was gathered for (begin_camera_lighting)
     int frame = -1;
     const Camera* camera = nullptr;
     uint64_t generation = 0;
+    bool ambient_zero = true;  // every ambient input a shader can read is zero
     uint64_t epoch = 0;
     std::vector<FrameLight> lights;
     float ambient_sh[7][4] = {};
@@ -318,6 +327,7 @@ struct FrameLights {
 };
 FrameLights g_frame;
 uint64_t g_epoch = 1;
+uint64_t g_camera_serial = 1;  // bumped as each camera render starts
 
 struct DeviceTextures {
     gfx::Device* dev = nullptr;
@@ -377,6 +387,7 @@ float luminance(const float c[3]) { return 0.299f * c[0] + 0.587f * c[1] + 0.114
 
 void gather(const Camera* cam) {
     FrameLights& f = g_frame;
+    f.serial = g_camera_serial;
     f.frame = frame_number();
     f.camera = cam;
     f.generation = g_lights_generation;
@@ -429,7 +440,12 @@ void gather(const Camera* cam) {
     switch (rs.ambient_mode) {
         case 1: f.ambient.add_trilight(sky, eq, gr); break;  // Trilight
         case 3: f.ambient.add_ambient(sky); break;           // Flat
-        default: f.ambient.add_unity_probe(rs.ambient_probe); break;  // Skybox, Custom: the probe
+        default: {  // Skybox, Custom: the probe, times the intensity multiplier (Unity's applies to it alone)
+            float probe[27];
+            for (int i = 0; i < 27; i++) probe[i] = rs.ambient_probe[i] * rs.ambient_intensity;
+            f.ambient.add_unity_probe(probe);
+            break;
+        }
     }
     auto store = [&](const Color& c, float out[4]) {
         if (lin) {
@@ -447,6 +463,12 @@ void gather(const Camera* cam) {
     // UNITY_LIGHTMODEL_AMBIENT: the ambient as the legacy (non-SH) shaders read it, doubled as Unity sends it.
     for (int i = 0; i < 3; i++) f.lightmodel[i] = f.ambient_sky[i] * 2.0f;
     f.lightmodel[3] = 1.0f;
+    f.ambient_zero = true;
+    for (int ch = 0; ch < 3; ch++)
+        for (int i = 0; i < 9; i++) f.ambient_zero = f.ambient_zero && f.ambient.c[ch][i] == 0.0f;
+    for (int i = 0; i < 3; i++)
+        f.ambient_zero = f.ambient_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
+                         f.ambient_ground[i] == 0.0f;
     f.spot_cookie = nullptr;
     if (rs.spot_cookie_id)
         if (auto* tex = dynamic_cast<Texture*>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
@@ -455,7 +477,10 @@ void gather(const Camera* cam) {
 
 FrameLights& frame_lights() {
     const Camera* cam = current_camera();
-    if (g_frame.frame != frame_number() || g_frame.camera != cam || g_frame.generation != g_lights_generation)
+    // Gathered again for every camera render (lights may move, turn off or be disabled between two renders in a
+    // frame: Camera.Render), and when a script changes a light or the ambient during one.
+    if (g_frame.serial != g_camera_serial || g_frame.frame != frame_number() || g_frame.camera != cam ||
+        g_frame.generation != g_lights_generation)
         gather(cam);
     return g_frame;
 }
@@ -547,6 +572,14 @@ float dist2_point_aabb(const Vector3& p, const Vector3& c, const Vector3& e) {
 }  // namespace
 
 void set_light_target(const LightTarget* t) { g_target = t; }
+
+void begin_camera_lighting() { g_camera_serial++; }
+
+bool lighting_matters(uint8_t reads) {
+    const FrameLights& f = frame_lights();
+    if (!f.lights.empty()) return true;
+    return (reads & 2) && !f.ambient_zero;
+}
 const LightTarget* light_target() { return g_target; }
 
 void forget_lighting_textures() {
@@ -605,7 +638,9 @@ const ObjectLights& object_lights() {
                 const float reach = std::fabs(be.x * fwd.x) + std::fabs(be.y * fwd.y) + std::fabs(be.z * fwd.z);
                 if (s + reach <= 0.0f) continue;
             }
-            importance *= light_attenuation(d2 / r2);
+            // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
+            const float cx = bc.x - fl.pos.x, cy = bc.y - fl.pos.y, cz = bc.z - fl.pos.z;
+            importance *= light_attenuation((cx * cx + cy * cy + cz * cz) / r2);
         }
         LightCandidate c;
         c.type = fl.type;

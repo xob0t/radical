@@ -143,6 +143,10 @@ struct ProgramVariant {
     mutable bool materialized = true;
     // Set once by renderer.cpp when CBParam cached metadata (builtin_kind/derived_kind/fast_pack) is ready.
     mutable bool param_meta_ready = false;
+    // Which of Unity's light inputs the program reads (renderer.cpp, with the param meta): 1 a light's uniforms
+    // (_LightColor0, _WorldSpaceLightPos0, unity_WorldToLight, unity_4Light*, unity_LightColor), 2 the ambient
+    // (unity_SH*, unity_Ambient*, glstate_lightmodel_ambient), 4 _LightTexture0 / _LightTextureB0.
+    mutable uint8_t light_reads = 0;
 };
 
 // Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).

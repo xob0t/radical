@@ -555,6 +555,7 @@ void ensure_param_meta(const ProgramVariant& v) {
             const uint8_t bk = bi.kind_of(cp.prop);
             cp.builtin_kind = bk;
             cp.light_kind = light_ids().kind_of(cp.prop);
+            if (cp.light_kind) v.light_reads |= cp.light_kind >= LightIds::SHAr ? 2 : 1;
             if (bk == Builtins::None) {
                 const Derived& d = derived(cp.prop);
                 cp.derived_kind = uint8_t(d.kind);
@@ -581,7 +582,20 @@ void ensure_param_meta(const ProgramVariant& v) {
             cp.fast_pack = fp;
         }
     }
+    for (const TexBinding& tb : v.textures)
+        if (tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) v.light_reads |= 4;
     v.param_meta_ready = true;
+}
+
+// What a pass's programs, as selected, read of the light inputs (ProgramVariant::light_reads).
+uint8_t light_reads_of(const ProgramVariant* vs, const ProgramVariant* ps) {
+    uint8_t r = 0;
+    for (const ProgramVariant* v : {vs, ps})
+        if (v) {
+            ensure_param_meta(*v);
+            r |= v->light_reads;
+        }
+    return r;
 }
 
 inline void write_fast_vec(const CBParam& cp, const float v[4], uint8_t* buf, size_t size) {
@@ -1324,11 +1338,25 @@ const ShaderPass* add_pass_of(const SubShader& sub) {
     return nullptr;
 }
 
+// Whether a camera pass is drawn lit for this camera: a ForwardBase pass whose programs (as `keywords` select them)
+// read a light input, or whose shader adds light passes, while lighting can change it (lighting_matters).
+bool pass_drawn_lit(const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+                    const std::vector<std::string>& keywords) {
+    if (pass.type != 0 || light_mode_of(pass) != LightMode::ForwardBase) return false;
+    const uint8_t reads = light_reads_of(select_variant(sd, pass.vs, keywords), select_variant(sd, pass.ps, keywords));
+    if (!reads && !add_pass_of(sub)) return false;
+    return lighting_matters(reads);
+}
+
 // Draws a ForwardBase pass as Unity's forward path does: the base pass with the object's ambient, main directional
 // light and vertex lights, then the shader's ForwardAdd pass once per further per-pixel light, each with that light's
 // keyword. The slow path (no compiled plan); the plans' is draw_lit.
 void draw_pass_lit(const ShaderData& sd, const SubShader& sub, const ShaderPass& base, const Props& props,
                    const std::vector<std::string>& keywords, const DrawEnv& env, const gfx::DrawCall& call) {
+    if (!pass_drawn_lit(sd, sub, base, keywords)) {
+        draw_pass(sd, base, props, keywords, env, call);
+        return;
+    }
     const ObjectLights& ol = object_lights();
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
@@ -2662,7 +2690,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 only = &pass;
             }
         uint32_t vc = 0, ic = 0;
-        if (!batching || passes != 1 || light_mode_of(*only) == LightMode::ForwardBase ||
+        if (!batching || passes != 1 || pass_drawn_lit(sd, *sub, *only, q.material->keywords) ||
             subshader_disables_batching(*sub) || !batchable_mesh(it.mesh, q.submesh, vc, ic)) {
             flush_batch(batch);
             draw_item(it);
@@ -2734,6 +2762,7 @@ void render_camera_scene(Camera* cam) {
     auto* target = (cam->target_texture && !cam->target_texture->is_destroyed())
                        ? dynamic_cast<RenderTexture*>(cam->target_texture)
                        : nullptr;
+    begin_camera_lighting();
     std::vector<Item> items = resolve_queue(cam);
     g_active = target;
     bind_device_target(target);
@@ -2965,6 +2994,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             }
             scene = src;
         }
+        begin_camera_lighting();
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
@@ -3780,6 +3810,20 @@ bool is_cpu_affine_matrix(const Matrix4& m) { return cpu_affine_matrix(m); }
 
 namespace {
 
+// Logs, once per shader, a ForwardBase pass drawn lit and what its programs read.
+void note_lit_shader(const ShaderData& sd, const ShaderPass& pass, uint8_t reads) {
+    static std::unordered_map<const ShaderData*, bool> seen;
+    if (!seen.emplace(&sd, true).second) return;
+    RLOG("light", "%s: pass '%s' is drawn lit (reads%s%s%s%s)", sd.name.c_str(), pass.name.c_str(),
+         (reads & 1) ? " light uniforms" : "", (reads & 2) ? " ambient" : "", (reads & 4) ? " light textures" : "",
+         reads ? "" : " no light input; the shader has ForwardAdd passes");
+}
+
+// A lit material's draws merge only when lighting can't change them for this camera (no light, and no non-zero
+// ambient its programs read): then each renderer is drawn exactly as an unlit one. Otherwise every renderer has its
+// own lights and is drawn on its own.
+bool lit_batches_now(const Material::PassCache& pc) { return !pc.lit_base || !lighting_matters(pc.light_reads); }
+
 // Resolves (and caches on Material) the single drawable pass's variants, paired programs, and
 // batching eligibility for (mat, extra_keywords, camera_pass_only). Returns nullptr when
 // extra_keywords has >1 entries (caller falls back to uncached lookup).
@@ -3821,6 +3865,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.drawable_pass_checked = false;
         pc.has_drawable_pass = false;
         pc.lit_base = false;
+        pc.light_reads = 0;
         pc.vs_channel_mask = 0xffffu;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
@@ -3858,8 +3903,13 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
                 pc.valid_single_pass = true;
                 pc.single_pass_index = only_idx;
                 pc.grab_pass_index = grab_idx;
-                // Lit only where the camera draws it: other callers (uGUI) draw every pass as they find it.
-                pc.lit_base = camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase;
+                // Lit only where the camera draws it (other callers, uGUI, draw every pass as they find it), and only
+                // when the programs read a light input or the shader adds light passes: a ForwardBase pass that
+                // reads none (an unlit Shader Graph's) is an unlit pass.
+                pc.light_reads = light_reads_of(vs, ps);
+                pc.lit_base = camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase &&
+                              (pc.light_reads != 0 || add_pass_of(*sub) != nullptr);
+                if (pc.lit_base) note_lit_shader(sd, pass, pc.light_reads);
                 pc.vs = vs;
                 pc.ps = ps;
                 pc.programs = pp;
@@ -3889,8 +3939,8 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
     }
     if (need_batch_flags && !pc.batch_checked) {
         pc.batch_checked = true;
-        // Lit draws aren't merged: each renderer has its own lights (render/lighting.h).
-        if (pc.valid_single_pass && !pc.lit_base && pc.grab_pass_index < 0 && !subshader_disables_batching(*sub) &&
+        // Lit materials: see batches_now() (whether lights matter is the camera's, not the material's).
+        if (pc.valid_single_pass && pc.grab_pass_index < 0 && !subshader_disables_batching(*sub) &&
             programs_allow_batching(pc.programs.vs, pc.programs.ps)) {
             pc.allows_geom_batch = true;
             const uint8_t xflags = programs_cpu_transform_flags(pc.vs, pc.ps);
@@ -3917,7 +3967,7 @@ bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pas
     const SubShader* sub = sd.active();
     if (!sub) return false;
     const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, camera_pass_only, true);
-    if (!pc) return false;
+    if (!pc || !lit_batches_now(*pc)) return false;
     const bool ok = flip_is_identity ? pc->allows_sprite_cpu_xform : pc->allows_cpu_xform;
     if (ok && out_order) std::memcpy(out_order, pc->cpu_xform_order, 3);
     return ok;
@@ -3933,7 +3983,7 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
     if (!sub) return false;
     if (const Material::PassCache* pc =
             resolve_material_pass_cache(mat, sd, sub, extra_keywords, camera_pass_only, true)) {
-        return pc->allows_geom_batch;
+        return pc->allows_geom_batch && lit_batches_now(*pc);
     }
     if (subshader_disables_batching(*sub)) return false;
     const gfx::Device* dev = device();
@@ -5324,8 +5374,14 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
 // then one ForwardAdd pass per further per-pixel light. `exec(pass, pass_cache, call)` draws one of them the way the
 // caller's fast path draws its single pass.
 template <class Exec>
-void draw_lit(const Material* material, const ShaderData& sd, const SubShader* sub, int base_index,
+void draw_lit(const Material* material, const ShaderData& sd, const SubShader* sub, Material::PassCache& base_pc,
               const gfx::DrawCall& call, Exec&& exec) {
+    const int base_index = base_pc.single_pass_index;
+    if (!lighting_matters(base_pc.light_reads)) {
+        // No light and no ambient it reads: the unlit draw, as before lights existed.
+        exec(sub->passes[size_t(base_index)], base_pc, call);
+        return;
+    }
     Material::LitPasses& lp = lit_passes(material, sd, sub, base_index);
     const ObjectLights& ol = object_lights();
     gfx::DrawCall nc;
@@ -5364,7 +5420,7 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
             const bool plan = !override_props && draw_plan_enabled();
             Props props{override_props, &material->props, &sd, nullptr};
             DrawEnv env = plan ? DrawEnv{} : make_env(world);
-            draw_lit(material, sd, sub, pc->single_pass_index, call,
+            draw_lit(material, sd, sub, *pc, call,
                      [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                          if (plan)
                              execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr, world, c);
@@ -5414,7 +5470,7 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
             if (pc->lit_base) {
-                draw_lit(material, sd, sub, pc->single_pass_index, call,
+                draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                              execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::PlainSprite, main_tex,
                                                     world, c, world_is_identity);
@@ -5461,7 +5517,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
             if (pc->lit_base) {
-                draw_lit(material, sd, sub, pc->single_pass_index, call,
+                draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                              execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, pass, lpc, main_tex,
                                                                           alpha_tex, sec_tex, sec_count, mpb, world, c,
@@ -5498,7 +5554,7 @@ bool submit_plain_particle_draw(Material* material, Texture* override_tex, const
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
             const DrawPlanKind kind = override_tex ? DrawPlanKind::PlainParticleTex : DrawPlanKind::PlainParticle;
             if (pc->lit_base) {
-                draw_lit(material, sd, sub, pc->single_pass_index, call,
+                draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                              execute_pass_draw_plan(dev, material, sd, pass, lpc, kind, override_tex,
                                                     Matrix4::identity(), c, true);

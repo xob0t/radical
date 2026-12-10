@@ -404,8 +404,10 @@ public:
         bool allows_geom_batch = false;
         bool drawable_pass_checked = false;
         bool has_drawable_pass = false;
-        // The single camera pass is a ForwardBase pass: drawn lit (render/lighting.h), through LitPasses.
+        // The single camera pass is a ForwardBase pass whose programs read a light input, or whose shader has a
+        // ForwardAdd pass: drawn lit (render/lighting.h) through LitPasses when lighting_matters(light_reads).
         bool lit_base = false;
+        uint8_t light_reads = 0;  // the selected camera pass's ProgramVariant::light_reads
         // A LitPasses entry: its plans write the light uniforms and bind the light textures.
         bool lit = false;
         uint16_t vs_channel_mask = 0xffffu;

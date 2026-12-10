@@ -148,6 +148,13 @@ const ObjectLights& object_lights();
 
 // A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
 void note_light_changed();
+// A camera render starts: the scene's lights are gathered again on first use (they may have moved or been turned
+// off since the last render, Camera.Render included).
+void begin_camera_lighting();
+// Whether drawing a ForwardBase pass lit can change anything for a program reading `reads` (ProgramVariant::
+// light_reads): a light is active for this camera, or the program reads a non-zero ambient. When it can't, the pass
+// is drawn as an unlit one, exactly as before lights existed, and batches as one.
+bool lighting_matters(uint8_t reads);
 // Drops the textures made on the device (device loss, shutdown).
 void forget_lighting_textures();
 
