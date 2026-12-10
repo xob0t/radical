@@ -82,8 +82,9 @@ Counter* counter(const char* name);
 // stripped, or `"script: <class_name>.<message>"` when `assembly_name` is empty). Returns null when
 // profiling is off, when called off the main thread, or when required arguments are null.
 //
-// Scope limitation: this breakdown only instruments callbacks dispatched through the player's tick
-// loop (`FixedUpdate`, `Update`, `LateUpdate`). Direct C# calls (e.g. `B.Update()`), `SendMessage`,
+// Scope limitation: this breakdown only instruments callbacks the player dispatches: its tick loop
+// (`FixedUpdate`, `Update`, `LateUpdate`) and the activation messages (`Awake`, `OnEnable`,
+// `OnDisable`, `Start`, wherever they run: scene loads, SetActive, Instantiate). Direct C# calls (e.g. `B.Update()`), `SendMessage`,
 // and a coroutine's initial `MoveNext()` stay attributed to their caller rather than creating separate
 // script counters.
 Counter* script_counter(const void* class_key, const char* assembly_name, const char* class_name, const char* message);
