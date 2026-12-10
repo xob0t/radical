@@ -1819,6 +1819,9 @@ void update_directors(const std::string& where) {
         pd = live_director(id);
         // DirectorUpdateMode.Manual: only the game's Evaluate() moves it; the pass leaves its pose alone.
         if (!pd || pd->destroying || pd->play_state != 1 || pd->update_mode == 3) continue;
+        // Played this frame: it holds its start time until the next frame, as Unity's (a 16.5 s Timeline played on
+        // frame N at 50 fps stops on frame N + 826, not N + 825).
+        if (pd->play_frame == state.frame_count) continue;
         double dt = 0.0;
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
         else if (pd->update_mode == 2) dt = double(state.unscaled_delta_time);
@@ -3891,6 +3894,7 @@ void director_play(PlayableDirector* pd) {
     if (!pd->graph_active) new_graph(pd);
     pd->play_state = 1;
     pd->started_initial = true;
+    pd->play_frame = state.frame_count;
     pd->time = pd->initial_time;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");

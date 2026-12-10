@@ -530,6 +530,9 @@ public:
     bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
     bool started_initial = false;
     bool tracks_parsed = false;
+    // The frame Play() last started it: Unity's director doesn't advance on that frame (time is 0 at its LateUpdate,
+    // whether Play came from Awake/playOnAwake, Start, Update or another director's stopped event).
+    int32_t play_frame = -1;
 
     Object* playable_asset() const;
     void set_playable_asset(Object* o);
