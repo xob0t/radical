@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <utility>
@@ -356,9 +358,46 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
     const uint64_t total = file_->size();
     if (offset > total || len > total - offset) return false;
     if (len == 0) return true;
+    if (prefetched_.serve(offset, dst, len)) return true;
     constexpr size_t kMaxBuffered = 32 * 1024;
-    if (len > kMaxBuffered) return file_->read(offset, dst, len);
+    if (len > kMaxBuffered) {
+        // A prefetch on another thread reads file_ too; a file that can't take two reads at once is read under
+        // io_mutex_.
+        if (file_->concurrent_reads()) return file_->read(offset, dst, len);
+        std::lock_guard<std::mutex> io(io_mutex_);
+        return file_->read(offset, dst, len);
+    }
     return BlockCache::shared().read(cache_owner_, *file_, total, offset, dst, len, read_ahead_, io_mutex_);
+}
+
+size_t SerializedFile::prefetch_ranges(const std::vector<prefetch::Range>& ranges, uint64_t gap, uint64_t max_run,
+                                       bool* ok, uint64_t gen) {
+    if (gen == UINT64_MAX) gen = prefetch::generation().load();
+    if (ok) *ok = true;
+    const uint64_t total = file_->size();
+    std::vector<prefetch::Range> in;
+    in.reserve(ranges.size());
+    for (const prefetch::Range& r : ranges)
+        if (r.size && r.offset <= total && r.size <= total - r.offset) in.push_back(r);
+    size_t read = 0;
+    for (const prefetch::Run& run : prefetch::plan_runs(std::move(in), gap, max_run)) {
+        std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[size_t(run.size)]);
+        bool good = data != nullptr;
+        if (good && file_->concurrent_reads()) {
+            good = file_->read(run.offset, data.get(), size_t(run.size));
+        } else if (good) {
+            std::lock_guard<std::mutex> io(io_mutex_);
+            good = file_->read(run.offset, data.get(), size_t(run.size));
+        }
+        if (!good) {
+            if (ok) *ok = false;
+            break;
+        }
+        if (prefetch::generation().load() != gen) break;  // a newer generation: the rest is no longer wanted
+        // An overlap with a chunk already held is dropped (that chunk serves those objects); the next runs go on.
+        if (prefetched_.add(run, std::move(data), gen)) read += size_t(run.size);
+    }
+    return read;
 }
 
 bool SerializedFile::read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const {

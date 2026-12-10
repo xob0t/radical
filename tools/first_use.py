@@ -1,0 +1,163 @@
+"""First-use lists (runtime/player/first_use.h): made from RADICAL_FIRST_USE_TRACE traces of a port's routes.
+
+    python -I tools/first_use.py make <trace.tsv>... -o <list.txt> [--phases load,run]
+    python -I tools/first_use.py audit <trace.tsv>... [--min-ms 5] [--phases run] [--scene NAME]
+
+make: merges the traces into the list a port ships (as <data>/radical-first-use.txt, or wherever RADICAL_FIRST_USE
+points). Per scene, every object and texture the routes loaded after the scene's own objects were in (the phases:
+"load" is the rest of the scene's load, Awake/OnEnable and prewarm; "run" is the game's frames after it), once, in
+the order of first use: the earliest frame any trace used it in, then that trace's order. An object any trace loaded
+at the top level (depth 0) is a root. A root of a class whose load runs no managed code (PRELOADABLE: textures,
+sprites, materials, meshes, clips, ...) is L, which the engine loads during the scene's load; any other root (a
+prefab's GameObject, a MonoBehaviour, a ScriptableObject, or one a trace saw bring a ScriptableObject in) is S: its
+bytes are read ahead and the game loads it at the usual moment. Objects every trace loaded during the scene's own
+load aren't listed (the load loads them itself); textures are, flagged P (their texels are read ahead while the load
+decodes others). Each line carries the class and serialized size the routes saw, which the engine checks before it
+uses the line. Scene files' own objects are never in a trace. The output is the same for the same traces.
+
+audit: the top-level first-use loads of at least --min-ms ms (default 5), with the time spent reading files, per
+scene: what a scene's first uses cost on the machine the trace was made on (a console's trace for the Vita).
+"""
+import argparse
+import sys
+from pathlib import Path
+
+COLS = ["seq", "frame", "phase", "scene", "depth", "kind", "file", "path_id", "class", "size", "ms", "io_ms", "name"]
+
+# Classes whose load runs no managed code and reaches no object that does (runtime/player/first_use.cpp
+# preloadable_class): only roots of these are loaded ahead (L). Any other root (a prefab's GameObject, a MonoBehaviour,
+# a ScriptableObject) can run constructors, field initializers, OnAfterDeserialize or OnEnable, which may see the game's
+# state of another moment: read ahead only (S).
+PRELOADABLE = {21: "Material", 28: "Texture2D", 43: "Mesh", 48: "Shader", 49: "TextAsset", 62: "PhysicsMaterial2D",
+               74: "AnimationClip", 89: "Cubemap", 91: "AnimatorController", 115: "MonoScript", 117: "Texture3D",
+               213: "Sprite", 221: "AnimatorOverrideController"}
+
+
+def read_trace(path):
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < len(COLS) - 1:
+                continue
+            parts += [""] * (len(COLS) - len(parts))
+            r = dict(zip(COLS, parts[: len(COLS)]))
+            try:
+                r["seq"] = int(r["seq"])
+                r["frame"] = int(r["frame"])
+                r["depth"] = int(r["depth"])
+                r["path_id"] = int(r["path_id"])
+                r["class"] = int(r["class"])
+                r["size"] = int(r["size"])
+                r["ms"] = float(r["ms"])
+                r["io_ms"] = float(r["io_ms"])
+            except ValueError:
+                continue
+            rows.append(r)
+    rows.sort(key=lambda r: r["seq"])
+    return rows
+
+
+def runs_game_code(rows):
+    """For each depth-0 row's seq: whether its load, or a load nested in it, was a ScriptableObject's ("so"). Kept for
+    the record; what decides L is the root's class (PRELOADABLE), since a load nests only what wasn't loaded yet."""
+    out = {}
+    root = None
+    for r in rows:  # by seq: a root's nested loads begin after it and before the next root
+        if r["depth"] == 0:
+            root = r["seq"]
+            out.setdefault(root, False)
+        if root is not None and r["kind"] == "so":
+            out[root] = True
+    return out
+
+
+def make(traces, phases):
+    # scene -> key -> [order, root, game code, class, name]
+    scenes = {}
+    for ti, path in enumerate(traces):
+        rows = read_trace(path)
+        code = runs_game_code(rows)
+        for rank, r in enumerate(rows):
+            if r["phase"] not in phases or not r["scene"]:
+                continue
+            kind = "tex" if r["kind"] == "tex" else "obj"
+            key = (kind, r["file"], r["path_id"])
+            entry = scenes.setdefault(r["scene"], {}).get(key)
+            order = (r["frame"], ti, rank)
+            root = r["depth"] == 0
+            game_code = root and code.get(r["seq"], False)
+            in_load = r["phase"] == "load"
+            if entry is None:
+                scenes[r["scene"]][key] = [order, root, game_code, r["class"], r["name"], in_load, r["size"]]
+            else:
+                entry[0] = min(entry[0], order)
+                entry[1] = entry[1] or root
+                entry[2] = entry[2] or game_code
+                entry[5] = entry[5] and in_load
+    out = []
+    for scene in sorted(scenes):
+        items = sorted(scenes[scene].items(), key=lambda kv: kv[1][0])
+        for (kind, file, path_id), (order, root, game_code, cls, name, in_load, size) in items:
+            # Only a root of a class that runs no managed code is loaded ahead; any other root's bytes are read ahead.
+            flags = ("L" if cls in PRELOADABLE and not game_code else "S") if root else "-"
+            # First loaded during the scene's own load on every route: that load loads it itself. Such an object
+            # isn't listed; such a texture is (P), its texels read ahead while the load decodes others.
+            if in_load:
+                if kind != "tex":
+                    continue
+                flags += "P"
+            out.append((scene, kind, file, path_id, flags, cls, size, name))
+    return out
+
+
+def cmd_make(a):
+    phases = set(a.phases.split(","))
+    rows = make(a.traces, phases)
+    lines = ["# radical first-use v1",
+             "# scene\tkind\tfile\tpath_id\tflags (L: load ahead, S: read ahead only; P: in the scene's own load)\tclass\t"
+             "size\tname (the engine checks class and size; the name is for reading)",
+             "# made by tools/first_use.py from: " + ", ".join("/".join(Path(t).parts[-2:]) for t in a.traces)]
+    for scene, kind, file, path_id, flags, cls, size, name in rows:
+        name = name.replace("\t", " ")[:80]
+        lines.append(f"{scene}\t{kind}\t{file}\t{path_id}\t{flags}\t{cls}\t{size}\t{name}")
+    Path(a.output).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    per = {}
+    for r in rows:
+        per[r[0]] = per.get(r[0], 0) + 1
+    print(f"{a.output}: {len(rows)} entries, " + ", ".join(f"{s} {n}" for s, n in sorted(per.items())))
+
+
+def cmd_audit(a):
+    phases = set(a.phases.split(","))
+    for path in a.traces:
+        rows = [r for r in read_trace(path) if r["phase"] in phases and r["depth"] == 0 and r["ms"] >= a.min_ms
+                and (not a.scene or r["scene"] == a.scene)]
+        print(f"== {path}: {len(rows)} top-level first-use loads >= {a.min_ms:g} ms")
+        for r in sorted(rows, key=lambda r: (r["scene"], r["frame"], r["seq"])):
+            print(f"{r['scene']:<22} f{r['frame']:<6} {r['phase']:<5} {r['kind']} {r['ms']:8.1f} ms "
+                  f"(io {r['io_ms']:7.1f}) {r['file']}:{r['path_id']} class {r['class']} {r['name'][:60]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("make")
+    m.add_argument("traces", nargs="+")
+    m.add_argument("-o", "--output", required=True)
+    m.add_argument("--phases", default="load,run")
+    m.set_defaults(fn=cmd_make)
+    u = sub.add_parser("audit")
+    u.add_argument("traces", nargs="+")
+    u.add_argument("--min-ms", type=float, default=5.0)
+    u.add_argument("--phases", default="load,run")
+    u.add_argument("--scene")
+    u.set_defaults(fn=cmd_audit)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

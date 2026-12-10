@@ -691,6 +691,102 @@ void sequential_scan() {
     expect(read_bytes <= kCount * kSize + BlockCache::kMaxRun * BlockCache::kBlock, "and reads little past its end");
 }
 
+// First-use read-ahead (serialize/prefetch.h, SerializedFile::prefetch_ranges): listed objects are read as a few long
+// reads and served from memory, each chunk freed once all of its objects were read; unlisted reads go to the file.
+void prefetch_read_ahead() {
+    using namespace radical::serialize::prefetch;
+    // plan_runs: sorted, gaps up to `gap` read through, runs capped, duplicates once.
+    {
+        std::vector<Range> rs = {{10000, 100}, {0, 100}, {150, 50}, {0, 100}, {5000, 10}, {300000, 200000}};
+        std::vector<Run> runs = plan_runs(rs, 1024, 64 * 1024);
+        expect(runs.size() == 4, "plan_runs: 4 reads (0-200, 5000, 10000, the long one)");
+        expect(runs.size() == 4 && runs[0].offset == 0 && runs[0].size == 200 && runs[0].ranges.size() == 2,
+               "plan_runs: close ranges share a read, the duplicate is listed once");
+        expect(runs.size() == 4 && runs[3].size == 200000, "plan_runs: a range over max_run gets its own read");
+        std::vector<Run> wide = plan_runs(rs, 16 * 1024, 64 * 1024);
+        expect(wide.size() == 2 && wide[0].size == 10100, "plan_runs: a wider gap merges more");
+    }
+    const size_t kCount = 400, kSize = 300;
+    std::vector<uint64_t> offsets;
+    std::vector<uint8_t> bytes = build_synthetic_file(kCount, kSize, 64, offsets, 40, 20000);
+    size_t reads = 0, read_bytes = 0;
+    std::string err;
+    auto sf = SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads, &read_bytes), "ahead.assets", nullptr,
+                                   &err);
+    expect(sf != nullptr, ("open read-ahead SerializedFile: " + err).c_str());
+    if (!sf) return;
+    // Every 7th object, listed out of order.
+    std::vector<Range> listed;
+    for (size_t i = kCount; i-- > 0;)
+        if (i % 7 == 0) listed.push_back({offsets[i], uint32_t(kSize)});
+    reads = read_bytes = 0;
+    const size_t held0 = held_bytes().load();
+    bool ok = false;
+    const size_t got = sf->prefetch_ranges(listed, 16 * 1024, 128 * 1024, &ok);
+    expect(ok && got > 0, "prefetch_ranges reads the listed objects");
+    expect(reads <= 12, "prefetch_ranges: 58 scattered objects in at most 12 reads");
+    expect(held_bytes().load() == held0 + sf->prefetched_bytes(), "held_bytes counts the store");
+    reads = 0;
+    std::vector<uint8_t> buf;
+    bool exact = true;
+    for (size_t i = 0; i < kCount; i += 7) {
+        const ObjectInfo* oi = sf->find(int64_t(i + 1));
+        exact = exact && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[i], kSize);
+    }
+    expect(exact, "read-ahead objects read back exactly");
+    expect(reads == 0, "and without touching the file");
+    // The loader may read an object twice in one load: a used chunk stays until room is needed, a while later.
+    for (size_t i = 0; i < kCount; i += 7) {
+        const ObjectInfo* oi = sf->find(int64_t(i + 1));
+        exact = exact && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[i], kSize);
+    }
+    expect(exact && reads == 0, "a second read of a used object is still served");
+    expect(evict_used_everywhere() == 0 && sf->prefetched_bytes() > 0, "used chunks stay for kUsedKeepNs");
+    std::this_thread::sleep_for(std::chrono::nanoseconds(Store::kUsedKeepNs + 20'000'000));
+    expect(evict_used_everywhere() > 0 && sf->prefetched_bytes() == 0 && held_bytes().load() == held0,
+           "then evict_used frees every chunk whose objects were all read");
+    // An unlisted object goes to the file as before.
+    const ObjectInfo* other = sf->find(2);
+    expect(other && sf->read_object(*other, buf) && same(buf, bytes, offsets[1], kSize) && reads > 0,
+           "an unlisted object is read from the file");
+    // A streamed read (in windows) counts its object as read when a window reaches its last byte.
+    std::vector<Range> one = {{offsets[3], uint32_t(kSize)}};
+    sf->prefetch_ranges(one, 0, 128 * 1024);
+    uint8_t part[100];
+    expect(sf->read_range(offsets[3], part, 100) && sf->read_range(offsets[3] + 200, part, 100) &&
+               sf->prefetched_bytes() == kSize,
+           "windows of a streamed object are served");
+    std::this_thread::sleep_for(std::chrono::nanoseconds(Store::kUsedKeepNs + 20'000'000));
+    expect(evict_used_everywhere() == kSize && sf->prefetched_bytes() == 0,
+           "the window reaching the object's end counts it as read");
+    sf->prefetch_ranges(one, 0, 128 * 1024);
+    expect(sf->read_range(offsets[3], part, 100) && evict_used_everywhere() == 0 && sf->prefetched_bytes() == kSize,
+           "an object read only in part isn't used up");
+    sf->drop_prefetched();
+    // Dropped: nothing held.
+    sf->prefetch_ranges(listed, 16 * 1024, 128 * 1024);
+    expect(sf->drop_prefetched() > 0 && sf->prefetched_bytes() == 0 && held_bytes().load() == held0,
+           "drop_prefetched frees what wasn't read");
+    // A run that overlaps a held chunk is dropped, and the runs after it are still kept.
+    {
+        std::vector<Range> first = {{offsets[0], uint32_t(kSize)}};
+        sf->prefetch_ranges(first, 0, 128 * 1024);
+        std::vector<Range> both = {{offsets[0], uint32_t(kSize)}, {offsets[200], uint32_t(kSize)}};
+        sf->prefetch_ranges(both, 0, 128 * 1024);
+        reads = 0;
+        const ObjectInfo* far = sf->find(201);
+        expect(far && sf->read_object(*far, buf) && same(buf, bytes, offsets[200], kSize) && reads == 0,
+               "an overlapping run doesn't stop the reads after it");
+        sf->drop_prefetched();
+    }
+    // A reader of an older generation (its job cancelled) publishes nothing.
+    const uint64_t old_gen = generation().load();
+    generation()++;
+    expect(sf->prefetch_ranges(listed, 16 * 1024, 128 * 1024, nullptr, old_gen) == 0 && sf->prefetched_bytes() == 0 &&
+               held_bytes().load() == held0,
+           "a cancelled generation's reads are dropped at publication");
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +797,7 @@ int main() {
     shrink_and_scratch();
     frame_boost_and_miss_burst();
     sequential_scan();
+    prefetch_read_ahead();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

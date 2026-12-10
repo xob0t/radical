@@ -75,6 +75,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/gc.cpp
   runtime/player/bench.cpp
   runtime/player/player.cpp
+  runtime/player/first_use.cpp
   runtime/player/player_loop.cpp
   runtime/player/runtime_init.cpp
   runtime/player/report.cpp

@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 #include <lz4.h>
 
@@ -18,6 +21,8 @@
 #include "render/renderer.h"
 #include "render/texture_pack_file.h"
 #include "render/texture_subst_manifest.h"
+#include "serialize/pooled_fs.h"
+#include "serialize/prefetch.h"
 
 namespace radical::render::texture_subst {
 
@@ -33,8 +38,14 @@ struct State {
     uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0, approved = 0;
     uint64_t stored_bytes = 0, texel_bytes = 0;
     double read_ms = 0, hash_ms = 0, decode_ms = 0, check_ms = 0;
+    // Stored bytes read (and checked against their SHA-256) ahead of load() on another thread (prefetch_stored), by
+    // manifest index; load() takes them.
+    std::mutex ahead_mu;
+    std::unordered_map<long, std::vector<uint8_t>> ahead;
+    uint64_t ahead_used = 0;
 };
 std::unique_ptr<State> g;
+std::atomic<size_t> g_ahead_bytes{0};  // State::ahead's bytes
 
 constexpr size_t kManifestLimit = size_t(256) << 20;
 
@@ -264,17 +275,31 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     }
     const double t0 = platform::now();
     std::vector<uint8_t> stored;
+    bool checked = false;  // read ahead: prefetch_stored checked their SHA-256
+    {
+        std::lock_guard<std::mutex> lk(g->ahead_mu);
+        auto it = g->ahead.find(i);
+        if (it != g->ahead.end()) {
+            stored = std::move(it->second);
+            g->ahead.erase(it);
+            g_ahead_bytes -= stored.size();
+            g->ahead_used++;
+            checked = true;
+        }
+    }
     std::string why;
-    if (g->folder.read_at(g->containers[t.container], t.offset, t.stored_size, stored, why) != texture_pack::ReadResult::Ok) {
+    if (!checked &&
+        g->folder.read_at(g->containers[t.container], t.offset, t.stored_size, stored, why) != texture_pack::ReadResult::Ok) {
         RERROR("texture-subst", "%s: stored bytes can't be read (%s)", asset.name.c_str(), why.c_str());
         g->failed++;
         return Load::Failed;
     }
     const double t1 = platform::now();
+    if (!checked) serialize::add_this_thread_io_ns(uint64_t((t1 - t0) * 1e9));
     uint8_t digest[32];
-    sha256(stored.data(), stored.size(), digest);
+    if (!checked) sha256(stored.data(), stored.size(), digest);
     const double t2 = platform::now();
-    if (std::memcmp(digest, t.sha256, 32) != 0) {
+    if (!checked && std::memcmp(digest, t.sha256, 32) != 0) {
         RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", asset.name.c_str(), hex(digest, 32).c_str());
         g->failed++;
         return Load::Failed;
@@ -336,8 +361,55 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     return Load::Loaded;
 }
 
+long find_listed(const std::string& file, int64_t path_id, uint64_t* stored_bytes) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    if (i >= 0 && stored_bytes) *stored_bytes = g->manifest.textures[size_t(i)].stored_size;
+    return i;
+}
+
+bool prefetch_stored(long index, uint64_t gen) {
+    if (!g || index < 0 || size_t(index) >= g->manifest.textures.size()) return false;
+    {
+        std::lock_guard<std::mutex> lk(g->ahead_mu);
+        if (g->ahead.count(index)) return true;
+    }
+    const Texture& t = g->manifest.textures[size_t(index)];
+    std::vector<uint8_t> stored;
+    std::string why;
+    if (g->folder.read_at(g->containers[t.container], t.offset, t.stored_size, stored, why) != texture_pack::ReadResult::Ok)
+        return false;
+    uint8_t digest[32];
+    sha256(stored.data(), stored.size(), digest);
+    if (std::memcmp(digest, t.sha256, 32) != 0) return false;  // load() reads them again and says why
+    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    if (serialize::prefetch::generation().load() != gen) return false;  // cancelled: drop_prefetched may have run
+    const size_t n = stored.size();
+    if (g->ahead.emplace(index, std::move(stored)).second) g_ahead_bytes += n;
+    return true;
+}
+
+size_t prefetched_bytes() { return g_ahead_bytes.load(); }
+
+size_t drop_prefetched(const std::unordered_set<long>* keep) {
+    if (!g) return 0;
+    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    size_t n = 0;
+    for (auto it = g->ahead.begin(); it != g->ahead.end();) {
+        if (keep && keep->count(it->first)) {
+            ++it;
+            continue;
+        }
+        n += it->second.size();
+        it = g->ahead.erase(it);
+    }
+    g_ahead_bytes -= n;
+    return n;
+}
+
 void log_run_end() {
     if (!g) return;
+    if (g->ahead_used) RLOG("texture-subst", "run: %llu textures' stored bytes were read ahead (first-use list)",
+                            (unsigned long long)g->ahead_used);
     RLOG("texture-subst", "run: %llu textures from the pack (%llu of them readable assets the port approved; %.1f MiB "
          "read, %.1f MiB of texels; %.0f ms reading, %.0f ms SHA-256, %.0f ms decoding), %llu failed (%llu not the "
          "pack's asset), %llu loads of textures it doesn't list; %s, %llu own texels checked in %.0f ms",
