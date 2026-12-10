@@ -331,9 +331,10 @@ RADICAL_ICALL("UnityEngine.Random::RandomRangeInt(System.Int32,System.Int32)", i
 RADICAL_ICALL("UnityEngine.Random::get_value()", float, random_get_value, ()) { return um::random_value(rng()); }
 
 RADICAL_ICALL("UnityEngine.Random::GetRandomUnitCircle(UnityEngine.Vector2&)", void, random_unit_circle, (Vector2 * ret)) {
-    // insideUnitCircle: uniform over the disc.
+    // insideUnitCircle: uniform over the disc. Unity's radius is sqrt(Range(0, 1)), which is
+    // sqrt(1 - value) for the same draw (tests/conformance random-shapes).
     float a = um::random_range(rng(), 0, 2 * um::kPi);
-    float r = std::sqrt(um::random_value(rng()));
+    float r = std::sqrt(um::random_range(rng(), 0, 1));
     *ret = {r * std::cos(a), r * std::sin(a)};
 }
 
@@ -359,7 +360,11 @@ RADICAL_ICALL("UnityEngine.Random::get_onUnitSphere_Injected(UnityEngine.Vector3
 
 RADICAL_ICALL("UnityEngine.Random::get_insideUnitSphere_Injected(UnityEngine.Vector3&)", void, random_inside_unit_sphere,
               (Vector3 * ret)) {
-    *ret = um::scale(on_unit_sphere(), std::cbrt(um::random_value(rng())));
+    // The direction's two draws, then the radius's (in statements: a call's arguments are evaluated in no set
+    // order). Unity scales by powf(value, 1/3); cbrtf rounds differently for about half of the values.
+    const Vector3 dir = on_unit_sphere();
+    const float r = std::pow(um::random_value(rng()), 1.0f / 3.0f);
+    *ret = um::scale(dir, r);
 }
 
 RADICAL_ICALL("UnityEngine.Random::get_rotation_Injected(UnityEngine.Quaternion&)", void, random_rotation, (Quaternion * ret)) {

@@ -37,7 +37,6 @@
      "xfail": "Radical doesn't send OnWillRenderObject yet (Unity: to the renderer's scripts, per camera that draws it, before it draws)"},
     {"id": "coroutine-name", "probe": "coroutine-name", "fps": 50},
     {"id": "random", "probe": "random", "fps": 50},
-    {"id": "random-shapes", "probe": "random", "case": "shapes", "fps": 50,
-     "xfail": "Random.insideUnitCircle and insideUnitSphere differ from Unity's for the same state (the same number of draws), and Random.rotation sometimes returns the negated quaternion"}
+    {"id": "random-shapes", "probe": "random", "case": "shapes", "fps": 50}
   ]
 }

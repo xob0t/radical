@@ -138,7 +138,10 @@ Quaternion random_rotation(RandomState& st) {
     q.y = random_range(st, -1, 1);
     q.z = random_range(st, -1, 1);
     q.w = random_range(st, -1, 1);
-    return qnormalize(q);
+    // Unity returns the representative with w >= 0 (tests/conformance random-shapes).
+    q = qnormalize(q);
+    if (q.w < 0) q = {-q.x, -q.y, -q.z, -q.w};
+    return q;
 }
 
 Quaternion random_rotation_uniform(RandomState& st) {
