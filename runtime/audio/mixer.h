@@ -442,8 +442,9 @@ private:
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
     void process_buses(float* out, int n);
-    // A routed voice's pitch: its own times its buses' up the chain (mixer thread).
+    // A voice's pitch: its own (clamped to 0..3) times its buses' up the chain, at most kMaxVoicePitch (mixer thread).
     float voice_pitch(const Voice& v) const;
+    static constexpr float kMaxVoicePitch = 256.0f;
     void rebuild_bus_order();
     void ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf);
     void finish_voice(Voice& v);

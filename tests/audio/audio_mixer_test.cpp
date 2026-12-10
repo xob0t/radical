@@ -16,6 +16,7 @@
 #include "audio/clip.h"
 #include "audio/decoder.h"
 #include "audio/mixer.h"
+#include "player/player.h"
 #include "core/object.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -180,6 +181,15 @@ int main() {
     for (int i = 0; i < 4; i++) level();
     const int32_t moved = (get_samples(self) - before + rate) % rate;
     expect(std::abs(moved - 8 * block) <= 2, "a group's pitch multiplies its sources' pitch (2x: twice the frames)");
+    // Above 3x: the source's own pitch 2 (its 0..3 limit) times the group's 2 is 4, not clamped to 3.
+    using SetPitch = void (*)(intptr_t, float);
+    auto set_pitch = icall<SetPitch>("UnityEngine.AudioSource::SetPitch_Injected(System.IntPtr,System.Single)");
+    set_pitch(self, 2.0f);
+    const int32_t before4 = get_samples(self);
+    for (int i = 0; i < 2; i++) level();
+    const int32_t moved4 = (get_samples(self) - before4 + rate) % rate;
+    expect(std::abs(moved4 - 8 * block) <= 2, "source pitch 2 x group pitch 2 plays at 4x, past the source's 3x limit");
+    set_pitch(self, 1.0f);
     transition(mself, reinterpret_cast<intptr_t>(snaps[0]), 0.0f);
     expect(std::fabs(level() - 0.5f) < 0.002f, "a 0 s transition back to Default is immediate");
 
@@ -216,12 +226,15 @@ int main() {
            "outputAudioMixerGroup = null plays straight to the listener again");
     stop(self, true);
 
-    // Play On Awake: a source with a clip plays when its GameObject becomes active, unless a script played or
-    // stopped it that frame; a source with playOnAwake off doesn't.
-    auto make_go = []() {
+    // Play On Awake, through the player's own activation paths: a source with a clip plays when it wakes (its
+    // GameObject, or a parent, activated; or the source enabled), unless a script played or stopped it that frame; a
+    // source with playOnAwake off doesn't; and nothing is looked at in a frame where no source woke.
+    auto make_go = [](GameObject* parent) {
         auto* go = new GameObject();
-        go->add_component(new Transform());
+        auto* t = new Transform();
+        go->add_component(t);
         go->set_active_self(false);
+        if (parent) t->set_parent(parent->transform(), false);
         return go;
     };
     auto* clip = new AudioClip();
@@ -235,25 +248,37 @@ int main() {
         m->set_clip(s->source, audio::ClipAudio::from_pcm16("awake", std::vector<int16_t>(size_t(rate), 8192), 1, rate));
         return s;
     };
-    GameObject* go_a = make_go();
-    GameObject* go_b = make_go();
-    GameObject* go_c = make_go();
+    GameObject* go_a = make_go(nullptr);
+    GameObject* go_b = make_go(nullptr);
+    GameObject* go_c = make_go(nullptr);
+    GameObject* parent = make_go(nullptr);
+    GameObject* child = make_go(parent);
+    child->set_active_self(true);  // active itself, inactive in the hierarchy until its parent is
     audio::AudioSourceComponent* a = add_source(go_a, true);
     audio::AudioSourceComponent* b = add_source(go_b, false);
     audio::AudioSourceComponent* c = add_source(go_c, true);
+    audio::AudioSourceComponent* d = add_source(child, true);
     audio::update_frame(0.016f, 0.016f);
-    expect(!m->is_playing(a->source), "an inactive source doesn't play on awake");
-    go_a->set_active_self(true);
-    go_b->set_active_self(true);
-    go_c->set_active_self(true);
+    expect(!m->is_playing(a->source) && !m->is_playing(d->source), "an inactive source doesn't play on awake");
+    player::set_active(go_a, true);
+    player::set_active(go_b, true);
+    player::set_active(go_c, true);
+    player::set_active(parent, true);
     stop(reinterpret_cast<intptr_t>(c), true);  // a script stops it in the frame it woke
+    expect(a->awake_queued && d->awake_queued && !b->awake_queued, "activation queues only playOnAwake sources");
     audio::update_frame(0.016f, 0.016f);
-    expect(m->is_playing(a->source), "a source with playOnAwake plays when it becomes active");
+    expect(m->is_playing(a->source), "a source with playOnAwake plays when its GameObject becomes active");
+    expect(m->is_playing(d->source), "activating a parent wakes an enabled child source");
     expect(!m->is_playing(b->source), "playOnAwake off: no play");
     expect(!m->is_playing(c->source), "a source stopped by a script in its waking frame stays stopped");
     stop(reinterpret_cast<intptr_t>(a), true);
     audio::update_frame(0.016f, 0.016f);
-    expect(!m->is_playing(a->source), "an active source plays on awake once, not every frame");
+    expect(!m->is_playing(a->source) && !a->awake_queued, "an active source plays on awake once, not every frame");
+    player::set_behaviour_enabled(a, false);
+    player::set_behaviour_enabled(a, true);
+    expect(a->awake_queued, "enabling an active source queues it");
+    audio::update_frame(0.016f, 0.016f);
+    expect(m->is_playing(a->source), "an enabled source plays on awake");
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);

@@ -3126,6 +3126,10 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 }
             } else if (cid == ClassID::ParticleSystem) {
                 sc.particle_systems.push_back(static_cast<particles::ParticleSystem*>(c));
+            } else if (cid == ClassID::AudioSource) {
+                // Play On Awake: an enabled source with it wakes with its GameObject (queued only, played after the
+                // frame's scripts: audio::update_frame).
+                if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
             } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid)) {
@@ -3377,6 +3381,8 @@ void set_behaviour_enabled(Behaviour* b, bool enabled) {
     physics2d::behaviour_enabled_changed(b);
     anim::behaviour_enabled_changed(b);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
+    if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
+        audio::note_awake(static_cast<audio::AudioSourceComponent*>(b));
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
     if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
         send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");

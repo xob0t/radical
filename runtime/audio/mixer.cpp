@@ -1967,11 +1967,13 @@ void Mixer::finish_voice(Voice& v) {
 // with it to one continuous signal at any rate ratio, and lands sample for sample when the
 // rates match.
 float Mixer::voice_pitch(const Voice& v) const {
-    float p = std::isfinite(v.pitch) ? v.pitch : 0.0f;
+    // The source's own pitch is limited to AudioSource's 0..3; the buses' (AudioMixerGroup pitch, 0.01..10 each)
+    // multiply it unclamped, as Unity's do. Only the product is kept finite and bounded for the resampler.
+    float p = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
     int guard = 0;
     for (int b = v.bus_id; b > 0 && b < kMaxBuses && guard < kMaxBuses; b = buses_[b].parent, guard++)
         p *= buses_[b].pitch;
-    return std::clamp(p, 0.0f, 3.0f);
+    return std::isfinite(p) ? std::min(p, kMaxVoicePitch) : 0.0f;
 }
 
 double Mixer::start_time(const Voice& v, int64_t now) const {

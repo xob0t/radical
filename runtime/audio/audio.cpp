@@ -125,7 +125,8 @@ struct CachedFsb5BankPath {
 
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
-std::unordered_set<AudioSourceComponent*> g_sources;  // live AudioSourceComponents; main thread
+std::unordered_set<AudioSourceComponent*> g_sources;
+std::vector<AudioSourceComponent*> g_awake_queue;  // Play On Awake candidates since the last update_frame; main thread  // live AudioSourceComponents; main thread
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
@@ -567,6 +568,7 @@ Object* load_audio_source(ser::ObjectHandle h) {
         if (g && g->class_id == ClassID::AudioMixerGroup) s->output_group_id = g->instance_id;
     }
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    note_awake(s);  // a scene's source wakes with its scene (a prefab asset's is dropped: it has no live GameObject)
     return s;
 }
 
@@ -579,7 +581,16 @@ AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, D
     if (g_clip_tables_alive) g_sources.insert(this);
 }
 
+namespace {
+void forget_awake(AudioSourceComponent* s) {
+    if (!s->awake_queued || !g_clip_tables_alive) return;
+    s->awake_queued = false;
+    g_awake_queue.erase(std::remove(g_awake_queue.begin(), g_awake_queue.end(), s), g_awake_queue.end());
+}
+}  // namespace
+
 void AudioSourceComponent::on_retire() {
+    forget_awake(this);
     if (g_clip_tables_alive) g_sources.erase(this);
     if (g.mixer) g.mixer->stop(source, true);
     Behaviour::on_retire();
@@ -588,6 +599,7 @@ void AudioSourceComponent::on_retire() {
 AudioSourceComponent::~AudioSourceComponent() {
     begin_destroy();
     if (!retired_) {
+        forget_awake(this);
         if (g_clip_tables_alive) g_sources.erase(this);
         if (g.mixer) g.mixer->stop(source, true);
     }
@@ -750,28 +762,36 @@ void route_source(AudioSourceComponent* s) {
     g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
 }
 
+void note_awake(AudioSourceComponent* s) {
+    if (!s || !s->play_on_awake || !s->enabled || s->awake_queued || s->destroying || s->destroyed ||
+        !g_clip_tables_alive)
+        return;
+    s->awake_queued = true;
+    s->awake_touched = false;
+    g_awake_queue.push_back(s);
+}
+
 void update_frame(float delta_time, float unscaled_delta_time) {
     update_mixers(delta_time, unscaled_delta_time);
-    // Play On Awake. Unity plays a source when it is added to the audio manager (activated, or enabled); scripts that
-    // then play, stop or reclip it override that, which awake_touched stands for here. Sources are looked at once a
-    // frame, so a source activated and deactivated within one frame doesn't play.
-    if (!g_clip_tables_alive || g_sources.empty()) return;
+    // Play On Awake. Unity plays a source when it is added to the audio manager (created, enabled or activated);
+    // scripts that then play, stop or reclip it override that, which awake_touched stands for here. The queue holds
+    // only sources that woke since the last frame, so a frame where none did costs nothing.
+    if (g_awake_queue.empty()) return;
     std::vector<AudioSourceComponent*> wake;
-    for (AudioSourceComponent* s : g_sources) {
-        const bool now = !s->destroying && !s->destroyed && s->enabled && s->game_object &&
-                         !s->game_object->persistent_asset && s->game_object->active_in_hierarchy();
-        if (now && !s->awake_active && s->play_on_awake && !s->awake_touched && s->clip) wake.push_back(s);
-        s->awake_active = now;
-        s->awake_touched = false;
-    }
-    if (wake.empty()) return;
+    wake.swap(g_awake_queue);
     // In a fixed order, so a frame-driven run mixes the same way every time.
     std::sort(wake.begin(), wake.end(),
               [](const AudioSourceComponent* a, const AudioSourceComponent* b) { return a->instance_id < b->instance_id; });
-    Mixer* m = mixer();
-    if (!m) return;
-    MainCall timed(true);
+    Mixer* m = nullptr;
     for (AudioSourceComponent* s : wake) {
+        s->awake_queued = false;
+        const bool play = !s->awake_touched && s->play_on_awake && s->clip && s->enabled && !s->destroying &&
+                          !s->destroyed && s->game_object && !s->game_object->persistent_asset &&
+                          s->game_object->active_in_hierarchy();
+        s->awake_touched = false;
+        if (!play) continue;
+        if (!m && !(m = mixer())) return;
+        MainCall timed(true);
         route_source(s);
         source_clip(s);
         m->play(s->source);

@@ -20,7 +20,11 @@ using audio::AudioSourceComponent;
 
 AudioSourceComponent* source_of(intptr_t self) { return object_cast<AudioSourceComponent>(self); }
 
-Component* make_audio_source() { return new AudioSourceComponent(); }
+Component* make_audio_source() {
+    auto* s = new AudioSourceComponent();
+    audio::note_awake(s);  // AddComponent: plays on awake once active, unless playOnAwake is turned off first
+    return s;
+}
 
 Component* clone_audio_source(const Component* src_c) {
     auto* dst = new AudioSourceComponent();
@@ -43,6 +47,7 @@ Component* clone_audio_source(const Component* src_c) {
         dst->play_on_awake = src->play_on_awake;
         dst->output_group_id = src->output_group_id;  // routed at its first Play (audio::route_source)
     }
+    audio::note_awake(dst);  // Instantiate
     return dst;
 }
 
@@ -296,7 +301,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel_Injected(System.IntPtr)
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake_Injected(System.IntPtr,System.Boolean)", void,
               audio_source_set_play_on_awake, (intptr_t self, bool v)) {
-    if (auto* s = source_of(self)) s->play_on_awake = v;  // audio::update_frame plays it
+    if (auto* s = source_of(self)) s->play_on_awake = v;  // read when the source wakes (audio::note_awake)
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake_Injected(System.IntPtr)", bool, audio_source_get_play_on_awake,
