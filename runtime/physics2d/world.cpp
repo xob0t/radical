@@ -2511,7 +2511,10 @@ void step(float dt, uint32_t layers) {
                         b->GetGravityScale(), b->GetLinearDamping(), b->GetAngularDamping(), false, false, false};
             rb->interp_from = {s.pos.x, s.pos.y, s.angle};
             if (layers != 0xffffffffu && !((layers >> (rb->game_object ? rb->game_object->layer & 31 : 0)) & 1u)) {
-                // Not simulated this step (Physics2D.simulationLayers): it doesn't move. Moves wait for a step that runs it.
+                // Not simulated this step (Physics2D.simulationLayers): it doesn't move. Moves wait for a step that runs it,
+                // so carry their requests over to the next step's serial.
+                if (rb->move_position) rb->move_position_prep = g_prep_serial + 1;
+                if (rb->move_rotation) rb->move_rotation_prep = g_prep_serial + 1;
                 s.held = true;
                 b->SetLinearVelocity({0, 0});
                 b->SetAngularVelocity(0);
