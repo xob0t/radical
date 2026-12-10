@@ -62,6 +62,18 @@ inline bool can_prewarm_cdram(size_t next_bytes, size_t heap_free, size_t kernel
     return true;
 }
 
+// Whether a whole-texture upload to a texture that draws in flight still read may go to fresh memory
+// (GxmDevice::update_texture) instead of waiting for the GPU. Never for render targets; only while this frame's
+// renamed bytes stay within `frame_cap`; and only when the CDRAM heap can take it inside a shared block it already
+// has (`fits_existing_shared`, GxmHeap::can_fit_shared): no new kernel block, no LPDDR spill, no eviction. Otherwise
+// the upload waits for the GPU and writes in place, as it always did.
+inline bool may_rename_upload(bool render_target, size_t bytes, size_t renamed_this_frame, size_t frame_cap,
+                              bool fits_existing_shared) {
+    if (render_target || bytes == 0) return false;
+    if (renamed_this_frame > frame_cap || bytes > frame_cap - renamed_this_frame) return false;
+    return fits_existing_shared;
+}
+
 struct BlockHandle {
     int32_t uid = -1;
     uint8_t* base = nullptr;

@@ -329,6 +329,49 @@ void test_can_prewarm_cdram() {
            "10 MiB dedicated alloc keeping a full 16 MiB kernel block admitted");
 }
 
+void test_may_rename_upload() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    constexpr size_t kM = 1024 * 1024;
+    constexpr size_t kCap = 4 * kM;
+    constexpr size_t kVignette = 64 * 36 * 4;  // a 64x36 RGBA8 texture re-baked every frame of a tween
+    FakeBackend be;
+    be.max_bytes = 16 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    // No shared block yet: renaming would open a kernel block, so the upload waits.
+    expect(!may_rename_upload(false, kVignette, 0, kCap, heap.can_fit_shared(kVignette, 16)),
+           "no existing shared CDRAM block: no rename");
+    expect(heap.prewarm(16 * kM) == 16 * kM, "one 16 MiB shared block");
+    const int blocks_before = be.alloc_calls;
+    expect(may_rename_upload(false, kVignette, 0, kCap, heap.can_fit_shared(kVignette, 16)),
+           "small texture fits a shared block: rename");
+    size_t got = 0;
+    uint8_t* p = heap.alloc(kVignette, 16, got);
+    expect(p && be.alloc_calls == blocks_before, "the rename's memory comes from the existing block, no new kernel block");
+    heap.free(p, got);
+
+    // Render targets never rename; over the frame's cap waits; a texture of half a block or more would need its own
+    // kernel block, so it waits.
+    expect(!may_rename_upload(true, kVignette, 0, kCap, true), "render target: no rename");
+    expect(!may_rename_upload(false, 1 * kM, 3 * kM + 1, kCap, true), "over this frame's rename cap: no rename");
+    expect(may_rename_upload(false, 1 * kM, 3 * kM, kCap, true), "exactly at the cap: rename");
+    expect(!may_rename_upload(false, kVignette, kCap + 1, kCap, true), "cap already passed: no rename");
+    expect(!may_rename_upload(false, 0, 0, kCap, true), "empty texture: no rename");
+    expect(!heap.can_fit_shared(8 * kM, 16) &&
+               !may_rename_upload(false, 8 * kM, 0, 16 * kM, heap.can_fit_shared(8 * kM, 16)),
+           "half a block or more (own kernel block): no rename");
+
+    // CDRAM full (the heap's limit reached): no rename, so no LPDDR spill and no eviction; the upload waits.
+    size_t held_got = 0;
+    uint8_t* held = heap.alloc(1 * kM, 16, held_got);
+    heap.set_limit(heap.stats().used);  // used > 0, so this is a real limit (0 means none)
+    expect(held && !may_rename_upload(false, kVignette, 0, kCap, heap.can_fit_shared(kVignette, 16)),
+           "CDRAM at its limit: no rename");
+    heap.set_limit(0);
+    heap.free(held, held_got);
+}
+
 }  // namespace
 
 int main() {
@@ -341,6 +384,7 @@ int main() {
     test_dedicated_threshold_bypasses_prewarm();
     test_can_fit_shared();
     test_can_prewarm_cdram();
+    test_may_rename_upload();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
