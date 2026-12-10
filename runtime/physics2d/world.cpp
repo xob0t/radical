@@ -44,8 +44,13 @@ std::vector<Joint2D*> g_joints;
 b2Body* g_ground = nullptr;  // the static body world-anchored joints hold to (Box2D's joints join two bodies)
 // Joints in the world with enableCollision off: the contact rule joint_separates applies only while there are any.
 int32_t g_separating_joints = 0;
-// Joints whose reaction exceeded their break force or torque in the last step (instance ids), for dispatch.
-std::vector<int32_t> g_broken_joints;
+// Joints whose reaction exceeded their break force or torque in the last step, with the breakAction they broke with
+// (a contact handler that runs before their dispatch may change it), for dispatch.
+struct BrokenJoint {
+    int32_t id;
+    int32_t action;
+};
+std::vector<BrokenJoint> g_broken_joints;
 JointBreakSink g_break_sink = nullptr;
 JointBreakSink g_default_break_sink = nullptr;
 uint64_t g_joint_transform_gen = 0;  // transform_change_generation() at the last anchor check
@@ -1147,7 +1152,7 @@ void joint_anchors(const Joint2D* j, const Rigidbody2D* other, b2Vec2& la, b2Vec
 // b2DistanceJoint::SetSpringFrequency), free between Box2D's smallest length and b2_huge; rigid at frequency 0.
 void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
     const float length = std::max(j->distance, b2_linearSlop);
-    dj->SetLength(length);
+    if (dj->GetLength() != length) dj->SetLength(length);  // SetLength also clears the joint's accumulated impulse
     if (j->frequency > 0) {
         dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);  // b2_huge
         dj->SetMinLength(0);
@@ -1191,9 +1196,12 @@ void sync_joints() {
         if (!want) continue;
         if (j->joint) {
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
-            if (j->built_params == j->params_version && !transforms_moved) continue;
+            if (!j->reconfigure && j->built_params == j->params_version && !transforms_moved) continue;
             const bool by_script = j->built_params != j->params_version;
-            configure_joint(j);
+            if (j->reconfigure) {
+                configure_joint(j, true, true);
+                j->reconfigure = false;
+            }
             auto* dj = static_cast<b2DistanceJoint*>(j->joint);
             b2Vec2 la, lb;
             joint_anchors(j, other, la, lb);
@@ -1213,8 +1221,8 @@ void sync_joints() {
             }
             continue;
         }
-        j->auto_anchor_pending = j->auto_distance_pending = true;
-        configure_joint(j);
+        configure_joint(j, true, true);  // Unity configures a joint when it makes it
+        j->reconfigure = false;
         b2DistanceJointDef def;
         def.bodyA = a;
         def.bodyB = b;
@@ -1255,7 +1263,7 @@ void find_joint_breaks(float dt) {
         const float force = j->joint->GetReactionForce(1.0f / dt).Length();
         const float torque = std::fabs(j->joint->GetReactionTorque(1.0f / dt));
         if (!(force > j->break_force) && !(torque > j->break_torque)) continue;
-        g_broken_joints.push_back(j->instance_id);
+        g_broken_joints.push_back({j->instance_id, j->break_action});
         if (j->break_action >= 2) {
             destroy_joint(j);
             j->broken = true;  // out of the world until its action (dispatch) disables or destroys it
@@ -1265,20 +1273,19 @@ void find_joint_breaks(float dt) {
 
 void dispatch_joint_breaks() {
     if (g_broken_joints.empty()) return;
-    const std::vector<int32_t> broken = std::move(g_broken_joints);
+    const std::vector<BrokenJoint> broken = std::move(g_broken_joints);
     g_broken_joints.clear();
     JointBreakSink sink = g_break_sink ? g_break_sink : g_default_break_sink;
-    for (int32_t id : broken) {
-        Object* o = find_object(id);
+    for (const BrokenJoint& bj : broken) {
+        Object* o = find_object(bj.id);
         if (!o || o->class_id != ClassID::SpringJoint2D || !alive(o)) continue;
         auto* j = static_cast<Joint2D*>(o);
-        const int32_t action = j->break_action;
         if (sink) sink(j);
-        o = find_object(id);  // a handler may have destroyed it
+        o = find_object(bj.id);  // a handler may have destroyed it
         if (!o || !alive(o)) continue;
         j = static_cast<Joint2D*>(o);
-        if (!j->broken) continue;  // CallbackOnly
-        if (action == 2) {
+        if (bj.action < 2) continue;  // CallbackOnly
+        if (bj.action == 2) {
             j->broken = false;  // disabled: enabling it again puts it back
             player::set_behaviour_enabled(j, false);
         } else {
@@ -3111,23 +3118,23 @@ void set_event_sink(EventSink sink) { g_sink = sink; }
 void set_joint_break_sink(JointBreakSink sink) { g_break_sink = sink; }
 void set_default_joint_break_sink(JointBreakSink sink) { g_default_break_sink = sink; }
 
-// Unity's auto configuration, where a joint is made: the connected anchor at the anchor's world point (in the connected
-// body's Transform's space, or the world's), then the distance between the two anchors' world points.
-void configure_joint(Joint2D* j) {
-    if (!j || (!j->auto_anchor_pending && !j->auto_distance_pending)) return;
+// Unity's auto configuration (tests/conformance's joint-autoconfig probe): the connected anchor at the anchor's world
+// point (in the connected body's Transform's space, or the world's), then the distance between the two anchors' world
+// points, at least 0.005; now, from the Transforms as they are.
+void configure_joint(Joint2D* j, bool anchor, bool distance) {
+    if (!j) return;
     Transform* ta = transform_of(j);
     if (!ta) return;
     Rigidbody2D* other = connected_body(j);
     Transform* tb = other ? transform_of(other) : nullptr;
     const Vector2 world_a = world_affine(ta).apply(j->anchor);
-    if (j->auto_anchor_pending && j->auto_configure_connected_anchor)
+    if (anchor && j->auto_configure_connected_anchor)
         j->connected_anchor = tb ? inverse_apply(world_affine(tb), world_a) : world_a;
-    if (j->auto_distance_pending && j->auto_configure_distance) {
+    if (distance && j->auto_configure_distance) {
         const Vector2 world_b = tb ? world_affine(tb).apply(j->connected_anchor) : j->connected_anchor;
         const Vector2 d = sub(world_a, world_b);
         j->distance = std::max(std::sqrt(d.x * d.x + d.y * d.y), b2_linearSlop);  // Unity's least, 0.005
     }
-    j->auto_anchor_pending = j->auto_distance_pending = false;
 }
 void set_default_event_sink(EventSink sink) { g_default_sink = sink; }
 

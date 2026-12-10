@@ -13,4 +13,8 @@ joint step=8 at=auto distance on autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 c
 joint step=9 at=step autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
 joint step=10 at=auto anchor on autoAnchor=1 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:4432,p:-12505 distance=p:50 connected=Other
 joint step=11 at=step autoAnchor=1 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:4432,p:-12505 distance=p:50 connected=Other
+joint step=12 at=anchor set, then moved autoAnchor=1 autoDistance=1 anchor=p:2500,p:0 connectedAnchor=p:1750,p:-12568 distance=p:50 connected=Other
+joint step=13 at=step autoAnchor=1 autoDistance=1 anchor=p:2500,p:0 connectedAnchor=p:6750,p:-12568 distance=p:50 connected=Other
+joint step=14 at=added, then moved autoAnchor=0 autoDistance=1 anchor=p:0,p:0 connectedAnchor=p:0,p:0 distance=p:50000 connected=none
+joint step=15 at=step autoAnchor=0 autoDistance=1 anchor=p:0,p:0 connectedAnchor=p:0,p:0 distance=p:70000 connected=none
 END

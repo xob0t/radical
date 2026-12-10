@@ -1914,18 +1914,19 @@ bool same<float>(const float& a, const float& b) {
     return std::memcmp(&a, &b, sizeof a) == 0;  // bitwise: NaN stays NaN, -0 isn't 0
 }
 void joint_written(JointT* j, JointEffect effect, bool anchor, bool distance) {
-    if (anchor) j->auto_anchor_pending = true;
-    if (distance) j->auto_distance_pending = true;
+    if (anchor || distance) {
+        physics2d::configure_joint(j, anchor, distance);  // at once, as Unity's setters do
+        if (anchor) j->reconfigure = true;                 // and again when the joint is next made
+    }
     if (effect == kRemake) j->changed();
     else if (effect != kNone || anchor || distance) j->params_changed();
 }
 }  // namespace
 
-#define JOINT_PROP(cls, type, cstype, name, member, effect, re_anchor, re_distance, configure)                              \
+#define JOINT_PROP(cls, type, cstype, name, member, effect, re_anchor, re_distance)                                         \
     RADICAL_ICALL("UnityEngine." #cls "::get_" #name "_Injected(System.IntPtr)", type, cls##_get_##name,            \
                   (intptr_t self)) {                                                                                 \
         JointT* j = joint(self);                                                                                    \
-        if (j && configure) physics2d::configure_joint(j);                                                          \
         return j ? type(j->member) : type{};                                                                         \
     }                                                                                                                \
     RADICAL_ICALL("UnityEngine." #cls "::set_" #name "_Injected(System.IntPtr," cstype ")", void, cls##_set_##name, \
@@ -1937,19 +1938,19 @@ void joint_written(JointT* j, JointEffect effect, bool anchor, bool distance) {
         j->member = value;                                                                                           \
         joint_written(j, effect, re_anchor, re_distance);                                                            \
     }
-JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision, kRemake, false, false, false)
-JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force, kNone, false, false, false)
-JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque, kNone, false, false, false)
-JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action, kNone, false, false, false)
+JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision, kRemake, false, false)
+JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force, kNone, false, false)
+JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque, kNone, false, false)
+JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action, kNone, false, false)
 // Turning autoConfigureConnectedAnchor on configures again (the anchor, then the distance between the anchors); turning
 // autoConfigureDistance on alone doesn't (Unity: the distance follows at the next anchor or body change).
 JOINT_PROP(AnchoredJoint2D, bool, "System.Boolean", autoConfigureConnectedAnchor, auto_configure_connected_anchor,
-           kInPlace, v, v, false)
+           kInPlace, v, v)
 JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance, kInPlace, false,
-           false, false)
-JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance, kInPlace, false, false, true)
-JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false, false)
-JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false, false)
+           false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance, kInPlace, false, false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false)
 #undef JOINT_PROP
 
 RADICAL_ICALL("UnityEngine.Joint2D::get_attachedRigidbody_Injected(System.IntPtr)", intptr_t, joint2d_attached_body,
@@ -1997,7 +1998,6 @@ RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,Un
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_get_connected_anchor, (intptr_t self, Vector2* ret)) {
     JointT* j = joint(self);
-    if (j) physics2d::configure_joint(j);
     if (ret) *ret = j ? j->connected_anchor : Vector2{0, 0};
 }
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,

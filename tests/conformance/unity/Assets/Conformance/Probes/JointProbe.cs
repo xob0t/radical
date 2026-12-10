@@ -3,7 +3,7 @@
 //   other), and with no connected body keeps the body from every collider without a Rigidbody2D (Unity's static ground
 //   body); on, both touch. A third, unjoined body still touches the joined one;
 // - autoconfig: a SpringJoint2D added at run time: its defaults, the connected anchor and distance it configures
-//   (anchor set, a scaled body, another connected body), and what a script's own values do;
+//   (anchor set, a scaled body, another connected body), when (at once, not later), and what a script's own values do;
 // - break: breakForce exceeded under gravity, with each JointBreakAction2D: OnJointBreak2D, and the joint afterwards;
 // - spring: positions of bodies hung on springs (frequency and damping ratio), centred and off-centre (the anchor's
 //   leverage), and one whose mass changes half way.
@@ -22,7 +22,7 @@ namespace RadicalConformance
 
         // collision: the contacts of the step before, sorted (callback order differs between engines).
         readonly List<string> m_contacts = new List<string>();
-        SpringJoint2D m_auto;
+        SpringJoint2D m_auto, m_late;
         Rigidbody2D m_autoOther;
         readonly List<SpringJoint2D> m_breakers = new List<SpringJoint2D>();
         readonly List<Rigidbody2D> m_springs = new List<Rigidbody2D>();
@@ -164,6 +164,24 @@ namespace RadicalConformance
                     LogJoint("auto anchor on", j);
                     break;
                 case 11: LogJoint("step", j); break;
+                case 12:
+                    // Configured when set, from where the bodies are then: a move right after doesn't change it.
+                    j.anchor = new Vector2(0.25f, 0f);
+                    j.transform.position += new Vector3(1f, 0f, 0f);
+                    LogJoint("anchor set, then moved", j);
+                    break;
+                case 13: LogJoint("step", j); break;
+                case 14:
+                {
+                    // A joint added, then its body moved in the same frame.
+                    Rigidbody2D late = Body("Late", new Vector2(-5f, 0f), RigidbodyType2D.Dynamic);
+                    late.gameObject.AddComponent<BoxCollider2D>();
+                    m_late = late.gameObject.AddComponent<SpringJoint2D>();
+                    late.transform.position = new Vector3(-7f, 0f, 0f);
+                    LogJoint("added, then moved", m_late);
+                    break;
+                }
+                case 15: LogJoint("step", m_late); break;
             }
         }
 

@@ -219,16 +219,15 @@ public:
 // world), soft at `frequency` (Hz) and `damping_ratio`, rigid at frequency 0. It joins the world when it is enabled,
 // active and both bodies are in it, and leaves before either body does.
 // - A change of its bodies or of enableCollision remakes the Box2D joint at the next sync; anchors, distance and the
-//   spring are changed in place (impulses kept), and the setters skip writes that change nothing (joint_changed,
-//   joint_params_changed).
+//   spring are changed in place (a new distance clears the accumulated impulse, as Box2D's SetLength does), and the
+//   setters skip writes that change nothing.
 // - With enableCollision off, its two bodies make no contacts, solid or trigger; with no connected body (Unity's
 //   static ground body) that is every collider with no Rigidbody2D.
 // - Auto-configured connected anchor and distance, when Unity configures them (tests/conformance's joint-autoconfig
-//   probe records Unity's): the connected anchor at the anchor's world point (in the connected body's Transform's space,
-//   or the world's), then the distance between the two anchors' world points, at least 0.005; each time the Box2D joint
-//   is made (loaded, added or cloned, enabled or activated again, connected to another body), when an anchor is set,
-//   and when autoConfigureConnectedAnchor is turned on. Not continuously, and not when autoConfigureDistance alone is
-//   turned on. A value a script sets in between is kept until then.
+//   probe records Unity's): at once, from the Transforms as they are, when the joint is added (AddComponent), when an
+//   anchor or the connected body is set and when autoConfigureConnectedAnchor is turned on; and again, from where the
+//   bodies are then, when the Box2D joint is next made or after one of those (`reconfigure`). Not continuously, and
+//   not when autoConfigureDistance alone is turned on.
 // - Anchors are in the space of their body's Transform, scale and mirroring included.
 // - Breaking: after a step whose reaction force or torque exceeds breakForce or breakTorque, breakAction is applied
 //   (OnJointBreak2D, then disabled or destroyed).
@@ -260,15 +259,15 @@ public:
     b2Body* joint_b = nullptr;
     uint32_t config_version = 1, built_version = 0;
     uint32_t params_version = 1, built_params = 0;
-    // Auto configuration waiting for the joint's next making (or a getter): connected anchor, distance.
-    bool auto_anchor_pending = true, auto_distance_pending = true;
     bool broken = false;      // broke with breakAction Destroy: out of the world until its destruction
+    bool reconfigure = true;  // auto configuration again at the next sync (made, or an anchor or body set)
     Vector2 built_anchor_a{0, 0}, built_anchor_b{0, 0};  // the bodies' local anchors given to Box2D
     size_t registry_index = SIZE_MAX;
 };
 
-// Auto configuration now if it is waiting (AnchoredJoint2D.connectedAnchor and SpringJoint2D.distance getters).
-void configure_joint(Joint2D* j);
+// Unity's auto configuration, now: the connected anchor (with `anchor`, when autoConfigureConnectedAnchor is on), then
+// the distance (with `distance`, when autoConfigureDistance is on).
+void configure_joint(Joint2D* j, bool anchor, bool distance);
 // What a joint's breaking does beyond Box2D: OnJointBreak2D (bindings/physics2d.cpp sets it); a test replaces it.
 using JointBreakSink = void (*)(Joint2D* j);
 void set_joint_break_sink(JointBreakSink sink);

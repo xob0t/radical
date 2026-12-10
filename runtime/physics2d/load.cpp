@@ -376,7 +376,10 @@ const bool g_registered = [] {
     player::register_component_maker("UnityEngine.CapsuleCollider2D", make_collider<ClassID::CapsuleCollider2D>,
                                      clone_component);
     player::register_component_maker("UnityEngine.PlatformEffector2D", make_effector, clone_component);
-    player::register_component_maker("UnityEngine.SpringJoint2D", make_spring_joint, clone_component);
+    // Unity configures a joint it adds (AddComponent) at once, from where its bodies are then.
+    player::register_component_maker("UnityEngine.SpringJoint2D", make_spring_joint, clone_component, [](Component* c) {
+        if (auto* j = dynamic_cast<Joint2D*>(c)) configure_joint(j, true, true);
+    });
     return true;
 }();
 

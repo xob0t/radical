@@ -1866,8 +1866,8 @@ int main() {
         destroy(b);
         destroy(a);
     }
-    // c. Auto configuration when the joint is made: the connected anchor at the anchor's world point, the distance
-    //    between the anchors.
+    // c. Auto configuration, at once (configure_joint, as AddComponent and the setters call it): the connected anchor at
+    //    the anchor's world point, the distance between the anchors; a joint being made doesn't configure itself.
     {
         begin();
         GameObject* box = make_go("box", {2, 3, 0});
@@ -1882,20 +1882,31 @@ int main() {
         j->auto_configure_distance = true;
         steps(1);
         expect(std::fabs(j->connected_anchor.x - 2.5f) < 1e-4f && std::fabs(j->connected_anchor.y - 3) < 1e-4f,
-               "auto connected anchor: the anchor's world point");
+               "made in the world: auto connected anchor at the anchor's world point");
         expect(std::fabs(j->distance - 0.005f) < 1e-6f, "auto distance: Unity's least (0.005) between coinciding anchors");
         j->auto_configure_connected_anchor = false;
         j->connected_anchor = {0, 0};
-        j->connected_body_id = orb->instance_id;  // another body: made and configured again
-        j->changed();
-        steps(1);
+        j->connected_body_id = orb->instance_id;
+        configure_joint(j, true, true);
         expect(std::fabs(j->distance - std::sqrt(0.25f + 9.0f)) < 1e-3f,
                "auto distance to another body's anchor (its Transform's scale and position)");
         j->auto_configure_connected_anchor = true;
-        j->auto_anchor_pending = j->auto_distance_pending = true;
-        configure_joint(j);
+        box->transform()->set_position({2, 3, 0});
+        configure_joint(j, true, false);
         expect(std::fabs(j->connected_anchor.x - 0.25f) < 1e-4f && std::fabs(j->connected_anchor.y + 1.5f) < 1e-4f,
                "auto connected anchor in the connected body's (scaled) space");
+        rb->constraints = 3;  // held still: only the Transform moves it
+        body_changed(rb);
+        steps(1);  // the joint is made again for the other body (and configured again, as Unity does)
+        const Vector2 before = j->connected_anchor;
+        j->reconfigure = false;
+        box->transform()->set_position({4, 3, 0});
+        steps(1);
+        expect(j->connected_anchor.x == before.x && j->connected_anchor.y == before.y,
+               "not continuously: a moved body leaves it as configured");
+        j->reconfigure = true;  // an anchor set: configured again at the next sync, from where the body is then
+        steps(1);
+        expect(std::fabs(j->connected_anchor.x - before.x - 1.0f) < 1e-3f, "and again after an anchor is set");
         destroy(other);
         destroy(box);
     }
