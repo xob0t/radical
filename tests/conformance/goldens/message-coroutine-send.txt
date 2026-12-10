@@ -1,0 +1,12 @@
+BEGIN message-coroutine send
+send Launch
+launch step=0 frame=1
+sent Launch
+launch step=1 frame=2
+launch step=2 frame=3
+launch-end step=3 frame=4
+broadcast Launch
+launch step=0 frame=6
+broadcast done
+launch-end step=1 frame=7
+END
