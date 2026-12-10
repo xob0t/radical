@@ -597,6 +597,9 @@ const char* class_id_name(ClassID id) {
         case ClassID::MonoBehaviour: return "MonoBehaviour";
         case ClassID::MonoScript: return "MonoScript";
         case ClassID::AnimatorOverrideController: return "AnimatorOverrideController";
+        case ClassID::AudioMixer: return "AudioMixer";
+        case ClassID::AudioMixerGroup: return "AudioMixerGroup";
+        case ClassID::AudioMixerSnapshot: return "AudioMixerSnapshot";
         case ClassID::RectTransform: return "RectTransform";
         case ClassID::PlayableDirector: return "PlayableDirector";
         case ClassID::TextAsset: return "TextAsset";
@@ -997,6 +1000,9 @@ bool Object::is_component() const {
         case ClassID::RenderTexture:
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
+        case ClassID::AudioMixer:
+        case ClassID::AudioMixerGroup:
+        case ClassID::AudioMixerSnapshot:
             return false;
     }
     return false;

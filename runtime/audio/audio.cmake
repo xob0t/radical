@@ -77,7 +77,9 @@ target_link_libraries(radical_audio PUBLIC Threads::Threads)
 
 target_sources(radical_runtime PRIVATE
   runtime/audio/audio.cpp
+  runtime/audio/audio_mixer.cpp
   runtime/bindings/audio.cpp
+  runtime/bindings/audio_mixer.cpp
 )
 target_link_libraries(radical_runtime PUBLIC radical_audio)
 

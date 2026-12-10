@@ -39,11 +39,18 @@ public:
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
     bool clip_resolved = true;
-    // Kept for their getters only. The mixer is 2D (no listener position, distance or Doppler), and Radical never
-    // starts an AudioSource on its own, so spatialBlend, dopplerLevel and playOnAwake change nothing you hear.
+    // Kept for their getters only: the mixer is 2D (no listener position, distance or Doppler).
     float spatial_blend = 0.0f;
     float doppler_level = 1.0f;
+    // Play On Awake: the source plays when it becomes active and enabled (note_awake queues it, update_frame plays
+    // it), unless a script played, stopped or reclipped it in that frame (Unity plays it at that moment, before them).
     bool play_on_awake = true;
+    bool awake_queued = false;   // in the Play On Awake queue
+    bool awake_touched = false;  // played, stopped or given a clip since it was queued
+    // outputAudioMixerGroup: the AudioMixerGroup's instance id (0: none, straight to the listener), and the group the
+    // source's bus was last set from (route_source).
+    int32_t output_group_id = 0;
+    int32_t routed_group_id = 0;
 };
 
 // The mixer, starting the engine on first use. Null only if audio is disabled.
@@ -67,6 +74,17 @@ void set_source_clip(AudioSourceComponent* s, AudioClip* clip);
 // The source's clip's data, read now if set_source_clip left it (clip_audio); also made the mixer's
 // source's clip. Null with no clip, or one that can't be played. Main thread.
 const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
+// Routes the source into its outputAudioMixerGroup's bus (audio_mixer.h), made now if needed. Sources that never had a
+// group keep the bus a port gave them (Radical.Audio.SetSourceBus). Called before a source plays, and when its group
+// changes; does nothing before the engine has started (the first Play routes). Main thread.
+void route_source(AudioSourceComponent* s);
+// A source may have just woken (created, loaded, enabled, or its GameObject activated): with playOnAwake and
+// enabled it is queued for update_frame, which plays it if it is still active, enabled, playOnAwake and untouched.
+// Costs nothing for sources that never wake with playOnAwake. Main thread.
+void note_awake(AudioSourceComponent* s);
+// Once a frame on the main thread, after the scripts: advances the AudioMixers' snapshot transitions and plays the
+// queued Play On Awake sources.
+void update_frame(float delta_time, float unscaled_delta_time);
 // Called when an AudioClip is loaded: with preloadAudioData, its data is loaded now (a streaming clip's is
 // primed on the mixer's loader thread once the engine has started; audio.cpp, clip_loaded).
 void clip_loaded(AudioClip* clip);

@@ -459,6 +459,7 @@ struct Mixer::Bus {
     int parent = 0;
     float gain = 1.0f, target_gain = 1.0f;
     float post_gain = 1.0f, target_post_gain = 1.0f;
+    float pitch = 1.0f;  // set_bus_pitch
     bool gains_set = false;
     bool preserve_effect_state = false;
     float* buf = nullptr;  // stereo float[block * 2], allocated on main thread, freed in ~Mixer
@@ -481,6 +482,7 @@ struct Mixer::Command {
         BusClearEffects,
         BusAddEffect,
         SetSourceBus,
+        BusPitch,
     } type;
     explicit Command(Type t) : type(t) {}
     std::shared_ptr<SourceShared> src;
@@ -1200,6 +1202,14 @@ void Mixer::add_bus_effect(int bus_id, const BusEffect& fx) {
     push(std::move(c));
 }
 
+void Mixer::set_bus_pitch(int bus_id, float pitch) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    Command c(Command::BusPitch);
+    c.bus_id = bus_id;
+    c.pitch = std::isfinite(pitch) && pitch > 0.0f ? pitch : 1.0f;
+    push(std::move(c));
+}
+
 void Mixer::set_source_bus(Source& s, int bus_id, float input_scale) {
     if (bus_id < 0 || bus_id >= kMaxBuses) bus_id = 0;
     s.bus_id = bus_id;
@@ -1432,6 +1442,9 @@ void Mixer::apply(Command& c) {
                     if (st.use_sidechain && st.sidechain_bus > 0) bus_order_dirty_ = true;
                 }
             }
+            break;
+        case Command::BusPitch:
+            if (c.bus_id > 0 && c.bus_id < kMaxBuses) buses_[c.bus_id].pitch = c.pitch;
             break;
         case Command::SetSourceBus:
             for (size_t i = 0; i < voice_count_; i++) {
@@ -1953,17 +1966,27 @@ void Mixer::finish_voice(Voice& v) {
 // interpolates down to silence the same way, so a sound scheduled at another's exact end sums
 // with it to one continuous signal at any rate ratio, and lands sample for sample when the
 // rates match.
+float Mixer::voice_pitch(const Voice& v) const {
+    // The source's own pitch is limited to AudioSource's 0..3; the buses' (AudioMixerGroup pitch, 0.01..10 each)
+    // multiply it unclamped, as Unity's do. Only the product is kept finite and bounded for the resampler.
+    float p = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
+    int guard = 0;
+    for (int b = v.bus_id; b > 0 && b < kMaxBuses && guard < kMaxBuses; b = buses_[b].parent, guard++)
+        p *= buses_[b].pitch;
+    return std::isfinite(p) ? std::min(p, kMaxVoicePitch) : 0.0f;
+}
+
 double Mixer::start_time(const Voice& v, int64_t now) const {
     if (v.start_at < double(now)) return double(now);
     // At a 1:1 rate the clip's frames sit on output frames: round, so they land exactly.
-    if (v.pitch == 1.0f && v.clip_rate == config_.rate) return std::round(v.start_at);
+    if (voice_pitch(v) == 1.0f && v.clip_rate == config_.rate) return std::round(v.start_at);
     return v.start_at;
 }
 
 int64_t Mixer::first_output(const Voice& v, int64_t now) const {
     const double t = start_time(v, now);
     constexpr double kInt64MaxD = 9223372036854774784.0;  // largest double strictly < 2^63
-    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
+    const float pitch = voice_pitch(v);
     const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     double candidate = 0.0;
     if (ratio <= 0.0) {
@@ -2022,7 +2045,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
     Stream& st = *v.stream;
     const bool loop = st.loop.load();
-    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
+    const float pitch = voice_pitch(v);
     const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
     // Where the resampler starts: before the first frame (a silent one) at a fraction.
