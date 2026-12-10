@@ -1534,6 +1534,16 @@ struct TransformWorldCache {
         return resolve_idx_slow(t, hit);
     }
 
+    // Starts loading the hot entry of `t` (inline slots only), for loops that know their next transforms early.
+    void prefetch_entry(const Transform* t) const {
+        if (!use_inline_slots) return;
+        const uint32_t s = t->render_world_slot;
+        if (s < hot.size()) {
+            __builtin_prefetch(&hot[s], 0, 0);
+            __builtin_prefetch(reinterpret_cast<const char*>(&hot[s]) + 32, 0, 0);
+        }
+    }
+
     const Matrix4& world_at(uint32_t idx) const { return worlds[idx]; }
     uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
@@ -3215,6 +3225,19 @@ void sort_full_incremental(std::vector<FullT>& full, std::vector<uint32_t>& perm
 
 }  // namespace
 
+namespace {
+// RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
+bool scan_prefetch_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_CULL_PREFETCH");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "sprite scan prefetching off (RADICAL_CULL_PREFETCH=0)");
+    }
+    return on != 0;
+}
+}  // namespace
+
 void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) {
     if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
     const uint32_t mask = cam->culling_mask;
@@ -3376,8 +3399,44 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     g_active_sprites.collect_in_mask(mask, active_buf);
     const size_t n_sp = active_buf.size();
     Renderer* const* sp_data = active_buf.data();
+    // On consoles this loop is bound by memory latency: each sprite is several dependent cache misses (the renderer
+    // and its cull cache, its transform, the transform's cache entry, its material). Prefetch in stages: a renderer's
+    // lines kAheadObj sprites ahead; its transform and material, read from those lines, kAheadRef ahead; the
+    // transform's cache entry, read from the transform, one ahead. Only addresses the loop goes on to touch are
+    // loaded, and a transform is dereferenced only under the graveyard-epoch guard the loop itself uses.
+    constexpr size_t kAheadObj = 8, kAheadRef = 4;
+    const bool prefetch = use_fast && scan_prefetch_enabled();
+    auto prefetch_renderer = [](const SpriteRenderer* r) {
+        const char* b = reinterpret_cast<const char*>(r);
+        const char* e = reinterpret_cast<const char*>(&r->cull_cache.flip_bits);
+        for (const char* p = b; p <= e; p += 32) __builtin_prefetch(p, 0, 0);
+    };
+    if (prefetch)
+        for (size_t k = 0; k < std::min(n_sp, kAheadObj); ++k)
+            prefetch_renderer(static_cast<const SpriteRenderer*>(sp_data[k]));
     for (size_t si = 0; si < n_sp; ++si) {
-        if (si + 2 < n_sp) __builtin_prefetch(sp_data[si + 2], 0, 0);
+        if (prefetch) {
+            if (si + kAheadObj < n_sp) prefetch_renderer(static_cast<const SpriteRenderer*>(sp_data[si + kAheadObj]));
+            if (si + kAheadRef < n_sp) {
+                const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + kAheadRef]);
+                if (const Transform* pt = r->cull_cache.transform) {  // the address only: a prefetch never faults
+                    __builtin_prefetch(pt, 0, 0);
+                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 32, 0, 0);
+                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 64, 0, 0);
+                }
+                if (const Material* pm = r->primary_shared_material_) {
+                    __builtin_prefetch(pm, 0, 0);
+                    __builtin_prefetch(&pm->render_queue, 0, 0);
+                }
+            }
+            if (si + 1 < n_sp) {
+                const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + 1]);
+                const Transform* pt = r->cull_cache.transform;
+                if (pt && r->cull_cache.graveyard_epoch == gy_epoch) tcache.prefetch_entry(pt);
+            }
+        } else if (si + 2 < n_sp) {
+            __builtin_prefetch(sp_data[si + 2], 0, 0);
+        }
         auto* sr = static_cast<SpriteRenderer*>(sp_data[si]);
         if (!sr->enabled || sr->force_rendering_off) continue;
         const Sprite* sp = sr->sprite;
@@ -3846,10 +3905,43 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     // The renderer each draw is for: a lit shader is lit by its layer and bounds (render/lighting.h).
     LightTarget light_target;
     ScopedLightTarget scoped_light_target(&light_target);
+    // The sprite batching scan reads each renderer, its sprite, material, world matrix and cache entry: dependent
+    // misses on consoles too. Prefetch the sorted list ahead of the scan in two stages, as the cull loop does.
+    constexpr size_t kDrawAheadObj = 8, kDrawAheadRef = 4;
+    const bool draw_prefetch = use_fast && use_shared && scan_prefetch_enabled();
+    size_t pf_obj = 0, pf_ref = 0;
+    auto pf_upto = [&](size_t x) {
+        if (!draw_prefetch) return;
+        const size_t n_list = list.size();
+        for (const size_t lim = std::min(n_list, x + kDrawAheadObj); pf_obj < lim; ++pf_obj) {
+            const Drawable& d = list[pf_obj];
+            if (d.kind != Drawable::SpriteR) continue;
+            const char* b = reinterpret_cast<const char*>(d.obj);
+            const char* e = reinterpret_cast<const char*>(&static_cast<const SpriteRenderer*>(d.obj)->cull_cache);
+            for (const char* p = b; p < e; p += 32) __builtin_prefetch(p, 0, 0);
+            const char* w = reinterpret_cast<const char*>(&tcache.world_at(d.world_idx));
+            __builtin_prefetch(w, 0, 0);
+            __builtin_prefetch(w + 32, 0, 0);
+            __builtin_prefetch(&tcache.hot[d.world_idx].world_ver, 0, 0);
+        }
+        for (const size_t lim = std::min(n_list, x + kDrawAheadRef); pf_ref < lim; ++pf_ref) {
+            const Drawable& d = list[pf_ref];
+            if (d.kind != Drawable::SpriteR) continue;
+            const auto* r = static_cast<const SpriteRenderer*>(d.obj);
+            if (const Sprite* sp = r->sprite) {
+                __builtin_prefetch(sp, 0, 0);
+                __builtin_prefetch(&sp->texture, 0, 0);
+                __builtin_prefetch(&sp->positions, 0, 0);
+                __builtin_prefetch(&sp->gpu_geo_, 0, 0);
+            }
+            if (const Material* pm = r->primary_shared_material_) __builtin_prefetch(pm, 0, 0);
+        }
+    };
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
+            pf_upto(i);
             const Drawable& d = list[i];
             light_target.renderer = d.kind == Drawable::CanvasC ? nullptr : static_cast<const Renderer*>(d.obj);
             switch (d.kind) {
@@ -3908,6 +4000,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
                                     if (!pair_too_large && run_verts <= 65535u) {
                                         size_t end = i + 2;
                                         while (end < list.size() && list[end].kind == Drawable::SpriteR) {
+                                            pf_upto(end);
                                             auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
                                             StencilOverride stn;
                                             if (sr->mask_interaction == 1 || sr->mask_interaction == 2) {
