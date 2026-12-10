@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "assets/settings.h"
+#include "core/log.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/ui.h"
@@ -587,3 +588,70 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::GetInheritedAlpha_Injected(System.Int
     auto* cr = object_cast<CanvasRenderer>(self);
     return cr ? cr->inherited_alpha() : 1.0f;
 }
+
+// --- TextGenerator (legacy uGUI Text, TextMesh) ------------------------------------------------------------------
+//
+// Radical lays out no legacy-font text yet: there is no glyph rasterizer for Font assets. Until then a TextGenerator
+// gets a real native handle that generates nothing (no vertices, characters or lines; Populate succeeds), so a
+// Text draws empty. Without a handle every Text threw NullReferenceException from Canvas.SendWillRenderCanvases each
+// frame, and the exception ended that callback, so the canvases after it were never rebuilt either.
+namespace {
+struct TextGeneratorHandle {
+    int32_t font_size = 0;
+};
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Create()", intptr_t, text_generator_create, ()) {
+    RLOG_ONCE("text", "TextGenerator: legacy font text is laid out empty (no glyph rasterizer for Font assets)");
+    return reinterpret_cast<intptr_t>(new TextGeneratorHandle());
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)", void, text_generator_destroy, (intptr_t ptr)) {
+    delete reinterpret_cast<TextGeneratorHandle*>(ptr);
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::Populate_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.UInt32&)",
+              bool, text_generator_populate,
+              (intptr_t ptr, ManagedSpanWrapper* /*text*/, intptr_t /*font*/, const Color* /*color*/, int32_t font_size,
+               float /*scale*/, float /*line_spacing*/, int32_t /*style*/, bool /*rich*/, bool /*best_fit*/,
+               int32_t /*min_size*/, int32_t /*max_size*/, int32_t /*v_overflow*/, int32_t /*h_overflow*/,
+               bool /*update_bounds*/, int32_t /*anchor*/, float /*extents_x*/, float /*extents_y*/, float /*pivot_x*/,
+               float /*pivot_y*/, bool /*out_of_bounds*/, bool /*align_by_geometry*/, uint32_t* error)) {
+    if (auto* h = reinterpret_cast<TextGeneratorHandle*>(ptr)) h->font_size = font_size;
+    if (error) *error = 0;
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_rectExtents_Injected(System.IntPtr,UnityEngine.Rect&)", void,
+              text_generator_rect_extents, (intptr_t, Rect* ret)) {
+    if (ret) *ret = Rect{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_vertexCount_Injected(System.IntPtr)", int32_t, text_generator_vertex_count,
+              (intptr_t)) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_characterCount_Injected(System.IntPtr)", int32_t,
+              text_generator_character_count, (intptr_t)) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_lineCount_Injected(System.IntPtr)", int32_t, text_generator_line_count,
+              (intptr_t)) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_fontSizeUsedForBestFit_Injected(System.IntPtr)", int32_t,
+              text_generator_best_fit_size, (intptr_t ptr)) {
+    auto* h = reinterpret_cast<TextGeneratorHandle*>(ptr);
+    return h ? h->font_size : 0;
+}
+
+// The lists stay as the generator's constructor made them: empty.
+RADICAL_ICALL("UnityEngine.TextGenerator::GetVerticesInternal_Injected(System.IntPtr,System.Object)", void,
+              text_generator_get_vertices, (intptr_t, Il2CppObject*)) {}
+RADICAL_ICALL("UnityEngine.TextGenerator::GetCharactersInternal_Injected(System.IntPtr,System.Object)", void,
+              text_generator_get_characters, (intptr_t, Il2CppObject*)) {}
+RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesInternal_Injected(System.IntPtr,System.Object)", void,
+              text_generator_get_lines, (intptr_t, Il2CppObject*)) {}
