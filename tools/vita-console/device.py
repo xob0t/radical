@@ -26,6 +26,12 @@ As a library (a port's tools load it by path):
     c.hash(folder) -> {relative path: (size, sha256)}, plus the folders, from the agent on the console
     c.put(file, path), c.get(path) -> bytes, c.size(path), c.mkdirs(path), c.rename(a, b), c.listing(folder),
     c.remove_tree(folder), c.install(vpk), c.cmd(chain), c.wait_file(path, marker, seconds)
+    c.rest()                          # the display off once nothing of ours runs (screen="off", the default)
+
+The screen. A tool's work shouldn't keep the console's OLED lit (docs/vita-console.md, "The screen"). An app only runs
+while the display is on (the system pauses it while the display is off), so awake() turns it on while something runs,
+and rest() turns it off again once that has quit: after every agent answer, and run.py after every run. The display
+comes back on at the next button press, as after the system's own idle timeout. Console(host, screen="on") leaves it on.
 
 Data a run reads, and publishing it (the module's functions take a Console, or anything with its methods):
 - Run markers. A run writes ux0:data/radical-console/runs/<title> before it launches a title (mark_run) and removes
@@ -582,9 +588,27 @@ def prune(c, dest, keep, owner, record, current_tmp=None):
         print(f"  removed {parent}/{name}", flush=True)
 
 
+# vitacompanion commands no tool sends. `screenshot` saves the displayed frame from the system's side: on a console
+# running a game it answered "out of memory" and then took the whole console down (2026-12-10, both consoles needed a
+# restart). A run's screenshots come from the game itself (RADICAL_RENDER_SHOT, read back from its own frames).
+REFUSED_COMMANDS = ("screenshot",)
+
+
+def refuse_shell_screenshot(chain):
+    """Failed if a vitacompanion command chain holds a refused command (REFUSED_COMMANDS)."""
+    for part in chain.split(";"):
+        words = part.split()
+        if words and words[0].lower() in REFUSED_COMMANDS:
+            raise Failed(f"vitacompanion's {words[0]!r} isn't sent: it crashed consoles running a game; use the game's "
+                         "RADICAL_RENDER_SHOT for screenshots (docs/vita-console.md, \"The screen\")")
+
+
 class Console:
-    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None):
+    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None, screen="off"):
+        if screen not in ("on", "off"):
+            raise ValueError(f"screen {screen!r}: on or off")
         self._env, self._alive = env, alive
+        self.screen = screen
         self.lock = require_lock(host, env, alive)
         check_fallback(host, alive, mine)  # admission only: every later step checks this console's own lock
         self.host = host
@@ -610,6 +634,7 @@ class Console:
 
     # ---- vitacompanion's command server ----
     def cmd(self, chain, timeout=10):
+        refuse_shell_screenshot(chain)
         self.check_lock()
         with socket.create_connection((self.host, 1338), timeout=10) as s:
             s.sendall((chain + "\n").encode())
@@ -623,9 +648,22 @@ class Console:
         return out.decode(errors="replace").strip()
 
     def awake(self):
+        """Keeps the console from sleeping and its display on: an app runs only while the display is on."""
         try:
             self.cmd("nosleep on; screen on", timeout=2)
         except OSError:
+            pass
+
+    def rest(self):
+        """The display off (screen="off"), once nothing of ours runs: the system turns it on again at the next button
+        press. It sends awake()'s "nosleep on" with it: a display turned off this way must not let the console go to
+        standby (and drop Wi-Fi) any sooner than with the display on. Best effort: called from cleanup paths, it never
+        raises."""
+        if self.screen != "off":
+            return
+        try:
+            self.cmd("nosleep on; screen off", timeout=2)
+        except (OSError, Failed):
             pass
 
     def install(self, vpk):
@@ -787,8 +825,15 @@ class Console:
                 pass
         self.put_bytes(("\n".join([f"id {token}"] + list(lines)) + "\n").encode(), f"{AGENT_DIR}/request.txt")
         self.cmd(f"quit {AGENT_TITLE}", timeout=3)
+        self.awake()
         time.sleep(1)
         reply = self.cmd(f"launch {AGENT_TITLE}", timeout=5)
+        try:
+            return self._agent_answer(token, reply, seconds, progress)
+        finally:
+            self.rest()
+
+    def _agent_answer(self, token, reply, seconds, progress):
         start = time.time()
         last = None
         lost = 0

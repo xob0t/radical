@@ -127,6 +127,9 @@ class FakeConsole:
     def awake(self):
         pass
 
+    def rest(self):
+        self.commands.append("rest")
+
     def close(self):
         self.closed += 1
 
@@ -1200,6 +1203,104 @@ class RunValidation(Quick):
         text = seen["run.txt"].decode("utf-8")
         self.assertIn("env RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run\n", text)
         self.assertNotIn("RADICAL_TEXTURE_PACK_SHA256", text)
+
+
+class Screen(Quick):
+    """--screen off (the default): run.txt asks the game host for a black screen, and the display goes off after the
+    run and after the console agent answers; --screen on leaves the screen alone."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory(prefix="radical-screen-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def _run(self, screen=None, env=()):
+        vpk = self.dir / "game.vpk"
+        make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data", "texture_pack none"])
+        c = FakeConsole()
+        c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+        c.size = lambda p: len(c.files[p]) if p in c.files else None
+        c.get = lambda p: c.files[p]
+        c.install = lambda p: "Installed"
+        seen = {}
+
+        def fake_launch(*args, **kwargs):
+            seen["run.txt"] = c.files["ux0:data/radical-game/DEMO00001/run.txt"].decode("utf-8")
+            seen["rested"] = "rest" in c.commands
+            return (b"", 1.0, "ended")
+
+        kw = dict(vpk=str(vpk), out=str(self.dir / "out"), frames=10, seconds=60, env=list(env), input=None,
+                  clear_saves=False, keep_cache=False, no_install=False)
+        if screen is not None:
+            kw["screen"] = screen
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c, argparse.Namespace(**kw))
+        return seen, c
+
+    def test_off_by_default(self):
+        seen, c = self._run()
+        self.assertIn(f"env {run.SCREEN_OFF_ENV}\n", seen["run.txt"])
+        self.assertFalse(seen["rested"])  # not while the game runs
+        self.assertEqual(c.commands[-1], "rest")  # after it, also after run.txt is gone
+        self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", c.files)
+
+    def test_env_wins_over_the_default(self):
+        seen, _ = self._run(env=["RADICAL_VITA_SCREEN=on"])
+        lines = seen["run.txt"].splitlines()
+        self.assertLess(lines.index(f"env {run.SCREEN_OFF_ENV}"), lines.index("env RADICAL_VITA_SCREEN=on"))
+
+    def test_on(self):
+        seen, _ = self._run(screen="on")
+        self.assertNotIn("RADICAL_VITA_SCREEN", seen["run.txt"])
+
+    def test_cli(self):
+        for what in ("game", "ab", "probes"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                run.main(["--host", HOST, what, "--vpk", "x", "--out", "y", "--screen", "dim"])
+
+    def test_console_rest(self):
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            with self.assertRaises(ValueError):
+                device.Console(HOST, screen="dim")
+            sent = []
+            off = device.Console(HOST)
+            on = device.Console(HOST, screen="on")
+            for con in (off, on):
+                con.cmd = lambda chain, timeout=10, con=con: sent.append((con.screen, chain))
+                con.rest()
+            self.assertEqual(sent, [("off", "nosleep on; screen off")])
+
+            def broken(chain, timeout=10):
+                raise OSError("no route")
+            off.cmd = broken
+            off.rest()  # best effort: never raises from a cleanup path
+
+    def test_shell_screenshot_refused(self):
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            con = device.Console(HOST)
+        con.check_lock = mock.Mock(side_effect=AssertionError("nothing may connect"))
+        for chain in ("screenshot ux0:data/x.bmp", "nosleep on; Screenshot ux0:data/x.bmp", " screenshot"):
+            with self.assertRaises(device.Failed):
+                con.cmd(chain)
+        device.refuse_shell_screenshot("nosleep on; screen on")  # everything else goes through
+
+    def test_agent_rests_after_its_answer(self):
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            con = device.Console(HOST)
+        sent = []
+        con.cmd = lambda chain, timeout=10: sent.append(chain) or ""
+        con.ensure_agent = lambda: None
+        con.mkdirs = con.remove = con.put_bytes = lambda *a, **k: None
+        con._agent_answer = mock.Mock(side_effect=device.Failed("no answer"))
+        with mock.patch.object(device.time, "sleep"), self.assertRaises(device.Failed):
+            con.agent(["df ux0:"])
+        self.assertEqual(sent[-1], "nosleep on; screen off")
+        self.assertIn("nosleep on; screen on", sent)  # the agent runs only while the display is on
 
 
 class SizedFakeConsole(FakeConsole):

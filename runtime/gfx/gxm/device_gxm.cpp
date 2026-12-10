@@ -452,16 +452,79 @@ struct DisplayData {
     int vsync;
 };
 
-void display_callback(const void* data) {
-    const auto* d = static_cast<const DisplayData*>(data);
+// RADICAL_VITA_SCREEN=off (tools/vita-console/run.py sets it for agent runs; docs/vita-console.md, "The screen"):
+// every flip shows one all-black frame buffer instead of the frame, so the OLED's pixels stay dark while the run goes
+// on. Everything else is as with the screen on: the scene renders into the display ring as before (read-backs and
+// RADICAL_RENDER_SHOT see it), and the callback sets a buffer and waits the same vblanks, so the pacing doesn't change.
+// The black buffer is the smallest mode the display scales up (480x272), in main memory, never in CDRAM: the
+// texture budget and the game's CDRAM stay as with the screen on. Setting no frame buffer at all (NULL) blacks the
+// output out too, but the system then counts no app on screen (vitacompanion's perf: "app: none", 0 fps), which hides
+// the run from run.py's crash and quit checks; it is the fallback when the buffer can't be had. Turning the display
+// itself off (scePowerRequestDisplayOff) would not do: the system pauses the app while it is off.
+constexpr int kBlackWidth = 480, kBlackHeight = 272, kBlackStride = 512;
+std::atomic<bool> g_screen_dark{false};
+void* g_black_fb = nullptr;  // set once before the first flip
+
+SceDisplayFrameBuf frame_buf(void* base, int stride, int width, int height) {
     SceDisplayFrameBuf fb;
     std::memset(&fb, 0, sizeof fb);
     fb.size = sizeof fb;
-    fb.base = d->address;
-    fb.pitch = kDisplayStride;
+    fb.base = base;
+    fb.pitch = unsigned(stride);
     fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
-    fb.width = kDisplayWidth;
-    fb.height = kDisplayHeight;
+    fb.width = unsigned(width);
+    fb.height = unsigned(height);
+    return fb;
+}
+
+// The black buffer, opaque black, in physically contiguous main memory if there is some (the display reads it by
+// DMA), else in uncached main memory. Its return: what sceDisplaySetFrameBuf said, or the allocation's error.
+int make_black_framebuffer(const char*& where) {
+    const size_t bytes = size_t(4) * kBlackStride * kBlackHeight;
+    struct Try {
+        SceKernelMemBlockType type;
+        size_t align;
+        const char* name;
+    };
+    const Try tries[] = {{SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, 1u << 20, "main, physically contiguous"},
+                         {SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4096, "main, uncached"}};
+    int r = -1;
+    for (const Try& t : tries) {
+        const SceUID uid = sceKernelAllocMemBlock("radical_black_fb", t.type, SceSize(align_up(bytes, t.align)), nullptr);
+        if (uid < 0) {
+            r = uid;
+            continue;
+        }
+        void* p = nullptr;
+        sceKernelGetMemBlockBase(uid, &p);
+        auto* px = static_cast<uint32_t*>(p);
+        for (size_t k = 0; k < bytes / 4; k++) px[k] = 0xff000000u;
+        const SceDisplayFrameBuf fb = frame_buf(p, kBlackStride, kBlackWidth, kBlackHeight);
+        r = sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+        if (r >= 0) {
+            g_black_fb = p;
+            where = t.name;
+            return r;
+        }
+        sceKernelFreeMemBlock(uid);
+    }
+    return r;
+}
+
+void display_callback(const void* data) {
+    const auto* d = static_cast<const DisplayData*>(data);
+    if (g_screen_dark.load(std::memory_order_relaxed)) {
+        if (g_black_fb) {
+            const SceDisplayFrameBuf fb = frame_buf(g_black_fb, kBlackStride, kBlackWidth, kBlackHeight);
+            sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+        } else {
+            sceDisplaySetFrameBuf(nullptr, SCE_DISPLAY_SETBUF_NEXTFRAME);
+        }
+        if (d->vsync > 0) sceDisplayWaitVblankStartMulti(unsigned(d->vsync));
+        else sceDisplayWaitSetFrameBuf();
+        return;
+    }
+    const SceDisplayFrameBuf fb = frame_buf(d->address, kDisplayStride, kDisplayWidth, kDisplayHeight);
     sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
     // GXM hands the previous buffer back for rendering when this returns, so it must not
     // return before the new buffer has latched, even without pacing: else a fast present
@@ -1147,6 +1210,22 @@ bool GxmDevice::init() {
             }
             RLOG("gxm", "GXM hardware GPU scene profiling on (RADICAL_GPU_PROFILE=%s, window=%d-%d, dump_frame=%d)",
                  gp, gpu_win_lo_, gpu_win_hi_, gpu_dump_frame_);
+        }
+    }
+    if (const char* sc = std::getenv("RADICAL_VITA_SCREEN"); sc && *sc) {
+        if (std::strcmp(sc, "off") == 0) {
+            const char* where = nullptr;
+            const int sr = make_black_framebuffer(where);
+            if (sr < 0) sceDisplaySetFrameBuf(nullptr, SCE_DISPLAY_SETBUF_NEXTFRAME);
+            g_screen_dark.store(true, std::memory_order_relaxed);
+            if (g_black_fb)
+                RLOG("gxm", "screen off (RADICAL_VITA_SCREEN=off): the display shows a black %dx%d buffer (%s); frames "
+                     "render and pace as with it on", kBlackWidth, kBlackHeight, where);
+            else
+                RWARN("gxm", "screen off (RADICAL_VITA_SCREEN=off): no black buffer (0x%08x), so no frame buffer: "
+                      "the system counts no app on screen", unsigned(sr));
+        } else if (std::strcmp(sc, "on") != 0) {
+            RWARN("gxm", "RADICAL_VITA_SCREEN=%s: not on or off; the screen stays on", sc);
         }
     }
     gxm::MemoryStats ms = stats();

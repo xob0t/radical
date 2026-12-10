@@ -55,7 +55,8 @@
 //                             "saves cleared: <folder> ..." or fails the run.
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
-//                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
+//                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables (RADICAL_VITA_SCREEN=off,
+//                             a black screen for agent runs, only from here, never from app0:radical-game.txt). RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
 //                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys, and RADICAL_CG_PROGRAMS over cg_programs. A build without write
 //                             barriers (vita.gc_time_slice_ms 0) refuses GC_ENABLE_INCREMENTAL, which turns Boehm's
@@ -1714,7 +1715,13 @@ int main() {
         size_t eq = e.find('=');
         if (eq != std::string::npos && eq > 0) setenv(e.substr(0, eq).c_str(), e.substr(eq + 1).c_str(), 1);
     }
+    // RADICAL_VITA_SCREEN=off (a black screen while the game runs; gfx/gxm) is for test runs only: a player's launch,
+    // without run.txt, always shows the game, whatever the pack's defaults say.
+    const char* screen_env = std::getenv("RADICAL_VITA_SCREEN");
+    const bool screen_dropped = !g_has_run_txt && screen_env && *screen_env;
+    if (screen_dropped) unsetenv("RADICAL_VITA_SCREEN");
     log_open((g_out + "/radical.log").c_str());
+    if (screen_dropped) RWARN("host", "RADICAL_VITA_SCREEN ignored: it is honoured from run.txt only (test runs)");
     g_report_path = g_out + "/icall-report.txt";
     for (const std::string& e : ignored)
         RWARN("host", "env %s ignored: a TEST-ONLY control, and this VPK was built without test controls "

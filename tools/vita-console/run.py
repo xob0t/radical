@@ -5,7 +5,7 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
         [--env RADICAL_NAME=value]... [--input <script>] [--system-language LANG | --no-system-language]
         [--clear-saves] [--real-saves] [--clear-real-saves] [--save-backup-dir <dir>] [--keep-cache]
         [--deploy auto|full|none] [--no-install] [--window FIRST-LAST] [--stall-ms 50]
-        [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
+        [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX] [--screen off|on]
     python -I tools/vita-console/run.py --host <ip>[,<ip2>...] ab --vpk <file> --out <dir>
         --env-a RADICAL_NAME=value [--env-a ...] --env-b RADICAL_NAME=value [--env-b ...]
         [--env RADICAL_NAME=value ...] [--label-a A] [--label-b B] [--frames N] [--seconds S]
@@ -14,9 +14,9 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
         [--deploy auto|full|none] [--no-install]
         [--order auto|abba|baab|ab|ba] [--pairs 2] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX]
-        [--allow-stage-diff] [--allow-data-diff] [--wait SECONDS] [--holder "<you>: <purpose>"]
+        [--allow-stage-diff] [--allow-data-diff] [--wait SECONDS] [--holder "<you>: <purpose>"] [--screen off|on]
     python -I tools/vita-console/run.py --host <ip> probes --vpk <file> --out <dir> [--seconds S] [--keep-cache]
-        [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install]
+        [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install] [--screen off|on]
     python -I tools/vita-console/run.py --host <ip> restore-saves <backup-dir> [--product <name>] [--clear-existing]
 
 The host is given, with no default, and must be a console the local config lists (docs/local-config.md), and every
@@ -47,6 +47,12 @@ ab:
   only against itself, and combines the within-device deltas.
 - Records per-run frames.tsv metrics (p50/p90 work_ms, fps, stalls) and phase timings (lock wait, deploy, boot to
   frame 0, scene warp, measurement window).
+
+The screen (--screen off, the default; docs/vita-console.md, "The screen"): a game run's run.txt gets
+RADICAL_VITA_SCREEN=off before the --env lines (so an --env RADICAL_VITA_SCREEN=on still wins), and the game host shows
+black while it renders and paces as with the screen on; screenshots (RADICAL_RENDER_SHOT) read the back buffer and are
+unchanged. After every run, and after the console agent answers, the display is turned off (the next button press turns it
+on). --screen on leaves the screen as it was: the game draws, and the display stays on.
 
 probes: the engine probe VPK (hosts/vita/vita.cmake, RDCL00010). ux0:data/radical-engine/ is emptied (but its
 shader-cache with --keep-cache); with --texture-pack, ux0:radical-data/texture-pack.request names that manifest and
@@ -115,6 +121,7 @@ CLEANUP_WAIT_SECONDS = 45.0          # wait for worker quit/run.txt cleanup + lo
 NON_READY_WAIT_SECONDS = 3.0         # grace period for a worker that may have just acquired its lock
 LOCK_NOT_TAKEN = 75
 DEFAULT_SYSTEM_LANGUAGE = "English"
+SCREEN_OFF_ENV = "RADICAL_VITA_SCREEN=off"  # run.txt env line for --screen off (hosts/vita: the game shows black)
 # UnityEngine.SystemLanguage names (runtime/core/language.h).
 UNITY_SYSTEM_LANGUAGES = (
     "Afrikaans", "Arabic", "Basque", "Belarusian", "Bulgarian", "Catalan", "Chinese", "Czech",
@@ -649,6 +656,7 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log, abort_path
     c.cmd("quit all", timeout=5)
     if _sleep_cancelable(2, abort_path):
         return None, 0.0, "aborted"
+    c.awake()  # the display back on (an earlier run's rest() turned it off): the system pauses an app while it is off
     t_launch = time.time()
     reply = c.cmd(f"launch {title}", timeout=5)
     print(f"launch {title}: {reply}", flush=True)
@@ -1739,6 +1747,8 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     )
     if pinned_lang:
         lines.append(f"env RADICAL_SYSTEM_LANGUAGE={pinned_lang}")
+    if getattr(a, "screen", "off") == "off":
+        lines.append(f"env {SCREEN_OFF_ENV}")  # before --env, so an --env RADICAL_VITA_SCREEN=on wins
     lines += [f"env {e}" for e in a.env]
     own_pack_sha = any(e.startswith("RADICAL_TEXTURE_PACK_SHA256=") for e in a.env)
     if pack_digest is not None and not own_pack_sha:
@@ -1775,6 +1785,7 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         remove_if_present(c, f"{out}/run.txt")
         if a.input:
             remove_if_present(c, f"{out}/input.txt")
+        c.rest()  # the display off until the next run or button press (--screen off)
 
     if how == "aborted":
         (dest / "console-run.txt").write_text(
@@ -2392,7 +2403,7 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
             clear_real_saves=False, save_backup_dir=getattr(a, "save_backup_dir", None),
             keep_cache=a.keep_cache,
             no_install=True, deploy="none", window=a.window, window_marker=a.window_marker,
-            stall_ms=a.stall_ms,
+            stall_ms=a.stall_ms, screen=getattr(a, "screen", "off"),
         )
         stamp = time.strftime("%Y%m%d-%H%M%S")
         dest = host_out / f"{idx:02d}-{state}-{stamp}"
@@ -2480,7 +2491,7 @@ def _run_ab_worker(a):
     ab_ns = argparse.Namespace(**plan["args"])
     c = None
     try:
-        c = device.Console(a.host)
+        c = device.Console(a.host, screen=getattr(ab_ns, "screen", "off"))
         device.settle_runs(c)
         device.reconcile(c)
 
@@ -2767,7 +2778,7 @@ def run_ab(hosts, a):
             sched = build_ab_schedules(hosts, order=a.order, pairs=a.pairs)[hosts[0]]
             a_local = argparse.Namespace(**vars(a))
             a_local.save_backup_dir = backup_root
-            c = device.Console(hosts[0])
+            c = device.Console(hosts[0], screen=a.screen)
             try:
                 device.settle_runs(c)
                 device.reconcile(c)
@@ -2836,6 +2847,7 @@ def run_ab(hosts, a):
             "expect_data_sha": a.expect_data_sha,
             "expect_shader_sha": a.expect_shader_sha,
             "allow_data_diff": bool(getattr(a, "allow_data_diff", False)),
+            "screen": a.screen,
         }
 
         for h in active_hosts:
@@ -2965,6 +2977,7 @@ def run_probes(c, a):
                 c.remove(PROBE_REQUEST)
             except Exception:
                 pass
+        c.rest()
     print(f"{how} after {secs:.0f} s", flush=True)
     fetch_folder(c, PROBE_OUT, dest, skip=("shader-cache",))
     print(f"results: {dest}")
@@ -3080,6 +3093,9 @@ def main(argv=None):
                     help="empty the target ux0:data/radical/<product> folder before uploading backup files")
 
     for s in (g, ab, p):
+        s.add_argument("--screen", choices=("off", "on"), default="off",
+                       help="off (default): the game shows black while it runs (RADICAL_VITA_SCREEN=off) and the "
+                            "display goes off after the run; on: the screen as it was")
         s.add_argument("--vpk", required=True)
         s.add_argument("--out", required=True)
         s.add_argument("--seconds", type=int, default=600)
@@ -3110,7 +3126,7 @@ def main(argv=None):
         if a.what == "ab":
             return run_ab(hosts, a)
         a.host = hosts[0]
-        c = device.Console(a.host)
+        c = device.Console(a.host, screen=getattr(a, "screen", "off"))
         device.settle_runs(c)  # what earlier runs and stagings left, before anything else
         device.reconcile(c)
         if a.what == "game":
