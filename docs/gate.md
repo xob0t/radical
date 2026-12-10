@@ -69,7 +69,7 @@ given with `--linked`.
 | Tier | Covers | Time on a warm cache, 2 jobs |
 |---|---|---|
 | `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 1 minute |
-| `full` | Rubinite: the nine boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table). T2D: level 1. Each private port's check route. | about 6 minutes for Rubinite's nine |
+| `full` | Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | about 9 minutes for Rubinite's fourteen |
 
 A cold cache adds the builds: radical.exe about 9 minutes from scratch (a minute or two after a small change), Rubinite's
 GameAssembly about 12, a private port's 3 to 5.
@@ -101,7 +101,10 @@ over it; no private details go in this repo):
 
 - `port`: the port's checkout folder name. The checkout is the local config's `gate.ports.<game>`, else that folder
   beside Radical's main checkout. The gate builds and runs from the checkout's `HEAD` commit (or `port_ref`, or
-  `--port-ref game=<ref>`), in its own worktree of the port, so the checkout itself is never touched.
+  `--port-ref game=<ref>`), in its own worktree of the port, so the checkout itself is never touched. A route's
+  files (`input`, `calls`) come from the checkout as it is, uncommitted edits included; with a port ref, from a
+  worktree of the port at that commit (`<worktrees>/<port>/gate-<commit>`), so a port branch's new routes run before
+  they reach the checkout.
 - `game_install`: `{"pack": <game pack>}` takes the pack's `game.install`; `{"path": ...}` names a folder (local
   config only).
 - `runtime`: `dn2cpp` with the port's `build` command (run in the port worktree; `{python}` is this Python;

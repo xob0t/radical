@@ -645,11 +645,23 @@ def main(argv=None):
         routes = {n: r for n, r in e.get("routes", {}).items()
                   if (n in want_routes if want_routes else a.tier in r.get("tier", "").split())}
         if routes:
-            plan.append((g, e, port, pcommit, routes))
+            plan.append((g, e, port, pcommit, routes, pref))
     if not plan:
         raise SystemExit("no routes selected")
 
     colab_games = {g for g, e, *_ in plan if a.colab and e.get("colab")}
+    # A route's files (input, calls) come from the port checkout as it is (uncommitted edits included), or, when a
+    # port ref is given, from a worktree of the port at that commit: the checkout's own files may not have them yet.
+    route_roots = {}
+    for g, e, port, pc, _, pref in plan:
+        if pref == "HEAD":
+            route_roots[g] = port
+        else:
+            view = b.wt_root / e["port"] / f"gate-{pc[:12]}"
+            if not (view / ".git").exists():
+                ensure_worktree(port, view, pc)
+            route_roots[g] = view
+    plan = [p[:5] for p in plan]
     sides = {"base": base_commit, "candidate": cand_commit}
     built = {}
     with FileLock(b.cache / "build.lock"):
@@ -698,7 +710,7 @@ def main(argv=None):
             for side in sides:
                 exe, gas = built[side]
                 jobs.append({"game": g, "name": rn, "side": side, "route": r, "exe": exe, "ga": gas[g],
-                             "install": install, "port": port, "schemas": schemas, "env": e.get("env", {}),
+                             "install": install, "port": route_roots[g], "schemas": schemas, "env": e.get("env", {}),
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
                              "out": out / g / rn / side})
     # Longest routes first, so the two sides of a route run side by side and the tail is short.
