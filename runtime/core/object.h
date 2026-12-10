@@ -49,6 +49,8 @@ enum class ClassID : int32_t {
     PlayableDirector = 320,
     // Assets (runtime/assets).
     TextAsset = 49,
+    // Legacy text (runtime/text).
+    Font = 128,
     // Render objects (runtime/render).
     Material = 21,
     MeshRenderer = 23,
@@ -1037,6 +1039,7 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::MonoScript:
         case ClassID::AnimatorOverrideController:
         case ClassID::TextAsset:
+        case ClassID::Font:
         case ClassID::Material:
         case ClassID::Texture:
         case ClassID::Texture2D:
