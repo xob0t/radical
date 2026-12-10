@@ -83,8 +83,8 @@ int main() {
     for (char c : std::string("ABCDEF")) font->glyph(uint32_t(c), 999, 0, q);
     font->atlas_size_for_test(w, h);
     check(w == kMaxAtlasSide && h == kMaxAtlasSide && font->take_rebuilt(), "the texture stops at the largest size");
-    check(font->glyph_count_for_test() == 6, "rebuilt with only this frame's glyphs (%zu held)",
-          font->glyph_count_for_test());
+    check(font->glyph_count_for_test() == 6, "rebuilt with only this frame's glyphs (%d held)",
+          int(font->glyph_count_for_test()));
     check(font->glyph('A', 999, 0, q) && !q.empty() && q.u[1] > q.u[0], "this frame's glyphs are drawable after it");
 
     // Through the layout.
@@ -96,6 +96,6 @@ int main() {
     s.vertical_overflow = 1;
     TextLayout l;
     layout_text(*font, u"AZ B", s, l);
-    check(l.verts.size() == 8, "'Z' isn't in the font: two glyphs drawn (%zu vertices)", l.verts.size());
+    check(l.verts.size() == 8, "'Z' isn't in the font: two glyphs drawn (%d vertices)", int(l.verts.size()));
     return test::summary("font_atlas");
 }

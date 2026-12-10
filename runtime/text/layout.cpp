@@ -118,6 +118,18 @@ bool parse_color(const std::string& v, uint8_t out[4]) {
     return false;
 }
 
+// Plain text for typographic punctuation, used when the font has no glyph for it.
+const char* ascii_stand_in(uint32_t c) {
+    switch (c) {
+        case 0x2026: return "...";
+        case 0x2018: case 0x2019: case 0x201b: case 0x2032: return "'";
+        case 0x201c: case 0x201d: case 0x201e: case 0x2033: return "\"";
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2212: return "-";
+        case 0x00a0: case 0x2007: case 0x2009: case 0x202f: return " ";
+        default: return nullptr;
+    }
+}
+
 // --- layout ----------------------------------------------------------------------------------------------------------
 
 struct Line {
@@ -216,8 +228,22 @@ private:
             it.size = cur.size;
             it.style = cur.style;
             std::memcpy(it.color, cur.color, 4);
-            items_.push_back(it);
             i += it.len;
+            // Typographic punctuation the font lacks is drawn with plain ASCII from the same font. Unity's player
+            // would take the glyph from an operating system font instead, which Radical doesn't have.
+            if (const char* plain = ascii_stand_in(c)) {
+                GlyphQuad probe;
+                if (!font_.glyph(c, it.size, it.style, probe) || !probe.found) {
+                    for (const char* p = plain; *p; p++) {
+                        Item sub = it;
+                        sub.cp = uint32_t(uint8_t(*p));
+                        if (p != plain) sub.len = 0;  // the stand-ins after the first take no UTF-16 unit
+                        items_.push_back(sub);
+                    }
+                    continue;
+                }
+            }
+            items_.push_back(it);
         }
     }
 
@@ -337,7 +363,10 @@ private:
     void emit(TextLayout& out) {
         out = TextLayout{};
         const size_t kept = fitting_lines();
-        const float total = block_height(kept);
+        // An empty line after a final '\n' takes no room in the block: "00\n" centres as one line.
+        size_t content = kept;
+        while (content > 1 && lines_[content - 1].first >= lines_[content - 1].end) content--;
+        const float total = block_height(content);
         const float rect_left = -s_.pivot_x * width_;
         const float rect_bottom = -s_.pivot_y * height_;
         const float rect_top = rect_bottom + height_;

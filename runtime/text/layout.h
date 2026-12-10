@@ -11,10 +11,12 @@
 //   dropped; a word longer than the line is broken between characters; '\n' always breaks;
 // - lines: first baseline one ascent below the block's top; then each line's height (ascent - descent + gap, the
 //   largest size on it) times lineSpacing; with VerticalWrapMode.Truncate, the lines that don't fit the rect's height
-//   are dropped;
+//   are dropped; an empty last line (after a final '\n') takes no room when the block is aligned;
 // - alignment: each line by its advance width (alignByGeometry: by its glyphs' ink), the block by its height; line
 //   origins and baselines are floored to whole pixels (relative to the pivot);
 // - best fit: the largest size between the minimum and maximum that fits the rect;
+// - characters the font lacks draw nothing; typographic punctuation it lacks (ellipsis, curly quotes, dashes, odd
+//   spaces) draws as the ASCII it stands for, where Unity's player would use an operating system font;
 // - output: four vertices per drawn glyph (upper left, upper right, lower right, lower left), none for spaces, tags
 //   or characters the font lacks; a UICharInfo per UTF-16 unit plus one for the end; a UILineInfo per line.
 #pragma once

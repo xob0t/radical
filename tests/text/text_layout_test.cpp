@@ -5,7 +5,7 @@
 // - wrapping at spaces, inside a word too long for the line, at '\n'; Overflow doesn't wrap;
 // - VerticalWrapMode.Truncate drops the lines that don't fit; lineSpacing; the scale factor; best fit;
 // - rich text: b, i, size, color (hex and names), nesting; unclosed tags drawn as text; richText off;
-// - kerning, missing characters, surrogate pairs, empty text, vertex colours;
+// - kerning, missing characters, punctuation stand-ins, a final newline, surrogate pairs, empty text, vertex colours;
 // - texture coordinates taken after every glyph of the text is in place (a font texture can move glyphs while it
 //   grows).
 #include <cmath>
@@ -34,7 +34,7 @@ public:
     }
     bool glyph(uint32_t cp, int size, int style, GlyphQuad& out) override {
         out = GlyphQuad{};
-        if (cp == 'Z') return false;
+        if (cp == 'Z' || cp == 0x2026) return false;  // not in the font
         auto key = std::make_tuple(cp, size, style);
         if (!seen.count(key)) seen[key] = ++epoch;
         requests.push_back(key);
@@ -86,7 +86,7 @@ int main() {
     // Placement: upper left of a 100 x 40 rect around its centre.
     {
         TextLayout l = run(u"AB", base());
-        check(l.verts.size() == 8, "two glyphs, four vertices each (%zu)", l.verts.size());
+        check(l.verts.size() == 8, "two glyphs, four vertices each (%d)", int(l.verts.size()));
         // Rect left -50, top 20; baseline 20 - 12 = 8; A's quad (1..7, 0..10).
         check(at(l, 0, -49, 18) && at(l, 1, -43, 18) && at(l, 2, -43, 8) && at(l, 3, -49, 8),
               "upper left, upper right, lower right, lower left");
@@ -105,6 +105,10 @@ int main() {
         s.anchor = 4;  // MiddleCenter: x -50 + (100 - 16) / 2 = -8; top 0 + 8; baseline -4
         TextLayout l = run(u"AB", s);
         check(at(l, 0, -7, 6), "middle center");
+        TextLayout one = run(u"AB", s), trailing = run(u"AB\n", s);
+        check(trailing.lines.size() == 2 && trailing.verts.size() == one.verts.size() &&
+                  trailing.verts[0].position[1] == one.verts[0].position[1],
+              "a final newline's empty line doesn't move a centred block");
         s.anchor = 8;  // LowerRight: x 34; top -20 + 16; baseline -16
         l = run(u"AB", s);
         check(at(l, 0, 35, -6), "lower right");
@@ -201,6 +205,11 @@ int main() {
         FakeFont f;
         l = run(u"A\U0001F600B", base(), &f);
         check(l.chars.size() == 5 && f.seen.count({0x1F600, 16, 0}), "a surrogate pair is one character");
+        l = run(u"A\u2026B", base());
+        check(l.verts.size() == 20 && l.chars.size() == 4 && at(l, 16, -50 + 32 + 1, 18),
+              "an ellipsis the font lacks draws as three periods (%d vertices)", int(l.verts.size()));
+        l = run(u"A\u2019", base());
+        check(l.verts.size() == 8, "a curly apostrophe the font lacks draws as '");
         l = run(u"", base());
         check(l.verts.empty() && l.chars.size() == 1 && l.lines.empty(), "empty text");
         TextSettings s = base();

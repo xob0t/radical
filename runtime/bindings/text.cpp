@@ -259,7 +259,7 @@ const ListLayout* list_layout(Il2CppClass* k) {
         }
         if (Il2CppClass* arr = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items))) {
             l.elem = il2cpp::il2cpp_class_get_element_class(arr);
-            l.elem_size = il2cpp::il2cpp_class_array_element_size(arr);
+            l.elem_size = l.elem ? il2cpp::il2cpp_class_array_element_size(l.elem) : 0;
         }
     }
     auto& stored = cache[k] = l;
