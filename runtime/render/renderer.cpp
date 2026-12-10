@@ -18,6 +18,7 @@
 #include "core/sha256.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "player/timing.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"
@@ -2906,6 +2907,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         static profile::Counter* const c_present = profile::counter("render: present");
         profile::Scope sc_pres(c_present);
         dev->present(player::present_interval());
+        player::timing::exclude_from_frame_work(dev->take_present_wait_seconds());
     }
     rings_end_frame(dev);
     geometry::end_frame(g_frame);

@@ -419,6 +419,13 @@ public:
         height = bb_height_;
     }
     void present(int vsync) override;
+#ifndef _WIN32
+    double take_present_wait_seconds() override {
+        double w = present_wait_;
+        present_wait_ = 0;
+        return w;
+    }
+#endif
     void resize(int width, int height) override;
     bool pump_events() override;
     bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
@@ -476,6 +483,7 @@ private:
     void* frame_window_ = nullptr;
     void (*sdl_destroy_window_)(void*) = nullptr;
     bool frame_swap_failed_ = false;
+    double present_wait_ = 0;  // seconds the last present() spent in the frame swap chain's Present
 #endif
     ID3D11RenderTargetView* bb_rtv_ = nullptr;
     ID3D11Texture2D* bb_tex_ = nullptr;
@@ -850,7 +858,11 @@ void D3D11Device::create_frame_swap_chain() {
         frame_window_ = nullptr;
         return;
     }
-    RLOG("d3d11", "frame swap chain on a hidden %dx%d window (DXVK ends a frame at each present)", kSize, kSize);
+    // Sync interval 0: DXVK picks VK_PRESENT_MODE_IMMEDIATE_KHR, else MAILBOX, else FIFO (Presenter::pickPresentMode;
+    // FIFO only when the surface offers neither), and logs the one it got ("Present mode:"). The present still waits
+    // for DXVK's frame latency, i.e. for the GPU; take_present_wait_seconds keeps that out of the frame's work.
+    RLOG("d3d11", "frame swap chain on a hidden %dx%d window (DXVK ends a frame at each present; sync interval 0, "
+                  "so IMMEDIATE, else MAILBOX, else FIFO)", kSize, kSize);
 }
 #endif
 
@@ -1592,7 +1604,9 @@ void D3D11Device::present(int vsync) {
     (void)vsync;
     if (frame_swap_ && !frame_swap_failed_) {
         // Ends DXVK's frame and flushes (D3D11SwapChain::PresentImage), even when the window can't be presented to.
+        const auto t0 = std::chrono::steady_clock::now();
         HRESULT hr = frame_swap_->Present(0, 0, nullptr);
+        present_wait_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (SUCCEEDED(hr)) return;
         RWARN("d3d11", "frame swap chain Present failed (0x%08x); flushing only from now on",
               static_cast<unsigned int>(hr));
