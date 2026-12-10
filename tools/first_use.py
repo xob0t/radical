@@ -13,7 +13,9 @@ prefab's GameObject, a MonoBehaviour, a ScriptableObject, or one a trace saw bri
 bytes are read ahead and the game loads it at the usual moment. Objects every trace loaded during the scene's own
 load aren't listed (the load loads them itself); textures are, flagged P (their texels are read ahead while the load
 decodes others). Each line carries the class and serialized size the routes saw, which the engine checks before it
-uses the line. Scene files' own objects are never in a trace. The output is the same for the same traces.
+uses the line. Scene files' own objects are never in a trace. The output is the same for the same traces. make
+refuses traces that load objects but read no texels (a renderer that never uploads textures, such as the null device:
+the list would have no texture lines) unless --allow-no-textures.
 
 audit: the top-level first-use loads of at least --min-ms ms (default 5), with the time spent reading files, per
 scene: what a scene's first uses cost on the machine the trace was made on (a console's trace for the Vita).
@@ -113,8 +115,25 @@ def make(traces, phases):
     return out
 
 
+def traces_without_textures(traces):
+    """The traces that load objects but read no texture's texels: made where textures are never uploaded (the null
+    renderer, a device-less Linux or Colab run). A list made from them has no texture lines, so every texture a scene
+    first draws in play is read and decoded on a visible frame."""
+    out = []
+    for path in traces:
+        rows = read_trace(path)
+        if rows and not any(r["kind"] == "tex" for r in rows):
+            out.append(path)
+    return out
+
+
 def cmd_make(a):
     phases = set(a.phases.split(","))
+    bare = traces_without_textures(a.traces)
+    if bare and not a.allow_no_textures:
+        sys.exit("first_use.py make: no texture reads in " + ", ".join(map(str, bare)) + ": these traces were made "
+                 "where textures are never uploaded (the null renderer?), so the list would leave every texture's first "
+                 "read to the game. Trace on a device that draws, or pass --allow-no-textures")
     rows = make(a.traces, phases)
     lines = ["# radical first-use v1",
              "# scene\tkind\tfile\tpath_id\tflags (L: load ahead, S: read ahead only; P: in the scene's own load)\tclass\t"
@@ -148,6 +167,8 @@ def main():
     m.add_argument("traces", nargs="+")
     m.add_argument("-o", "--output", required=True)
     m.add_argument("--phases", default="load,run")
+    m.add_argument("--allow-no-textures", action="store_true",
+                   help="make the list even from traces that read no texels (it will list no textures)")
     m.set_defaults(fn=cmd_make)
     u = sub.add_parser("audit")
     u.add_argument("traces", nargs="+")
