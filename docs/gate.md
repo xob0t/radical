@@ -26,7 +26,8 @@ why the routes moved, and whether they moved toward the real game.
 
 1. **Sides.** `--candidate` is `WORKTREE` (default: this checkout as it is, uncommitted and untracked files included,
    snapshotted as a commit object without touching the checkout), a ref, or a path to another Radical checkout.
-   `--base` is a ref (default `origin/main`).
+   `--base` is a ref (default `origin/main`). Worktrees share `origin/main`, and any agent's fetch moves it; to gate
+   exactly what a branch adds, pass its merge-base (`--base $(git merge-base HEAD origin/main)`).
 2. **radical.exe per side,** built in the gate's own Radical worktree (`<worktrees>/radical/gate-src`) at that side's
    commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`). A
    side whose trees are unchanged is never rebuilt, so a change outside those trees runs the same binary on both sides.
@@ -58,7 +59,8 @@ reach a boss either), both from the base side's cached GameAssembly (`keep` and 
 `colab_linked` names the linked folder), and the pack and routes from a worktree of the port at the port's commit
 (`<worktrees>/<port>/gate-<commit>`) that nothing rebuilds. So a Colab run never reads the gate's `gate-src`
 worktrees, which another gate may be resetting or rebuilding. The base side's GameAssembly is built here once when it
-isn't cached. The Colab tool reuses a port's `work/recovered/*/linked` only when its
+isn't cached. Rubinite's full tier on Colab: about 22 minutes with 2 jobs, most of it waiting for a VM; each route is
+2 to 8 minutes, and the base side comes from the Colab tool's baseline cache when it has run before. The Colab tool reuses a port's `work/recovered/*/linked` only when its
 `link-provenance.json` names the current game pack; a `linked/` made before a game update is rebuilt, or refused when
 given with `--linked`.
 
