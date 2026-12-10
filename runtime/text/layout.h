@@ -13,7 +13,7 @@
 //   largest size on it) times lineSpacing; with VerticalWrapMode.Truncate, the lines that don't fit the rect's height
 //   are dropped;
 // - alignment: each line by its advance width (alignByGeometry: by its glyphs' ink), the block by its height; line
-//   origins and baselines land on whole pixels;
+//   origins and baselines land on whole pixels (halves round down);
 // - best fit: the largest size between the minimum and maximum that fits the rect;
 // - output: four vertices per drawn glyph (upper left, upper right, lower right, lower left), none for spaces, tags
 //   or characters the font lacks; a UICharInfo per UTF-16 unit plus one for the end; a UILineInfo per line.

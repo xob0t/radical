@@ -112,7 +112,7 @@ int main() {
         s.pivot_x = 0;
         s.extents_x = 17;  // centred at 0.5: on to whole pixels
         l = run(u"AB", s);
-        check(at(l, 0, 2, 18), "line origins on whole pixels");
+        check(at(l, 0, 1, 18), "line origins on whole pixels, halves down");
     }
     {
         TextSettings s = base();

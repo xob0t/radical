@@ -1,5 +1,6 @@
 // Icalls of UnityEngine.Canvas, UnityEngine.CanvasGroup, and UnityEngine.CanvasRenderer.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "assets/settings.h"
@@ -568,9 +569,30 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System
     *ret = rt ? rt->rect() : Rect{0, 0, 0, 0};
 }
 
+// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a screen-space
+// canvas (Graphic.PixelAdjustPoint asks only on pixel-perfect ones; UI.Text moves its whole mesh by what its first
+// vertex moves). The point goes to the root canvas's pixels (its local space times the scale factor, from the screen
+// position of its pivot), is rounded there (halves to even), and comes back.
 RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector2&)",
               void, rtu_pixel_adjust_point, (const Vector2* point, intptr_t elem_ptr, intptr_t canvas_ptr, Vector2* ret)) {
-    if (ret) *ret = point ? *point : Vector2{0, 0};
+    if (!ret) return;
+    *ret = point ? *point : Vector2{0, 0};
+    auto* elem = object_cast<Transform>(elem_ptr);
+    auto* canvas = object_cast<Canvas>(canvas_ptr);
+    if (!point || !elem || !canvas) return;
+    Canvas* root = canvas->root_canvas();
+    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0 || !root->game_object) return;
+    Transform* rt = root->game_object->transform();
+    if (!rt) return;
+    Vector2 pivot{0.5f, 0.5f};
+    if (rt->class_id == ClassID::RectTransform) pivot = static_cast<RectTransform*>(rt)->pivot;
+    const Rect screen = root->pixel_rect();
+    const float ox = screen.x + screen.width * pivot.x, oy = screen.y + screen.height * pivot.y;
+    const float k = root->scale_factor;
+    const Vector3 local = rt->inverse_transform_point(elem->transform_point(Vector3{point->x, point->y, 0}));
+    const float sx = std::nearbyint(ox + local.x * k), sy = std::nearbyint(oy + local.y * k);
+    const Vector3 snapped = elem->inverse_transform_point(rt->transform_point(Vector3{(sx - ox) / k, (sy - oy) / k, local.z}));
+    *ret = Vector2{snapped.x, snapped.y};
 }
 
 // RectTransformUtility.RectangleContainsScreenPoint (GraphicRaycaster's hit test). `offset` is

@@ -16,7 +16,9 @@ uint8_t color_byte(float c) {  // Color -> Color32: Mathf.Round(Clamp01(c) * 255
     return uint8_t(std::nearbyint(std::clamp(c, 0.0f, 1.0f) * 255.0f));
 }
 
-float round_px(float v) { return std::floor(v + 0.5f); }
+// Whole pixels, halves down: a centred line of odd width lands on the left pixel, as in the Unity 6 player (measured on
+// Mother Russia Bleeds' chapter cards, which match it exactly so).
+float round_px(float v) { return std::ceil(v - 0.5f); }
 
 struct Item {
     uint32_t cp = 0;
