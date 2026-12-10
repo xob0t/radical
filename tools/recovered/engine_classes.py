@@ -76,21 +76,31 @@ def class_ids(path):
     p += 4
     out = []
     for _ in range(count):
-        (cid,) = struct.unpack_from("<i", d, p)
-        p += 4 + 1  # class ID, stripped
-        (script_index,) = struct.unpack_from("<h", d, p)
-        p += 2
-        if cid == 114 or (version < 16 and cid < 0) or script_index >= 0:
-            p += 16
-        p += 16
-        if type_trees:
-            nodes, strings = struct.unpack_from("<ii", d, p)
-            p += 8 + nodes * (32 if version >= 19 else 24) + strings
-            if version >= 21:
-                (deps,) = struct.unpack_from("<i", d, p)
-                p += 4 + 4 * deps
+        cid, p = type_entry(d, p, version, type_trees)
         out.append(cid)
     return out
+
+
+def type_entry(d, p, version, type_trees):
+    """(class ID, offset after it) of the type-table entry at d[p], as the file's format lays it out: the stripped flag
+    from format 16, the script type index from 17. A script's type is class 114 from format 16; before it, a negative
+    ID (one per script), reported as 114."""
+    (cid,) = struct.unpack_from("<i", d, p)
+    p += 4
+    if version >= 16:
+        p += 1  # stripped
+    if version >= 17:
+        p += 2  # script type index
+    if (version >= 16 and cid == 114) or (version < 16 and cid < 0):
+        p += 16  # script ID
+    p += 16  # old type hash
+    if type_trees:
+        nodes, strings = struct.unpack_from("<ii", d, p)
+        p += 8 + nodes * (32 if version >= 19 else 24) + strings
+        if version >= 21:
+            (deps,) = struct.unpack_from("<i", d, p)
+            p += 4 + 4 * deps
+    return (114 if cid < 0 else cid), p
 
 
 def serialized_files(data_dir):

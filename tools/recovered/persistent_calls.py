@@ -27,6 +27,9 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_classes  # noqa: E402  (the type table's layout per format)
+
 MODES = ("EventDefined", "Void", "Object", "Int", "Float", "String", "Bool")
 MONO_BEHAVIOUR, MONO_SCRIPT = 114, 115
 _RUN = re.compile(rb"[\x20-\x7e]{3,}")
@@ -78,18 +81,7 @@ class SerializedFile:
         type_trees = self._u8() != 0
         self.class_ids = []
         for _ in range(self._i32()):
-            class_id = self._i32()
-            self.p += 1  # stripped
-            script_index = struct.unpack_from("<h", d, self.p)[0]
-            self.p += 2
-            if class_id == MONO_BEHAVIOUR or (self.version < 16 and class_id < 0) or script_index >= 0:
-                self.p += 16  # script id
-            self.p += 16  # old type hash
-            if type_trees:
-                nodes, strings = self._i32(), self._i32()
-                self.p += nodes * (32 if self.version >= 19 else 24) + strings
-                if self.version >= 21:
-                    self.p += 4 * self._i32()
+            class_id, self.p = engine_classes.type_entry(d, self.p, self.version, type_trees)
             self.class_ids.append(class_id)
         self.objects = {}
         for _ in range(self._i32()):
@@ -104,7 +96,17 @@ class SerializedFile:
                 self.p += 4
             size, type_index = struct.unpack_from("<Ii", d, self.p)
             self.p += 8
-            self.objects[path_id] = (data_offset + start, size, self.class_ids[type_index])
+            if self.version < 16:
+                # The type is named by its class ID (a script's own negative one); the object's class follows.
+                class_id = struct.unpack_from("<H", d, self.p)[0]
+                self.p += 2
+            else:
+                class_id = self.class_ids[type_index]
+            if self.version < 17:
+                self.p += 2  # script type index
+            if self.version in (15, 16):
+                self.p += 1  # stripped
+            self.objects[path_id] = (data_offset + start, size, class_id)
         for _ in range(self._i32()):  # script types
             self.p += 4
             self.p += (-self.p) % 4

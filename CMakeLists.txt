@@ -462,6 +462,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
   radical_add_test(send_message SOURCES tests/player/send_message_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(ui_vertex_stream SOURCES tests/render/ui_vertex_stream_test.cpp RUNTIME)
+  # GameObject.Find: active scene objects by name or path, from an index kept between calls; times it.
+  radical_add_test(find SOURCES tests/player/find_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(profile_script SOURCES tests/core/profile_script_test.cpp RUNTIME BUILD_DIR)
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
   radical_add_test(player_loop SOURCES tests/player/player_loop_test.cpp RUNTIME BUILD_DIR)
