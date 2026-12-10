@@ -270,6 +270,20 @@ int main() {
                "timeScale 0.02f: 56447 ticks of game time, one 45158-tick step");
     }
 
+    // A wait taken out of the frame's work (a present that only waits for the GPU) leaves frame_work_seconds and
+    // comes back at the next frame.
+    {
+        player::timing::begin_frame(1000);
+        const double before = player::timing::frame_work_seconds();
+        player::timing::exclude_from_frame_work(5.0);
+        const double after = player::timing::frame_work_seconds();
+        expect(after < before - 4.0, "an excluded wait leaves the frame's work time");
+        player::timing::exclude_from_frame_work(-1.0);
+        expect(player::timing::frame_work_seconds() <= after + 1.0, "a negative wait excludes nothing");
+        player::timing::begin_frame(1001);
+        expect(player::timing::frame_work_seconds() >= 0.0, "the next frame starts with nothing excluded");
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

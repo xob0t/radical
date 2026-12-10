@@ -365,6 +365,10 @@ public:
     virtual void resize(int width, int height) = 0;
     // Presents the back buffer; vsync 0 = immediate, n = every n-th vblank.
     virtual void present(int vsync) = 0;
+    // Seconds the last present() only waited, which the renderer leaves out of the frame's work time (frames.tsv
+    // work_ms); reading it clears it. 0 where a present's time is the frame's own (Windows, the Vita). The Linux
+    // D3D11 device's present waits for DXVK's frame latency, i.e. for the GPU (on lavapipe, the CPU rendering).
+    virtual double take_present_wait_seconds() { return 0; }
     // Pumps window messages. False once the window was closed.
     virtual bool pump_events() = 0;
     // Reads a rectangle of a colour texture (null: the back buffer) as RGBA8, rows in memory

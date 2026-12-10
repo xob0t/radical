@@ -49,8 +49,12 @@ bool step_fixed_time();
 // Time.fixedDeltaTime's setter: the value truncated to ticks (state.fixed_delta_time reads it back as Unity's does).
 void set_fixed_delta_time(double seconds);
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
-// Real seconds since the current frame started: its own work so far, before any pacing sleep.
+// Real seconds since the current frame started: its own work so far, before any pacing sleep and without the time
+// exclude_from_frame_work took out.
 double frame_work_seconds();
+// Takes time out of the current frame's work (frames.tsv work_ms): a wait in the frame that isn't the frame's work,
+// as when a present only waits for the GPU (gfx::Device::take_present_wait_seconds).
+void exclude_from_frame_work(double seconds);
 // After the player was suspended: the next frame's delta counts from now, so the time spent
 // suspended doesn't become catch-up time (realtimeSinceStartup still includes it, as in Unity).
 void resume();

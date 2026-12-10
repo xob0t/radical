@@ -26,6 +26,7 @@ int g_vsync_override = -1;        // RADICAL_VSYNC, like a driver's vsync overri
 double g_fixed_step = 0;          // deterministic mode: seconds per frame (RADICAL_FIXED_DT=<n>, or the project's
                                   // fixedDeltaTime from the first frame on)
 double g_frame_start = 0;         // real time the current frame started
+double g_frame_excluded = 0;      // of the current frame's time, what exclude_from_frame_work took out
 double g_next_deadline = 0;       // targetFrameRate pacing
 float g_frame_time_scale = 1.0f;  // state.time_scale sampled at advance_frame_time
 bool g_fixed_dt_project = false;  // deterministic mode on the project's Fixed Timestep (RADICAL_FIXED_DT=1)
@@ -138,6 +139,7 @@ void begin_frame(int frame) {
     }
     const double real_dt = t - g_frame_start;
     g_frame_start = t;
+    g_frame_excluded = 0;
     advance_frame_time(frame, dt, ticks);
 
     // A line every 300 frames: real frame rate and FixedUpdate rate.
@@ -196,7 +198,11 @@ void advance_frame_time(int frame, float dt, int64_t ticks) {
     state.time = from_ticks(ticks_of(state.time) + scaled);
 }
 
-double frame_work_seconds() { return now() - g_frame_start; }
+double frame_work_seconds() { return now() - g_frame_start - g_frame_excluded; }
+
+void exclude_from_frame_work(double seconds) {
+    if (seconds > 0) g_frame_excluded += seconds;
+}
 
 bool step_fixed_time() {
     if (!(state.fixed_delta_time > 0)) return false;
@@ -268,6 +274,7 @@ void resume() {
     g_scene_loaded = false;
     double t = now();
     g_frame_start = t;
+    g_frame_excluded = 0;
     g_next_deadline = t;
     // The stats window restarts too, so the suspension doesn't read as one long frame.
     g_stat_start = t;
