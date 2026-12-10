@@ -1,4 +1,5 @@
 // Application, QualitySettings, Time and Debug output. Screen and Cursor are in screen.cpp.
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -7,6 +8,7 @@
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "player/player.h"
+#include "player/timing.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -162,7 +164,7 @@ RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_
         RWARN("time", "Time.fixedDeltaTime = %g raised to 0.0001", double(value));
         value = 0.0001f;
     }
-    state.fixed_delta_time = value;
+    player::timing::set_fixed_delta_time(value);
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_timeScale()", float, time_get_time_scale, ()) { return state.time_scale; }
@@ -200,6 +202,14 @@ RADICAL_ICALL("UnityEngine.Time::get_unscaledTime()", float, time_get_unscaled_t
     return float(state.unscaled_time);
 }
 
+RADICAL_ICALL("UnityEngine.Time::get_timeAsDouble()", double, time_get_time_double, ()) {
+    return state.in_fixed_update ? state.fixed_time : state.time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_unscaledTimeAsDouble()", double, time_get_unscaled_time_double, ()) {
+    return state.unscaled_time;
+}
+
 RADICAL_ICALL("UnityEngine.Time::get_realtimeSinceStartup()", float, time_get_realtime_since_startup, ()) {
     return float(state.realtime_since_startup());
 }
@@ -211,9 +221,10 @@ RADICAL_ICALL("UnityEngine.Time::get_realtimeSinceStartupAsDouble()", double, ti
 RADICAL_ICALL("UnityEngine.Time::get_timeAsRational_Injected(Unity.IntegerTime.RationalTime&)", void,
               time_get_time_as_rational, (RationalTime* ret)) {
     // Unity's default tick rate (RationalTime.TicksPerSecond.k_DefaultTicksPerSecond).
-    const uint32_t ticks = 141120000u;
+    // Game time holds whole ticks (timing.h).
+    const uint32_t ticks = uint32_t(player::timing::kTicksPerSecond);
     double t = state.in_fixed_update ? state.fixed_time : state.time;
-    *ret = {int64_t(t * ticks), ticks, 1};
+    *ret = {std::llround(t * ticks), ticks, 1};
 }
 
 // --- Debug output ------------------------------------------------------------------------
