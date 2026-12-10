@@ -38,7 +38,7 @@ python -I tools/vita-console/lock.py run vita-device "<you>: probes" --wait 1800
         --out work/vita-console/probes [--keep-cache] [--texture-pack <manifest on the console> --texture-pack-sha256 <hex>]
 python -I tools/vita-console/lock.py run vita-device "<you>: game" --wait 1800 -- \
     python -I tools/vita-console/run.py --host <console> game --vpk <game vpk> --out <dir> \
-        --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--system-language English | --no-system-language] [--keep-cache] [--clear-saves] [--real-saves | --clear-real-saves] [--save-backup-dir <dir>] [--deploy auto|full|none]
+        --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--system-language English | --no-system-language] [--keep-cache] [--clear-saves] [--real-saves | --clear-real-saves] [--save-backup-dir <dir>] [--deploy auto|full|none] [--screen off|on]
 python -I tools/vita-console/run.py --host <console-a>,<console-b> ab --vpk <game vpk> --out <dir> \
     --env RADICAL_FIXED_DT=50 --env-a RADICAL_OPT=0 --env-b RADICAL_OPT=1 --label-a off --label-b on \
     [--pairs 2] [--order auto] [--window FIRST-LAST] [--stall-ms 50] [--deploy auto|full|none] \
@@ -59,6 +59,31 @@ python -I tools/vita-console/lock.py run vita-device "<you>: restore-saves" --wa
   2. **Sandboxed by default.** `run.py game` and `run.py ab` write `save_root ux0:data/radical-test/<TITLE_ID>` into `run.txt` (or `ux0:data/radical-game/<TITLE_ID>/sandbox` when `RADICAL_TEST_CALLS` is set, which `runtime/player/test_calls.cpp` requires). `--clear-saves` empties only that sandbox folder over FTP and never writes `clear_saves 1` for `ux0:data/radical/` — so even an older VPK built before `save_root` cannot wipe real saves. After the run, `verdict` checks `radical.log`'s `persistentDataPath` and fails if an older VPK ignored `save_root`, printing the backup path and restore command.
   3. **Explicit opt-in for real saves & restore.** Passing `--real-saves` runs against `ux0:data/radical/<product>` without clearing it (after the mandatory backup; refused with `--clear-saves` or `RADICAL_TEST_CALLS`). Clearing the real save folder requires `--clear-real-saves` on `run.py game` (never available on `ab`), which backs up `ux0:data/radical/` first and then passes `clear_saves 1` to the host (`saves cleared: ux0:data/radical/...`). To restore a backup, run `run.py --host <console> restore-saves <backup-dir> [--product <name>] [--clear-existing]` under the console's lock: it verifies `backup-manifest.json` SHA-256s locally, stops running apps, takes a pre-restore safety snapshot of current `ux0:data/radical/`, uploads the files, and verifies read-back SHA-256s. The saves fetched into `<run>/saves/` are the game's resolved `persistentDataPath` folder only.
 - **probes.** The engine probe VPK (RDCL00010). With `--texture-pack`, `ux0:radical-data/texture-pack.request` names the manifest and its SHA-256 (the probe host now accepts `<sha256> <path inside ux0:radical-data/>`, so it checks a port's pack where it is staged), and is removed after the run. Passes on `RESULT PASS`.
+
+## The screen
+
+Agent runs keep the consoles' OLED screens dark, during a run and between runs. `run.py game`, `ab` and `probes` take `--screen off|on`, and `off` is the default:
+- **During a game run** `run.txt` gets `env RADICAL_VITA_SCREEN=off` (before the `--env` lines, so `--env RADICAL_VITA_SCREEN=on` still wins). The game host (`runtime/gfx/gxm/device_gxm.cpp`) then shows black: on every flip, the display queue's callback sets one all-black 480x272 frame buffer (the smallest mode the display scales up) instead of the frame, then waits the same vblanks it waits with the screen on. An OLED pixel that shows black is off. Everything else stays the same: the scene still renders into the display ring, `RADICAL_RENDER_SHOT` and the other read-backs read that ring, not the scanout, and frame pacing still follows the vblank. The black buffer is in main memory (physically contiguous, 1 MiB; uncached main memory if that can't be had), never in CDRAM, so the texture budget and the game's CDRAM are the same as with the screen on. If no buffer can be had, the host sets no frame buffer (`sceDisplaySetFrameBuf(NULL)`), which also blacks the output out, and logs a warning. The host honours the variable only from `run.txt`: a player's LiveArea launch has no `run.txt` and always shows the game, even if a pack's `radical-game.txt` set it (the log says it was ignored). The frame buffer belongs to the process, so the system's own comes back when the game exits, crashes or is quit.
+- **Between runs** `run.py` sends vitacompanion's `screen off` after every run (after the title has quit and `run.txt` is gone, also when the run failed) and after every console-agent answer (`device.Console.rest()`). This turns the display off the same way the system's idle timer does. Before every launch `run.py` turns the display back on, and keeps it on while the run goes on (`nosleep on; screen on`), because the system pauses an app while the display is off.
+- **The engine probes** (RDCL00010) have no `run.txt`, so they draw as before; only the display-off after the run applies to them.
+- `--screen on` turns off neither: the game draws and the display stays on. Use it to watch a run.
+
+**Measured (2026-12-10, one console, Rubinite Steam build 27284952, `RubFightBench` warp, `RADICAL_FIXED_DT=50`, 1,500 frames, unprofiled, `run.py ab` A-B-B-A, the `RUB_PERF_SEG` window):**
+
+| Scene | Screen | Segment fps | work_ms p50 / p90 | gpu_wait_ms p50 |
+|---|---|---|---|---|
+| BeastLevel | on | 59.74, 59.94 | 16.41 / 17.15 | 5.24, 4.41 |
+| BeastLevel | off (no frame buffer) | 59.94, 59.81 | 16.45 / 17.04 | 5.07, 4.78 |
+| EyesTreeLevel | on | 56.46, 54.66 | 16.73 / 21.24 | 0.04, 0.03 |
+| EyesTreeLevel | off (no frame buffer) | 57.26, 55.70 | 16.49 / 21.05 | 0.04, 0.03 |
+
+Beast runs at the vblank cap and keeps it with the screen off: the same 60 Hz cadence, and the same time waiting on the display queue (`gpu_wait_ms`). EyesTree's differences are within its run-to-run spread (on: 56.46 vs 54.66). Screenshots taken with the screen off are the full scene.
+
+**Why not a NULL frame buffer.** The numbers above don't change, but the system then counts no app on screen: vitacompanion's `perf` shows `app: none` and `fps: app=0.0` while the game runs at 60 fps. `run.py` tells that a game crashed when `perf` stops showing it, and confirms a quit the same way, so the black buffer keeps the app visible to both. <black-buffer A/B>
+
+**Why not turn the display itself off during a run.** With vitacompanion's `screen off` (`scePowerRequestDisplayOff`) during a run, the system pauses the app: `perf` showed `app: none`, 0 fps, for 420 s, and the game never reached its first frame. Dimming through `sceAVConfigSetDisplayBrightness` would change a setting of the user's that a crashed tool could leave changed, and it buys nothing on an OLED once the pixels are black.
+
+**Don't use vitacompanion's `screenshot` on a running game.** On the MRB port's console it answered `Error: out of memory` three times while Rubinite ran, after which FTP stopped answering and the console dropped off the network. The game's own `RADICAL_RENDER_SHOT` is the way to see a run.
 
 ## Publishing data a run reads
 
