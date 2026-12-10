@@ -1278,6 +1278,16 @@ class Screen(Quick):
             off.cmd = broken
             off.rest()  # best effort: never raises from a cleanup path
 
+    def test_shell_screenshot_refused(self):
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            con = device.Console(HOST)
+        con.check_lock = mock.Mock(side_effect=AssertionError("nothing may connect"))
+        for chain in ("screenshot ux0:data/x.bmp", "nosleep on; Screenshot ux0:data/x.bmp", " screenshot"):
+            with self.assertRaises(device.Failed):
+                con.cmd(chain)
+        device.refuse_shell_screenshot("nosleep on; screen on")  # everything else goes through
+
     def test_agent_rests_after_its_answer(self):
         with mock.patch.object(device, "require_lock", return_value=None), \
                 mock.patch.object(device, "check_fallback", return_value=None):

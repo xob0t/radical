@@ -588,6 +588,21 @@ def prune(c, dest, keep, owner, record, current_tmp=None):
         print(f"  removed {parent}/{name}", flush=True)
 
 
+# vitacompanion commands no tool sends. `screenshot` saves the displayed frame from the system's side: on a console
+# running a game it answered "out of memory" and then took the whole console down (2026-12-10, both consoles needed a
+# restart). A run's screenshots come from the game itself (RADICAL_RENDER_SHOT, read back from its own frames).
+REFUSED_COMMANDS = ("screenshot",)
+
+
+def refuse_shell_screenshot(chain):
+    """Failed if a vitacompanion command chain holds a refused command (REFUSED_COMMANDS)."""
+    for part in chain.split(";"):
+        words = part.split()
+        if words and words[0].lower() in REFUSED_COMMANDS:
+            raise Failed(f"vitacompanion's {words[0]!r} isn't sent: it crashed consoles running a game; use the game's "
+                         "RADICAL_RENDER_SHOT for screenshots (docs/vita-console.md, \"The screen\")")
+
+
 class Console:
     def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None, screen="off"):
         if screen not in ("on", "off"):
@@ -619,6 +634,7 @@ class Console:
 
     # ---- vitacompanion's command server ----
     def cmd(self, chain, timeout=10):
+        refuse_shell_screenshot(chain)
         self.check_lock()
         with socket.create_connection((self.host, 1338), timeout=10) as s:
             s.sendall((chain + "\n").encode())

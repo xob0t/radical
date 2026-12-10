@@ -68,22 +68,22 @@ Agent runs keep the consoles' OLED screens dark, during a run and between runs. 
 - **The engine probes** (RDCL00010) have no `run.txt`, so they draw as before; only the display-off after the run applies to them.
 - `--screen on` turns off neither: the game draws and the display stays on. Use it to watch a run.
 
-**Measured (2026-12-10, one console, Rubinite Steam build 27284952, `RubFightBench` warp, `RADICAL_FIXED_DT=50`, 1,500 frames, unprofiled, `run.py ab` A-B-B-A, the `RUB_PERF_SEG` window):**
+**Measured (2026-12-10/11, one console, Rubinite Steam build 27284952, `RubFightBench` warp, `RADICAL_FIXED_DT=50`, 1,500 frames, unprofiled, `run.py ab`, the `RUB_PERF_SEG` window).** The black buffer (the mode as it is):
 
-| Scene | Screen | Segment fps | work_ms p50 / p90 | gpu_wait_ms p50 |
-|---|---|---|---|---|
-| BeastLevel | on | 59.74, 59.94 | 16.41 / 17.15 | 5.24, 4.41 |
-| BeastLevel | off (no frame buffer) | 59.94, 59.81 | 16.45 / 17.04 | 5.07, 4.78 |
-| EyesTreeLevel | on | 56.46, 54.66 | 16.73 / 21.24 | 0.04, 0.03 |
-| EyesTreeLevel | off (no frame buffer) | 57.26, 55.70 | 16.49 / 21.05 | 0.04, 0.03 |
+| Scene | Screen | Segment fps | work_ms p50 | gpu_wait_ms p50 | `perf` during the window |
+|---|---|---|---|---|---|
+| BeastLevel (A-B-B-A) | on | 59.81, 59.88 | 16.44, 16.43 | 4.80, 4.85 | `app: RUBI00001`, 60 fps |
+| BeastLevel | off | 59.81, 59.67 | 16.42, 16.44 | 4.89, 4.94 | `app: RUBI00001`, 60 fps |
+| EyesTreeLevel (A-B-B-A, then B-A-A-B) | on | 56.18, 56.22, 55.89, 57.07 | 16.47, 16.48, 16.55, 16.46 | 0.03-0.04 | `app: RUBI00001`, 52-60 fps |
+| EyesTreeLevel | off | 55.03, 55.32, 56.03, 56.54 | 16.60, 16.57, 16.55, 16.49 | 0.03-0.04 | `app: RUBI00001`, 48-60 fps |
 
-Beast runs at the vblank cap and keeps it with the screen off: the same 60 Hz cadence, and the same time waiting on the display queue (`gpu_wait_ms`). EyesTree's differences are within its run-to-run spread (on: 56.46 vs 54.66). Screenshots taken with the screen off are the full scene.
+Beast runs at the vblank cap and keeps it with the screen off: the same 60 Hz cadence, and the same time blocked on the display queue (`gpu_wait_ms`). EyesTree's mean is 0.6 fps lower with the screen off over eight runs, inside the spread of either state (on 55.89-57.07, off 55.03-56.54); the second round alone gives -0.19 fps. The run before it, with no frame buffer at all, had EyesTree's screen-off runs the faster ones (on 56.46, 54.66; off 57.26, 55.70) and Beast the same (on 59.74, 59.94; off 59.94, 59.81). Screenshots taken with the screen off are the full scene.
 
-**Why not a NULL frame buffer.** The numbers above don't change, but the system then counts no app on screen: vitacompanion's `perf` shows `app: none` and `fps: app=0.0` while the game runs at 60 fps. `run.py` tells that a game crashed when `perf` stops showing it, and confirms a quit the same way; the black buffer is a frame buffer like the game's own, so it should keep the app visible to both. It sets a buffer and waits the same vblanks as the NULL one did. Its own on/off A/B on a console (numbers, and `perf` seeing the app) is still to be run.
+**Why not a NULL frame buffer.** Its numbers are the same, but the system then counts no app on screen: vitacompanion's `perf` shows `app: none` and `fps: app=0.0` while the game runs at 60 fps. `run.py` tells that a game crashed when `perf` stops showing it, and confirms a quit the same way. With the black buffer `perf` shows the app and its frame rate, as in the table.
 
 **Why not turn the display itself off during a run.** With vitacompanion's `screen off` (`scePowerRequestDisplayOff`) during a run, the system pauses the app: `perf` showed `app: none`, 0 fps, for 420 s, and the game never reached its first frame. Wi-Fi stayed up through those 420 s (FTP answered every poll, and the fetch afterwards worked), but `nosleep on` was sent with every poll. So a display turned off this way doesn't drop the network while power is ticked; what happens with nothing ticking is the system's own auto-standby timer, the same as for a display turned off by its idle timer. Dimming through `sceAVConfigSetDisplayBrightness` would change a setting of the user's that a crashed tool could leave changed, and it buys nothing on an OLED once the pixels are black.
 
-**Don't use vitacompanion's `screenshot` on a running game.** On the MRB port's console it answered `Error: out of memory` three times while Rubinite ran, after which the next FTP download hung. The game's own `RADICAL_RENDER_SHOT` is the way to see a run.
+**No vitacompanion `screenshot`.** On a console running Rubinite it answered `Error: out of memory` three times, the next FTP download hung, and later both consoles had to be restarted by hand (2026-12-10). `device.Console.cmd` refuses any command chain with `screenshot` in it. The game's own `RADICAL_RENDER_SHOT` is the way to see a run.
 
 ## Publishing data a run reads
 
