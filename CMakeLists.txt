@@ -548,6 +548,10 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # dn2cpp's --float-semantics mono against values measured in Unity's Mono player; skipped (77) like native_invokers.
+    add_test(NAME float_semantics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/float_semantics_test.py
+             --work ${CMAKE_BINARY_DIR}/float-semantics)
+    set_tests_properties(float_semantics PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
   endif()
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.

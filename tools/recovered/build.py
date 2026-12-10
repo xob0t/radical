@@ -1066,6 +1066,8 @@ def check_chain(p, a, stage, _verified_out=None):
                         raise Refused(f"{s}: built with different --dn2cpp-trim-reflection; run from il2cpp on")
                     if bool(rec.get("dn2cpp_no_root_all", False)) != bool(getattr(a, "dn2cpp_no_root_all", False)):
                         raise Refused(f"{s}: built with different --dn2cpp-no-root-all; run from il2cpp on")
+                    if rec.get("dn2cpp_float_semantics", "ieee32") != _float_semantics(a):
+                        raise Refused(f"{s}: built with different --dn2cpp-float-semantics; run from il2cpp on")
                     want_ui = bool(getattr(a, "dn2cpp_keep_ui_toolkit", False)) or bool(getattr(p.pack, "keep_ui_toolkit", False))
                     if bool(rec.get("dn2cpp_keep_ui_toolkit", False)) != want_ui:
                         raise Refused(f"{s}: built with different --dn2cpp-keep-ui-toolkit / pack.keep_ui_toolkit; run from il2cpp on")
@@ -1646,6 +1648,10 @@ def _data_ui_toolkit_hit(p):
     return persistent_calls.uses_ui_toolkit(data)
 
 
+def _float_semantics(a):
+    return getattr(a, "dn2cpp_float_semantics", None) or "ieee32"
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1683,6 +1689,8 @@ def dn2cpp_transpile(p, a):
         cmd += ["--trim-reflection"]
     if getattr(a, "dn2cpp_no_root_all", False):
         cmd += ["--no-root-all"]
+    if _float_semantics(a) != "ieee32":
+        cmd += ["--float-semantics", _float_semantics(a)]
     keep_ui = _explicit_keep_ui_toolkit(p, a)
     p.dn2cpp_ui_toolkit_from_data = None
     if not keep_ui:
@@ -1796,6 +1804,8 @@ def dn2cpp_convert_vita(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if _float_semantics(a) != "ieee32":
+        extra["dn2cpp_float_semantics"] = _float_semantics(a)
     if _explicit_keep_ui_toolkit(p, a):
         extra["dn2cpp_keep_ui_toolkit"] = True
     if getattr(p, "dn2cpp_ui_toolkit_from_data", None):
@@ -2091,6 +2101,8 @@ def dn2cpp_build_pc(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if _float_semantics(a) != "ieee32":
+        extra["dn2cpp_float_semantics"] = _float_semantics(a)
     if _explicit_keep_ui_toolkit(p, a):
         extra["dn2cpp_keep_ui_toolkit"] = True
     if getattr(p, "dn2cpp_ui_toolkit_from_data", None):
@@ -2716,6 +2728,11 @@ def parser():
                     help="dn2cpp: pass --no-root-all so only Unity lifecycle/serializable/preserve-list roots are kept")
     ap.add_argument("--dn2cpp-keep-ui-toolkit", action="store_true",
                     help="dn2cpp: pass --keep-ui-toolkit to keep UnityEngine.UIElements interop even when no assembly or data MonoScript references it")
+    ap.add_argument("--dn2cpp-float-semantics", choices=["ieee32", "mono"], default="ieee32",
+                    help="dn2cpp: float32 arithmetic of the game's assemblies. mono evaluates it as Unity's Mono "
+                         "player does (double intermediates, rounded when stored), for PC parity runs against a game "
+                         f"that shipped on Mono; refused for --arch {VITA_ARCH} unless "
+                         "RADICAL_VITA_MONO_FLOATS_MEASURE=1 (cost measurements only, never shipped)")
     ap.add_argument("--dn2cpp-opt", default=None,
                     help="x64 / linux-x64 dn2cpp: optimization flags for the generated code (default: "
                          f"RADICAL_DN2CPP_OPT, else {DN2CPP_PC_OPT_DEFAULT}); the PS Vita's are --vita-opt")
@@ -2782,6 +2799,12 @@ def main(argv=None):
         sys.exit(f"--arch {VITA_ARCH} builds with --backend dn2cpp only: the libil2cpp PS Vita track is retired")
     if a.arch == LINUX_ARCH and a.backend != "dn2cpp":
         sys.exit(f"--arch {LINUX_ARCH} builds with --backend dn2cpp only")
+    if a.dn2cpp_float_semantics != "ieee32" and a.backend != "dn2cpp":
+        sys.exit("--dn2cpp-float-semantics is for --backend dn2cpp")
+    if (a.dn2cpp_float_semantics != "ieee32" and a.arch == VITA_ARCH
+            and os.environ.get("RADICAL_VITA_MONO_FLOATS_MEASURE") != "1"):
+        sys.exit(f"--dn2cpp-float-semantics {a.dn2cpp_float_semantics} is for PC parity runs, not --arch {VITA_ARCH} "
+                 "builds (RADICAL_VITA_MONO_FLOATS_MEASURE=1 allows one for a cost measurement)")
     if a.backend == "dn2cpp" and a.arch not in ("x64", LINUX_ARCH, VITA_ARCH):
         sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64, --arch {LINUX_ARCH}, and --arch {VITA_ARCH}")
     pack = None

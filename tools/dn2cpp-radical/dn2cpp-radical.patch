@@ -3656,10 +3656,28 @@ index 2af3e1c..9d99db2 100644
              throw new NotSupportedException(
                  $"field '{name}' not found on {cls.FullName} "
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index fc88de2..2795d56 100644
+index fc88de2..7e68361 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
-@@ -1299,6 +1299,8 @@ internal sealed partial class Compilation
+@@ -549,6 +549,7 @@ internal sealed partial class Compilation
+         _noAdoptAsync = options.NoAdoptAsync ?? Array.Empty<string>();
+         _cliCutMethods = (options.CutMethods ?? Array.Empty<string>()).Select(ParseCutSpec).ToHashSet();
+         _trimReflection = options.TrimReflection;
++        MonoFloatSemantics = options.FloatSemantics == FloatSemantics.Mono;
+         _reflectionRoots = new HashSet<string>(options.ReflectionRoots ?? Array.Empty<string>(), StringComparer.Ordinal);
+         CompressMetadata = options.CompressMetadata;
+         ConfigureReflectionMetadata(options.ReflectionMetadataFormats);
+@@ -1255,6 +1256,9 @@ internal sealed partial class Compilation
+     /// <see cref="KeepsReflectionMetadata"/> does not keep.</summary>
+     public bool TrimsReflection => _trimReflection;
+ 
++    /// <summary><see cref="FloatSemantics.Mono"/> was requested.</summary>
++    internal bool MonoFloatSemantics { get; }
++
+     /// <summary>Materializes the reflection keep-set. Called by the emitter immediately
+     /// before <c>EmitTypeInfos</c>, and it must not run earlier: <c>ComputeEmitted</c>'s
+     /// delegate-invoker pass still appends to <see cref="ReferencedTypes"/>, which is a
+@@ -1299,6 +1303,8 @@ internal sealed partial class Compilation
              // loudly instead of answering empty.
              else if (ReferencedTypes.Contains(cls) && !_identityOnlyReferences.Contains(cls))
                  keep.Add(cls);
@@ -3668,7 +3686,7 @@ index fc88de2..2795d56 100644
              // The escape hatch. rootsHit records the ROOT that matched, not the class, because
              // that is what the typo check below is asking about.
              if (_reflectionRoots.Count > 0 && ReflectionRootMatching(cls) is { } hit)
-@@ -3482,7 +3484,7 @@ internal sealed partial class Compilation
+@@ -3482,7 +3488,7 @@ internal sealed partial class Compilation
                  return false;
              var itf = Instantiate(cands[0].Item1, cands[0].Item2, new[] { element });
              EnsureCompleted(itf);
@@ -3677,7 +3695,7 @@ index fc88de2..2795d56 100644
              itfs.Add(itf);
          }
          ArrayGenericItfRowElements[key] = itfs;
-@@ -3539,7 +3541,7 @@ internal sealed partial class Compilation
+@@ -3539,7 +3545,7 @@ internal sealed partial class Compilation
                  continue;
              result.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3686,7 +3704,7 @@ index fc88de2..2795d56 100644
          }
          return result;
      }
-@@ -3611,7 +3613,7 @@ internal sealed partial class Compilation
+@@ -3611,7 +3617,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3695,7 +3713,7 @@ index fc88de2..2795d56 100644
          }
          StringInterfaces = new StringInterfaceInfo(strCls, dispatches);
          // The enumeration triple over char: GetEnumerator/get_Current/MoveNext are
-@@ -3686,7 +3688,7 @@ internal sealed partial class Compilation
+@@ -3686,7 +3692,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3704,7 +3722,7 @@ index fc88de2..2795d56 100644
          }
          EnumInterfaces = new EnumInterfaceInfo(enCls, dispatches);
          // Join System.Enum into the used-virtual cross product (interface slots only —
-@@ -5074,7 +5076,7 @@ internal sealed partial class Compilation
+@@ -5074,7 +5080,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3713,7 +3731,7 @@ index fc88de2..2795d56 100644
          }
          MdArrayInterfaces = new MdArrayItfInfo(cls, ctor, dispatches);
          // Wiring happens during body compilation; drain now so the emit fixpoint
-@@ -5166,7 +5168,7 @@ internal sealed partial class Compilation
+@@ -5166,7 +5172,7 @@ internal sealed partial class Compilation
              itfs.Add(cls);
          }
          foreach (var itf in itfs)
@@ -4167,7 +4185,7 @@ index 7ffcc7c..e4f83ca 100644
      /// <see cref="CoreIntrinsics"/> (see <see cref="Compilation.IsBoundedMethod"/>):
      /// each (declaring type full name, method name) pair names a method whose
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-index 6db71ed..2d27b70 100644
+index 6db71ed..5f98f87 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 @@ -937,11 +937,11 @@ internal sealed partial class MethodCompiler
@@ -4253,11 +4271,91 @@ index 6db71ed..2d27b70 100644
      }
  
      private void CondBranch(Instruction insn, string op, bool unsigned)
+@@ -2394,7 +2400,61 @@ internal sealed partial class MethodCompiler
+         BranchTo((int)insn.Operand, emitGoto: true, CompareCond(a, b, op, unsigned));
+     }
+ 
+-    private static (StackKind, string) Promote(StackEntry a, StackEntry b)
++    /// <summary><see cref="FloatSemantics.Mono"/>: a float32 parameter receives its
++    /// argument rounded to float32, whichever lowering (a call, an intrinsic, an
++    /// intercept) consumes it. The declared signature decides, so a parameter typed
++    /// by a type variable is left to <see cref="PopArgs"/>' coercion.</summary>
++    private void NarrowFloatArguments(EntityHandle handle)
++    {
++        while (handle.Kind == HandleKind.MethodSpecification)
++            handle = _reader.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
++        MethodSignature<bool> sig;
++        if (handle.Kind == HandleKind.MethodDefinition)
++            sig = _reader.GetMethodDefinition((MethodDefinitionHandle)handle).DecodeSignature(SingleParameterProvider.Instance, null);
++        else if (handle.Kind == HandleKind.MemberReference
++            && _reader.GetMemberReference((MemberReferenceHandle)handle) is { } mr
++            && mr.GetKind() == MemberReferenceKind.Method)
++            sig = mr.DecodeMethodSignature(SingleParameterProvider.Instance, null);
++        else
++            return;
++        if (sig.Header.CallingConvention == SignatureCallingConvention.VarArgs)
++            return;
++        var ps = sig.ParameterTypes;
++        int first = _stack.Count - ps.Length;
++        if (first < 0)
++            return;
++        for (int i = 0; i < ps.Length; i++)
++        {
++            var e = _stack[first + i];
++            if (!ps[i] || e.Kind != StackKind.R8 || e.CppType == "float")
++                continue;
++            string t = NewTemp("float");
++            Emit($"{t} = (float)({e.Expr});");
++            _stack[first + i] = e with { Expr = t, CppType = "float", SpilledSingle = false };
++        }
++    }
++
++    /// <summary>Decodes a signature to "is this exactly float32" per type.</summary>
++    private sealed class SingleParameterProvider : ISignatureTypeProvider<bool, object?>
++    {
++        public static readonly SingleParameterProvider Instance = new();
++        public bool GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode == PrimitiveTypeCode.Single;
++        public bool GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) => false;
++        public bool GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) => false;
++        public bool GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind) => false;
++        public bool GetSZArrayType(bool elementType) => false;
++        public bool GetArrayType(bool elementType, ArrayShape shape) => false;
++        public bool GetByReferenceType(bool elementType) => false;
++        public bool GetPointerType(bool elementType) => false;
++        public bool GetGenericInstantiation(bool genericType, System.Collections.Immutable.ImmutableArray<bool> typeArguments) => false;
++        public bool GetGenericTypeParameter(object? genericContext, int index) => false;
++        public bool GetGenericMethodParameter(object? genericContext, int index) => false;
++        public bool GetFunctionPointerType(MethodSignature<bool> signature) => false;
++        public bool GetModifiedType(bool modifier, bool unmodifiedType, bool isRequired) => unmodifiedType;
++        public bool GetPinnedType(bool elementType) => false;
++    }
++
++    private (StackKind, string) Promote(StackEntry a, StackEntry b)
+     {
+         if (a.Kind == StackKind.Struct || b.Kind == StackKind.Struct)
+             throw new NotSupportedException("Arithmetic on struct stack entries is not supported");
+@@ -2407,7 +2467,7 @@ internal sealed partial class MethodCompiler
+         if (a.Kind == StackKind.Ptr || b.Kind == StackKind.Ptr)
+             return (StackKind.I8, "uintptr_t");
+         if (a.Kind == StackKind.R8 || b.Kind == StackKind.R8)
+-            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision ? "float" : "double");
++            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision && !_monoFloat ? "float" : "double");
+         if (a.Kind == StackKind.I8 || b.Kind == StackKind.I8)
+             return (StackKind.I8, "int64_t");
+         return (StackKind.I4, "int32_t");
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-index 59a080a..db695aa 100644
+index 59a080a..2c9ba59 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Call.cs
-@@ -3779,6 +3779,25 @@ internal sealed partial class MethodCompiler
+@@ -434,6 +434,7 @@ internal sealed partial class MethodCompiler
+         _callIsVirtual = isCallvirt;
+         if (_unsupportedAlignedEdges is not null && TryEmitUnsupportedAlignedEdge(insn)) return;
+         var handle = SRME.EntityHandle(insn.Token);
++        if (_monoFloat) NarrowFloatArguments(handle);
+         TaintCanonicalVectorOperation(handle);
+         TaintCanonicalFixedVectorValueOperation(handle);
+         if (_constrained?.Class is { } vectorReceiver) TaintCanonicalVectorOwner(vectorReceiver);
+@@ -3779,6 +3780,25 @@ internal sealed partial class MethodCompiler
                  }
                  return;
              }
@@ -4806,7 +4904,7 @@ index 646af68..74bc153 100644
          // — every generic overload. The real bodies route through ArraySortHelper<T>.Default
          // (CreateInstanceForAnotherGenericParameter: a runtime type-loader operation with no
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
-index 3806712..b001185 100644
+index 3806712..c9d0b1d 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Newobj.cs
 @@ -493,8 +493,10 @@ internal sealed partial class MethodCompiler
@@ -4821,7 +4919,15 @@ index 3806712..b001185 100644
              }
              foreach (var (arr, buf) in charArrWritebacks)
                  Emit($"dn2cpp_pinvoke_chararr_from_ansi({arr}, {buf});");
-@@ -2124,6 +2126,8 @@ internal sealed partial class MethodCompiler
+@@ -805,6 +807,7 @@ internal sealed partial class MethodCompiler
+         // The raw ctor token, for rgctx slot keying (verified before use).
+         _callSiteToken = insn.Token;
+         var handle = SRME.EntityHandle(insn.Token);
++        if (_monoFloat) NarrowFloatArguments(handle);
+         TaintCanonicalVectorOperation(handle);
+         var promiseCtor = handle.Kind == HandleKind.MemberReference
+             ? _c.TryResolveTaskLifecycleReference(_module, (MemberReferenceHandle)handle, _method.Context)
+@@ -2124,6 +2127,8 @@ internal sealed partial class MethodCompiler
                      $"{_method.DeclaringClass.FullName}.{_method.Name}: a delegate target without a preserved method identity is not supported");
              string dg = NewTemp(cls.CppStructName + "*");
              Emit($"{dg} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
@@ -4830,7 +4936,7 @@ index 3806712..b001185 100644
              Emit($"((Dn2CppObject*){dg})->type = &{cls.CppTypeInfoName};");
              Emit($"{dg}->f_target = {Cast(target, "Dn2CppObject*")};");
              Emit($"{dg}->f_method = {Cast(fnPtr, "void*")};");
-@@ -2299,7 +2303,6 @@ internal sealed partial class MethodCompiler
+@@ -2299,7 +2304,6 @@ internal sealed partial class MethodCompiler
                      _c.NoteTypeIdentityClosure(arg, keepSeed: false);
                  Emit($"{dg}->f_identity = &{_c.NoteDelegateIdentity(delegateMethod, fnPtr.DelegateVirtual)};");
              }
@@ -4909,10 +5015,23 @@ index 79e95dd..e7157af 100644
          }
          else if (name == "Address")
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-index ff096f1..20518ac 100644
+index ff096f1..5aac7cd 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-@@ -1600,8 +1600,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -502,8 +502,12 @@ internal sealed partial class MethodCompiler : IEvalStack
+         _backend = backend;
+         _intrinsics = backend?.CallIntrinsics;
+         _nullReceiverDictionaryChecks = nullReceiverDictionaryChecks;
++        _monoFloat = c.MonoFloatSemantics && c.IsUserModule(_module);
+     }
+ 
++    /// <summary>float32 arithmetic in this body follows <see cref="FloatSemantics.Mono"/>.</summary>
++    private readonly bool _monoFloat;
++
+     /// <summary>Marks <paramref name="cls"/> and its base chain as referenced so
+     /// their type-infos are emitted. Used by call intrinsics that materialize a
+     /// managed instance of a type which may not otherwise appear in a reachable
+@@ -1600,8 +1604,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string result = NewTemp("Dn2CppType*");
                  Emit($"{result} = dn2cpp_type_is_generic_type_definition(dn2cpp_type_require({owner})) ? {owner} : dn2cpp_type_get_generic_type_definition({owner});");
                  // Match stfld: publish only after lookup succeeds, then mark the actual cache object.
@@ -4922,7 +5041,7 @@ index ff096f1..20518ac 100644
                  Push(StackKind.Ref, "Dn2CppType*", result);
                  return true;
              }, "managed generic-definition cache helper");
-@@ -3287,6 +3287,27 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3287,6 +3291,27 @@ internal sealed partial class MethodCompiler : IEvalStack
                      Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
                      break;
                  }
@@ -4950,7 +5069,7 @@ index ff096f1..20518ac 100644
                  NoteFieldOwnerLayout(cls);
                  var obj = Pop();
                  // A shared-layout member is declared with the owner's erased
-@@ -3318,12 +3339,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3318,12 +3343,19 @@ internal sealed partial class MethodCompiler : IEvalStack
              {
                  var (cls, fld) = ResolveField(insn.Token, op);
                  if (TryTaskSchedulerIdStorage(fld, op)) break;
@@ -4971,7 +5090,7 @@ index ff096f1..20518ac 100644
                      break;
                  }
                  NoteFieldOwnerLayout(cls);
-@@ -3340,6 +3368,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3340,6 +3372,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // Store with the member's declared spelling — the owner's erased
                  // type when the declaring class shares its struct layout.
                  string storeType = LayoutFieldType(cls, fld);
@@ -4987,7 +5106,7 @@ index ff096f1..20518ac 100644
                  if (TryVectorStorageFieldStore(cls, fld, obj, val))
                  {
                      if (obj.Kind == StackKind.Struct) break;
-@@ -3355,13 +3392,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3355,13 +3396,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  }
                  else
                      Emit($"{FieldAccess(cls, fld, obj)} = {Cast(val, storeType)};");
@@ -5001,7 +5120,7 @@ index ff096f1..20518ac 100644
                  break;
              }
              case ILOpCode.Ldflda:
-@@ -3524,9 +3554,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3524,9 +3558,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                  EnsureCctorBefore(fld.DeclaringClass);
                  _c.NoteForceEmit(fld.DeclaringClass);
                  var staticValue = Pop();
@@ -5012,7 +5131,7 @@ index ff096f1..20518ac 100644
                  break;
              }
  
-@@ -3582,6 +3612,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3582,6 +3616,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string mt = CppTypes.StorageOf(t);
                  var val = Pop();
                  var p = Pop();
@@ -5021,7 +5140,7 @@ index ff096f1..20518ac 100644
                  if (_c.ContainsVectorStorage(t))
                  {
                      string value = NewTemp(mt);
-@@ -3591,8 +3623,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3591,8 +3627,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  else Emit(mt == ct
                      ? $"*(({ct}*)({p.Expr})) = {Cast(val, ct)};"
                      : $"*(({mt}*)({p.Expr})) = ({mt})({Cast(val, ct)});");
@@ -5030,7 +5149,7 @@ index ff096f1..20518ac 100644
                  break;
              }
  
-@@ -3641,8 +3671,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3641,8 +3675,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  var size = Pop();
                  var src = Pop();
                  var dest = Pop();
@@ -5040,7 +5159,7 @@ index ff096f1..20518ac 100644
                  break;
              }
              case ILOpCode.Initblk:
-@@ -3703,6 +3733,10 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3703,6 +3737,10 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // non-sub-word type, so other sizes are unchanged.
                  var szt = ResolveTypeToken(insn.Token);
                  TaintIfCanonAnyValue(szt, "sizeof");
@@ -5051,6 +5170,40 @@ index ff096f1..20518ac 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+diff --git a/src/Dn2Cpp.Transpiler/TranspileOptions.cs b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
+index 7df0180..eca9fad 100644
+--- a/src/Dn2Cpp.Transpiler/TranspileOptions.cs
++++ b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
+@@ -122,6 +122,10 @@ public sealed record TranspileOptions
+     /// never an environment variable — it changes the emitted C++.</summary>
+     public bool TrimReflection { get; init; }
+ 
++    /// <summary><c>--float-semantics</c>: how float32 arithmetic in user assemblies
++    /// is evaluated. It changes the emitted C++.</summary>
++    public FloatSemantics FloatSemantics { get; init; } = FloatSemantics.Ieee32;
++
+     /// <summary>Types whose reflection metadata is kept under
+     /// <c>--trim-reflection</c> (<c>--reflection-root</c>, repeatable). A root
+     /// matching no loaded type is a hard error.</summary>
+@@ -227,3 +231,18 @@ public sealed record TranspileOptions
+     /// (default) transpiles normally.</summary>
+     public string? IsaSurfaceDump { get; init; }
+ }
++
++/// <summary>How float32 arithmetic is evaluated.</summary>
++public enum FloatSemantics
++{
++    /// <summary>Every float32 operation rounds to float32, as CoreCLR and IL2CPP do.</summary>
++    Ieee32,
++
++    /// <summary>Unity's Mono (its JIT runs with <c>-O=-float32</c>): float32 operands are
++    /// evaluated in double and round to float32 only when stored to a local, argument,
++    /// field, array element or pointer, passed as an argument, returned, or converted by
++    /// <c>conv.r4</c>. A comparison, a branch join, <c>conv.r8</c> and an integer
++    /// conversion see the unrounded double. Applies to non-framework assemblies only:
++    /// the BCL here is CoreCLR's, whose float32 code assumes float32 rounding.</summary>
++    Mono,
++}
 diff --git a/third_party/bdwgc-upstream/alloc.c b/third_party/bdwgc-upstream/alloc.c
 index 9627c79..61cb889 100644
 --- a/third_party/bdwgc-upstream/alloc.c
