@@ -48,7 +48,7 @@ public:
         }
     }
 
-    // FreeType's 8-bit value of each pixel (see raster.h); `negate` flips the orientation that counts as positive.
+    // FreeType's 8-bit value of each pixel (see raster.h).
     void resolve(std::vector<uint8_t>& out) const {
         out.assign(size_t(w_) * size_t(h_), 0);
         for (int y = 0; y < h_; y++) {
