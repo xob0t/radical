@@ -104,6 +104,7 @@ public:
     bool move_position = false, move_rotation = false;
     Vector2 move_target{0, 0};
     float move_angle = 0;  // radians
+    uint32_t move_position_prep = 0, move_rotation_prep = 0;  // steps begun when each was asked (note_move)
     // Interpolation: the body's poses before and after the last step.
     Pose interp_from, interp_to;
     bool interp_valid = false;
@@ -284,6 +285,9 @@ float body_angular_velocity(Rigidbody2D* rb);  // degrees per second
 void set_body_angular_velocity(Rigidbody2D* rb, float deg);
 // Mass properties, flags and every serialized setting re-applied to its body (after a script changed one). With
 // `material`, its colliders also take up the body's new PhysicsMaterial2D (rebuilt at the next sync).
+// Rigidbody2D.MovePosition / MoveRotation set the body's move flags: call this with them, so the next step applies them
+// (a step the body isn't in the world for drops them).
+void note_move(Rigidbody2D* rb, bool position, bool rotation);
 void body_changed(Rigidbody2D* rb, bool material = false);
 // Collider changed (shape, trigger, material, offset): rebuilt now, or with `now` false at the next sync, query or mass
 // read (apply_pending_shapes). A rebuild wakes the collider's body and the bodies its old and new shapes overlap.

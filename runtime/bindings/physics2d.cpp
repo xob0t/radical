@@ -920,12 +920,14 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePosition_Injected(System.IntPtr,Unit
     if (!rb || !p || !std::isfinite(p->x) || !std::isfinite(p->y)) return;
     rb->move_position = true;
     rb->move_target = *p;
+    note_move(rb, true, false);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Angle_Injected(System.IntPtr,System.Single)", void,
               rigidbody2d_move_rotation_angle, (intptr_t self, float deg)) {
     if (Rigidbody2D* rb = body(self); rb && std::isfinite(deg)) {
         rb->move_rotation = true;
         rb->move_angle = deg * kDeg;
+        note_move(rb, false, true);
     }
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Quaternion_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
@@ -933,6 +935,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Quaternion_Injected(System.
     if (Rigidbody2D* rb = body(self); rb && q) {
         rb->move_rotation = true;
         rb->move_angle = quaternion_z_angle(q);
+        note_move(rb, false, true);
     }
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single)",
@@ -943,6 +946,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePositionAndRotation_Injected(System.
     rb->move_target = *p;
     rb->move_rotation = true;
     rb->move_angle = deg * kDeg;
+    note_move(rb, true, true);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePositionAndRotation_Quaternion_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.Quaternion&)",
               void, rigidbody2d_move_position_rotation_q, (intptr_t self, Vector2* p, Quaternion* q)) {
@@ -952,6 +956,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePositionAndRotation_Quaternion_Injec
     rb->move_target = *p;
     rb->move_rotation = true;
     rb->move_angle = quaternion_z_angle(q);
+    note_move(rb, true, true);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_linearVelocity_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rigidbody2d_get_velocity, (intptr_t self, Vector2* ret)) {

@@ -291,6 +291,7 @@ int main() {
         rb->move_position = true;
         // Within a step's maximum translation (maxTranslationSpeed 100 at 50 Hz: 2 units), as in Unity.
         rb->move_target = {0.6f, 0.8f};
+        note_move(rb, true, false);  // as Rigidbody2D.MovePosition does
         steps(1);
         const Vector3 p = k->transform()->position();
         expect(std::fabs(p.x - 0.6f) < 1e-3f && std::fabs(p.y - 0.8f) < 1e-3f,
@@ -364,12 +365,33 @@ int main() {
         const Vector3 start = m->transform()->position();
         rb->move_position = true;
         rb->move_target = {start.x + 1, start.y};
+        note_move(rb, true, false);
         steps(1);
         const Vector3 p = m->transform()->position();
         expect(std::fabs(p.x - (start.x + 1)) < 1e-4f && std::fabs(p.y - start.y) < 1e-4f,
                ("MovePosition lands on its target under gravity and damping (" + std::to_string(p.x) + ", " +
                 std::to_string(p.y) + ")").c_str());
         destroy(m);
+
+        // A MovePosition asked while the body is out of the world is dropped by the step it misses, not applied when
+        // the body comes back (the per-step passes walk only the bodies in the world).
+        GameObject* away = make_go("away", {5, 5, 0});
+        add_box(away, {1, 1});
+        Rigidbody2D* arb = add_body(away, 1);
+        steps(1);
+        player::set_active(away, false);
+        steps(1);
+        expect(!arb->body, "a deactivated body leaves the world");
+        arb->move_position = true;
+        arb->move_target = {9, 9};
+        note_move(arb, true, false);
+        steps(1);
+        player::set_active(away, true);
+        steps(1);
+        const Vector3 ap = away->transform()->position();
+        expect(arb->body && std::fabs(ap.x - 5) < 1e-4f && std::fabs(ap.y - 5) < 1e-4f,
+               "a MovePosition asked out of the world is dropped by the step it missed");
+        destroy(away);
 
         GameObject* bare = make_go("bare", {0, 3, 0});
         Rigidbody2D* brb = add_body(bare);
