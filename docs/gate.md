@@ -38,8 +38,10 @@ why the routes moved, and whether they moved toward the real game.
 4. **Runs.** Each route runs on both sides, each in an emptied folder, with `RADICAL_WINDOW=hidden`,
    `RADICAL_AUDIO=null`, `--frames`, `RADICAL_STATE_HASH=1` and the game's own settings (`RADICAL_FIXED_DT`, ...), at
    idle priority, at most `--jobs` (default 2) at a time. Longest routes go first.
-5. **Compare** (above). The state hash is read from `<work>/state.tsv` (`STATE f=<frame> h=<hash> n=<count>`) when the
-   engine writes it; `tools/state_diff.py` shows what moved. A route's `death` is the expected baseline death frame:
+5. **Compare** (above). The state hash is `<work>/run/state.tsv` ([run-harness.md](run-harness.md), "State hash"); the
+   row gives its first differing frame, and `tools/state_diff.py <base run> <candidate run>` shows what moved
+   (`RADICAL_STATE_HASH_DETAIL=<frame>` dumps per-object values). It covers the engine's objects: for a game that
+   keeps its state in managed code (T2D), screenshots and exceptions are what count. A route's `death` is the expected baseline death frame:
    when the base side doesn't reach it, the row says so (the baseline in the port's docs is stale, or main moved).
 
 Builds take a lock in the gate cache, so two gates on one PC build one at a time; their runs don't share anything.

@@ -12,7 +12,7 @@ both sides run the same GameAssembly. Every route then runs on both sides, hidde
 game's deterministic settings (RADICAL_FIXED_DT, ...), at most --jobs radical.exe at a time, each in an empty folder.
 
 The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
-RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/state.tsv, when the engine writes it), screenshots at
+RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
 the route's frames byte for byte, and the boss's death frame. The report (report.md, report.json in the run folder)
 gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed). Exit 0 only when
 every route passes.
@@ -236,6 +236,31 @@ class Builder:
         tmp.rename(out)
         return out / EXE
 
+    def dn2cpp(self, commit):
+        """A dn2cpp checkout pinned for `commit`: the pinned base with that commit's dn2cpp-radical.patch applied, one
+        per patch, in the gate cache (never another checkout's work/dn2cpp, which may be at another patch)."""
+        patch = subprocess.run(["git", "show", f"{commit}:tools/dn2cpp-radical/dn2cpp-radical.patch"], cwd=REPO,
+                               capture_output=True, check=True).stdout
+        base = re.search(r'DN2CPP_BASE = "([0-9a-f]{40})"', git(REPO, "show", f"{commit}:tools/recovered/vita.py"))[1]
+        key = hashlib.sha256(base.encode() + b"\n" + patch).hexdigest()[:16]
+        where = self.cache / "dn2cpp" / key
+        ready = where.with_name(key + ".ready")  # outside the checkout: the pin check reads untracked files
+        if ready.is_file():
+            return where
+        shutil.rmtree(where, ignore_errors=True)
+        src = self.radical_main / "work" / "dn2cpp"
+        origin = str(src) if (src / ".git").exists() else "https://github.com/takuma-komatsu/dn2cpp"
+        log(f"making a dn2cpp checkout at {base[:10]} + the patch of {commit[:10]} in {where}")
+        where.parent.mkdir(parents=True, exist_ok=True)
+        git(where.parent, "clone", "-q", "-c", "core.autocrlf=false", "--no-checkout", origin, str(where))
+        git(where, "checkout", "-q", "--detach", base)
+        pfile = where.parent / f"{key}.patch"
+        pfile.write_bytes(patch)
+        git(where, "apply", "--whitespace=nowarn", str(pfile))
+        pfile.unlink()
+        ready.write_text(commit + "\n", encoding="utf-8")
+        return where
+
     def game_assembly(self, game, entry, port, port_commit, commit):
         rt = entry["runtime"]
         if rt["kind"] == "prebuilt":
@@ -252,11 +277,8 @@ class Builder:
             return {"dir": out, "il2cpp_data": None, "key": key[:16]}
         ensure_worktree(REPO, self.src, commit)
         pwt = ensure_worktree(port, self.wt_root / entry["port"] / "gate-src", port_commit)
-        env = dict(os.environ, RADICAL_ROOT=str(self.src))
+        env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)))
         env.pop("RADICAL", None)
-        dn2cpp = self.radical_main / "work" / "dn2cpp"
-        if "RADICAL_DN2CPP_ROOT" not in env and (dn2cpp / "runtime").is_dir():
-            env["RADICAL_DN2CPP_ROOT"] = str(dn2cpp)
         ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
         env.update({k: expand_vars(v, ctx) for k, v in rt.get("build_env", {}).items()})
         cmd = [expand_vars(c, ctx) for c in rt["build"]]
@@ -359,7 +381,7 @@ def collect(out, job):
                     death = int(m.group(1))
                     break
     state = []
-    for cand in (work / "state.tsv", work / "run" / "state.tsv"):
+    for cand in (work / "run" / "state.tsv", work / "state.tsv"):
         if cand.is_file():
             for ln in cand.read_text(encoding="utf-8", errors="replace").splitlines():
                 m = STATE.search(ln)
