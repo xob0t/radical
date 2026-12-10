@@ -1665,8 +1665,31 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     auto* t = static_cast<GxmTexture*>(tex);
     if (!t || !data || mip != 0 || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
-    // The GPU may still read the old texels: wait for the last scene that could (rare: textures
-    // are uploaded at load).
+    // Draws in flight may still read the old texels. An upload writes the whole of mip 0, so, as update_buffer
+    // does, it goes to fresh memory and the old memory is retired behind the last scene that read it: the texture's
+    // descriptor points at the new texels for later draws, the draws already recorded keep the old ones (what they
+    // saw when they were made), and the CPU doesn't wait for the GPU. A texture changed every frame (Texture2D.Apply
+    // in an Update) otherwise drains the GPU each time. Render targets keep their memory (their surfaces point at
+    // it); a texture over kRenameMaxBytes, or fresh memory not to be had without evicting, waits as before.
+    constexpr size_t kRenameMaxBytes = size_t(4) << 20;
+    if (t->last_use && !fence_done(t->last_use) && !t->is_color_target && !t->is_depth_target && !t->tiled &&
+        t->mem.size <= kRenameMaxBytes) {
+        Allocation fresh = alloc(0, t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT, !t->desc.fast_memory_only,
+                                 AllocKind::Texture, false);
+        if (fresh) {
+            sceGxmTextureSetData(&t->tex, fresh.ptr);
+            // The units it is bound to hold the old descriptor: the next draw binds it again.
+            for (int s = 0; s < 2; s++)
+                for (int u = 0; u < kSlots; u++)
+                    if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+            retire(t->mem, t->last_use);
+            t->mem = fresh;
+            t->last_use = 0;
+            if (counters().texture_renames++ == 0)
+                RLOG("gxm", "texture upload while draws in flight read it (%dx%d): fresh memory, no wait", w, h);
+        }
+    }
+    // Otherwise wait for the last scene that could read it.
     if (t->last_use && !fence_done(t->last_use) && (!finish() || !fence_done(t->last_use))) {
         RERROR("gxm", "texture upload dropped: the GPU may still read the texture");
         return;

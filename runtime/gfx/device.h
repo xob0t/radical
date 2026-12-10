@@ -442,6 +442,7 @@ struct Counters {
     uint64_t texture_binds = 0;    // actual SRV texture bind calls issued
     uint64_t cb_uploads = 0;       // actual constant-buffer Map/Unmap uploads issued
     uint64_t copies = 0;           // copy_texture and copy_backbuffer calls
+    uint64_t texture_renames = 0;  // uploads to a texture draws in flight read, given fresh memory instead of a wait
 };
 Counters& counters();
 
