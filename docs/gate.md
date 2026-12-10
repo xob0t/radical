@@ -54,10 +54,13 @@ beside it in the local config folder), and runs the rest here. Colab runs Linux 
 
 ## Tiers
 
-| Tier | Covers | Time (warm caches, 2 jobs) |
+| Tier | Covers | Time on a warm cache, 2 jobs |
 |---|---|---|
-| `fast` | Rubinite: the title, the warp and 600 frames of BeastLevel and of EyesTreeLevel (1,500 frames each). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | a few minutes |
-| `full` | Rubinite: the nine boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table). T2D: level 1. Each private port's check route. | about half an hour |
+| `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 1 minute |
+| `full` | Rubinite: the nine boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table). T2D: level 1. Each private port's check route. | about 6 minutes for Rubinite's nine |
+
+A cold cache adds the builds: radical.exe about 9 minutes from scratch (a minute or two after a small change), Rubinite's
+GameAssembly about 12, a private port's 3 to 5.
 
 Use `fast` while working and `full` before a PR that touches physics, timing, animation, scripting order or rendering.
 
@@ -119,6 +122,14 @@ All optional (`docs/local-config.md`):
 
 Defaults: the cache is `%LOCALAPPDATA%\radical\gate-cache` (`~/.cache/radical/gate-cache` elsewhere); the worktrees go
 in `<base>/worktrees/<repo>/gate-src` when checkouts live in `<base>/projects/`, else in the cache.
+
+## Known limits
+
+- **Display size.** With `RADICAL_WINDOW=hidden`, a game whose PlayerSettings start full screen (Rubinite) gets the
+  monitor's size. Rubinite's win routes aim the mouse in 1920x1080 coordinates, so on a PC whose monitor is another
+  size the attacks miss and the bosses don't die: the row says `base death None ≠ baseline <n>`. Both sides run the
+  same way, so the A/B is still valid; only the comparison with the port's death-frame table isn't. Pinning the
+  display size for deterministic runs needs an engine change (follow-up).
 
 ## Not yet
 
