@@ -52,9 +52,11 @@ Builds take a lock in the gate cache, so two gates on one PC build one at a time
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
 (`--no-dxvk`), so its rows compare traces, death frames and exit codes; they are never compared with Windows runs.
 
-**Untested.** The first try failed inside the Colab tool while it set up the VM ("Session 'pool-3' not found"), and
-the CPU pool was full the two times after. Treat `--colab` as a first draft until a run has gone through; it doesn't
-pass `--machine`, and it doesn't hand the Colab tool a game's `staged` files.
+The gate uploads a game's `staged` files with the Colab tool's `--upload-env` (Rubinite's FMOD events table:
+without it Colab's runs never reach a boss either). They come from the gate's worktree of the port, so run the gate on
+the game once without `--colab` first. The Colab tool reuses a port's `work/recovered/*/linked` only when its
+`link-provenance.json` names the current game pack; a `linked/` made before a game update is rebuilt, or refused when
+given with `--linked`.
 
 ## Tiers
 

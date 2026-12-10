@@ -511,6 +511,8 @@ def colab_route(job):
         if k not in ("RADICAL_FIXED_DT", "RADICAL_SYSTEM_LANGUAGE"):
             cmd += ["--env", f"{k}={v}"]
     cmd += ["--env", "RADICAL_STATE_HASH=1"]
+    for k, v in job.get("staged", {}).items():  # the port's staged build outputs (Rubinite's FMOD events table)
+        cmd += ["--upload-env", f"{k}={v}"]
     for p in job["traces"]:
         cmd += ["--trace-prefix", p]
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
@@ -650,7 +652,12 @@ def main(argv=None):
         if colab_games:  # the port's own worktree, at the port commit, for colab_build.py
             for g, e, port, pc, _ in plan:
                 if g in colab_games:
-                    ensure_worktree(port, b.wt_root / e["port"] / "gate-src", pc)
+                    pwt = ensure_worktree(port, b.wt_root / e["port"] / "gate-src", pc)
+                    for st in e.get("runtime", {}).get("staged", []):
+                        if not (pwt / st["path"]).exists() and not st.get("optional"):
+                            raise SystemExit(
+                                f"{g}: --colab needs {pwt / st['path']} ({st['env']}), which the port's build writes; "
+                                f"run the gate on {g} once without --colab to build it")
     runtime = ", ".join(f"{g} GA {built['base'][1][g]['key']}" + (
         "" if built['base'][1][g]['key'] == built['candidate'][1][g]['key'] else f"→{built['candidate'][1][g]['key']}")
         for g, *_ in plan if g not in colab_games) or "colab"
@@ -661,6 +668,9 @@ def main(argv=None):
             if g in colab_games:
                 colab_jobs.append({"game": g, "name": rn, "route": r, "env": e.get("env", {}),
                                    "traces": e.get("traces", []), "port_wt": b.wt_root / e["port"] / "gate-src",
+                                   "staged": {st["env"]: str(b.wt_root / e["port"] / "gate-src" / st["path"])
+                                              for st in e.get("runtime", {}).get("staged", [])
+                                              if (b.wt_root / e["port"] / "gate-src" / st["path"]).exists()},
                                    "radical": REPO if a.candidate == "WORKTREE" else (
                                        Path(a.candidate) if Path(a.candidate).is_dir() else REPO),
                                    "base_ref": base_commit,
