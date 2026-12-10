@@ -53,6 +53,14 @@ class CompareTest(unittest.TestCase):
         self.assertIn("base death 5 ≠ baseline 9", r["notes"])
 
 
+class ReportTest(unittest.TestCase):
+    def test_a_first_diff_at_frame_0_is_shown(self):
+        md = gate.report_md([{"game": "g", "route": "r", "frames": 9, "status": "DIFF", "first": 0, "notes": [],
+                              "death": (None, None)}], {"base": "b", "candidate": "c", "tier": "fast", "runtime": "x",
+                                                        "elapsed": "1 min"})
+        self.assertIn("| **DIFF** | 0 |", md)
+
+
 class CollectTest(unittest.TestCase):
     def test_reads_log_state_and_shots(self):
         with tempfile.TemporaryDirectory() as d:
@@ -70,6 +78,24 @@ class CollectTest(unittest.TestCase):
             self.assertEqual(f["traces"][0], "RUB_TRACE f=2 boss hp=3")
             self.assertEqual(f["state"], [(1, "00ff"), (2, "0a0b")])
             self.assertEqual(list(f["shots"]), ["shot-100-backbuffer.png"])
+
+
+class StageTest(unittest.TestCase):
+    def test_copies_files_and_folders_and_skips_optional_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            pwt, dest = Path(d) / "port", Path(d) / "cache"
+            (pwt / "work" / "fmod").mkdir(parents=True)
+            (pwt / "work" / "fmod" / "events.json").write_text("{}", encoding="utf-8")
+            (pwt / "work" / "skins").mkdir()
+            (pwt / "work" / "skins" / "a.bin").write_bytes(b"x")
+            gate.Builder.stage([{"env": "EVENTS", "path": "work/fmod/events.json"},
+                                {"env": "SKINS", "path": "work/skins"},
+                                {"env": "VIDEO", "path": "work/video", "optional": True}], pwt, dest)
+            self.assertEqual((dest / "staged" / "EVENTS").read_text(encoding="utf-8"), "{}")
+            self.assertTrue((dest / "staged" / "SKINS" / "a.bin").is_file())
+            self.assertFalse((dest / "staged" / "VIDEO").exists())
+            with self.assertRaises(SystemExit):
+                gate.Builder.stage([{"env": "X", "path": "work/missing"}], pwt, dest)
 
 
 class RegistryTest(unittest.TestCase):

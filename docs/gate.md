@@ -26,7 +26,8 @@ why the routes moved, and whether they moved toward the real game.
 
 1. **Sides.** `--candidate` is `WORKTREE` (default: this checkout as it is, uncommitted and untracked files included,
    snapshotted as a commit object without touching the checkout), a ref, or a path to another Radical checkout.
-   `--base` is a ref (default `origin/main`).
+   `--base` is a ref (default `origin/main`). Worktrees share `origin/main`, and any agent's fetch moves it; to gate
+   exactly what a branch adds, pass its merge-base (`--base $(git merge-base HEAD origin/main)`).
 2. **radical.exe per side,** built in the gate's own Radical worktree (`<worktrees>/radical/gate-src`) at that side's
    commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`). A
    side whose trees are unchanged is never rebuilt, so a change outside those trees runs the same binary on both sides.
@@ -51,6 +52,17 @@ Builds take a lock in the gate cache, so two gates on one PC build one at a time
 `--colab` A/Bs the games whose entry has `"colab": true` on Colab, through the Colab tool's `run --ab` (its README is
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
 (`--no-dxvk`), so its rows compare traces, death frames and exit codes; they are never compared with Windows runs.
+
+The Colab tool builds its own GameAssembly on the VM. The gate hands it the game's linked assemblies with
+`--linked` and its `staged` files with `--upload-env` (Rubinite's FMOD events table: without it Colab's runs never
+reach a boss either), both from the base side's cached GameAssembly (`keep` and `staged` in the runtime entry,
+`colab_linked` names the linked folder), and the pack and routes from a worktree of the port at the port's commit
+(`<worktrees>/<port>/gate-<commit>`) that nothing rebuilds. So a Colab run never reads the gate's `gate-src`
+worktrees, which another gate may be resetting or rebuilding. The base side's GameAssembly is built here once when it
+isn't cached. Rubinite's full tier on Colab: about 22 minutes with 2 jobs, most of it waiting for a VM; each route is
+2 to 8 minutes, and the base side comes from the Colab tool's baseline cache when it has run before. The Colab tool reuses a port's `work/recovered/*/linked` only when its
+`link-provenance.json` names the current game pack; a `linked/` made before a game update is rebuilt, or refused when
+given with `--linked`.
 
 ## Tiers
 
@@ -94,7 +106,12 @@ over it; no private details go in this repo):
   config only).
 - `runtime`: `dn2cpp` with the port's `build` command (run in the port worktree; `{python}` is this Python;
   `build_env` adds variables) and the folder it writes `GameAssembly.dll` to; or `prebuilt` with `game_assembly` (and
-  `il2cpp_data`) in the port checkout.
+  `il2cpp_data`) in the port checkout. `staged` lists other files the port's build writes that its runs need, each
+  as `{"env": <variable>, "path": <file or folder in the port worktree>}` (`"optional": true` when a run can do
+  without it). They are kept beside the cached GameAssembly and passed to every run as those variables. Rubinite's
+  FMOD events table is one: without `RUBINITE_FMOD_EVENTS`, its routes play differently and no boss dies.
+  `keep` lists more build outputs to keep with it (paths in the port worktree, mirrored under the cache entry's
+  `port/`), and `colab_linked` the one of them that is the linked assemblies `--colab` hands the Colab tool.
 - `env`: the game's deterministic settings. Every run also gets hidden, null audio and `RADICAL_STATE_HASH=1`.
 - `traces`: log prefixes whose lines are compared in order (the first differing line gives the frame from its `f=`).
   `death`: the trace prefix whose first `dead=True` line is the boss's death frame.
@@ -122,14 +139,6 @@ All optional (`docs/local-config.md`):
 
 Defaults: the cache is `%LOCALAPPDATA%\radical\gate-cache` (`~/.cache/radical/gate-cache` elsewhere); the worktrees go
 in `<base>/worktrees/<repo>/gate-src` when checkouts live in `<base>/projects/`, else in the cache.
-
-## Known limits
-
-- **Display size.** With `RADICAL_WINDOW=hidden`, a game whose PlayerSettings start full screen (Rubinite) gets the
-  monitor's size. Rubinite's win routes aim the mouse in 1920x1080 coordinates, so on a PC whose monitor is another
-  size the attacks miss and the bosses don't die: the row says `base death None ≠ baseline <n>`. Both sides run the
-  same way, so the A/B is still valid; only the comparison with the port's death-frame table isn't. Pinning the
-  display size for deterministic runs needs an engine change (follow-up).
 
 ## Not yet
 

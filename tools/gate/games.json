@@ -8,7 +8,15 @@
       "runtime": {
         "kind": "dn2cpp",
         "build": ["{python}", "-I", "recovered/build.py", "--arch", "x64", "--backend", "dn2cpp"],
-        "game_assembly": "work/recovered-build/x64-dn2cpp"
+        "game_assembly": "work/recovered-build/x64-dn2cpp",
+        "staged": [
+          {"env": "RUBINITE_FMOD_EVENTS", "path": "work/fmod/events.json"},
+          {"env": "RUBINITE_SPRITESKIN", "path": "work/spriteskin", "optional": true},
+          {"env": "RUBINITE_VIDEO", "path": "work/video", "optional": true}
+        ],
+        "keep": ["work/recovered/x64-release-dn2cpp/linked", "work/recovered/x64-release-dn2cpp/link-provenance.json",
+                 "work/recovered/x64-release-dn2cpp/persistent-calls.tsv"],
+        "colab_linked": "work/recovered/x64-release-dn2cpp/linked"
       },
       "env": {
         "RADICAL_FIXED_DT": "50",
