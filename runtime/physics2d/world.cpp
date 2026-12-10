@@ -1193,7 +1193,8 @@ std::unordered_map<const b2Contact*, std::pair<b2Vec2, b2Vec2>> g_presolve;
 class Filter final : public b2ContactFilter {
 public:
     bool ShouldCollide(b2Fixture* fa, b2Fixture* fb) override {
-        if (fa->IsSensor() || fb->IsSensor()) return false;  // triggers: overlap tests of our own
+        // Triggers: overlap tests of our own. (Their proxies make no pairs either: ensure_world's SetSensorPairs.)
+        if (fa->IsSensor() || fb->IsSensor()) return false;
         return may_contact(detail::collider_of(fa), detail::collider_of(fb));
     }
 };
@@ -1257,6 +1258,9 @@ b2World* ensure_world() {
     read_settings_once();
     g_world = new b2World(b2Vec2(g_settings.gravity.x, g_settings.gravity.y));
     g_world->SetContactFilter(&g_filter);
+    // Filter rejects every pair with a trigger (trigger_pairs tests their overlaps): their broad-phase proxies stay
+    // in the tree for queries and ray casts but out of Box2D's pair finding (physics2d.cmake).
+    g_world->SetSensorPairs(false);
     g_world->SetContactListener(&g_listener);
     g_world->SetAutoClearForces(true);
     g_dirty_all = true;

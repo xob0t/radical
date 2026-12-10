@@ -13,7 +13,8 @@
 //   callbacksOnDisable off; a handler destroying a collider drops the later Enter about it;
 // - Collision2D's relative velocity is the impact's; no collision Stay while asleep;
 // - layerOverridePriority settles conflicting include/exclude; simulationLayers hold bodies still;
-// - overlaps by increasing z, the distance normal from B to A, a capsule's mass, SetActive leaving queries at once.
+// - overlaps by increasing z, the distance normal from B to A, a capsule's mass, SetActive leaving queries at once;
+// - Box2D's no-pair sensor proxies (physics2d.cmake): no sensor contacts, queries still find sensors.
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -1627,6 +1628,67 @@ int main() {
         expect(shot_through(1, 0, 0, false, false), "a fast Discrete body passes through a Discrete kinematic wall");
         expect(!shot_through(1, 1, 0, false, true), "a fast Continuous kinematic wall hits a Discrete body at rest");
         expect(shot_through(1, 0, 0, false, true), "a fast Discrete kinematic wall passes through a Discrete body");
+    }
+
+    // Box2D's no-pair sensor proxies (runtime/physics2d/physics2d.cmake), on bare worlds with Box2D's default filter:
+    // with SetSensorPairs(false) a sensor overlapping a solid forms no contact but queries still find it; made solid,
+    // it pairs again; the setting applies to sensors already in the world.
+    {
+        struct World {
+            b2World w{b2Vec2(0, 0)};
+            b2Body* sensor_body = nullptr;
+            b2Fixture* sensor = nullptr;
+            explicit World(bool sensor_pairs, bool set_after) {
+                if (!set_after) w.SetSensorPairs(sensor_pairs);
+                b2BodyDef gd;
+                b2PolygonShape box;
+                box.SetAsBox(2, 2);
+                w.CreateBody(&gd)->CreateFixture(&box, 0);
+                b2BodyDef bd;
+                bd.type = b2_dynamicBody;
+                bd.position = {0.5f, 0.5f};
+                sensor_body = w.CreateBody(&bd);
+                b2FixtureDef fd;
+                fd.shape = &box;
+                fd.isSensor = true;
+                fd.density = 1;
+                sensor = sensor_body->CreateFixture(&fd);
+                if (set_after) w.SetSensorPairs(sensor_pairs);
+            }
+            int found() {
+                struct Q final : b2QueryCallback {
+                    const b2Fixture* want = nullptr;
+                    int n = 0;
+                    bool ReportFixture(b2Fixture* f) override {
+                        n += f == want;
+                        return true;
+                    }
+                } q;
+                q.want = sensor;
+                b2AABB a;
+                a.lowerBound = {-1, -1};
+                a.upperBound = {1, 1};
+                w.QueryAABB(&q, a);
+                return q.n;
+            }
+        };
+        World paired(true, false);
+        paired.w.Step(1.0f / 60, 8, 3);
+        expect(paired.w.GetContactCount() == 1, "Box2D: a sensor pairs with the ground by default");
+        World np(false, false);
+        np.w.Step(1.0f / 60, 8, 3);
+        expect(np.w.GetContactCount() == 0 && np.found() == 1,
+               "Box2D: SetSensorPairs(false): no sensor contact, QueryAABB still finds the sensor");
+        np.sensor_body->SetTransform({0.7f, 0.5f}, 0);
+        np.w.Step(1.0f / 60, 8, 3);
+        expect(np.w.GetContactCount() == 0 && np.found() == 1, "Box2D: and none after the sensor moves");
+        np.sensor->SetSensor(false);
+        np.w.Step(1.0f / 60, 8, 3);
+        expect(np.w.GetContactCount() == 1, "Box2D: the sensor made solid pairs again");
+        World late(false, true);
+        late.w.Step(1.0f / 60, 8, 3);
+        expect(late.w.GetContactCount() == 0 && late.found() == 1,
+               "Box2D: SetSensorPairs(false) applies to sensors already in the world");
     }
 
     if (g_failures) {
