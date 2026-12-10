@@ -105,7 +105,9 @@ def stutter(sel, shots=()):
     1% of frames, at least one) and the longest frame; and the dropped frames: with the Vita's disp_ columns, the
     vblanks that repeated a picture (disp_missed, from the display's own flips) and the longest a picture stayed on
     screen (disp_max_ms); without them, estimated from frame_ms as the vblanks each frame took past its first. Per
-    minute of the frames' wall time. The display's flips trail the frames by up to two (the display queue), so a range
+    minute of the frames' wall time. With the display columns there is also the on-screen 1% low: the same over the
+    times the pictures stayed on screen (each row's longest, disp_max_ms, and its other flips sharing the rest of its
+    vblanks), which leaves out the frame-interval jitter the display queue absorbed. The display's flips trail the frames by up to two (the display queue), so a range
     should start and end a few frames from a stall it is meant to count. A screenshot's frame and the few after it
     (tooling_frames) are left out of the display figures: the game didn't make those repeats."""
     if not sel:
@@ -123,9 +125,22 @@ def stutter(sel, shots=()):
         if vblanks > 0:
             seconds = vblanks * VBLANK_MS / 1000.0
         shown_max = max((r.get('disp_max_ms', 0) for r in game), default=0.0)
+        # The pictures' times on screen: each row's longest, and the rest of its vblanks shared by its other flips.
+        shown = []
+        for r in game:
+            flips, vb = int(r.get('disp_flips', 0)), r.get('disp_vblanks', 0)
+            if flips <= 0 or vb <= 0:
+                continue
+            longest = r.get('disp_max_ms', 0)
+            shown.append(longest)
+            if flips > 1:
+                shown += [max(0.0, vb * VBLANK_MS - longest) / (flips - 1)] * (flips - 1)
+        slow_shown = sorted(shown, reverse=True)[:max(1, len(shown) // 100)]
+        low1_shown = 1000.0 * len(slow_shown) / sum(slow_shown) if shown and sum(slow_shown) > 0 else None
     else:
         dropped = sum(max(0, round(v / VBLANK_MS) - 1) for v in intervals)
         shown_max = None
+        low1_shown = None
     mean_slow = sum(slow) / len(slow)
     return {
         'interval_col': col,
@@ -133,6 +148,7 @@ def stutter(sel, shots=()):
         'frame_p99': quantile(intervals, 0.99),
         'frame_max': max(intervals),
         'low1_fps': 1000.0 / mean_slow if mean_slow > 0 else 0.0,
+        'low1_shown_fps': low1_shown,
         'over_33': sum(1 for v in intervals if v > 2 * VBLANK_MS),
         'over_50': sum(1 for v in intervals if v > 50.0),
         'dropped_source': 'display' if disp else 'estimated',
@@ -147,8 +163,11 @@ def stutter(sel, shots=()):
 def stutter_text(st):
     """One line for stutter()'s figures."""
     shown = f", the longest on screen {st['shown_max_ms']:.1f} ms" if st['shown_max_ms'] is not None else ''
+    low = f"1% low {st['low1_fps']:.1f} fps"
+    if st.get('low1_shown_fps') is not None:
+        low += f" (on screen {st['low1_shown_fps']:.1f})"
     return (f"frame interval ({st['interval_col']}) p50 {st['frame_p50']:.2f} p99 {st['frame_p99']:.2f} max "
-            f"{st['frame_max']:.1f} ms, 1% low {st['low1_fps']:.1f} fps, {st['over_33']} frames over 33 ms "
+            f"{st['frame_max']:.1f} ms, {low}, {st['over_33']} frames over 33 ms "
             f"({st['over_50']} over 50); {st['dropped']:.0f} dropped frames ({st['dropped_source']}), "
             f"{st['dropped_per_min']:.1f} a minute{shown}")
 

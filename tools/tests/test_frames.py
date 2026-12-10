@@ -146,6 +146,8 @@ class FramesTest(unittest.TestCase):
         rc, out = self.run_main(header + "".join(rows))
         self.assertEqual(rc, 0)
         self.assertIn("4 dropped frames (display), 4.0 a minute, the longest on screen 50.0 ms", out)
+        # The on-screen 1% low: the 36 slowest of 3600 pictures, the two at 50 ms and 34 at 16.68.
+        self.assertIn(f"(on screen {1000.0 * 36 / (2 * 50.04 + 34 * 16.68):.1f})", out)
         self.assertNotIn("disp_missed", out)  # not listed among the peaks
 
     def test_stutter_leaves_out_screenshots(self):
