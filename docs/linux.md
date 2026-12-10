@@ -29,7 +29,7 @@ Most of Radical is portable C++17 shared with Windows and PS Vita. The Linux x86
 | **Audio** (`runtime/audio/output.cpp`) | Landed | `RADICAL_AUDIO=null` and `RADICAL_AUDIO=wav:<path>` work out of the box (Phase 3 planned: PipeWire/PulseAudio or SDL desktop audio) |
 | **Input** (`runtime/input/input_headless.cpp`) | Landed (#301) | Null hardware devices with full `RADICAL_INPUT_SCRIPT` support (Phase 3 planned: desktop keyboard/mouse/gamepad) |
 | **Host & loader** (`hosts/common/host_common.cpp`, `hosts/linux/main.cpp`) | Landed (#301) | Shared OS-neutral desktop host in `hosts/common/host_common.cpp` + thin Linux OS layer in `hosts/linux/main.cpp`: `dlopen(RTLD_NOW \| RTLD_LOCAL)` / `dlsym` / `dl_iterate_phdr`, portable `radical::Sha256`, POSIX paths/env, `sigaltstack` + `sigaction` + `backtrace()` |
-| **Renderer** (`runtime/gfx/`) | Landed (#301, #315) | `runtime/gfx/null/device_null.cpp` when DXVK-native is absent; `runtime/gfx/d3d11/device_d3d11.cpp` compiled against **DXVK-native** + Vulkan / **Mesa lavapipe** in offscreen headless mode (no swapchain/window) when present |
+| **Renderer** (`runtime/gfx/`) | Landed (#301, #315) | `runtime/gfx/null/device_null.cpp` when DXVK-native is absent; `runtime/gfx/d3d11/device_d3d11.cpp` compiled against **DXVK-native** + Vulkan / **Mesa lavapipe** in offscreen headless mode (offscreen back buffer; a tiny hidden swap chain only ends DXVK's frames) when present |
 | **GameAssembly** (`dn2cpp` Linux `.so`) | Planned (pipeline) | `dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` (`visibility("default")`) and `Il2CppNativeChar = char`, and `dn2cpp_radical.cpp` has the `dlsym` P/Invoke path; first-class Linux `GameAssembly.so` compilation in `tools/recovered/build.py` is planned |
 
 ## 2. Renderer Design: DXVK-Native + Mesa Lavapipe
@@ -60,7 +60,7 @@ Most of Radical is portable C++17 shared with Windows and PS Vita. The Linux x86
 - **CMake discovery & shipping:** Because DXVK is a Meson project rather than CMake, Radical does not vendor it or pull it implicitly with `FetchContent`; instead CMake discovers an installed DXVK-native prefix via `-DRADICAL_DXVK_NATIVE_DIR=<prefix>` (failing at configure time if `libdxvk_d3d11`/`libdxvk_dxgi` or `d3d11.h` is missing) or `pkg-config` (`dxvk-d3d11`, `dxvk-dxgi`), falling back to `device_null.cpp` when absent so non-GPU builds stay fast and dependency-free.
   `runtime/render/render.cmake` sets `DT_RPATH` (`-Wl,--disable-new-dtags -Wl,-rpath,$ORIGIN -Wl,-rpath,<dxvk_lib_dir>`) so transitive `libdxvk_d3d11 -> libdxvk_dxgi` works both in the build tree and when shipping `libdxvk_d3d11.so*` and `libdxvk_dxgi.so*` directly beside `radical` (no `LD_LIBRARY_PATH` needed).
 
-### Headless Offscreen Path (No Window / No Swapchain)
+### Headless Offscreen Path (No Visible Window)
 When `RADICAL_WINDOW=hidden` on Linux (the default for headless builds; `normal`/`noactivate` logs a one-time warning and renders offscreen):
 - Default `DXVK_WSI_DRIVER` to `SDL2` if unset and dynamically `dlopen("libSDL2-2.0.so.0")` to call `SDL_Init(SDL_INIT_VIDEO)` before `D3D11CreateDevice`. DXVK-native's SDL2 WSI queries Vulkan instance extensions via SDL2, which requires an X11 or Wayland display server (SDL2's `dummy` and `offscreen` drivers do not expose Vulkan extensions). On display-less servers, containers, or CI/Colab VMs, wrap runs in `xvfb-run -a`:
   ```bash
@@ -69,9 +69,16 @@ When `RADICAL_WINDOW=hidden` on Linux (the default for headless builds; `normal`
     xvfb-run -a ./build/radical --game ... --frames 300
   ```
   Radical keeps zero build-time SDL2 dependency. If no GPU device can be created, Radical logs an error and exits non-zero when `RADICAL_RENDER_SHOT` is set.
-- Call `D3D11CreateDevice` directly with no `IDXGISwapChain` and no Radical-owned window.
+- Call `D3D11CreateDevice` directly with no `IDXGISwapChain`; the game renders into an offscreen back buffer (next item), not into a window.
 - Allocate the backbuffer (`bb_tex_`) as a regular offscreen `ID3D11Texture2D` (`DXGI_FORMAT_R8G8B8A8_UNORM`, `D3D11_USAGE_DEFAULT`, `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE`) paired with an offscreen depth-stencil texture; creation failures log the `HRESULT` and fail device init.
-- `present()` calls `ctx_->Flush()`.
+- `present()` presents a 16x16 swap chain on a hidden SDL2 window, made through DXVK's own presenter interface
+  (`IDXGIVkSwapChainFactory`, not DXGI) and never drawn into. DXVK ends a frame only in a swap chain's Present: without
+  one, a context recycles none of its descriptor sets (up to ~98,000 of them) and the CPU can run any number of frames
+  ahead of the GPU. On lavapipe every descriptor set is its own memory mapping, so long runs hit `vm.max_map_count`
+  (65530) and crashed in `vkAllocateDescriptorSets`. With the frame swap chain the CPU stays within DXVK's frame latency
+  of the GPU, as with a window on Windows, so a lavapipe run takes the time lavapipe needs to render every frame.
+  DXGI's own swap chain isn't used because its Present divides by the display's refresh rate, which is 0 Hz on Xvfb. If
+  the window or swap chain can't be made (no SDL2 WSI), `present()` falls back to `ctx_->Flush()` and logs a warning.
 - `read_pixels()` and `copy_backbuffer()` use the existing `D3D11_USAGE_STAGING` copy + `Map` path unchanged, so `RADICAL_RENDER_SHOT` and GrabPass work identically to Windows.
 - `resize()` recreates the offscreen color and depth textures.
 
