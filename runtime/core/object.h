@@ -45,6 +45,10 @@ enum class ClassID : int32_t {
     MonoBehaviour = 114,
     MonoScript = 115,
     AnimatorOverrideController = 221,
+    // AudioMixer assets (runtime/audio/audio_mixer.h): the ids a build stores them under.
+    AudioMixer = 241,
+    AudioMixerGroup = 243,
+    AudioMixerSnapshot = 245,
     RectTransform = 224,
     PlayableDirector = 320,
     // Assets (runtime/assets).
@@ -1046,6 +1050,9 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
         case ClassID::RenderSettings:
+        case ClassID::AudioMixer:
+        case ClassID::AudioMixerGroup:
+        case ClassID::AudioMixerSnapshot:
             return false;
         default:
             return true;

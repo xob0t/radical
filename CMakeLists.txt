@@ -486,6 +486,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
+  # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.
+  radical_add_test(audio_mixer SOURCES tests/audio/audio_mixer_test.cpp RUNTIME BUILD_DIR)
   # CreateFsb5Clip() sync vs async policies (pre-start, post-start, startup-failure fallbacks), TRACE=1, and handle release.
   radical_add_test(fsb5_clip_policy SOURCES tests/audio/fsb5_clip_policy_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME fsb5_clip_policy_frame_driven

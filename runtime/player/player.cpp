@@ -5711,6 +5711,8 @@ int run(const Options& options) {
         }
         {
             profile::Scope timed(audio_frame);
+            // AudioMixer snapshot transitions and Play On Awake, then the frame's mix (frame-driven runs).
+            audio::update_frame(float(state.delta_time), float(state.unscaled_delta_time));
             audio::end_frame(state.unscaled_delta_time);
         }
         player_loop::end_frame();

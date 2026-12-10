@@ -15,6 +15,7 @@
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "audio/audio_mixer.h"
 #include "audio/bank_io.h"
 #include "audio/output.h"
 #include "audio/worker_log.h"
@@ -503,6 +504,76 @@ std::string bank_basename(const std::string& path) {
 
 }  // namespace
 
+namespace {
+
+// AudioSource from a scene or a prefab: the fields the mixer plays by. Unity 6.3 keeps the clip in m_Resource (an
+// AudioResource), earlier versions in m_audioClip.
+struct SourceData {
+    ser::unity::PPtr game_object;
+    bool enabled = true;
+    ser::unity::PPtr output_group, clip, resource;
+    bool play_on_awake = true;
+    float volume = 1, pitch = 1, pan = 0, doppler = 1;
+    bool loop = false, mute = false;
+    int32_t priority = 128;
+};
+#define SF(path, kind, member) RADICAL_SER_FIELD_OPT(SourceData, path, kind, member)
+#define SP(path, member) RADICAL_SER_STRUCT_OPT(SourceData, path, member, &ser::unity::PPtr::kFields)
+const ser::Field kSourceFields[] = {
+    SP("m_GameObject", game_object),
+    SF("m_Enabled", Bool, enabled),
+    SP("OutputAudioMixerGroup", output_group),
+    SP("m_audioClip", clip),
+    SP("m_Resource", resource),
+    SF("m_PlayOnAwake", Bool, play_on_awake),
+    SF("m_Volume", F32, volume),
+    SF("m_Pitch", F32, pitch),
+    SF("Loop", Bool, loop),
+    SF("Mute", Bool, mute),
+    SF("Priority", I32, priority),
+    SF("DopplerLevel", F32, doppler),
+    SF("Pan2D", F32, pan),
+};
+#undef SF
+#undef SP
+const ser::FieldTable kSourceTable = {"AudioSource", kSourceFields, sizeof(kSourceFields) / sizeof(kSourceFields[0])};
+
+Object* load_audio_source(ser::ObjectHandle h) {
+    SourceData d;
+    if (!assets::db().load_into(h, kSourceTable, &d)) return nullptr;
+    auto* s = new AudioSourceComponent();
+    s->managed_class = assets::engine_class(int32_t(ClassID::AudioSource));
+    s->enabled = d.enabled;
+    s->source.volume = std::isfinite(d.volume) ? std::clamp(d.volume, 0.0f, 1.0f) : 1.0f;
+    s->source.pitch = std::isfinite(d.pitch) ? std::clamp(d.pitch, -3.0f, 3.0f) : 1.0f;
+    s->source.pan = std::isfinite(d.pan) ? std::clamp(d.pan, -1.0f, 1.0f) : 0.0f;
+    s->source.loop = d.loop;
+    s->source.mute = d.mute;
+    s->source.priority = std::clamp<int32_t>(d.priority, 0, 256);
+    s->doppler_level = std::isfinite(d.doppler) ? std::clamp(d.doppler, 0.0f, 5.0f) : 1.0f;
+    s->play_on_awake = d.play_on_awake;
+    assets::adopt(h, s);
+    // The clip: an AudioClip in either field (an AudioRandomContainer resource isn't modelled).
+    for (const ser::unity::PPtr* p : {&d.resource, &d.clip}) {
+        if (p->null()) continue;
+        if (auto* c = fast_object_cast<AudioClip>(assets::load(h.file, *p))) {
+            s->clip = c;
+            s->clip_resolved = false;  // its data is read at its first Play (set_source_clip)
+            break;
+        }
+    }
+    if (!d.output_group.null()) {
+        Object* g = assets::load(h.file, d.output_group);
+        if (g && g->class_id == ClassID::AudioMixerGroup) s->output_group_id = g->instance_id;
+    }
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return s;
+}
+
+const bool g_source_factory = (assets::register_factory(ClassID::AudioSource, load_audio_source), true);
+
+}  // namespace
+
 AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
     register_object();
     if (g_clip_tables_alive) g_sources.insert(this);
@@ -647,6 +718,7 @@ uint64_t clip_audio_reads() { return g_clip_reads; }
 void set_source_clip(AudioSourceComponent* s, AudioClip* clip) {
     if (!s || clip == s->clip) return;
     s->clip = clip;
+    s->awake_touched = true;
     // A new clip starts from its beginning. Reset here, not only in Mixer::set_clip: that returns early while the
     // source has no clip data yet (a clone whose copied clip was never resolved), which would carry the old clip's
     // copied seek position over to the new one.
@@ -670,6 +742,40 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
         }
     }
     return s->source.clip;
+}
+
+void route_source(AudioSourceComponent* s) {
+    if (!s || s->output_group_id == s->routed_group_id || !g.mixer) return;
+    s->routed_group_id = s->output_group_id;
+    g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
+}
+
+void update_frame(float delta_time, float unscaled_delta_time) {
+    update_mixers(delta_time, unscaled_delta_time);
+    // Play On Awake. Unity plays a source when it is added to the audio manager (activated, or enabled); scripts that
+    // then play, stop or reclip it override that, which awake_touched stands for here. Sources are looked at once a
+    // frame, so a source activated and deactivated within one frame doesn't play.
+    if (!g_clip_tables_alive || g_sources.empty()) return;
+    std::vector<AudioSourceComponent*> wake;
+    for (AudioSourceComponent* s : g_sources) {
+        const bool now = !s->destroying && !s->destroyed && s->enabled && s->game_object &&
+                         !s->game_object->persistent_asset && s->game_object->active_in_hierarchy();
+        if (now && !s->awake_active && s->play_on_awake && !s->awake_touched && s->clip) wake.push_back(s);
+        s->awake_active = now;
+        s->awake_touched = false;
+    }
+    if (wake.empty()) return;
+    // In a fixed order, so a frame-driven run mixes the same way every time.
+    std::sort(wake.begin(), wake.end(),
+              [](const AudioSourceComponent* a, const AudioSourceComponent* b) { return a->instance_id < b->instance_id; });
+    Mixer* m = mixer();
+    if (!m) return;
+    MainCall timed(true);
+    for (AudioSourceComponent* s : wake) {
+        route_source(s);
+        source_clip(s);
+        m->play(s->source);
+    }
 }
 
 // preloadAudioData: the clip's data loads with it.

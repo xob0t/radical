@@ -302,6 +302,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 225: return {"UnityEngine", "CanvasGroup"};
         case 241: return {"UnityEngine.Audio", "AudioMixer"};
         case 243: return {"UnityEngine.Audio", "AudioMixerGroup"};
+        case 245: return {"UnityEngine.Audio", "AudioMixerSnapshot"};
         case 231: return {"UnityEngine", "SpringJoint2D"};
         case 251: return {"UnityEngine", "PlatformEffector2D"};
         case 320: return {"UnityEngine.Playables", "PlayableDirector"};

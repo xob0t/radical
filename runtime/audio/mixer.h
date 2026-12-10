@@ -311,6 +311,11 @@ public:
     void clear_bus_effects(int bus_id, bool reset_state = true);
     void add_bus_effect(int bus_id, const BusEffect& fx);
     void set_source_bus(Source& s, int bus_id, float input_scale = 1.0f);
+    // A bus's pitch (AudioMixerGroup pitch): multiplies the pitch of every voice routed into the bus or into the
+    // buses under it. 1 by default.
+    void set_bus_pitch(int bus_id, float pitch);
+    // Whether a bus id has been given a bus (set_bus or add_bus_effect). Main thread.
+    bool bus_allocated(int bus_id) const { return bus_id > 0 && bus_id < kMaxBuses && bus_allocated_[bus_id]; }
 
     // DSP clock, in output frames and seconds.
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
@@ -437,6 +442,8 @@ private:
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
     void process_buses(float* out, int n);
+    // A routed voice's pitch: its own times its buses' up the chain (mixer thread).
+    float voice_pitch(const Voice& v) const;
     void rebuild_bus_order();
     void ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf);
     void finish_voice(Voice& v);

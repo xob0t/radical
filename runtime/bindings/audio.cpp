@@ -41,6 +41,7 @@ Component* clone_audio_source(const Component* src_c) {
         dst->spatial_blend = src->spatial_blend;
         dst->doppler_level = src->doppler_level;
         dst->play_on_awake = src->play_on_awake;
+        dst->output_group_id = src->output_group_id;  // routed at its first Play (audio::route_source)
     }
     return dst;
 }
@@ -76,6 +77,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
     note_play("Play", s, s->clip, double(delay));
+    s->awake_touched = true;
+    audio::route_source(s);
     audio::source_clip(s);  // the clip's data, read at its first Play (audio::set_source_clip)
     if (delay == 0) m->play(s->source);
     else m->play(s->source, audio::Mixer::When::AfterSeconds, double(delay) / 44100.0);
@@ -89,6 +92,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Doubl
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
     note_play(delay > 0 ? "PlayScheduled" : delay < 0 ? "PlayDelayed" : "Play", s, s->clip, delay);
+    s->awake_touched = true;
+    audio::route_source(s);
     audio::source_clip(s);
     if (delay > 0) m->play(s->source, audio::Mixer::When::AtDsp, delay);
     else if (delay < 0) m->play(s->source, audio::Mixer::When::AfterSeconds, -delay);
@@ -104,6 +109,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr
     if (!s || !c || !m) return;
     volume_scale = std::isfinite(volume_scale) ? std::max(0.0f, volume_scale) : 0.0f;
     note_play("PlayOneShot", s, c, volume_scale);
+    audio::route_source(s);
     m->play_one_shot(s->source, audio::clip_audio(c), volume_scale);
 }
 
@@ -113,6 +119,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boole
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
+    s->awake_touched = true;
     m->stop(s->source, stop_one_shots);
 }
 
@@ -254,11 +261,11 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples_Injected(System.IntPtr)"
     return frame < 0 ? 0 : frame > INT32_MAX ? INT32_MAX : int32_t(frame);
 }
 
-// The 3D settings and playOnAwake: kept for their getters, no effect on the 2D mixer (audio.h), logged once.
+// The 3D settings: kept for their getters, no effect on the 2D mixer (audio.h), logged once.
 namespace {
 void note_unheard(const char* what) {
     RLOG_ONCE_KEY("audio", what,
-                  "AudioSource.%s is kept but changes nothing heard: the mixer is 2D and never starts a source itself",
+                  "AudioSource.%s is kept but changes nothing heard: the mixer is 2D",
                   what);
 }
 }  // namespace
@@ -289,8 +296,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel_Injected(System.IntPtr)
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake_Injected(System.IntPtr,System.Boolean)", void,
               audio_source_set_play_on_awake, (intptr_t self, bool v)) {
-    if (auto* s = source_of(self)) s->play_on_awake = v;
-    note_unheard("playOnAwake");
+    if (auto* s = source_of(self)) s->play_on_awake = v;  // audio::update_frame plays it
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake_Injected(System.IntPtr)", bool, audio_source_get_play_on_awake,
