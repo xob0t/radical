@@ -1279,7 +1279,7 @@ index 60f8c66..a5fb1cb 100644
  }
  
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-index 1680e56..f8716f8 100644
+index 1680e56..72c3a09 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
 @@ -80,7 +80,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
@@ -4560,6 +4560,28 @@ index 09d1cc3..037275b 100644
              // int.GetHashCode: real .NET returns `this` (the value itself).
              case ("System.Int32", "GetHashCode") when sig.ParameterTypes.Length == 0:
                  Push(StackKind.I4, "int32_t", $"({DerefReceiver("int32_t")})");
+diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
+index 335a4d7..d4d3b31 100644
+--- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
++++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Reflection.cs
+@@ -503,6 +503,17 @@ internal sealed partial class MethodCompiler
+                     $"dn2cpp_assembly_get_types({AssemblyNameOf(a)})", sig.ReturnType);
+                 return true;
+             }
++            // Assembly.GetAssembly(Type): the type's own assembly, as Type.Assembly, after the
++            // ArgumentNullException real .NET throws for a null type.
++            case ("System.Reflection.Assembly", "GetAssembly") when sig.ParameterTypes.Length == 1:
++            {
++                var a = Pop();
++                string t = NewTemp("Dn2CppType*");
++                Emit($"{t} = {Cast(a, "Dn2CppType*")};");
++                Emit($"if ({t} == nullptr) dn2cpp_throw_argument_null_param(\"type\");");
++                PushAssemblyReference(sig.ReturnType, $"dn2cpp_type_assembly_name({t})");
++                return true;
++            }
+             case ("System.Reflection.Assembly", "GetEntryAssembly")
+                 when sig.ParameterTypes.Length == 0:
+                 PushAssemblyReference(sig.ReturnType,
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs
 index 64c10d0..1746366 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs

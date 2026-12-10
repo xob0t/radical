@@ -445,8 +445,18 @@ internal sealed class RadicalBackend : IEmitBackend
         ("UnityEngine.EventSystems.EventSystem", "get_isOverridingUIToolkitEvents"),
     };
 
+    // Always cut. System.Xml's URL resolver fetches a non-file URI (an external DTD or entity over http) through
+    // HttpClient, so any game that reads XML (XmlReader.Create, XmlSerializer, XmlDocument.Load) reaches the whole HTTP
+    // stack, which a Radical build doesn't carry: dn2cpp refuses it without its DnHttp transport, and a game's data
+    // never names a web URI. Cut, an http URI in XML fails where it is fetched (null stream); file URIs and XML read
+    // from strings and streams are unaffected.
+    private static readonly (string Type, string Method)[] s_alwaysCuts =
+    {
+        ("System.Xml.XmlDownloadManager", "GetNonFileStreamAsync"),
+    };
+
     public IEnumerable<(string Type, string Method)> AdditionalBoundedMethods
-        => _stripUiToolkit ? s_uiToolkitBridgeCuts : Array.Empty<(string, string)>();
+        => _stripUiToolkit ? s_alwaysCuts.Concat(s_uiToolkitBridgeCuts) : s_alwaysCuts;
 
     private static bool IsRuntimeDispatchInterfaceName(string fullName)
     {
