@@ -13,14 +13,14 @@ FetchContent_Declare(box2d
 FetchContent_MakeAvailable(box2d)
 set(RADICAL_BOX2D_SOURCES)
 foreach(f
-    collision/b2_broad_phase collision/b2_chain_shape collision/b2_circle_shape collision/b2_collide_circle
+    collision/b2_chain_shape collision/b2_circle_shape collision/b2_collide_circle
     collision/b2_collide_edge collision/b2_collide_polygon collision/b2_collision collision/b2_distance
-    collision/b2_dynamic_tree collision/b2_edge_shape collision/b2_polygon_shape collision/b2_time_of_impact
+    collision/b2_edge_shape collision/b2_polygon_shape collision/b2_time_of_impact
     common/b2_block_allocator common/b2_draw common/b2_math common/b2_settings common/b2_stack_allocator
     common/b2_timer
     dynamics/b2_body dynamics/b2_chain_circle_contact dynamics/b2_chain_polygon_contact dynamics/b2_circle_contact
     dynamics/b2_contact dynamics/b2_contact_manager dynamics/b2_contact_solver dynamics/b2_distance_joint
-    dynamics/b2_edge_circle_contact dynamics/b2_edge_polygon_contact dynamics/b2_fixture dynamics/b2_friction_joint
+    dynamics/b2_edge_circle_contact dynamics/b2_edge_polygon_contact dynamics/b2_friction_joint
     dynamics/b2_gear_joint dynamics/b2_island dynamics/b2_joint dynamics/b2_motor_joint dynamics/b2_mouse_joint
     dynamics/b2_polygon_circle_contact dynamics/b2_polygon_contact dynamics/b2_prismatic_joint
     dynamics/b2_pulley_joint dynamics/b2_revolute_joint dynamics/b2_weld_joint dynamics/b2_wheel_joint
@@ -28,32 +28,121 @@ foreach(f
     rope/b2_rope)
   list(APPEND RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/${f}.cpp)
 endforeach()
+# Box2D files Radical changes: copies made at configure time under radical-box2d/ (the fetched sources stay as they
+# are), each change an exact replacement of text that must appear once; the build fails if Box2D's code no longer
+# matches. All of Box2D's public headers are copied there (its headers include each other by file name, so one
+# changed header among unchanged ones would leave both versions reachable), and only that copy is on the include path.
+set(RADICAL_B2_COPY ${CMAKE_CURRENT_BINARY_DIR}/radical-box2d)
+function(radical_box2d_read var rel)
+  file(READ ${box2d_SOURCE_DIR}/${rel} text)
+  set(${var} "${text}" PARENT_SCOPE)
+endfunction()
+function(radical_box2d_replace var rel from to)
+  string(FIND "${${var}}" "${from}" at)
+  string(FIND "${${var}}" "${from}" last REVERSE)
+  if(at EQUAL -1 OR NOT at EQUAL last)
+    message(FATAL_ERROR "Box2D's ${rel} changed (\"${from}\" not found once): update runtime/physics2d/physics2d.cmake")
+  endif()
+  string(REPLACE "${from}" "${to}" text "${${var}}")
+  set(${var} "${text}" PARENT_SCOPE)
+endfunction()
+function(radical_box2d_write rel text)
+  set(old "")
+  if(EXISTS ${RADICAL_B2_COPY}/${rel})
+    file(READ ${RADICAL_B2_COPY}/${rel} old)
+  endif()
+  if(NOT old STREQUAL text)
+    file(WRITE ${RADICAL_B2_COPY}/${rel} "${text}")
+  endif()
+endfunction()
+
+set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_dynamic_tree.h include/box2d/b2_world.h)
+file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
+list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
+foreach(h ${RADICAL_B2_HEADERS})
+  radical_box2d_read(text ${h})
+  radical_box2d_write(${h} "${text}")
+endforeach()
+
 # Unity's CollisionDetectionMode2D: a contact gets a time-of-impact pass only when one of its two bodies is Continuous
 # (a Box2D bullet), whatever the bodies' types. Box2D also runs it for every dynamic body against static and kinematic
-# ones, so a Discrete body stopped at a wall a step before Unity's contact. b2World::SolveTOI's pair test is changed
-# in a copy of b2_world.cpp made at configure time (the fetched sources stay as they are); the build fails if Box2D's
-# code no longer matches.
-file(READ ${box2d_SOURCE_DIR}/src/dynamics/b2_world.cpp RADICAL_B2_WORLD)
+# ones, so a Discrete body stopped at a wall a step before Unity's contact. b2World::SolveTOI's pair test is changed.
+radical_box2d_read(RADICAL_B2_WORLD src/dynamics/b2_world.cpp)
 foreach(side A B)
-  set(from "bool collide${side} = b${side}->IsBullet() || type${side} != b2_dynamicBody;")
-  string(FIND "${RADICAL_B2_WORLD}" "${from}" at)
-  if(at EQUAL -1)
-    message(FATAL_ERROR "Box2D's b2World::SolveTOI pair test changed: update runtime/physics2d/physics2d.cmake")
-  endif()
   # Radical: Unity's rule, time of impact only for a pair with a Continuous (bullet) body.
-  string(REPLACE "${from}" "bool collide${side} = b${side}->IsBullet();" RADICAL_B2_WORLD "${RADICAL_B2_WORLD}")
+  radical_box2d_replace(RADICAL_B2_WORLD src/dynamics/b2_world.cpp
+    "bool collide${side} = b${side}->IsBullet() || type${side} != b2_dynamicBody;"
+    "bool collide${side} = b${side}->IsBullet();")
 endforeach()
-set(RADICAL_B2_WORLD_COPY ${CMAKE_CURRENT_BINARY_DIR}/radical-box2d/b2_world.cpp)
-set(old "")
-if(EXISTS ${RADICAL_B2_WORLD_COPY})
-  file(READ ${RADICAL_B2_WORLD_COPY} old)
-endif()
-if(NOT old STREQUAL RADICAL_B2_WORLD)
-  file(WRITE ${RADICAL_B2_WORLD_COPY} "${RADICAL_B2_WORLD}")
-endif()
-list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_WORLD_COPY})
+
+# No-pair sensor proxies: b2World::SetSensorPairs(false) keeps sensor fixtures in the broad-phase tree (queries and
+# ray casts find them) but out of pair finding, for a contact filter that rejects every pair with a sensor (Radical's
+# triggers: world.cpp tests their overlaps itself). Box2D otherwise re-queries every moved sensor each step and hands
+# each overlap to the filter only to drop it.
+radical_box2d_read(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h)
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\tbool moved;"
+  "\tbool moved;\n\n\t// Radical: a leaf that never forms broad-phase pairs (b2BroadPhase::SetProxyNoPairs).\n\tbool noPairs;")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\tvoid ClearMoved(int32 proxyId);"
+  "\tvoid ClearMoved(int32 proxyId);\n\tbool IsNoPairs(int32 proxyId) const;\n\tvoid SetNoPairs(int32 proxyId, bool flag);")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "inline const b2AABB& b2DynamicTree::GetFatAABB(int32 proxyId) const"
+  "inline bool b2DynamicTree::IsNoPairs(int32 proxyId) const\n{\n\treturn m_nodes[proxyId].noPairs;\n}\n\ninline void b2DynamicTree::SetNoPairs(int32 proxyId, bool flag)\n{\n\tm_nodes[proxyId].noPairs = flag;\n}\n\ninline const b2AABB& b2DynamicTree::GetFatAABB(int32 proxyId) const")
+radical_box2d_write(include/box2d/b2_dynamic_tree.h "${RADICAL_B2_B2_DYNAMIC_TREE_H}")
+radical_box2d_read(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp)
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp
+  "\tm_nodes[nodeId].moved = false;"
+  "\tm_nodes[nodeId].moved = false;\n\tm_nodes[nodeId].noPairs = false;")
+radical_box2d_write(src/collision/b2_dynamic_tree.cpp "${RADICAL_B2_B2_DYNAMIC_TREE_CPP}")
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/collision/b2_dynamic_tree.cpp)
+radical_box2d_read(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h)
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
+  "\tvoid TouchProxy(int32 proxyId);"
+  "\tvoid TouchProxy(int32 proxyId);\n\n\t/// Radical: a proxy that never forms pairs. Moving it updates the tree (queries and ray casts still find it),\n\t/// but UpdatePairs neither queries with it nor reports it. Clearing the flag re-processes its pairs.\n\tvoid SetProxyNoPairs(int32 proxyId, bool flag);\n\n\t/// Radical: whether sensor fixtures form pairs (true by default; b2World::SetSensorPairs).\n\tvoid SetSensorPairs(bool flag) { m_sensorPairs = flag; }\n\tbool GetSensorPairs() const { return m_sensorPairs; }")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
+  "\tint32 m_queryProxyId;"
+  "\tint32 m_queryProxyId;\n\n\tbool m_sensorPairs;")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
+  "\t\tif (m_queryProxyId == e_nullProxy)"
+  "\t\tif (m_queryProxyId == e_nullProxy || m_tree.IsNoPairs(m_queryProxyId))")
+radical_box2d_write(include/box2d/b2_broad_phase.h "${RADICAL_B2_B2_BROAD_PHASE_H}")
+radical_box2d_read(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp)
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp
+  "\tm_proxyCount = 0;"
+  "\tm_proxyCount = 0;\n\tm_sensorPairs = true;")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp
+  "\tif (buffer)"
+  "\tif (buffer && m_tree.IsNoPairs(proxyId) == false)")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp
+  "void b2BroadPhase::TouchProxy(int32 proxyId)"
+  "void b2BroadPhase::SetProxyNoPairs(int32 proxyId, bool flag)\n{\n\tif (m_tree.IsNoPairs(proxyId) == flag)\n\t{\n\t\treturn;\n\t}\n\n\tm_tree.SetNoPairs(proxyId, flag);\n\tif (flag == false)\n\t{\n\t\tBufferMove(proxyId);\n\t}\n}\n\nvoid b2BroadPhase::TouchProxy(int32 proxyId)")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp
+  "\tif (proxyId == m_queryProxyId)"
+  "\tif (proxyId == m_queryProxyId || m_tree.IsNoPairs(proxyId))")
+radical_box2d_write(src/collision/b2_broad_phase.cpp "${RADICAL_B2_B2_BROAD_PHASE_CPP}")
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/collision/b2_broad_phase.cpp)
+radical_box2d_read(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp)
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\t\tproxy->childIndex = i;"
+  "\t\tproxy->childIndex = i;\n\t\tif (m_isSensor && broadPhase->GetSensorPairs() == false)\n\t\t{\n\t\t\tbroadPhase->SetProxyNoPairs(proxy->proxyId, true);\n\t\t}")
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\t\tm_isSensor = sensor;"
+  "\t\tm_isSensor = sensor;\n\n\t\tb2BroadPhase* broadPhase = &m_body->GetWorld()->m_contactManager.m_broadPhase;\n\t\tconst bool noPairs = m_isSensor && broadPhase->GetSensorPairs() == false;\n\t\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t\t{\n\t\t\tbroadPhase->SetProxyNoPairs(m_proxies[i].proxyId, noPairs);\n\t\t}")
+radical_box2d_write(src/dynamics/b2_fixture.cpp "${RADICAL_B2_B2_FIXTURE_CPP}")
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_fixture.cpp)
+radical_box2d_read(RADICAL_B2_B2_WORLD_H include/box2d/b2_world.h)
+radical_box2d_replace(RADICAL_B2_B2_WORLD_H include/box2d/b2_world.h
+  "\tvoid SetContinuousPhysics(bool flag) { m_continuousPhysics = flag; }"
+  "\tvoid SetContinuousPhysics(bool flag) { m_continuousPhysics = flag; }\n\n\t/// Radical: whether sensor fixtures form broad-phase pairs (true by default). Pass false when the contact filter\n\t/// rejects every pair with a sensor: their proxies then stay out of pair finding (queries and ray casts still\n\t/// find them).\n\tvoid SetSensorPairs(bool flag);\n\tbool GetSensorPairs() const { return m_contactManager.m_broadPhase.GetSensorPairs(); }")
+radical_box2d_write(include/box2d/b2_world.h "${RADICAL_B2_B2_WORLD_H}")
+radical_box2d_replace(RADICAL_B2_WORLD src/dynamics/b2_world.cpp
+  "b2World::~b2World()"
+  "void b2World::SetSensorPairs(bool flag)\n{\n\tb2BroadPhase* broadPhase = &m_contactManager.m_broadPhase;\n\tif (broadPhase->GetSensorPairs() == flag)\n\t{\n\t\treturn;\n\t}\n\n\tbroadPhase->SetSensorPairs(flag);\n\tfor (b2Body* b = m_bodyList; b; b = b->m_next)\n\t{\n\t\tfor (b2Fixture* f = b->m_fixtureList; f; f = f->m_next)\n\t\t{\n\t\t\tif (f->m_isSensor == false)\n\t\t\t{\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\tfor (int32 i = 0; i < f->m_proxyCount; ++i)\n\t\t\t{\n\t\t\t\tbroadPhase->SetProxyNoPairs(f->m_proxies[i].proxyId, flag == false);\n\t\t\t}\n\t\t}\n\t}\n}\n\nb2World::~b2World()")
+radical_box2d_write(src/dynamics/b2_world.cpp "${RADICAL_B2_WORLD}")
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_world.cpp)
 add_library(radical_box2d STATIC ${RADICAL_BOX2D_SOURCES})
-target_include_directories(radical_box2d SYSTEM PUBLIC ${box2d_SOURCE_DIR}/include)
+target_include_directories(radical_box2d SYSTEM PUBLIC ${RADICAL_B2_COPY}/include)
 target_include_directories(radical_box2d PRIVATE ${box2d_SOURCE_DIR}/src ${box2d_SOURCE_DIR}/src/dynamics)
 # Release asserts off (b2Assert is assert): the colliders Radical builds are checked before Box2D sees them
 # (physics2d/geometry.h).
