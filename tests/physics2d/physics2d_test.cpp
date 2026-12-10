@@ -1579,6 +1579,56 @@ int main() {
         for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
     }
 
+    // Time of impact, as Unity's CollisionDetectionMode2D: only a pair with a Continuous body gets it. A fast Discrete
+    // body passes through a thin wall (static or kinematic), whatever else the world holds; a Continuous one doesn't.
+    {
+        // Box (0.2 wide) at x=0 moving +x at 60 u/s (1.2 per 0.02 s step) into a 0.1-thick wall at x=0.7, or the wall
+        // moving -x at 60 u/s from x=1.45 into the box at rest: neither lands overlapping the other at a step's end.
+        auto shot_through = [](int32_t wall_type, int wall_mode, int shot_mode, bool bullet_elsewhere, bool wall_moves) {
+            begin();
+            settings().gravity = {0, 0};
+            GameObject* wall = make_go("thin wall", {wall_moves ? 1.45f : 0.7f, 0, 0});
+            add_box(wall, {0.1f, 4});
+            Rigidbody2D* wrb = wall_type >= 0 ? add_body(wall, wall_type) : nullptr;
+            GameObject* box = make_go("box", {0, 0, 0});
+            add_box(box, {0.2f, 0.2f});
+            Rigidbody2D* brb = add_body(box);
+            brb->collision_detection = shot_mode;
+            body_changed(brb);
+            if (wrb) {
+                wrb->collision_detection = wall_mode;
+                body_changed(wrb);
+            }
+            GameObject* other = nullptr;
+            if (bullet_elsewhere) {
+                other = make_go("unrelated bullet", {0, 50, 0});
+                add_circle(other, 0.1f);
+                Rigidbody2D* orb = add_body(other);
+                orb->collision_detection = 1;
+                body_changed(orb);
+            }
+            steps(1);
+            if (wall_moves) set_body_velocity(wrb, {-60, 0});
+            else set_body_velocity(brb, {60, 0});
+            if (bullet_elsewhere) set_body_velocity(static_cast<Rigidbody2D*>(other->components[2]), {0, 5});
+            steps(3);
+            const float x = box->transform()->position().x;
+            const float wx = wall->transform()->position().x;
+            const bool through = wall_moves ? wx < x - 0.2f : x > wx;
+            if (other) destroy(other);
+            destroy(box);
+            destroy(wall);
+            return through;
+        };
+        expect(shot_through(-1, 0, 0, false, false), "a fast Discrete body passes through a thin static wall");
+        expect(!shot_through(-1, 0, 1, false, false), "a Continuous one stops at it");
+        expect(shot_through(-1, 0, 0, true, false),
+               "a Continuous body elsewhere in the world doesn't give a Discrete body time of impact");
+        expect(shot_through(1, 0, 0, false, false), "a fast Discrete body passes through a Discrete kinematic wall");
+        expect(!shot_through(1, 1, 0, false, true), "a fast Continuous kinematic wall hits a Discrete body at rest");
+        expect(shot_through(1, 0, 0, false, true), "a fast Discrete kinematic wall passes through a Discrete body");
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
