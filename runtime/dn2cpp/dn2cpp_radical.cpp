@@ -1919,7 +1919,13 @@ RADICAL_DN2CPP_EXPORT void il2cpp_format_exception(const Il2CppException* ex, ch
 RADICAL_DN2CPP_EXPORT void il2cpp_format_stack_trace(const Il2CppException* ex, char* output, int output_size) {
     if (!output || output_size <= 0) return;
     output[0] = '\0';
-    (void)ex;
+    if (!ex) return;
+    // The trace dn2cpp stamped at throw (function entries from the unwinder), resolved against the reflection
+    // method table only now, when it is printed: a throw costs one stack capture, a run without one costs nothing.
+    Dn2CppString* trace = dn2cpp_exception_stacktrace(reinterpret_cast<Dn2CppObject*>(const_cast<Il2CppException*>(ex)));
+    if (!trace) return;
+    std::string s = utf16_to_utf8(trace->chars, trace->length);
+    std::snprintf(output, static_cast<size_t>(output_size), "%s", s.c_str());
 }
 
 RADICAL_DN2CPP_EXPORT void il2cpp_raise_exception(Il2CppException* ex) {
