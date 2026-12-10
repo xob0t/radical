@@ -574,7 +574,7 @@ def report_md(rows, meta):
     for r in rows:
         d = r["death"]
         death = "" if d == (None, None) else (f"{d[0]}" if d[0] == d[1] else f"{d[0]} → {d[1]}")
-        out.append(f"| {r['game']} | {r['route']} | {r['frames']} | **{r['status']}** | {r['first'] or ''} | {death} | "
+        out.append(f"| {r['game']} | {r['route']} | {r['frames']} | **{r['status']}** | {'' if r['first'] is None else r['first']} | {death} | "
                    f"{'; '.join(r['notes'])} |")
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("PASS", "DIFF", "FAIL")}
     out += ["", f"{counts['PASS']} pass, {counts['DIFF']} diff, {counts['FAIL']} fail. Runtime: {meta['runtime']}. "

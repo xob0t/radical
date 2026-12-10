@@ -53,6 +53,14 @@ class CompareTest(unittest.TestCase):
         self.assertIn("base death 5 ≠ baseline 9", r["notes"])
 
 
+class ReportTest(unittest.TestCase):
+    def test_a_first_diff_at_frame_0_is_shown(self):
+        md = gate.report_md([{"game": "g", "route": "r", "frames": 9, "status": "DIFF", "first": 0, "notes": [],
+                              "death": (None, None)}], {"base": "b", "candidate": "c", "tier": "fast", "runtime": "x",
+                                                        "elapsed": "1 min"})
+        self.assertIn("| **DIFF** | 0 |", md)
+
+
 class CollectTest(unittest.TestCase):
     def test_reads_log_state_and_shots(self):
         with tempfile.TemporaryDirectory() as d:
