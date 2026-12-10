@@ -48,7 +48,17 @@
         "ghost-win": {"tier": "full", "input": "tools/reference-capture/routes/ghost-win.txt",
                       "calls": "tools/reference-capture/routes/ghost-win-calls.txt", "frames": 13100, "death": 7520, "shots": [1500, 7600]},
         "guardian-win": {"tier": "full", "input": "tools/reference-capture/routes/guardian-win.txt",
-                         "calls": "tools/reference-capture/routes/guardian-win-calls.txt", "frames": 13100, "death": 7529, "shots": [1500, 7600]}
+                         "calls": "tools/reference-capture/routes/guardian-win-calls.txt", "frames": 13100, "death": 7529, "shots": [1500, 7600]},
+        "plague-win": {"tier": "full", "input": "tools/reference-capture/routes/plague-win.txt",
+                      "calls": "tools/reference-capture/routes/plague-win-calls.txt", "frames": 7000, "death": 5015, "shots": [3000, 5100]},
+        "cult-win": {"tier": "full", "input": "tools/reference-capture/routes/cult-win.txt",
+                    "calls": "tools/reference-capture/routes/cult-win-calls.txt", "frames": 8000, "death": 5954, "shots": [3500, 6000]},
+        "guardian2-win": {"tier": "full", "input": "tools/reference-capture/routes/guardian2-win.txt",
+                         "calls": "tools/reference-capture/routes/guardian2-win-calls.txt", "frames": 8500, "death": 6335, "shots": [4000, 6400]},
+        "witch-first-run-win": {"tier": "full", "input": "tools/reference-capture/routes/witch-first-run-win.txt",
+                               "calls": "tools/reference-capture/routes/witch-first-run-win-calls.txt", "frames": 10300, "death": 7337, "shots": [4500, 7400]},
+        "dark-ruby-win": {"tier": "full", "input": "tools/reference-capture/routes/dark-ruby-win.txt",
+                         "calls": "tools/reference-capture/routes/dark-ruby-win-calls.txt", "frames": 7600, "death": 5159, "shots": [4500, 5200]}
       }
     },
     "t2d": {
