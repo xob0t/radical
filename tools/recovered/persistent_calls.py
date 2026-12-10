@@ -237,7 +237,23 @@ def parse_call(data, at):
     if not 0 <= state <= 2:
         return None
     return {"target": target, "type": type_name, "method": method, "mode": MODES[mode], "arg_type": arg_type,
-            "state": state}
+            "state": state, "end": p + 8}
+
+
+def in_call_array(found, at, data):
+    """Whether the call at `at` is one of a whole m_Calls array: an int32 count, then that many calls back to back."""
+    ends = {c["end"]: a for a, c in found.items()}
+    first = at
+    while first in ends:  # back to the first call of the run
+        first = ends[first]
+    if first < 4:
+        return False
+    count = struct.unpack_from("<i", data, first - 4)[0]
+    n, p = 0, first
+    while p in found:
+        n += 1
+        p = found[p]["end"]
+    return count == n
 
 
 def scan_bytes(data, start=0, end=None):
@@ -393,10 +409,23 @@ def scan(data_dir, class_names=None):
         f = files.get(path.name)
         if f is None:
             continue
-        for at, c in scan_bytes(f.data, f.data_offset):
-            # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), and a
-            # build serializes them all: bytes shaped like a call without one are another structure.
+        calls = scan_bytes(f.data, f.data_offset)
+        by_offset = dict(calls)
+        for at, c in calls:
             if not c["type"]:
+                # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), but
+                # data upgraded from a Unity older than the field (2020.2) keeps the calls it never reserialized
+                # without one. Such a call counts only when its target is an object whose type is read here; bytes of
+                # another structure that look like a call point at nothing (or at no object of a readable type), and
+                # aren't a whole m_Calls array (its count, then that many calls back to back): strings after a PPtr
+                # (an FMOD emitter's event name, PreloadData's asset list) can pass for one call, not for an array.
+                # An engine object's EventDefined (mode 0) call is still too weak a shape, and isn't taken.
+                if c["target"] == (0, 0) or not in_call_array(by_offset, at, f.data):
+                    continue
+                t = target_type(files, f, c["target"], class_names)
+                if not t or t[0].startswith("#") or (t[1] is None and c["mode"] == "EventDefined"):
+                    continue
+                add(t[1] or "", t[0], c)
                 continue
             named = split_type(c["type"])
             # A cut-short generic name ("Base`1[[Arg, mscorlib") names no type.
