@@ -265,7 +265,7 @@ void dn2cpp_post_render_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
 void* fake_array_data_ptr(Il2CppArray*) { return nullptr; }
 
 void on_driver_update() {
-    g_frame_idx = int(player::state.frame_count);
+    g_frame_idx = player::state.frame_count - 1;
     if (g_frame_idx == 0) {
         // Frame 0: IL2CPP path, all three delegates subscribed.
         il2cpp::il2cpp_array_data_ptr = nullptr;

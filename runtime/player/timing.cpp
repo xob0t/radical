@@ -35,6 +35,8 @@ float g_fixed_delta_seen = -1;    // state.fixed_delta_time when g_fixed_delta_t
 int64_t g_fixed_delta_ticks = 0;  // Time.fixedDeltaTime in ticks
 bool g_scene_loaded = false;      // synchronous scene load ran on the previous frame
 bool g_capture_frame = false;     // this frame comes from the deterministic clock: maximumDeltaTime caps nothing
+bool g_first_frame_delta = false; // the first real-time frame: deltaTime reads kStartupDeltaTime
+constexpr float kStartupDeltaTime = 0.02f;
 
 // Stats for the log: real frame times over a window.
 int g_stat_frames = 0;
@@ -107,11 +109,16 @@ void begin_frame(int frame) {
     double t = now();
     float dt;
     int64_t ticks = -1;  // the frame's delta in ticks, when it isn't dt's
-    if (frame == 0) {
+    if (frame == 0) g_next_deadline = t;
+    if (frame == 0 && !g_fixed) {
+        // Unity's first real-time frame: deltaTime reads its start-up delta (0.02 s), but time doesn't move, so one
+        // FixedUpdate runs, at 0 (tests/conformance: Unity's player without captureFramerate).
         dt = 0;
-        g_next_deadline = t;
+        g_first_frame_delta = true;
     } else if (g_fixed) {
-        // A deterministic frame lasts one fixed step of real time whatever timeScale is: unscaled time (and
+        // A deterministic frame, the first one too, lasts one fixed step of real time whatever timeScale is (Unity's
+        // captureFramerate: its first Update already sees time at one step, after FixedUpdates at 0 and one step,
+        // tests/conformance time-50): unscaled time (and
         // realtimeSinceStartup, WaitForSecondsRealtime, unscaled Animators) advances by it, game time by it times
         // timeScale, and the fixed-step loop runs FixedUpdate from game time. A 0.02 hit-stop timed in unscaled time
         // lasts 0.02 s of frames.
@@ -185,7 +192,8 @@ int64_t fixed_delta_ticks() {
 }
 
 void advance_frame_time(int frame, float dt, int64_t ticks) {
-    state.frame_count = frame;
+    // Time.frameCount counts the frames started: the first frame's Update reads 1, as Unity's.
+    state.frame_count = frame + 1;
     state.unscaled_delta_time = dt;
     g_frame_time_scale = state.time_scale;
     g_frame_fixed_elapsed = 0;
@@ -200,6 +208,12 @@ void advance_frame_time(int frame, float dt, int64_t ticks) {
     state.delta_time = float(from_ticks(scaled));
     state.unscaled_time += dt;
     state.time = from_ticks(ticks_of(state.time) + scaled);
+    if (g_first_frame_delta) {
+        // Unity's start-up delta: what deltaTime reads on the first real-time frame, though time hasn't moved.
+        g_first_frame_delta = false;
+        state.unscaled_delta_time = kStartupDeltaTime;
+        state.delta_time = kStartupDeltaTime * state.time_scale;
+    }
 }
 
 double frame_work_seconds() { return now() - g_frame_start - g_frame_excluded; }

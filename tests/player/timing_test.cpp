@@ -41,7 +41,9 @@ int main() {
 
     int frame = 0;
     player::timing::begin_frame(frame++);
-    expect(state.unscaled_delta_time == 0 && state.delta_time == 0, "frame 0 has no delta");
+    expect(near(state.unscaled_delta_time, 0.016) && near(state.delta_time, 0.016) && near(state.time, 0.016),
+           "frame 0 already advances one step, as Unity's captureFramerate");
+    expect(state.frame_count == 1, "frame 0's Time.frameCount is 1");
 
     player::timing::begin_frame(frame++);
     expect(near(state.unscaled_delta_time, 0.016) && near(state.delta_time, 0.016), "timeScale 1: one fixed step");
