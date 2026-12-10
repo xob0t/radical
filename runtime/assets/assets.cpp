@@ -317,6 +317,41 @@ EngineClassSpec engine_class_spec(int32_t id) {
     }
 }
 
+// The managed class of a native class engine_class_spec doesn't list, by the name its type tree gives it (the root
+// node's type: "AudioLowPassFilter"), in the namespaces Unity puts engine classes in. Without it the placeholder's
+// class is UnityEngine.Object, and GetComponent<T>() never finds the component the data holds: a game's
+// `GetComponent<AudioLowPassFilter>()` came back null and its next line threw.
+Il2CppClass* engine_class_named(int32_t class_id, const char* name) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<int32_t, Il2CppClass*> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(class_id);
+        if (it != cache.end()) return it->second;
+    }
+    static const char* const kNamespaces[] = {"UnityEngine",          "UnityEngine.Audio",      "UnityEngine.Video",
+                                              "UnityEngine.Rendering", "UnityEngine.Playables",  "UnityEngine.Tilemaps",
+                                              "UnityEngine.U2D",       "UnityEngine.Animations", "UnityEngine.AI"};
+    Il2CppClass* k = nullptr;
+    if (name && name[0])
+        for (const char* ns : kNamespaces)
+            if ((k = managed::find_class(ns, name))) break;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    return cache.emplace(class_id, k).first->second;
+}
+
+// The Behaviour header (m_GameObject, m_Enabled) of a placeholder's data.
+struct PlaceholderBehaviourData {
+    serialize::unity::PPtr game_object;
+    bool enabled = true;
+};
+const ser::Field kPlaceholderBehaviourFields[] = {
+    {"m_GameObject", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(PlaceholderBehaviourData, game_object)),
+     &serialize::unity::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, static_cast<uint32_t>(offsetof(PlaceholderBehaviourData, enabled))},
+};
+const ser::FieldTable kPlaceholderBehaviourTable = {"Behaviour", kPlaceholderBehaviourFields, 2};
+
 Object* make_placeholder(ser::ObjectHandle h) {
     auto* p = new Placeholder();
     const int32_t cid = h.class_id();
@@ -324,6 +359,12 @@ Object* make_placeholder(ser::ObjectHandle h) {
     const ser::TypeLayout& l = h.file->layout(*h.info);
     p->component = l.tree && l.tree->find_child(0, "m_GameObject") != ser::kNoNode;
     p->managed_class = engine_class(cid);
+    if (p->managed_class == managed::classes.object && l.tree && !l.tree->nodes.empty())
+        if (Il2CppClass* k = engine_class_named(cid, l.tree->type(0))) p->managed_class = k;
+    if (p->component && l.tree->find_child(0, "m_Enabled") != ser::kNoNode) {
+        PlaceholderBehaviourData d;
+        p->enabled = db().load_into(h, kPlaceholderBehaviourTable, &d) ? int8_t(d.enabled) : int8_t(1);
+    }
     return p;
 }
 

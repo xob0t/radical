@@ -295,6 +295,13 @@ namespace RadicalConformance
             Tagged(level.transform, "Dup", "dup2");
             ProbeRoot(probes, "typename").AddComponent<TypeNameProbe>();
 
+            GameObject components = ProbeRoot(probes, "components");
+            GameObject filters = Child(components.transform, "Filters");
+            filters.AddComponent<AudioSource>().playOnAwake = false;
+            filters.AddComponent<AudioLowPassFilter>();
+            filters.AddComponent<AudioHighPassFilter>().enabled = false;
+            components.AddComponent<ComponentsProbe>().target = filters;
+
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;
             Animator actor = Actor(anim.transform, "Actor", controller, out body);

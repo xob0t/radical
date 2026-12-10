@@ -725,6 +725,9 @@ public:
     Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
     ~Placeholder() override { begin_destroy(); }
     bool component = false;
+    // A Behaviour's enabled state (m_Enabled in its data, then Behaviour.enabled's writes); -1 for an object that
+    // isn't a Behaviour. Unity keeps it for engine components Radical doesn't model, and scripts read it back.
+    int8_t enabled = -1;
     // Unity class id of the serialized object it stands for (0 when made at run time).
     SerializedClassIdSlot serialized_class_id{0};
 };
