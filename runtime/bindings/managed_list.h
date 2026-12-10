@@ -85,7 +85,10 @@ T* resize_list(Il2CppObject* list, size_t n, const char* what) {
     auto* base = reinterpret_cast<uint8_t*>(list);
     Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(base + l->items);
     if (n > 0 && (!arr || il2cpp::il2cpp_array_length(arr) < n)) {
-        arr = il2cpp::il2cpp_array_new(l->elem, std::max<size_t>(n, 4));
+        // Grown geometrically, as List<T> grows: a list refilled every frame (typewriter text, an animated mesh
+        // effect) stops reallocating once it reaches its size.
+        const size_t have = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+        arr = il2cpp::il2cpp_array_new(l->elem, std::max<size_t>({n, have * 2, 4}));
         managed::store_ref(list, base + l->items, reinterpret_cast<Il2CppObject*>(arr));
     }
     const int32_t count = int32_t(n);

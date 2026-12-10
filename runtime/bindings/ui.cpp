@@ -617,8 +617,10 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::CreateUIVertexStreamInternal(System.O
     const V4* uv3 = bindings::read_list<V4>(uv3s, n3, what);
     const V3* nor = bindings::read_list<V3>(normals, nn, what);
     const V4* tan = bindings::read_list<V4>(tangents, nt, what);
-    // Built aside: writing `verts` may allocate (a collection) while the channels are still being read.
-    std::vector<UIVertex> out(ni);
+    // Built aside: writing `verts` may allocate (a collection) while the channels are still being read. The buffer is
+    // kept between calls (main thread only), so a mesh effect rebuilt every frame doesn't allocate here.
+    static std::vector<UIVertex> out;
+    out.resize(ni);
     for (size_t i = 0; i < ni; i++) {
         UIVertex& o = out[i];
         std::memset(&o, 0, sizeof o);
