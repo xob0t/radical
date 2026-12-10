@@ -1342,8 +1342,72 @@ void test_preload_priority_and_play_promotion() {
 
 }  // namespace
 
+
+// FSB5 IMA ADPCM (Unity's ADPCM format), the Xbox layout: 36-byte blocks a channel, each channel's header first, then
+// the channels' nibbles interleaved 4 bytes at a time, low nibble first; 64 frames a block.
+void test_ima_adpcm() {
+    // Two blocks of stereo. Block 0: left starts at 1000 (step index 0) with nibbles 7 (up), right at -1000 with
+    // nibbles 15 (down); block 1: both channels start again from their headers (500 / -500, index 10) with nibbles 0.
+    std::vector<uint8_t> payload;
+    auto block = [&](int16_t l0, uint8_t li, uint8_t lnib, int16_t r0, uint8_t ri, uint8_t rnib) {
+        put16(payload, uint16_t(l0));
+        payload.push_back(li);
+        payload.push_back(0);
+        put16(payload, uint16_t(r0));
+        payload.push_back(ri);
+        payload.push_back(0);
+        for (int w = 0; w < 8; w++) {
+            for (int k = 0; k < 4; k++) payload.push_back(uint8_t(lnib | lnib << 4));
+            for (int k = 0; k < 4; k++) payload.push_back(uint8_t(rnib | rnib << 4));
+        }
+    };
+    block(1000, 0, 7, -1000, 0, 15);
+    block(500, 10, 0, -500, 10, 0);
+    check(payload.size() == 2 * 72, "IMA ADPCM: two stereo blocks are 144 bytes");
+    SoundSpec spec;
+    spec.samples = 100;  // less than the 128 the blocks hold: the header's count wins
+    spec.payload = payload;
+    const std::vector<uint8_t> bank = build_fsb5(Codec::IMAADPCM, {spec});
+    Fsb5Sound s;
+    std::string err;
+    check(parse_fsb5(bank.data(), bank.size(), bank.size(), s, &err), "IMA ADPCM: the bank parses");
+    check(s.codec == Codec::IMAADPCM && s.channels == 2, "IMA ADPCM: codec and channels");
+    check(can_decode(Codec::IMAADPCM), "IMA ADPCM is decoded");
+    auto data = std::make_shared<MemoryBytes>(
+        std::vector<uint8_t>(bank.begin() + ptrdiff_t(s.data_offset), bank.begin() + ptrdiff_t(s.data_offset + s.data_size)));
+    std::unique_ptr<Decoder> dec = make_decoder(s, data, &err);
+    check(dec != nullptr, "IMA ADPCM: a decoder is made");
+    if (!dec) return;
+    check(dec->length() == 100, "IMA ADPCM: the length is the header's sample count");
+    std::vector<float> all(256 * 2, 0.0f);
+    const int64_t n = dec->read(all.data(), 256);
+    check(n == 100, "IMA ADPCM: decodes the header's sample count, no more");
+    auto at = [&](int64_t frame, int ch) { return int(std::lround(all[size_t(frame * 2 + ch)] * 32768.0f)); };
+    // Step 7, nibble 7: 7>>3 + 7>>2 + 7>>1 + 7 = 11, index +8 -> step 16: 2+4+8+16 = 30, index 16 -> step 34: 63.
+    check(at(0, 0) == 1000 && at(1, 0) == 1011 && at(2, 0) == 1041 && at(3, 0) == 1104,
+          "IMA ADPCM: the left channel decodes its header sample, then its nibbles");
+    check(at(0, 1) == -1000 && at(1, 1) == -1011 && at(2, 1) == -1041 && at(3, 1) == -1104,
+          "IMA ADPCM: the right channel decodes its own nibbles (sign bit set)");
+    // Clamped at full scale, not wrapped.
+    check(at(63, 0) == 32767 && at(63, 1) == -32768, "IMA ADPCM: samples clamp at full scale");
+    // Block 1 restarts from its header: nibble 0 at step index 10 (step 19) adds 19>>3 = 2, index 9.
+    check(at(64, 0) == 500 && at(65, 0) == 502 && at(64, 1) == -500 && at(65, 1) == -498,
+          "IMA ADPCM: the next block starts again from its own header");
+    // Seeking into the middle of a block gives the same samples as the full decode.
+    check(dec->seek(70), "IMA ADPCM: seek");
+    float two[4];
+    check(dec->read(two, 2) == 2 && two[0] == all[140] && two[1] == all[141] && two[2] == all[142] && two[3] == all[143],
+          "IMA ADPCM: a seek into a block decodes the same as the full decode");
+    // More than two channels is refused with a reason, not misdecoded.
+    Fsb5Sound six = s;
+    six.channels = 6;
+    err.clear();
+    check(!make_decoder(six, data, &err) && !err.empty(), "IMA ADPCM with 6 channels is refused");
+}
+
 int main() {
     test_fsb5_multi_subsound();
+    test_ima_adpcm();
     test_riff_bounded_io_and_vorbis_clamp();
     test_bank_path_sandboxing();
     test_mixer_pitch_and_scheduled_end();

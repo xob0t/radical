@@ -543,7 +543,7 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     const LoadType load_type = LoadType(clip->load_type);
     const std::string path = resource_path(clip->resource.path);
     const uint64_t offset = clip->resource.offset, size = clip->resource.size;
-    // Map Unity's AudioCompressionFormat + bits_per_sample when known (0 = PCM, 1 = Vorbis).
+    // Map Unity's AudioCompressionFormat + bits_per_sample when known (0 = PCM, 1 = Vorbis, 2 = ADPCM).
     Codec declared_codec = Codec::None;
     if (clip->compression_format == 0) {
         if (clip->bits_per_sample == 8) declared_codec = Codec::PCM8;
@@ -552,6 +552,8 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
         else if (clip->bits_per_sample == 32) declared_codec = Codec::PCM32;
     } else if (clip->compression_format == 1) {
         declared_codec = Codec::Vorbis;
+    } else if (clip->compression_format == 2) {
+        declared_codec = Codec::IMAADPCM;
     }
     // Nothing is read here: the bank is opened and read where the clip is read (ClipAudio::read).
     audio = ClipAudio::deferred(
@@ -815,7 +817,7 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
                             : s.codec == Codec::PCM24 ? 24
                             : (s.codec == Codec::PCM32 || s.codec == Codec::PCMFloat) ? 32
                                                                                       : 0;
-    clip->compression_format = s.codec == Codec::Vorbis ? 1 : 0;
+    clip->compression_format = s.codec == Codec::Vorbis ? 1 : s.codec == Codec::IMAADPCM ? 2 : 0;
     clip->preload_audio_data = false;
     clip->load_in_background = async_payload;
     clip->set_samples(s.samples);

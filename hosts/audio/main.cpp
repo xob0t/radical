@@ -3,9 +3,14 @@
 // (Unit and regression tests for the mixer, streamer, and priming live under tests/audio/ in ctest.)
 //
 //   radical-audio census <data dir> [--schemas <dir>]
-//       every AudioClip in resources.assets: codec, load type, channels, rate, Vorbis setup CRCs
+//       every AudioClip in the asset files (resources.assets, sharedassets*): codec, load type, channels,
+//       rate, Vorbis setup CRCs
 //   radical-audio list <data dir> [--schemas <dir>]
-//       one line per clip: path id, name, codec, load type, channels, rate, samples, m_Length
+//       one line per clip: <file>:<path id>, name, codec, load type, channels, rate, samples, m_Length
+//
+// --clip takes a clip's name or path id, or either qualified by its file (`sharedassets3.assets:Footstep`,
+// `resources.assets:1234`). Path ids and names repeat across files: a bare one that matches clips in more than
+// one place is refused with the qualified names to choose from.
 //   radical-audio decode <data dir> --clip <name> --out <file.f32> [--from <frame>] [--load-type <n>]
 //       decodes a clip (as the engine loads it) to raw interleaved float32
 //   radical-audio ogg <data dir> --clip <name> --out <file.ogg>
@@ -51,6 +56,7 @@ struct Args {
 };
 
 struct ClipInfo {
+    std::string file;  // the serialized file it is in
     int64_t path_id;
     u::AudioClip clip;
 };
@@ -63,15 +69,17 @@ struct Data {
 
     bool open(const Args& a) {
         db = std::make_unique<ser::AssetDatabase>(fs, a.data_dir, a.schemas);
-        ser::SerializedFile* f = db->file("resources.assets");
-        if (!f) {
-            std::fprintf(stderr, "cannot open resources.assets in %s\n", a.data_dir.c_str());
+        // The asset files (resources.assets, every scene's sharedassets and their externals), not the scenes.
+        if (db->discover_shared() == 0) {
+            std::fprintf(stderr, "cannot open the asset files in %s\n", a.data_dir.c_str());
             return false;
         }
-        for (const ser::ObjectInfo& o : f->objects()) {
-            if (f->object_class_id(o) != u::AudioClip::kClassId) continue;
-            ClipInfo ci{o.path_id, {}};
-            if (db->load_into(ser::ObjectHandle{f, &o}, u::AudioClip::kFields, &ci.clip)) clips.push_back(ci);
+        for (ser::SerializedFile* f : db->files()) {
+            for (const ser::ObjectInfo& o : f->objects()) {
+                if (f->object_class_id(o) != u::AudioClip::kClassId) continue;
+                ClipInfo ci{f->name(), o.path_id, {}};
+                if (db->load_into(ser::ObjectHandle{f, &o}, u::AudioClip::kFields, &ci.clip)) clips.push_back(ci);
+            }
         }
         return true;
     }
@@ -87,10 +95,33 @@ struct Data {
         return std::make_shared<FileBytes>(f, c.resource.offset, c.resource.size);
     }
 
-    const ClipInfo* find(const std::string& name) const {
-        for (const ClipInfo& c : clips)
-            if (c.clip.name == name || std::to_string(c.path_id) == name) return &c;
-        return nullptr;
+    // A clip by name or path id, optionally "<file>:" first; null (with the reason on stderr) when there is none,
+    // or when a bare name or id matches more than one clip.
+    const ClipInfo* find(const std::string& key) const {
+        auto matches = [](const ClipInfo& c, const std::string& k) {
+            return c.clip.name == k || std::to_string(c.path_id) == k;
+        };
+        std::vector<const ClipInfo*> found;
+        const size_t colon = key.find(':');
+        if (colon != std::string::npos) {
+            const std::string file = key.substr(0, colon), rest = key.substr(colon + 1);
+            for (const ClipInfo& c : clips)
+                if (c.file == file && matches(c, rest)) found.push_back(&c);
+        }
+        if (found.empty())  // unqualified, or a name that itself has a colon
+            for (const ClipInfo& c : clips)
+                if (matches(c, key)) found.push_back(&c);
+        if (found.empty()) {
+            std::fprintf(stderr, "no AudioClip '%s'\n", key.c_str());
+            return nullptr;
+        }
+        if (found.size() > 1) {
+            std::fprintf(stderr, "'%s' is ambiguous; qualify it with its file:\n", key.c_str());
+            for (const ClipInfo* c : found)
+                std::fprintf(stderr, "  %s:%lld (%s)\n", c->file.c_str(), (long long)c->path_id, c->clip.name.c_str());
+            return nullptr;
+        }
+        return found[0];
     }
 
     bool header(const u::AudioClip& c, Fsb5Sound& s) {
@@ -139,7 +170,8 @@ int list(Data& d) {
     for (const ClipInfo& c : d.clips) {
         Fsb5Sound s;
         bool ok = d.header(c.clip, s);
-        std::printf("%lld\t%s\t%s\t%s\t%d\t%d\t%lld\t%.9g\t%08x\n", (long long)c.path_id, c.clip.name.c_str(),
+        std::printf("%s:%lld\t%s\t%s\t%s\t%d\t%d\t%lld\t%.9g\t%08x\n", c.file.c_str(), (long long)c.path_id,
+                    c.clip.name.c_str(),
                     ok ? codec_name(s.codec) : "?", load_type_name(c.clip.load_type), ok ? s.channels : 0,
                     ok ? s.rate : 0, ok ? (long long)s.samples : -1LL, double(c.clip.length), s.vorbis_crc);
     }
@@ -148,10 +180,7 @@ int list(Data& d) {
 
 std::shared_ptr<ClipAudio> load_clip(Data& d, const Args& a, const ClipInfo** info = nullptr) {
     const ClipInfo* c = d.find(a.clip);
-    if (!c) {
-        std::fprintf(stderr, "no AudioClip '%s'\n", a.clip.c_str());
-        return nullptr;
-    }
+    if (!c) return nullptr;  // find said why
     if (info) *info = c;
     std::string err;
     auto bank = d.bank(c->clip);
