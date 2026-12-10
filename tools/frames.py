@@ -75,29 +75,54 @@ SPLIT = ('tp_main_open_ms', 'tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decod
 
 
 VBLANK_MS = 1000.0 / 59.94  # the PS Vita's display; a PC's is close enough for counting repeats
+TOOLING_LAG = 3  # frames after a screenshot whose display figures it may still hold (the display queue's two, and one)
 
 
-def stutter(sel):
+def tooling_frames(rows, shots=()):
+    """Frames whose display figures test tooling made: a frame that spent time in it (excluded_ms, Radical's
+    RADICAL_RENDER_SHOT read-back) or one of `shots` (for a record from before excluded_ms: the run's
+    RADICAL_RENDER_SHOT frames), and the TOOLING_LAG frames after it, which the display queue's flips trail into."""
+    marked = {int(r['frame']) for r in rows if r.get('excluded_ms', 0) > 0.5} | set(shots)
+    return {f + k for f in marked for k in range(TOOLING_LAG + 1)}
+
+
+def run_shots(tsv_path):
+    """RADICAL_RENDER_SHOT's frames from the run.txt beside a console run's frames.tsv (empty when there is none)."""
+    import os
+    import re
+    p = os.path.join(os.path.dirname(os.path.abspath(tsv_path)), 'run.txt')
+    try:
+        with open(p, encoding='utf-8') as f:
+            m = re.search(r'RADICAL_RENDER_SHOT=([0-9,]+)', f.read())
+    except OSError:
+        return ()
+    return tuple(int(v) for v in m.group(1).split(',') if v) if m else ()
+
+
+def stutter(sel, shots=()):
     """What the player sees over rows `sel` (frames.tsv rows): the frame interval (frame_ms, the wall time from one
     frame's end to the next; work_ms in a record from before it), its p99, the 1% low (the frame rate over the slowest
     1% of frames, at least one) and the longest frame; and the dropped frames: with the Vita's disp_ columns, the
     vblanks that repeated a picture (disp_missed, from the display's own flips) and the longest a picture stayed on
     screen (disp_max_ms); without them, estimated from frame_ms as the vblanks each frame took past its first. Per
     minute of the frames' wall time. The display's flips trail the frames by up to two (the display queue), so a range
-    should start and end a few frames from a stall it is meant to count."""
+    should start and end a few frames from a stall it is meant to count. A screenshot's frame and the few after it
+    (tooling_frames) are left out of the display figures: the game didn't make those repeats."""
     if not sel:
         return None
+    tooling = tooling_frames(sel, shots)
     col = 'frame_ms' if 'frame_ms' in sel[0] else 'work_ms'
     intervals = [r[col] for r in sel]
     slow = sorted(intervals, reverse=True)[:max(1, len(intervals) // 100)]
     seconds = sum(intervals) / 1000.0
     disp = 'disp_missed' in sel[0]
     if disp:
-        dropped = sum(r['disp_missed'] for r in sel)
-        vblanks = sum(r.get('disp_vblanks', 0) for r in sel)
+        game = [r for r in sel if int(r['frame']) not in tooling]
+        dropped = sum(r['disp_missed'] for r in game)
+        vblanks = sum(r.get('disp_vblanks', 0) for r in game)
         if vblanks > 0:
             seconds = vblanks * VBLANK_MS / 1000.0
-        shown_max = max(r.get('disp_max_ms', 0) for r in sel)
+        shown_max = max((r.get('disp_max_ms', 0) for r in game), default=0.0)
     else:
         dropped = sum(max(0, round(v / VBLANK_MS) - 1) for v in intervals)
         shown_max = None
@@ -115,6 +140,7 @@ def stutter(sel):
         'dropped_per_min': dropped / (seconds / 60.0) if seconds > 0 else 0.0,
         'shown_max_ms': shown_max,
         'seconds': seconds,
+        'tooling_frames': len([r for r in sel if int(r['frame']) in tooling]),
     }
 
 
@@ -127,7 +153,7 @@ def stutter_text(st):
             f"{st['dropped_per_min']:.1f} a minute{shown}")
 
 
-def summarize(rows, first, last):
+def summarize(rows, first, last, shots=()):
     sel = [r for r in rows if first <= r['frame'] <= last]
     if not sel:
         return None
@@ -183,7 +209,7 @@ def summarize(rows, first, last):
         'gc_alloc_kib_p50': quantile([r.get('gc_alloc_kib', 0) for r in sel], 0.5),
         'gc_alloc_kib_max': max((r.get('gc_alloc_kib', 0) for r in sel), default=0),
         'audio': 'au_plays' in sel[0],
-        'stutter': stutter(sel),
+        'stutter': stutter(sel, shots),
         'peaks': {},
     }
     if out['audio']:
@@ -212,7 +238,7 @@ def summarize(rows, first, last):
             'au_out_gap_ms': sum(r.get('au_out_gap_ms', 0) for r in sel),
             'au_mix_max_ms': max((r.get('au_mix_max_ms', 0) for r in sel), default=0),
         })
-    base = {'frame', 'work_ms', 'frame_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
+    base = {'frame', 'work_ms', 'frame_ms', 'excluded_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
             'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
     for k in sel[0]:
         if k not in base and not k.startswith(('tp_', 'au_', 'disp_')):
@@ -242,8 +268,9 @@ def main(argv=None):
     for r in a.ranges or [f'{default_first}-{last}']:
         lo, _, hi = r.partition('-')
         ranges.append((int(lo), int(hi)))
+    shots = run_shots(a.tsv)
     for lo, hi in ranges:
-        s = summarize(rows, lo, hi)
+        s = summarize(rows, lo, hi, shots)
         if not s:
             print(f'{lo}-{hi}: no frames')
             continue

@@ -1653,7 +1653,7 @@ def parse_run_metrics(dest, window=None, window_marker=DEFAULT_WINDOW_MARKER, st
         "work_mean": (sum(work) / len(work)) if work else 0.0,
         "work_max": max(work) if work else 0.0,
         "fps": fps,
-        "stutter": frames_tsv.stutter(sel),
+        "stutter": frames_tsv.stutter(sel, frames_tsv.run_shots(tsv_path)),
         "stall_ms": stall_ms,
         "stalls": stalls,
         "stalls_100ms": stalls_100,

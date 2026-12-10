@@ -66,7 +66,7 @@ constexpr int kThreadLines = 60;
 constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up" line
 
 // The per-frame record (frames.tsv, player/frame_record.h): kColumns values a frame, then the host's.
-const char* const kColumns[] = {"frame", "work_ms", "frame_ms", "trim_ms", "draw_mesh", "device_draws", "fixed_steps", "instantiated", "objects_loaded", "tp_resident_mib",
+const char* const kColumns[] = {"frame", "work_ms", "frame_ms", "excluded_ms", "trim_ms", "draw_mesh", "device_draws", "fixed_steps", "instantiated", "objects_loaded", "tp_resident_mib",
                                 "tp_in_flight_mib", "tp_drawn", "tp_loads", "tp_evictions", "tp_waits", "tp_load_ms",
                                 "tp_wait_ms", "tp_redirected", "tp_from_source", "tp_main_loads", "tp_preload_hits",
                                 "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms", "tp_preload_queued",
@@ -1161,7 +1161,7 @@ void frame_end(int frame, double work_seconds) {
         const DrawFrame& d = g_draw_window.back();
         uint32_t counts[frame_counts::kKinds];
         frame_counts::take(counts);
-        const float row[] = {float(frame), ms, frame_ms, float(g_trim_seconds * 1000), float(d.draw_mesh), float(d.device_draws),
+        const float row[] = {float(frame), ms, frame_ms, float(profile::frame_excluded_seconds() * 1000.0), float(g_trim_seconds * 1000), float(d.draw_mesh), float(d.device_draws),
                              float(counts[frame_counts::FixedSteps]), float(counts[frame_counts::Instantiated]),
                              float(counts[frame_counts::ObjectsLoaded]),
                              float(mib(double(tp.resident))), float(mib(double(tp.in_flight))), float(tp.drawn),

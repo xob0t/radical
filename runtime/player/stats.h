@@ -28,6 +28,10 @@
 //                                       wait (vblank, targetFrameRate), then this frame's work. Frames as
 //                                       the player gets them; the Vita's disp_ columns say what the screen
 //                                       showed
+//   excluded_ms                         test tooling's time in the frame (RADICAL_RENDER_SHOT's read-back
+//                                       and encoding), left out of work_ms and frame_ms; the display still
+//                                       waited for it, so its repeats aren't the game's (tools/frames.py
+//                                       leaves them out)
 //   trim_ms                             the texture pack's trim at the frame's end (it may wait for
 //                                       the GPU), timed as part of the frame's work
 //   draw_mesh, device_draws             DrawMesh calls the scripts made, and the device's draws

@@ -67,10 +67,26 @@ class SpikesTest(unittest.TestCase):
         self.assertRegex(out, r"f20: .*: gpu-wait;")
         self.assertRegex(out, r"f30: .*: catch-up;")
         self.assertRegex(out, r"f40: .*: io;")
-        self.assertRegex(out, r"f50: .*: unexplained; .*\[no profile\]")  # the slowest of f50-f52
+        self.assertRegex(out, r"f50: .*: over-budget; .*\[no profile\]")  # the slowest of f50-f52, under --ms
         self.assertNotIn("f52:", out)
         table = out.split("spikes by class")[1]
         self.assertLess(table.index("catch-up"), table.index("gpu-wait"))  # ranked by time over the median
+
+    def test_screenshot_frames_left_out(self):
+        # A screenshot's read-back (excluded_ms) holds the display: its repeats and the frames after aren't spikes.
+        cols = COLS + ["excluded_ms"]
+        rows = [row(f) + [0.0] for f in range(10, 91)]
+        rows[60 - 10] = row(60) + [1100.0]
+        rows[62 - 10] = row(62, missed=66) + [0.0]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "frames.tsv").write_text("\t".join(cols) + "\n" + "".join(
+                "\t".join(str(v) for v in r) + "\n" for r in rows), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                spikes.main([str(p), "--window", "10-90"])
+        self.assertIn("0 spikes", out.getvalue())
+        self.assertIn("0 dropped frames (display)", out.getvalue())
 
     def test_profiles(self):
         p = spikes.read_profiles(LOG)

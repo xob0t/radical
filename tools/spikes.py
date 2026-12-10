@@ -25,6 +25,8 @@ frames before (the display queue holds two). Each spike's time over the window's
   render        the rest of rendering (render: ..., player: render)
   destroy       player: pending destroys, player: graveyard
   other         what the profile names that none of the above takes
+  over-budget   a frame under --ms, picked because the display repeated a picture after it, with no profile: a steady
+                frame a few ms over the vblank, not a burst (the frame rate's problem rather than a stutter's)
   unexplained   the spike's time over the median that nothing above accounts for (no profile for the frame: run with
                 RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0 RADICAL_PROFILE_SLOW_MS=<the --ms>, so each slow frame's
                 counters are in the log)
@@ -45,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import frames as frames_tsv  # noqa: E402
 
 CLASSES = ('gpu-wait', 'io', 'gc', 'instantiate', 'catch-up', 'physics', 'ui', 'gpu-memory', 'audio', 'script', 'render',
-           'destroy', 'other', 'unexplained')
+           'destroy', 'other', 'over-budget', 'unexplained')
 
 PROFILE_HEAD = re.compile(r'profile\s+frame (\d+): ([0-9.]+) ms of work;')
 PROFILE_LINE = re.compile(r'profile\s+([0-9.]+) ms self\s+([0-9.]+) ms total\s+(\d+) calls\s+(.+?)\s*$')
@@ -108,7 +110,7 @@ def counter_class(name):
     return 'other'
 
 
-def classify(row, prof, median):
+def classify(row, prof, median, ms=float('inf')):
     """{class: ms} for one spike: its time over the median split among the classes, and the largest script."""
     excess = max(0.0, row['work_ms'] - median)
     shares = dict.fromkeys(CLASSES, 0.0)
@@ -152,6 +154,10 @@ def classify(row, prof, median):
                 for cls in pool_classes:
                     shares[cls] -= catch * shares[cls] / pool
                 shares['catch-up'] += catch
+    if not (prof and prof['counters']) and row['work_ms'] <= ms:
+        # Picked for a repeat the display showed, under the spike threshold, and nothing measured: an over-budget frame.
+        known_cols = sum(v for k, v in shares.items() if k != 'unexplained')
+        shares['over-budget'] = max(0.0, excess - known_cols)
     known = sum(v for k, v in shares.items() if k != 'unexplained')
     total = max(excess, 0.0)
     if known > total and known > 0:
@@ -170,22 +176,23 @@ def load_run(path):
     log = tsv.parent / 'radical.log'
     rows = frames_tsv.read(str(tsv))
     text = log.read_text(encoding='utf-8', errors='replace') if log.is_file() else ''
-    return rows, text, str(tsv.parent)
+    return rows, text, str(tsv.parent), frames_tsv.run_shots(str(tsv))
 
 
-def spikes(rows, lo, hi, ms):
+def spikes(rows, lo, hi, ms, shots=()):
     """The spike frames (row indices) in [lo, hi]: work over `ms`, and the slowest of each missed vblank's frame and the
-    two before it."""
+    two before it. Frames test tooling made (a screenshot and the few after it, frames.tooling_frames) are left out."""
     index = {int(r['frame']): i for i, r in enumerate(rows)}
+    tooling = frames_tsv.tooling_frames(rows, shots)
     picked = set()
     for i, r in enumerate(rows):
         f = int(r['frame'])
-        if not lo <= f <= hi:
+        if not lo <= f <= hi or f in tooling:
             continue
         if r['work_ms'] > ms:
             picked.add(i)
         if r.get('disp_missed', 0) > 0:
-            cands = [index[g] for g in (f - 2, f - 1, f) if g in index and lo <= g <= hi]
+            cands = [index[g] for g in (f - 2, f - 1, f) if g in index and lo <= g <= hi and g not in tooling]
             if cands:
                 picked.add(max(cands, key=lambda j: rows[j]['work_ms']))
     return sorted(picked)
@@ -215,7 +222,10 @@ def main(argv=None):
     scripts = {}
     n_spikes = 0
     for run in a.runs:
-        rows, text, name = load_run(run)
+        if not (Path(run) / 'frames.tsv').is_file() and not str(run).endswith('.tsv'):
+            print(f'{run}: no frames.tsv')
+            continue
+        rows, text, name, shots = load_run(run)
         if not rows:
             print(f'{name}: no frames')
             continue
@@ -227,14 +237,14 @@ def main(argv=None):
         sel = [r for r in rows if lo <= r['frame'] <= hi]
         median = frames_tsv.quantile([r['work_ms'] for r in sel], 0.5)
         profiles = read_profiles(text)
-        picked = spikes(rows, lo, hi, a.ms)
-        st = frames_tsv.stutter(sel)
+        picked = spikes(rows, lo, hi, a.ms, shots)
+        st = frames_tsv.stutter(sel, shots)
         print(f'{name}: frames {lo}-{hi}, work median {median:.1f} ms, {len(picked)} spikes'
               + (f'; {frames_tsv.stutter_text(st)}' if st else ''))
         for i in picked:
             r = rows[i]
             f = int(r['frame'])
-            shares, top_script = classify(r, profiles.get(f), median)
+            shares, top_script = classify(r, profiles.get(f), median, a.ms)
             cls = max(shares, key=shares.get)
             excess = sum(shares.values())
             n_spikes += 1

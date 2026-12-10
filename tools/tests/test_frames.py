@@ -148,6 +148,16 @@ class FramesTest(unittest.TestCase):
         self.assertIn("4 dropped frames (display), 4.0 a minute, the longest on screen 50.0 ms", out)
         self.assertNotIn("disp_missed", out)  # not listed among the peaks
 
+    def test_stutter_leaves_out_screenshots(self):
+        # RADICAL_RENDER_SHOT's read-back holds the display; from run.txt's shots when the record has no excluded_ms.
+        header = "frame\twork_ms\tframe_ms\tdisp_flips\tdisp_vblanks\tdisp_missed\tdisp_max_ms\n"
+        rows = "".join(f"{i}\t15\t16.68\t1\t{67 if i == 602 else 1}\t{66 if i == 602 else 0}\t"
+                       f"{1117.0 if i == 602 else 16.68}\n" for i in range(10, 1010))
+        st = frames.stutter(self.rows(header + rows), shots=(600,))
+        self.assertEqual(st['dropped'], 0)
+        self.assertAlmostEqual(st['shown_max_ms'], 16.68)
+        self.assertEqual(frames.stutter(self.rows(header + rows))['dropped'], 66)
+
     def test_stutter_old_record(self):
         # A record from before frame_ms: the work time stands in for the interval.
         rc, out = self.run_main(HEADER + "".join(row(i, 10 + i % 5) for i in range(40)))
