@@ -2,9 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <memory>
-#include <unordered_map>
-#include <unordered_set>
 
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
@@ -28,17 +25,58 @@ Vector2 from_b2(b2Vec2 v) { return {v.x, v.y}; }
 
 float query_distance(float d) { return std::isfinite(d) ? std::max(0.0f, std::min(d, kFar)) : kFar; }
 
-// The query shapes of Physics2D's casts and overlaps, in the local space of a transform at (origin, angle).
-void query_shapes(int kind, Vector2 size, int capsule_direction, std::vector<std::unique_ptr<b2Shape>>& out) {
+// Per-query marks on colliders (Collider2D::query_mark): a query lists each collider once, and keeps each collider's
+// nearest hit at Collider2D::query_slot of its output, without a hash set or map. Queries don't nest (no script runs
+// inside one), so one mark at a time is enough.
+uint32_t g_query_mark = 0;
+uint32_t next_mark() {
+    if (++g_query_mark == 0) {
+        for (Collider2D* c : detail::colliders()) c->query_mark = 0;
+        g_query_mark = 1;
+    }
+    return g_query_mark;
+}
+
+// A collider's nearest hit, in `out` once per collider (the mark says which colliders are in it).
+void keep_nearest(std::vector<Hit>& out, uint32_t mark, const Hit& h) {
+    Collider2D* c = h.collider;
+    if (c->query_mark != mark) {
+        c->query_mark = mark;
+        c->query_slot = uint32_t(out.size());
+        out.push_back(h);
+    } else if (h.fraction < out[c->query_slot].fraction) {
+        out[c->query_slot] = h;
+    }
+}
+
+bool hit_before(const Hit& a, const Hit& b) {
+    if (a.fraction != b.fraction) return a.fraction < b.fraction;
+    return a.collider->instance_id < b.collider->instance_id;
+}
+
+void sort_hits(std::vector<Hit>& out) {
+    if (out.size() > 1) std::sort(out.begin(), out.end(), hit_before);
+}
+
+// The query shapes of Physics2D's casts and overlaps, in the local space of a transform at (origin, angle), held in
+// place (no heap shape per query).
+struct QueryShapes {
+    b2CircleShape circles[2];
+    b2PolygonShape box;
+    const b2Shape* list[3] = {nullptr, nullptr, nullptr};
+    int count = 0;
+};
+
+void query_shapes(int kind, Vector2 size, int capsule_direction, QueryShapes& out) {
+    out.count = 0;
     if (kind == 0) {
-        auto c = std::make_unique<b2CircleShape>();
-        c->m_radius = std::max(0.0f, size.x);
-        out.push_back(std::move(c));
+        out.circles[0].m_p.SetZero();
+        out.circles[0].m_radius = std::max(0.0f, size.x);
+        out.list[out.count++] = &out.circles[0];
     } else if (kind == 1) {
-        auto p = std::make_unique<b2PolygonShape>();
-        p->SetAsBox(std::max(std::fabs(size.x) * 0.5f, b2_linearSlop), std::max(std::fabs(size.y) * 0.5f, b2_linearSlop));
-        p->m_radius = 0;
-        out.push_back(std::move(p));
+        out.box.SetAsBox(std::max(std::fabs(size.x) * 0.5f, b2_linearSlop), std::max(std::fabs(size.y) * 0.5f, b2_linearSlop));
+        out.box.m_radius = 0;
+        out.list[out.count++] = &out.box;
     } else {
         const bool vertical = capsule_direction == 0;
         const float w = std::fabs(size.x), h = std::fabs(size.y);
@@ -46,10 +84,10 @@ void query_shapes(int kind, Vector2 size, int capsule_direction, std::vector<std
         const float half = std::max(0.0f, (vertical ? h : w) * 0.5f - r);
         const b2Vec2 axis = vertical ? b2Vec2(0, 1) : b2Vec2(1, 0);
         auto circle = [&](b2Vec2 c) {
-            auto s = std::make_unique<b2CircleShape>();
-            s->m_p = c;
-            s->m_radius = r;
-            out.push_back(std::move(s));
+            b2CircleShape& s = out.circles[out.count];
+            s.m_p = c;
+            s.m_radius = r;
+            out.list[out.count++] = &s;
         };
         if (half <= b2_linearSlop) {
             circle({0, 0});
@@ -57,10 +95,9 @@ void query_shapes(int kind, Vector2 size, int capsule_direction, std::vector<std
         }
         circle(half * axis);
         circle(-half * axis);
-        auto p = std::make_unique<b2PolygonShape>();
-        p->SetAsBox(vertical ? r : half, vertical ? half : r);
-        p->m_radius = 0;
-        out.push_back(std::move(p));
+        out.box.SetAsBox(vertical ? r : half, vertical ? half : r);
+        out.box.m_radius = 0;
+        out.list[out.count++] = &out.box;
     }
 }
 
@@ -92,50 +129,52 @@ b2AABB point_box(b2Vec2 p) {
 
 bool fixture_test_point(b2Fixture* f, b2Vec2 p) { return f->TestPoint(p); }
 
-bool overlaps(const b2Shape* a, const b2Transform& xa, b2Fixture* f) {
-    for (int32 ca = 0; ca < a->GetChildCount(); ca++)
-        for (int32 cb = 0; cb < f->GetShape()->GetChildCount(); cb++)
-            if (b2TestOverlap(a, ca, f->GetShape(), cb, xa, f->GetBody()->GetTransform())) return true;
+// Whether two boxes overlap, `slop` apart counting: b2TestOverlap counts shapes closer than 10 epsilon as overlapping.
+bool boxes_touch(const b2AABB& a, const b2AABB& b) {
+    constexpr float slop = 10.0f * b2_epsilon;
+    return a.lowerBound.x <= b.upperBound.x + slop && b.lowerBound.x <= a.upperBound.x + slop &&
+           a.lowerBound.y <= b.upperBound.y + slop && b.lowerBound.y <= a.upperBound.y + slop;
+}
+
+// Shape `a` (child `ca`, its box `abox`) against fixture `f`. The tree hands back every fixture whose fattened box
+// (Box2D pads it and stretches it along the motion) touches `abox`; the fixture's own box, which holds its shape where
+// it is now, rules most of them out before the GJK test.
+bool overlaps(const b2Shape* a, int32 ca, const b2AABB& abox, const b2Transform& xa, b2Fixture* f) {
+    for (int32 cb = 0; cb < f->GetShape()->GetChildCount(); cb++)
+        if (boxes_touch(abox, f->GetAABB(cb)) &&
+            b2TestOverlap(a, ca, f->GetShape(), cb, xa, f->GetBody()->GetTransform()))
+            return true;
     return false;
 }
 
 // Overlap results in Unity's order: increasing Transform z (the single-result queries return the first), then by
 // instance id.
-std::vector<Collider2D*> by_depth(std::vector<Collider2D*> v) {
-    std::vector<std::pair<float, Collider2D*>> keyed;
-    keyed.reserve(v.size());
+void by_depth(std::vector<Collider2D*>& v) {
+    if (v.size() < 2) return;
+    static std::vector<std::pair<float, Collider2D*>> keyed;
+    keyed.clear();
     for (Collider2D* c : v) keyed.push_back({detail::depth_of(c), c});
     std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first < b.first;
         return a.second->instance_id < b.second->instance_id;
     });
     for (size_t i = 0; i < v.size(); i++) v[i] = keyed[i].second;
-    return v;
 }
 
-std::vector<Hit> sorted(std::unordered_map<Collider2D*, Hit>& best) {
-    std::vector<Hit> out;
-    out.reserve(best.size());
-    for (auto& kv : best) out.push_back(kv.second);
-    std::sort(out.begin(), out.end(), [](const Hit& a, const Hit& b) {
-        if (a.fraction != b.fraction) return a.fraction < b.fraction;
-        return a.collider->instance_id < b.collider->instance_id;
-    });
-    return out;
+// Adds the collider to an overlap's results once.
+void add_once(std::vector<Collider2D*>& out, uint32_t mark, Collider2D* c) {
+    c->query_mark = mark;
+    out.push_back(c);
 }
 
-void keep_nearest(std::unordered_map<Collider2D*, Hit>& best, const Hit& h) {
-    auto it = best.find(h.collider);
-    if (it == best.end() || h.fraction < it->second.fraction) best[h.collider] = h;
-}
-
-// Casts `shapes` (at `start`) along `dir` for `dist`, keeping each collider's nearest hit.
-void cast_shapes(const std::vector<const b2Shape*>& shapes, const std::vector<b2Transform>& starts, b2Vec2 dir,
-                 float dist, const ContactFilter& f, const std::unordered_set<const Collider2D*>& skip,
-                 std::unordered_map<Collider2D*, Hit>& best) {
+// Casts `shapes` (at `starts`) along `dir` for `dist`, keeping each collider's nearest hit; colliders marked with
+// `skip_mark` are left out.
+void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t count, b2Vec2 dir, float dist,
+                 const ContactFilter& f, uint32_t skip_mark, std::vector<Hit>& out) {
+    const uint32_t mark = next_mark();
     const b2Vec2 translation = dist * dir;
     const bool start_in = settings().queries_start_in_colliders;
-    for (size_t i = 0; i < shapes.size(); i++) {
+    for (size_t i = 0; i < count; i++) {
         const b2Shape* s = shapes[i];
         const b2Transform& xs = starts[i];
         for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
@@ -148,7 +187,7 @@ void cast_shapes(const std::vector<const b2Shape*>& shapes, const std::vector<b2
             swept.Combine(a0, a1);
             query_aabb(swept, [&](b2Fixture* fx) {
                 Collider2D* c = collider_of(fx);
-                if (!c || skip.count(c) || !filter_collider(c, f)) return;
+                if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
                 for (int32 ct = 0; ct < fx->GetShape()->GetChildCount(); ct++) {
                     const b2Transform& xt = fx->GetBody()->GetTransform();
                     if (b2TestOverlap(s, cs, fx->GetShape(), ct, xs, xt)) {
@@ -160,7 +199,7 @@ void cast_shapes(const std::vector<const b2Shape*>& shapes, const std::vector<b2
                         h.normal = {-dir.x, -dir.y};
                         h.distance = 0;
                         h.fraction = 0;
-                        if (filter_normal(h.normal, f)) keep_nearest(best, h);
+                        if (filter_normal(h.normal, f)) keep_nearest(out, mark, h);
                         return;
                     }
                     b2ShapeCastInput in;
@@ -169,24 +208,39 @@ void cast_shapes(const std::vector<const b2Shape*>& shapes, const std::vector<b2
                     in.transformA = xt;
                     in.transformB = xs;
                     in.translationB = translation;
-                    b2ShapeCastOutput out;
-                    if (!b2ShapeCast(&out, &in)) continue;
+                    b2ShapeCastOutput o;
+                    if (!b2ShapeCast(&o, &in)) continue;
                     Hit h;
                     h.collider = c;
-                    h.fraction = out.lambda;
-                    h.distance = out.lambda * dist;
-                    h.point = from_b2(out.point);
+                    h.fraction = o.lambda;
+                    h.distance = o.lambda * dist;
+                    h.point = from_b2(o.point);
                     // Box2D's normal points from the target into the cast shape's path; Unity's is the target's
                     // surface normal, facing the caster.
-                    b2Vec2 n = out.normal;
+                    b2Vec2 n = o.normal;
                     if (b2Dot(n, dir) > 0) n = -n;
                     h.normal = from_b2(n);
                     h.centroid = from_b2(xs.p + h.distance * dir);
-                    if (filter_normal(h.normal, f)) keep_nearest(best, h);
+                    if (filter_normal(h.normal, f)) keep_nearest(out, mark, h);
                 }
             });
         }
     }
+}
+
+// The skip marks of collider_cast (its casters and their siblings), apart from the query marks.
+uint32_t g_skip_mark = 0;
+uint32_t next_skip_mark() {
+    if (++g_skip_mark == 0) {
+        for (Collider2D* c : detail::colliders()) c->skip_mark = 0;
+        g_skip_mark = 1;
+    }
+    return g_skip_mark;
+}
+
+void rescale_fractions(std::vector<Hit>& out, float distance) {
+    if (std::isfinite(distance) && distance > 0)
+        for (Hit& h : out) h.fraction = h.distance / distance;
 }
 
 }  // namespace
@@ -196,11 +250,15 @@ bool filter_collider(const Collider2D* c, const ContactFilter& f) {
     if (c->destroyed || !c->enabled) return false;
     if (!f.use_triggers && c->is_trigger) return false;
     if (f.use_layer_mask && !((uint32_t(f.layer_mask) >> (detail::layer_of(c) & 31)) & 1u)) return false;
-    if (f.use_depth) {
+    // Physics2D's legacy queries (Raycast(origin, dir, distance, mask) and the like) set a depth range of -inf..inf:
+    // every z (NaN too) is inside it, so the Transform's world z, a walk up its parents, isn't needed.
+    if (f.use_depth && !(std::isinf(f.min_depth) && std::isinf(f.max_depth) && f.min_depth != f.max_depth)) {
         const float lo = std::min(f.min_depth, f.max_depth), hi = std::max(f.min_depth, f.max_depth);
         const float z = detail::depth_of(c);
         const bool outside = z < lo || z > hi;
         if (f.use_outside_depth ? !outside : outside) return false;
+    } else if (f.use_depth && f.use_outside_depth) {
+        return false;  // nothing is outside -inf..inf
     }
     return true;
 }
@@ -213,15 +271,13 @@ bool filter_normal(Vector2 n, const ContactFilter& f) {
     return f.use_outside_normal_angle ? !inside : inside;
 }
 
-std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f) {
-    prepare_query();
-    if (!detail::world()) return {};
-    const float len = std::hypot(dir.x, dir.y);
-    if (!(len > 0) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return {};
-    const b2Vec2 d{dir.x / len, dir.y / len};
-    const float dist = query_distance(distance);
+namespace {
+
+// The raycast of raycast() and raycast_first(): each collider's nearest hit into `out` (unsorted). With `first`, the
+// ray is clipped at the nearest hit so far: only what can still come first is looked at.
+void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, bool first, std::vector<Hit>& out) {
+    const uint32_t mark = next_mark();
     const b2Vec2 p1 = to_b2(origin);
-    std::unordered_map<Collider2D*, Hit> best;
     if (settings().queries_start_in_colliders) {
         query_aabb(point_box(p1), [&](b2Fixture* fx) {
             Collider2D* c = collider_of(fx);
@@ -230,90 +286,134 @@ std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const Cont
             h.collider = c;
             h.centroid = h.point = origin;
             h.normal = {-d.x, -d.y};
-            if (filter_normal(h.normal, f)) keep_nearest(best, h);
+            if (filter_normal(h.normal, f)) keep_nearest(out, mark, h);
         });
     }
-    if (dist > 0) {
-        struct Cb final : b2RayCastCallback {
-            const ContactFilter* f;
-            float dist;
-            std::unordered_map<Collider2D*, Hit>* best;
-            float ReportFixture(b2Fixture* fx, const b2Vec2& point, const b2Vec2& normal, float fraction) override {
-                Collider2D* c = collider_of(fx);
-                if (!c || !filter_collider(c, *f) || !filter_normal(from_b2(normal), *f)) return -1;
-                Hit h;
-                h.collider = c;
-                h.centroid = h.point = from_b2(point);
-                h.normal = from_b2(normal);
-                h.fraction = fraction;
-                h.distance = fraction * dist;
-                keep_nearest(*best, h);
-                return 1;
-            }
-        } cb;
-        cb.f = &f;
-        cb.dist = dist;
-        cb.best = &best;
-        detail::world()->RayCast(&cb, p1, p1 + dist * d);
-    }
-    std::vector<Hit> out = sorted(best);
-    if (std::isfinite(distance) && distance > 0)
-        for (Hit& h : out) h.fraction = h.distance / distance;
+    if (dist <= 0) return;
+    struct Cb final : b2RayCastCallback {
+        const ContactFilter* f;
+        float dist;
+        bool first;
+        uint32_t mark;
+        std::vector<Hit>* out;
+        float ReportFixture(b2Fixture* fx, const b2Vec2& point, const b2Vec2& normal, float fraction) override {
+            Collider2D* c = collider_of(fx);
+            if (!c || !filter_collider(c, *f) || !filter_normal(from_b2(normal), *f)) return -1;
+            Hit h;
+            h.collider = c;
+            h.centroid = h.point = from_b2(point);
+            h.normal = from_b2(normal);
+            h.fraction = fraction;
+            h.distance = fraction * dist;
+            keep_nearest(*out, mark, h);
+            // Clipped, a later fixture is reported only at or before this fraction (ties still come, for the
+            // instance-id order); 0 would end the ray, so the smallest positive fraction stands for it.
+            return first ? std::max(fraction, std::numeric_limits<float>::min()) : 1;
+        }
+    } cb;
+    cb.f = &f;
+    cb.dist = dist;
+    cb.first = first;
+    cb.mark = mark;
+    cb.out = &out;
+    // A start-in hit (fraction 0) already beats every ray hit but an equal one.
+    const b2Vec2 p2 = p1 + dist * d;
+    detail::world()->RayCast(&cb, p1, p2);
+}
+
+bool ray_args(Vector2 origin, Vector2 dir, b2Vec2& d) {
+    const float len = std::hypot(dir.x, dir.y);
+    if (!(len > 0) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return false;
+    d = {dir.x / len, dir.y / len};
+    return true;
+}
+
+}  // namespace
+
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out) {
+    out.clear();
+    prepare_query();
+    b2Vec2 d;
+    if (!detail::world() || !ray_args(origin, dir, d)) return;
+    raycast_hits(origin, d, query_distance(distance), f, false, out);
+    sort_hits(out);
+    rescale_fractions(out, distance);
+}
+
+std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f) {
+    std::vector<Hit> out;
+    raycast(origin, dir, distance, f, out);
     return out;
+}
+
+bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit) {
+    prepare_query();
+    b2Vec2 d;
+    if (!detail::world() || !ray_args(origin, dir, d)) return false;
+    static std::vector<Hit> scratch;
+    scratch.clear();
+    raycast_hits(origin, d, query_distance(distance), f, true, scratch);
+    if (scratch.empty()) return false;
+    const Hit* best = &scratch[0];
+    for (const Hit& h : scratch)
+        if (hit_before(h, *best)) best = &h;
+    hit = *best;
+    if (std::isfinite(distance) && distance > 0) hit.fraction = hit.distance / distance;
+    return true;
+}
+
+void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
+                float distance, const ContactFilter& f, std::vector<Hit>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world()) return;
+    const float len = std::hypot(dir.x, dir.y);
+    if (!(len > 0)) return;
+    const b2Vec2 d{dir.x / len, dir.y / len};
+    const float dist = query_distance(distance);
+    QueryShapes shapes;
+    query_shapes(kind, size, capsule_direction, shapes);
+    const b2Transform xf = make_xf(origin, angle * kDeg);
+    const b2Transform starts[3] = {xf, xf, xf};
+    cast_shapes(shapes.list, starts, size_t(shapes.count), d, dist, f, 0, out);
+    sort_hits(out);
+    for (Hit& h : out) h.centroid = {origin.x + d.x * h.distance, origin.y + d.y * h.distance};
+    rescale_fractions(out, distance);
 }
 
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
                             float distance, const ContactFilter& f) {
-    prepare_query();
-    if (!detail::world()) return {};
-    const float len = std::hypot(dir.x, dir.y);
-    if (!(len > 0)) return {};
-    const b2Vec2 d{dir.x / len, dir.y / len};
-    const float dist = query_distance(distance);
-    std::vector<std::unique_ptr<b2Shape>> owned;
-    query_shapes(kind, size, capsule_direction, owned);
-    std::vector<const b2Shape*> shapes;
-    std::vector<b2Transform> starts;
-    for (const auto& s : owned) {
-        shapes.push_back(s.get());
-        starts.push_back(make_xf(origin, angle * kDeg));
-    }
-    std::unordered_map<Collider2D*, Hit> best;
-    cast_shapes(shapes, starts, d, dist, f, {}, best);
-    std::vector<Hit> out = sorted(best);
-    for (Hit& h : out) h.centroid = {origin.x + d.x * h.distance, origin.y + d.y * h.distance};
-    if (std::isfinite(distance) && distance > 0)
-        for (Hit& h : out) h.fraction = h.distance / distance;
+    std::vector<Hit> out;
+    shape_cast(kind, origin, size, angle, capsule_direction, dir, distance, f, out);
     return out;
 }
 
 std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 dir, float distance,
                                const ContactFilter& f, bool ignore_siblings) {
+    std::vector<Hit> out;
     prepare_query();
-    if (!detail::world()) return {};
+    if (!detail::world()) return out;
     const float len = std::hypot(dir.x, dir.y);
-    if (!(len > 0)) return {};
+    if (!(len > 0)) return out;
     const b2Vec2 d{dir.x / len, dir.y / len};
     const float dist = query_distance(distance);
-    std::unordered_set<const Collider2D*> skip;
+    const uint32_t skip = next_skip_mark();
     std::vector<const b2Shape*> shapes;
     std::vector<b2Transform> starts;
     for (Collider2D* c : casters) {
         if (!detail::in_world(c)) continue;
-        skip.insert(c);
+        c->skip_mark = skip;
         for (b2Fixture* fx : c->fixtures) {
             shapes.push_back(fx->GetShape());
             starts.push_back(c->host->GetTransform());
         }
         if (ignore_siblings && !c->own_body)
             for (Collider2D* o : detail::colliders())
-                if (o->host == c->host) skip.insert(o);
+                if (o->host == c->host) o->skip_mark = skip;
     }
-    std::unordered_map<Collider2D*, Hit> best;
-    cast_shapes(shapes, starts, d, dist, f, skip, best);
-    std::vector<Hit> out = sorted(best);
-    if (std::isfinite(distance) && distance > 0)
-        for (Hit& h : out) h.fraction = h.distance / distance;
+    cast_shapes(shapes.data(), starts.data(), shapes.size(), d, dist, f, skip, out);
+    sort_hits(out);
+    rescale_fractions(out, distance);
     return out;
 }
 
@@ -328,7 +428,8 @@ std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, i
     b2AABB box;
     box.lowerBound = {std::min(origin.x, end.x) - b2_linearSlop, std::min(origin.y, end.y) - b2_linearSlop};
     box.upperBound = {std::max(origin.x, end.x) + b2_linearSlop, std::max(origin.y, end.y) + b2_linearSlop};
-    std::unordered_map<Collider2D*, Hit> best;
+    std::vector<Hit> out;
+    const uint32_t mark = next_mark();
     query_aabb(box, [&](b2Fixture* fx) {
         Collider2D* c = collider_of(fx);
         if (!c || !detail::in_world(c) || !((uint32_t(layer_mask) >> (detail::layer_of(c) & 31)) & 1u)) return;
@@ -349,70 +450,89 @@ std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, i
         h.normal = {-d.x, -d.y};
         h.distance = t;
         h.fraction = dist > 0 ? t / dist : 0;
-        keep_nearest(best, h);
+        keep_nearest(out, mark, h);
     });
-    return sorted(best);
+    sort_hits(out);
+    return out;
+}
+
+void overlap_point(Vector2 p, const ContactFilter& f, std::vector<Collider2D*>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world()) return;
+    const uint32_t mark = next_mark();
+    query_aabb(point_box(to_b2(p)), [&](b2Fixture* fx) {
+        Collider2D* c = collider_of(fx);
+        if (!c || c->query_mark == mark || !filter_collider(c, f) || !fx->TestPoint(to_b2(p))) return;
+        add_once(out, mark, c);
+    });
+    by_depth(out);
 }
 
 std::vector<Collider2D*> overlap_point(Vector2 p, const ContactFilter& f) {
-    prepare_query();
     std::vector<Collider2D*> out;
-    if (!detail::world()) return out;
-    std::unordered_set<Collider2D*> seen;
-    query_aabb(point_box(to_b2(p)), [&](b2Fixture* fx) {
-        Collider2D* c = collider_of(fx);
-        if (!c || seen.count(c) || !filter_collider(c, f) || !fx->TestPoint(to_b2(p))) return;
-        seen.insert(c);
-        out.push_back(c);
-    });
-    return by_depth(std::move(out));
+    overlap_point(p, f, out);
+    return out;
 }
 
-std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
-                                       const ContactFilter& f) {
+void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction, const ContactFilter& f,
+                   std::vector<Collider2D*>& out) {
+    out.clear();
     prepare_query();
-    std::vector<Collider2D*> out;
-    if (!detail::world()) return out;
-    std::vector<std::unique_ptr<b2Shape>> shapes;
+    if (!detail::world()) return;
+    QueryShapes shapes;
     query_shapes(kind, size, capsule_direction, shapes);
     const b2Transform xf = make_xf(center, angle * kDeg);
-    std::unordered_set<Collider2D*> seen;
-    for (const auto& s : shapes) {
+    const uint32_t mark = next_mark();
+    for (int i = 0; i < shapes.count; i++) {
+        const b2Shape* s = shapes.list[i];
         for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
             b2AABB box;
             s->ComputeAABB(&box, xf, cs);
             query_aabb(box, [&](b2Fixture* fx) {
                 Collider2D* c = collider_of(fx);
-                if (!c || seen.count(c) || !filter_collider(c, f) || !overlaps(s.get(), xf, fx)) return;
-                seen.insert(c);
-                out.push_back(c);
+                if (!c || c->query_mark == mark || !filter_collider(c, f) || !overlaps(s, cs, box, xf, fx)) return;
+                add_once(out, mark, c);
             });
         }
     }
-    return by_depth(std::move(out));
+    by_depth(out);
 }
 
-std::vector<Collider2D*> overlap_collider(const Collider2D* self, const ContactFilter& f) {
-    prepare_query();
+std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
+                                       const ContactFilter& f) {
     std::vector<Collider2D*> out;
-    if (!detail::world() || !detail::in_world(self)) return out;
-    std::unordered_set<Collider2D*> seen;
+    overlap_shape(kind, center, size, angle, capsule_direction, f, out);
+    return out;
+}
+
+void overlap_collider(const Collider2D* self, const ContactFilter& f, std::vector<Collider2D*>& out) {
+    out.clear();
+    prepare_query();
+    if (!detail::world() || !detail::in_world(self)) return;
+    const uint32_t mark = next_mark();
     for (b2Fixture* mine : self->fixtures) {
         const b2Transform& xf = mine->GetBody()->GetTransform();
         for (int32 cs = 0; cs < mine->GetShape()->GetChildCount(); cs++) {
-            query_aabb(mine->GetAABB(cs), [&](b2Fixture* fx) {
+            const b2AABB& box = mine->GetAABB(cs);
+            query_aabb(box, [&](b2Fixture* fx) {
                 Collider2D* c = collider_of(fx);
                 // Unity leaves out the colliders on the caller's own Rigidbody2D (they never contact each other);
                 // a collider without one has a static body of its own, shared with nothing.
-                if (!c || c == self || c->host == self->host || seen.count(c) || !filter_collider(c, f) ||
-                    !overlaps(mine->GetShape(), xf, fx))
+                if (!c || c == self || c->host == self->host || c->query_mark == mark || !filter_collider(c, f) ||
+                    !overlaps(mine->GetShape(), cs, box, xf, fx))
                     return;
-                seen.insert(c);
-                out.push_back(c);
+                add_once(out, mark, c);
             });
         }
     }
-    return by_depth(std::move(out));
+    by_depth(out);
+}
+
+std::vector<Collider2D*> overlap_collider(const Collider2D* self, const ContactFilter& f) {
+    std::vector<Collider2D*> out;
+    overlap_collider(self, f, out);
+    return out;
 }
 
 bool collider_overlap_point(const Collider2D* c, Vector2 p) {

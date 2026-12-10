@@ -174,6 +174,8 @@ public:
     uint64_t synced_transform_version = 0;
     uint32_t synced_host_pose_seq = 0;
     uint32_t build_seq = 0;
+    // query.cpp's per-query marks: in this query's results already (query_slot: where), or skipped by it.
+    uint32_t query_mark = 0, query_slot = 0, skip_mark = 0;
     struct TriggerCache {
         b2Body* host = nullptr;
         float px = 0, py = 0, s = 0, c = 1;
@@ -393,10 +395,16 @@ struct Hit {
 bool filter_collider(const Collider2D* c, const ContactFilter& f);
 bool filter_normal(Vector2 n, const ContactFilter& f);
 
+// Each query also comes as one that fills `out` (cleared first), so a caller can keep its vector between queries.
 std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out);
+// The first hit of raycast() (false: none), the ray clipped at the nearest hit so far.
+bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit);
 // Shapes cast along dir: kind 0 circle (size.x radius), 1 box (size, angle degrees), 2 capsule (size, direction).
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
                             float distance, const ContactFilter& f);
+void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir, float distance,
+                const ContactFilter& f, std::vector<Hit>& out);
 // A collider's (or a body's colliders') shapes cast from where they are; `ignore_siblings` skips the colliders on
 // the same body.
 std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 dir, float distance,
@@ -404,9 +412,13 @@ std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 
 // 3D ray against colliders at their Transform's z (Physics2D.GetRayIntersection).
 std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, int32_t layer_mask);
 std::vector<Collider2D*> overlap_point(Vector2 p, const ContactFilter& f);
+void overlap_point(Vector2 p, const ContactFilter& f, std::vector<Collider2D*>& out);
 std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
                                        const ContactFilter& f);
+void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction, const ContactFilter& f,
+                   std::vector<Collider2D*>& out);
 std::vector<Collider2D*> overlap_collider(const Collider2D* c, const ContactFilter& f);
+void overlap_collider(const Collider2D* c, const ContactFilter& f, std::vector<Collider2D*>& out);
 bool collider_overlap_point(const Collider2D* c, Vector2 p);
 // The collider's world AABB (false when it has no shapes in the world).
 bool collider_bounds(const Collider2D* c, Vector2& lo, Vector2& hi);
