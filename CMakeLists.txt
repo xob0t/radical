@@ -136,6 +136,7 @@ include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outp
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
+include(runtime/text/text.cmake OPTIONAL)       # legacy text: Font, TextGenerator
 
 # Diagnostic probes (--probe, RADICAL_RENDER_PROBE, synthetic texture-pack checks): kept out of
 # radical_runtime so Vita game VPKs and unit tests do not compile or link them.
@@ -545,6 +546,11 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   # byval_dispatch: the engine's by-value dispatch never picks a by-ref overload.
   # The test-only seams (tests/common/test_seams.h) are linked into ugui_messages and log_once only, never into radical.
   radical_add_test(timeline_contract SOURCES tests/player/timeline_contract_test.cpp RUNTIME BUILD_DIR LABELS contract)
+  # Legacy text (runtime/text): font files, glyph rasterization, TextGenerator layout, the font's glyph texture.
+  radical_add_test(font_raster SOURCES tests/text/font_raster_test.cpp runtime/text/sfnt.cpp runtime/text/raster.cpp
+    INCLUDES tests/text)
+  radical_add_test(text_layout SOURCES tests/text/text_layout_test.cpp runtime/text/layout.cpp)
+  radical_add_test(font_atlas SOURCES tests/text/font_atlas_test.cpp RUNTIME INCLUDES tests/text)
   radical_add_test(ugui_messages
     SOURCES tests/render/ugui_messages_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
   radical_add_test(log_once

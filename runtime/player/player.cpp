@@ -41,6 +41,7 @@
 #include "player/stats.h"
 #include "player/state_hash.h"
 #include "player/test_calls.h"
+#include "text/font.h"
 #include "player/timing.h"
 #include "render/line.h"
 #include "render/renderer.h"
@@ -4166,6 +4167,9 @@ void for_each_native_ref(Object* o, F&& f) {
             for (const auto& st : sp->secondary_textures) f(st.texture);
             break;
         }
+        case ClassID::Font:
+            static_cast<text::Font*>(o)->for_each_ref(by_id);
+            break;
         case ClassID::SpriteRenderer: {
             auto* sr = static_cast<render::SpriteRenderer*>(o);
             renderer_refs(sr);
@@ -4332,6 +4336,7 @@ bool is_unloadable_asset_class(const Object* o) {
         case ClassID::AnimatorOverrideController:
         case ClassID::AudioClip:
         case ClassID::TextAsset:
+        case ClassID::Font:
         case ClassID::PhysicsMaterial2D:
             return true;
         case ClassID::Placeholder:

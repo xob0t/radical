@@ -603,6 +603,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::RectTransform: return "RectTransform";
         case ClassID::PlayableDirector: return "PlayableDirector";
         case ClassID::TextAsset: return "TextAsset";
+        case ClassID::Font: return "Font";
         case ClassID::Material: return "Material";
         case ClassID::MeshRenderer: return "MeshRenderer";
         case ClassID::Renderer: return "Renderer";
@@ -990,6 +991,7 @@ bool Object::is_component() const {
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
         case ClassID::TextAsset:
+        case ClassID::Font:
         case ClassID::AudioClip:
         case ClassID::MonoScript:
         case ClassID::Material:

@@ -1,9 +1,9 @@
 // Icalls of UnityEngine.Canvas, UnityEngine.CanvasGroup, and UnityEngine.CanvasRenderer.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "assets/settings.h"
-#include "core/log.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/ui.h"
@@ -569,9 +569,30 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System
     *ret = rt ? rt->rect() : Rect{0, 0, 0, 0};
 }
 
+// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a screen-space
+// canvas (Graphic.PixelAdjustPoint asks only on pixel-perfect ones; UI.Text moves its whole mesh by what its first
+// vertex moves). The point goes to the root canvas's pixels (its local space times the scale factor, from the screen
+// position of its pivot), is rounded there (halves to even), and comes back.
 RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector2&)",
               void, rtu_pixel_adjust_point, (const Vector2* point, intptr_t elem_ptr, intptr_t canvas_ptr, Vector2* ret)) {
-    if (ret) *ret = point ? *point : Vector2{0, 0};
+    if (!ret) return;
+    *ret = point ? *point : Vector2{0, 0};
+    auto* elem = object_cast<Transform>(elem_ptr);
+    auto* canvas = object_cast<Canvas>(canvas_ptr);
+    if (!point || !elem || !canvas) return;
+    Canvas* root = canvas->root_canvas();
+    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0 || !root->game_object) return;
+    Transform* rt = root->game_object->transform();
+    if (!rt) return;
+    Vector2 pivot{0.5f, 0.5f};
+    if (rt->class_id == ClassID::RectTransform) pivot = static_cast<RectTransform*>(rt)->pivot;
+    const Rect screen = root->pixel_rect();
+    const float ox = screen.x + screen.width * pivot.x, oy = screen.y + screen.height * pivot.y;
+    const float k = root->scale_factor;
+    const Vector3 local = rt->inverse_transform_point(elem->transform_point(Vector3{point->x, point->y, 0}));
+    const float sx = std::nearbyint(ox + local.x * k), sy = std::nearbyint(oy + local.y * k);
+    const Vector3 snapped = elem->inverse_transform_point(rt->transform_point(Vector3{(sx - ox) / k, (sy - oy) / k, local.z}));
+    *ret = Vector2{snapped.x, snapped.y};
 }
 
 // RectTransformUtility.RectangleContainsScreenPoint (GraphicRaycaster's hit test). `offset` is
@@ -588,70 +609,3 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::GetInheritedAlpha_Injected(System.Int
     auto* cr = object_cast<CanvasRenderer>(self);
     return cr ? cr->inherited_alpha() : 1.0f;
 }
-
-// --- TextGenerator (legacy uGUI Text, TextMesh) ------------------------------------------------------------------
-//
-// Radical lays out no legacy-font text yet: there is no glyph rasterizer for Font assets. Until then a TextGenerator
-// gets a real native handle that generates nothing (no vertices, characters or lines; Populate succeeds), so a
-// Text draws empty. Without a handle every Text threw NullReferenceException from Canvas.SendWillRenderCanvases each
-// frame, and the exception ended that callback, so the canvases after it were never rebuilt either.
-namespace {
-struct TextGeneratorHandle {
-    int32_t font_size = 0;
-};
-}  // namespace
-
-RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Create()", intptr_t, text_generator_create, ()) {
-    RLOG_ONCE("text", "TextGenerator: legacy font text is laid out empty (no glyph rasterizer for Font assets)");
-    return reinterpret_cast<intptr_t>(new TextGeneratorHandle());
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)", void, text_generator_destroy, (intptr_t ptr)) {
-    delete reinterpret_cast<TextGeneratorHandle*>(ptr);
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::Populate_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.UInt32&)",
-              bool, text_generator_populate,
-              (intptr_t ptr, ManagedSpanWrapper* /*text*/, intptr_t /*font*/, const Color* /*color*/, int32_t font_size,
-               float /*scale*/, float /*line_spacing*/, int32_t /*style*/, bool /*rich*/, bool /*best_fit*/,
-               int32_t /*min_size*/, int32_t /*max_size*/, int32_t /*v_overflow*/, int32_t /*h_overflow*/,
-               bool /*update_bounds*/, int32_t /*anchor*/, float /*extents_x*/, float /*extents_y*/, float /*pivot_x*/,
-               float /*pivot_y*/, bool /*out_of_bounds*/, bool /*align_by_geometry*/, uint32_t* error)) {
-    if (auto* h = reinterpret_cast<TextGeneratorHandle*>(ptr)) h->font_size = font_size;
-    if (error) *error = 0;
-    return true;
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::get_rectExtents_Injected(System.IntPtr,UnityEngine.Rect&)", void,
-              text_generator_rect_extents, (intptr_t, Rect* ret)) {
-    if (ret) *ret = Rect{0, 0, 0, 0};
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::get_vertexCount_Injected(System.IntPtr)", int32_t, text_generator_vertex_count,
-              (intptr_t)) {
-    return 0;
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::get_characterCount_Injected(System.IntPtr)", int32_t,
-              text_generator_character_count, (intptr_t)) {
-    return 0;
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::get_lineCount_Injected(System.IntPtr)", int32_t, text_generator_line_count,
-              (intptr_t)) {
-    return 0;
-}
-
-RADICAL_ICALL("UnityEngine.TextGenerator::get_fontSizeUsedForBestFit_Injected(System.IntPtr)", int32_t,
-              text_generator_best_fit_size, (intptr_t ptr)) {
-    auto* h = reinterpret_cast<TextGeneratorHandle*>(ptr);
-    return h ? h->font_size : 0;
-}
-
-// The lists stay as the generator's constructor made them: empty.
-RADICAL_ICALL("UnityEngine.TextGenerator::GetVerticesInternal_Injected(System.IntPtr,System.Object)", void,
-              text_generator_get_vertices, (intptr_t, Il2CppObject*)) {}
-RADICAL_ICALL("UnityEngine.TextGenerator::GetCharactersInternal_Injected(System.IntPtr,System.Object)", void,
-              text_generator_get_characters, (intptr_t, Il2CppObject*)) {}
-RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesInternal_Injected(System.IntPtr,System.Object)", void,
-              text_generator_get_lines, (intptr_t, Il2CppObject*)) {}

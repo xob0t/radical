@@ -1,0 +1,694 @@
+#include "text/font.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+
+#include "assets/assets.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "render/formats.h"
+#include "render/objects.h"
+#include "render/properties.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "serialize/classes.h"
+#include "text/raster.h"
+#include "text/sfnt.h"
+
+namespace radical::text {
+
+namespace ser = serialize;
+namespace u = serialize::unity;
+
+Font::Font() : Object(ClassID::Font, DeferRegister{}) { register_object(); }
+
+Font::~Font() { begin_destroy(); }
+
+void Font::on_retire() {
+    glyphs_.clear();
+    shelves_.clear();
+    face_.reset();
+    std::vector<uint8_t>().swap(data_bytes);
+}
+
+void Font::resolve_refs() {
+    if (refs_resolved_) return;
+    refs_resolved_ = true;
+    if (!ref_file) return;
+    if (auto* m = dynamic_cast<render::Material*>(assets::load(ref_file, material_ref))) material_id_ = m->instance_id;
+    if (auto* t = dynamic_cast<render::Texture2D*>(assets::load(ref_file, texture_ref))) texture_id_ = t->instance_id;
+    for (const u::PPtr& p : fallback_refs)
+        if (auto* fb = dynamic_cast<Font*>(assets::load(ref_file, p)); fb && fb != this)
+            fallback_ids_.push_back(fb->instance_id);
+}
+
+render::Material* Font::material() {
+    resolve_refs();
+    return material_id_ ? dynamic_cast<render::Material*>(find_object(material_id_)) : nullptr;
+}
+
+void Font::set_material(render::Material* m) {
+    resolve_refs();
+    material_id_ = m ? m->instance_id : 0;
+}
+
+render::Texture2D* Font::texture() {
+    resolve_refs();
+    return texture_id_ ? dynamic_cast<render::Texture2D*>(find_object(texture_id_)) : nullptr;
+}
+
+void Font::set_texture_for_test(render::Texture2D* t) {
+    resolve_refs();
+    texture_id_ = t ? t->instance_id : 0;
+}
+
+std::vector<Font*> Font::fallbacks() {
+    resolve_refs();
+    std::vector<Font*> out;
+    for (int32_t id : fallback_ids_)
+        if (auto* f = dynamic_cast<Font*>(find_object(id)); f && f != this) out.push_back(f);
+    return out;
+}
+
+FontFace* Font::face() {
+    if (face_tried_) return face_.get();
+    face_tried_ = true;
+    std::vector<uint8_t> bytes;
+    if (!data_bytes.empty()) {
+        bytes = data_bytes;
+    } else if (data_blob.size > 0 && data_file) {
+        if (!assets::db().read_blob(const_cast<ser::SerializedFile*>(data_file), data_blob, bytes)) bytes.clear();
+    }
+    if (bytes.empty()) return nullptr;
+    face_ = FontFace::parse(std::move(bytes));
+    if (!face_) RWARN("text", "Font '%s': its font data isn't a TrueType or OpenType font this reads", name.c_str());
+    return face_.get();
+}
+
+void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
+    if (line_spacing > 0 && font_size > 0) {  // the asset's own metrics, at its size
+        const float k = float(size) / font_size;
+        asc = ascent * k;
+        desc = descent * k;
+        line_height = line_spacing * k;
+        return;
+    }
+    if (FontFace* f = face()) {
+        const FaceMetrics& m = f->metrics();
+        const float k = float(size) / float(m.units_per_em);
+        asc = m.ascender * k;
+        desc = m.descender * k;
+        line_height = float(m.ascender - m.descender + m.line_gap) * k;
+        return;
+    }
+    asc = float(size);
+    desc = 0;
+    line_height = float(size);
+}
+
+const Font::CharacterRect* Font::rect_of(uint32_t cp) const {
+    for (const CharacterRect& r : character_rects)
+        if (r.index == cp) return &r;
+    return nullptr;
+}
+
+bool Font::has_character(uint32_t cp) {
+    if (!dynamic()) return rect_of(cp) != nullptr;
+    if (FontFace* f = face(); f && f->glyph_index(cp)) return true;
+    for (Font* fb : fallbacks())
+        if (fb->dynamic() && fb->face() && fb->face()->glyph_index(cp)) return true;
+    return false;
+}
+
+// --- the texture -----------------------------------------------------------------------------------------------------
+
+void Font::setup_texture() {
+    render::Texture2D* t = texture();
+    if (t && t->pack_source >= 0) t = nullptr;  // a texture pack's stand-in isn't ours to fill
+    if (!t) {
+        t = new render::Texture2D();
+        t->name = "Font Texture";
+        t->managed_class = render::render_classes().texture2d;
+        t->filter = 1;
+        texture_id_ = t->instance_id;
+        if (render::Material* m = material()) m->props.set_texture(render::property_id("_MainTex"), t);
+    }
+    atlas_w_ = atlas_h_ = kInitialAtlasSide;
+    shelves_.clear();
+    t->pixels.assign(size_t(atlas_w_) * size_t(atlas_h_), 0);
+    sync_texture(true);
+}
+
+// The texture takes the atlas's size and pixels: Alpha8, one mip, kept on the CPU for the next glyphs, and no longer
+// its asset's data (so Resources.UnloadAsset leaves it alone).
+void Font::sync_texture(bool resized) {
+    render::Texture2D* t = texture();
+    if (!t) return;
+    if (resized) {
+        t->revoke_prewarm_eviction();
+        t->width = atlas_w_;
+        t->height = atlas_h_;
+        t->mip_count = 1;
+        t->texture_format = render::fmt::tex::Alpha8;
+        t->graphics_format = render::fmt::R8_UNorm;
+        t->pixel_format = gfx::Format::A8;
+        t->pixels_have_mips = false;
+        t->pixels_level = 0;
+        t->stored_width = t->stored_height = t->stored_mips = 0;
+        t->readable = true;
+        t->tex.reset();
+        t->upload_failed_frame = INT64_MIN;
+        render::bump_texture_state_generation();
+        generation_++;
+    }
+    t->dirty = true;
+}
+
+int Font::padding() const { return std::clamp(character_padding, 0, kMaxPadding); }
+
+bool Font::place(int w, int h, int& x, int& y) {
+    const int pad = padding();
+    if (w <= 0 || h <= 0 || int64_t(w) + 2 * pad > atlas_w_ || int64_t(h) + 2 * pad > atlas_h_) return false;
+    Shelf* best = nullptr;
+    for (Shelf& s : shelves_)
+        if (s.height >= h && int64_t(s.x) + w + pad <= atlas_w_ && (!best || s.height < best->height)) best = &s;
+    if (best && best->height <= h + h / 2 + 2) {
+        x = best->x;
+        y = best->y;
+        best->x += w + pad;
+        return true;
+    }
+    // A new shelf, a little taller than the glyph so the next ones of about its size share it.
+    const int sh = std::min((h + 7) & ~7, std::max(h, atlas_h_ - 2 * pad));
+    const int64_t sy = shelves_.empty() ? pad : int64_t(shelves_.back().y) + shelves_.back().height + pad;
+    if (sy + sh + pad <= atlas_h_) {
+        shelves_.push_back(Shelf{int(sy), sh, pad + w + pad});
+        x = pad;
+        y = int(sy);
+        return true;
+    }
+    if (best) {  // a taller shelf than ideal still beats a rebuild
+        x = best->x;
+        y = best->y;
+        best->x += w + pad;
+        return true;
+    }
+    return false;
+}
+
+void Font::grow_or_reset() {
+    render::Texture2D* t = texture();
+    if (!t) return;
+    rebuilt_ = true;
+    if (atlas_w_ < kMaxAtlasSide || atlas_h_ < kMaxAtlasSide) {
+        if (atlas_w_ <= atlas_h_) {  // wider: rows restrided
+            const int nw = atlas_w_ * 2;
+            std::vector<uint8_t> wide(size_t(nw) * size_t(atlas_h_), 0);
+            for (int r = 0; r < atlas_h_; r++)
+                std::memcpy(&wide[size_t(r) * nw], &t->pixels[size_t(r) * atlas_w_], size_t(atlas_w_));
+            t->pixels = std::move(wide);
+            atlas_w_ = nw;
+        } else {  // taller: rows are bottom first, so the new ones go on top
+            atlas_h_ *= 2;
+            t->pixels.resize(size_t(atlas_w_) * size_t(atlas_h_), 0);
+        }
+        sync_texture(true);
+        return;
+    }
+    // Full at the largest size: start over with the glyphs this frame uses, in a fixed order (by key: character,
+    // size, style), so the result doesn't depend on the map's. Those that don't fit stay unplaced and are tried again
+    // when next asked for.
+    const uint64_t frame = uint64_t(player::state.frame_count);
+    RLOG("text", "Font '%s': glyph texture full at %dx%d; rebuilt with this frame's glyphs", name.c_str(), atlas_w_,
+         atlas_h_);
+    std::fill(t->pixels.begin(), t->pixels.end(), 0);
+    shelves_.clear();
+    generation_++;
+    std::vector<std::pair<uint64_t, Glyph>> keep;
+    for (auto& [k, g] : glyphs_)
+        if (g.last_use >= frame) keep.emplace_back(k, g);
+    std::sort(keep.begin(), keep.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    glyphs_.clear();
+    resetting_ = true;
+    size_t unplaced = 0;
+    for (auto& [k, g] : keep) {
+        const bool was_drawn = g.rendered && g.x >= 0;  // one being rendered right now is placed by its caller
+        Glyph& ng = glyphs_[k] = g;
+        ng.x = ng.y = -1;
+        ng.rendered = !(ng.found && ng.width > 0 && ng.height > 0);
+        if (was_drawn &&
+            !render_into_atlas(ng, uint32_t(k & 0xffffffffu), int((k >> 32) & 0xffff), int((k >> 48) & 3)))
+            unplaced++;
+    }
+    resetting_ = false;
+    if (unplaced)
+        RWARN_ONCE("text", "Font '%s': this frame's glyphs don't all fit a %dx%d texture; %zu left out", name.c_str(),
+                   atlas_w_, atlas_h_, unplaced);
+    sync_texture(false);
+}
+
+bool Font::take_rebuilt() {
+    const bool r = rebuilt_;
+    rebuilt_ = false;
+    return r;
+}
+
+// --- glyphs ----------------------------------------------------------------------------------------------------------
+
+bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
+    FontFace* f = g.source ? g.source->face() : nullptr;
+    if (!f) return false;
+    Path path;
+    if (!f->outline(g.glyph_index, path)) return false;
+    const RasterParams p = raster_params(*g.source, size, style);
+    GlyphBitmap bm;
+    rasterize(path, f->metrics().units_per_em, p, bm);
+    g.left = bm.left;
+    g.top = bm.top;
+    g.width = bm.width;
+    g.height = bm.height;
+    if (bm.width <= 0 || bm.height <= 0) {
+        g.rendered = true;  // nothing to place (a space, or a glyph too large to draw)
+        return true;
+    }
+    if (atlas_w_ == 0 || !texture()) setup_texture();
+    render::Texture2D* tex = texture();
+    if (!tex || tex->pixels.size() != size_t(atlas_w_) * size_t(atlas_h_)) {  // changed under us: start over
+        setup_texture();
+        tex = texture();
+        rebuilt_ = true;
+    }
+    int x, y;
+    const int pad = padding();
+    if (int64_t(bm.width) + 2 * pad > kMaxAtlasSide || int64_t(bm.height) + 2 * pad > kMaxAtlasSide) {
+        RWARN_ONCE("text", "Font '%s': a %dx%d glyph is larger than the glyph texture can be", name.c_str(), bm.width,
+                   bm.height);
+        return false;  // never fits: not worth a rebuild
+    }
+    if (!place(bm.width, bm.height, x, y)) {
+        if (resetting_) return false;
+        grow_or_reset();
+        while (!place(bm.width, bm.height, x, y)) {
+            if (atlas_w_ >= kMaxAtlasSide && atlas_h_ >= kMaxAtlasSide) {
+                RWARN_ONCE("text", "Font '%s': a %dx%d glyph doesn't fit the glyph texture", name.c_str(), bm.width,
+                           bm.height);
+                return false;
+            }
+            grow_or_reset();
+        }
+    }
+    tex = texture();
+    if (!tex || x < 0 || y < 0 || int64_t(x) + bm.width > atlas_w_ || int64_t(y) + bm.height > atlas_h_ ||
+        tex->pixels.size() != size_t(atlas_w_) * size_t(atlas_h_))
+        return false;
+    g.x = x;
+    g.y = y;
+    g.rendered = true;
+    uint8_t* px = tex->pixels.data();
+    for (int r = 0; r < bm.height; r++)  // bitmap rows top first, texture rows bottom first
+        std::memcpy(px + size_t(y + bm.height - 1 - r) * atlas_w_ + x, &bm.coverage[size_t(r) * bm.width],
+                    size_t(bm.width));
+    (void)cp;
+    sync_texture(false);
+    return true;
+}
+
+// The glyph's entry: whether some font has it, its advance and its bitmap box. Made on first ask, without rendering.
+Font::Glyph* Font::entry(uint32_t cp, int size, int style) {
+    size = std::clamp(size, 1, 1000);
+    const uint64_t k = key(cp, size, style);
+    if (auto it = glyphs_.find(k); it != glyphs_.end()) return &it->second;
+    Glyph g;
+    // This font's file, then its fallbacks'.
+    Font* src = nullptr;
+    uint32_t gi = 0;
+    if (FontFace* f = face()) {
+        gi = f->glyph_index(cp);
+        if (gi) src = this;
+    }
+    if (!src)
+        for (Font* fb : fallbacks()) {
+            if (!fb->face()) continue;
+            if (uint32_t fgi = fb->face()->glyph_index(cp)) {
+                src = fb, gi = fgi;
+                break;
+            }
+        }
+    if (src) {
+        FontFace* f = src->face();
+        g.found = true;
+        g.source = src;
+        g.glyph_index = gi;
+        float adv = advance_pixels(f->advance(gi), size, f->metrics().units_per_em);
+        if (style & kStyleBold) adv += float(embolden_pixels(size));
+        g.advance = round_advance ? std::floor(adv + 0.5f) : adv;
+        Path path;
+        if (f->outline(gi, path)) {
+            RasterParams p = raster_params(*src, size, style);
+            if (!glyph_box(path, f->metrics().units_per_em, p, g.left, g.top, g.width, g.height))
+                g.left = g.top = g.width = g.height = 0;
+        }
+    }
+    return &(glyphs_[k] = g);
+}
+
+RasterParams Font::raster_params(const Font& source, int size, int style) {
+    RasterParams p;
+    p.pixel_size = size;
+    p.mode = source.rendering_mode == 2 ? RasterMode::Mono : RasterMode::Smooth;
+    p.oblique = (style & kStyleItalic) != 0;
+    p.embolden = (style & kStyleBold) != 0;
+    p.max_side = kMaxAtlasSide;
+    return p;
+}
+
+// The glyph, used this frame: rendered into the texture if it isn't yet (or was left out of a rebuild).
+Font::Glyph* Font::find_or_render(uint32_t cp, int size, int style) {
+    Glyph* g = entry(cp, size, style);
+    g->last_use = uint64_t(player::state.frame_count);
+    if (g->found && !g->rendered && !resetting_) {
+        // Rendered on a copy: a rebuild while it is placed re-renders the map's glyphs, not this one.
+        Glyph copy = *g;
+        const uint64_t k = key(cp, std::clamp(size, 1, 1000), style);
+        render_into_atlas(copy, cp, std::clamp(size, 1, 1000), style);
+        g = &(glyphs_[k] = copy);
+    }
+    return g;
+}
+
+bool Font::measure(uint32_t cp, int size, int style, GlyphQuad& out) {
+    out = GlyphQuad{};
+    if (!dynamic()) return glyph(cp, size, style, out);
+    if (!face()) return false;
+    const Glyph* g = entry(cp, size, style);
+    out.found = g->found;
+    out.advance = g->advance;
+    if (g->width > 0 && g->height > 0) {
+        out.x0 = float(g->left);
+        out.x1 = float(g->left + g->width);
+        out.y1 = float(g->top);
+        out.y0 = float(g->top - g->height);
+    }
+    return g->found;
+}
+
+void Font::quad_of(const Glyph& g, GlyphQuad& out) const {
+    out.found = g.found;
+    out.advance = g.advance;
+    if (g.x < 0 || g.width <= 0 || g.height <= 0 || atlas_w_ <= 0) {
+        out.x0 = out.x1 = out.y0 = out.y1 = 0;
+        return;
+    }
+    out.x0 = float(g.left);
+    out.x1 = float(g.left + g.width);
+    out.y1 = float(g.top);
+    out.y0 = float(g.top - g.height);
+    const float u0 = float(g.x) / atlas_w_, u1 = float(g.x + g.width) / atlas_w_;
+    const float vb = float(g.y) / atlas_h_, vt = float(g.y + g.height) / atlas_h_;
+    const float us[4] = {u0, u1, u1, u0}, vs[4] = {vt, vt, vb, vb};
+    std::memcpy(out.u, us, sizeof us);
+    std::memcpy(out.v, vs, sizeof vs);
+}
+
+bool Font::glyph(uint32_t cp, int size, int style, GlyphQuad& out) {
+    out = GlyphQuad{};
+    if (!dynamic()) {
+        const CharacterRect* r = rect_of(cp);
+        if (!r) return false;
+        out.found = true;
+        out.advance = r->advance;
+        out.x0 = r->vert[0];
+        out.x1 = r->vert[0] + r->vert[2];
+        out.y1 = r->vert[1];
+        out.y0 = r->vert[1] + r->vert[3];
+        if (out.y0 > out.y1) std::swap(out.y0, out.y1);
+        const float ux0 = r->uv[0], ux1 = r->uv[0] + r->uv[2], vy0 = r->uv[1], vy1 = r->uv[1] + r->uv[3];
+        if (!r->flipped) {
+            const float us[4] = {ux0, ux1, ux1, ux0}, vs[4] = {vy1, vy1, vy0, vy0};
+            std::memcpy(out.u, us, sizeof us);
+            std::memcpy(out.v, vs, sizeof vs);
+        } else {  // stored turned a quarter: the glyph's top runs along the rect's left
+            const float us[4] = {ux0, ux0, ux1, ux1}, vs[4] = {vy0, vy1, vy1, vy0};
+            std::memcpy(out.u, us, sizeof us);
+            std::memcpy(out.v, vs, sizeof vs);
+        }
+        return true;
+    }
+    if (!face()) return false;
+    const Glyph* g = find_or_render(cp, size, style);
+    if (!g) return false;
+    quad_of(*g, out);
+    return g->found;
+}
+
+float Font::kerning(uint32_t left, uint32_t right, int size) {
+    if (!dynamic()) {
+        const uint32_t pair = left << 16 | (right & 0xffff);
+        auto it = std::lower_bound(kerning_values.begin(), kerning_values.end(), pair,
+                                   [](const KerningPair& p, uint32_t v) { return p.pair < v; });
+        return it != kerning_values.end() && it->pair == pair ? it->value : 0.0f;
+    }
+    FontFace* f = face();
+    if (!f) return 0;
+    const uint32_t a = f->glyph_index(left), b = f->glyph_index(right);
+    if (!a || !b) return 0;
+    const int units = f->kerning(a, b);
+    if (!units) return 0;
+    // FT_Get_Kerning (FT_KERNING_DEFAULT): scaled, then rounded to whole pixels.
+    const int32_t v = to_26_6(float(units), scale_16_16(size, f->metrics().units_per_em));
+    return float((v + 32) >> 6);
+}
+
+void Font::request(std::u16string_view chars, int size, int style) {
+    if (!dynamic() || !face()) return;
+    if (size <= 0) size = base_size();
+    for (size_t i = 0; i < chars.size(); i++) {
+        uint32_t c = chars[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < chars.size() && chars[i + 1] >= 0xdc00 && chars[i + 1] < 0xe000)
+            c = 0x10000 + ((c - 0xd800) << 10) + (chars[++i] - 0xdc00);
+        find_or_render(c, size, style);
+    }
+}
+
+bool Font::character_info(uint32_t cp, int size, int style, CharacterRect& out, int& out_size, int& out_style) {
+    out = CharacterRect{};
+    out.index = cp;
+    if (!dynamic()) {
+        const CharacterRect* r = rect_of(cp);
+        if (!r) return false;
+        out = *r;
+        out_size = 0;
+        out_style = 0;
+        return true;
+    }
+    if (size <= 0) size = base_size();
+    auto it = glyphs_.find(key(cp, std::clamp(size, 1, 1000), style));
+    if (it == glyphs_.end() || !it->second.found) return false;
+    const Glyph& g = it->second;
+    GlyphQuad q;
+    quad_of(g, q);
+    out.uv[0] = q.u[0];
+    out.uv[1] = q.v[2];
+    out.uv[2] = q.u[1] - q.u[0];
+    out.uv[3] = q.v[0] - q.v[2];
+    out.vert[0] = float(g.left);
+    out.vert[1] = float(g.top);
+    out.vert[2] = float(g.width);
+    out.vert[3] = -float(g.height);
+    out.advance = g.advance;
+    out_size = size;
+    out_style = style;
+    return true;
+}
+
+// --- Font.textureRebuilt -------------------------------------------------------------------------------------------
+
+void notify_texture_rebuilt(Font* font) {
+    if (!font || font->is_destroyed()) return;
+    Il2CppClass* k = assets::engine_class(int32_t(ClassID::Font));
+    if (!k) return;
+    Il2CppObject* wrapper = managed::wrapper_of(font);
+    if (!wrapper) return;
+    static Il2CppClass* cached_class = nullptr;
+    static const MethodInfo* method = nullptr;
+    static FieldInfo* field = nullptr;
+    if (cached_class != k) {
+        cached_class = k;
+        method = il2cpp::il2cpp_class_get_method_from_name(k, "InvokeTextureRebuilt_Internal", 1);
+        if (method && il2cpp::radical_method_invokable && !il2cpp::radical_method_invokable(method)) method = nullptr;
+        field = !method && il2cpp::il2cpp_array_data_ptr ? il2cpp::il2cpp_class_get_field_from_name(k, "textureRebuilt")
+                                                         : nullptr;
+    }
+    if (method) {
+        void* args[1] = {wrapper};
+        managed::invoke(method, nullptr, args, "Font.textureRebuilt");
+        return;
+    }
+    if (!field) return;
+    // dn2cpp kept no invoker for the [RequiredByNativeCode] method: call the event's delegates (Action<Font>) as the
+    // method would. A dn2cpp delegate is (target, method, previous in the chain).
+    Il2CppObject* del = nullptr;
+    il2cpp::il2cpp_field_static_get_value(field, &del);
+    managed::DispatchScope dispatch;
+    const size_t hdr = managed::object_header_size();
+    std::vector<std::pair<void*, void*>> calls;  // the chain runs oldest first
+    for (int guard = 0; del && guard < 1024; guard++) {
+        auto* base = reinterpret_cast<uint8_t*>(del);
+        void* target = *reinterpret_cast<void**>(base + hdr);
+        void* fn = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
+        if (fn) calls.emplace_back(target, fn);
+        del = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
+    }
+    for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+        try {
+            reinterpret_cast<void (*)(void*, Il2CppObject*)>(it->second)(it->first, wrapper);
+        } catch (...) {
+            RERROR("text", "exception in a Font.textureRebuilt handler");
+        }
+    }
+}
+
+void populate(Font& font, std::u16string_view text, const TextSettings& settings, TextLayout& out,
+              void (*notify)(Font*)) {
+    for (int pass = 0;; pass++) {
+        layout_text(font, text, settings, out);
+        const uint64_t laid_out_at = font.atlas_generation();
+        if (!font.take_rebuilt()) return;
+        if (notify) notify(&font);  // texts sharing the font regenerate; they may grow its texture again
+        if (font.is_destroyed() || font.atlas_generation() == laid_out_at || pass >= 3) return;
+    }
+}
+
+// --- loading -------------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct CharRectData {
+    uint32_t index = 0;
+    float uv[4] = {0, 0, 0, 0};
+    float vert[4] = {0, 0, 0, 0};
+    float advance = 0;
+    bool flipped = false;
+};
+struct KernData {
+    uint16_t first = 0, second = 0;
+    float value = 0;
+};
+struct FontData {
+    std::string name;
+    float line_spacing = 0;
+    u::PPtr material;
+    float font_size = 16;
+    u::PPtr texture;
+    int32_t character_spacing = 0;
+    int32_t character_padding = 1;
+    std::vector<CharRectData> rects;
+    std::vector<KernData> kerning;
+    ser::BlobRef font_data;
+    float ascent = 0, descent = 0;
+    std::vector<std::string> names;
+    std::vector<u::PPtr> fallbacks;
+    int32_t rendering_mode = 0;
+    bool round_advance = true;
+};
+
+#define F(T, path, kind, member) RADICAL_SER_FIELD(T, path, kind, member)
+#define FO(T, path, kind, member) RADICAL_SER_FIELD_OPT(T, path, kind, member)
+const ser::Field kRectFields[] = {
+    F(CharRectData, "index", U32, index),
+    F(CharRectData, "uv.x", F32, uv[0]),
+    F(CharRectData, "uv.y", F32, uv[1]),
+    F(CharRectData, "uv.width", F32, uv[2]),
+    F(CharRectData, "uv.height", F32, uv[3]),
+    F(CharRectData, "vert.x", F32, vert[0]),
+    F(CharRectData, "vert.y", F32, vert[1]),
+    F(CharRectData, "vert.width", F32, vert[2]),
+    F(CharRectData, "vert.height", F32, vert[3]),
+    F(CharRectData, "advance|width", F32, advance),
+    FO(CharRectData, "flipped", Bool, flipped),
+};
+const ser::FieldTable kRectTable = {"CharacterInfo", kRectFields, sizeof(kRectFields) / sizeof(kRectFields[0])};
+const ser::ArrayOps kRectVec = {&kRectTable, ser::vec_resize<std::vector<CharRectData>>,
+                                ser::vec_at<std::vector<CharRectData>>};
+const ser::Field kKernFields[] = {
+    F(KernData, "first.first", U16, first),
+    F(KernData, "first.second", U16, second),
+    F(KernData, "second", F32, value),
+};
+const ser::FieldTable kKernTable = {"KerningPair", kKernFields, sizeof(kKernFields) / sizeof(kKernFields[0])};
+const ser::ArrayOps kKernVec = {&kKernTable, ser::vec_resize<std::vector<KernData>>, ser::vec_at<std::vector<KernData>>};
+const ser::Field kStringElemFields[] = {{"", ser::FieldKind::String, 0}};
+const ser::FieldTable kStringElem = {"string", kStringElemFields, 1};
+const ser::ArrayOps kStringVec = {&kStringElem, ser::vec_resize<std::vector<std::string>>,
+                                  ser::vec_at<std::vector<std::string>>};
+const ser::Field kPPtrElemFields[] = {{"", ser::FieldKind::Struct, 0, &u::PPtr::kFields}};
+const ser::FieldTable kPPtrElem = {"PPtr", kPPtrElemFields, 1};
+const ser::ArrayOps kPPtrVec = {&kPPtrElem, ser::vec_resize<std::vector<u::PPtr>>, ser::vec_at<std::vector<u::PPtr>>};
+
+const ser::Field kFontFields[] = {
+    F(FontData, "m_Name", String, name),
+    FO(FontData, "m_LineSpacing", F32, line_spacing),
+    RADICAL_SER_STRUCT_OPT(FontData, "m_DefaultMaterial", material, &u::PPtr::kFields),
+    FO(FontData, "m_FontSize", F32, font_size),
+    RADICAL_SER_STRUCT_OPT(FontData, "m_Texture", texture, &u::PPtr::kFields),
+    FO(FontData, "m_CharacterSpacing", I32, character_spacing),
+    FO(FontData, "m_CharacterPadding", I32, character_padding),
+    RADICAL_SER_ARRAY_OPT(FontData, "m_CharacterRects", rects, &kRectVec),
+    RADICAL_SER_ARRAY_OPT(FontData, "m_KerningValues", kerning, &kKernVec),
+    FO(FontData, "m_FontData", BlobRef, font_data),
+    FO(FontData, "m_Ascent", F32, ascent),
+    FO(FontData, "m_Descent", F32, descent),
+    RADICAL_SER_ARRAY_OPT(FontData, "m_FontNames", names, &kStringVec),
+    RADICAL_SER_ARRAY_OPT(FontData, "m_FallbackFonts", fallbacks, &kPPtrVec),
+    FO(FontData, "m_FontRenderingMode", I32, rendering_mode),
+    FO(FontData, "m_ShouldRoundAdvanceValue", Bool, round_advance),
+};
+#undef F
+#undef FO
+const ser::FieldTable kFontTable = {"Font", kFontFields, sizeof(kFontFields) / sizeof(kFontFields[0])};
+
+Object* load_font(ser::ObjectHandle h) {
+    FontData d;
+    if (!assets::db().load_into(h, kFontTable, &d)) return nullptr;
+    auto* f = new Font();
+    f->managed_class = assets::engine_class(int32_t(ClassID::Font));
+    assets::adopt(h, f);
+    f->name = std::move(d.name);
+    f->line_spacing = d.line_spacing;
+    f->font_size = d.font_size;
+    f->ascent = d.ascent;
+    f->descent = d.descent;
+    f->character_spacing = d.character_spacing;
+    f->character_padding = d.character_padding;
+    f->rendering_mode = d.rendering_mode;
+    f->round_advance = d.round_advance;
+    f->font_names = std::move(d.names);
+    f->data_file = h.file;
+    f->data_blob = d.font_data;
+    for (const CharRectData& r : d.rects) {
+        Font::CharacterRect c;
+        c.index = r.index;
+        std::memcpy(c.uv, r.uv, sizeof c.uv);
+        std::memcpy(c.vert, r.vert, sizeof c.vert);
+        c.advance = r.advance;
+        c.flipped = r.flipped;
+        f->character_rects.push_back(c);
+    }
+    for (const KernData& k : d.kerning) f->kerning_values.push_back({uint32_t(k.first) << 16 | k.second, k.value});
+    std::sort(f->kerning_values.begin(), f->kerning_values.end(),
+              [](const Font::KerningPair& a, const Font::KerningPair& b) { return a.pair < b.pair; });
+    // Loaded when first needed: the material and its texture are the objects font.material and its mainTexture give.
+    f->ref_file = h.file;
+    f->material_ref = d.material;
+    f->texture_ref = d.texture;
+    f->fallback_refs = std::move(d.fallbacks);
+    return f;
+}
+
+const bool g_registered = (assets::register_factory(ClassID::Font, load_font), true);
+
+}  // namespace
+
+}  // namespace radical::text
