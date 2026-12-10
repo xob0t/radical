@@ -370,6 +370,12 @@ struct AnimatorRuntime {
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
+    // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
+    // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
+    bool revalidate = false;
+    bool bound_apply_root_motion = false;
+    int32_t bound_root_id = 0;
+    uint32_t bound_root_version = 0;
     std::vector<Slot> slots;
     std::vector<SlotBlend> slot_blends;
     std::shared_ptr<const CompiledControllerBindings> compiled_plan;
@@ -2115,7 +2121,11 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.renderer_ptrs_epoch = 0;
     invalidate_single_cache(rt);
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
+    rt.revalidate = false;
     if (!root || !controller_live(a)) return;
+    rt.bound_root_id = root->instance_id;
+    rt.bound_root_version = root->subtree_structure_version;
+    rt.bound_apply_root_motion = a->apply_root_motion;
 
     auto plan = compiled_controller_bindings(a->controller);
     const uint64_t cur_id_ep = instance_id_change_epoch();
@@ -2312,6 +2322,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->root_motion = false;
             rt->has_on_animator_move = false;
             rt->was_active = false;
+            rt->revalidate = false;
             rt->slots.clear();
             rt->slot_blends.clear();
             rt->compiled_plan.reset();
@@ -2785,6 +2796,23 @@ struct EvaluatingScope {
     }
 };
 
+// What bind() gives a binding that resolves to the slots the runtime already has: each slot's default taken from the
+// scene again, its blend state and per-run marks cleared, and the single-clip sample cache dropped (the slots' outputs
+// start over). The same values a rebind through the bind cache would give, without rebuilding the slots.
+void rebind_values(AnimatorRuntime& rt, uint64_t flush_epoch) {
+    Slot* slots = rt.slots.data();
+    for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
+        Slot& s = slots[i];
+        s.wrote_is_def = false;
+        s.out_stamp = 0;
+        std::memset(s.def, 0, sizeof s.def);
+        s.def_obj = 0;
+        if (Object* o = slot_target_fast(s, flush_epoch)) read_slot(s, o, s.def, &s.def_obj);
+    }
+    rt.slot_blends.assign(rt.slots.size(), SlotBlend{});
+    invalidate_single_cache(rt);
+}
+
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
 // Returns true if any managed script or registered property setter may have executed (so callers invalidate caches).
 //
@@ -2805,6 +2833,20 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const int32_t id = a->instance_id;
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
+    if (rt->revalidate) {
+        // Back after a stretch of not running with its state kept. While the hierarchy under the Animator (children,
+        // components, names) and root motion are as they were, the binding resolves to the same slots: only what a
+        // fresh bind reads from the scene is taken again (rebind_values). Otherwise it binds again.
+        rt->revalidate = false;
+        const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
+        if (rt->bound && root && root->instance_id == rt->bound_root_id &&
+            root->subtree_structure_version == rt->bound_root_version &&
+            a->apply_root_motion == rt->bound_apply_root_motion) {
+            rebind_values(*rt, flush_epoch);
+        } else {
+            rt->bound = false;
+        }
+    }
     if (!rt->bound) {
         bind(a, *rt);
         flush_epoch = graveyard_flush_epoch();
@@ -3555,7 +3597,7 @@ void note_inactive(Animator* a) {
         hold.reset();
     }
     if (!a->keep_state_on_disable) drop_runtime(a->runtime);
-    else raw->bound = false;
+    else raw->revalidate = true;  // the binding is kept with the state (evaluate checks it on the next step)
 }
 
 // ---- Timeline: AnimationTracks driving an Animator ----
@@ -4113,9 +4155,14 @@ void update_one(Animator* a, float delta_time) {
     if (!a || !a->game_object || !player::active_in_hierarchy(a->game_object)) return;
     if (a->timeline) return;  // a director holds it (see update_mode)
     if (AnimatorRuntime* rt = runtime(a)) {
-        rt->was_active = true;
         ensure_animator_hooks();
-        g_active_animators.sync(a);
+        // A disabled Animator a script steps by hand (Animator.Update on one kept with keepAnimatorStateOnDisable, as
+        // reduced-rate updaters do) stays disabled: it doesn't join the frame's pass, which would take it for one that
+        // just stopped running (note_inactive) and unbind it, so every manual step paid a full rebind.
+        if (animator_runs(a)) {
+            rt->was_active = true;
+            g_active_animators.sync(a);
+        }
         evaluate(a, delta_time, 1.0f, true);
     }
 }
