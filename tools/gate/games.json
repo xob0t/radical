@@ -36,7 +36,7 @@
         "witch-win": {"tier": "full", "input": "tools/reference-capture/routes/witch-win.txt",
                       "calls": "tools/reference-capture/routes/witch-win-calls.txt", "frames": 10000, "death": 6248, "shots": [1500, 6400]},
         "plague-root-win": {"tier": "full", "input": "tools/reference-capture/routes/plague-root-win.txt",
-                            "calls": "tools/reference-capture/routes/plague-root-win-calls.txt", "frames": 8000, "death": 5591, "shots": [1500, 5700]},
+                            "calls": "tools/reference-capture/routes/plague-root-win-calls.txt", "frames": 8000, "death": 6374, "shots": [1500, 5700]},
         "queen-win": {"tier": "full", "input": "tools/reference-capture/routes/queen-win.txt",
                       "calls": "tools/reference-capture/routes/queen-win-calls.txt", "frames": 10200, "death": 6017, "shots": [1500, 6100]},
         "nestling-win": {"tier": "full", "input": "tools/reference-capture/routes/nestling-win.txt",

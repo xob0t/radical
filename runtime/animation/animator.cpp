@@ -1546,21 +1546,21 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
         }
         case Kind::Active: {
             auto* go = static_cast<GameObject*>(o);
-            const bool on = v[0] > 0.5f;
+            const bool on = float_to_bool(v[0]);
             if (go->active_self() == on) return false;
             player::set_active(go, on);
             return true;
         }
         case Kind::BehaviourEnabled: {
             auto* b = static_cast<Behaviour*>(o);
-            const bool on = v[0] > 0.5f;
+            const bool on = float_to_bool(v[0]);
             if (b->enabled == on) return false;
             player::set_behaviour_enabled(b, on);
             return true;
         }
         case Kind::RendererEnabled: {
             auto* r = static_cast<render::Renderer*>(o);
-            const bool on = v[0] > 0.5f;
+            const bool on = float_to_bool(v[0]);
             if (r->enabled == on) return false;
             render::set_renderer_enabled(r, on);  // turning off: OnBecameInvisible at once (render/visibility.h)
             return true;
@@ -1679,7 +1679,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
                     return true;
                 }
                 case VType::Bool: {
-                    const uint8_t x = v[0] > 0.5f ? 1 : 0;
+                    const uint8_t x = float_to_bool(v[0]) ? 1 : 0;
                     if ((*p != 0) == (x != 0)) return false;
                     *p = x;
                     return true;
@@ -2699,12 +2699,12 @@ bool scene_is_ours(const Slot& s, const SlotBlend& sb, const float* cur, int32_t
     switch (s.kind) {
         case Kind::Active:
         case Kind::BehaviourEnabled:
-        case Kind::RendererEnabled: return (cur[0] > 0.5f) == (sb.wrote[0] > 0.5f);
+        case Kind::RendererEnabled: return float_to_bool(cur[0]) == float_to_bool(sb.wrote[0]);
         case Kind::Sprite:
         case Kind::MaterialRef:
         case Kind::ManagedObject: return cur_obj == sb.wrote_obj;
         case Kind::ManagedValue:
-            if (s.vtype == VType::Bool) return (cur[0] > 0.5f) == (sb.wrote[0] > 0.5f);
+            if (s.vtype == VType::Bool) return float_to_bool(cur[0]) == float_to_bool(sb.wrote[0]);
             if (s.vtype != VType::F32 && s.vtype != VType::F64) return std::lround(cur[0]) == std::lround(sb.wrote[0]);
             break;
         default: break;

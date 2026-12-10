@@ -34,6 +34,11 @@ namespace radical::anim {
 
 struct Event;
 
+// An animated bool (GameObject active, enabled, flipX, a script's bool field) from its curve's or blend's float, as
+// Unity's: any value off zero is true. A crossfade from a state that writes false into one that writes true (its
+// default included) turns it on as the transition starts, not halfway (tests/conformance animator-crossfade).
+inline bool float_to_bool(float v) { return v > 0.001f || v < -0.001f; }
+
 // ---- the player loop ----
 
 // Normal and UnscaledTime Animators, for the frame. `time_scale` scales root motion velocity (see velocity()).

@@ -59,7 +59,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | Probe | What it checks | Runs |
 |---|---|---|
 | `time` | `deltaTime`, `time`, `fixedTime`, `fixedDeltaTime`, `timeSinceLevelLoad` and the FixedUpdates per frame, through `timeScale` 0 and 0.5 and a `fixedDeltaTime` change (Unity's tick clock, radical#430). `default` logs absolute values from the first frame, plus `frameCount`, `inFixedTimeStep` and a `maximumDeltaTime` below the frame's delta (Unity raises it to `fixedDeltaTime`, and under `captureFramerate` it caps neither `deltaTime` nor the FixedUpdates). `relative` counts frames from the first one whose time is past 0 and logs only what doesn't depend on where the clock started | `time-50` (xfail); `time-relative-30/50/60/144` |
-| `animator` | `play`: `Play` on the first frame, `Play` at a normalized time, the playing state re-entered (twice, three frames apart), with the animated position, an activation curve, the state, its normalized time, and AnimationEvents at t = 0 and 0.5 (radical#423). `crossfade`: `CrossFadeInFixedTime` to a state without the activation curve | `animator-play`; `animator-crossfade` (xfail) |
+| `animator` | `play`: `Play` on the first frame, `Play` at a normalized time, the playing state re-entered (twice, three frames apart), with the animated position, an activation curve, the state, its normalized time, and AnimationEvents at t = 0 and 0.5 (radical#423). `crossfade`: `CrossFadeInFixedTime` to a state without the activation curve | `animator-play`; `animator-crossfade` |
 | `timeline` | `manual`: a director played from `Update`, then `Stop` + `Play` (radical#432). `chain`: a `playOnAwake` director with wrap mode None, and one played from its `stopped` event. `chain-odd`: the same with a 59/60 s clip, ending off the frame grid. `chain-activation`: that with an ActivationTrack too (Unity stops it on the update it reaches its end) | `timeline-manual`; `timeline-chain`; `timeline-chain-odd`; `timeline-chain-activation` |
 | `physics2d` | Discrete vs Continuous bodies against a thin wall (radical#433), `Collider2D.Overlap` without the caller's own body, `OverlapPoint`, and the steps of trigger enter/stay/exit | `physics2d` |
 | `float` | Mono's double float32 intermediates (radical#444): comparisons, stores, conversions such as `(int)(0.01f * 100f)` | `float` (`mono` build); `float-ieee32` (default build, xfail) |
@@ -77,8 +77,6 @@ What the suite found on its first run, each left for its own fix:
 - **Time, first frame:** Unity's first `Update` has `Time.frameCount` 1, a delta of one capture step, and two
   FixedUpdates. Radical's has `frameCount` 0, a delta of 0, and one FixedUpdate. Radical's clock runs one frame behind
   Unity's from then on.
-- **Animator:** in a crossfade from a state with an activation curve to one without, Unity writes the object's default
-  (active). Radical keeps the source state's value.
 - **Coroutine order:** coroutines waiting on `yield return null` resume in the order they last yielded in Unity, so
   one that yielded during `Update` resumes before one that yielded in the previous frame's coroutine pass. Radical
   resumes them in the order they were started.
