@@ -52,6 +52,10 @@ Builds take a lock in the gate cache, so two gates on one PC build one at a time
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
 (`--no-dxvk`), so its rows compare traces, death frames and exit codes; they are never compared with Windows runs.
 
+**Untested.** The first try failed inside the Colab tool while it set up the VM ("Session 'pool-3' not found"), and
+the CPU pool was full the two times after. Treat `--colab` as a first draft until a run has gone through; it doesn't
+pass `--machine`, and it doesn't hand the Colab tool a game's `staged` files.
+
 ## Tiers
 
 | Tier | Covers | Time on a warm cache, 2 jobs |
@@ -94,7 +98,10 @@ over it; no private details go in this repo):
   config only).
 - `runtime`: `dn2cpp` with the port's `build` command (run in the port worktree; `{python}` is this Python;
   `build_env` adds variables) and the folder it writes `GameAssembly.dll` to; or `prebuilt` with `game_assembly` (and
-  `il2cpp_data`) in the port checkout.
+  `il2cpp_data`) in the port checkout. `staged` lists other files the port's build writes that its runs need, each
+  as `{"env": <variable>, "path": <file or folder in the port worktree>}` (`"optional": true` when a run can do
+  without it). They are kept beside the cached GameAssembly and passed to every run as those variables. Rubinite's
+  FMOD events table is one: without `RUBINITE_FMOD_EVENTS`, its routes play differently and no boss dies.
 - `env`: the game's deterministic settings. Every run also gets hidden, null audio and `RADICAL_STATE_HASH=1`.
 - `traces`: log prefixes whose lines are compared in order (the first differing line gives the frame from its `f=`).
   `death`: the trace prefix whose first `dead=True` line is the boss's death frame.
@@ -122,14 +129,6 @@ All optional (`docs/local-config.md`):
 
 Defaults: the cache is `%LOCALAPPDATA%\radical\gate-cache` (`~/.cache/radical/gate-cache` elsewhere); the worktrees go
 in `<base>/worktrees/<repo>/gate-src` when checkouts live in `<base>/projects/`, else in the cache.
-
-## Known limits
-
-- **Display size.** With `RADICAL_WINDOW=hidden`, a game whose PlayerSettings start full screen (Rubinite) gets the
-  monitor's size. Rubinite's win routes aim the mouse in 1920x1080 coordinates, so on a PC whose monitor is another
-  size the attacks miss and the bosses don't die: the row says `base death None ≠ baseline <n>`. Both sides run the
-  same way, so the A/B is still valid; only the comparison with the port's death-frame table isn't. Pinning the
-  display size for deterministic runs needs an engine change (follow-up).
 
 ## Not yet
 

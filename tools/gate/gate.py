@@ -268,15 +268,27 @@ class Builder:
             if not (ga / "GameAssembly.dll").is_file():
                 raise SystemExit(f"{game}: no prebuilt {ga / 'GameAssembly.dll'}; build it in {port} (docs/gate.md)")
             return {"dir": ga, "il2cpp_data": port / rt["il2cpp_data"] if rt.get("il2cpp_data") else None,
-                    "key": "prebuilt"}
+                    "key": "prebuilt", "env": {s["env"]: str(port / s["path"]) for s in rt.get("staged", [])}}
+        # `staged`: files the port's build writes beside the GameAssembly that its runs need (Rubinite's FMOD events
+        # table: without it the routes play differently). Kept with the GameAssembly, passed as their variables.
         key = subtree_key(REPO, commit, GA_INPUTS, game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
-                          json.dumps(rt, sort_keys=True))
+                          json.dumps({k: v for k, v in rt.items() if k != "staged"}, sort_keys=True))
         out = self.cache / "ga" / game / key[:16]
+        staged = rt.get("staged", [])
+        ga = {"dir": out, "il2cpp_data": None, "key": key[:16],
+              "env": {s["env"]: str(out / "staged" / s["env"]) for s in staged}}
+        pwt = self.wt_root / entry["port"] / "gate-src"
         if (out / "GameAssembly.dll").is_file():
-            log(f"{game} GameAssembly for {commit[:10]}: cached ({key[:12]})")
-            return {"dir": out, "il2cpp_data": None, "key": key[:16]}
+            missing = [s for s in staged if not (out / "staged" / s["env"]).exists()]
+            if missing and (pwt / ".git").exists() and git(pwt, "rev-parse", "HEAD") == port_commit \
+                    and all((pwt / s["path"]).exists() for s in missing):
+                self.stage(missing, pwt, out)  # an entry cached before `staged` was listed
+                missing = []
+            if not missing:
+                log(f"{game} GameAssembly for {commit[:10]}: cached ({key[:12]})")
+                return ga
         ensure_worktree(REPO, self.src, commit)
-        pwt = ensure_worktree(port, self.wt_root / entry["port"] / "gate-src", port_commit)
+        pwt = ensure_worktree(port, pwt, port_commit)
         env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)))
         env.pop("RADICAL", None)
         ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
@@ -295,9 +307,22 @@ class Builder:
         for f in src.iterdir():
             if f.is_file():
                 shutil.copy2(f, tmp / f.name)
+        self.stage(staged, pwt, tmp)
         shutil.rmtree(out, ignore_errors=True)
         tmp.rename(out)
-        return {"dir": out, "il2cpp_data": None, "key": key[:16]}
+        return ga
+
+    @staticmethod
+    def stage(items, pwt, dest):
+        for s in items:
+            src, to = pwt / s["path"], dest / "staged" / s["env"]
+            if not src.exists():
+                if s.get("optional"):
+                    continue
+                raise SystemExit(f"the port's build wrote no {src}; the routes need it ({s['env']})")
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(to, ignore_errors=True) if to.is_dir() else to.unlink(missing_ok=True)
+            (shutil.copytree if src.is_dir() else shutil.copy2)(src, to)
 
 
 # ---------------------------------------------------------------- runs
@@ -326,6 +351,7 @@ def run_route(job):
     for k in ("RADICAL_INPUT_SCRIPT", "RADICAL_TEST_CALLS", "RADICAL_TEST_CALLS_ALLOW", "RADICAL_RENDER_SHOT"):
         env.pop(k, None)
     env.update(RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_STATE_HASH="1")
+    env.update({k: v for k, v in job["ga"].get("env", {}).items() if Path(v).exists()})
     env.update({k: expand_vars(str(v), ctx) for k, v in job["env"].items()})
     r = job["route"]
     if r.get("input"):
@@ -345,7 +371,7 @@ def run_route(job):
     if r.get("args"):
         cmd += ["--"] + [expand_vars(str(a), ctx) for a in r["args"]]
     (out / "cmd.json").write_text(json.dumps({"cmd": cmd, "env": {k: env[k] for k in env if k.startswith("RADICAL_")
-                                                     or k in job["env"]}}, indent=1) + "\n", encoding="utf-8")
+                                                     or k in job["env"] or k in job["ga"].get("env", {})}}, indent=1) + "\n", encoding="utf-8")
     t0 = time.time()
     timeout = max(900, r["frames"] * 0.1)
     with open(out / "stdout.txt", "wb") as so:

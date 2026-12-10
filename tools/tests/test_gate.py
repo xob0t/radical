@@ -72,6 +72,24 @@ class CollectTest(unittest.TestCase):
             self.assertEqual(list(f["shots"]), ["shot-100-backbuffer.png"])
 
 
+class StageTest(unittest.TestCase):
+    def test_copies_files_and_folders_and_skips_optional_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            pwt, dest = Path(d) / "port", Path(d) / "cache"
+            (pwt / "work" / "fmod").mkdir(parents=True)
+            (pwt / "work" / "fmod" / "events.json").write_text("{}", encoding="utf-8")
+            (pwt / "work" / "skins").mkdir()
+            (pwt / "work" / "skins" / "a.bin").write_bytes(b"x")
+            gate.Builder.stage([{"env": "EVENTS", "path": "work/fmod/events.json"},
+                                {"env": "SKINS", "path": "work/skins"},
+                                {"env": "VIDEO", "path": "work/video", "optional": True}], pwt, dest)
+            self.assertEqual((dest / "staged" / "EVENTS").read_text(encoding="utf-8"), "{}")
+            self.assertTrue((dest / "staged" / "SKINS" / "a.bin").is_file())
+            self.assertFalse((dest / "staged" / "VIDEO").exists())
+            with self.assertRaises(SystemExit):
+                gate.Builder.stage([{"env": "X", "path": "work/missing"}], pwt, dest)
+
+
 class RegistryTest(unittest.TestCase):
     def test_every_route_has_frames_and_a_tier(self):
         reg = json.loads((Path(gate.HERE) / "games.json").read_text(encoding="utf-8"))["games"]
