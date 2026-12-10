@@ -3,7 +3,8 @@
 // (Unit and regression tests for the mixer, streamer, and priming live under tests/audio/ in ctest.)
 //
 //   radical-audio census <data dir> [--schemas <dir>]
-//       every AudioClip in resources.assets: codec, load type, channels, rate, Vorbis setup CRCs
+//       every AudioClip in the asset files (resources.assets, sharedassets*): codec, load type, channels,
+//       rate, Vorbis setup CRCs
 //   radical-audio list <data dir> [--schemas <dir>]
 //       one line per clip: path id, name, codec, load type, channels, rate, samples, m_Length
 //   radical-audio decode <data dir> --clip <name> --out <file.f32> [--from <frame>] [--load-type <n>]
@@ -63,15 +64,17 @@ struct Data {
 
     bool open(const Args& a) {
         db = std::make_unique<ser::AssetDatabase>(fs, a.data_dir, a.schemas);
-        ser::SerializedFile* f = db->file("resources.assets");
-        if (!f) {
-            std::fprintf(stderr, "cannot open resources.assets in %s\n", a.data_dir.c_str());
+        // The asset files (resources.assets, every scene's sharedassets and their externals), not the scenes.
+        if (db->discover_shared() == 0) {
+            std::fprintf(stderr, "cannot open the asset files in %s\n", a.data_dir.c_str());
             return false;
         }
-        for (const ser::ObjectInfo& o : f->objects()) {
-            if (f->object_class_id(o) != u::AudioClip::kClassId) continue;
-            ClipInfo ci{o.path_id, {}};
-            if (db->load_into(ser::ObjectHandle{f, &o}, u::AudioClip::kFields, &ci.clip)) clips.push_back(ci);
+        for (ser::SerializedFile* f : db->files()) {
+            for (const ser::ObjectInfo& o : f->objects()) {
+                if (f->object_class_id(o) != u::AudioClip::kClassId) continue;
+                ClipInfo ci{o.path_id, {}};
+                if (db->load_into(ser::ObjectHandle{f, &o}, u::AudioClip::kFields, &ci.clip)) clips.push_back(ci);
+            }
         }
         return true;
     }

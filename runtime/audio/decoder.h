@@ -1,4 +1,4 @@
-// Sample decoders for FSB5 sounds: PCM (8, 16, float) and Vorbis. Portable C++.
+// Sample decoders for FSB5 sounds: PCM (8, 16, float), Vorbis and IMA ADPCM. Portable C++.
 //
 // A decoder reads its sound's bytes through Bytes, which is either memory (the bank kept in
 // memory, or PCM decoded at load) or a range of a file shared between streams. Output is

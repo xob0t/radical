@@ -220,6 +220,105 @@ private:
     std::vector<uint8_t> scratch_;
 };
 
+// --- IMA ADPCM ------------------------------------------------------------------------------------
+
+// FSB5 IMA ADPCM (Unity's "ADPCM" compression format), the Xbox layout as vgmstream's xbox_ima decodes it: blocks of
+// 36 bytes a channel. A block starts with each channel's 4-byte header (the first sample as a little-endian int16, the
+// step index, a reserved byte), then the channels' nibbles interleaved 4 bytes (8 samples) at a time, low nibble
+// first. A block holds 64 samples a channel: the header's sample, then 63 decoded nibbles; the last nibble is not
+// used. One and two channels only (FMOD lays out more channels differently, and no game we run has them).
+class ImaAdpcmDecoder : public Decoder {
+public:
+    static constexpr int kBlockBytesPerChannel = 36;
+    static constexpr int kBlockFrames = 64;
+
+    ImaAdpcmDecoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data) : data_(std::move(data)) {
+        channels_ = s.channels;
+        rate_ = s.rate;
+        block_bytes_ = size_t(kBlockBytesPerChannel) * size_t(channels_);
+        const int64_t blocks = int64_t(data_->size() / block_bytes_);
+        const int64_t in_data = blocks * kBlockFrames;
+        length_ = s.samples > 0 ? std::min<int64_t>(s.samples, in_data) : in_data;
+        block_.resize(size_t(kBlockFrames) * size_t(channels_));
+    }
+
+    int64_t read(float* out, int64_t frames) override {
+        frames = std::min(frames, length_ - position_);
+        int64_t done = 0;
+        while (done < frames) {
+            const int64_t block = position_ / kBlockFrames;
+            if (block != decoded_block_ && !decode_block(block)) break;
+            const int64_t within = position_ - block * kBlockFrames;
+            const int64_t n = std::min<int64_t>(frames - done, kBlockFrames - within);
+            std::memcpy(out + done * channels_, block_.data() + within * channels_,
+                        size_t(n) * size_t(channels_) * sizeof(float));
+            done += n;
+            position_ += n;
+        }
+        return done;
+    }
+
+    bool seek(int64_t frame) override {
+        position_ = std::clamp<int64_t>(frame, 0, length_);
+        return true;
+    }
+
+private:
+    bool decode_block(int64_t block) {
+        const uint64_t at = uint64_t(block) * block_bytes_;
+        const uint8_t* src = data_->view(at, block_bytes_);  // memory, or a file range's read-ahead
+        if (!src) {
+            if (memory_only_) {
+                blocked_ = true;
+                return false;
+            }
+            scratch_.resize(block_bytes_);
+            if (!read_bytes(*data_, at, scratch_.data(), block_bytes_)) {
+                failed_ = true;
+                return false;
+            }
+            src = scratch_.data();
+        }
+        static const int16_t kSteps[89] = {
+            7,     8,     9,     10,    11,    12,    13,    14,    16,    17,    19,    21,    23,    25,    28,
+            31,    34,    37,    41,    45,    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+            130,   143,   157,   173,   190,   209,   230,   253,   279,   307,   337,   371,   408,   449,   494,
+            544,   598,   658,   724,   796,   876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+            2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,  5894,  6484,  7132,  7845,  8630,
+            9493,  10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+        static const int8_t kIndex[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+        const int ch = channels_;
+        for (int c = 0; c < ch; c++) {
+            const uint8_t* h = src + 4 * c;
+            int32_t hist = int16_t(uint16_t(h[0]) | uint16_t(h[1]) << 8);
+            int index = std::clamp<int>(int8_t(h[2]), 0, 88);
+            float* dst = block_.data() + c;
+            dst[0] = float(hist) * (1.0f / 32768.0f);
+            for (int i = 0; i < kBlockFrames - 1; i++) {
+                const uint8_t byte = src[4 * ch + (i / 8) * 4 * ch + 4 * c + (i % 8) / 2];
+                const int nibble = (byte >> ((i & 1) * 4)) & 0xf;
+                const int step = kSteps[index];
+                int delta = step >> 3;
+                if (nibble & 1) delta += step >> 2;
+                if (nibble & 2) delta += step >> 1;
+                if (nibble & 4) delta += step;
+                if (nibble & 8) delta = -delta;
+                hist = std::clamp<int32_t>(hist + delta, -32768, 32767);
+                index = std::clamp<int>(index + kIndex[nibble], 0, 88);
+                dst[size_t(i + 1) * size_t(ch)] = float(hist) * (1.0f / 32768.0f);
+            }
+        }
+        decoded_block_ = block;
+        return true;
+    }
+
+    std::shared_ptr<Bytes> data_;
+    size_t block_bytes_ = 0;
+    int64_t decoded_block_ = -1;
+    std::vector<float> block_;  // the decoded block, interleaved
+    std::vector<uint8_t> scratch_;
+};
+
 // --- Vorbis ---------------------------------------------------------------------------------------
 
 // FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
@@ -401,7 +500,8 @@ private:
 }  // namespace
 
 bool can_decode(Codec c) {
-    return c == Codec::PCM8 || c == Codec::PCM16 || c == Codec::PCM32 || c == Codec::PCMFloat || c == Codec::Vorbis;
+    return c == Codec::PCM8 || c == Codec::PCM16 || c == Codec::PCM32 || c == Codec::PCMFloat || c == Codec::Vorbis ||
+           c == Codec::IMAADPCM;
 }
 
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc) {
@@ -460,6 +560,12 @@ std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& s, std::shared_ptr<Bytes>
         case Codec::PCM16:
         case Codec::PCM32:
         case Codec::PCMFloat: return std::make_unique<PcmDecoder>(s, std::move(data));
+        case Codec::IMAADPCM:
+            if (s.channels < 1 || s.channels > 2) {
+                if (error) *error = "IMA ADPCM with " + std::to_string(s.channels) + " channels is not decoded";
+                return nullptr;
+            }
+            return std::make_unique<ImaAdpcmDecoder>(s, std::move(data));
         case Codec::Vorbis: {
             auto headers = vorbis_headers(s.channels, s.rate, s.vorbis_crc);
             if (!headers) {
