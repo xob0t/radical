@@ -379,22 +379,47 @@ void window_begin() {
         c->window_calls = c->calls.load(std::memory_order_relaxed);
         c->window_total_ns = c->total_ns.load(std::memory_order_relaxed);
         c->window_self_ns = c->self_ns.load(std::memory_order_relaxed);
+        c->window_excl_calls = c->window_excl_total_ns = c->window_excl_self_ns = 0;
     }
 }
 
-bool write_window_tsv(const char* path, int first, int last, int frames, double work_ms) {
+void window_exclude_frame() {
+    for (Counter* c : g_frame_counters) {
+        if (c->frame_serial != g_frame_serial) continue;
+        c->window_excl_calls += c->frame_calls;
+        c->window_excl_total_ns += c->frame_total_ns;
+        c->window_excl_self_ns += c->frame_self_ns;
+    }
+}
+
+bool write_window_tsv(const char* path, int first, int last, int frames, double work_ms, int excluded, int top) {
     if (!enabled()) return false;
+    struct Row {
+        const char* name;
+        uint64_t calls;
+        double total_ms, self_ms;
+    };
+    std::vector<Row> rows;
+    for (Counter* c = g_counters.load(); c; c = c->next) {
+        const uint64_t calls = c->calls.load() - c->window_calls - c->window_excl_calls;
+        if (!calls) continue;
+        rows.push_back({c->name, calls, double(c->total_ns.load() - c->window_total_ns - c->window_excl_total_ns) * 1e-6,
+                        double(c->self_ns.load() - c->window_self_ns - c->window_excl_self_ns) * 1e-6});
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.self_ms > b.self_ms; });
+    const double n = frames > 0 ? double(frames) : 1.0;
+    RLOG("profile", "frames %d-%d: %d frames (%d left out as load stalls), %.2f ms of work a frame; by self time, ms a frame:",
+         first, last, frames, excluded, work_ms / n);
+    for (size_t i = 0; i < rows.size() && int(i) < top; i++)
+        RLOG("profile", "  %7.3f self %7.3f total %8.1f calls  %s", rows[i].self_ms / n, rows[i].total_ms / n,
+             double(rows[i].calls) / n, rows[i].name);
     std::FILE* f = std::fopen(path, "wb");
     if (!f) return false;
-    std::fprintf(f, "# frames %d-%d: %d frames, %.3f ms of work\n", first, last, frames, work_ms);
+    std::fprintf(f, "# frames %d-%d: %d frames, %.3f ms of work; %d frames left out as load stalls\n", first, last, frames,
+                 work_ms, excluded);
     std::fprintf(f, "name\tcalls\ttotal_ms\tself_ms\n");
-    for (Counter* c = g_counters.load(); c; c = c->next) {
-        const uint64_t calls = c->calls.load() - c->window_calls;
-        if (!calls) continue;
-        std::fprintf(f, "%s\t%llu\t%.3f\t%.3f\n", c->name, (unsigned long long)calls,
-                     double(c->total_ns.load() - c->window_total_ns) * 1e-6,
-                     double(c->self_ns.load() - c->window_self_ns) * 1e-6);
-    }
+    for (const Row& r : rows)
+        std::fprintf(f, "%s\t%llu\t%.3f\t%.3f\n", r.name, (unsigned long long)r.calls, r.total_ms, r.self_ms);
     return std::fclose(f) == 0;
 }
 

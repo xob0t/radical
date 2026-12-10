@@ -24,6 +24,8 @@ struct Counter {
     uint64_t frame_serial = 0, frame_calls = 0, frame_total_ns = 0, frame_self_ns = 0;
     // The figures when the frame window began (window_begin), kept on the main thread alone.
     uint64_t window_calls = 0, window_total_ns = 0, window_self_ns = 0;
+    // The window's frames left out (window_exclude_frame), kept on the main thread alone.
+    uint64_t window_excl_calls = 0, window_excl_total_ns = 0, window_excl_self_ns = 0;
 };
 
 namespace detail {
@@ -140,10 +142,13 @@ double frame_end(int frame, double work_ms, int top = 12);
 // Writes every counter as a TSV (name, calls, total ms, self ms); false if it can't.
 bool write_tsv(const char* path);
 // A frame window's profile (RADICAL_PROFILE_WINDOW, player/stats.cpp): window_begin() notes every
-// counter's figures, write_window_tsv() writes what each counter gained since then, in profile.tsv's
-// columns, after a `#` line with the window's frames and their summed work time (so the time outside
-// timed scopes is that sum less every counter's self time). Main thread only.
+// counter's figures, window_exclude_frame() (before frame_end) leaves the current frame's share out
+// (a load stall), and write_window_tsv() writes what each counter gained since then, in profile.tsv's
+// columns, after a `#` line with the window's kept frames and their summed work time (so the time
+// outside timed scopes is that sum less every counter's self time), and logs the `top` counters by
+// self time in ms per frame. Main thread only.
 void window_begin();
-bool write_window_tsv(const char* path, int first, int last, int frames, double work_ms);
+void window_exclude_frame();
+bool write_window_tsv(const char* path, int first, int last, int frames, double work_ms, int excluded, int top = 40);
 
 }  // namespace radical::profile
