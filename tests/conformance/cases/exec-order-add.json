@@ -1,6 +1,5 @@
 {
   "probe": "exec-order",
   "case": "add",
-  "fps": 25,
-  "xfail": "Radical doesn't read [DefaultExecutionOrder] yet, and AddComponent gives every script order 0"
+  "fps": 25
 }

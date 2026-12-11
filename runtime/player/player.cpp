@@ -3124,6 +3124,8 @@ GameObject* create_game_object(const std::string& name, Il2CppObject* managed_se
 
 MonoBehaviour* create_script(GameObject* go, Il2CppClass* script_class) {
     auto* mb = new MonoBehaviour();
+    // Unity's AddComponent takes the order the class's MonoScript has, or its [DefaultExecutionOrder].
+    mb->execution_order = assets::script_execution_order(script_class);
     go->add_component(mb);
     // Unity constructs script wrappers (field initialisers run), unlike wrappers of engine objects.
     Il2CppObject* obj = il2cpp::il2cpp_object_new(script_class);
