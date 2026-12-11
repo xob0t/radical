@@ -88,6 +88,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/builtin_cg.cpp
   runtime/render/properties.cpp
   runtime/render/batching.cpp
+  runtime/render/pass_binding.cpp
   runtime/render/renderer.cpp
   runtime/render/ring_space.cpp
   runtime/render/scene_collect.cpp
@@ -112,7 +113,8 @@ target_sources(radical_runtime PRIVATE
 )
 set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR};${wuffs_SOURCE_DIR}/release/c")
 # The batcher repeats the vertex program's world-position arithmetic exactly: no fused mul-adds.
-set_source_files_properties(runtime/render/renderer.cpp runtime/render/batching.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+set_source_files_properties(runtime/render/renderer.cpp runtime/render/batching.cpp runtime/render/pass_binding.cpp
+                            PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
