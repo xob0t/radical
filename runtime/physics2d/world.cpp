@@ -575,27 +575,49 @@ PhysicsMaterial2D* material(int32_t id) {
 
 // --- Transforms -------------------------------------------------------------------------------------------------
 
+namespace {
+
+// world_affine's walk, in pieces: what it has after its Transform and some of the ancestors, which it carries up into
+// the next ancestor's parent space. Every way of walking a chain does the same operations in the same order, so a walk
+// resumed from a kept AffineWalk gives the bits the whole walk gives.
+struct AffineWalk {
+    Vector3 p, ex, ey;
+};
+
+inline AffineWalk affine_walk_start(const Transform* t) {
+    AffineWalk w;
+    w.p = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+    w.ex = rotate(t->local_rotation, {1.0f * t->local_scale.x, 0.0f * t->local_scale.y, 0.0f * t->local_scale.z});
+    w.ey = rotate(t->local_rotation, {0.0f * t->local_scale.x, 1.0f * t->local_scale.y, 0.0f * t->local_scale.z});
+    return w;
+}
+
+inline void affine_walk_up(AffineWalk& w, const Transform* cur) {
+    const Vector3& s = cur->local_scale;
+    const Quaternion& r = cur->local_rotation;
+    w.p.x *= s.x;
+    w.p.y *= s.y;
+    w.p.z *= s.z;
+    if (r.x != 0.0f || r.y != 0.0f || r.z != 0.0f) w.p = rotate(r, w.p);
+    const Vector3 lp = (cur->class_id == ClassID::Transform) ? cur->local_position : cur->effective_local_position();
+    w.p.x += lp.x;
+    w.p.y += lp.y;
+    w.p.z += lp.z;
+    w.ex = rotate(r, {w.ex.x * s.x, w.ex.y * s.y, w.ex.z * s.z});
+    w.ey = rotate(r, {w.ey.x * s.x, w.ey.y * s.y, w.ey.z * s.z});
+}
+
+inline Affine affine_walk_finish(AffineWalk w, const Transform* from) {
+    for (const Transform* cur = from; cur; cur = cur->parent) affine_walk_up(w, cur);
+    return {w.ex.x, w.ex.y, w.ey.x, w.ey.y, w.p.x, w.p.y};
+}
+
+}  // namespace
+
 Affine world_affine(const Transform* t) {
     if (!t) return {};
     // Match Transform::position() and Transform::transform_vector({1,0,0}/{0,1,0}) bit-for-bit in one parent walk.
-    Vector3 p = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
-    Vector3 ex = rotate(t->local_rotation, {1.0f * t->local_scale.x, 0.0f * t->local_scale.y, 0.0f * t->local_scale.z});
-    Vector3 ey = rotate(t->local_rotation, {0.0f * t->local_scale.x, 1.0f * t->local_scale.y, 0.0f * t->local_scale.z});
-    for (const Transform* cur = t->parent; cur; cur = cur->parent) {
-        const Vector3& s = cur->local_scale;
-        const Quaternion& r = cur->local_rotation;
-        p.x *= s.x;
-        p.y *= s.y;
-        p.z *= s.z;
-        if (r.x != 0.0f || r.y != 0.0f || r.z != 0.0f) p = rotate(r, p);
-        const Vector3 lp = (cur->class_id == ClassID::Transform) ? cur->local_position : cur->effective_local_position();
-        p.x += lp.x;
-        p.y += lp.y;
-        p.z += lp.z;
-        ex = rotate(r, {ex.x * s.x, ex.y * s.y, ex.z * s.z});
-        ey = rotate(r, {ey.x * s.x, ey.y * s.y, ey.z * s.z});
-    }
-    return {ex.x, ex.y, ey.x, ey.y, p.x, p.y};
+    return affine_walk_finish(affine_walk_start(t), t->parent);
 }
 
 Pose transform_pose(const Transform* t) {
@@ -609,6 +631,39 @@ namespace {
 Transform* transform_of(const Component* c) {
     GameObject* go = go_of(c);
     return go ? go->transform() : nullptr;
+}
+
+// world_affine(t) for a collider on a body whose Transform `body_t` is above `t`. The walk below body_t is kept with the
+// collider: in a FixedUpdate catch-up the body moves every step, but what sits under it mostly doesn't. It is used
+// only while it is provably what the walk would give again:
+// - the chain from t up to body_t is the one walked (no Transform was reparented since: transform_reparent_generation);
+// - none of those Transforms changed a local (each change gives a Transform a transform_version above every earlier
+//   one, so their greatest version is unchanged only when none of them changed);
+// - each of them is a plain Transform (a RectTransform's local position can follow its parent's rect).
+// The walk then resumes at body_t with the same operations in the same order (affine_walk_up), so the result is
+// world_affine(t)'s, bit for bit.
+Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform* body_t) {
+    if (!body_t || t == body_t) return world_affine(t);
+    uint64_t version = 0;
+    for (const Transform* cur = t;; cur = cur->parent) {
+        if (!cur || cur->class_id != ClassID::Transform) return world_affine(t);
+        if (cur->transform_version > version) version = cur->transform_version;
+        if (cur->parent == body_t) break;
+    }
+    Collider2D::BelowBody& k = c->below_body;
+    const uint64_t rgen = transform_reparent_generation();
+    if (!k.valid || k.body_t != body_t || k.version != version || k.reparent_gen != rgen) {
+        AffineWalk w = affine_walk_start(t);
+        for (const Transform* cur = t->parent; cur != body_t; cur = cur->parent) affine_walk_up(w, cur);
+        k.body_t = body_t;
+        k.version = version;
+        k.reparent_gen = rgen;
+        k.p = w.p;
+        k.ex = w.ex;
+        k.ey = w.ey;
+        k.valid = true;
+    }
+    return affine_walk_finish({k.p, k.ex, k.ey}, body_t);
 }
 
 // A body's pose to its Transform, compared with where the Transform actually is (a parent body written before may
@@ -861,18 +916,26 @@ float collider_reach(const Collider2D* c) {
     return reach;
 }
 
-void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
+// `known`: the Transform's world_affine and, for a collider without a body, its transform_pose, when the caller has them
+// for this very state of the Transforms (pose_sync's check computed them just before).
+struct KnownPose {
+    Affine world;
+    Pose own_pose;
+    bool has_own_pose = false;
+};
+
+void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nullptr) {
     Transform* t = transform_of(c);
     if (!t) return;
     g_live_dirty = true;
-    const Affine w = world_affine(t);
+    const Affine w = known ? known->world : world_affine(t);
     Pose host_pose;
     if (rb && rb->body) {
         c->host = rb->body;
         c->own_body = false;
         host_pose = rb->synced;
     } else {
-        host_pose = transform_pose(t);
+        host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
         b2BodyDef bd;
         bd.type = b2_staticBody;
         bd.position = {host_pose.x, host_pose.y};
@@ -1416,7 +1479,7 @@ void pose_sync() {
             c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
             continue;
         }
-        const Affine w = world_affine(t);
+        const Affine w = cache_on && rb ? collider_world_affine(c, t, transform_of(rb)) : world_affine(t);
         Pose host_pose;
         if (c->own_body) {
             host_pose = transform_pose(t);
@@ -1429,8 +1492,10 @@ void pose_sync() {
         if (c->built_version != c->shape_version) {
             rebuild_shape(c);
         } else if (affine_differs(relative_to(host_pose, w), c->built_relative)) {
+            // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+            const KnownPose known{w, host_pose, c->own_body};
             destroy_fixtures(c);
-            build_fixtures(c, rb);
+            build_fixtures(c, rb, &known);
         } else if (c->game_object->layer != c->built_layer) {
             c->built_layer = c->game_object->layer;
             for (b2Fixture* f : c->fixtures) f->Refilter();
