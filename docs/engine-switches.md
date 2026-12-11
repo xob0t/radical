@@ -46,7 +46,7 @@ Some switches also have a test hook (`set_..._for_test`) that overrides the envi
 
 ## Other switches parse differently
 
-Not every `RADICAL_*` variable follows these rules. `RADICAL_ANIM_TRACE` checks only that the variable is set (`runtime/animation/animator.cpp:1845`, `runtime/animation/animator_timeline.cpp:71`), so `RADICAL_ANIM_TRACE=0` still turns tracing on. Check the reader before setting a variable to `0`.
+Not every `RADICAL_*` variable follows these rules. `RADICAL_ANIM_TRACE` checks only that the variable is set (`runtime/animation/animator_binding.cpp:1138`, `runtime/animation/animator_timeline.cpp:71`), so `RADICAL_ANIM_TRACE=0` still turns tracing on. Check the reader before setting a variable to `0`.
 
 ## Adding or retiring a switch
 

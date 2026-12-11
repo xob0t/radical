@@ -1,6 +1,6 @@
 // The Animator's runtime state and the helpers its translation units share (animator.cpp: the state machines,
-// binding, evaluation and the public API; animator_timeline.cpp: Timeline's AnimationTracks). Private to
-// runtime/animation: everything else goes through animation/animation.h.
+// evaluation and the public API; animator_binding.cpp: binding to the scene; animator_timeline.cpp: Timeline's
+// AnimationTracks). Private to runtime/animation: everything else goes through animation/animation.h.
 #pragma once
 
 #include <cassert>
@@ -441,23 +441,54 @@ struct TimelineRuntime {
 
 // animator.cpp
 Quaternion euler_to_quat(float x, float y, float z);
-void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
-                        std::unordered_map<uint32_t, int32_t>& out, int depth);
-const MethodInfo* cached_on_did_apply(Il2CppClass* k);
-bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr);
-int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class);
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state);
 void normalize_quat(float* q);
+
+// animator_binding.cpp
+void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
+                        std::unordered_map<uint32_t, int32_t>& out, int depth);
+void materialize_path_snapshot(AnimatorRuntime& rt);
+const MethodInfo* cached_on_animator_move(Il2CppClass* k);
+const MethodInfo* cached_on_did_apply(Il2CppClass* k);
+bool go_has_on_animator_move(GameObject* go);
+void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj);
+bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr);
+int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class);
+int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b);
+std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
+void bind(Animator* a, AnimatorRuntime& rt);
 
 // animator_timeline.cpp
 void apply_timelines();
 void write_released_defaults(Animator* a);
 
+inline bool controller_live(const Animator* a) {
+    return a->controller && object_from_ptr(reinterpret_cast<intptr_t>(a->controller));
+}
+
+inline void invalidate_single_cache(AnimatorRuntime& rt) { rt.last_single_clip = nullptr; }
+
 inline Object* slot_target(const Slot& s) {
     Object* o = s.target ? find_object(s.target) : nullptr;
     return o && !o->destroying ? o : nullptr;
+}
+
+inline Object* slot_target_fast(Slot& s, uint64_t flush_epoch) {
+    if (s.target == 0) return nullptr;
+    if (s.target_ptr && s.target_flush_epoch == flush_epoch) {
+        Object* o = s.target_ptr;
+        if (!o->destroyed && !o->destroying && o->instance_id == s.target) return o;
+        s.target_ptr = nullptr;
+    }
+    Object* o = find_object(s.target);
+    if (o && !o->destroying) {
+        s.target_ptr = o;
+        s.target_flush_epoch = flush_epoch;
+        return o;
+    }
+    s.target_ptr = nullptr;
+    return nullptr;
 }
 
 inline bool slot_may_run_scripts(Kind kind, const Property* prop = nullptr) {
