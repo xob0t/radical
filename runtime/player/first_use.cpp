@@ -113,7 +113,8 @@ std::string base_name(const std::string& path) {
 // a row `io` (the file, the offset as the path id, the bytes as the size): a storage read on a visible frame that no
 // list line names. Reads on other threads (the read-ahead worker, audio streams) and those of traced loads aren't.
 void on_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns) {
-    if (!g_trace.f || g_trace.scopes > 0 || !first_use_phase(g_trace.phase) || !profile::on_main()) return;
+    // The main thread's only: the trace's state is the main thread's.
+    if (!profile::on_main() || !g_trace.f || g_trace.scopes > 0 || !first_use_phase(g_trace.phase)) return;
     const double ms = double(ns) / 1e6;
     write_row(++g_trace.seq, g_trace.depth, "io", base_name(path), int64_t(offset), 0, uint32_t(len), ms, ms, "");
 }
@@ -709,7 +710,7 @@ bool tracing_variants() { return g_trace.f != nullptr; }
 VariantScope::VariantScope(const serialize::ObjectRef& shader, int pass, int stage,
                            const std::vector<std::string>& keywords)
     : shader_(shader), pass_(pass), stage_(stage), keywords_(&keywords) {
-    if (!g_trace.f || !shader || !first_use_phase(g_trace.phase) || !profile::on_main()) return;
+    if (!profile::on_main() || !g_trace.f || !shader || !first_use_phase(g_trace.phase)) return;
     on_ = true;
     seq_ = ++g_trace.seq;
     g_trace.scopes++;
