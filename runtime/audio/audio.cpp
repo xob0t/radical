@@ -917,8 +917,8 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
     const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
     // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
-    // loader), frame-driven capture (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames), startup-failure
-    // fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
+    // loader), frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, a deterministic null),
+    // startup-failure fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
     // header, bounds, and size validation above stays synchronous in all modes; only the payload read
     // is deferred once a real-time loader is running.
     const bool async_payload = !stream && use_async_fsb5();
@@ -945,7 +945,11 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
             RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
             return nullptr;
         }
+        const double t0 = platform::now();
         audio = ClipAudio::from_sound(clip_name, s, std::move(slice), load_type, &err);
+        // A real-time run's loader reads this payload (use_async_fsb5): not the frame's work (Engine).
+        if (g.off_main_excluded && g.mixer && async_fsb5_enabled())
+            player::timing::exclude_from_frame_work(platform::now() - t0);
         if (!audio) {
             RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());
             return nullptr;
