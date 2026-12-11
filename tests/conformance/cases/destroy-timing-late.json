@@ -1,0 +1,5 @@
+{
+  "probe": "destroy-timing",
+  "case": "late",
+  "fps": 50
+}

@@ -716,11 +716,20 @@ void send_destroy(MonoBehaviour* mb) {
     send(mb, m.on_destroy, "OnDestroy");
 }
 
+// Object.Destroy's queue (destroy-timing conformance probe). A plain Destroy disables the object's scripts at once
+// (OnDisable, `enabled` reads false; the GameObject stays active and its coroutines run on) and destroys it at Unity's
+// next destroy point: after a FixedUpdate step's delayed calls, after Update's (its Starts, Invokes and yield-null
+// coroutines), and after LateUpdate. A point after a pass of delayed calls takes only what was queued before that pass
+// began (`seq`); one queued during it waits for the next point. A timed Destroy does nothing until it is due, then
+// disables and destroys together.
 struct PendingDestroy {
     int32_t instance_id = 0;
     double when = 0.0;
+    uint64_t seq = 0;
+    bool timed = false;
 };
 std::vector<PendingDestroy> g_pending_destroys;
+uint64_t g_destroy_seq = 0;
 
 // --- AsyncOperation & deferred scene loading ---------------------------------------------
 
@@ -1511,19 +1520,50 @@ void tick_invokes(const std::string& where) {
     }
 }
 
-void flush_pending_destroys() {
+void collect_hierarchy(GameObject* root, std::vector<GameObject*>& out);
+
+// Time.time as a script sees it now: the step's fixedTime during a FixedUpdate step.
+double script_time() { return state.in_fixed_update ? state.fixed_time : state.time; }
+
+// The scripts a Destroy disables: every enabled one on the object (a GameObject: its whole tree, parents first; a
+// timed Destroy as it goes: children first), with OnDisable, leaving `enabled` false.
+void disable_scripts_for_destroy(Object* obj, bool children_first) {
+    std::vector<int32_t> ids;
+    if (obj->class_id == ClassID::GameObject) {
+        std::vector<GameObject*> tree;
+        collect_hierarchy(static_cast<GameObject*>(obj), tree);
+        if (children_first) std::reverse(tree.begin(), tree.end());
+        for (GameObject* g : tree)
+            if (g && !g->destroying)
+                for (Component* c : g->components)
+                    if (c && !c->destroying && c->class_id == ClassID::MonoBehaviour) ids.push_back(c->instance_id);
+    } else if (obj->class_id == ClassID::MonoBehaviour) {
+        ids.push_back(obj->instance_id);
+    }
+    for (int32_t id : ids) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (mb && !mb->destroying && mb->enabled && mb->enabled_active) set_behaviour_enabled(mb, false);
+    }
+}
+
+// Destroys what is due of the queue, queued before `before_seq` (the start of the pass of delayed calls this point
+// ends; by default everything).
+void flush_pending_destroys(uint64_t before_seq = UINT64_MAX) {
     if (g_pending_destroys.empty()) return;
-    std::vector<int32_t> ready;
+    const double now = script_time();
+    std::vector<PendingDestroy> ready;
     std::vector<PendingDestroy> keep;
     for (const PendingDestroy& pd : g_pending_destroys) {
         Object* o = find_object(pd.instance_id);
         if (!o || o->destroying) continue;
-        if (pd.when <= state.time + 1e-9) ready.push_back(pd.instance_id);
+        if (pd.seq < before_seq && pd.when <= now + 1e-9) ready.push_back(pd);
         else keep.push_back(pd);
     }
     g_pending_destroys.swap(keep);
-    for (int32_t id : ready) {
-        if (Object* o = find_object(id); o && !o->destroying) destroy_immediate(o);
+    for (const PendingDestroy& pd : ready) {
+        if (pd.timed)
+            if (Object* o = find_object(pd.instance_id); o && !o->destroying) disable_scripts_for_destroy(o, true);
+        if (Object* o = find_object(pd.instance_id); o && !o->destroying) destroy_immediate(o);
     }
 }
 
@@ -4056,7 +4096,11 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
 void destroy(Object* obj, float delay) {
     if (!obj || obj->persistent_asset || obj->destroying) return;
-    g_pending_destroys.push_back({obj->instance_id, state.time + (delay > 0.0f ? double(delay) : 0.0)});
+    const bool timed = delay > 0.0f;
+    // A plain Destroy is due at its next destroy point, whatever the time (a step's fixedTime is behind the frame's).
+    const double when = timed ? script_time() + double(delay) : -std::numeric_limits<double>::infinity();
+    g_pending_destroys.push_back({obj->instance_id, when, ++g_destroy_seq, timed});
+    if (!timed) disable_scripts_for_destroy(obj, false);
 }
 
 namespace {
@@ -6051,13 +6095,16 @@ int run(const Options& options) {
             }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             // Unity's delayed calls of this step: first the Start of scripts enabled since the last such pass (in
-            // this step's FixedUpdate or physics callbacks), then the WaitForFixedUpdate coroutines.
+            // this step's FixedUpdate or physics callbacks), then the WaitForFixedUpdate coroutines, then what was
+            // destroyed before the pass.
+            const uint64_t fixed_pass_destroys = g_destroy_seq + 1;
             if (!g_pending_starts.empty()) run_pending_starts(where + " fixed");
             {
                 std::optional<profile::Scope> sc;
                 if (c_coro_fixed) sc.emplace(c_coro_fixed);
                 tick_coroutines(WaitKind::FixedUpdate, where);
             }
+            flush_pending_destroys(fixed_pass_destroys);
             player_loop::end_fixed_step();
             state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;
@@ -6073,7 +6120,8 @@ int run(const Options& options) {
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
             // The Start of scripts enabled during Update come first in Unity's delayed calls after Update, so they
-            // get this frame's LateUpdate.
+            // get this frame's LateUpdate; what was destroyed before the pass goes after its coroutines.
+            const uint64_t update_pass_destroys = g_destroy_seq + 1;
             run_pending_starts(where);
             {
                 std::optional<profile::Scope> sc;
@@ -6082,6 +6130,7 @@ int run(const Options& options) {
                 fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
                 tick_coroutines(WaitKind::NextFrame, where);
             }
+            flush_pending_destroys(update_pass_destroys);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedTasks);
             player_loop::execute_synchronization_context_tasks();
             player_loop::run_to(player_loop::Native::DirectorUpdate);

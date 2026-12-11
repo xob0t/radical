@@ -1,0 +1,42 @@
+BEGIN destroy-timing timed
+fixed 0.0
+fixed 0.1
+frame 0
+late 0
+eof 0
+fixed 1.0
+target fixed
+frame 1
+destroy from Update
+after destroy null=0 activeSelf=1 activeInHierarchy=1 script_null=0 enabled=1 isActiveAndEnabled=1 child_enabled=1 child_isActiveAndEnabled=1
+target update
+coroutine 1
+target coroutine
+late 1
+target late
+eof 1
+target eof
+fixed 2.0
+target fixed
+frame 2
+target update
+coroutine 2
+target coroutine
+late 2
+target late
+eof 2
+target eof
+fixed 3.0
+target fixed
+child disable
+target disable
+target destroy
+child destroy
+frame 3
+gone
+coroutine 3
+late 3
+eof 3
+fixed 4.0
+frame 4
+END
