@@ -210,6 +210,80 @@ What's left:
 - Fewer scenes (each costs ~150 µs of CPU), and fewer draws: batching, which is the renderer's work.
 - The device's own share of a draw, about half of it: its per-program and per-texture data, whatever order the draws come in.
 
+## Trigger pairs in a FixedUpdate catch-up
+
+A hit-stop's catch-up runs 15–30 FixedUpdate steps in one frame. Unity runs them too, so the step count stays, and every result must stay the same. Rounds 1–3 (#478, #488, #496) cut the per-step costs. After them, PlagueRoot's 30-step frame (Rubinite's `RubFightBench`, f583) costs about 55 ms on the console unprofiled and 62 ms profiled. `physics2d: trigger_pairs` is the largest single counter there, at about 10.5 ms.
+
+### Where `trigger_pairs` goes (2026-12-11)
+
+Measured with cycle counters on PC, on the bench's 24-step frame with the Vita's fixed step (`RADICAL_GAME_FIXED_STEP=auto`). That frame is the same catch-up as the console's 30-step one.
+- **Per step:** 110 colliders, 103 of them moved. 100 dirty triggers query, and 174 candidates pass the AABB test.
+- **Verdicts:** 125 of about 126 narrow-phase verdicts per step come from #488's overlap certificates, and about 1 is a miss. The misses cost 2% of the time.
+
+So the certificates work. The time is in the machinery around them, which runs again on every step for every moved collider:
+
+| Part of a step | Share |
+|---|---:|
+| Building the scan's buckets (every collider's AABB, `ensure_step_aabb`) | 27% |
+| The certificate hits (the pair's hash lookup, both motions, the margins) | 31% |
+| The scans themselves (AABB tests, layer and body filters, pushing pairs) | 30% |
+| Carrying unchanged pairs, collecting the dirty colliders, the dirty solids' scan | the rest |
+
+### Tried, measured, not kept: motion certificates
+
+The idea: a certificate per collider, on top of #488's per pair, so that a collider that has barely moved isn't tested at all.
+
+**How it worked.**
+- **An epoch's first step** tests every moved collider's pairs, as any step does, and the colliders on awake bodies that didn't move. Each of those colliders keeps where its body was and its slack:
+  - the least room among its pairs: certified_overlap's room, or the AABB gap for colliders it skipped, less both colliders' rounding allowances twice;
+  - capped at what a 0.5-unit gap gives, since gaps that wide aren't noted.
+- **Close pairs:** its 4 pairs with the least room are checked by motion relative to the other collider's body. The worm's segments move together, so their absolute motion is far larger than their relative motion.
+- **Later steps:** a collider that moved less than half its slack, and less than each close pair's room relative to the other body, counts as unchanged. Its pairs with other unchanged colliders are carried from the last step, and the scan's buckets bound its AABB from the one it had at the epoch's start.
+- **Failing:** a collider that fails a check is tested on every step until the epoch ends. An epoch ends when its checks start costing more than they save.
+- **The code** is on the branch `physics2d/burst-step-cost-4` (`RADICAL_PHYSICS2D_MOTION_CERTS`). It was never merged, and `main` reads no such variable.
+
+**Checks.** Each was run on the first version, rebased onto #509:
+- The full gate: 18/18 identical.
+- The per-step state hash against main: identical on plague-root-win, eyes-tree-win and MRB `check`.
+- A temporary build that compared every carried verdict with the full test found 0 mismatches over 7.3M pair checks (plague-root-win, eyes-tree-win).
+- A unit test, which fails when any of the three rules above is broken.
+
+**Console.** One VPK (radical `d3c3221` with the branch, port `e2ab2bf`, `--precompile-shaders`), `RADICAL_PHYSICS2D_MOTION_CERTS=0` against `=1`, A B B A, `RADICAL_FIXED_DT=50`.
+- In PlagueRoot's catch-up, 94–103 of about 103 moved colliders count as unchanged on each step after the epoch's first.
+- The table gives A / B for each pair of runs:
+
+| | A (off) | B (on) |
+|---|---:|---:|
+| PlagueRoot 30-step frame, unprofiled (ms) | 56.0 / 56.9 | 53.8 / 52.6 |
+| PlagueRoot dropped frames a minute, unprofiled | 175 / 183 | 192 / 187 |
+| PlagueRoot 30-step frame, profiled (ms) | 61.9 / 63.3 | 59.4 / 58.7 |
+| ↳ `trigger_pairs` | 10.9 / 10.5 | 6.1 / 6.1 |
+| ↳ `step colliders` (the checks) | 2.7 / 2.7 | 4.0 / 3.9 |
+| ↳ `make_events` | 4.5 / 4.7 | 4.6 / 4.6 |
+| EyesTree 15-step frame, unprofiled (ms) | 30.3 / 32.6 | 31.9 / 32.5 |
+| ↳ `trigger_pairs`, profiled | 0.89 / 0.79 | 1.20 / 1.23 |
+
+A build with temporary sub-counters split PlagueRoot's `trigger_pairs`:
+
+| Part | A (ms) | B (ms) |
+|---|---:|---:|
+| Dirty triggers' scans | 7.7 / 8.1 | 3.3 / 3.4 |
+| Buckets | 1.9 / 2.0 | 1.1 / 1.1 |
+| Dirty solids' scan | 0.6 / 0.6 | 0.5 / 0.5 |
+| Carrying pairs | 0.5 / 0.5 | 1.3 / 1.3 |
+
+**Why it isn't kept.**
+- **Dropped frames don't change.** The burst frame takes about 3 ms off a ~55 ms frame, but it still spans more than three vsyncs, and its next vsync boundary is 50 ms.
+- **EyesTree gets slightly worse.** Its catch-up has few colliders, so the epoch's first step costs more than the later steps save.
+- **Correctness surface.** It adds a second layer of certificates to keep correct, on top of #488's.
+
+### What's left
+
+- **Colliders rebuilt every step.** `Pusher_*` is rebuilt as it moves relative to its worm segment, and a rebuild clears its overlap certificates (`build_seq`). So each step tests its pairs in full, including the 17-fixture wall, and then builds certificates that the next rebuild discards. These rebuilt colliders are most of the 3.3 ms left in B's dirty-trigger scans.
+  - A certificate could survive a rebuild that moves the shape only a little: the collider's own shape is unchanged (`shape_version`), and only its collider-to-body affine changed. The points move by at most the affine's change times their reach, plus the radius's change, and that could be counted as motion.
+- **`make_events`: ~4.5 ms per 30 steps.** It builds a TriggerStay for each of the ~80 pairs on every step.
+- **Carrying pairs forward: ~0.5 ms, ~1.3 ms with motion certificates.** Each step copies each carried `Pair` (about 100 bytes with its `Event`) into a new list.
+
 ## Known GXM & Vita engine gaps
 
 - **Vita3K's two-sided stencil is the console's mirror.** Vita3K gives GXM's front stencil state to the counter-clockwise triangles, the console to the clockwise ones (2026-12-11, the stencil probe's back-buffer two-sided cases: they pass on Vita3K with the faces swapped and fail with them right, and the reverse on a console). The device follows the console, so those cases fail on Vita3K. Trust a console for two-sided stencil.
