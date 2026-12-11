@@ -1,0 +1,171 @@
+"""Shared execution, candidate publication, and integration checkpoints."""
+import concurrent.futures as cf
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gate"))
+import batch
+import gate
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cache = gate.RunCache(self.root / "runs", {"gate": {"base_cache": {"verify": 0}}})
+        self.started = time.time()
+
+    def job(self, side="candidate", key="abc", same=False):
+        return {"side": side, "game": "test", "name": "level", "cache_fields": {"exe": key},
+                "cache_key": key, "same_key": same, "out": self.root / (side + key), "route": {"frames": 1}}
+
+    def execute(self, job, **kw):
+        return gate.queued_run(job, self.cache, 1, self.started, "stamp", "commit", **kw)
+
+    @staticmethod
+    def fresh(job):
+        return {"rc": 0, "log_lines": 1, "state": [(0, "hash")], "shots": {}}
+
+    def test_candidate_becomes_next_base_only_for_its_key(self):
+        with patch.object(gate, "run_route", side_effect=self.fresh) as run:
+            observed = self.execute(self.job())
+            base = self.job("base")
+            self.assertEqual(self.execute(base), observed)
+            self.assertEqual(base["restored"]["side"], "candidate")
+            self.assertEqual(base["restored"]["commit"], "commit")
+            self.assertTrue((base["out"] / "cached.json").exists())
+            self.execute(self.job("base", "different"))
+            self.assertEqual(run.call_count, 2)
+
+    def test_identical_sides_cannot_compare_a_sample_to_itself(self):
+        with patch.object(gate, "run_route", side_effect=self.fresh) as run:
+            self.execute(self.job(same=True))  # candidate wins the race
+            self.assertIsNone(self.cache.lookup("test", "abc"))
+            self.execute(self.job("base"))
+            self.execute(self.job(same=True))
+            self.assertEqual(run.call_count, 3)
+
+    def test_verification_replay_and_prior_candidate_are_fresh(self):
+        with patch.object(gate, "run_route", side_effect=self.fresh) as run:
+            self.execute(self.job())
+            self.execute(self.job("base"), force=True)
+            self.execute(self.job("candidate"), force=True)
+            self.execute(self.job("run1"))
+            self.started = time.time() + 1
+            self.execute(self.job())
+            self.assertEqual(run.call_count, 5)
+
+    def test_incomplete_or_failed_samples_do_not_seed(self):
+        for missing in ({"state": []}, {"log_lines": 0}, {"rc": 1}):
+            with patch.object(gate, "run_route", return_value={**self.fresh(None), **missing}):
+                self.execute(self.job())
+            self.assertIsNone(self.cache.lookup("test", "abc"))
+
+    def test_concurrent_miss_runs_once_and_restores_the_waiter(self):
+        first, second = self.job(), self.job()
+        second["out"] = self.root / "waiter"
+        with patch.object(gate, "run_route", side_effect=self.fresh) as run, cf.ThreadPoolExecutor(2) as pool:
+            a, b = list(pool.map(self.execute, [first, second]))
+            self.assertEqual(a, b)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(sum("restored" in j for j in (first, second)), 1)
+
+    def test_slots_limit_different_keys_and_release_on_exception(self):
+        entered = threading.Event()
+        with self.assertRaises(RuntimeError):
+            with gate.run_slot(self.root, 1, "crash"):
+                raise RuntimeError()
+
+        def other():
+            with gate.run_slot(self.root, 1, "two"):
+                entered.set()
+
+        with cf.ThreadPoolExecutor(1) as pool:
+            with gate.run_slot(self.root, 1, "one"):
+                future = pool.submit(other)
+                self.assertFalse(entered.wait(.2))
+            future.result(timeout=3)
+            self.assertTrue(entered.is_set())
+
+
+class BatchTest(unittest.TestCase):
+    def test_changed_routes_bisect_separately_and_only_after_confirmation(self):
+        changed = {("a", "level"): 2, ("b", "level"): 6}
+        calls = []
+
+        def check(commit, selected, fresh=False):
+            calls.append((commit, selected, fresh))
+            return {k for k in selected if k in changed and commit >= changed[k]}
+
+        routes = set(changed) | {("a", "other")}
+        self.assertEqual(batch.integrate(list(range(9)), routes, check), {"a/level": 2, "b/level": 6})
+        self.assertEqual(calls[:3], [(8, routes, False), (8, set(changed), True), (4, set(changed), False)])
+        self.assertTrue(all(("a", "other") not in keys for _, keys, _ in calls[1:]))
+
+    def test_no_bisection_on_pass_or_unstable_diff(self):
+        routes = {("a", "r")}
+        self.assertEqual(batch.integrate([1, 2], routes, lambda c, r: set()), {})
+        with self.assertRaises(ValueError):
+            batch.integrate([1, 2], routes, lambda c, r, fresh=False: set() if fresh else r)
+
+    def test_fail_closed_on_missing_duplicate_failed_or_reduced_rows(self):
+        row = {"game": "g", "route": "r", "status": "PASS"}
+        for rows in ([], [row, row], [dict(row, status="FAIL")], [dict(row, coverage="reduced")]):
+            with self.assertRaises(ValueError):
+                batch.differences({"rows": rows, "meta": {}}, {("g", "r")})
+        with self.assertRaises(ValueError):
+            batch.differences({"rows": [row], "meta": {"mismatches": ["bad"]}}, {("g", "r")})
+
+    def test_only_confirmed_observed_sha_can_be_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \
+                patch.object(gate, "git", return_value="newer"):
+            path = Path(tmp) / "work/gate-batch/state.json"
+            path.parent.mkdir(parents=True)
+            batch.save(path, {"verified": "old", "blocked": "changed", "edges": {"a/r": "changed"}})
+            with gate.FileLock(path.parent / "batch.lock", "integration batch"):
+                self.assertEqual(batch.main(["--status"]), 1)
+                self.assertEqual(batch.main([]), 2)
+            self.assertEqual(batch.main(["--accept", "changed"]), 0)
+            self.assertEqual(json.loads(path.read_text())["verified"], "changed")
+
+    def test_checkpoint_stays_blocked_until_review_or_fix(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \
+                patch.object(gate, "load_registry", return_value={}), patch.object(gate, "git") as git, \
+                patch.object(batch, "run_batch") as run:
+            git.side_effect = lambda repo, cmd, arg, *rest: ("b\na" if cmd == "rev-list" else
+                                                           "a" if arg.startswith("a^") else "b")
+            path = Path(tmp) / "work/gate-batch/state.json"
+            self.assertEqual(batch.main(["--init", "a"]), 0)
+            run.return_value = {"g/r": "b"}
+            self.assertEqual(batch.main([]), 1)
+            self.assertEqual(batch.main([]), 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(json.loads(path.read_text())["verified"], "a")
+            with self.assertRaises(SystemExit):
+                batch.main(["--accept", "a"])
+            run.side_effect = ValueError("incomplete")
+            self.assertEqual(batch.main(["--retry"]), 1)
+            with self.assertRaises(SystemExit):
+                batch.main(["--accept", "b"])
+            run.side_effect = None
+            run.return_value = {}
+            self.assertEqual(batch.main(["--retry"]), 0)
+            self.assertEqual(json.loads(path.read_text())["verified"], "b")
+
+    def test_private_game_fallback_keeps_the_complete_fast_route(self):
+        routes = {"long": {"frames": 20, "tier": "fast"}, "short": {"frames": 5, "tier": "fast"},
+                  "other": {"frames": 1, "tier": "full"}}
+        reg = gate.load_registry({"gate": {"games": {"private": {"routes": routes}}}})
+        self.assertEqual([n for n, r in reg["private"]["routes"].items() if "smoke" in r["tier"]], ["short"])
+        self.assertEqual(routes["short"]["tier"], "fast")
+
+
+if __name__ == "__main__":
+    unittest.main()
