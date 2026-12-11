@@ -451,16 +451,45 @@ inline bool active_and_enabled(MonoBehaviour* mb) {
            !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
 }
 
-// Sends one message. Returns false if the script threw.
-bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void** args = nullptr) {
+// Whether `method` returns IEnumerator: Unity starts such a Start, SendMessage receiver or physics message as a
+// coroutine on its script (MonoBehaviour::InvokeMethodOrCoroutineChecked) instead of dropping the enumerator.
+bool returns_enumerator(const MethodInfo* method) {
+    static std::unordered_map<const MethodInfo*, bool> cache;
+    if (!method) return false;
+    auto it = cache.find(method);
+    if (it != cache.end()) return it->second;
+    bool yes = false;
+    if (const Il2CppType* t = il2cpp::il2cpp_method_get_return_type ? il2cpp::il2cpp_method_get_return_type(method)
+                                                                      : nullptr) {
+        // By name: dn2cpp's class for a signature's type isn't always the one find_class returns.
+        Il2CppClass* k = il2cpp::il2cpp_class_from_type(t);
+        yes = k && managed::class_full_name(k) == "System.Collections.IEnumerator";
+    }
+    return cache.emplace(method, yes).first->second;
+}
+
+// Starts the enumerator a coroutine message returned on its script (the script may have gone in the call).
+void start_message_coroutine(int32_t mb_id, Il2CppObject* enumerator, const char* message) {
+    if (!enumerator) return;
+    if (MonoBehaviour* owner = live_mono_behaviour(mb_id)) start_coroutine(owner, enumerator, message);
+}
+
+// Sends one message. Returns false if the script threw. `coroutine`: a receiver returning IEnumerator runs as a
+// coroutine (Start, SendMessage, physics messages), as in Unity.
+bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void** args = nullptr,
+          bool coroutine = false) {
     if (!method || !mb || mb->destroyed) return true;  // a destroyed script's wrapper is gone: never make a new one
     Il2CppObject* self = managed::wrapper_of(mb);
     if (!self) return true;
     std::string what = managed::class_full_name(mb->managed_class) + "." + message;
     std::string phase_before = icalls::current_phase();
     report::note_message_begin(what);
-    bool ok = managed::invoke(method, self, args, what.c_str());
+    const bool as_coroutine = coroutine && returns_enumerator(method);
+    const int32_t mb_id = mb->instance_id;
+    Il2CppObject* ret = nullptr;
+    bool ok = managed::invoke(method, self, args, what.c_str(), as_coroutine ? &ret : nullptr);
     report::note_message(what, ok);
+    if (ok && as_coroutine) start_message_coroutine(mb_id, ret, message);
     icalls::set_phase(phase_before);
     return ok;
 }
@@ -502,13 +531,18 @@ void enqueue_pending_start(MonoBehaviour* mb) {
 }
 
 // Sends one message using a pre-resolved MessageSlot* when the caller already manages phase.
-bool send_slot(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, void** args = nullptr) {
+bool send_slot(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, void** args = nullptr,
+               const char* coroutine_name = nullptr) {
     if (!method || !mb || mb->destroyed) return true;
     Il2CppObject* self = managed::wrapper_of(mb);
     if (!self) return true;
     report::note_message_begin(slot);
-    bool ok = managed::invoke(method, self, args, report::message_slot_name(slot));
+    const bool as_coroutine = coroutine_name && returns_enumerator(method);
+    const int32_t mb_id = mb->instance_id;
+    Il2CppObject* ret = nullptr;
+    bool ok = managed::invoke(method, self, args, report::message_slot_name(slot), as_coroutine ? &ret : nullptr);
     report::note_message(slot, ok);
+    if (ok && as_coroutine) start_message_coroutine(mb_id, ret, coroutine_name);
     return ok;
 }
 
@@ -1874,7 +1908,7 @@ void run_pending_starts(const std::string& where) {
                                         report::message_slot_name(m.start_slot));
             const size_t len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
             icalls::PhaseScope start_phase(phase_buf, len);
-            send_slot(mb, m.start, m.start_slot);
+            send_slot(mb, m.start, m.start_slot, nullptr, "Start");  // `IEnumerator Start` runs as a coroutine
             // Re-collect and re-sort only if Start() enqueued new pending scripts.
             if (g_pending_starts.size() != seen_pending) {
                 again = true;
@@ -2436,7 +2470,7 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
                 ~PhaseGuard() { icalls::set_phase(saved); }
             } guard;
             icalls::set_phase(managed::class_full_name(mb->managed_class.load()) + "." + name);
-            send(mb, r.method, name.c_str(), r.with_arg ? args : nullptr);
+            send(mb, r.method, name.c_str(), r.with_arg ? args : nullptr, true);
         }
     }
     if (!received && options == 0) log_no_receiver(name);
@@ -2551,7 +2585,7 @@ void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg
         } guard;
         icalls::set_phase(managed::class_full_name(klass) + "." + message);
         void* args[1] = {arg};
-        send(mb, m.method, message, m.with_arg ? args : nullptr);
+        send(mb, m.method, message, m.with_arg ? args : nullptr, true);
     }
 }
 

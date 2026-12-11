@@ -1,0 +1,5 @@
+BEGIN message-coroutine start
+start step=0 frame=-1
+start step=1 frame=1
+start step=2 frame=2
+END

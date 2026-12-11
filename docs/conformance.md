@@ -61,6 +61,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | `physics2d` | Discrete vs Continuous bodies against a thin wall (radical#433), `Collider2D.Overlap` without the caller's own body, `OverlapPoint`, and the steps of trigger enter/stay/exit | `physics2d` |
 | `float` | Mono's double float32 intermediates (radical#444): comparisons, stores, conversions such as `(int)(0.01f * 100f)` | `float` (`mono` build); `float-ieee32` (default build, xfail) |
 | `coroutine` | `StartCoroutine` returns null for a coroutine that is over after its first step (it never yielded), and the `if (c == null) c = StartCoroutine(...)` restart that relies on it | `coroutine` |
+| `message-coroutine` | Messages returning IEnumerator run as coroutines, the first step inside the call: `start` an `IEnumerator Start()`, `send` a `SendMessage` and a `BroadcastMessage` receiver, `order` both at once (the order the two resume in) | `message-coroutine-start`, `message-coroutine-send`; `message-coroutine-order` (xfail) |
 | `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
 
 ### Known differences (xfail)
@@ -78,6 +79,9 @@ What the suite found on its first run, each left for its own fix:
   another director's `stopped` event holds its start time for two frames in Unity and one in Radical.
 - **Random:** `insideUnitCircle` and `insideUnitSphere` differ for the same state. `rotation` sometimes comes back as
   the negated quaternion (the same rotation, different values).
+- **Coroutine order:** coroutines waiting on `yield return null` resume in the order they last yielded in Unity, so
+  one that yielded during `Update` resumes before one that yielded in the previous frame's coroutine pass. Radical
+  resumes them in the order they were started.
 - **Float semantics:** expected. dn2cpp's default is IEEE float32, which the Vita uses. `--dn2cpp-float-semantics
   mono` matches Unity.
 

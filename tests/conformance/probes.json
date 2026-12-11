@@ -18,6 +18,10 @@
     {"id": "float-ieee32", "probe": "float", "fps": 50, "golden": "float",
      "xfail": "dn2cpp's default float semantics are IEEE float32 (the Vita's); Unity's Mono keeps float32 intermediates in double, which only --dn2cpp-float-semantics mono reproduces (radical#444)"},
     {"id": "coroutine", "probe": "coroutine", "fps": 50},
+    {"id": "message-coroutine-start", "probe": "message-coroutine", "case": "start", "fps": 50},
+    {"id": "message-coroutine-send", "probe": "message-coroutine", "case": "send", "fps": 50},
+    {"id": "message-coroutine-order", "probe": "message-coroutine", "case": "order", "fps": 50,
+     "xfail": "coroutines waiting on yield return null resume in the order they last yielded in Unity (a coroutine that yielded during Update resumes before one that yielded in the previous coroutine pass); Radical resumes them in the order they were started"},
     {"id": "random", "probe": "random", "fps": 50},
     {"id": "random-shapes", "probe": "random", "case": "shapes", "fps": 50,
      "xfail": "Random.insideUnitCircle and insideUnitSphere differ from Unity's for the same state (the same number of draws), and Random.rotation sometimes returns the negated quaternion"}
