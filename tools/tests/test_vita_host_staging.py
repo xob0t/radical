@@ -632,9 +632,11 @@ class BuildAndEmuScripts(unittest.TestCase):
             cwd=str(launch), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        # build.sh sets its own cache values first (no --data, no --full-cg, no --cg); the caller's args follow intact.
+        # build.sh sets its own cache values first (no --data, --full-cg, --gpu-bench, --submit-bench or --cg); the
+        # caller's args follow intact.
         self.assertEqual(argv_log.read_text(encoding="utf-8").splitlines(),
                          ["-DRADICAL_VITA_PROBE_DATA=", "-DRADICAL_VITA_PROBE_FULL_CG=OFF",
+                          "-DRADICAL_VITA_GPU_BENCH=OFF", "-DRADICAL_VITA_SUBMIT_BENCH=OFF",
                           "-DRADICAL_VITA_CG_PROGRAMS=", "-DFOO=hello world", "-DBAR=a'b"])
 
         # emu.sh hands a relative --work's VPK and results folder, resolved from the launch folder, to vita_emu.sh
