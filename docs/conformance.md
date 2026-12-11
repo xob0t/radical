@@ -68,7 +68,7 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 | `uivertex` | `CanvasRenderer.SplitUIVertexStreams` and `CreateUIVertexStream`, which uGUI's mesh effects (Shadow, Outline) go through: output lists replaced (not appended to), one index per vertex, one vertex per index | `uivertex` |
 | `visibility` | `Renderer.isVisible` and `OnBecameVisible`/`OnBecameInvisible`, with each line's frame and phase (Awake, Start, FixedUpdate, Update, LateUpdate, a camera's onPreCull, onPreRender or onPostRender, end of frame). `default`: one camera; in and out of view from the start, moved out (in Update and in LateUpdate) and back, a renderer disabled and enabled, one starting disabled, a GameObject deactivated and activated, one made in Update. `destroy`: a visible renderer's GameObject destroyed, and a renderer destroyed alone. `cameras`: two cameras and culling masks, a camera disabled, a mask cleared, a RenderTexture camera. `coroutine`: the messages returning IEnumerator. `mutate`: one handler tints its renderer and disables another that entered in the same cull. `render`: a disabled camera drawn with `Camera.Render` from Update. `reenable`: a renderer disabled and enabled between two cameras. `animation`: an AnimationClip's `m_Enabled`. `reader`: `isVisible` with no handler anywhere. `willrender`: `OnWillRenderObject` per camera | `visibility`, `visibility-cameras`, `visibility-coroutine`, `visibility-mutate`, `visibility-render`, `visibility-reenable`, `visibility-animation`, `visibility-reader`; `visibility-destroy`, `visibility-willrender` (xfail) |
 | `coroutine-name` | `StartCoroutine(string)` and `StartCoroutine(string, object)` on private iterator methods (an `int` argument), then `StopCoroutine(string)` | `coroutine-name` |
-| `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` (xfail) |
+| `random` | `UnityEngine.Random` after `InitState` for several seeds. `default`: `value`, `Range` (int and float), `onUnitSphere`, edge ranges, and a saved and restored `state`. `shapes`: `insideUnitCircle`, `insideUnitSphere`, `rotation` | `random`; `random-shapes` |
 
 ### Known differences (xfail)
 
@@ -83,8 +83,6 @@ What the suite found on its first run, each left for its own fix:
   (active). Radical keeps the source state's value.
 - **Timeline:** a director with wrap mode None stops, and sends `stopped`, one frame early. A director played from
   another director's `stopped` event holds its start time for two frames in Unity and one in Radical.
-- **Random:** `insideUnitCircle` and `insideUnitSphere` differ for the same state. `rotation` sometimes comes back as
-  the negated quaternion (the same rotation, different values).
 - **Coroutine order:** coroutines waiting on `yield return null` resume in the order they last yielded in Unity, so
   one that yielded during `Update` resumes before one that yielded in the previous frame's coroutine pass. Radical
   resumes them in the order they were started.

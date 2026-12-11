@@ -162,6 +162,7 @@ void random_matches_unity() {
     for (int i = 0; i < 4; i++) um::random_next(r2);
     expect(um::random_next(r1) == um::random_next(r2), "Random.rotation takes four draws");
     expect(near(um::qdot(q, q), 1.0f), "Random.rotation is a unit quaternion");
+    for (int i = 0; i < 64; i++) expect(um::random_rotation(r1).w >= 0, "Random.rotation has w >= 0, as Unity's");
 }
 
 void matrices() {
