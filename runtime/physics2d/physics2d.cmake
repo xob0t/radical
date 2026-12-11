@@ -72,14 +72,14 @@ endforeach()
 radical_box2d_read(RADICAL_B2_MATH_H include/box2d/b2_math.h)
 radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
   "#include \"b2_settings.h\"\n"
-  "#include \"b2_settings.h\"\n\n// Radical: platform-independent float trigonometry (runtime/core/det_math.h).\nnamespace radical { namespace detmath {\nfloat sin(float x);\nfloat cos(float x);\nfloat atan2(float y, float x);\n} }\n")
+  "#include \"b2_settings.h\"\n\n// Radical: platform-independent float trigonometry (runtime/core/det_math.h).\nnamespace radical { namespace detmath {\nvoid sincos(float x, float& s, float& c);\nfloat atan2(float y, float x);\n} }\n")
 radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
   "#define\tb2Atan2(y, x)\tatan2f(y, x)"
   "#define\tb2Atan2(y, x)\tradical::detmath::atan2(y, x)")
 foreach(fn "explicit b2Rot(float angle)" "void Set(float angle)")
   radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
     "${fn}\n\t{\n\t\t/// TODO_ERIN optimize\n\t\ts = sinf(angle);\n\t\tc = cosf(angle);"
-    "${fn}\n\t{\n\t\ts = radical::detmath::sin(angle);\n\t\tc = radical::detmath::cos(angle);")
+    "${fn}\n\t{\n\t\tradical::detmath::sincos(angle, s, c);")
 endforeach()
 radical_box2d_write(include/box2d/b2_math.h "${RADICAL_B2_MATH_H}")
 

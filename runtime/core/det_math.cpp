@@ -245,16 +245,25 @@ void sincos(float x, float& s, float& c) {
     }
 }
 
+// sin and cos evaluate only the kernel the quadrant needs.
 float sin(float x) {
-    float s, c;
-    sincos(x, s, c);
-    return s;
+    const uint32_t ax = bits_of(x) & 0x7fffffffu;
+    if (ax >= 0x7f800000u) return x - x;
+    if (ax < 0x39800000u) return x;
+    double r;
+    const int n = reduce(x, r);
+    const double v = (n & 1) ? cos_kernel(r) : sin_kernel(r);
+    return float((n & 2) ? -v : v);
 }
 
 float cos(float x) {
-    float s, c;
-    sincos(x, s, c);
-    return c;
+    const uint32_t ax = bits_of(x) & 0x7fffffffu;
+    if (ax >= 0x7f800000u) return x - x;
+    if (ax < 0x39800000u) return 1.0f;
+    double r;
+    const int n = reduce(x, r);
+    const double v = (n & 1) ? sin_kernel(r) : cos_kernel(r);
+    return float(((n + 1) & 2) ? -v : v);
 }
 
 float tan(float x) {

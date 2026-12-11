@@ -189,6 +189,19 @@ uint64_t digest() {
     return h;
 }
 
+// sin and cos take their own path to the kernel they need; they must agree with sincos bit for bit.
+void sin_cos_agree_with_sincos() {
+    Lcg g{7};
+    int bad = 0;
+    for (int i = 0; i < 300000; ++i) {
+        const float x = (i % 2) ? g.uniform(-20, 20) : g.any_finite();
+        float s, c;
+        dm::sincos(x, s, c);
+        bad += !same(dm::sin(x), s) || !same(dm::cos(x), c);
+    }
+    radical::test::check(bad == 0, "sin and cos agree with sincos (%d differ)", bad);
+}
+
 void platform_independent() {
     const uint64_t d = digest();
     radical::test::check(d == kGoldenDigest, "digest of every function's results is 0x%016" PRIx64 " (want 0x%016" PRIx64
@@ -201,6 +214,7 @@ void platform_independent() {
 int main() {
     special_values();
     accuracies();
+    sin_cos_agree_with_sincos();
     platform_independent();
     return radical::test::summary("det_math");
 }
