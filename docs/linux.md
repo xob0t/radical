@@ -1,6 +1,6 @@
 # Native Linux x86-64 Host
 
-Radical runs Unity games on Windows (`hosts/pc`, D3D11), PS Vita (`hosts/vita`, `sceGxm`), and **native Linux x86-64** (`hosts/linux`, headless). Phases 1 (#301) and 2 (#315) have landed on `main`, enabling native Linux builds, `ctest`, and headless offscreen D3D11 rendering via DXVK-native + Vulkan (including CPU-only hosts via Mesa lavapipe). First-class Linux `GameAssembly.so` build pipeline integration and a windowed desktop / Steam Deck host are planned.
+Radical runs Unity games on Windows (`hosts/pc`, D3D11), PS Vita (`hosts/vita`, `sceGxm`), and **native Linux x86-64** (`hosts/linux`, headless). Phases 1 (#301) and 2 (#315) have landed on `main`, enabling native Linux builds, `ctest`, and headless offscreen D3D11 rendering via DXVK-native + Vulkan (including CPU-only hosts via Mesa lavapipe). The `dn2cpp` `GameAssembly.so` build pipeline (`tools/recovered/build.py --arch linux-x64`, #350) has landed too ([section 4](#4-gameassembly-on-linux-dn2cpp-so)). A windowed desktop / Steam Deck host is planned.
 
 ## Building and testing on Linux
 
@@ -30,7 +30,7 @@ Most of Radical is portable C++17 shared with Windows and PS Vita. The Linux x86
 | **Input** (`runtime/input/input_headless.cpp`) | Landed (#301) | Null hardware devices with full `RADICAL_INPUT_SCRIPT` support (Phase 3 planned: desktop keyboard/mouse/gamepad) |
 | **Host & loader** (`hosts/common/host_common.cpp`, `hosts/linux/main.cpp`) | Landed (#301) | Shared OS-neutral desktop host in `hosts/common/host_common.cpp` + thin Linux OS layer in `hosts/linux/main.cpp`: `dlopen(RTLD_NOW \| RTLD_LOCAL)` / `dlsym` / `dl_iterate_phdr`, portable `radical::Sha256`, POSIX paths/env, `sigaltstack` + `sigaction` + `backtrace()` |
 | **Renderer** (`runtime/gfx/`) | Landed (#301, #315) | `runtime/gfx/null/device_null.cpp` when DXVK-native is absent; `runtime/gfx/d3d11/device_d3d11.cpp` compiled against **DXVK-native** + Vulkan / **Mesa lavapipe** in offscreen headless mode (offscreen back buffer; a tiny hidden swap chain only ends DXVK's frames) when present |
-| **GameAssembly** (`dn2cpp` Linux `.so`) | Planned (pipeline) | `dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` (`visibility("default")`) and `Il2CppNativeChar = char`, and `dn2cpp_radical.cpp` has the `dlsym` P/Invoke path; first-class Linux `GameAssembly.so` compilation in `tools/recovered/build.py` is planned |
+| **GameAssembly** (`dn2cpp` Linux `.so`) | Landed (#350) | `tools/recovered/build.py --arch linux-x64` transpiles with `dn2cpp`, links `GameAssembly.so` and packages it under `<work>/recovered-build/linux-x64-dn2cpp/` ([section 4](#4-gameassembly-on-linux-dn2cpp-so)); `dn2cpp_radical.h` sets `RADICAL_DN2CPP_EXPORT` (`visibility("default")`) and `Il2CppNativeChar = char`, and `dn2cpp_radical.cpp` has the `dlsym` P/Invoke path |
 
 ## 2. Renderer Design: DXVK-Native + Mesa Lavapipe
 
@@ -105,6 +105,13 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
   - `il2cpp` transpiles against the host's Linux `.NET 11` `System.Private.CoreLib.dll` (so BCL I/O/OS calls lower directly to `dn2cpp`'s POSIX `SystemNative_*` runtime), compiles `dn2cpp_runtime` + `dn2cpp_gc` (`dn2cpp_gc_pc.c`) with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` under `<work>/recovered/dn2cpp-rt-linux-x64`, compiles the bridge (`dn2cpp_radical.cpp`, `dn2cpp_openssl_aes.cpp`) and generated units with `-fPIC`, and links `GameAssembly.so` with `-Wl,-z,defs`, LP64 `--wrap` P/Invoke hooks, and `-lpthread -ldl -lm`.
   - `runtime/dn2cpp/dn2cpp_openssl_aes.cpp` supplies a self-contained FIPS 197 AES-128/192/256 (ECB/CBC/CFB8/CFB128 + PKCS7) implementation of the `.NET` Linux `System.Security.Cryptography.Native.OpenSsl` symmetric cipher PAL exports (`CryptoNative_EvpAes*` / `CryptoNative_EvpCipher*`), avoiding a runtime `libcrypto` dependency while `-Wl,-z,defs` catches any unresolved native symbols at link time.
   - `package` writes `<work>/recovered-build/linux-x64-dn2cpp/` containing `GameAssembly.so`, `build-info.json`, and `radical-manifest.txt` (`backend dn2cpp` + `GameAssembly.so <sha256>`).
+  - The stages need a Linux host: the `il2cpp` stage refuses any other (`dn2cpp_build_pc`) and checks that `CC`/`CXX` target `x86_64-*-linux*`. `--backend il2cpp` is refused for `linux-x64`.
+- Run the packaged build with the Linux `radical`. The host reads `radical-manifest.txt` beside the library, checks its SHA-256, and takes no `--il2cpp-data` for a `dn2cpp` build:
+  ```bash
+  RADICAL_WINDOW=hidden RADICAL_AUDIO=null ./build-linux/radical --game "<game folder>" \
+    --game-assembly <work>/recovered-build/linux-x64-dn2cpp/GameAssembly.so --frames 300
+  ```
+  Add `VK_ICD_FILENAMES=...` and `xvfb-run -a` as in [section 2](#headless-offscreen-path-no-visible-window) for a DXVK-native build.
 - `runtime/dn2cpp/dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` to `__attribute__((visibility("default")))` and `Il2CppNativeChar` to `char` on non-Windows targets, and `dn2cpp_radical.cpp` handles LP64 `dn2cpp_pinvoke_set_resolver` wrapping, POSIX `dlsym`, and deterministic RNG wrapping (`RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG`).
 - **C ABI difference:** System V AMD64 returns trivial structs up to 16 bytes in registers (`rax+rdx` / `xmm0+xmm1`) and larger structs (`> 16` bytes) via a hidden return pointer in `rdi`, whereas Win64 uses a hidden pointer in `rcx` for any size not in `{1, 2, 4, 8}`. `stubs_sysv_x64.cpp` and `abi::sysv_x64_returns_in_memory` handle this cleanly.
 
@@ -123,5 +130,5 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 
 1. **Phase 1 — Landed (#301):** `docs/linux.md`, Linux CMake configuration, `platform_posix.cpp`, `stubs_sysv_x64.cpp` + SysV ABI rules, `input_headless.cpp`, `device_null.cpp`, shared `hosts/common/host_common.cpp` + `hosts/linux/main.cpp`, and non-GPU `ctest` passing on Linux.
 2. **Phase 2 — Landed (#315):** DXVK-native discovery (`-DRADICAL_DXVK_NATIVE_DIR` / `pkg-config`) and headless offscreen D3D11 rendering in `device_d3d11.cpp` with `RADICAL_HAS_GPU`-gated GPU `ctest`.
-3. **Linux `GameAssembly.so` pipeline:** `--arch linux-x64` in `tools/recovered/build.py`, LP64 P/Invoke + deterministic `SystemNative_GetCryptographicallySecureRandomBytes` wrappers in `dn2cpp_radical.cpp`, self-contained `dn2cpp_openssl_aes.cpp` + `-Wl,-z,defs`, end-to-end Linux builds for T2D and Rubinite, and headless Rubinite verification against Windows D3D11.
+3. **Linux `GameAssembly.so` pipeline — Landed (#350):** `--arch linux-x64` in `tools/recovered/build.py`, LP64 P/Invoke + deterministic `SystemNative_GetCryptographicallySecureRandomBytes` wrappers in `dn2cpp_radical.cpp`, self-contained `dn2cpp_openssl_aes.cpp` + `-Wl,-z,defs`, end-to-end Linux builds for T2D and Rubinite, and headless Rubinite verification against Windows D3D11.
 4. **Phase 3 (planned):** Windowed SDL2/SDL3 host, real keyboard/mouse/gamepad input, desktop audio output, and Steam Deck validation.
