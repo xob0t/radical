@@ -565,18 +565,31 @@ RADICAL_ICALL("UnityEngine.Component::GetComponentsForListInternal_Injected(Syst
     return_components(out, k, false, result_list);
 }
 
+// An engine Behaviour Radical doesn't model is a Placeholder that keeps its enabled state (Placeholder::enabled).
+static Placeholder* behaviour_placeholder(intptr_t self) {
+    auto* p = object_cast<Placeholder>(self);
+    return p && p->enabled >= 0 ? p : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Behaviour::get_enabled_Injected(System.IntPtr)", bool, behaviour_get_enabled, (intptr_t self)) {
+    if (Placeholder* p = behaviour_placeholder(self)) return p->enabled != 0;
     Behaviour* b = object_cast<Behaviour>(self);
     return b && b->enabled;
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.Boolean)", void, behaviour_set_enabled,
               (intptr_t self, bool enabled)) {
+    if (Placeholder* p = behaviour_placeholder(self)) {
+        p->enabled = enabled ? 1 : 0;
+        return;
+    }
     player::set_behaviour_enabled(object_cast<Behaviour>(self), enabled);
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.IntPtr)", bool,
               behaviour_get_is_active_and_enabled, (intptr_t self)) {
+    if (Placeholder* p = behaviour_placeholder(self))
+        return p->enabled != 0 && p->game_object && player::active_in_hierarchy(p->game_object);
     Behaviour* b = object_cast<Behaviour>(self);
     return b && b->enabled && b->game_object && player::active_in_hierarchy(b->game_object);
 }
