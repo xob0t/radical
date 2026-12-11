@@ -727,7 +727,9 @@ std::vector<PendingDestroy> g_pending_destroys;
 // Unity's scene operations run one at a time in request order: a load held at 0.9 by
 // allowSceneActivation = false blocks every operation queued after it. SceneManager.LoadScene
 // (mustCompleteNextFrame) forces the operations before it, and itself, to finish on the next frame.
-// AsyncOperation.completed fires later in that frame, with the coroutines that run after Update.
+// Each one finishes at the start of a frame, before the Start pass, as in Unity (the async-op conformance probe): the
+// scene's Awake/OnEnable and sceneLoaded (or its OnDisable/OnDestroy and sceneUnloaded), then the coroutines that yielded
+// the operation, then AsyncOperation.completed, before the next operation runs.
 enum class SceneOpKind { None, Load, Unload };
 
 struct AsyncOpState {
@@ -754,7 +756,6 @@ intptr_t g_next_async_op_id = 1;
 std::unordered_map<intptr_t, std::shared_ptr<AsyncOpState>> g_async_ops;
 std::vector<void*> g_async_op_handles_to_free;
 std::vector<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;   // request order
-std::vector<std::shared_ptr<AsyncOpState>> g_completed_scene_ops;  // completed, `completed` not sent yet
 
 void drain_async_op_handles() {
     std::vector<void*> to_free;
@@ -767,6 +768,7 @@ void drain_async_op_handles() {
 }
 
 void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg);
+void resume_coroutines_waiting_on(Il2CppObject* op_obj, const std::string& where);
 FieldInfo* find_field_hier(Il2CppClass* klass, const char* name);
 template <class T>
 bool read_field_val(Il2CppObject* obj, const char* name, T* out);
@@ -815,15 +817,19 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
     icalls::set_phase(saved);
 }
 
-// Sends AsyncOperation.completed for the scene operations finished this frame, in completion order.
-void fire_completed_scene_ops() {
-    if (g_completed_scene_ops.empty()) return;
-    std::vector<std::shared_ptr<AsyncOpState>> batch;
-    batch.swap(g_completed_scene_ops);
-    for (const std::shared_ptr<AsyncOpState>& op : batch) fire_async_op_completed(op);
+// A scene operation that has just finished: the coroutines that yielded it resume, then `completed` is sent.
+void finish_scene_op(const std::shared_ptr<AsyncOpState>& op, const std::string& where) {
+    void* h = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        h = op->strong_handle ? op->strong_handle : op->managed_handle;
+    }
+    if (Il2CppObject* self = h ? il2cpp::il2cpp_gchandle_get_target(h) : nullptr)
+        resume_coroutines_waiting_on(self, where);
+    fire_async_op_completed(op);
 }
 
-void tick_async_scene_ops() {
+void tick_async_scene_ops(const std::string& where) {
     drain_async_op_handles();
     if (g_pending_scene_ops.empty()) return;
     // Only operations requested before this tick run now: ones queued by the Awake/sceneLoaded of a
@@ -865,7 +871,7 @@ void tick_async_scene_ops() {
             op->progress = 1.0f;
             op->done = true;
         }
-        g_completed_scene_ops.push_back(op);
+        finish_scene_op(op, where);
     }
 }
 
@@ -1463,6 +1469,32 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
             step_coroutine(id);
         }
     }
+}
+
+// The coroutines waiting on an operation that has just finished resume at once, in the order they were started, before
+// its `completed` (Unity resumes them in the frame-start pass that finished it, not in the next coroutine pass).
+void resume_coroutines_waiting_on(Il2CppObject* op_obj, const std::string& where) {
+    if (!op_obj || g_coroutine_order.empty()) return;
+    std::vector<intptr_t> waiting;
+    for (intptr_t id : g_coroutine_order) {
+        const CoroutineState* c = find_coroutine(id);
+        if (c && !c->done && c->wait_kind == WaitKind::AsyncOp && c->yielded == op_obj) waiting.push_back(id);
+    }
+    if (waiting.empty()) return;
+    icalls::PhaseScope guard;
+    for (intptr_t id : waiting) {
+        CoroutineState* c = find_coroutine(id);
+        if (!c || c->done || c->wait_kind != WaitKind::AsyncOp || c->yielded != op_obj) continue;
+        MonoBehaviour* owner = live_mono_behaviour(c->owner_id);
+        if (!owner || owner->destroying || !owner->game_object || owner->game_object->destroying ||
+            !active_in_hierarchy(owner->game_object)) {
+            finish_coroutine(c);
+            continue;
+        }
+        icalls::set_phase(where + " Coroutine");
+        step_coroutine(id);
+    }
+    prune_finished_coroutines();
 }
 
 struct PendingInvoke {
@@ -5985,7 +6017,7 @@ int run(const Options& options) {
         {
             static profile::Counter* const scene_ops = profile::counter("player: async scene ops");
             profile::Scope timed(scene_ops);
-            tick_async_scene_ops();
+            tick_async_scene_ops(where);
         }
 
         player_loop::run_to(player_loop::Native::ScriptRunDelayedStartupFrame);
@@ -6079,7 +6111,6 @@ int run(const Options& options) {
                 std::optional<profile::Scope> sc;
                 if (c_coro_upd) sc.emplace(c_coro_upd);
                 tick_invokes(where);
-                fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
                 tick_coroutines(WaitKind::NextFrame, where);
             }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedTasks);

@@ -1,0 +1,5 @@
+{
+  "probe": "async-op",
+  "case": "load",
+  "fps": 50
+}
