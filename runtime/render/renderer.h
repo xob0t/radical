@@ -98,6 +98,8 @@ Rect pixel_viewport();                          // the viewport, in Unity's pixe
 bool set_pass(Material* m, int pass);           // Material.SetPass
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model);
 void blit(Texture* src, RenderTexture* dst, Material* mat, int pass);  // mat null: Hidden/BlitCopy
+// Graphics.BlitMultiTap: every pass of `mat` into `dst`, TEXCOORDi = UV + offsets[i] source texels (renderer.cpp).
+void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vector2* offsets, int count);
 
 // Graphics.DrawMesh: queued for the frame's cameras (camera null: every camera that draws
 // the layer).
