@@ -1,0 +1,189 @@
+BEGIN start-order activate
+frame 0
+late 0
+fixed 0
+frame 1
+activate Late2
+awake Late2 f20
+enable Late2 f20
+awake Late2 f19
+enable Late2 f19
+awake Late2 f18
+enable Late2 f18
+awake Late2 f17
+enable Late2 f17
+awake Late2 f16
+enable Late2 f16
+awake Late2 f15
+enable Late2 f15
+awake Late2 f14
+enable Late2 f14
+awake Late2 f13
+enable Late2 f13
+awake Late2 f12
+enable Late2 f12
+awake Late2 f11
+enable Late2 f11
+awake Late2 f10
+enable Late2 f10
+awake Late2 f09
+enable Late2 f09
+awake Late2 f08
+enable Late2 f08
+awake Late2 f07
+enable Late2 f07
+awake Late2 f06
+enable Late2 f06
+awake Late2 f05
+enable Late2 f05
+awake Late2 f04
+enable Late2 f04
+awake Late2 f03
+enable Late2 f03
+awake Late2 f02
+enable Late2 f02
+awake Late2 f01
+enable Late2 f01
+awake Late2 f00
+enable Late2 f00
+activate Late1
+awake Late1 f20
+enable Late1 f20
+awake Late1 f19
+enable Late1 f19
+awake Late1 f18
+enable Late1 f18
+awake Late1 f17
+enable Late1 f17
+awake Late1 f16
+enable Late1 f16
+awake Late1 f15
+enable Late1 f15
+awake Late1 f14
+enable Late1 f14
+awake Late1 f13
+enable Late1 f13
+awake Late1 f12
+enable Late1 f12
+awake Late1 f11
+enable Late1 f11
+awake Late1 f10
+enable Late1 f10
+awake Late1 f09
+enable Late1 f09
+awake Late1 f08
+enable Late1 f08
+awake Late1 f07
+enable Late1 f07
+awake Late1 f06
+enable Late1 f06
+awake Late1 f05
+enable Late1 f05
+awake Late1 f04
+enable Late1 f04
+awake Late1 f03
+enable Late1 f03
+awake Late1 f02
+enable Late1 f02
+awake Late1 f01
+enable Late1 f01
+awake Late1 f00
+enable Late1 f00
+frame 1 done
+start Late2 f20
+start Late2 f19
+start Late2 f18
+start Late2 f17
+start Late2 f16
+start Late2 f15
+start Late2 f14
+start Late2 f13
+start Late2 f12
+start Late2 f11
+start Late2 f10
+start Late2 f09
+start Late2 f08
+start Late2 f07
+start Late2 f06
+start Late2 f05
+start Late2 f04
+start Late2 f03
+start Late2 f02
+start Late2 f01
+start Late2 f00
+start Late1 f20
+start Late1 f19
+start Late1 f18
+start Late1 f17
+start Late1 f16
+start Late1 f15
+start Late1 f14
+start Late1 f13
+start Late1 f12
+start Late1 f11
+start Late1 f10
+start Late1 f09
+start Late1 f08
+start Late1 f07
+start Late1 f06
+start Late1 f05
+start Late1 f04
+start Late1 f03
+start Late1 f02
+start Late1 f01
+start Late1 f00
+coroutine 1
+late 1
+fixed 1
+frame 2
+update Late2 f20
+update Late2 f19
+update Late2 f18
+update Late2 f17
+update Late2 f16
+update Late2 f15
+update Late2 f14
+update Late2 f13
+update Late2 f12
+update Late2 f11
+update Late2 f10
+update Late2 f09
+update Late2 f08
+update Late2 f07
+update Late2 f06
+update Late2 f05
+update Late2 f04
+update Late2 f03
+update Late2 f02
+update Late2 f01
+update Late2 f00
+update Late1 f20
+update Late1 f19
+update Late1 f18
+update Late1 f17
+update Late1 f16
+update Late1 f15
+update Late1 f14
+update Late1 f13
+update Late1 f12
+update Late1 f11
+update Late1 f10
+update Late1 f09
+update Late1 f08
+update Late1 f07
+update Late1 f06
+update Late1 f05
+update Late1 f04
+update Late1 f03
+update Late1 f02
+update Late1 f01
+update Late1 f00
+coroutine 2
+late 2
+fixed 2
+frame 3
+coroutine 3
+late 3
+frame 4
+frame 5
+END

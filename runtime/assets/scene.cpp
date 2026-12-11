@@ -544,7 +544,12 @@ bool load_scene(int index, LoadedScene& out) {
             if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
             if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
                 if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
-                    if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
+                    if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) {
+                        // Unity's instance IDs of loaded objects rise in file order (MonoBehaviour::load_order).
+                        static uint64_t next_load_order = 0;
+                        mb->load_order = ++next_load_order;
+                        out.scripts.push_back(mb);
+                    }
                 } else if (obj->class_id == ClassID::Canvas) {
                     // Stamp scene canvases in serialized file order rather than recursive transform-load creation
                     // order from pass 1; Unity leaves equal-sortingOrder overlay order undocumented, and this
