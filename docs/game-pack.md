@@ -188,8 +188,8 @@ Some things only the game's code knows in time, such as target-specific behaviou
 | `static string Radical.Runtime.Target()` | `vita_target` 6 | Returns `"pc"` on the PC host and `"vita"` on the PS Vita host. Lets shared game-pack IL make host-specific choices at run time without changing `UnityEngine.Application.platform`. |
 | `static bool Radical.Trophy.Unlock(int trophyId)` / `Available()` | `vita_target` 7 (frozen) | Requests a native platform trophy unlock (`0..127`, thread-safe and deduplicated) and reports whether native trophy support is active on the PS Vita (or `RADICAL_TROPHIES_TEST=1` on PC). |
 | `static AudioClip Radical.Audio.CreateFsb5Clip(string bankPath, int subsoundIndex, bool stream)` | no api.json number (catch `MissingMethodException`) | Creates an `AudioClip` backed by one subsound of an FSB5 or RIFF FEV/SND `.bank` file (sandboxed to `StreamingAssets` / data directories, caching only the bank's FSB5 header table). |
-| `static void Radical.Audio.ReleaseFsb5Clip(AudioClip clip)` | no api.json number (catch `MissingMethodException`) | Releases a runtime `AudioClip` created by `CreateFsb5Clip()`, detaching its managed wrapper and dropping its audio reference. |
-| `static void Radical.Audio.ClearFsb5BankCache()` | no api.json number (catch `MissingMethodException`) | Clears cached FSB5 bank header tables and file handles opened by `CreateFsb5Clip()`. |
+| `static void Radical.Audio.ReleaseFsb5Clip(AudioClip clip)` | no api.json number (catch `MissingMethodException`) | **Deprecated; kept for compatibility.** Releases a runtime `AudioClip` created by `CreateFsb5Clip()`, detaching its managed wrapper and dropping its audio reference. New code calls `Object.Destroy(clip)` instead ("Lifetime of `Radical.Audio` clips" below). |
+| `static void Radical.Audio.ClearFsb5BankCache()` | no api.json number (catch `MissingMethodException`) | Clears cached FSB5 bank header tables and file handles opened by `CreateFsb5Clip()`. Supported, but only for a port that replaces bank files during a run. It frees no clip ("Lifetime of `Radical.Audio` clips" below). |
 | `static void Radical.Audio.SetBus(int busId, int parentBusId, float gain, float postGain)` | no api.json number (catch `MissingMethodException`) | Configures a stereo mixer bus (`busId` `1..63`; `parentBusId` `0` routes to master) with pre-DSP `gain` and post-DSP `postGain` (ramped on updates, snapped after a reset-clear). |
 | `static void Radical.Audio.ClearBusEffects(int busId, bool resetState)` | no api.json number (catch `MissingMethodException`) | Clears effects on `busId`. When `resetState` is `true`, resets envelope state and snaps bus gains on the next `SetBus` (for dynamic bus reuse); when `false`, preserves envelope state across matching re-adds. |
 | `static void Radical.Audio.AddBusCompressor(int busId, float thresholdDb, float ratio, float attackMs, float releaseMs, float makeupDb, bool linked, bool useSidechain, int sidechainBusId)` | no api.json number (catch `MissingMethodException`) | Appends an FMOD-compatible stereo compressor (`<= 4` effects per bus; optional external sidechain bus, topologically ordered before the consumer). |
@@ -198,6 +198,31 @@ Some things only the game's code knows in time, such as target-specific behaviou
 | `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (format 8): its pages are read ahead on the loader thread, for now (0) or for later (non-zero). Thread-safe, non-blocking. Returns 1 when queued, 0 if nothing to read ahead, -1 if no pack is open or group missing ([texture-pack.md](texture-pack.md)). |
 | `static bool Radical.TexturePack.LoadImage(Texture2D tex, TextAsset asset, bool markNonReadable)` | `texture_pack` 8 (frozen) | Adopts `tex` as a texture-pack stand-in directly from `asset` without reading `asset.bytes` into managed memory. Returns `false` if no pack is open or `asset` is not a pack source. |
 | `static void Radical.QuadBatch.Push(...)` / `DrawNow(...)` / `Flush(Camera)` / `Discard()` | `texture_pack` 8 (frozen) | Queues and flushes textured 2D quads through the open texture pack, merging consecutive runs sharing material, page, and properties. |
+
+### Lifetime of `Radical.Audio` clips
+
+A clip from `CreateFsb5Clip` belongs to the port, not to a scene. It carries `HideFlags.DontUnloadUnusedAsset`, so `Resources.UnloadUnusedAssets` and scene unloads leave it alone (`runtime/audio/audio.cpp`, `create_fsb5_clip`). It lives until the port destroys it, or until the audio engine shuts down and frees what's left (`audio::shutdown`).
+
+**Free a clip with `Object.Destroy(clip)`** (or `DestroyImmediate`). It does what `ReleaseFsb5Clip` does. Both retire the clip (`retire_object`). The clip's retire hook (`AudioClip::on_retire` → `audio::clip_gone`) then:
+
+- takes the clip off every `AudioSource` that holds it;
+- drops its queued primes and background loads and its decoded audio;
+- removes it from the set of clips `CreateFsb5Clip` owns.
+
+Its memory waits in the graveyard until the next safe point, so a source that mixed it this frame isn't left holding freed memory. Three differences remain:
+
+- `Destroy` waits for the frame's destroy point, as Unity's does. `DestroyImmediate` and `ReleaseFsb5Clip` retire the clip at once.
+- `ReleaseFsb5Clip` ignores a clip that `CreateFsb5Clip` didn't make. `Destroy` destroys any clip that isn't a persistent asset.
+- `Destroy` also forgets the object's asset origin, which a `CreateFsb5Clip` clip doesn't have.
+
+`ReleaseFsb5Clip` stays bound so ports that already call it keep working. Removing it needs a search of every port's compat sources and a full gate.
+
+**`ClearFsb5BankCache` is not a release.** It drops the bank cache that `CreateFsb5Clip` and the first-use preload share: the resolved bank paths, the parsed FSB5 header tables and the bank file handles (`audio::clear_fsb5_bank_cache`). Clips that already exist keep playing:
+
+- A streaming clip, or one whose payload hasn't been read yet, holds its own reference to the bank file.
+- A loaded non-streaming clip needs nothing from the bank.
+
+`tests/audio/fsb5_clip_policy_test.cpp` checks that the bank file can be deleted while such clips stay alive. After a clear, each bank's next clip opens and parses it again, including banks the first-use preload had opened. That costs a visible frame on the Vita ([first-use.md](first-use.md)). Call it only when a port replaces bank files or the folders they are read from during a run. The engine clears the cache itself at audio shutdown. Destroying a clip never clears it, and shouldn't: other clips from the same bank use the cached table.
 
 ## Port helpers
 
