@@ -1,4 +1,5 @@
 // Application, QualitySettings, Time and Debug output. Screen and Cursor are in screen.cpp.
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -165,6 +166,24 @@ RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_
         value = 0.0001f;
     }
     player::timing::set_fixed_delta_time(value);
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_maximumDeltaTime()", float, time_get_maximum_delta_time, ()) {
+    return state.maximum_delta_time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::set_maximumDeltaTime(System.Single)", void, time_set_maximum_delta_time, (float value)) {
+    // Unity raises a value below fixedDeltaTime to it (tests/conformance time-50: 0.01 at a 1/60 step reads 1/60).
+    if (!(value == value)) {
+        RWARN("time", "Time.maximumDeltaTime = NaN ignored");
+        return;
+    }
+    state.maximum_delta_time = std::max(value, state.fixed_delta_time);
+}
+
+// True while FixedUpdate (and the physics callbacks of its step) runs.
+RADICAL_ICALL("UnityEngine.Time::get_inFixedTimeStep()", bool, time_get_in_fixed_time_step, ()) {
+    return state.in_fixed_update;
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_timeScale()", float, time_get_time_scale, ()) { return state.time_scale; }

@@ -34,6 +34,7 @@ int64_t g_frame_fixed_elapsed = 0;  // fixed-time advance (ticks) already execut
 float g_fixed_delta_seen = -1;    // state.fixed_delta_time when g_fixed_delta_ticks was taken
 int64_t g_fixed_delta_ticks = 0;  // Time.fixedDeltaTime in ticks
 bool g_scene_loaded = false;      // synchronous scene load ran on the previous frame
+bool g_capture_frame = false;     // this frame comes from the deterministic clock: maximumDeltaTime caps nothing
 
 // Stats for the log: real frame times over a window.
 int g_stat_frames = 0;
@@ -190,9 +191,12 @@ void advance_frame_time(int frame, float dt, int64_t ticks) {
     g_frame_fixed_elapsed = 0;
     // Game time in ticks, as Unity's: the frame's delta truncated to ticks, scaled by timeScale (truncated), capped
     // at maximumDeltaTime, which also bounds how far the FixedUpdate catch-up runs in one frame. unscaledDeltaTime
-    // stays the frame's delta.
+    // stays the frame's delta. Deterministic time is Unity's captureFramerate, which maximumDeltaTime doesn't cap
+    // (tests/conformance time-50: a 0.02 s frame stays 0.02 under a 1/60 maximumDeltaTime).
     const int64_t unscaled = ticks >= 0 ? ticks : to_ticks(dt);
-    const int64_t scaled = std::min(int64_t(double(unscaled) * double(state.time_scale)), to_ticks(state.maximum_delta_time));
+    int64_t scaled = int64_t(double(unscaled) * double(state.time_scale));
+    g_capture_frame = g_fixed && ticks >= 0;  // a frame of the deterministic clock (begin_frame), not a test's
+    if (!g_capture_frame) scaled = std::min(scaled, to_ticks(state.maximum_delta_time));
     state.delta_time = float(from_ticks(scaled));
     state.unscaled_time += dt;
     state.time = from_ticks(ticks_of(state.time) + scaled);
@@ -216,7 +220,8 @@ bool step_fixed_time() {
     // a step while g_frame_fixed_elapsed <= M + 1e-9 preserves constant-step schedules identically
     // (including fixedDeltaTime > maximumDeltaTime, since step 1 starts at 0) while capping a
     // shrunk-step catch-up burst to maximumDeltaTime + one step per frame.
-    if (g_frame_fixed_elapsed > to_ticks(state.maximum_delta_time)) return false;
+    // Deterministic time doesn't cap the frame's delta, so neither does it cap the catch-up.
+    if (!g_capture_frame && g_frame_fixed_elapsed > to_ticks(state.maximum_delta_time)) return false;
     // The first fixed step runs at time 0 (when time moves); every subsequent step evaluates
     // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
     // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
