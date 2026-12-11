@@ -181,6 +181,15 @@ public:
     uint64_t synced_transform_version = 0;
     uint32_t synced_host_pose_seq = 0;
     uint32_t build_seq = 0;
+    // pose_sync's world_affine walk from the collider's Transform up to (not into) its body's Transform, kept while
+    // those Transforms are the same, in the same chain, with the same locals (world.cpp, collider_world_affine).
+    struct BelowBody {
+        const Transform* body_t = nullptr;
+        uint64_t version = 0;      // the greatest transform_version among them
+        uint64_t reparent_gen = 0;  // transform_reparent_generation() when kept
+        Vector3 p{}, ex{}, ey{};
+        bool valid = false;
+    } below_body;
     // query.cpp's per-query marks: in this query's results already (query_slot: where), or skipped by it.
     uint32_t query_mark = 0, query_slot = 0, skip_mark = 0;
     struct TriggerCache {

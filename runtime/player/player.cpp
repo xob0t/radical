@@ -1128,8 +1128,13 @@ void drain_released_coroutines() {
     (void)released;
 }
 
+// Coroutines finished since the last prune: none, and there is nothing to prune (only finish_coroutine marks one done,
+// and only a prune takes one out), so a tick or a stop that finished none skips the pass over every coroutine.
+size_t g_coro_finished_unpruned = 0;
+
 void prune_finished_coroutines() {
-    if (g_coro_tick_depth > 0) return;
+    if (g_coro_tick_depth > 0 || g_coro_finished_unpruned == 0) return;
+    g_coro_finished_unpruned = 0;
     g_coroutine_order.erase(std::remove_if(g_coroutine_order.begin(), g_coroutine_order.end(),
                                            [](intptr_t id) {
                                                auto it = g_coroutines_by_id.find(id);
@@ -1276,6 +1281,7 @@ bool is_enumerator_class(Il2CppClass* k) {
 void finish_coroutine(CoroutineState* c) {
     if (!c || c->done) return;
     c->done = true;
+    g_coro_finished_unpruned++;
     free_coroutine_handles(c);
 }
 
@@ -1409,6 +1415,7 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
     while (g_coro_snapshots.size() < size_t(g_coro_tick_depth)) g_coro_snapshots.emplace_back();
     std::vector<intptr_t>& snap = g_coro_snapshots[size_t(g_coro_tick_depth - 1)];
     snap.assign(g_coroutine_order.begin(), g_coroutine_order.end());
+    std::string phase_name;  // where + " Coroutine", made for the first coroutine resumed
     for (intptr_t id : snap) {
         CoroutineState* c = find_coroutine(id);
         if (!c || c->done) continue;
@@ -1451,7 +1458,8 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
         }
         c = find_coroutine(id);
         if (ready && c && !c->done) {
-            icalls::set_phase(where + " Coroutine");
+            if (phase_name.empty()) phase_name = where + " Coroutine";
+            icalls::set_phase(phase_name);
             step_coroutine(id);
         }
     }
