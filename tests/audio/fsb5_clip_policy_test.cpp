@@ -382,6 +382,8 @@ void run_start_failure_mode(const char* mode) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The wall-clock cases need a run that isn't deterministic: under RADICAL_FIXED_DT a null mixer follows the frames.
+    test::set_env("RADICAL_FIXED_DT", "");
     if (argc > 1 && std::strcmp(argv[1], "frame-driven") == 0) {
         run_frame_driven_mode();
     } else if (argc > 1 && (std::strcmp(argv[1], "fail-loader") == 0 || std::strcmp(argv[1], "fail-streamer") == 0 ||

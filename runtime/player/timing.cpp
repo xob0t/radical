@@ -80,7 +80,10 @@ void init() {
         RLOG("time", "deterministic time (RADICAL_FIXED_DT): %s s per frame, no pacing", std::to_string(g_fixed_step).c_str());
 }
 
-bool deterministic() { return g_fixed; }
+bool deterministic() {
+    if (!g_inited) init();  // RADICAL_FIXED_DT, even for a caller ahead of the player's init (the audio engine)
+    return g_fixed;
+}
 
 double realtime_since_startup() {
     if (!g_inited) init();

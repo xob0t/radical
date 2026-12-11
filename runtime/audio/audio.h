@@ -3,11 +3,13 @@
 //
 //   RADICAL_AUDIO=device         the real device (the default, unless RADICAL_WINDOW is set to
 //                                something other than normal: then null)
-//   RADICAL_AUDIO=null           mix and discard; the DSP clock runs on the wall clock
+//   RADICAL_AUDIO=null           mix and discard; the DSP clock runs on the wall clock, or on the frames in a
+//                                deterministic run (RADICAL_FIXED_DT)
 //   RADICAL_AUDIO=wav:<path>     write the mix to a WAV file, fed by the frame loop
 //   RADICAL_AUDIO=device-silent  test mode: opens the device muted and writes silence
-//   RADICAL_AUDIO_CLOCK=frames|realtime   who drives the mixer (default: frames for wav,
-//                                         realtime otherwise)
+//   RADICAL_AUDIO_CLOCK=frames|realtime   who drives the mixer (default: frames for wav, and for null in a
+//                                         deterministic run, so when a sound ends falls on the same frame every
+//                                         run; realtime otherwise). A device always runs on its own clock.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
@@ -19,6 +21,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "audio/mixer.h"
 #include "core/object.h"
@@ -116,6 +119,10 @@ void clear_fsb5_bank_cache();
 void end_frame(double unscaled_delta_time);
 // Stops the output thread and closes the WAV file. Logs the mixer's counters.
 void shutdown();
+// Whether the mixer follows the frames (true) or the wall clock, for an output kind ("device", "device-silent",
+// "null", "wav") and RADICAL_AUDIO_CLOCK's value ("" when unset): the defaults at the top of this file.
+// `deterministic` is player::timing::deterministic().
+bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic);
 // Tests: force the real-time output thread startup to fail in start().
 void set_fail_output_thread_start_for_tests(bool fail);
 

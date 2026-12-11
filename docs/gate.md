@@ -150,7 +150,7 @@ over it; no private details go in this repo):
   FMOD events table is one: without `RUBINITE_FMOD_EVENTS`, its routes play differently and no boss dies.
   `keep` lists more build outputs to keep with it (paths in the port worktree, mirrored under the cache entry's
   `port/`), and `colab_linked` the one of them that is the linked assemblies `--colab` hands the Colab tool.
-- `env`: the game's deterministic settings. Every run also gets hidden, null audio and `RADICAL_STATE_HASH=1`.
+- `env`: the game's deterministic settings. Every run also gets hidden, null audio and `RADICAL_STATE_HASH=1`. A game needs no `RADICAL_AUDIO_CLOCK`: under `RADICAL_FIXED_DT` the null mixer already follows the frames.
 - `traces`: log prefixes whose lines are compared in order (the first differing line gives the frame from its `f=`).
   `death`: the trace prefix whose first `dead=True` line is the boss's death frame.
 - Routes: `tier` (`fast`, `full` or both), `input` (`RADICAL_INPUT_SCRIPT`), `calls` (`RADICAL_TEST_CALLS`; the

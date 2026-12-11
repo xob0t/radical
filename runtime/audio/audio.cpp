@@ -24,6 +24,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "player/player.h"
+#include "player/timing.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
@@ -188,6 +189,16 @@ const char* load_type_name(LoadType t) {
     return "?";
 }
 
+}  // namespace
+
+bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic) {
+    if (kind == "device" || kind == "device-silent") return false;  // a device keeps its own time
+    if (!clock.empty()) return clock == "frames";
+    return kind == "wav" || (kind == "null" && deterministic);
+}
+
+namespace {
+
 struct OutputConfig {
     std::string kind;
     std::string wav_path;
@@ -219,12 +230,13 @@ OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings
         kind = "null";
     }
     const std::string clock = env("RADICAL_AUDIO_CLOCK");
-    out.frame_driven = clock == "frames" || (clock.empty() && kind == "wav");
-    if (out.frame_driven && (kind == "device" || kind == "device-silent")) {
-        if (log_warnings)
-            RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
-        out.frame_driven = false;
-    }
+    const bool deterministic = player::timing::deterministic();
+    out.frame_driven = frame_driven_clock(kind, clock, deterministic);
+    if (log_warnings && clock == "frames" && !out.frame_driven)
+        RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
+    if (log_warnings && clock.empty() && kind == "null" && deterministic)
+        RLOG("audio", "deterministic run (RADICAL_FIXED_DT): the null mixer follows the frames "
+                      "(RADICAL_AUDIO_CLOCK=realtime for the wall clock)");
     out.kind = std::move(kind);
     return out;
 }
@@ -235,10 +247,11 @@ std::atomic<bool> g_fail_output_thread_for_tests{false};
 // - Pre-start clips (before start() has confirmed a running loader) always load synchronously via
 //   ClipAudio::from_sound() so they never stay Pending if start() falls back to frame-driven or fails
 //   to start its output, streamer, or loader thread.
-// - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, or a mixer that fell back to
-//   frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load synchronously.
-// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, or RADICAL_AUDIO=null
-//   with default clock, including under RADICAL_FIXED_DT) defer only the subsound payload read to loader_.
+// - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, RADICAL_AUDIO=null in a deterministic
+//   run, or a mixer that fell back to frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load
+//   synchronously.
+// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, RADICAL_AUDIO=null outside a
+//   deterministic run, or with RADICAL_AUDIO_CLOCK=realtime) defer only the subsound payload read to loader_.
 bool use_async_fsb5() {
     if (!async_fsb5_enabled()) return false;
     return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
