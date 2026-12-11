@@ -624,6 +624,8 @@ public:
     void limit_cdram(size_t free_bytes) {
         if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
     }
+    bool finish_for_tests() { return finish(); }
+    int depth_heap_ = 1;  // where depth/stencil targets go: 0 CDRAM, 1 LPDDR (gxm::set_depth_memory_for_tests)
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
     size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
     static constexpr size_t kCdramGranule = 256 * 1024;
@@ -1626,7 +1628,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         if (!desc.render_target) return nullptr;
         unsigned aw = align_up(unsigned(w), SCE_GXM_TILE_SIZEX), ah = align_up(unsigned(h), SCE_GXM_TILE_SIZEY);
         size_t bytes = size_t(4) * aw * ah;
-        t->mem = alloc(1, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, false, AllocKind::Depth);
+        t->mem = alloc(depth_heap_, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_heap_ == 0, AllocKind::Depth);
         if (!t->mem) return nullptr;
         SceGxmDepthStencilFormat f = desc.format == Format::D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16
                                    : desc.format == Format::D32F ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32
@@ -3781,6 +3783,12 @@ void cap_cdram_blocks_for_tests(size_t bytes) { g_cdram_block_cap = bytes; }
 
 void limit_cdram_for_tests(size_t free_bytes) {
     if (g_device) g_device->limit_cdram(free_bytes);
+}
+
+bool finish_for_tests() { return g_device && g_device->finish_for_tests(); }
+
+void set_depth_memory_for_tests(bool cdram) {
+    if (g_device) g_device->depth_heap_ = cdram ? 0 : 1;
 }
 
 FreeMemory free_memory() {

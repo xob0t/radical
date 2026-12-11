@@ -102,6 +102,12 @@ SceUID __wrap_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry
 #define RADICAL_VITA_PROBE_DATA ""
 #endif
 
+#ifdef RADICAL_VITA_GPU_BENCH
+namespace radical::vita_bench {
+bool run_gpu_bench(gfx::Device* dev);
+}
+#endif
+
 namespace {
 
 const char* const kData = RADICAL_VITA_PROBE_DATA;
@@ -1194,6 +1200,16 @@ int main() {
     RLOG("host", "GXM device up in %.1f ms", (platform::now() - t0) * 1000);
     probe_first_scene_fence(dev);  // first: it needs the device's first scene
     log_memory("device");
+#ifdef RADICAL_VITA_GPU_BENCH
+    {
+        // The GXM fill benchmark instead of the probes (hosts/vita/gpu_bench.cpp).
+        const bool ok = vita_bench::run_gpu_bench(dev);
+        RLOG("host", "RESULT %s", ok ? "PASS" : "FAIL");
+        log_close();
+        sceKernelExitProcess(0);
+        return 0;
+    }
+#endif
     probe_shader_cache(dev);
     probe_line_strip32(dev);
     probe_stencil(dev);

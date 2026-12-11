@@ -256,6 +256,59 @@ std::string cache_path(Stage stage, const std::string& source, const std::vector
     return cache_file(cache_key(stage, source, defines));
 }
 
+// The compiler on `source`, with the given fastmath and fastprecision; no cache. The caller has loaded it.
+bool run_compiler(Stage stage, const std::string& source, const std::vector<std::string>& defines, int fastmath,
+                  int fastprecision, CompileResult& out) {
+    std::lock_guard<std::mutex> lock(g_mutex);  // the compiler isn't known to be reentrant
+    g_source.fileName = "<radical>";
+    g_source.text = source.c_str();
+    g_source.size = SceUInt32(source.size());
+    SceShaccCgCompileOptions opt;
+    sceShaccCgInitializeCompileOptions(&opt);
+    opt.mainSourceFile = g_source.fileName;
+    opt.targetProfile = stage == Stage::Vertex ? SCE_SHACCCG_PROFILE_VP : SCE_SHACCCG_PROFILE_FP;
+    opt.entryFunctionName = kCompileEntry;
+    std::vector<const char*> defs;
+    for (const std::string& d : defines) defs.push_back(d.c_str());
+    opt.macroDefinitionCount = SceUInt32(defs.size());
+    opt.macroDefinitions = defs.empty() ? nullptr : defs.data();
+    opt.locale = SCE_SHACCCG_ENGLISH;
+    opt.useFx = kCompileUseFx;
+    opt.optimizationLevel = kCompileOptimizationLevel;
+    opt.useFastmath = fastmath;
+    opt.useFastprecision = fastprecision;
+    opt.useFastint = kCompileFastint;
+    opt.warningLevel = kCompileWarningLevel;
+    SceShaccCgCallbackList cb;
+    sceShaccCgInitializeCallbackList(&cb, SCE_SHACCCG_TRIVIAL);
+    cb.openFile = open_source;
+    const SceShaccCgCompileOutput* r = sceShaccCgCompileProgram(&opt, &cb, 0);
+    if (!r) {
+        out.log = "sceShaccCgCompileProgram returned nothing";
+        return false;
+    }
+    for (int i = 0; i < r->diagnosticCount; i++) {
+        const SceShaccCgDiagnosticMessage& d = r->diagnostics[i];
+        char line[32] = "";
+        if (d.location) std::snprintf(line, sizeof line, "line %u: ", unsigned(d.location->lineNumber));
+        out.log += std::string(d.level == SCE_SHACCCG_DIAGNOSTIC_LEVEL_ERROR ? "error: "
+                               : d.level == SCE_SHACCCG_DIAGNOSTIC_LEVEL_WARNING ? "warning: "
+                                                                                 : "") +
+                   line + (d.message ? d.message : "") + "\n";
+    }
+    bool ok = r->programData && r->programSize > 0;
+    if (ok) out.gxp.assign(r->programData, r->programData + r->programSize);
+    sceShaccCgDestroyCompileOutput(r);
+    if (!ok) return false;
+    std::string bad;
+    if (!validate_gxp(out.gxp.data(), out.gxp.size(), &bad)) {
+        out.log += "the compiler's output fails the GXP check: " + bad;
+        out.gxp.clear();
+        return false;
+    }
+    return true;
+}
+
 bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out,
              bool recompile) {
     const double t0 = platform::now();
@@ -317,58 +370,27 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
         return false;
     }
     const std::string identity = compiler_identity();
-    std::lock_guard<std::mutex> lock(g_mutex);  // the compiler isn't known to be reentrant
-    g_source.fileName = "<radical>";
-    g_source.text = source.c_str();
-    g_source.size = SceUInt32(source.size());
-    SceShaccCgCompileOptions opt;
-    sceShaccCgInitializeCompileOptions(&opt);
-    opt.mainSourceFile = g_source.fileName;
-    opt.targetProfile = stage == Stage::Vertex ? SCE_SHACCCG_PROFILE_VP : SCE_SHACCCG_PROFILE_FP;
-    opt.entryFunctionName = kCompileEntry;
-    std::vector<const char*> defs;
-    for (const std::string& d : defines) defs.push_back(d.c_str());
-    opt.macroDefinitionCount = SceUInt32(defs.size());
-    opt.macroDefinitions = defs.empty() ? nullptr : defs.data();
-    opt.locale = SCE_SHACCCG_ENGLISH;
-    opt.useFx = kCompileUseFx;
-    opt.optimizationLevel = kCompileOptimizationLevel;
-    opt.useFastmath = kCompileFastmath;
-    opt.useFastprecision = kCompileFastprecision;
-    opt.useFastint = kCompileFastint;
-    opt.warningLevel = kCompileWarningLevel;
-    SceShaccCgCallbackList cb;
-    sceShaccCgInitializeCallbackList(&cb, SCE_SHACCCG_TRIVIAL);
-    cb.openFile = open_source;
-    const SceShaccCgCompileOutput* r = sceShaccCgCompileProgram(&opt, &cb, 0);
-    if (!r) {
-        out.log = "sceShaccCgCompileProgram returned nothing";
-        return false;
-    }
-    for (int i = 0; i < r->diagnosticCount; i++) {
-        const SceShaccCgDiagnosticMessage& d = r->diagnostics[i];
-        char line[32] = "";
-        if (d.location) std::snprintf(line, sizeof line, "line %u: ", unsigned(d.location->lineNumber));
-        out.log += std::string(d.level == SCE_SHACCCG_DIAGNOSTIC_LEVEL_ERROR ? "error: "
-                               : d.level == SCE_SHACCCG_DIAGNOSTIC_LEVEL_WARNING ? "warning: "
-                                                                                 : "") +
-                   line + (d.message ? d.message : "") + "\n";
-    }
-    bool ok = r->programData && r->programSize > 0;
-    if (ok) out.gxp.assign(r->programData, r->programData + r->programSize);
-    sceShaccCgDestroyCompileOutput(r);
+    if (!run_compiler(stage, source, defines, kCompileFastmath, kCompileFastprecision, out)) return false;
     out.seconds = platform::now() - t0;
-    if (!ok) return false;
-    std::string bad;
-    if (!validate_gxp(out.gxp.data(), out.gxp.size(), &bad)) {
-        out.log += "the compiler's output fails the GXP check: " + bad;
-        out.gxp.clear();
-        return false;
-    }
+    std::lock_guard<std::mutex> lock(g_mutex);
     g_stats.runtime_compiles++;
     make_dirs(g_cache_dir);
     if (!write_file(path, wrap_entry(key, identity, out.gxp))) RWARN("shacccg", "could not write %s", path.c_str());
     return true;
+}
+
+bool compile_for_tests(Stage stage, const std::string& source, const std::vector<std::string>& defines, int fastmath,
+                       int fastprecision, CompileResult& out) {
+    const double t0 = platform::now();
+    out = CompileResult();
+    std::string why;
+    if (!compiler_available(&why)) {
+        out.log = why;
+        return false;
+    }
+    const bool ok = run_compiler(stage, source, defines, fastmath, fastprecision, out);
+    out.seconds = platform::now() - t0;
+    return ok;
 }
 
 }  // namespace radical::gfx::gxm
