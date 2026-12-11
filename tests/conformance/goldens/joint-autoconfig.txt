@@ -1,0 +1,20 @@
+BEGIN joint autoconfig
+defaults frequency=f:3F800000 dampingRatio=f:00000000 breakForce=f:7F800000 breakTorque=f:7F800000 breakAction=Destroy enableCollision=0
+joint step=0 at=added autoAnchor=0 autoDistance=1 anchor=p:0,p:0 connectedAnchor=p:0,p:0 distance=p:36056 connected=none
+joint step=0 at=anchor set autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:42426 connected=none
+joint step=1 at=step autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:42426 connected=none
+joint step=2 at=connected autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:31623 connected=Other
+joint step=3 at=step autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:31623 connected=Other
+joint step=4 at=distance set autoAnchor=0 autoDistance=0 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=5 at=step autoAnchor=0 autoDistance=0 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=6 at=connected anchor set autoAnchor=0 autoDistance=0 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=7 at=step autoAnchor=0 autoDistance=0 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=8 at=auto distance on autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=9 at=step autoAnchor=0 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:0,p:0 distance=p:15000 connected=Other
+joint step=10 at=auto anchor on autoAnchor=1 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:4432,p:-12505 distance=p:50 connected=Other
+joint step=11 at=step autoAnchor=1 autoDistance=1 anchor=p:5000,p:0 connectedAnchor=p:4432,p:-12505 distance=p:50 connected=Other
+joint step=12 at=anchor set, then moved autoAnchor=1 autoDistance=1 anchor=p:2500,p:0 connectedAnchor=p:1750,p:-12568 distance=p:50 connected=Other
+joint step=13 at=step autoAnchor=1 autoDistance=1 anchor=p:2500,p:0 connectedAnchor=p:6750,p:-12568 distance=p:50 connected=Other
+joint step=14 at=added, then moved autoAnchor=0 autoDistance=1 anchor=p:0,p:0 connectedAnchor=p:0,p:0 distance=p:50000 connected=none
+joint step=15 at=step autoAnchor=0 autoDistance=1 anchor=p:0,p:0 connectedAnchor=p:0,p:0 distance=p:70000 connected=none
+END

@@ -2894,6 +2894,7 @@ MonoBehaviour* create_script(GameObject* go, Il2CppClass* script_class) {
 struct ComponentFactoryEntry {
     ComponentMaker make = nullptr;
     ComponentCloner clone = nullptr;
+    ComponentAdded added = nullptr;
 };
 
 std::map<std::string, ComponentFactoryEntry>& component_makers() {
@@ -2918,8 +2919,9 @@ const ComponentFactoryEntry* component_maker_for(Il2CppClass* klass) {
     return entry;
 }
 
-void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone) {
-    component_makers()[class_full_name] = {make, clone};
+void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone,
+                              ComponentAdded added) {
+    component_makers()[class_full_name] = {make, clone, added};
     component_maker_cache().clear();
 }
 
@@ -3108,6 +3110,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         return rt;
     } else if (const ComponentFactoryEntry* entry = component_maker_for(klass); entry && entry->make) {
         c = entry->make();
+        c->managed_class = klass;
+        go->add_component(c);
+        if (entry->added) entry->added(c);
+        return c;
     } else {
         auto* p = new Placeholder();
         p->component = true;

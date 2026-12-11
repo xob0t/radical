@@ -89,11 +89,13 @@ GameObject* create_game_object(const std::string& name, Il2CppObject* managed = 
 Component* add_component(GameObject* go, Il2CppClass* klass);
 
 // Native components of engine classes modelled outside the player (AudioSource, ...), by the
-// managed class's full name: AddComponent makes them with `make` instead of a Placeholder, and
-// Instantiate clones them with `clone` (falling back to `make` when null).
+// managed class's full name: AddComponent makes them with `make` instead of a Placeholder (then calls `added` once the
+// component is on its GameObject), and Instantiate clones them with `clone` (falling back to `make` when null).
 using ComponentMaker = Component* (*)();
 using ComponentCloner = Component* (*)(const Component* src);
-void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone = nullptr);
+using ComponentAdded = void (*)(Component* c);
+void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone = nullptr,
+                              ComponentAdded added = nullptr);
 
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);

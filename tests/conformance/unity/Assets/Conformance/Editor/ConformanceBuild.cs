@@ -233,6 +233,7 @@ namespace RadicalConformance
                 blink.AddComponent<Animator>().runtimeAnimatorController = BlinkController();
                 blink.AddComponent<VisibilityWatcher>();
             }
+            ProbeRoot(probes, "joint").AddComponent<JointProbe>();
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;

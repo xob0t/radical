@@ -18,7 +18,7 @@ internal sealed class RadicalBackend : IEmitBackend
         "OnApplicationQuit", "OnApplicationPause", "OnApplicationFocus",
         "OnGUI", "Reset",
         "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D",
-        "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D",
+        "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D", "OnJointBreak2D",
         "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit",
         "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
         "OnAnimatorMove", "OnAnimatorIK",

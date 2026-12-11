@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <limits>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,6 +42,18 @@ std::vector<Rigidbody2D*> g_bodies;
 std::vector<Collider2D*> g_colliders;
 std::vector<Joint2D*> g_joints;
 b2Body* g_ground = nullptr;  // the static body world-anchored joints hold to (Box2D's joints join two bodies)
+// Joints in the world with enableCollision off: the contact rule joint_separates applies only while there are any.
+int32_t g_separating_joints = 0;
+// Joints whose reaction exceeded their break force or torque in the last step, with the breakAction they broke with
+// (a contact handler that runs before their dispatch may change it), for dispatch.
+struct BrokenJoint {
+    int32_t id;
+    int32_t action;
+};
+std::vector<BrokenJoint> g_broken_joints;
+JointBreakSink g_break_sink = nullptr;
+JointBreakSink g_default_break_sink = nullptr;
+uint64_t g_joint_transform_gen = 0;  // transform_change_generation() at the last anchor check
 // The registries' members that are in the Box2D world (a body with its b2Body, a collider with a host), in registry
 // order: the per-step passes walk these instead of every registered component. A pooled game keeps hundreds or
 // thousands of inactive Rigidbody2Ds and Collider2Ds registered (Rubinite's PlagueRootLevel: ~1,050 bodies and ~1,870
@@ -1045,10 +1058,42 @@ void structural() {
 
 // --- Joints -----------------------------------------------------------------------------------------------------
 
+// Contacts were filtered with a separating joint in place: the body's fixtures look for their pairs again (Box2D
+// otherwise re-pairs them only when a proxy leaves its fat AABB).
+void refilter(b2Body* b) {
+    if (b)
+        for (b2Fixture* f = b->GetFixtureList(); f; f = f->GetNext()) f->Refilter();
+}
+
 void destroy_joint(Joint2D* j) {
-    if (j->joint && g_world) g_world->DestroyJoint(j->joint);
+    if (j->joint && g_world) {
+        const bool separating = !j->joint->GetCollideConnected();
+        b2Body* a = j->joint_a;
+        g_world->DestroyJoint(j->joint);
+        if (separating) {
+            g_separating_joints--;
+            refilter(a);
+            g_trigger_cache_dirty = true;  // trigger pairs it kept apart: found again by a full pass
+        }
+    }
     j->joint = nullptr;
     j->joint_a = j->joint_b = nullptr;
+}
+
+// Unity's rule for a joint with enableCollision off: its two bodies make no contacts, solid or trigger; with no
+// connected body it holds to the static ground body, which every collider without a Rigidbody2D is on in Unity, so
+// the joint's body makes none with those. A collider's body here is its host, or the ground for a collider of its
+// own (own_body: no Rigidbody2D).
+bool separated_bodies(const b2Body* a, const b2Body* b) {
+    if (!a || !b || a == b) return false;
+    if (a == g_ground) std::swap(a, b);  // the ground's joint list is every world-anchored joint: walk the other's
+    for (const b2JointEdge* e = a->GetJointList(); e; e = e->next)
+        if (e->other == b && !e->joint->GetCollideConnected()) return true;
+    return false;
+}
+inline bool joint_separates(b2Body* host_a, bool own_a, b2Body* host_b, bool own_b) {
+    if (g_separating_joints == 0 || (own_a && own_b)) return false;
+    return separated_bodies(own_a ? g_ground : host_a, own_b ? g_ground : host_b);
 }
 
 Rigidbody2D* body_on(GameObject* go) {
@@ -1056,6 +1101,12 @@ Rigidbody2D* body_on(GameObject* go) {
     for (Component* comp : go->components)
         if (comp && comp->class_id == ClassID::Rigidbody2D && alive(comp)) return static_cast<Rigidbody2D*>(comp);
     return nullptr;
+}
+
+Rigidbody2D* connected_body(const Joint2D* j) {
+    if (!j->connected_body_id) return nullptr;
+    Object* o = find_object(j->connected_body_id);
+    return o && o->class_id == ClassID::Rigidbody2D && alive(o) ? static_cast<Rigidbody2D*>(o) : nullptr;
 }
 
 b2Body* ground_body() {
@@ -1067,49 +1118,179 @@ b2Body* ground_body() {
     return g_ground;
 }
 
-// Each joint is in the world exactly when it is enabled and active and both its bodies are; a joint whose bodies
-// changed (a body left and came back, connectedBody set) or whose settings changed is made again.
+Vector2 sub(Vector2 a, Vector2 b) { return {a.x - b.x, a.y - b.y}; }
+
+// Transform.InverseTransformPoint in the plane.
+Vector2 inverse_apply(const Affine& m, Vector2 p) {
+    const float det = m.a * m.d - m.c * m.b;
+    if (det == 0) return {0, 0};
+    const float x = p.x - m.tx, y = p.y - m.ty;
+    return {(m.d * x - m.c * y) / det, (-m.b * x + m.a * y) / det};
+}
+
+// A point of a Transform's space in its body's frame (Box2D's local anchor): the Transform's scale, shear and
+// mirroring applied, its rotation taken out (the body has the Transform's position and angle).
+Vector2 body_anchor(const Transform* t, Vector2 p) {
+    const Affine w = world_affine(t);
+    const float angle = transform_pose(t).angle;
+    const float x = w.a * p.x + w.c * p.y, y = w.b * p.x + w.d * p.y;
+    const float c = std::cos(angle), s = std::sin(angle);
+    return {c * x + s * y, -s * x + c * y};
+}
+
+// The joint's Box2D anchors from its anchors: in its body's frame, and the connected body's (or the world's).
+void joint_anchors(const Joint2D* j, const Rigidbody2D* other, b2Vec2& la, b2Vec2& lb) {
+    const Transform* ta = transform_of(j);
+    const Transform* tb = other ? transform_of(other) : nullptr;
+    const Vector2 a = ta ? body_anchor(ta, j->anchor) : j->anchor;
+    const Vector2 b = tb ? body_anchor(tb, j->connected_anchor) : j->connected_anchor;
+    la = {a.x, a.y};
+    lb = {b.x, b.y};
+}
+
+// Unity 6's SpringJoint2D: the spring at frequency and damping ratio, from each step's effective mass (physics2d.cmake's
+// b2DistanceJoint::SetSpringFrequency), free between Box2D's smallest length and b2_huge; rigid at frequency 0.
+void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
+    const float length = std::max(j->distance, b2_linearSlop);
+    if (dj->GetLength() != length) dj->SetLength(length);  // SetLength also clears the joint's accumulated impulse
+    if (j->frequency > 0) {
+        dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);  // b2_huge
+        dj->SetMinLength(0);
+        dj->SetSpringFrequency(j->frequency, j->damping_ratio);
+    } else {
+        dj->SetSpringFrequency(0, 0);
+        dj->SetStiffness(0);
+        dj->SetDamping(0);
+        dj->SetMaxLength(100000.0f * b2_lengthUnitsPerMeter);
+        dj->SetMinLength(length);
+        dj->SetMaxLength(length);
+    }
+    j->built_params = j->params_version;
+}
+
+// Each joint is in the world exactly when it is enabled and active and both its bodies are. A joint whose bodies
+// changed (a body left and came back, connectedBody set) or whose enableCollision changed is made again, and auto
+// configured again as Unity does when it makes a joint; anchors, distance and spring change in place.
 void sync_joints() {
+    if (g_joints.empty()) return;
+    const uint64_t tgen = transform_change_generation();
+    const bool transforms_moved = tgen != g_joint_transform_gen;
+    g_joint_transform_gen = tgen;
     for (Joint2D* j : g_joints) {
         Rigidbody2D* rb = nullptr;
         Rigidbody2D* other = nullptr;
-        bool want = scene_object(j) && !j->destroying && j->enabled && player::active_in_hierarchy(j->game_object);
+        bool want = !j->broken && scene_object(j) && !j->destroying && j->enabled &&
+                    player::active_in_hierarchy(j->game_object);
         if (want) {
             rb = body_on(j->game_object);
             want = rb && rb->body;
         }
         if (want && j->connected_body_id) {
-            Object* o = find_object(j->connected_body_id);
-            other = o && o->class_id == ClassID::Rigidbody2D && alive(o) ? static_cast<Rigidbody2D*>(o) : nullptr;
+            other = connected_body(j);
             want = other && other->body && other != rb;
         }
         b2Body* a = want ? rb->body : nullptr;
         b2Body* b = want ? (other ? other->body : ground_body()) : nullptr;
         if (j->joint && (!want || j->joint_a != a || j->joint_b != b || j->built_version != j->config_version))
             destroy_joint(j);
-        if (!want || j->joint) continue;
+        if (!want) continue;
+        if (j->joint) {
+            // In place: what a script set (params_changed), or anchors a Transform's scale changed.
+            if (!j->reconfigure && j->built_params == j->params_version && !transforms_moved) continue;
+            const bool by_script = j->built_params != j->params_version;
+            if (j->reconfigure) {
+                configure_joint(j, true, true);
+                j->reconfigure = false;
+            }
+            auto* dj = static_cast<b2DistanceJoint*>(j->joint);
+            b2Vec2 la, lb;
+            joint_anchors(j, other, la, lb);
+            // Beyond rounding: a turning body's anchors come back a few ulps apart.
+            const auto differs = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
+            const bool anchors_moved = differs(la.x, j->built_anchor_a.x) || differs(la.y, j->built_anchor_a.y) ||
+                                       differs(lb.x, j->built_anchor_b.x) || differs(lb.y, j->built_anchor_b.y);
+            if (anchors_moved) {
+                dj->SetLocalAnchors(la, lb);
+                j->built_anchor_a = {la.x, la.y};
+                j->built_anchor_b = {lb.x, lb.y};
+            }
+            if (by_script) apply_joint_params(j, dj);
+            if (by_script || anchors_moved) {
+                a->SetAwake(true);
+                b->SetAwake(true);
+            }
+            continue;
+        }
+        configure_joint(j, true, true);  // Unity configures a joint when it makes it
+        j->reconfigure = false;
         b2DistanceJointDef def;
         def.bodyA = a;
         def.bodyB = b;
-        def.localAnchorA = {j->anchor.x, j->anchor.y};
-        def.localAnchorB = {j->connected_anchor.x, j->connected_anchor.y};
+        joint_anchors(j, other, def.localAnchorA, def.localAnchorB);
         def.collideConnected = j->enable_collision;
         def.length = std::max(j->distance, b2_linearSlop);
-        if (j->frequency > 0) {
-            // A spring about `distance`, unlimited both ways (Unity's SpringJoint2D: Box2D 2.3's soft distance joint).
-            def.minLength = 0;
-            def.maxLength = 100000.0f * b2_lengthUnitsPerMeter;  // b2_huge
-            b2LinearStiffness(def.stiffness, def.damping, j->frequency, j->damping_ratio, a, b);
-        } else {
-            def.minLength = def.maxLength = def.length;  // rigid
-        }
+        def.minLength = def.maxLength = def.length;
         def.userData.pointer = reinterpret_cast<uintptr_t>(j);
         j->joint = g_world->CreateJoint(&def);
         j->joint_a = a;
         j->joint_b = b;
+        j->built_anchor_a = {def.localAnchorA.x, def.localAnchorA.y};
+        j->built_anchor_b = {def.localAnchorB.x, def.localAnchorB.y};
         j->built_version = j->config_version;
+        apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
+        if (!j->enable_collision) {
+            // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
+            g_separating_joints++;
+            if (b == g_ground) refilter(a);
+            g_trigger_cache_dirty = true;
+        }
         a->SetAwake(true);
         b->SetAwake(true);
+    }
+}
+
+// Joints whose last step's reaction force or torque exceeded their breakForce or breakTorque (Unity checks after
+// each simulation step). Ignore: nothing; CallbackOnly: OnJointBreak2D, the joint stays; Disable and Destroy: the
+// joint leaves the world now, then OnJointBreak2D, then the component is disabled or destroyed (dispatch_joint_breaks).
+void find_joint_breaks(float dt) {
+    g_broken_joints.clear();
+    if (!(dt > 0)) return;
+    for (Joint2D* j : g_joints) {
+        if (!j->joint || j->break_action == 0) continue;
+        if (!(j->break_force < std::numeric_limits<float>::infinity()) &&
+            !(j->break_torque < std::numeric_limits<float>::infinity()))
+            continue;
+        const float force = j->joint->GetReactionForce(1.0f / dt).Length();
+        const float torque = std::fabs(j->joint->GetReactionTorque(1.0f / dt));
+        if (!(force > j->break_force) && !(torque > j->break_torque)) continue;
+        g_broken_joints.push_back({j->instance_id, j->break_action});
+        if (j->break_action >= 2) {
+            destroy_joint(j);
+            j->broken = true;  // out of the world until its action (dispatch) disables or destroys it
+        }
+    }
+}
+
+void dispatch_joint_breaks() {
+    if (g_broken_joints.empty()) return;
+    const std::vector<BrokenJoint> broken = std::move(g_broken_joints);
+    g_broken_joints.clear();
+    JointBreakSink sink = g_break_sink ? g_break_sink : g_default_break_sink;
+    for (const BrokenJoint& bj : broken) {
+        Object* o = find_object(bj.id);
+        if (!o || o->class_id != ClassID::SpringJoint2D || !alive(o)) continue;
+        auto* j = static_cast<Joint2D*>(o);
+        if (sink) sink(j);
+        o = find_object(bj.id);  // a handler may have destroyed it
+        if (!o || !alive(o)) continue;
+        j = static_cast<Joint2D*>(o);
+        if (bj.action < 2) continue;  // CallbackOnly
+        if (bj.action == 2) {
+            j->broken = false;  // disabled: enabling it again puts it back
+            player::set_behaviour_enabled(j, false);
+        } else {
+            player::destroy(j);
+        }
     }
 }
 
@@ -1258,6 +1439,7 @@ int override_decision(const Collider2D* c, int32_t layer) {
 bool may_contact(const Collider2D* a, const Collider2D* b) {
     if (!a || !b || a == b) return false;
     if (!g_ignored.empty() && g_ignored.count(pair_key(a->instance_id, b->instance_id))) return false;
+    if (joint_separates(a->host, a->own_body, b->host, b->own_body)) return false;
     const int32_t la = detail::layer_of(a) & 31, lb = detail::layer_of(b) & 31;
     const int da = override_decision(a, lb), db = override_decision(b, la);
     if (da < 0 && db < 0) return ((g_settings.layer_collision[la] >> lb) & 1u) != 0;
@@ -1387,6 +1569,7 @@ inline int override_decision_step(const StepCol& c, uint8_t other_layer) {
 
 inline bool may_contact_step(const StepCol& a, const StepCol& b) {
     if (!g_ignored.empty() && g_ignored.count(pair_key(a.id, b.id))) return false;
+    if (joint_separates(a.host, a.own_body, b.host, b.own_body)) return false;
     if (!a.has_override && !b.has_override) return ((g_settings.layer_collision[a.layer] >> b.layer) & 1u) != 0;
     const int da = a.has_override ? override_decision_step(a, b.layer) : -1;
     const int db = b.has_override ? override_decision_step(b, a.layer) : -1;
@@ -2586,6 +2769,7 @@ void dispatch() {
         }
     }
     if (hash_mode) finish_delivered_hash(hash_mode);
+    dispatch_joint_breaks();
 }
 
 struct SavedBody {
@@ -2657,6 +2841,7 @@ void step(float dt, uint32_t layers) {
         profile::Scope timed(physics_counter(p_b2, "physics2d: b2World::Step"));
         w->Step(dt, g_settings.velocity_iterations, g_settings.position_iterations);
     }
+    find_joint_breaks(dt);
     {
         static profile::Counter* p_prep = nullptr;
         profile::Scope timed(physics_counter(p_prep, "physics2d: step prep/post"));
@@ -2930,6 +3115,27 @@ void apply_pending_shapes() {
 
 const std::vector<Event>& last_events() { return g_events; }
 void set_event_sink(EventSink sink) { g_sink = sink; }
+void set_joint_break_sink(JointBreakSink sink) { g_break_sink = sink; }
+void set_default_joint_break_sink(JointBreakSink sink) { g_default_break_sink = sink; }
+
+// Unity's auto configuration (tests/conformance's joint-autoconfig probe): the connected anchor at the anchor's world
+// point (in the connected body's Transform's space, or the world's), then the distance between the two anchors' world
+// points, at least 0.005; now, from the Transforms as they are.
+void configure_joint(Joint2D* j, bool anchor, bool distance) {
+    if (!j) return;
+    Transform* ta = transform_of(j);
+    if (!ta) return;
+    Rigidbody2D* other = connected_body(j);
+    Transform* tb = other ? transform_of(other) : nullptr;
+    const Vector2 world_a = world_affine(ta).apply(j->anchor);
+    if (anchor && j->auto_configure_connected_anchor)
+        j->connected_anchor = tb ? inverse_apply(world_affine(tb), world_a) : world_a;
+    if (distance && j->auto_configure_distance) {
+        const Vector2 world_b = tb ? world_affine(tb).apply(j->connected_anchor) : j->connected_anchor;
+        const Vector2 d = sub(world_a, world_b);
+        j->distance = std::max(std::sqrt(d.x * d.x + d.y * d.y), b2_linearSlop);  // Unity's least, 0.005
+    }
+}
 void set_default_event_sink(EventSink sink) { g_default_sink = sink; }
 
 bool touching(const Collider2D* a, const Collider2D* b) {
@@ -3031,6 +3237,9 @@ void reset_for_test() {
         j->joint_a = j->joint_b = nullptr;
     }
     g_ground = nullptr;
+    g_separating_joints = 0;
+    g_broken_joints.clear();
+    g_joint_transform_gen = 0;
     g_live_dirty = true;
     delete g_world;
     g_world = nullptr;

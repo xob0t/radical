@@ -1893,15 +1893,37 @@ MATERIAL_PROP(int32_t, "UnityEngine.PhysicsMaterialCombine2D", bounceCombine, bo
 namespace radical {
 
 // --- Joint2D, AnchoredJoint2D, SpringJoint2D --------------------------------------------------------------------------
-// physics2d::Joint2D; a change remakes the Box2D joint at the next sync.
+// physics2d::Joint2D. A write that changes nothing does nothing (a script setting the same distance every FixedUpdate
+// neither wakes the bodies nor resets the joint). Its bodies and enableCollision remake the Box2D joint at the next sync;
+// the rest changes it in place there.
 
 namespace {
 using namespace physics2d;
 using JointT = physics2d::Joint2D;
 JointT* joint(intptr_t p) { return object_cast<JointT>(p); }
+
+// What a write changes: nothing at the next sync (break settings: read after each step), the joint in place, the
+// joint remade, and which auto configuration it asks for again.
+enum JointEffect { kNone, kInPlace, kRemake };
+template <typename T>
+bool same(const T& a, const T& b) {
+    return a == b;
+}
+template <>
+bool same<float>(const float& a, const float& b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;  // bitwise: NaN stays NaN, -0 isn't 0
+}
+void joint_written(JointT* j, JointEffect effect, bool anchor, bool distance) {
+    if (anchor || distance) {
+        physics2d::configure_joint(j, anchor, distance);  // at once, as Unity's setters do
+        if (anchor) j->reconfigure = true;                 // and again when the joint is next made
+    }
+    if (effect == kRemake) j->changed();
+    else if (effect != kNone || anchor || distance) j->params_changed();
+}
 }  // namespace
 
-#define JOINT_PROP(cls, type, cstype, name, member)                                                                  \
+#define JOINT_PROP(cls, type, cstype, name, member, effect, re_anchor, re_distance)                                         \
     RADICAL_ICALL("UnityEngine." #cls "::get_" #name "_Injected(System.IntPtr)", type, cls##_get_##name,            \
                   (intptr_t self)) {                                                                                 \
         JointT* j = joint(self);                                                                                    \
@@ -1909,20 +1931,26 @@ JointT* joint(intptr_t p) { return object_cast<JointT>(p); }
     }                                                                                                                \
     RADICAL_ICALL("UnityEngine." #cls "::set_" #name "_Injected(System.IntPtr," cstype ")", void, cls##_set_##name, \
                   (intptr_t self, type v)) {                                                                         \
-        if (JointT* j = joint(self)) {                                                                              \
-            j->member = decltype(j->member)(v);                                                                      \
-            j->changed();                                                                                            \
-        }                                                                                                            \
+        JointT* j = joint(self);                                                                                    \
+        if (!j) return;                                                                                              \
+        const auto value = decltype(j->member)(v);                                                                   \
+        if (same(j->member, value)) return;                                                                         \
+        j->member = value;                                                                                           \
+        joint_written(j, effect, re_anchor, re_distance);                                                            \
     }
-JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision)
-JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force)
-JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque)
-JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action)
-JOINT_PROP(AnchoredJoint2D, bool, "System.Boolean", autoConfigureConnectedAnchor, auto_configure_connected_anchor)
-JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance)
-JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance)
-JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio)
-JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency)
+JOINT_PROP(Joint2D, bool, "System.Boolean", enableCollision, enable_collision, kRemake, false, false)
+JOINT_PROP(Joint2D, float, "System.Single", breakForce, break_force, kNone, false, false)
+JOINT_PROP(Joint2D, float, "System.Single", breakTorque, break_torque, kNone, false, false)
+JOINT_PROP(Joint2D, int32_t, "UnityEngine.JointBreakAction2D", breakAction, break_action, kNone, false, false)
+// Turning autoConfigureConnectedAnchor on configures again (the anchor, then the distance between the anchors); turning
+// autoConfigureDistance on alone doesn't (Unity: the distance follows at the next anchor or body change).
+JOINT_PROP(AnchoredJoint2D, bool, "System.Boolean", autoConfigureConnectedAnchor, auto_configure_connected_anchor,
+           kInPlace, v, v)
+JOINT_PROP(SpringJoint2D, bool, "System.Boolean", autoConfigureDistance, auto_configure_distance, kInPlace, false,
+           false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", distance, distance, kInPlace, false, false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", dampingRatio, damping_ratio, kInPlace, false, false)
+JOINT_PROP(SpringJoint2D, float, "System.Single", frequency, frequency, kInPlace, false, false)
 #undef JOINT_PROP
 
 RADICAL_ICALL("UnityEngine.Joint2D::get_attachedRigidbody_Injected(System.IntPtr)", intptr_t, joint2d_attached_body,
@@ -1941,12 +1969,15 @@ RADICAL_ICALL("UnityEngine.Joint2D::get_connectedBody_Injected(System.IntPtr)", 
     return o && o->class_id == ClassID::Rigidbody2D && !o->destroyed ? managed::return_object(o) : 0;
 }
 
+// Another body: the joint is made again, and auto configured for it.
 RADICAL_ICALL("UnityEngine.Joint2D::set_connectedBody_Injected(System.IntPtr,System.IntPtr)", void,
               joint2d_set_connected_body, (intptr_t self, intptr_t value)) {
     if (JointT* j = joint(self)) {
         radical::physics2d::Rigidbody2D* rb = body(value);
-        j->connected_body_id = rb ? rb->instance_id : 0;
-        j->changed();
+        const int32_t id = rb ? rb->instance_id : 0;
+        if (id == j->connected_body_id) return;
+        j->connected_body_id = id;
+        joint_written(j, kRemake, true, true);
     }
 }
 
@@ -1955,11 +1986,13 @@ RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_anchor_Injected(System.IntPtr,Un
     JointT* j = joint(self);
     if (ret) *ret = j ? j->anchor : Vector2{0, 0};
 }
+// The anchor moved: an auto-configured connected anchor and distance follow it.
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_anchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_set_anchor, (intptr_t self, const Vector2* v)) {
     if (JointT* j = joint(self); j && v) {
+        if (same(j->anchor.x, v->x) && same(j->anchor.y, v->y)) return;
         j->anchor = *v;
-        j->changed();
+        joint_written(j, kInPlace, true, true);
     }
 }
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -1970,10 +2003,18 @@ RADICAL_ICALL("UnityEngine.AnchoredJoint2D::get_connectedAnchor_Injected(System.
 RADICAL_ICALL("UnityEngine.AnchoredJoint2D::set_connectedAnchor_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               anchored_joint2d_set_connected_anchor, (intptr_t self, const Vector2* v)) {
     if (JointT* j = joint(self); j && v) {
+        if (same(j->connected_anchor.x, v->x) && same(j->connected_anchor.y, v->y)) return;
         j->connected_anchor = *v;
-        j->changed();
+        joint_written(j, kInPlace, false, true);
     }
 }
+
+// OnJointBreak2D(Joint2D) to the joint's GameObject's scripts (as SendMessage, no receiver needed).
+static void send_joint_break(JointT* j) {
+    if (!j || !j->game_object || !player::active_in_hierarchy(j->game_object)) return;
+    player::send_message(j->game_object, "OnJointBreak2D", managed::wrapper_of(j), 1);
+}
+static const bool g_joint_break_sink_registered = (physics2d::set_default_joint_break_sink(send_joint_break), true);
 
 // The force and torque the joint applied in the last step, per second of it (Box2D's, at the step's inverse dt).
 RADICAL_ICALL("UnityEngine.Joint2D::GetReactionForce_Injected(System.IntPtr,System.Single,UnityEngine.Vector2&)", void,
