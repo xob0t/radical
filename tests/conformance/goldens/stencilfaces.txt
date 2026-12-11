@@ -1,4 +1,0 @@
-BEGIN stencilfaces default
-texture tl=FF0000 tr=00FF00 bl=0000FF br=FFEB04
-screen tl=FF0000 tr=00FF00 bl=0000FF br=FFEB04
-END

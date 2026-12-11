@@ -1,0 +1,7 @@
+{
+  "probe": "stencilfaces",
+  "case": "screen",
+  "fps": 50,
+  "graphics": true,
+  "xfail": "Radical presents in render_cameras, before WaitForEndOfFrame coroutines (Unity presents after them), so on D3D11's flip-discard swap chain a ReadPixels of the screen there reads a discarded buffer: black. The screen itself is drawn right (RADICAL_RENDER_SHOT shows Unity's colours)"
+}

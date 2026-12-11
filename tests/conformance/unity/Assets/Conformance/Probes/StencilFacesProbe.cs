@@ -9,7 +9,11 @@
 //   - a full-view red quad where the stencil is 7, a green one where it is 1;
 //   - the bottom quads in blue with Cull Back, then in yellow with Cull Front.
 // So Unity's semantics give red, green, blue, yellow (top-left, top-right, bottom-left, bottom-right). Each quadrant's
-// centre is logged as RRGGBB: from the RenderTexture (frame 1), then from the screen (frame 2, WaitForEndOfFrame).
+// centre is logged as RRGGBB.
+//
+// Cases (Conf.Case):
+//   texture  the camera renders into a 64x64 RenderTexture with a depth-stencil buffer, read on frame 1
+//   screen   the camera renders to the screen, read in WaitForEndOfFrame on frame 0
 using System.Collections;
 using UnityEngine;
 
@@ -23,7 +27,7 @@ namespace RadicalConformance
         Camera m_camera;
         RenderTexture m_rt;
 
-        public override int Frames { get { return 3; } }
+        public override int Frames { get { return 2; } }
 
         void Awake()
         {
@@ -60,7 +64,8 @@ namespace RadicalConformance
                 m_rt = new RenderTexture(64, 64, 24, RenderTextureFormat.ARGB32);
                 m_rt.filterMode = FilterMode.Point;
                 m_rt.Create();
-                m_camera.targetTexture = m_rt;
+                if (Conf.Case == "screen") StartCoroutine(ReadScreen());
+                else m_camera.targetTexture = m_rt;
                 m_camera.aspect = 1f;
 
                 Quad("TopLeft", 0f, 0.5f, true, write);
@@ -72,16 +77,14 @@ namespace RadicalConformance
                 Quad("BottomLeftYellow", 0f, 0f, true, yellow);
                 Quad("BottomRightYellow", 0.5f, 0f, false, yellow);
             }
-            else if (Frame == 1)
+            else if (Frame == 1 && Conf.Case != "screen")
             {
                 var read = new Texture2D(64, 64, TextureFormat.RGBA32, false);
                 RenderTexture.active = m_rt;
                 read.ReadPixels(new Rect(0, 0, 64, 64), 0, 0, false);
                 RenderTexture.active = null;
                 Log("texture", read, 64, 64);
-                m_camera.targetTexture = null;
-                m_camera.aspect = 1f;
-                StartCoroutine(ReadScreen());
+                Finish();
             }
         }
 
