@@ -1,4 +1,5 @@
-"""tools/first_use.py make: a list from traces that read no texels (the null renderer) is refused.
+"""tools/first_use.py make: a list from traces that read no texels (the null renderer) is refused; shader variants and
+unaccounted reads; and lazy, the game's frames' storage reads.
 
     python -I -m unittest discover -s tools/tests
 """
@@ -50,6 +51,31 @@ class FirstUseMakeTest(unittest.TestCase):
         text = self.make(OBJ, "--allow-no-textures")
         self.assertNotIn("\ttex\t", text)
         self.assertIn("GhostLevel\tobj\t", text)
+
+    def test_variants(self):
+        kws = "ps _ALPHAPREMULTIPLY_ON _NORMALMAP EFFECT_BUMP " + " ".join(f"KEYWORD_{i}_ON" for i in range(12))
+        run_var = f"4\t600\trun\tGhostLevel\t0\tvar\tresources.assets\t717\t48\t2\t0.3\t0.0\t{kws}\n"
+        run_var2 = "5\t600\trun\tGhostLevel\t0\tvar\tresources.assets\t717\t48\t2\t0.3\t0.0\tvs _NORMALMAP EFFECT_BUMP\n"
+        load_var = "6\t400\tload\tGhostLevel\t0\tvar\tresources.assets\t769\t48\t0\t5.0\t0.0\tvs FINALPASS\n"
+        io_row = "7\t600\trun\tGhostLevel\t0\tio\tresources.assets\t48168960\t0\t4096\t0.1\t0.1\t\n"
+        text = self.make(OBJ + TEX + run_var + run_var2 + load_var + io_row)
+        # One line per pass, stage and keywords, the name whole; a variant the load itself made isn't listed.
+        self.assertIn(f"GhostLevel\tvar\tresources.assets\t717\tL\t48\t2\t{kws}\n", text)
+        self.assertIn("GhostLevel\tvar\tresources.assets\t717\tL\t48\t2\tvs _NORMALMAP EFFECT_BUMP\n", text)
+        self.assertNotIn("FINALPASS", text)
+        self.assertNotIn("\tio\t", text)
+        self.assertNotIn("48168960", text)
+
+    def test_lazy(self):
+        run_var = "4\t600\trun\tGhostLevel\t0\tvar\tresources.assets\t717\t48\t2\t0.3\t259.0\tvs X\n"
+        io_row = "7\t601\trun\tGhostLevel\t0\tio\tresources.assets\t48168960\t0\t4096\t0.1\t0.1\t\n"
+        quiet = "8\t602\trun\tGhostLevel\t0\ttex\tresources.assets\t9\t28\t160\t1.0\t0.0\tread ahead\n"
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d) / "trace.tsv"
+            trace.write_text(HEAD + TEX + run_var + io_row + quiet, encoding="utf-8")
+            rows = first_use.lazy_reads(first_use.read_trace(trace))
+            self.assertEqual([r["seq"] for r in rows], [4, 7])
+            self.assertEqual(first_use.lazy_reads(first_use.read_trace(trace), after=600), rows[1:])
 
 
 if __name__ == "__main__":

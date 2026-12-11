@@ -1,6 +1,7 @@
 #include "serialize/io.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -16,14 +17,19 @@ namespace {
 
 class StdFile : public IFile {
 public:
-    StdFile(std::FILE* f, uint64_t size) : f_(f), size_(size) {}
+    StdFile(std::FILE* f, uint64_t size, std::string path) : f_(f), size_(size), path_(std::move(path)) {}
     ~StdFile() override { std::fclose(f_); }
     uint64_t size() const override { return size_; }
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (offset > size_ || len > size_ - offset) return false;
         if (len == 0) return true;
-        if (!seek(offset)) return false;
-        return std::fread(dst, 1, len, f_) == len;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = seek(offset) && std::fread(dst, 1, len, f_) == len;
+        const uint64_t ns = uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        add_this_thread_io_ns(ns);
+        notify_read(path_, offset, len, ns);
+        return ok;
     }
 
     static bool seek_file(std::FILE* f, uint64_t offset, int whence) {
@@ -45,6 +51,7 @@ private:
     bool seek(uint64_t offset) { return seek_file(f_, offset, SEEK_SET); }
     std::FILE* f_;
     uint64_t size_;
+    std::string path_;
 };
 
 }  // namespace
@@ -55,7 +62,7 @@ std::unique_ptr<IFile> StdFileSystem::open(const std::string& path) {
     if (!StdFile::seek_file(f, 0, SEEK_END)) { std::fclose(f); return nullptr; }
     int64_t size = StdFile::tell_file(f);
     if (size < 0) { std::fclose(f); return nullptr; }
-    return std::unique_ptr<IFile>(new StdFile(f, static_cast<uint64_t>(size)));
+    return std::unique_ptr<IFile>(new StdFile(f, static_cast<uint64_t>(size), path));
 }
 
 #ifndef __vita__

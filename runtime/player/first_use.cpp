@@ -20,6 +20,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/scene_prewarm.h"
+#include "render/shader.h"
 #include "render/texture_subst.h"
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
@@ -58,9 +59,15 @@ struct Trace {
     Phase phase = Phase::Boot;
     uint64_t seq = 0;
     int depth = 0;
+    int scopes = 0;  // traced loads, texel reads and variants open on the main thread (their reads are theirs)
     size_t rows = 0;
 };
 Trace g_trace;
+
+// Whether a row of `phase` is a first use: after the scene's own objects are in, outside the list's preload.
+bool first_use_phase(Phase p) { return p == Phase::Load || p == Phase::Run; }
+
+void on_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns);
 
 bool tracing() {
     if (g_trace.f) return true;
@@ -75,6 +82,8 @@ bool tracing() {
     }
     std::fputs("# radical first-use trace v1\n# seq\tframe\tphase\tscene\tdepth\tkind\tfile\tpath_id\tclass\tsize\tms\tio_ms\tname\n",
                g_trace.f);
+    // Every read of the loader's files: the main thread's that no traced load accounts for are rows of their own.
+    ser::set_read_observer(on_read);
     RLOG("first-use", "tracing first-use loads into %s", path);
     return true;
 }
@@ -90,19 +99,39 @@ void write_row(uint64_t seq, int depth, const char* kind, const std::string& fil
     std::fprintf(g_trace.f, "%llu\t%d\t%s\t%s\t%d\t%s\t%s\t%lld\t%d\t%u\t%.3f\t%.3f\t%s\n", (unsigned long long)seq,
                  player::state.frame_count, phase_name(g_trace.phase), clean(g_trace.scene).c_str(), depth, kind,
                  clean(file).c_str(), (long long)path_id, cls, unsigned(size), ms, io_ms, clean(name).c_str());
-    if (++g_trace.rows % 256 == 0) std::fflush(g_trace.f);
+    // The game's frames have few rows, and a run can end without the engine's shutdown (a quit from the game's
+    // code): each is written through at once. The loads' many are flushed in batches.
+    if (g_trace.phase == Phase::Run || ++g_trace.rows % 256 == 0) std::fflush(g_trace.f);
+}
+
+std::string base_name(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// A read of the loader's files: on the main thread, after the scene's objects are in and outside every traced load,
+// a row `io` (the file, the offset as the path id, the bytes as the size): a storage read on a visible frame that no
+// list line names. Reads on other threads (the read-ahead worker, audio streams) and those of traced loads aren't.
+void on_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns) {
+    if (!g_trace.f || g_trace.scopes > 0 || !first_use_phase(g_trace.phase) || !profile::on_main()) return;
+    const double ms = double(ns) / 1e6;
+    write_row(++g_trace.seq, g_trace.depth, "io", base_name(path), int64_t(offset), 0, uint32_t(len), ms, ms, "");
 }
 
 // ---- The list --------------------------------------------------------------------------------------------------
 
 struct Entry {
     bool tex = false;   // the texture's texels (else the object)
+    bool var = false;   // a variant of the shader object (pass, stage, keywords): materialized ahead
     bool root = false;  // loaded at the top level on a route (the preload loads these; the rest come with them)
     bool in_load = false;  // P: a texture the scene's own load used on every route: read ahead, never preloaded
     std::string file;
     int64_t path_id = 0;
     int32_t cls = 0;    // the class the routes loaded at (file, path id); 0: not recorded
     uint32_t size = 0;  // and its serialized size
+    int pass = 0;                       // var: the pass of the active subshader
+    gfx::Stage stage = gfx::Stage::Vertex;  // var
+    std::vector<std::string> keywords;  // var: the variant's keywords
 };
 struct List {
     bool tried = false;
@@ -130,10 +159,17 @@ const std::vector<Entry>* list_for(const std::string& scene) {
             RERROR("first-use", "%s can't be read", path.c_str());
             return nullptr;
         }
-        char line[1024];
         size_t bad = 0;
-        while (std::fgets(line, sizeof line, f)) {
-            size_t n = std::strlen(line);
+        // Whole lines, however long: a variant's line carries all its keywords.
+        std::string text;
+        for (char buf[4096]; size_t got = std::fread(buf, 1, sizeof buf, f);) text.append(buf, got);
+        for (size_t at = 0; at < text.size();) {
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            std::string line_s = text.substr(at, end - at);
+            at = end + 1;
+            char* line = line_s.data();
+            size_t n = line_s.size();
             while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
             if (!n || line[0] == '#') continue;
             // scene \t kind \t file \t path_id \t flags \t class \t size \t name
@@ -146,12 +182,13 @@ const std::vector<Entry>* list_for(const std::string& scene) {
                 }
                 cols.emplace_back(p, size_t(tab - p));
             }
-            if (cols.size() < 5 || (cols[1] != "obj" && cols[1] != "tex")) {
+            if (cols.size() < 5 || (cols[1] != "obj" && cols[1] != "tex" && cols[1] != "var")) {
                 bad++;
                 continue;
             }
             Entry en;
             en.tex = cols[1] == "tex";
+            en.var = cols[1] == "var";
             en.file = cols[2];
             en.path_id = std::strtoll(cols[3].c_str(), nullptr, 10);
             en.root = cols[4].find('L') != std::string::npos;
@@ -159,6 +196,28 @@ const std::vector<Entry>* list_for(const std::string& scene) {
             if (cols.size() > 6) {
                 en.cls = int32_t(std::strtol(cols[5].c_str(), nullptr, 10));
                 en.size = uint32_t(std::strtoul(cols[6].c_str(), nullptr, 10));
+            }
+            if (en.var) {
+                // A variant: the size column is the pass, the name "vs|ps keyword...". The shader's own size isn't
+                // checked (resolve checks the class).
+                if (cols.size() < 8 || en.cls != int32_t(ClassID::Shader)) {
+                    bad++;
+                    continue;
+                }
+                en.pass = int(en.size);
+                en.size = 0;
+                std::vector<std::string> words;
+                for (size_t a = 0, b; a <= cols[7].size(); a = b + 1) {
+                    b = cols[7].find(' ', a);
+                    if (b == std::string::npos) b = cols[7].size();
+                    if (b > a) words.emplace_back(cols[7], a, b - a);
+                }
+                if (words.empty() || (words[0] != "vs" && words[0] != "ps")) {
+                    bad++;
+                    continue;
+                }
+                en.stage = words[0] == "vs" ? gfx::Stage::Vertex : gfx::Stage::Fragment;
+                en.keywords.assign(words.begin() + 1, words.end());
             }
             g_list.scenes[cols[0]].push_back(std::move(en));
             g_list.entries++;
@@ -384,6 +443,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
     items.reserve(list.size());
     std::unordered_set<long> texels;
     for (const Entry& e : list) {
+        if (e.var) continue;  // materialized at the end of the load (the shader's program blob is read then)
         Item it;
         if (e.tex) {
             uint64_t bytes = 0;
@@ -478,7 +538,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         size_t loaded = 0, ready = 0, missing = 0, held_back = 0, over_time = 0;
         constexpr int64_t kKeepFree = int64_t(32) << 20;
         for (const Entry& e : *list) {
-            if (!e.root && !e.tex) continue;
+            if (e.var || (!e.root && !e.tex)) continue;
             // The scene's own load uses these on every route: if this load didn't, this isn't the routes' path.
             if (e.in_load) continue;
             if (platform::now() - t0 > budget) {
@@ -518,15 +578,65 @@ void scene_load_end(int32_t handle, const std::string& scene) {
             const render::ScenePrewarmStats s = render::prewarm_objects_textures(some, handle, /*speculative_roots=*/true);
             ps.textures_uploaded += s.textures_uploaded;
         }
+        // The variants the routes first drew after the load (a material made or re-keyworded at run time, an object
+        // only the preload above loaded, after the scene's shader warm-up): materialized now, grouped by shader so
+        // each shader's program blob segment is read once.
+        size_t variants = 0, variants_listed = 0;
+        {
+            std::vector<std::pair<const render::ShaderData*, const Entry*>> wanted;
+            std::vector<std::shared_ptr<render::ShaderData>> keep;
+            g_preloading = true;
+            for (const Entry& e : *list) {
+                if (!e.var || e.in_load) continue;
+                variants_listed++;
+                if (platform::now() - t0 > budget) {
+                    over_time++;
+                    continue;
+                }
+                ser::ObjectHandle h = resolve(e);
+                if (!h) {
+                    missing++;
+                    continue;
+                }
+                if (!assets::is_loaded(h)) {
+                    const int64_t free_heap = platform::c_heap_free_bytes();
+                    if (free_heap >= 0 && free_heap < kKeepFree) {
+                        held_back++;
+                        continue;
+                    }
+                }
+                auto* sh = dynamic_cast<render::Shader*>(assets::load(h));
+                if (!sh || sh->is_destroyed() || !sh->data) continue;
+                keep.push_back(sh->data);
+                wanted.push_back({sh->data.get(), &e});
+            }
+            g_preloading = false;
+            std::stable_sort(wanted.begin(), wanted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const render::ShaderData* prev = nullptr;
+            for (const auto& [sd, e] : wanted) {
+                if (sd != prev) {
+                    render::release_variant_warm_cache();
+                    prev = sd;
+                }
+                if (platform::now() - t0 > budget) {
+                    over_time++;
+                    continue;
+                }
+                if (render::warm_variant(*sd, e->pass, e->stage, e->keywords)) variants++;
+            }
+            render::release_variant_warm_cache();
+        }
         g_preloading = true;  // the complement's look at textures isn't a use
         start_read_ahead(scene, *list, true);
         g_preloading = false;
         if (g_trace.f) g_trace.phase = was;
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "
              "for the C heap, %zu past the %.0f ms of the scene's own load); %zu of %zu listed textures uploaded; "
-             "%.2f MiB read ahead; in %.1f ms",
+             "%zu of %zu listed shader variants ready; %.2f MiB read ahead; in %.1f ms",
              scene.c_str(), loaded, ready, missing, held_back, over_time, budget * 1000.0, ps.textures_uploaded,
-             textures.size(), (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0, (platform::now() - t0) * 1000.0);
+             textures.size(), variants, variants_listed,
+             (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0,
+             (platform::now() - t0) * 1000.0);
     }
     if (g_trace.f) {
         g_trace.phase = Phase::Run;
@@ -554,6 +664,7 @@ LoadScope::LoadScope(serialize::ObjectHandle h) : h_(h) {
     on_ = true;
     seq_ = ++g_trace.seq;
     g_trace.depth++;
+    g_trace.scopes++;
     t0_ = platform::now();
     io0_ = ser::this_thread_io_ns();
 }
@@ -561,6 +672,7 @@ LoadScope::LoadScope(serialize::ObjectHandle h) : h_(h) {
 LoadScope::~LoadScope() {
     if (!on_) return;
     g_trace.depth--;
+    g_trace.scopes--;
     const double ms = (platform::now() - t0_) * 1000.0;
     const double io_ms = double(ser::this_thread_io_ns() - io0_) / 1e6;
     std::string name = result_ ? std::string(result_->name.view()) : std::string();
@@ -577,12 +689,14 @@ TexelsScope::TexelsScope(const serialize::SerializedFile* file, int64_t path_id,
     if (!file || is_scene_file(file)) return;
     on_ = true;
     seq_ = ++g_trace.seq;
+    g_trace.scopes++;
     t0_ = platform::now();
     io0_ = ser::this_thread_io_ns();
 }
 
 TexelsScope::~TexelsScope() {
     if (!on_) return;
+    g_trace.scopes--;
     const double ms = (platform::now() - t0_) * 1000.0;
     const double io_ms = double(ser::this_thread_io_ns() - io0_) / 1e6;
     const ser::ObjectInfo* info = file_->find(path_id_);
@@ -590,7 +704,34 @@ TexelsScope::~TexelsScope() {
               info ? file_->object_size(*info) : 0, ms, io_ms, name_ ? name_ : "");
 }
 
+bool tracing_variants() { return g_trace.f != nullptr; }
+
+VariantScope::VariantScope(const serialize::ObjectRef& shader, int pass, int stage,
+                           const std::vector<std::string>& keywords)
+    : shader_(shader), pass_(pass), stage_(stage), keywords_(&keywords) {
+    if (!g_trace.f || !shader || !first_use_phase(g_trace.phase) || !profile::on_main()) return;
+    on_ = true;
+    seq_ = ++g_trace.seq;
+    g_trace.scopes++;
+    t0_ = platform::now();
+    io0_ = ser::this_thread_io_ns();
+}
+
+VariantScope::~VariantScope() {
+    if (!on_) return;
+    g_trace.scopes--;
+    if (!done_) return;
+    const double ms = (platform::now() - t0_) * 1000.0;
+    const double io_ms = double(ser::this_thread_io_ns() - io0_) / 1e6;
+    // "var": the shader object, its pass (as the size) and, as the name, the stage and the variant's keywords.
+    std::string name = stage_ == int(gfx::Stage::Vertex) ? "vs" : "ps";
+    for (const std::string& k : *keywords_) name += " " + k;
+    write_row(seq_, g_trace.depth, "var", shader_.file->name(), shader_.path_id, int32_t(ClassID::Shader),
+              uint32_t(pass_), ms, io_ms, name);
+}
+
 void shutdown() {
+    ser::set_read_observer(nullptr);
     if (g_worker) {
         g_worker->stop.store(true);
         ser::prefetch::generation()++;

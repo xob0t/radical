@@ -13,26 +13,38 @@ Code: `runtime/player/first_use.{h,cpp}` (the trace, the list, the preload and t
 
 ## Record
 
-`RADICAL_FIRST_USE_TRACE=<file>` writes one line for each object loaded after a scene's own objects are in, and one
-for each texture whose texels are read. A line has:
+`RADICAL_FIRST_USE_TRACE=<file>` writes one line for each object loaded after a scene's own objects are in, one for
+each texture whose texels are read, and, from then on, one for each of these:
+
+- `var`: a shader variant made for its first draw (the shader object, the pass of its active subshader as the size,
+  and `vs`/`ps` and the variant's keywords as the name). On the Vita, making a variant reads its part of the shader's
+  program blob from the card: a whole compressed segment, hundreds of KiB for a shader with many variants. A
+  material made or re-keyworded at run time (a hit-stop overlay's distortion, a post-process keyword turned on for a
+  hit) gets its variant on its first draw, after the scene's shader warm-up.
+- `io`: a read of the loader's files on the main thread that no traced load accounts for (the file, the offset as the
+  path ID, the bytes as the size). The list can't name these; `lazy` (below) shows them.
+
+A line has:
 
 - the sequence number and the frame;
 - the phase: `load` for the rest of the scene's load (Awake/OnEnable, RuntimeInitializeOnLoad, prewarm) and `run` for
   the game's frames after it;
 - the scene, which is the last scene whose load began;
 - the nesting depth (0 for a load the game or the engine asked for; more for the objects it brought with it);
-- `obj`, `so` (a ScriptableObject: a MonoBehaviour with no GameObject) or `tex`, then the serialized file, path ID,
-  class and serialized size;
-- the time it took and the part of that spent reading files (`io_ms`, from the Vita's loader reads and the
-  substitution pack's), then the name.
+- `obj`, `so` (a ScriptableObject: a MonoBehaviour with no GameObject), `tex`, `var` or `io`, then the
+  serialized file, path ID, class and serialized size;
+- the time it took and the part of that spent reading files (`io_ms`, from the loader's reads and the substitution
+  pack's), then the name.
 
-A scene file's own objects are never traced. Neither are objects the list's preload loads (phase `preload`).
+A scene file's own objects are never traced. Neither are objects the list's preload loads (phase `preload`). The game's
+frames' lines are written through at once (a run that ends in the game's own quit keeps them).
 
 ## The list
 
 ```
 python -I tools/first_use.py make <trace>... -o radical-first-use.txt
 python -I tools/first_use.py audit <trace>... --min-ms 5 [--phases run]
+python -I tools/first_use.py lazy <trace>... [--after FRAME] [--scene NAME] [--fail]
 ```
 
 Trace on a device that draws (Windows' D3D11, hidden). A texture's texels are traced when they are first read for
@@ -40,9 +52,17 @@ the device, and the null renderer (a device-less Linux or Colab run) draws nothi
 rows and a list made from them would leave every texture's first read to a visible frame. `make` refuses such traces
 (ones that load objects but read no texels) unless `--allow-no-textures`.
 
+Merge traces made on the device the list is for too (a console's, `RADICAL_FIRST_USE_TRACE` on its runs): what only
+that device does is in them and nowhere else. A port's Vita-only cuts make materials and variants the PC never draws,
+and a texture the PC's load uploads but the Vita's prewarm leaves out (its fast-memory budget) is a load-phase row on
+PC and a run-phase one on the console, so the merge doesn't count it as the load's own (`P`, below). A device trace
+made with a list in effect has only what that list missed; the merge is a union, so that is enough.
+
 `make` merges the traces of a port's routes. It writes one line per scene, kind, file and path ID
-(`scene \t obj|tex \t file \t path_id \t flags \t class \t size \t name`), in first-use order: the
-earliest frame any trace used the item in, then that trace's order. The flags:
+(`scene \t obj|tex|var \t file \t path_id \t flags \t class \t size \t name`), in first-use order: the
+earliest frame any trace used the item in, then that trace's order. A `var` line is one per shader,
+pass, stage and keywords: the size column is the pass, the name the stage and keywords, whole. `io` rows aren't
+listed. The flags:
 
 - `L`: a root (an object some trace loaded at depth 0) of a class whose load runs no managed code and reaches no
   object that does: Material, Texture2D, Mesh, Shader, TextAsset, PhysicsMaterial2D, AnimationClip, Cubemap,
@@ -63,7 +83,9 @@ The engine uses a line only if the data still has, at that file and path ID, an 
 serialized size (a Texture2D's size isn't compared: data staged with a substitution pack has its inline texels cut). Anything else (a list made for other data) is left to the game's own lazy load. The same traces
 always give the same list. `audit` prints the top-level first uses of at least
 `--min-ms` per scene, with their read time. On a console's trace that is the list of what the scene's first uses cost
-there.
+there. `lazy` prints every storage read in the game's frames (phase `run`, past `--after`): top-level loads and texel
+reads that read files, variants made, and `io` rows. Run with the list, it is what the list still leaves to a visible
+frame; `--fail` exits 1 when there is any.
 
 The port makes the list from its own routes and ships it with its data. The engine reads `RADICAL_FIRST_USE=<file>`, or
 `<data>/radical-first-use.txt` when the data folder has one. `RADICAL_FIRST_USE=none` turns it off. Without a list
@@ -87,7 +109,12 @@ nothing changes.
    its first use (`Object::preload_pinned`), or until its scene unloads. Fonts are left to the game. Then the
    listed textures are uploaded through `render::prewarm_objects_textures` as speculative roots: inside the
    speculative fast-memory budget (`can_prewarm_textures`), never spilled to LPDDR, and reclaimed first under pressure
-   (#389). Objects stop loading when the C heap would drop under 32 MiB free.
+   (#389). Objects stop loading when the C heap would drop under 32 MiB free. Last, the listed variants are made
+   (`render::warm_variant`), grouped by shader so each shader's blob segment is read and decompressed once: on the
+   Vita only those whose Cg program is in the precompiled cache, or that have none (they draw nothing, and nothing is
+   compiled for them), never a run-time compile. This runs after the scene's own shader warm-up, which makes the
+   variants of the materials loaded by then: a material the preload loaded, or one the game makes later, has its
+   variant made here.
 3. **After the preload** the worker reads only what is still to load: the `S` roots and what they load, objects the
    time or the C heap held back, and textures the budget didn't upload. Objects and texels already read for those
    stay; other texels are freed. Their first use then only deserializes, or decodes (LZ4) and uploads, without touching
