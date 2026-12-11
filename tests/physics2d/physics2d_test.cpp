@@ -607,7 +607,21 @@ int main() {
         body_changed(vrb);
         expect(!touching(trig, vc), "a body that stops simulating isn't touching");
         steps(1);
-        expect(count(EventKind::TriggerExit, trig->instance_id, vc->instance_id) == 0, "no Exit with callbacksOnDisable off");
+        // Unity (conformance probe physics2d-exit, unsimulate-update-off): simulated = false isn't a disable, so its
+        // contacts end with an Exit at the next step whatever callbacksOnDisable says.
+        expect(count(EventKind::TriggerExit, trig->instance_id, vc->instance_id) == 1,
+               "a body that stops simulating: Exit at the next step, even with callbacksOnDisable off");
+        vrb->simulated = true;
+        body_changed(vrb);
+        steps(1);
+        expect(count(EventKind::TriggerEnter, trig->instance_id, vc->instance_id) == 1, "simulated again: Enter");
+        g_seen.clear();
+        player::set_behaviour_enabled(vc, false);
+        expect(!touching(trig, vc), "a disabled collider isn't touching");
+        steps(1);
+        expect(count(EventKind::TriggerExit, trig->instance_id, vc->instance_id) == 0,
+               "a disabled collider: no Exit with callbacksOnDisable off");
+        settings().callbacks_on_disable = true;
         destroy(visitor);
         destroy(zone);
     }

@@ -323,7 +323,7 @@ enum PhysicsMsgBit : uint8_t {
 };
 void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg);
 bool has_physics_message(const GameObject* go, const char* message);
-// Bitmask of PhysicsMsgBit for the 6 standard 2D physics callbacks implemented by any script on active `go`.
+// Bitmask of PhysicsMsgBit for the 6 standard 2D physics callbacks implemented by any script on `go` (active or not).
 uint8_t physics_message_mask(const GameObject* go);
 
 // Copies the project settings of the open game data (assets/settings.h) into `state`.

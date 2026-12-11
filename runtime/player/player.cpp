@@ -2896,8 +2896,9 @@ uint8_t class_physics2d_mask(Il2CppClass* klass) {
 }
 }  // namespace
 
+// An inactive GameObject's scripts count (send_physics_message).
 uint8_t physics_message_mask(const GameObject* go) {
-    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return 0;
+    if (!go || go->destroyed || go->destroying || go->persistent_asset) return 0;
     uint8_t mask = 0;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
@@ -2909,7 +2910,7 @@ uint8_t physics_message_mask(const GameObject* go) {
 bool has_physics_message(const GameObject* go, const char* message) {
     const int idx = physics2d_message_index(message);
     if (idx >= 0) return (physics_message_mask(go) & uint8_t(1u << idx)) != 0;
-    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return false;
+    if (!go || go->destroyed || go->destroying || go->persistent_asset) return false;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
         if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire))
@@ -2918,15 +2919,17 @@ bool has_physics_message(const GameObject* go, const char* message) {
     return false;
 }
 
+// Physics messages reach scripts on an inactive GameObject too: a deactivation's Exits, and the rest of an Enter one
+// side's handler deactivated the other side in (Unity, conformance probe physics2d-exit). Only colliders in the world
+// make messages, so no other message finds its GameObject inactive.
 void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg) {
-    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return;
+    if (!go || go->destroyed || go->destroying || go->persistent_asset) return;
     std::vector<int32_t> ids;
     for (Component* c : go->components)
         if (c && c->class_id == ClassID::MonoBehaviour) ids.push_back(c->instance_id);
     for (int32_t id : ids) {
         MonoBehaviour* mb = live_mono_behaviour(id);
-        if (!mb || mb->destroying || !mb->did_awake || !mb->game_object || !active_in_hierarchy(mb->game_object))
-            continue;
+        if (!mb || mb->destroying || !mb->did_awake || !mb->game_object) continue;
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
         const PhysicsMessage& m = physics_message(klass, message);
@@ -3726,6 +3729,11 @@ void set_active(GameObject* go, bool active) {
     if (has_physics2d) physics2d::mark_dirty(go);
     const int32_t root_id = go->instance_id;
     go->set_active_self(active);
+    // Its colliders' contacts end now, their Exits before the scripts' OnDisable (Unity: in component order).
+    if (has_physics2d && !active) {
+        physics2d::colliders_leaving(go, false);
+        if (!live_game_object(root_id)) return;
+    }
     dispatch_hierarchy_transition(go, root_id, active, sc, has_directors);
 }
 
@@ -3753,6 +3761,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         collect_active_changing_hierarchy(go, true, new_parent_active, particles::has_unreconciled(),
                                           has_inactive_subtree_director(go), sc, has_physics2d, has_directors);
         t->set_parent(new_parent, world_position_stays);
+        if (has_physics2d && !new_parent_active) physics2d::colliders_leaving(go, false);
         dispatch_hierarchy_transition(go, root_id, new_parent_active, sc, has_directors);
     } else {
         t->set_parent(new_parent, world_position_stays);
@@ -4134,8 +4143,13 @@ void destroy(Object* obj, float delay) {
     const bool timed = delay > 0.0f;
     // A plain Destroy is due at its next destroy point, whatever the time (a step's fixedTime is behind the frame's).
     const double when = timed ? script_time() + double(delay) : -std::numeric_limits<double>::infinity();
-    g_pending_destroys.push_back({obj->instance_id, when, ++g_destroy_seq, timed});
-    if (!timed) disable_scripts_for_destroy(obj, false);
+    const int32_t id = obj->instance_id;
+    g_pending_destroys.push_back({id, when, ++g_destroy_seq, timed});
+    if (timed) return;
+    disable_scripts_for_destroy(obj, false);
+    // Its colliders leave the world now, their contacts' Exits after the scripts' OnDisable (destroy_immediate does the
+    // rest at the destroy point).
+    if (Object* o = find_object(id); o && !o->destroying) physics2d::colliders_leaving(o, true);
 }
 
 namespace {
@@ -4162,6 +4176,12 @@ void disable_and_destroy_script(MonoBehaviour* mb) {
 
 void destroy_immediate(Object* obj) {
     if (!obj || obj->persistent_asset || obj->destroying || obj->destroyed) return;
+    // Its colliders leave the world first, and their contacts' Exits reach the scripts on both sides before anything
+    // is disabled (Unity, conformance probe physics2d-exit). A handler may destroy it meanwhile.
+    if (obj->class_id == ClassID::GameObject || class_is_collider2d_base(obj->class_id)) {
+        physics2d::colliders_leaving(obj, true);
+        if (obj->destroying || obj->destroyed) return;
+    }
     if (obj->class_id == ClassID::GameObject) {
         auto* root = static_cast<GameObject*>(obj);
         std::vector<GameObject*> tree;

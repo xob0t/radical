@@ -345,17 +345,14 @@ bool is_trigger_event(EventKind k) {
     return k == EventKind::TriggerEnter || k == EventKind::TriggerStay || k == EventKind::TriggerExit;
 }
 
-// Each side's scripts get the message: on the collider's GameObject, and on its Rigidbody2D's when that is another.
-bool is_exit_event(EventKind k) { return k == EventKind::TriggerExit || k == EventKind::CollisionExit; }
-
-// A collider still there for a message: not destroyed, and in the world unless the message is an Exit.
-Collider2D* receiving_collider(int32_t id, bool exit) {
+// A collider still there for a message: not destroyed. Whether an Enter or Stay is sent at all is physics2d's
+// dispatch's call (both colliders in the world); once the first side got it, a handler that disables, deactivates or
+// destroys either collider doesn't keep it from the other side (Unity, conformance probe physics2d-exit, "enter").
+Collider2D* receiving_collider(int32_t id) {
     Object* o = find_object(id);
     if (!o || !is_collider(o->class_id) || o->destroying) return nullptr;
     auto* c = static_cast<Collider2D*>(o);
-    if (!c->game_object) return nullptr;
-    if (!exit && (!c->enabled || !c->host)) return nullptr;
-    return c;
+    return c->game_object ? c : nullptr;
 }
 
 // Each side's scripts get the message: on the collider's GameObject, and on its Rigidbody2D's when that is another.
@@ -376,10 +373,9 @@ uint8_t message_bit(EventKind k) {
 void send_event(const Event& e) {
     const char* name = message_name(e.kind);
     const uint8_t bit = message_bit(e.kind);
-    const bool exit = is_exit_event(e.kind);
     for (int side = 0; side < 2; side++) {
-        Collider2D* self = receiving_collider(side ? e.collider_b : e.collider_a, exit);
-        Collider2D* other = receiving_collider(side ? e.collider_a : e.collider_b, exit);
+        Collider2D* self = receiving_collider(side ? e.collider_b : e.collider_a);
+        Collider2D* other = receiving_collider(side ? e.collider_a : e.collider_b);
         if (!self || !other) return;  // never a message with a gone collider on either side
         GameObject* go = self->game_object;
         GameObject* body_go = nullptr;

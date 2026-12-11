@@ -73,6 +73,11 @@ bool g_settings_read = false;
 EventSink g_sink = nullptr;
 EventSink g_default_sink = nullptr;
 std::vector<Event> g_events;
+// dispatch() is delivering g_events (at g_dispatch_pos): Exits of contacts ended meanwhile (colliders_leaving) wait in
+// g_deferred_exits until the messages of the current kind are out, as Unity queues them.
+bool g_dispatching = false;
+size_t g_dispatch_pos = 0;
+std::vector<Event> g_deferred_exits;
 std::unordered_set<uint64_t> g_ignored;  // IgnoreCollision pairs, by instance ids
 
 // Pairs touching at the last step, sorted by key = (lower id, higher id).
@@ -83,6 +88,9 @@ struct Pair {
     Collider2D* col_a = nullptr;  // valid while g_pairs_retire_gen == g_collider_retire_gen
     Collider2D* col_b = nullptr;
     uint32_t epoch_a = 0, epoch_b = 0;  // the colliders' epochs when seen
+    // A pair new at the last step: its Enter's index in g_events (-1: a contact that continued). While its dispatch
+    // hasn't reached the Enter, the scripts haven't seen the contact begin, so ending it sends no Exit.
+    int32_t enter_event = -1;
     bool trigger = false;
     Event info;            // contacts etc. of this step (collisions)
 };
@@ -1071,7 +1079,8 @@ bool body_wanted(const Rigidbody2D* rb) {
 }
 
 bool collider_wanted(const Collider2D* c) {
-    return scene_object(c) && !c->destroying && c->enabled && player::active_in_hierarchy(c->game_object);
+    return scene_object(c) && !c->destroying && !c->doomed && c->enabled &&
+           player::active_in_hierarchy(c->game_object);
 }
 
 Rigidbody2D* find_attached(const Collider2D* c) {
@@ -2860,9 +2869,11 @@ void make_events(std::vector<Pair>& now) {
             Collider2D* a = live_collider(p.a);
             Collider2D* b = live_collider(p.b);
             if (!g_settings.callbacks_on_disable) {
-                // Disabled, destroyed or re-enabled: no Exit. An enabled collider whose shape is empty (a hitbox
-                // animated to zero size has no fixtures) still ends its contacts with an Exit.
-                auto present = [](const Collider2D* c) { return c && c->host && c->host->IsEnabled(); };
+                // Disabled, destroyed or re-enabled: no Exit (colliders_leaving ends most such contacts before the
+                // step). An enabled collider whose shape is empty (a hitbox animated to zero size has no fixtures)
+                // still ends its contacts with an Exit, and so does one whose body stopped being simulated (Unity:
+                // Rigidbody2D.simulated is not covered by callbacksOnDisable).
+                auto present = [](const Collider2D* c) { return c && c->host; };
                 if (!present(a) || !present(b) || a->epoch != p.epoch_a || b->epoch != p.epoch_b)
                     continue;
             }
@@ -2887,8 +2898,11 @@ void make_events(std::vector<Pair>& now) {
         const bool triggers = pass == 0;
         const uint8_t enter_bit = triggers ? player::kPhysicsTriggerEnter2D : player::kPhysicsCollisionEnter2D;
         for (size_t i = 0; i < now.size(); i++) {
-            const Pair& p = now[i];
-            if (p.trigger != triggers || g_now_continued[i]) continue;
+            Pair& p = now[i];
+            if (p.trigger != triggers) continue;
+            p.enter_event = -1;
+            if (g_now_continued[i]) continue;
+            p.enter_event = int32_t(g_events.size());
             StepCol* sa = step_col(p.step_idx_a);
             StepCol* sb = step_col(p.step_idx_b);
             if (use_default_only && !any_early_callback) {
@@ -3087,6 +3101,21 @@ void finish_delivered_hash(int mode) {
     }
 }
 
+// An Exit of a contact a collider ended between steps, to whatever handles events, while both colliders exist.
+void deliver_exit(const Event& e) {
+    EventSink sink = g_sink ? g_sink : g_default_sink;
+    if (sink && live_collider(e.collider_a) && live_collider(e.collider_b)) sink(e);
+}
+
+// The Exits queued during a dispatch. A handler may end more contacts: they join the queue and go out in this loop.
+void deliver_deferred_exits() {
+    for (size_t i = 0; i < g_deferred_exits.size(); i++) {
+        const Event e = std::move(g_deferred_exits[i]);  // a handler may grow the queue
+        deliver_exit(e);
+    }
+    g_deferred_exits.clear();
+}
+
 void dispatch() {
     static profile::Counter* p_disp = nullptr;
     profile::Scope timed(physics_counter(p_disp, "physics2d: dispatch"));
@@ -3101,7 +3130,13 @@ void dispatch() {
     EventSink sink = g_sink ? g_sink : g_default_sink;
     if (sink && !g_events.empty()) {
         g_dispatch_events = g_events;  // a handler may query, or try to step (refused)
-        for (const Event& e : g_dispatch_events) {
+        g_dispatching = true;
+        for (size_t i = 0; i < g_dispatch_events.size(); i++) {
+            const Event& e = g_dispatch_events[i];
+            // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
+            if (i > 0 && e.kind != g_dispatch_events[i - 1].kind && !g_deferred_exits.empty())
+                deliver_deferred_exits();
+            g_dispatch_pos = i;
             // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
             Collider2D* a = live_collider(e.collider_a);
             Collider2D* b = live_collider(e.collider_b);
@@ -3110,6 +3145,8 @@ void dispatch() {
             if (!exit && (!detail::in_world(a) || !detail::in_world(b))) continue;
             sink(e);
         }
+        if (!g_deferred_exits.empty()) deliver_deferred_exits();
+        g_dispatching = false;
     }
     if (hash_mode) finish_delivered_hash(hash_mode);
     dispatch_joint_breaks();
@@ -3328,6 +3365,85 @@ void behaviour_enabled_changed(Behaviour* b) {
     auto* c = static_cast<Collider2D*>(b);
     c->epoch++;  // disabled and enabled again between two steps: still an Exit and a new Enter
     g_pending.insert(c);
+    if (!c->enabled) colliders_leaving(c, false);
+}
+
+namespace {
+
+// The colliders on `go` and below it, active or not.
+void collect_colliders(GameObject* go, std::vector<Collider2D*>& out) {
+    if (!go || !alive(go)) return;
+    for (Component* comp : go->components)
+        if (comp && alive(comp) && is_collider(comp->class_id)) out.push_back(static_cast<Collider2D*>(comp));
+    if (Transform* t = go->transform())
+        for (Transform* ch : t->children)
+            if (ch) collect_colliders(ch->game_object, out);
+}
+
+// Ends every contact of the colliders `ids` (sorted) has: their pairs go, and with callbacksOnDisable the Exits of
+// those the scripts saw begin are added to `exits`, trigger contacts first.
+void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
+    const bool send = settings().callbacks_on_disable;
+    auto has = [&ids](int32_t id) { return std::binary_search(ids.begin(), ids.end(), id); };
+    size_t collisions_from = exits.size();
+    size_t w = 0;
+    for (size_t r = 0; r < g_pairs.size(); r++) {
+        Pair& p = g_pairs[r];
+        if (!has(p.a) && !has(p.b)) {
+            if (w != r) g_pairs[w] = std::move(p);
+            w++;
+            continue;
+        }
+        const bool seen = !g_dispatching || p.enter_event < 0 || size_t(p.enter_event) <= g_dispatch_pos;
+        if (!send || !seen) continue;
+        Event e;
+        e.kind = p.trigger ? EventKind::TriggerExit : EventKind::CollisionExit;
+        fill_event_from_live(e, p, live_collider(p.a), live_collider(p.b));
+        if (p.trigger) {
+            exits.insert(exits.begin() + std::ptrdiff_t(collisions_from), std::move(e));
+            collisions_from++;
+        } else {
+            exits.push_back(std::move(e));
+        }
+    }
+    g_pairs.resize(w);
+}
+
+}  // namespace
+
+void colliders_leaving(Object* o, bool destroyed) {
+    if (!o || !alive(o)) return;
+    std::vector<Collider2D*> cols;
+    if (o->class_id == ClassID::GameObject) {
+        auto* go = static_cast<GameObject*>(o);
+        if (go->persistent_asset) return;
+        collect_colliders(go, cols);
+    } else if (is_collider(o->class_id)) {
+        cols.push_back(static_cast<Collider2D*>(o));
+    }
+    if (cols.empty()) return;
+    std::vector<int32_t> ids;
+    for (Collider2D* c : cols) {
+        if (destroyed) c->doomed = true;
+        ids.push_back(c->instance_id);
+    }
+    std::sort(ids.begin(), ids.end());
+    std::vector<Event> exits;
+    if (!g_pairs.empty()) end_contacts(ids, exits);
+    // Out of the world now: queries and the next step don't see them (each was in it, or isn't wanted any more).
+    if (g_world)
+        for (Collider2D* c : cols)
+            if (c->host && !collider_wanted(c)) {
+                destroy_fixtures(c);
+                c->epoch++;
+                c->attached_id = 0;
+            }
+    if (exits.empty()) return;
+    if (g_dispatching) {
+        for (Event& e : exits) g_deferred_exits.push_back(std::move(e));
+        return;
+    }
+    for (const Event& e : exits) deliver_exit(e);
 }
 
 bool has_world() { return g_world != nullptr; }
