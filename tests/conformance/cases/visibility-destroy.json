@@ -2,6 +2,5 @@
   "probe": "visibility",
   "case": "destroy",
   "fps": 50,
-  "graphics": true,
-  "xfail": "Destroy from Update: Unity destroys after the Update pass, before LateUpdate (OnBecameInvisible then, with the destroyed script's enabled already false); Radical destroys after LateUpdate"
+  "graphics": true
 }
