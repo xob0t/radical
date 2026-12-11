@@ -633,23 +633,27 @@ Transform* transform_of(const Component* c) {
     return go ? go->transform() : nullptr;
 }
 
-// world_affine(t) for a collider on a body whose Transform `body_t` is above `t`. The walk below body_t is kept with the
-// collider: in a FixedUpdate catch-up the body moves every step, but what sits under it mostly doesn't. It is used
-// only while it is provably what the walk would give again:
-// - the chain from t up to body_t is the one walked (no Transform was reparented since: transform_reparent_generation);
-// - none of those Transforms changed a local (each change gives a Transform a transform_version above every earlier
-//   one, so their greatest version is unchanged only when none of them changed);
-// - each of them is a plain Transform (a RectTransform's local position can follow its parent's rect).
-// The walk then resumes at body_t with the same operations in the same order (affine_walk_up), so the result is
-// world_affine(t)'s, bit for bit.
-Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform* body_t) {
-    if (!body_t || t == body_t) return world_affine(t);
-    uint64_t version = 0;
+// The Transforms from `t` up to `body_t` (not body_t itself), when body_t is above t and every one of them is a plain
+// Transform (a RectTransform's local position can follow its parent's rect): their greatest transform_version. Every
+// change to a Transform's locals gives it a transform_version above every earlier one, so this is unchanged exactly
+// while none of them changed.
+bool below_body_version(const Transform* t, const Transform* body_t, uint64_t& version) {
+    if (!t || !body_t || t == body_t) return false;
+    version = 0;
     for (const Transform* cur = t;; cur = cur->parent) {
-        if (!cur || cur->class_id != ClassID::Transform) return world_affine(t);
+        if (!cur || cur->class_id != ClassID::Transform) return false;
         if (cur->transform_version > version) version = cur->transform_version;
-        if (cur->parent == body_t) break;
+        if (cur->parent == body_t) return true;
     }
+}
+
+// world_affine(t) for a collider on a body whose Transform `body_t` is above `t` (below_body_version gave `version`).
+// The walk below body_t is kept with the collider: in a FixedUpdate catch-up the body moves every step, but what sits
+// under it mostly doesn't. It is used only while it is provably what the walk would give again: the same Transforms in
+// the same chain (no reparent since: transform_reparent_generation), with the same locals (the same greatest
+// transform_version). The walk then resumes at body_t with the same operations in the same order (affine_walk_up), so
+// the result is world_affine(t)'s, bit for bit.
+Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform* body_t, uint64_t version) {
     Collider2D::BelowBody& k = c->below_body;
     const uint64_t rgen = transform_reparent_generation();
     if (!k.valid || k.body_t != body_t || k.version != version || k.reparent_gen != rgen) {
@@ -1473,13 +1477,20 @@ void pose_sync() {
             rb = rigidbody_of(c);
             if (!rb) continue;
         }
-        const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
+        // Under a body, the world version is the greater of the Transforms' below the body (walked once here, for the
+        // kept walk too) and the body's Transform's (already worked out this pass, by the loop over the bodies).
+        const Transform* body_t = rb ? transform_of(rb) : nullptr;
+        uint64_t below_version = 0;
+        const bool below = cache_on && below_body_version(t, body_t, below_version);
+        const uint64_t wv = !cache_on ? 0
+                            : below   ? std::max(below_version, effective_world_version(body_t, epoch))
+                                      : effective_world_version(t, epoch);
         const uint32_t host_seq = rb ? rb->synced_pose_seq : 0;
         if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
             c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
             continue;
         }
-        const Affine w = cache_on && rb ? collider_world_affine(c, t, transform_of(rb)) : world_affine(t);
+        const Affine w = below ? collider_world_affine(c, t, body_t, below_version) : world_affine(t);
         Pose host_pose;
         if (c->own_body) {
             host_pose = transform_pose(t);
@@ -1489,13 +1500,19 @@ void pose_sync() {
         } else {
             host_pose = rb->synced;
         }
-        if (c->built_version != c->shape_version) {
-            rebuild_shape(c);
-        } else if (affine_differs(relative_to(host_pose, w), c->built_relative)) {
-            // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
-            const KnownPose known{w, host_pose, c->own_body};
-            destroy_fixtures(c);
-            build_fixtures(c, rb, &known);
+        const bool reshaped = c->built_version != c->shape_version;
+        if (reshaped || affine_differs(relative_to(host_pose, w), c->built_relative)) {
+            // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
+            static profile::Counter* p_rebuild = nullptr;
+            profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
+            if (reshaped) {
+                rebuild_shape(c);
+            } else {
+                // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+                const KnownPose known{w, host_pose, c->own_body};
+                destroy_fixtures(c);
+                build_fixtures(c, rb, &known);
+            }
         } else if (c->game_object->layer != c->built_layer) {
             c->built_layer = c->game_object->layer;
             for (b2Fixture* f : c->fixtures) f->Refilter();
