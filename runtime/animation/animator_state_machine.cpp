@@ -259,15 +259,6 @@ AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, Animator
     return ctrl->resolve_clip(clip_index);
 }
 
-namespace {
-
-void state_leaves(const AnimatorRuntime& rt, const State& st, uint32_t motion_set, std::vector<Leaf>& out) {
-    out.clear();
-    if (const BlendTree* t = st.tree(motion_set)) collect_leaves(rt, *t, 0, 1.0f, 0, out);
-}
-
-}  // namespace
-
 // A state's length in seconds at speed 1: its clip's, or the weighted lengths of its blend tree's clips. Clips of
 // length 0 (one pose) count as 1 s, so normalized time still runs.
 float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st, uint32_t motion_set,
