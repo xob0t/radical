@@ -641,8 +641,9 @@ void probe_line_strip32(gfx::Device* dev) {
 // Stencil (gfx::StencilState) on a 64x64 colour target with a D24S8 depth target, read back after each step, each
 // quadrant checked at its centre: UnityEngine.UI.Mask's push, child and pop passes nested two deep (Replace under
 // Always and under Equal with read and write masks, Zero), a stencil-only clear in the middle of the scene, IncrWrap
-// and Invert, two-sided state (which GXM state reaches D3D's front face), and a colour target with no depth target,
-// where stencil state changes nothing (D3D11 with no stencil view).
+// and Invert, two-sided state and culling (which GXM state and cull mode reach D3D's front face, on the target and
+// the back buffer, with and without front_ccw), and a colour target with no depth target, where stencil state changes
+// nothing (D3D11 with no stencil view).
 void probe_stencil(gfx::Device* dev) {
     const char* vs_src =
         "void main(float3 position : POSITION, float4 color : COLOR, out float4 o : POSITION, out float4 c : COLOR) {\n"
@@ -724,23 +725,25 @@ void probe_stencil(gfx::Device* dev) {
                   cyan[4] = {0, 255, 255, 255}, magenta[4] = {255, 0, 255, 255}, grey[4] = {128, 128, 128, 255};
     std::vector<std::string> bad;
     // Each quadrant's centre: top-left, top-right, bottom-left, bottom-right (rows top first).
-    auto expect = [&](gfx::Texture* t, const char* step, std::initializer_list<const uint8_t*> want) {
+    // A null target is the back buffer (960x544).
+    auto expect = [&](gfx::Texture* t, const std::string& step, std::initializer_list<const uint8_t*> want) {
+        const int w = t ? 64 : 960, h = t ? 64 : 544;
         std::vector<uint8_t> px;
-        if (!dev->read_pixels(t, 0, 0, 64, 64, px)) {
-            bad.push_back(std::string(step) + ": no read-back");
+        if (!dev->read_pixels(t, 0, 0, w, h, px)) {
+            bad.push_back(step + ": no read-back");
             return;
         }
-        const int at[4][2] = {{16, 16}, {48, 16}, {16, 48}, {48, 48}};
+        const int at[4][2] = {{w / 4, h / 4}, {w * 3 / 4, h / 4}, {w / 4, h * 3 / 4}, {w * 3 / 4, h * 3 / 4}};
         const char* names[4] = {"top-left", "top-right", "bottom-left", "bottom-right"};
         int i = 0;
         for (const uint8_t* w : want) {
-            const uint8_t* p = &px[(size_t(at[i][1]) * 64 + at[i][0]) * 4];
+            const uint8_t* p = &px[(size_t(at[i][1]) * size_t(t ? 64 : 960) + at[i][0]) * 4];
             bool same = true;
             for (int k = 0; k < 3; k++) same = same && std::abs(int(p[k]) - int(w[k])) <= 2;
             if (!same) {
                 char b[192];
-                std::snprintf(b, sizeof b, "%s: %s is %d,%d,%d, not %d,%d,%d", step, names[i], p[0], p[1], p[2], w[0],
-                              w[1], w[2]);
+                std::snprintf(b, sizeof b, "%s: %s is %d,%d,%d, not %d,%d,%d", step.c_str(), names[i], p[0], p[1], p[2],
+                              w[0], w[1], w[2]);
                 bad.push_back(b);
             }
             i++;
@@ -772,18 +775,50 @@ void probe_stencil(gfx::Device* dev) {
     draw_quad(-1, -1, 1, 1, magenta, state(Equal, Keep, 249, 255, 0));
     expect(rt.get(), "stencil clear to 5, IncrWrap, Invert", {grey, cyan, yellow, magenta});
 
-    // Two-sided: the left triangle is clockwise on the target (y down), D3D's front face with front_ccw false; the
-    // right one is counter-clockwise. Front faces Replace (7), back faces Zero; stencil starts at 1.
-    dev->set_render_target(rt.get(), ds.get());
-    dev->clear(true, clear_black, true, 0, true, 1);
-    gfx::PipelineState two = state(Always, Replace, 7, 255, 255, false);
-    two.stencil.back.pass = Zero;
-    draw({-0.9f, 0.9f, -0.1f, 0.9f, -0.9f, -0.9f}, white, two);  // clockwise on the target
-    draw({0.1f, 0.9f, 0.1f, -0.9f, 0.9f, 0.9f}, white, two);     // counter-clockwise
-    draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 7, 255, 0));
-    draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+    // Which face each state reaches. The left triangle is clockwise on the target (y down), the right one
+    // counter-clockwise. D3D's front faces are the clockwise ones unless front_ccw, which the renderer sets while
+    // drawing into a texture (Unity's projection flip there turns the winding). Each case runs on the render target
+    // and on the back buffer (its own S8D24 surface), with front_ccw false and true:
+    // - two-sided stencil: front faces Replace (7), back faces Zero, the stencil starting at 1, then red where 7 and
+    //   green where 0;
+    // - Cull Back, then Cull Front: only the front, then only the back face draws.
+    const float left_tri[6] = {-0.9f, 0.9f, -0.1f, 0.9f, -0.9f, -0.9f};  // clockwise on the target
+    const float right_tri[6] = {0.1f, 0.9f, 0.1f, -0.9f, 0.9f, 0.9f};    // counter-clockwise
     // (16,16) is inside the left triangle, (48,16) inside the right one; the bottom centres are outside both.
-    expect(rt.get(), "two-sided (front Replace 7, back Zero)", {red, green, black, black});
+    for (int target = 0; target < 2; target++) {
+        gfx::Texture* color = target == 0 ? rt.get() : nullptr;
+        gfx::Texture* depth = target == 0 ? ds.get() : nullptr;
+        for (int ccw = 0; ccw < 2; ccw++) {
+            const std::string where = std::string(target == 0 ? "render target" : "back buffer") +
+                                      (ccw ? ", front_ccw" : "");
+            const uint8_t* cw_face = ccw ? green : red;  // what the clockwise (left) triangle should leave
+            const uint8_t* ccw_face = ccw ? red : green;
+            dev->set_render_target(color, depth);
+            dev->clear(true, clear_black, true, 0, true, 1);
+            gfx::PipelineState two = state(Always, Replace, 7, 255, 255, false);
+            two.stencil.back.pass = Zero;
+            two.front_ccw = ccw != 0;
+            draw(std::vector<float>(left_tri, left_tri + 6), white, two);
+            draw(std::vector<float>(right_tri, right_tri + 6), white, two);
+            draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 7, 255, 0));
+            draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+            expect(color, "two-sided (front Replace 7, back Zero), " + where, {cw_face, ccw_face, black, black});
+
+            for (uint8_t cull = 2; cull >= 1; cull--) {  // ShaderLab's CullMode: 1 Front, 2 Back
+                dev->set_render_target(color, depth);
+                dev->clear(true, clear_black, true, 0, true, 0);
+                gfx::PipelineState st = state(Always, Keep, 0, 255, 0);
+                st.stencil.enabled = false;
+                st.cull = cull;
+                st.front_ccw = ccw != 0;
+                draw(std::vector<float>(left_tri, left_tri + 6), white, st);
+                draw(std::vector<float>(right_tri, right_tri + 6), white, st);
+                const bool cw_drawn = (cull == 2) != (ccw != 0);  // Back keeps the front face
+                expect(color, std::string(cull == 2 ? "Cull Back, " : "Cull Front, ") + where,
+                       {cw_drawn ? white : black, cw_drawn ? black : white, black, black});
+            }
+        }
+    }
 
     // A depth target no stencil draw has used yet: a camera's clear (stencil 0) and plain draws make no stencil call.
     // Then its first mask starts mid-scene, and its stencil survives a switch to another target and back, as D3D11
@@ -894,7 +929,8 @@ void probe_stencil(gfx::Device* dev) {
     dev->set_render_target(nullptr, nullptr);
     std::string list;
     for (const std::string& b : bad) list += "; " + b;
-    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided, kept across a "
+    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided and culling on "
+                       "both windings (render target and back buffer), kept across a "
                        "target switch and a read-back, no calls without a stencil user, depth under a new mask, depth "
                        "and stencil kept after a counted split, no depth target" + list);
 }

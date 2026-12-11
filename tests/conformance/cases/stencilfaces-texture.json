@@ -1,0 +1,6 @@
+{
+  "probe": "stencilfaces",
+  "case": "texture",
+  "fps": 50,
+  "graphics": true
+}

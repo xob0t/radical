@@ -2760,8 +2760,10 @@ void GxmDevice::check_lost(bool tests_depth, bool tests_stencil) {
 
 // Whether GXM's two-sided "front" state applies to clockwise primitives in window space (y down), the winding
 // sceGxmSetCullMode names. D3D's front faces are clockwise there unless front_ccw (the cull mapping in draw()). The
-// stencil probe (hosts/vita/main.cpp) checks which face each state reaches.
-constexpr bool kGxmFrontIsClockwise = false;
+// stencil probe (hosts/vita/main.cpp) checks which face each state reaches, on a render target and on the back buffer,
+// with front_ccw false and true: on a console the front state reaches the clockwise triangles, the ones
+// SCE_GXM_CULL_CW removes. front_ccw already carries the render-to-texture flip, so no other target-dependent swap.
+constexpr bool kGxmFrontIsClockwise = true;
 
 void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
                             int bias_units, SceGxmPolygonMode mode) {
