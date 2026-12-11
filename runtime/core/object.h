@@ -557,6 +557,9 @@ public:
     // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
     // event.
     int64_t hold_pass = -1;
+    // Play() made or restarted the graph and it hasn't been evaluated yet: Unity evaluates a played graph (its activation
+    // and animation tracks) in its first directors' pass (hold_pass), not inside Play().
+    bool eval_pending = false;
 
     Object* playable_asset() const;
     void set_playable_asset(Object* o);

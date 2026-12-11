@@ -1973,6 +1973,14 @@ void update_directors(const std::string& where) {
         pd = live_director(id);
         // DirectorUpdateMode.Manual: only the game's Evaluate() moves it; the pass leaves its pose alone.
         if (!pd || pd->destroying || pd->play_state != 1 || pd->update_mode == 3) continue;
+        if (pd->eval_pending && pd->hold_pass <= g_director_pass) {
+            // Its first pass since Play(): the graph's first evaluation, at its start time (director_play).
+            pd->eval_pending = false;
+            icalls::set_phase(where + " PlayableDirector");
+            evaluate_director_interval(pd, -1.0, pd->time);
+            pd = live_director(id);
+            if (!pd || pd->destroying || pd->play_state != 1) continue;
+        }
         // The first pass after Play() holds its start time, as Unity's (a 16.5 s Timeline played on frame N at 50 fps
         // stops on frame N + 826, not N + 825; director_play).
         if (pd->hold_pass >= g_director_pass) continue;
@@ -4224,7 +4232,12 @@ void director_play(PlayableDirector* pd) {
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
     pd = live_director(pd_id);
-    if (pd && !pd->destroying && pd->play_state == 1) evaluate_director_interval(pd, -1.0, pd->time);
+    if (!pd || pd->destroying || pd->play_state != 1) return;
+    // Unity applies the played graph in that first pass (update_directors), after the scripts' Update and the Start of
+    // scripts enabled with it, not inside Play(): what an activation track turns on wakes there. A Manual director has
+    // no update pass and is applied at once.
+    if (pd->update_mode == 3) evaluate_director_interval(pd, -1.0, pd->time);
+    else pd->eval_pending = true;
 }
 
 void director_stop(PlayableDirector* pd) {
