@@ -107,6 +107,11 @@ namespace radical::vita_bench {
 bool run_gpu_bench(gfx::Device* dev);
 }
 #endif
+#ifdef RADICAL_VITA_SUBMIT_BENCH
+namespace radical::vita_bench {
+bool run_submit_bench(gfx::Device* dev);
+}
+#endif
 
 namespace {
 
@@ -1204,6 +1209,16 @@ int main() {
     {
         // The GXM fill benchmark instead of the probes (hosts/vita/gpu_bench.cpp).
         const bool ok = vita_bench::run_gpu_bench(dev);
+        RLOG("host", "RESULT %s", ok ? "PASS" : "FAIL");
+        log_close();
+        sceKernelExitProcess(0);
+        return 0;
+    }
+#endif
+#ifdef RADICAL_VITA_SUBMIT_BENCH
+    {
+        // The GXM submission benchmark instead of the probes (hosts/vita/submit_bench.cpp).
+        const bool ok = vita_bench::run_submit_bench(dev);
         RLOG("host", "RESULT %s", ok ? "PASS" : "FAIL");
         log_close();
         sceKernelExitProcess(0);

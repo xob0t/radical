@@ -51,6 +51,13 @@ void limit_cdram_for_tests(size_t free_bytes);
 bool finish_for_tests();
 // For the GPU benchmark: depth/stencil targets made from now on go to CDRAM (true) or LPDDR (false, the default).
 void set_depth_memory_for_tests(bool cdram);
+// For the submission benchmark (hosts/vita/submit_bench.cpp): the device's SceGxmContext (null without a device), and
+// a way to tell the device that something other than its own draws set state on it, so its next draw sets it all.
+void* context_for_tests();
+void forget_state_for_tests();
+// The patched SceGxmVertexProgram / SceGxmFragmentProgram the device's last draw bound, and a texture's SceGxmTexture.
+void bound_programs_for_tests(const void*& vertex, const void*& fragment);
+const void* texture_for_tests(Texture* t);
 // TEST-ONLY, before the device starts: the CDRAM heap's kernel blocks may hold `bytes` at most, 0 for no cap; a block
 // past it fails as a refused sceKernelAllocMemBlock does. Vita3K hands out more CDRAM than it reports free, so this is
 // how a run there meets a console's limit. Only a host built with test controls sets it (hosts/vita/game_main.cpp).
