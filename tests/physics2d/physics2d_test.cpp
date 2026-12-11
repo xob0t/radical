@@ -20,6 +20,7 @@
 //   mirrored, scaled Transform; the spring from each step's effective mass; in-place changes; breaking.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -2063,6 +2064,74 @@ int main() {
         }
         expect(enters >= 3 && exits >= 2 && identical,
                "overlap certificates: tiny and large steps, turning, a concave wall and an area match the full scan");
+    }
+
+    // 23. Pose sync's kept walk below a body: colliders under a moving, turning body (two and three Transforms below
+    //     it, scaled and turned), whose locals change now and then, which are reparented under the body and out from
+    //     under it, give the same fixtures (when each was rebuilt, and its collider-to-body affine bit for bit) as the
+    //     uncached walk, step for step.
+    {
+        auto run = [&](bool cache_enabled) -> std::vector<uint32_t> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            GameObject* root = make_go("root", {3.0f, -2.0f, 0.0f}, 0);
+            root->transform()->set_rotation({0.0f, 0.0f, std::sin(0.2f), std::cos(0.2f)});
+            GameObject* body_go = make_go("body", {0.0f, 0.0f, 0.0f}, 0);
+            body_go->transform()->set_parent(root->transform(), false);
+            Rigidbody2D* rb = add_body(body_go, 1);
+            GameObject* mid = make_go("mid", {0.7f, 0.2f, 0.0f}, 0);
+            mid->transform()->set_parent(body_go->transform(), false);
+            mid->transform()->local_scale = {1.5f, 0.75f, 1.0f};
+            mid->transform()->mark_transform_changed();
+            mid->transform()->set_rotation({0.0f, 0.0f, std::sin(0.35f), std::cos(0.35f)});
+            GameObject* leaf = make_go("leaf", {0.0f, 0.0f, 0.0f}, 0);
+            leaf->transform()->set_parent(mid->transform(), false);
+            leaf->transform()->set_local_position({0.4f, -0.3f, 0.0f});
+            GameObject* side = make_go("side", {0.0f, 0.0f, 0.0f}, 0);
+            side->transform()->set_parent(body_go->transform(), false);
+            side->transform()->set_local_position({-0.5f, 0.9f, 0.0f});
+            Collider2D* on_body = add_box(body_go, {0.5f, 0.5f}, true);
+            Collider2D* on_mid = add_box(mid, {0.6f, 0.3f}, true);
+            Collider2D* on_leaf = add_box(leaf, {0.2f, 0.4f}, true);
+            Collider2D* on_side = add_circle(side, 0.25f);
+            on_side->is_trigger = true;
+            set_body_velocity(rb, {1.3f, -0.4f});
+            set_body_angular_velocity(rb, 75.0f);
+            const Collider2D* cols[] = {on_body, on_mid, on_leaf, on_side};
+            std::vector<uint32_t> log;
+            auto step = [&](float dt) {
+                fixed_update(dt);
+                for (const Collider2D* c : cols) {
+                    uint32_t bits[6];
+                    std::memcpy(bits, &c->built_relative, sizeof bits);
+                    log.push_back(c->build_seq);
+                    log.insert(log.end(), bits, bits + 6);
+                }
+            };
+            for (int i = 0; i < 20; i++) step(0.02f);
+            for (int i = 0; i < 200; i++) {
+                if (i % 37 == 5) {
+                    mid->transform()->local_scale = {1.5f + 0.01f * i, 0.75f, 1.0f};
+                    mid->transform()->mark_transform_changed();
+                }
+                if (i % 53 == 11) leaf->transform()->set_local_position({0.4f, -0.3f + 0.002f * i, 0.0f});
+                if (i == 120) leaf->transform()->set_parent(side->transform(), false);  // still under the body, same locals
+                if (i == 160) side->transform()->set_parent(root->transform(), true);   // out from under it
+                step(0.02f * 0.03f);  // a hit-stop's catch-up
+            }
+            for (int i = 0; i < 20; i++) step(0.02f);
+            destroy(leaf);
+            destroy(side);
+            destroy(mid);
+            destroy(body_go);
+            destroy(root);
+            return log;
+        };
+        const std::vector<uint32_t> ref = run(false);
+        const std::vector<uint32_t> opt = run(true);
+        expect(!ref.empty() && ref == opt,
+               "pose sync's kept walk below a body: the same rebuilds and collider-to-body affines as the full walk");
     }
 
     if (g_failures) {
