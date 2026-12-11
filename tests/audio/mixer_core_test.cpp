@@ -1,5 +1,6 @@
 // Core audio mixer, playback, scheduling, FSB5 validation, Vorbis setup, and output recovery tests.
 #include "mixer_test_common.h"
+#include "audio/fp_flush.h"
 
 namespace {
 
@@ -1013,10 +1014,10 @@ void test_bus_reverb_and_sends() {
         check(std::fabs(rig.l(3000) - 0.2f) < 2e-3f, "reverb dry -6 dB, wet off: got %.4f, want 0.2", double(rig.l(3000)));
     }
 
-    // 2b. Reverbs off (MixerConfig::reverb_divisor 0): the dry level still applies, and nothing follows the sound.
+    // 2b. Reverbs off (MixerConfig::reverbs_off): the dry level still applies, and nothing follows the sound.
     {
         MixerConfig cfg = Rig::cfg(kRate, 32, 512);
-        cfg.reverb_divisor = 0;
+        cfg.reverbs_off = true;
         Rig rig(cfg);
         rig.mixer.set_bus(3, 0, 1.0f, 1.0f);
         Mixer::BusEffect fx;
@@ -1034,15 +1035,104 @@ void test_bus_reverb_and_sends() {
               double(rig.l(4096 + 4800)));
     }
 
+    // 2c. Sends turned on and off on a bus that carries nothing give their slots back: twelve targets in turn, each
+    //     on then off with blocks mixed between, then one more is accepted and carries a signal.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(1, 0, 1.0f, 0.0f);
+        for (int t = 20; t < 32; t++) rig.mixer.set_bus(t, 0, 1.0f, 1.0f);
+        bool all = true;
+        for (int t = 20; t < 32; t++) {
+            all = rig.mixer.set_bus_send(1, t, 0.5f) && all;
+            rig.run(1024);
+            rig.mixer.set_bus_send(1, t, 0.0f);
+            rig.run(1024);
+        }
+        check(all, "sends on and off in turn on a silent bus are all accepted");
+        const bool last = rig.mixer.set_bus_send(1, 40, 0.5f);
+        rig.mixer.set_bus(40, 0, 1.0f, 1.0f);
+        Source s;
+        s.clip = dc_clip("reclaim_dc", 8192, 0.4f);
+        rig.mixer.set_source_bus(s, 1, 1.0f);
+        rig.mixer.play(s);
+        const int64_t at = int64_t(rig.out.size() / 2);
+        rig.run(8192);
+        check(last && std::fabs(rig.l(at + 4000) - 0.2f) < 2e-3f,
+              "after them a new send is accepted and carries the bus: %.4f, want 0.2", double(rig.l(at + 4000)));
+        check(rig.mixer.sends_refused() == 0, "the mixer refused no send (%llu)",
+              (unsigned long long)rig.mixer.sends_refused());
+        // Eight sends on at once fill the bus; a ninth is refused, and accepted once one is off.
+        for (int t = 20; t < 27; t++) rig.mixer.set_bus_send(1, t, 0.1f);
+        const bool ninth = rig.mixer.set_bus_send(1, 27, 0.1f);
+        rig.mixer.set_bus_send(1, 20, 0.0f);
+        const bool again = rig.mixer.set_bus_send(1, 27, 0.1f);
+        check(!ninth && again, "a ninth send is refused (%d), and accepted once one is off (%d)", int(!ninth), int(again));
+    }
+
+    // 2d. A send that would close a cycle is refused: into the bus's own parent chain, or back along another send.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(7, 8, 1.0f, 1.0f);  // 7 -> parent 8
+        rig.mixer.set_bus(8, 0, 1.0f, 1.0f);
+        rig.mixer.set_bus(9, 0, 1.0f, 1.0f);
+        rig.mixer.set_bus(10, 0, 1.0f, 1.0f);
+        const bool up = rig.mixer.set_bus_send(8, 7, 0.5f);  // 8 sends into 7, which feeds 8
+        const bool fwd = rig.mixer.set_bus_send(9, 10, 0.5f);
+        const bool back = rig.mixer.set_bus_send(10, 9, 0.5f);
+        rig.run(2048);
+        check(!up && fwd && !back && rig.mixer.sends_refused() == 0,
+              "a send closing a cycle is refused (into its parent's child %d, back along a send %d), a plain one isn't (%d)",
+              int(!up), int(!back), int(fwd));
+    }
+
+    // 2e. A bus's effect chain changes as one edit: a block mixed between ClearBusEffects and the adds after it (the
+    //     mixer thread runs any time) still has the old chain, so the dry level never jumps.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(11, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.wet_db = -80.0f;
+        fx.reverb.dry_db = -6.0206f;
+        rig.mixer.add_bus_effect(11, fx);
+        Source s;
+        s.clip = dc_clip("atomic_dc", 16384, 0.4f);
+        rig.mixer.set_source_bus(s, 11, 1.0f);
+        rig.mixer.play(s);
+        rig.run(4096);
+        rig.mixer.clear_bus_effects(11, false);  // a snapshot changing the reverb: clear, then add again
+        std::vector<float> mid(2048);
+        rig.mixer.render(mid.data(), 1024);  // the mixer thread, between the two calls
+        rig.mixer.add_bus_effect(11, fx);
+        rig.run(4096);
+        float lo = 1.0f, hi = 0.0f;
+        for (int i = 0; i < 1024; i++) lo = std::min(lo, mid[size_t(2 * i)]), hi = std::max(hi, mid[size_t(2 * i)]);
+        check(std::fabs(lo - 0.2f) < 2e-3f && std::fabs(hi - 0.2f) < 2e-3f && std::fabs(rig.l(4096 + 3000) - 0.2f) < 2e-3f,
+              "an effect chain edit is atomic: between its calls the block stays at %.4f..%.4f, after %.4f (want 0.2)",
+              double(lo), double(hi), double(rig.l(4096 + 3000)));
+    }
+
+    // 2f. Denormals: the mixer's blocks flush them to zero (x86), so decaying filter states cost nothing extra.
+    {
+        volatile float a = 1e-30f, b = 1e-10f;
+        float inside;
+        {
+            const ScopedFlushDenormals scope;
+            inside = a * b;
+        }
+        const float outside = a * b;
+#if defined(RADICAL_AUDIO_HAS_FTZ)
+        check(inside == 0.0f && outside != 0.0f, "flush-to-zero in the mixer's scope (%g) and not outside it (%g)",
+              double(inside), double(outside));
+#else
+        check(true, "no flush-to-zero control on this CPU (%g %g)", double(inside), double(outside));
+#endif
+    }
+
     // 3. A click into a wet-only reverb: a tail that goes on after the source has ended (the bus has no voice in it),
     //    decays at the set decay time (60 dB in decay_ms), and dies faster with a shorter decay.
-    for (float decay_ms : {1000.0f, 2500.0f, -1000.0f}) {
-        // A negative decay here: 1000 ms with the tank at half rate (MixerConfig::reverb_divisor 2).
-        const bool half = decay_ms < 0;
-        decay_ms = std::fabs(decay_ms);
-        MixerConfig cfg = Rig::cfg(kRate, 32, 512);
-        cfg.reverb_divisor = half ? 2 : 1;
-        Rig rig(cfg);
+    for (float decay_ms : {1000.0f, 2500.0f}) {
+        Rig rig(kRate);
         rig.mixer.set_bus(4, 0, 1.0f, 1.0f);
         Mixer::BusEffect fx;
         fx.kind = Mixer::BusEffect::Kind::Reverb;
@@ -1061,8 +1151,8 @@ void test_bus_reverb_and_sends() {
         const double slope = (a - b) / 0.3;  // dB per second
         const double want = 60.0 / (decay_ms / 1000.0);
         check(a > -90.0 && slope > want * 0.7 && slope < want * 1.3,
-              "reverb decay %.0f ms%s: the tail goes on with the bus empty (%.1f dB) and falls %.1f dB/s (want %.1f)",
-              double(decay_ms), half ? " (half rate)" : "", a, slope, want);
+              "reverb decay %.0f ms: the tail goes on with the bus empty (%.1f dB) and falls %.1f dB/s (want %.1f)",
+              double(decay_ms), a, slope, want);
         check(rms_db(rig, kRate * 3 - 4800, kRate * 3) < a - 30.0, "reverb %.0f ms: the tail dies away",
               double(decay_ms));
     }

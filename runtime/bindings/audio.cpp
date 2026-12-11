@@ -526,10 +526,12 @@ RADICAL_ICALL(
     m->add_bus_effect(bus_id, fx);
 }
 
-RADICAL_ICALL("Radical.Audio::SetBusSend(System.Int32,System.Int32,System.Single)", void, radical_audio_set_bus_send,
+// False when a new send is refused (no slot left on the bus, or it would close a cycle): the caller may try again.
+RADICAL_ICALL("Radical.Audio::SetBusSend(System.Int32,System.Int32,System.Single)", bool, radical_audio_set_bus_send,
               (int32_t bus_id, int32_t target_bus_id, float gain)) {
     audio::MainCall timed;
-    if (audio::Mixer* m = audio::mixer()) m->set_bus_send(bus_id, target_bus_id, gain);
+    audio::Mixer* m = audio::mixer();
+    return m != nullptr && m->set_bus_send(bus_id, target_bus_id, gain);
 }
 
 RADICAL_ICALL("Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,System.Single)", void,

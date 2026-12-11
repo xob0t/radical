@@ -51,21 +51,19 @@ int frames_of(float ms, int rate) { return std::max(1, int(std::lround(ms * 0.00
 
 }  // namespace
 
-int Reverb::pre_capacity_for(int rate, const ReverbParams& p, int divisor) {
-    if (divisor <= 0) return 0;  // off: no delays
+int Reverb::pre_capacity_for(int rate, const ReverbParams& p, bool off) {
+    if (off) return 0;  // no delays
     if (rate <= 0) rate = 48000;
-    rate /= std::clamp(divisor, 1, 4);
     const float pre_ms = clampf(p.early_delay_ms, 0.0f, 300.0f, 20.0f) + clampf(p.late_delay_ms, 0.0f, 100.0f, 40.0f);
     return std::max(frames_of(pre_ms + kTapMs[kTaps - 1] + 30.0f, rate) + 1, frames_of(50.0f, rate));
 }
 
-Reverb::Reverb(int rate, const ReverbParams& p, int divisor)
-    : off_(divisor <= 0), decim_(std::clamp(divisor, 1, 4)), rate_((rate > 0 ? rate : 48000) / std::clamp(divisor, 1, 4)) {
+Reverb::Reverb(int rate, const ReverbParams& p, bool off) : off_(off), rate_(rate > 0 ? rate : 48000) {
     if (off_) {
         configure(p);
         return;
     }
-    pre_len_ = pre_capacity_for(rate_, p, 1);
+    pre_len_ = pre_capacity_for(rate_, p);
     pre_.reset(new float[size_t(pre_len_)]());
     int total = 0;
     for (int i = 0; i < kLines; i++) {
@@ -156,9 +154,6 @@ void Reverb::clear() {
     }
     high_cut_[0].z = high_cut_[1].z = shelf_.z = 0.0f;
     pre_pos_ = 0;
-    acc_ = 0.0f;
-    phase_ = 0;
-    prev_l_ = prev_r_ = cur_l_ = cur_r_ = 0.0f;
     out_peak_ = 0.0f;
     quiet_frames_ = INT64_MAX / 2;
 }
@@ -167,7 +162,7 @@ bool Reverb::ringing() const {
     if (off_) return false;
     int longest = 0;
     for (int i = 0; i < kLines; i++) longest = std::max(longest, line_len_[i]);
-    return out_peak_ > kSilent || quiet_frames_ < (int64_t(pre_len_) + longest + rate_ / 20) * decim_;
+    return out_peak_ > kSilent || quiet_frames_ < int64_t(pre_len_) + longest + rate_ / 20;
 }
 
 void Reverb::step(float x, float& wl, float& wr) {
@@ -238,28 +233,22 @@ void Reverb::process(float* stereo, int n) {
         if (std::fabs(x) > 1e-7f) quiet_frames_ = 0;
         else quiet_frames_++;
         float wl, wr;
-        if (decim_ == 1) {
-            step(x, wl, wr);
-        } else {
-            // At a lower rate: the input averaged over `decim_` frames, the output a line between the tank's last two
-            // outputs (one tank frame behind).
-            acc_ += x;
-            if (++phase_ == decim_) {
-                prev_l_ = cur_l_;
-                prev_r_ = cur_r_;
-                step(acc_ / float(decim_), cur_l_, cur_r_);
-                acc_ = 0.0f;
-                phase_ = 0;
-            }
-            const float t = float(phase_) / float(decim_);
-            wl = prev_l_ + (cur_l_ - prev_l_) * t;
-            wr = prev_r_ + (cur_r_ - prev_r_) * t;
-        }
+        step(x, wl, wr);
         peak = std::max(peak, std::max(std::fabs(wl), std::fabs(wr)));
         stereo[2 * i] = dry_ * l + wet_ * wl;
         stereo[2 * i + 1] = dry_ * r + wet_ * wr;
     }
     out_peak_ = peak;
+    // The recursive filters' states decay towards subnormals once their input goes quiet; on a CPU that doesn't flush
+    // them (the mixer sets flush-to-zero on x86, mixer.cpp) they would cost far more per sample. Far below audibility,
+    // set them to zero.
+    auto flush = [](OnePole& f) {
+        if (std::fabs(f.z) < 1e-20f) f.z = 0.0f;
+    };
+    for (OnePole& f : damp_) flush(f);
+    flush(high_cut_[0]);
+    flush(high_cut_[1]);
+    flush(shelf_);
 }
 
 }  // namespace radical::audio

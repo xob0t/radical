@@ -79,6 +79,7 @@ struct Rig {
         return c;
     }
     void run(int64_t frames) {
+        mixer.flush_staged();  // as audio::update_frame does once a frame
         size_t at = out.size();
         out.resize(at + size_t(frames) * 2);
         mixer.render(&out[at], int(frames));

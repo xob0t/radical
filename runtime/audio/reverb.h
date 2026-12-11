@@ -36,11 +36,9 @@ class Reverb {
 public:
     static constexpr int kLines = 8;
 
-    // Sizes its delays for `rate` and for pre-delays up to the larger of `p`'s and 50 ms. Allocates. With `divisor` 2
-    // the tank runs at half the rate (half the work and memory; the wet path then holds nothing above a quarter of
-    // `rate`); with 0 there is no tank, only the dry level (nothing allocated, no tail): the mixer's choice for slow
-    // CPUs (MixerConfig::reverb_divisor).
-    Reverb(int rate, const ReverbParams& p, int divisor = 1);
+    // Sizes its delays for `rate` and for pre-delays up to the larger of `p`'s and 50 ms. Allocates. `off`: no tank,
+    // only the dry level (nothing allocated, no tail), the mixer's choice for slow CPUs (MixerConfig::reverbs_off).
+    Reverb(int rate, const ReverbParams& p, bool off = false);
     ~Reverb();
     Reverb(const Reverb&) = delete;
     Reverb& operator=(const Reverb&) = delete;
@@ -54,9 +52,9 @@ public:
     // The tank still sounds: the input was non-silent within the pre-delay and the longest line, or the last output
     // was above -100 dB. A bus with a ringing reverb is processed even when nothing plays into it, for its tail.
     bool ringing() const;
-    // The pre-delay it was sized for, in tank frames; and what a Reverb made for `p` at `rate` would be sized for.
+    // The pre-delay it was sized for, in frames; and what a Reverb made for `p` at `rate` would be sized for.
     int pre_capacity() const { return pre_len_; }
-    static int pre_capacity_for(int rate, const ReverbParams& p, int divisor = 1);
+    static int pre_capacity_for(int rate, const ReverbParams& p, bool off = false);
     // Bytes its delays hold.
     size_t bytes() const { return off_ ? 0 : delay_bytes(); }
 
@@ -84,11 +82,7 @@ private:
     size_t delay_bytes() const;
 
     bool off_ = false;
-    int decim_ = 1;
-    int rate_;  // the tank's rate
-    float acc_ = 0.0f;  // decim_ > 1: the input frames gathered for the next tank frame, and how many
-    int phase_ = 0;
-    float prev_l_ = 0.0f, prev_r_ = 0.0f, cur_l_ = 0.0f, cur_r_ = 0.0f;
+    int rate_;
     // Mono pre-delay: early taps and the late reverb's input are read from it.
     std::unique_ptr<float[]> pre_;
     int pre_len_ = 0, pre_pos_ = 0;
