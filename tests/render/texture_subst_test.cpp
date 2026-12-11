@@ -15,6 +15,7 @@
 #include "render/texture_subst.h"
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
+#include "test_assert.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -159,8 +160,8 @@ void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std:
 }  // namespace
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / ("radical-texture-subst-test-" + std::to_string(std::rand()));
-    fs::remove_all(root);
+    radical::test::TempDir tmp("radical-texture-subst-test-");
+    const fs::path root = tmp.path();
     const fs::path data = root / "Game_Data";
     fs::create_directories(data);
     using texture_subst::Load;
@@ -289,7 +290,6 @@ int main() {
         expect(!r->unload_asset_data() && r->pixels.size() == 16, "UnloadAsset: a texture a script changed keeps it");
     }
 
-    fs::remove_all(root);
     if (g_failed) return 1;
     std::printf("texture_subst: all passed\n");
     return 0;

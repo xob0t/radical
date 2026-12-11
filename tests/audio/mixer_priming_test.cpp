@@ -157,7 +157,9 @@ void prime_tests() {
         const double waited = now_seconds() - t0;
         int primed = 0;
         for (const auto& c : clips) primed += c->primed();
-        check(clips.back()->ready() && !clips.back()->primed() && primed < 10 && waited < 0.2,
+        // primed < 10 is the order; the time only has to tell "read for the play" from "read after the 39 primes"
+        // (~1 s at 25 ms a read), with room for a loaded machine (parallel ctest, a 2-vCPU VM): under 0.5 s.
+        check(clips.back()->ready() && !clips.back()->primed() && primed < 10 && waited < 0.5,
               "a Play of the last of 40 clips queued to be primed (25 ms a read): read for the play in %.0f ms, %d "
               "primed before it", waited * 1000, primed);
         wait_for([&] { return rig.mixer.prime_stats().primed + rig.mixer.prime_stats().played_first == 40; });
@@ -277,7 +279,9 @@ void prime_review_tests() {
         const double t0 = now_seconds();
         wait_for([&] { return b->ready(); });
         const double waited = now_seconds() - t0;
-        check(b->ready() && waited < 0.1 && a_bytes->reads.load() == 0,
+        // Not woken, the Play would wait out the 0.9 s foreground read below; under 0.4 s tells them apart with room
+        // for a loaded machine.
+        check(b->ready() && waited < 0.4 && a_bytes->reads.load() == 0,
               "a Play while the loader waits to prime: its clip is read in %.0f ms; the prime hasn't read", waited * 1000);
         std::this_thread::sleep_for(std::chrono::milliseconds(900));
         const bool held = a_bytes->reads.load() == 0 && a->state() == ClipAudio::State::Pending;

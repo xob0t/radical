@@ -1,6 +1,7 @@
 // Unit tests for runtime/core/data_pack_check.{h,cpp}: on-device boot-time staged data & texture-pack verification.
 #include "core/data_pack_check.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -34,8 +35,12 @@ const std::string kDigestA = "0123456789abcdef0123456789abcdef0123456789abcdef01
 const std::string kDigestB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 const std::string kDigestC = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+// A folder of this process's own (the callers remove it): two ctest runs at once never share one.
 fs::path make_temp_dir(const char* name) {
-    fs::path dir = fs::temp_directory_path() / (std::string("radical_data_pack_check_") + name);
+    static int seq = 0;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path dir = fs::temp_directory_path() / (std::string("radical_data_pack_check_") + name + "_" +
+                                                std::to_string(stamp) + "_" + std::to_string(seq++));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);

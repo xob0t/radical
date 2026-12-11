@@ -11,6 +11,12 @@
 #include <sstream>
 #include <string>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace radical::icalls {
 void* registered_for_test(const char* name);
 }  // namespace radical::icalls
@@ -87,17 +93,28 @@ inline int summary(const char* suite = nullptr) {
     return g_failures ? 1 : 0;
 }
 
-// RAII unique temporary directory under the system temp folder, removed on destruction.
+// RAII unique temporary directory under the system temp folder, removed on destruction. Unique per process and per
+// instance (pid, clock stamp, sequence number; an existing directory is never reused), so the same test run by two
+// ctest invocations at once (worktrees, gate agents) never shares or deletes the other's files. Use it for every
+// test's scratch files instead of a fixed name under temp_directory_path() (std::rand() is unseeded: same name).
 class TempDir {
 public:
     explicit TempDir(const char* prefix = "radical-test-") {
         static std::atomic<uint64_t> seq{0};
         const auto stamp = static_cast<uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch().count());
-        const auto base = std::filesystem::temp_directory_path();
-        for (int attempt = 0; attempt < 64; attempt++) {
+#ifdef _WIN32
+        const long pid = long(_getpid());
+#else
+        const long pid = long(getpid());
+#endif
+        std::error_code tec;
+        const auto base = std::filesystem::temp_directory_path(tec);
+        if (!tec) sweep_stale(base, prefix);
+        for (int attempt = 0; attempt < 64 && !tec; attempt++) {
             const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
-            auto candidate = base / (std::string(prefix) + std::to_string(stamp) + "-" + std::to_string(id));
+            auto candidate = base / (std::string(prefix) + std::to_string(pid) + "-" + std::to_string(stamp) + "-" +
+                                     std::to_string(id));
             std::error_code ec;
             if (std::filesystem::create_directories(candidate, ec) && !ec) {
                 path_ = std::move(candidate);
@@ -120,6 +137,32 @@ public:
     std::string string() const { return path_.string(); }
 
 private:
+    // A test that keeps a file open until it exits (the AssetDatabase on Windows) can't remove its folder; remove
+    // this prefix's folders left a day ago or more, so unique names don't pile up in the temp folder. A day is far
+    // longer than any test, so no running test's folder goes.
+    static void sweep_stale(const std::filesystem::path& base, const std::string& prefix) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+        for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+            // Only TempDir's own names: the prefix, then <pid>-<stamp>-<seq>.
+            int dashes = 0;
+            bool ours = true;
+            for (size_t i = prefix.size(); i < name.size() && ours; i++) {
+                if (name[i] == '-') ours = ++dashes <= 2 && name[i - 1] != '-' && i != prefix.size();
+                else ours = name[i] >= '0' && name[i] <= '9';
+            }
+            if (!ours || dashes != 2 || name.back() == '-') continue;
+            std::error_code wec;
+            const auto when = fs::last_write_time(it->path(), wec);
+            if (wec || when > cutoff) continue;
+            std::error_code rec;
+            fs::remove_all(it->path(), rec);
+        }
+    }
+
     std::filesystem::path path_;
 };
 

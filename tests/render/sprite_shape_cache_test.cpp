@@ -216,6 +216,9 @@ Material* make_sprite_material(RecordingDevice& dev) {
 Camera* make_camera(GameObject*& out_go) {
     out_go = new GameObject();
     auto* t = new Transform();
+    // At z = -10, as Unity's default 2D camera: the cull takes the camera's own view and projection (radical#479), so
+    // a camera at z = 0 would have the shapes (z = 0) in front of its 0.3 near plane, culled.
+    t->local_position = {0.0f, 0.0f, -10.0f};
     out_go->add_component(t);
     auto* cam = new Camera();
     cam->orthographic = true;
@@ -229,6 +232,7 @@ Camera* make_camera(GameObject*& out_go) {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line before it
     RecordingDevice dev;
     set_device_for_test(&dev);
 
@@ -333,6 +337,12 @@ int main() {
         expect_eq(dev.draws[1].index_count, 6u, "edge segment draws 6 indices");
         expect_eq(dev.draws[1].first_index - dev.draws[0].first_index, 3u, "edge segment starts at index 3");
         expect(dev.draws[1].ps_tex0 == tex_edge->gpu(), "edge segment binds sprite texture");
+    }
+
+    if (dev.draws.size() != 2) {
+        // The rest reads these draws: stop with the failures above rather than index past them.
+        set_device_for_test(nullptr);
+        return radical::test::summary("sprite_shape_cache");
     }
 
     // 2. Second render reuses cached VB/IB with ZERO buffer writes.

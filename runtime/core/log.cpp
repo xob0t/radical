@@ -1051,6 +1051,11 @@ bool log_console_running_for_test() { return g().console.started.load(); }
 void log_fail_writer_start_for_test(bool fail) { g_fail_writer_start.store(fail); }
 void log_set_cv_notify_hook_for_test(LogCvNotifyHookForTest hook) { g_cv_notify_hook.store(hook, std::memory_order_release); }
 unsigned long long log_dropped_for_test() { return g().dropped.load(std::memory_order_relaxed); }
+unsigned long long log_room_waits_for_test() {
+    Log& s = g();
+    QLock lock(s);
+    return s.waits;
+}
 void log_set_inflight_hook_for_test(LogInflightHookForTest hook) { g_inflight_hook.store(hook, std::memory_order_release); }
 
 bool log_close() {

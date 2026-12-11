@@ -16,14 +16,24 @@
 //   (Evaluate), a track in a gap leaving the tracks before it, a destroyed director's pose released;
 // - Timeline clip timing: extrapolation and its weights, the held last frame, infinite clips, authored mix curves.
 #include <cfloat>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+// Declared here, not through <windows.h>, whose near/far macros would clash with this file's near().
+extern "C" __declspec(dllimport) int __stdcall QueryThreadCycleTime(void* thread, unsigned long long* cycles);
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
+#else
+#include <ctime>
+#endif
 
 #include "animation/animation.h"
 #include "animation/data.h"
@@ -118,6 +128,21 @@ GameObject* make_go(const char* name, Transform* parent) {
 
 void step(int frames, float dt) {
     for (int i = 0; i < frames; i++) anim::update(dt, dt, 1.0f);
+}
+
+// This thread's own CPU time, in arbitrary units (TSC cycles on Windows, ns elsewhere): unlike wall time it doesn't
+// count the time the thread is descheduled, so a perf guard on it holds on a loaded machine. 0 if unavailable.
+uint64_t thread_cpu_ticks() {
+#ifdef _WIN32
+    unsigned long long cycles = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? uint64_t(cycles) : 0;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec ts{};
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec)
+                                                            : 0;
+#else
+    return 0;
+#endif
 }
 
 // A clip that drives nothing, with events (time in seconds, function).
@@ -1528,6 +1553,16 @@ int main() {
 
         // 8. Bulk deactivation stress test: SetActive(false) on a root holding N running Animators
         // must drain note_inactive in O(N) without quadratic re-copy/re-sort per Animator.
+        // A perf guard, made robust to a loaded or slow machine (parallel ctest, a 2-vCPU VM, where a single wall-
+        // clock sample against a fixed 10 ms failed): the drain is measured in the thread's own CPU time, the fastest
+        // of kBulkTrials deactivations, and the check is how it grows from N=500 to N=2000, not an absolute bound.
+        // Linear grows ~4x (3.3-4.6x on PC); the quadratic regression (a re-snapshot per evicted Animator) grows
+        // ~20x (19-22x measured with it put back). Wall time is printed for reference and only bounded far above
+        // any machine's linear drain.
+        constexpr int kBulkTrials = 7;
+        double bulk_best_ms[3] = {};
+        uint64_t bulk_best_cpu[3] = {};
+        int bulk_slot = 0;
         for (int bulk_n : {500, 1000, 2000}) {
             GameObject* bulk_root = make_go("bulk_root", nullptr);
             std::vector<GameObject*> bulk_gos;
@@ -1543,23 +1578,33 @@ int main() {
                 bulk_gos.push_back(g);
                 bulk_anims.push_back(ba);
             }
-            step(1, 0.1f);  // mark all N running (was_active = true)
-            expect(anim::active_animator_index_size() == base_idx + size_t(bulk_n),
-                   "bulk deactivation: all running Animators indexed");
+            double best_ms = 1e9;
+            uint64_t best_cpu = UINT64_MAX;
+            bool all_indexed = true, all_evicted = true, all_restored = true;
+            for (int trial = 0; trial < kBulkTrials; ++trial) {
+                if (trial > 0) bulk_root->set_active_self(true);
+                step(1, 0.1f);  // mark all N running (was_active = true)
+                all_indexed = all_indexed && anim::active_animator_index_size() == base_idx + size_t(bulk_n);
 
-            bulk_root->set_active_self(false);
-            const auto t0 = std::chrono::steady_clock::now();
-            step(1, 0.1f);
-            const auto t1 = std::chrono::steady_clock::now();
-            const double bulk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("bulk deactivation stress (N=%d): %.3f ms\n", bulk_n, bulk_ms);
-            expect(anim::active_animator_index_size() == base_idx,
-                   "bulk deactivation: all Animators evicted after single note_inactive pass");
-            expect(near(bulk_gos.front()->transform()->local_position.x, 0.0f) &&
-                       near(bulk_gos.back()->transform()->local_position.x, 0.0f),
-                   "bulk deactivation: write_defaults_on_disable restored defaults across bulk subtree");
-            // Quadratic regression was ~20 ms on PC for N=2000; linear pass stays well under 10 ms.
-            expect(bulk_ms < 10.0, "bulk deactivation: drain stays O(N) (< 10 ms)");
+                bulk_root->set_active_self(false);
+                const auto t0 = std::chrono::steady_clock::now();
+                const uint64_t c0 = thread_cpu_ticks();
+                step(1, 0.1f);
+                const uint64_t c1 = thread_cpu_ticks();
+                const auto t1 = std::chrono::steady_clock::now();
+                best_ms = std::min(best_ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
+                best_cpu = std::min(best_cpu, c1 - c0);
+                all_evicted = all_evicted && anim::active_animator_index_size() == base_idx;
+                all_restored = all_restored && near(bulk_gos.front()->transform()->local_position.x, 0.0f) &&
+                               near(bulk_gos.back()->transform()->local_position.x, 0.0f);
+            }
+            std::printf("bulk deactivation stress (N=%d): %.3f ms wall, %llu CPU ticks (fastest of %d)\n", bulk_n,
+                        best_ms, (unsigned long long)best_cpu, kBulkTrials);
+            bulk_best_ms[bulk_slot] = best_ms;
+            bulk_best_cpu[bulk_slot++] = best_cpu;
+            expect(all_indexed, "bulk deactivation: all running Animators indexed");
+            expect(all_evicted, "bulk deactivation: all Animators evicted after single note_inactive pass");
+            expect(all_restored, "bulk deactivation: write_defaults_on_disable restored defaults across bulk subtree");
 
             for (Animator* ba : bulk_anims) retire_object(ba);
             for (GameObject* g : bulk_gos) retire_object(g);
@@ -1567,6 +1612,18 @@ int main() {
             flush_graveyard();
             expect(anim::active_animator_index_size() == base_idx,
                    "bulk deactivation: cleanup leaves active index unchanged");
+        }
+        {
+            // Without a thread CPU clock, the fastest wall times; below 0.05 ms at N=500 that ratio is timer noise.
+            const bool have_cpu = bulk_best_cpu[0] > 0 && bulk_best_cpu[2] > 0;
+            const double growth = have_cpu ? double(bulk_best_cpu[2]) / double(bulk_best_cpu[0])
+                                           : bulk_best_ms[2] / std::max(bulk_best_ms[0], 0.05);
+            char what[220];
+            std::snprintf(what, sizeof(what),
+                          "bulk deactivation: drain stays O(N) (N=500 -> 2000: %.1fx in %s, under 10x; %.3f ms wall at "
+                          "N=2000, under 100 ms)",
+                          growth, have_cpu ? "thread CPU time" : "wall time", bulk_best_ms[2]);
+            expect(growth < 10.0 && bulk_best_ms[2] < 100.0, what);
         }
 
         delete drv_early_ctrl;

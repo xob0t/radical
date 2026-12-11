@@ -20,6 +20,7 @@
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 #include "serialize/io.h"
+#include "test_assert.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -624,9 +625,8 @@ int main() {
     // 5. End-to-end Texture2D::gpu() direct streaming upload with MockDevice (RGB24 multi-mip, GXM mip-0 clamp,
     //    unsupported BC7 row-by-row decode, and OOM retry).
     {
-        const fs::path root = fs::temp_directory_path() / "radical_streaming_read_test";
-        std::error_code ec;
-        fs::remove_all(root, ec);
+        radical::test::TempDir tmp("radical_streaming_read_test_");
+        const fs::path root = tmp.path();
         const fs::path data_dir = root / "data";
         const fs::path schema_dir = root / "schemas";
 
@@ -834,7 +834,6 @@ int main() {
         }
 
         render::set_device_for_test(nullptr);
-        fs::remove_all(root, ec);
     }
 
     std::printf("streaming_read tests: %d passed, %d failed\n", g_passed, g_failed);

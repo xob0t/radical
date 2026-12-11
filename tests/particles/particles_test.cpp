@@ -31,6 +31,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "serialize/serialized_file.h"
+#include "test_assert.h"
 
 using namespace radical;
 using namespace radical::particles;
@@ -1261,11 +1262,8 @@ int main() {
         file_bytes.insert(file_bytes.end(), pay2.begin(), pay2.end());
         file_bytes.insert(file_bytes.end(), pay3.begin(), pay3.end());
 
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / "radical_particles_gradient_default_test";
-        std::error_code ec;
-        std::filesystem::remove_all(tmp_dir, ec);
-        std::filesystem::create_directories(tmp_dir, ec);
+        radical::test::TempDir tmp("radical_particles_gradient_default_test_");
+        const std::filesystem::path tmp_dir = tmp.path();
         {
             std::ofstream out(tmp_dir / "globalgamemanagers", std::ios::binary);
             out.write(reinterpret_cast<const char*>(file_bytes.data()), std::streamsize(file_bytes.size()));
@@ -1305,7 +1303,6 @@ int main() {
                        "explicit maxGradient keys still load red-to-blue accurately");
             }
         }
-        std::filesystem::remove_all(tmp_dir, ec);
     }
 
     // --- Fast render/update paths: PreparedGradient, Sprites-mode sheet, stretched billboard, velocity/noise/bounds ---
