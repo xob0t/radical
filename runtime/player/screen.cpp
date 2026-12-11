@@ -2,7 +2,10 @@
 #include "player/screen.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
@@ -42,6 +45,20 @@ bool is_fixed_display(int& max_w, int& max_h) {
         if (!g_test_fixed_display || g_test_max_w <= 0 || g_test_max_h <= 0) return false;
         max_w = g_test_max_w;
         max_h = g_test_max_h;
+        return true;
+    }
+    // RADICAL_FIXED_DISPLAY=<w>x<h>: a fixed display of that size, as on a console (the PS Vita's
+    // 960x544), so a PC run shows what the game draws at the console's resolution.
+    static const std::pair<int, int> env_display = [] {
+        int w = 0, h = 0;
+        if (const char* e = std::getenv("RADICAL_FIXED_DISPLAY"); e && std::sscanf(e, "%dx%d", &w, &h) == 2 &&
+                                                                  w > 0 && h > 0 && w <= 16384 && h <= 16384)
+            return std::pair<int, int>(w, h);
+        return std::pair<int, int>(0, 0);
+    }();
+    if (env_display.first > 0) {
+        max_w = env_display.first;
+        max_h = env_display.second;
         return true;
     }
     if (!platform::fixed_display()) return false;
