@@ -17,8 +17,8 @@ always runs.
 The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
 RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
 the route's frames byte for byte, and the boss's death frame. The report (report.md, report.json in the run folder)
-gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed). Exit 0 only when
-every route passes.
+gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, or left a
+state record or a requested shot out: missing_evidence). Exit 0 only when every route passes.
 
 Several gates may run on one PC at once: builds queue on the cache's build lock (the gate's gate-src worktrees are
 shared), cache entries are published by rename and never rewritten, and a gate's child processes die with it.
@@ -62,6 +62,7 @@ EXC = re.compile(r"^E .*(exception|Exception)")
 STATE = re.compile(r"\bf=(\d+)\s+h=(\S+)")
 FRAME = re.compile(r"\bf=(\d+)\b")
 SHOT = re.compile(r"shot-(\d+)")
+DONE = re.compile(r"Frames completed: (\d+)")
 # What every run gets besides the registry's settings (run_route).
 RUN_ENV = {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_STATE_HASH": "1"}
 # The cached base results' format and meaning (RunCache). Bump it when what a run is given changes outside the key's
@@ -937,8 +938,20 @@ def collect(out, job):
         if d.is_dir():
             for png in sorted(d.rglob("*.png")):
                 shots[str(png.relative_to(d)).replace("\\", "/")] = hashlib.sha256(png.read_bytes()).hexdigest()
+    # How many frames the player ran, and whether the game quit (Application.Quit stops the player after that frame,
+    # as Unity does): the icall report says both, near its top.
+    frames_done, quit_ = None, False
+    rep = work / "run" / "icall-report.txt"
+    if rep.is_file():
+        with open(rep, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                m = DONE.match(ln)
+                if m:
+                    frames_done = int(m.group(1))
+                    quit_ = fh.readline().startswith("Application.Quit(")
+                    break
     return {"exceptions": sum(1 for ln in lines if EXC.search(ln)), "log_lines": len(lines), "traces": traces,
-            "death": death, "state": state, "shots": shots}
+            "death": death, "state": state, "shots": shots, "frames_done": frames_done, "quit": quit_}
 
 
 # ---------------------------------------------------------------- the base result cache
@@ -1015,7 +1028,7 @@ def run_code_version():
     h = hashlib.sha256(f"v{RUN_CACHE_VERSION}\n{json.dumps(RUN_ENV, sort_keys=True)}\n".encode())
     for fn in (run_route, collect):
         h.update(inspect.getsource(fn).encode())
-    for rx in (EXC, STATE, FRAME, SHOT):
+    for rx in (EXC, STATE, FRAME, SHOT, DONE):
         h.update(rx.pattern.encode() + b"\n")
     return h.hexdigest()[:16]
 
@@ -1199,8 +1212,32 @@ def shot_frame(name):
     return int(m.group(1)) if m else None
 
 
+def missing_evidence(f, route):
+    """What one run should have left for compare() and didn't, as notes (empty when complete).
+
+    Every run has RADICAL_STATE_HASH=1, so it writes one state record per frame it ran: the route's frames, or, when
+    the game called Application.Quit, the frames up to the one it quit in (the icall report's "Frames completed").
+    Every frame in route["shots"] must have a screenshot. A run missing any of it can't be called identical to
+    another: whatever isn't there wasn't compared."""
+    out = []
+    frames = {fr for fr, _ in f.get("state", [])}
+    expect = f.get("frames_done") if f.get("quit") and f.get("frames_done") is not None else route.get("frames")
+    if not frames:
+        out.append("no state hash records (state.tsv missing or empty)")
+    elif expect is not None:
+        lost = sorted(set(range(expect)) - frames)
+        if lost:
+            out.append(f"state hash records for {expect - len(lost)} of {expect} frames (none from f={lost[0]})")
+    got = {shot_frame(n) for n in f.get("shots", {})}
+    lost = sorted(set(route.get("shots") or []) - got)
+    if lost:
+        out.append(f"no shot at {', '.join(str(x) for x in lost)}")
+    return out
+
+
 def compare(base, cand, route):
-    """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs."""
+    """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs. FAIL when a run failed or
+    left incomplete evidence (missing_evidence): a PASS means everything the route asks for was there and identical."""
     notes, firsts = [], []
     status = "PASS"
     for side, f in (("base", base), ("candidate", cand)):
@@ -1210,6 +1247,10 @@ def compare(base, cand, route):
         if not f["log_lines"]:
             status = "FAIL"
             notes.append(f"{side} wrote no radical.log")
+        lost = missing_evidence(f, route)
+        if lost:
+            status = "FAIL"
+            notes += [f"{side}: {n}" for n in lost]
     if base["exceptions"] != cand["exceptions"]:
         notes.append(f"exceptions {base['exceptions']}→{cand['exceptions']}")
     tb, tc = base["traces"], cand["traces"]
@@ -1226,16 +1267,16 @@ def compare(base, cand, route):
                              + f", {len(tb)}→{len(tc)} lines")
                 break
     sb, sc = dict(base["state"]), dict(cand["state"])
-    if sb or sc:
-        if not (sb and sc):
-            notes.append("state hash on one side only")
-        else:
-            diff = [f for f in sorted(set(sb) & set(sc)) if sb[f] != sc[f]]
-            if diff:
-                firsts.append(diff[0])
-                notes.append(f"state hash differs from f={diff[0]}")
-            elif set(sb) != set(sc):
-                notes.append(f"state hash frames {len(sb)}→{len(sc)}")
+    state_differs = False
+    if sb and sc:  # a side without any is FAIL above
+        diff = [f for f in sorted(set(sb) & set(sc)) if sb[f] != sc[f]]
+        if diff:
+            firsts.append(diff[0])
+            notes.append(f"state hash differs from f={diff[0]}")
+        elif set(sb) != set(sc):  # one run went on (or stopped) where the other didn't: a game that quit, say
+            firsts.append(min(set(sb) ^ set(sc)))
+            notes.append(f"state hash frames {len(sb)}→{len(sc)}")
+        state_differs = bool(diff) or set(sb) != set(sc)
     shots_b, shots_c = base["shots"], cand["shots"]
     bad = sorted(n for n in set(shots_b) | set(shots_c) if shots_b.get(n) != shots_c.get(n))
     if bad:
@@ -1244,10 +1285,6 @@ def compare(base, cand, route):
             firsts.append(min(fr))
         notes.append(f"{len(bad)}/{len(set(shots_b) | set(shots_c))} shots differ ({', '.join(bad[:3])}"
                      + (", ..." if len(bad) > 3 else "") + ")")
-    want = set(route.get("shots") or [])
-    got = {shot_frame(n) for n in set(shots_b) | set(shots_c)}
-    if want - got:
-        notes.append(f"no shot at {', '.join(str(f) for f in sorted(want - got))}")
     if base["death"] != cand["death"]:
         notes.append(f"death frame {base['death']}→{cand['death']}")
         if base["death"] and cand["death"]:
@@ -1256,7 +1293,7 @@ def compare(base, cand, route):
     if expect and base["death"] != expect:
         notes.append(f"base death {base['death']} ≠ baseline {expect}")
     differs = (tb != tc or bad or base["death"] != cand["death"] or base["exceptions"] != cand["exceptions"]
-               or (sb and sc and any(sb[f] != sc[f] for f in set(sb) & set(sc))))
+               or state_differs)
     if status == "PASS" and differs:
         status = "DIFF"
     return {"status": status, "first": min(firsts) if firsts else None, "notes": notes,
@@ -1599,7 +1636,7 @@ def main(argv=None):
         """A fresh base run whose key has a cached result: they must match (a route must replay)."""
         hit = j["cached"]
         cache_stats["checked"] += 1
-        if res.get("rc") != 0:
+        if res.get("rc") != 0 or missing_evidence(res, j["route"]):  # its row FAILs; the entry may still be right
             return
         c = compare(hit["facts"], res, j["route"])
         key = (j["game"], j["name"])
@@ -1617,6 +1654,8 @@ def main(argv=None):
         cache_notes[key] = "**base cache mismatch** (see above)"
 
     def published(j, res):
+        if missing_evidence(res, j["route"]):  # a later gate would only FAIL on it
+            return
         info = {"gate": out.name, "commit": base_commit, "game": j["game"], "route": j["name"],
                 "shot_dirs": j["route"].get("shot_dirs", [])}
         if rcache.publish(j["game"], j["cache_key"], j["cache_fields"], j["out"], res, info):

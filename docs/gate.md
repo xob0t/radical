@@ -17,9 +17,19 @@ It prints a markdown table, one row per game and route, and writes it with the d
 
 | Result | Meaning |
 |---|---|
-| **PASS** | Both runs exited 0, and they are identical: trace lines, state hash, screenshots byte for byte, exception count, death frame. |
-| **DIFF** | Both runs exited 0, and they differ. *First diff* is the first frame where anything differs. |
-| **FAIL** | A run didn't exit 0 (or timed out, or wrote no log). |
+| **PASS** | Both runs exited 0, both left everything the route asks for (below), and they are identical: trace lines, state hash, screenshots byte for byte, exception count, death frame. |
+| **DIFF** | Both runs exited 0 and are complete, and they differ. *First diff* is the first frame where anything differs. |
+| **FAIL** | A run didn't exit 0 (or timed out, or wrote no log), or its evidence is incomplete. |
+
+**Complete evidence.** Every run has `RADICAL_STATE_HASH=1`, so it writes one state record per frame it ran: frames 0
+to the route's `frames` − 1, or, when the game called `Application.Quit`, up to the frame it quit in (the icall
+report's `Frames completed`). Every frame in the route's `shots` must have a screenshot. A side with no `state.tsv`
+records, fewer records than that, or a requested shot missing FAILs the row, even when both sides miss the same thing:
+what isn't there wasn't compared, so the row can't say the runs are identical. The notes say which side lacks what
+(`candidate: state hash records for 5000 of 5584 frames (none from f=5000)`, `base: no shot at 1500`). Both sides
+complete but over different frames (one quit and the other didn't) is a DIFF from the first frame only one has. An
+incomplete base run is never cached, and a fresh one is not held against its cache entry. A stale expected `death` stays
+a note (below).
 
 A DIFF isn't a failure by itself: a change that is meant to move the game (physics, timing) shows up as one. Say in the PR
 why the routes moved, and whether they moved toward the real game.
