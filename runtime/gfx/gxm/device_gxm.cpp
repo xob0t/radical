@@ -577,6 +577,42 @@ void add_gpu_wait(double seconds) {
     if (!profile::excluding()) g_frame_gpu_wait += seconds;  // the frame's column: as its work, less test tooling
 }
 
+// The device's recorded commands (GxmDevice::record, flush_pending): 8-byte aligned records, each led by its kind
+// and its size in 8-byte words; a constants record's bytes and a draw's attributes, strides and stream pointers
+// follow it.
+enum : uint32_t { kCmdDraw = 1, kCmdConstants, kCmdTexture, kCmdSampler };
+struct CmdHeader {
+    uint32_t kind;
+    uint32_t words;
+};
+struct CmdConstants {
+    CmdHeader h;
+    uint8_t stage, slot;
+    uint32_t size;
+    uint64_t version;
+};
+struct CmdTexture {
+    CmdHeader h;
+    uint8_t stage, slot;
+    GxmTexture* t;
+};
+struct CmdSampler {
+    CmdHeader h;
+    uint8_t stage, slot;
+    Sampler s;
+};
+struct CmdDraw {
+    CmdHeader h;
+    GxmProgram* vs;
+    GxmProgram* ps;
+    PipelineState state;
+    const void* indices;
+    uint32_t count;
+    bool index32;
+    uint8_t topology, attrib_count, stream_count;
+};
+static_assert(sizeof(CmdConstants) % 8 == 0, "a constants record's bytes start 8-byte aligned");
+
 class GxmDevice : public Device {
 public:
     bool init();
@@ -594,7 +630,10 @@ public:
     bool wait_fence(uint64_t fence) override;
     uint64_t release_fence(Texture* t) override;
     bool fence_waitable(uint64_t fence) override { return fence_done(fence) || fence <= ended_scenes_; }
-    uint64_t texture_fence(const Texture* t) override { return t ? static_cast<const GxmTexture*>(t)->last_use : 0; }
+    uint64_t texture_fence(const Texture* t) override {
+        flush_pending();  // a recorded draw marks the textures it reads when it is replayed
+        return t ? static_cast<const GxmTexture*>(t)->last_use : 0;
+    }
     size_t texture_memory_for(const TextureDesc& d) override;
     static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
     int max_texture_side() const override { return kMaxSide; }
@@ -610,6 +649,7 @@ public:
         return !g || g->mem.heap == 0;
     }
     bool texture_ever_used(const Texture* t) const override {
+        const_cast<GxmDevice*>(this)->flush_pending();
         const auto* g = static_cast<const GxmTexture*>(t);
         return g && g->ever_used;
     }
@@ -659,6 +699,21 @@ public:
         if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
     }
     bool finish_for_tests() { return finish(); }
+    void* context_for_tests() { return ctx_; }
+    void forget_state_for_tests() { reset_scene_state_cache(); }
+    const void* bound_vertex_program_for_tests() {
+        flush_pending();
+        return state_cache_.vp;
+    }
+    const void* bound_fragment_program_for_tests() {
+        flush_pending();
+        return state_cache_.fp;
+    }
+    void flush_for_tests() { flush_pending(); }
+    void set_deferred_for_tests(bool on) {
+        flush_pending();
+        defer_ = on;
+    }
     int depth_heap_ = 1;  // where depth/stencil targets go: 0 CDRAM, 1 LPDDR (gxm::set_depth_memory_for_tests)
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
     size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
@@ -728,6 +783,18 @@ private:
 
     bool gxm_up_ = false;
     bool lost_ = false;
+    bool defer_ = true;           // RADICAL_GXM_DEFER=0: every draw goes to GXM when it is made
+    bool flushing_ = false;
+    size_t pending_draws_ = 0;    // draws recorded in cmd_ and not yet replayed
+    std::vector<uint64_t> cmd_;   // the recorded commands (8-byte aligned records)
+    size_t cmd_words_ = 0;
+    // What the bound constants, textures and samplers will be once cmd_ is replayed, so a set_* that changes
+    // nothing records nothing.
+    uint64_t tail_const_ver_[2][kSlots] = {};
+    uint32_t tail_const_size_[2][kSlots] = {};
+    GxmTexture* tail_tex_[2][kSlots] = {};
+    uint32_t tail_smp_key_[2][kSlots] = {};
+    uint64_t gxm_flushes_ = 0, gxm_flushed_draws_ = 0;
     void* context_host_mem_ = nullptr;
     SceGxmContext* ctx_ = nullptr;
     SceGxmShaderPatcher* patcher_ = nullptr;
@@ -777,6 +844,14 @@ private:
     SurfaceKeep* bound_keep(SceGxmDepthStencilSurface** surface = nullptr, bool* stencil = nullptr);
     // Before a draw or clear that writes stencil on the bound targets: their surface's scenes store from now on.
     void keep_stencil();
+    // Deferred submission (see draw()): a scene's draws, and the constants, textures and samplers set between them,
+    // are recorded and replayed through the sceGxm calls together, when the scene ends or before anything that
+    // reads or changes what they use.
+    void draw_now(const DrawCall& c, const uint8_t* const* stream_ptrs, const void* indices, uint32_t count,
+                  bool index32);
+    void flush_pending();
+    template <typename T>
+    T* record(uint32_t kind, size_t extra);
     // A draw tests depth or stencil on the scene's surface. If a split dropped what it tests, it is counted and
     // logged, and the surface keeps both from its next scene on.
     void check_lost(bool tests_depth, bool tests_stencil);
@@ -998,6 +1073,10 @@ private:
     double gxm_t_uniforms_ = 0.0, gxm_t_textures_ = 0.0, gxm_t_draw_ = 0.0;
     uint64_t gxm_profile_draws_ = 0, gxm_profile_scenes_ = 0;
     uint64_t gxm_ub_skip_ = 0, gxm_ub_pack_ = 0;
+    // RADICAL_GPU_PROFILE=1: what draws change, and how long each takes.
+    uint64_t gxm_draw_hist_[6] = {};
+    double gxm_t_record_ = 0.0;  // deferred submission: draw()'s own time (the rest is in the buckets, at replay)  // a draw's GXM time: < 5, < 10, < 20, < 50, < 100, >= 100 us
+    uint64_t gxm_ub_bytes_[2] = {}, gxm_vp_sets_ = 0, gxm_fp_sets_ = 0, gxm_tex_sets_ = 0, gxm_stream_sets_ = 0;
     uint64_t gxm_params_f32_ = 0, gxm_params_f16_ = 0, gxm_params_fallback_ = 0;
     bool gxm_profile_logged_ = false;
 
@@ -1202,6 +1281,7 @@ bool GxmDevice::init() {
         for (int u = 0; u < kSlots; u++) {
             samplers_[st][u] = Sampler();
             sampler_keys_[st][u] = pack_sampler_key(samplers_[st][u]);
+            tail_smp_key_[st][u] = sampler_keys_[st][u];
         }
     }
 
@@ -1226,10 +1306,22 @@ bool GxmDevice::init() {
             common_dialog_configured = true;
         }
     }
+    if (const char* d = std::getenv("RADICAL_GXM_DEFER"); d && std::strcmp(d, "0") == 0) {
+        defer_ = false;
+        RLOG("gxm", "deferred submission off (RADICAL_GXM_DEFER=0): every draw goes to GXM when it is made");
+    }
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && *gp) {
         if (std::strcmp(gp, "1") == 0) {
             gpu_profile_enabled_ = true;
-            RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
+            if (const char* win = std::getenv("RADICAL_GPU_PROFILE_WINDOW"); win && *win) {
+                int lo = 0, hi = 0x7fffffff;
+                if (std::sscanf(win, "%d-%d", &lo, &hi) == 2 && hi >= lo) {
+                    gpu_win_lo_ = lo;
+                    gpu_win_hi_ = hi;
+                }
+            }
+            RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1, frames %d-%d; timings are submitting-thread "
+                 "CPU time, not GPU time)", gpu_win_lo_, gpu_win_hi_);
         } else if (std::strcmp(gp, "gpu") == 0 || std::strcmp(gp, "gpu-split") == 0) {
             gpu_profile_enabled_ = true;
             gpu_profile_sync_ = true;
@@ -1351,6 +1443,8 @@ void GxmDevice::shutdown() {
 
 void GxmDevice::lose(const char* why) {
     if (lost_) return;
+    cmd_words_ = 0;  // nothing more reaches GXM
+    pending_draws_ = 0;
     lost_ = true;
     RERROR("gxm", "GXM device lost: %s. Nothing more is drawn, and memory the GPU may still use is never reused", why);
 }
@@ -1443,6 +1537,7 @@ void GxmDevice::release_programs(ProgramRelease& r) {
 }
 
 void GxmDevice::release_program(GxmProgram* p) {
+    flush_pending();
     if (!p->id || !patcher_) return;
     // Every patched variant made from it (as the vertex or the fragment program, or as the
     // vertex program a fragment variant was patched against) goes with it.
@@ -1782,6 +1877,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
 }
 
 void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t pitch) {
+    flush_pending();  // recorded draws bind the descriptor as it is now
     auto* t = static_cast<GxmTexture*>(tex);
     if (!t || !data || mip < 0 || mip >= t->levels || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
@@ -2020,6 +2116,7 @@ size_t GxmDevice::texture_memory(const Texture* t) {
 }
 
 bool GxmDevice::texture_bound(const Texture* t) {
+    flush_pending();
     if (!t) return false;
     for (const auto& stage : textures_)
         for (const GxmTexture* slot : stage)
@@ -2028,11 +2125,14 @@ bool GxmDevice::texture_bound(const Texture* t) {
 }
 
 uint64_t GxmDevice::release_fence(Texture* t) {
+    flush_pending();
     auto* g = static_cast<GxmTexture*>(t);
     if (g) {
-        for (auto& stage : textures_)
-            for (GxmTexture*& slot : stage)
-                if (slot == g) slot = nullptr;
+        for (int s = 0; s < 2; s++)
+            for (int u = 0; u < kSlots; u++) {
+                if (textures_[s][u] == g) textures_[s][u] = nullptr;
+                if (tail_tex_[s][u] == g) tail_tex_[s][u] = nullptr;
+            }
     }
     // ~GxmTexture retires its memory to the scene that last used it.
     return g && g->last_use ? g->last_use : 1;
@@ -2424,17 +2524,20 @@ void GxmDevice::bind(GxmTexture* color, GxmTexture* depth) {
 }
 
 void GxmDevice::set_render_target(Texture* color, Texture* depth) {
+    flush_pending();
     bind(static_cast<GxmTexture*>(color), static_cast<GxmTexture*>(depth));
     viewport_ = {0, 0, target_w_, target_h_};
     if (in_scene_) apply_viewport();
 }
 
 void GxmDevice::forget(GxmTexture* t) {
+    flush_pending();
     if (scene_color_ == t || scene_depth_ == t) end_scene();
     if (color_ == t || depth_ == t) bind(color_ == t ? nullptr : color_, depth_ == t ? nullptr : depth_);
     for (int s = 0; s < 2; s++) {
         for (int u = 0; u < kSlots; u++) {
             if (textures_[s][u] == t) textures_[s][u] = nullptr;
+            if (tail_tex_[s][u] == t) tail_tex_[s][u] = nullptr;
             if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
         }
     }
@@ -2545,6 +2648,7 @@ void GxmDevice::begin_scene(bool readback_sync) {
 }
 
 bool GxmDevice::end_scene() {
+    flush_pending();
     if (!in_scene_) return !lost_;
     SceGxmNotification n;
     n.address = fence_word_;
@@ -2672,12 +2776,14 @@ void GxmDevice::apply_viewport() {
 
 void GxmDevice::set_viewport(const Viewport& v) {
     if (viewport_.x == v.x && viewport_.y == v.y && viewport_.width == v.width && viewport_.height == v.height) return;
+    flush_pending();
     viewport_ = v;
     apply_viewport();
 }
 
 void GxmDevice::set_scissor(const Viewport& v) {
     if (scissor_.x == v.x && scissor_.y == v.y && scissor_.width == v.width && scissor_.height == v.height) return;
+    flush_pending();
     scissor_ = v;
     if (scissor_on_) apply_viewport();
 }
@@ -2696,6 +2802,7 @@ SurfaceKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface, bool* st
 // test that depth and the new stencil on chip, as on D3D11. Only a split before the surface's next clear drops them
 // then, once per surface; check_lost counts and logs the draws that test them.
 void GxmDevice::discard_depth_stencil(Texture* depth) {
+    flush_pending();
     auto* g = static_cast<GxmTexture*>(depth);
     SurfaceKeep* k = (g && g->is_depth_target) ? &g->keep : (!g ? &display_keep_ : nullptr);
     if (!k) return;
@@ -2793,6 +2900,7 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
 }
 
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
+    flush_pending();
     // Depth and stencil clears run only when they change something: the surface may hold values other than GXM's
     // hardware background (depth 0.0f, stencil 0), or the clear value differs from it. Cameras ask for depth 0 and
     // stencil 0 on every clear; skipping no-op depth/stencil clears avoids redundant fullscreen clear quads and keeps
@@ -2909,26 +3017,137 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     apply_viewport();
 }
 
+// --- deferred submission ---------------------------------------------------------------------
+//
+// Measured on a console (hosts/vita/submit_bench.cpp): a draw that changes programs, uniforms, texture and stream
+// costs the CPU about 5.6 us when the device's and GXM's code and data are in the caches, and about 16 us when the
+// renderer's work between draws has evicted them, as it has in a game. So draw() does only what can't wait (the
+// scene, its depth and stencil tracking, the streams' memory) and records the rest; the recorded draws, and the
+// constants, textures and samplers set between them, go through the device's state caches and the sceGxm calls
+// together, when the scene ends or before anything that reads or changes what they use (flush_pending()). GXM sees
+// the same calls in the same order as before.
+
+template <typename T>
+T* GxmDevice::record(uint32_t kind, size_t extra) {
+    const size_t words = (sizeof(T) + extra + 7) / 8;
+    if (cmd_words_ + words > cmd_.size()) cmd_.resize(std::max<size_t>(cmd_.size() * 2, cmd_words_ + words + 4096));
+    T* r = new (&cmd_[cmd_words_]) T;
+    r->h.kind = kind;
+    r->h.words = uint32_t(words);
+    cmd_words_ += words;
+    return r;
+}
+
+void GxmDevice::flush_pending() {
+    if (!pending_draws_ || flushing_) return;
+    flushing_ = true;
+    gxm_flushes_++;
+    gxm_flushed_draws_ += pending_draws_;
+    for (size_t at = 0; at < cmd_words_;) {
+        const auto* h = reinterpret_cast<const CmdHeader*>(&cmd_[at]);
+        switch (h->kind) {
+            case kCmdConstants: {
+                const auto* r = reinterpret_cast<const CmdConstants*>(h);
+                constants_[r->stage][r->slot].assign(r + 1, r->size, r->version);
+                break;
+            }
+            case kCmdTexture: {
+                const auto* r = reinterpret_cast<const CmdTexture*>(h);
+                textures_[r->stage][r->slot] = r->t;
+                break;
+            }
+            case kCmdSampler: {
+                const auto* r = reinterpret_cast<const CmdSampler*>(h);
+                samplers_[r->stage][r->slot] = r->s;
+                sampler_keys_[r->stage][r->slot] = pack_sampler_key(r->s);
+                break;
+            }
+            case kCmdDraw: {
+                const auto* r = reinterpret_cast<const CmdDraw*>(h);
+                const auto* extra = reinterpret_cast<const uint8_t*>(r + 1);
+                const size_t attrib_bytes = (size_t(r->attrib_count) * sizeof(VertexAttrib) + 7) & ~size_t(7);
+                const size_t stride_bytes = (size_t(r->stream_count) * 4 + 7) & ~size_t(7);
+                const auto* strides = reinterpret_cast<const uint32_t*>(extra + attrib_bytes);
+                DrawCall v;
+                v.vs = r->vs;
+                v.ps = r->ps;
+                v.state = r->state;
+                v.attribs = reinterpret_cast<const VertexAttrib*>(extra);
+                v.attrib_count = r->attrib_count;
+                v.stream_count = r->stream_count;
+                for (int i = 0; i < r->stream_count; i++) v.streams[i].stride = strides[i];
+                v.topology = Topology(r->topology);
+                v.index32 = r->index32;
+                v.index_count = r->count;
+                draw_now(v, reinterpret_cast<const uint8_t* const*>(extra + attrib_bytes + stride_bytes), r->indices,
+                         r->count, r->index32);
+                break;
+            }
+            default: break;
+        }
+        at += h->words;
+    }
+    cmd_words_ = 0;
+    pending_draws_ = 0;
+    flushing_ = false;
+}
+
 void GxmDevice::set_constants(Stage stage, int slot, const void* data, size_t size) {
-    if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, 0);
+    set_constants_versioned(stage, slot, data, size, 0);
 }
 
 void GxmDevice::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, content_version);
+    const int s = int(stage);
+    if (!pending_draws_) {
+        constants_[s][slot].assign(data, size, content_version);
+    } else {
+        // The slot will hold this version already (ConstSlot::assign would keep it as it is).
+        if (content_version != 0 && tail_const_ver_[s][slot] == content_version && tail_const_size_[s][slot] == size)
+            return;
+        auto* r = record<CmdConstants>(kCmdConstants, size);
+        r->stage = uint8_t(s);
+        r->slot = uint8_t(slot);
+        r->size = uint32_t(size);
+        r->version = content_version;
+        if (size) std::memcpy(r + 1, data, size);
+    }
+    tail_const_ver_[s][slot] = content_version;
+    tail_const_size_[s][slot] = uint32_t(size);
 }
 
 void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {
-    if (slot >= 0 && slot < kSlots) textures_[int(stage)][slot] = static_cast<GxmTexture*>(t);
+    if (slot < 0 || slot >= kSlots) return;
+    auto* g = static_cast<GxmTexture*>(t);
+    const GxmTexture* was = tail_tex_[int(stage)][slot];
+    tail_tex_[int(stage)][slot] = g;
+    if (!pending_draws_) {
+        textures_[int(stage)][slot] = g;
+        return;
+    }
+    if (was == g) return;
+    auto* r = record<CmdTexture>(kCmdTexture, 0);
+    r->stage = uint8_t(stage);
+    r->slot = uint8_t(slot);
+    r->t = g;
 }
 
 void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
-    if (slot >= 0 && slot < kSlots) {
+    if (slot < 0 || slot >= kSlots) return;
+    const uint32_t key = pack_sampler_key(s);
+    const uint32_t was = tail_smp_key_[int(stage)][slot];
+    tail_smp_key_[int(stage)][slot] = key;
+    if (!pending_draws_) {
         samplers_[int(stage)][slot] = s;
-        sampler_keys_[int(stage)][slot] = pack_sampler_key(s);
+        sampler_keys_[int(stage)][slot] = key;
+        return;
     }
+    if (was == key) return;
+    auto* r = record<CmdSampler>(kCmdSampler, 0);
+    r->stage = uint8_t(stage);
+    r->slot = uint8_t(slot);
+    r->s = s;
 }
 
 void GxmDevice::draw(const DrawCall& c) {
@@ -2975,12 +3194,75 @@ void GxmDevice::draw(const DrawCall& c) {
         indices = p;
         count = uint32_t(n);
     }
-    const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
 
     if (c.state.stencil.enabled) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
-    const bool prof = gpu_profile_enabled_;
+    const bool prof = defer_ && gpu_profile_enabled_ && gpu_frame_num_ >= gpu_win_lo_ && gpu_frame_num_ <= gpu_win_hi_;
+    const double t_rec = prof ? platform::now() : 0.0;
+
+    // The scene's depth and stencil tracking learns what this draw does now: a later draw's keep_stencil() and the
+    // scene's end read it before the draw is replayed.
+    if (scene_keep_) {
+        const PipelineState& st = c.state;
+        const bool has_depth = scene_depth_ || !scene_color_;
+        const SceGxmDepthFunc zf = has_depth && st.ztest != 0 ? depth_func(st.ztest) : SCE_GXM_DEPTH_FUNC_ALWAYS;
+        if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
+            check_lost(zf != SCE_GXM_DEPTH_FUNC_ALWAYS && zf != SCE_GXM_DEPTH_FUNC_NEVER,
+                       scene_stencil_ && stencil_reads(st.stencil));
+        if (has_depth && st.zwrite && !scene_keep_->depth_live) scene_keep_->depth_live = true;
+        if (st.stencil.enabled && scene_stencil_ && st.stencil.write_mask) scene_keep_->stencil_live = true;
+    }
+    // The streams' memory as it is now (update_buffer moves a buffer's contents), at the base vertex (GXM has no
+    // base-vertex parameter). The buffers are this scene's from now on, so write_buffer and update_buffer keep what
+    // the draw reads.
+    const int sc = c.stream_count < 0 ? 0 : (c.stream_count > 16 ? 16 : c.stream_count);
+    const uint8_t* sptr[16];
+    for (int i = 0; i < sc; i++) {
+        auto* b = static_cast<GxmBuffer*>(c.streams[i].buffer);
+        if (b && b->base) {
+            if (b->last_use != scene_number_) b->last_use = scene_number_;
+            sptr[i] = b->base + ptrdiff_t(c.streams[i].offset) + ptrdiff_t(c.base_vertex) * ptrdiff_t(c.streams[i].stride);
+        } else {
+            sptr[i] = nullptr;
+        }
+    }
+    if (ib && ib->last_use != scene_number_) ib->last_use = scene_number_;
+    if (!defer_) {
+        draw_now(c, sptr, indices, count, index32);
+        return;
+    }
+    const size_t na = size_t(c.attrib_count < 0 ? 0 : c.attrib_count);
+    const size_t attrib_bytes = (na * sizeof(VertexAttrib) + 7) & ~size_t(7);
+    const size_t stride_bytes = (size_t(sc) * 4 + 7) & ~size_t(7);
+    auto* r = record<CmdDraw>(kCmdDraw, attrib_bytes + stride_bytes + size_t(sc) * sizeof(const uint8_t*));
+    r->vs = vs;
+    r->ps = ps;
+    r->state = c.state;
+    r->indices = indices;
+    r->count = count;
+    r->index32 = index32;
+    r->topology = uint8_t(c.topology);
+    r->attrib_count = uint8_t(na);
+    r->stream_count = uint8_t(sc);
+    auto* extra = reinterpret_cast<uint8_t*>(r + 1);
+    if (na) std::memcpy(extra, c.attribs, na * sizeof(VertexAttrib));
+    auto* strides = reinterpret_cast<uint32_t*>(extra + attrib_bytes);
+    for (int i = 0; i < sc; i++) strides[i] = c.streams[i].stride;
+    std::memcpy(extra + attrib_bytes + stride_bytes, sptr, size_t(sc) * sizeof(const uint8_t*));
+    pending_draws_++;
+    if (prof) gxm_t_record_ += platform::now() - t_rec;
+}
+
+// A draw's sceGxm calls: programs, state, uniforms, textures, streams and the draw. Its scene has begun and its
+// streams' memory is resolved (draw()).
+void GxmDevice::draw_now(const DrawCall& c, const uint8_t* const* stream_ptrs, const void* indices, uint32_t count,
+                         bool index32) {
+    if (!in_scene_ || lost_) return;
+    auto* vs = static_cast<GxmProgram*>(c.vs);
+    auto* ps = static_cast<GxmProgram*>(c.ps);
+    const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
+    const bool prof = gpu_profile_enabled_ && gpu_frame_num_ >= gpu_win_lo_ && gpu_frame_num_ <= gpu_win_hi_;
     const double t0 = prof ? platform::now() : 0.0;
     uint8_t fallback_stream_of[17];
     const uint8_t* stream_of = nullptr;
@@ -2997,12 +3279,14 @@ void GxmDevice::draw(const DrawCall& c) {
         state_cache_.vp = vp;
         state_cache_.ub[0].clear();
         state_calls++;
+        if (prof) gxm_vp_sets_++;
     }
     if (state_cache_.fp != fp) {
         sceGxmSetFragmentProgram(ctx_, fp);
         state_cache_.fp = fp;
         state_cache_.ub[1].clear();
         state_calls++;
+        if (prof) gxm_fp_sets_++;
     }
 
     // Pipeline state (cached per scene, with a single-key fast path for unchanged non-stencil draws).
@@ -3088,12 +3372,6 @@ void GxmDevice::draw(const DrawCall& c) {
         state_cache_.raster_valid = !st.stencil.enabled && !stencil_dirty_;
     }
     if (state_calls) ctr.state_changes += state_calls;
-    if (scene_keep_) {
-        if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
-            check_lost(zfunc != SCE_GXM_DEPTH_FUNC_ALWAYS && zfunc != SCE_GXM_DEPTH_FUNC_NEVER,
-                       scene_stencil_ && stencil_reads(st.stencil));
-        if (zwrite && !scene_keep_->depth_live) scene_keep_->depth_live = true;
-    }
     const double t2 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_state_ += t2 - t1;
 
@@ -3224,6 +3502,7 @@ void GxmDevice::draw(const DrawCall& c) {
         void* ub = nullptr;
         int r = s == 0 ? sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub)
                        : sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &ub);
+        if (prof) gxm_ub_bytes_[s] += p->default_uniform_bytes;
         if (r < 0 || !ub) {
             // Without its uniforms the draw would read garbage: abandoned, nothing drawn.
             static int errors = 0;
@@ -3276,6 +3555,7 @@ void GxmDevice::draw(const DrawCall& c) {
             }
             if (s == 0) sceGxmSetVertexTexture(ctx_, sm.unit, &t->tex);
             else sceGxmSetFragmentTexture(ctx_, sm.unit, &t->tex);
+            if (prof) gxm_tex_sets_++;
             if (sm.unit < kSlots) {
                 state_cache_.tex[s][sm.unit] = t;
                 state_cache_.smp_key[s][sm.unit] = smp_key;
@@ -3286,30 +3566,24 @@ void GxmDevice::draw(const DrawCall& c) {
     const double t4 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_textures_ += t4 - t3;
 
-    // Streams, moved to the base vertex (GXM has no base-vertex parameter).
+    // Streams.
     for (unsigned g = 0; g < gxm_stream_count; g++) {
         const uint8_t cs = stream_of[g];
-        const void* ptr = nullptr;
-        if (cs == 16) {
-            ptr = default_attribs_;
-        } else {
-            auto* b = static_cast<GxmBuffer*>(c.streams[cs].buffer);
-            if (!b || !b->base) return;
-            if (b->last_use != scene_number_) b->last_use = scene_number_;
-            const ptrdiff_t off =
-                ptrdiff_t(c.streams[cs].offset) + ptrdiff_t(c.base_vertex) * ptrdiff_t(c.streams[cs].stride);
-            ptr = b->base + off;
-        }
+        const void* ptr = cs == 16 ? static_cast<const void*>(default_attribs_) : stream_ptrs[cs];
+        if (!ptr) return;
         if (state_cache_.vstreams[g] != ptr) {
             sceGxmSetVertexStream(ctx_, g, ptr);
             state_cache_.vstreams[g] = ptr;
             ctr.state_changes++;
+            if (prof) gxm_stream_sets_++;
         }
     }
-    if (ib && ib->last_use != scene_number_) ib->last_use = scene_number_;
     int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
     if (prof) {
-        gxm_t_draw_ += platform::now() - t4;
+        const double t6 = platform::now();
+        gxm_t_draw_ += t6 - t4;
+        const double us = (t6 - t0) * 1e6;
+        gxm_draw_hist_[us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : 5]++;
         gxm_profile_draws_++;
     }
     if (scene_prof_active_) {
@@ -3359,6 +3633,7 @@ void GxmDevice::draw(const DrawCall& c) {
 // --- frame -----------------------------------------------------------------------------------
 
 void GxmDevice::present(int vsync) {
+    flush_pending();
     // The back buffer gets a scene even if nothing drew into it this frame, so the display
     // queue's synchronisation sees it written. The renderer's target and viewport stay.
     GxmTexture *c = color_, *d = depth_;
@@ -3422,6 +3697,7 @@ void GxmDevice::present(int vsync) {
 }
 
 bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, std::vector<uint8_t>& rgba) {
+    flush_pending();
     auto* t = static_cast<GxmTexture*>(tex);
     const uint8_t* base;
     size_t stride;
@@ -3569,6 +3845,7 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
 }
 
 void GxmDevice::copy_texture(Texture* s, Texture* d) {
+    flush_pending();
     auto* src = static_cast<GxmTexture*>(s);
     auto* dst = static_cast<GxmTexture*>(d);
     if (!src || !dst || !src->mem || !dst->mem) return;
@@ -3621,6 +3898,7 @@ void GxmDevice::gpu_frame_begin(int frame) {
 }
 
 void GxmDevice::gpu_set_pass_label(const char* label) {
+    if (gpu_profile_enabled_) flush_pending();  // the stage's or pass's draws counted in it
     if (!gpu_profile_enabled_) return;
     const char* s = label ? label : "";
     if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
@@ -3631,6 +3909,7 @@ void GxmDevice::gpu_set_pass_label(const char* label) {
 }
 
 void GxmDevice::gpu_stage_begin(GpuStage stage) {
+    if (gpu_profile_enabled_) flush_pending();  // the stage's or pass's draws counted in it
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
     if (gpu_stage_depth_ == 0) {
         if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
@@ -3644,6 +3923,7 @@ void GxmDevice::gpu_stage_begin(GpuStage stage) {
 }
 
 void GxmDevice::gpu_stage_end(GpuStage stage) {
+    if (gpu_profile_enabled_) flush_pending();  // the stage's or pass's draws counted in it
     if (!gpu_profile_enabled_ || !gpu_frame_active_ || gpu_stage_depth_ <= 0) return;
     gpu_stage_depth_--;
     if (gpu_stage_depth_ == 0 && gpu_open_stage_ == stage) {
@@ -3718,6 +3998,16 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
              (unsigned long long)gxm_ub_skip_, (unsigned long long)gxm_ub_pack_,
              (unsigned long long)gxm_params_f32_, (unsigned long long)gxm_params_f16_,
              (unsigned long long)gxm_params_fallback_);
+        RLOG("gxm-profile",
+             "per draw: recorded in %.1f us; uniform bytes packed: vertex %.0f, fragment %.0f; set: vertex program %.2f, fragment program "
+             "%.2f, textures %.2f, streams %.2f; draws taking <5 us %llu, <10 %llu, <20 %llu, <50 %llu, <100 %llu, "
+             ">=100 %llu",
+             gxm_t_record_ * inv_d, double(gxm_ub_bytes_[0]) * inv_d * 1e-6, double(gxm_ub_bytes_[1]) * inv_d * 1e-6,
+             double(gxm_vp_sets_) * inv_d * 1e-6, double(gxm_fp_sets_) * inv_d * 1e-6,
+             double(gxm_tex_sets_) * inv_d * 1e-6, double(gxm_stream_sets_) * inv_d * 1e-6,
+             (unsigned long long)gxm_draw_hist_[0], (unsigned long long)gxm_draw_hist_[1],
+             (unsigned long long)gxm_draw_hist_[2], (unsigned long long)gxm_draw_hist_[3],
+             (unsigned long long)gxm_draw_hist_[4], (unsigned long long)gxm_draw_hist_[5]);
         if (gpu_profile_sync_ && gxm_sync_frames_ > 0) {
             RLOG("gxm-gpu-profile",
                  "hardware GPU scenes (%llu frames in [%d..%d]): avg sum_gpu %.3f ms/f, avg render_wall %.3f ms/f",
@@ -3759,6 +4049,8 @@ gxm::MemoryStats GxmDevice::stats() const {
     s.loaded_scenes = loaded_scenes_;
     s.dropped_scenes = dropped_scenes_;
     s.lost_tests = lost_tests_;
+    s.replays = size_t(gxm_flushes_);
+    s.replayed_draws = size_t(gxm_flushed_draws_);
     return s;
 }
 
@@ -3838,7 +4130,10 @@ void set_window_hook(WindowHook) {}
 
 namespace gxm {
 
-MemoryStats memory_stats() { return g_device ? g_device->stats() : MemoryStats(); }
+MemoryStats memory_stats() {
+    if (g_device) g_device->flush_for_tests();  // recorded draws count once they are replayed
+    return g_device ? g_device->stats() : MemoryStats();
+}
 
 void log_heap_layout(const char* when) {
     if (g_device) g_device->log_heap_layout(when);
@@ -3855,6 +4150,30 @@ bool finish_for_tests() { return g_device && g_device->finish_for_tests(); }
 void set_depth_memory_for_tests(bool cdram) {
     if (g_device) g_device->depth_heap_ = cdram ? 0 : 1;
 }
+
+void* context_for_tests() {
+    if (g_device) g_device->flush_for_tests();  // the caller's sceGxm calls follow the device's
+    return g_device ? g_device->context_for_tests() : nullptr;
+}
+
+void flush_for_tests() {
+    if (g_device) g_device->flush_for_tests();
+}
+
+void set_deferred_for_tests(bool on) {
+    if (g_device) g_device->set_deferred_for_tests(on);
+}
+
+void forget_state_for_tests() {
+    if (g_device) g_device->forget_state_for_tests();
+}
+
+void bound_programs_for_tests(const void*& vertex, const void*& fragment) {
+    vertex = g_device ? g_device->bound_vertex_program_for_tests() : nullptr;
+    fragment = g_device ? g_device->bound_fragment_program_for_tests() : nullptr;
+}
+
+const void* texture_for_tests(Texture* t) { return t ? &static_cast<GxmTexture*>(t)->tex : nullptr; }
 
 FreeMemory free_memory() {
     FreeMemory f;
