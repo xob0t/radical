@@ -15,6 +15,7 @@
 #include "core/det_math.h"
 #include "core/env_switch.h"
 #include "core/log.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/formats.h"
 #include "render/material.h"

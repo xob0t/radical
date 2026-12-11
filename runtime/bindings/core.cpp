@@ -18,6 +18,7 @@
 #include "core/object.h"
 #include "core/unity_math.h"
 #include "core/profile.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/matrix.h"
 #include "render/renderer.h"

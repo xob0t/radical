@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "physics2d/physics2d.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"

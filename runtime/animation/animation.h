@@ -28,7 +28,7 @@
 #include <vector>
 
 #include "core/math.h"
-#include "core/object.h"
+#include "core/object_fwd.h"
 
 namespace radical::anim {
 

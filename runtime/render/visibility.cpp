@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/sprite.h"
 

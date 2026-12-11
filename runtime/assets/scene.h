@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "assets/managed_fields.h"
-#include "core/object.h"
+#include "core/object_fwd.h"
 
 namespace radical::assets {
 

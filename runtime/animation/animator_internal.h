@@ -16,6 +16,7 @@
 #include "core/math.h"
 #include "core/object.h"
 #include "core/profile.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 

@@ -3,6 +3,8 @@
 // Managed code reads exactly one thing from this memory itself: the instance id, at the
 // offset our GetOffsetOfInstanceIDInCPlusPlusObject icall reports (instance_id_offset()).
 // Everything else goes through icalls, so the layout is otherwise ours.
+//
+// A header that only names objects (pointers, class ids, find_object) includes core/object_fwd.h instead.
 #pragma once
 
 #include <algorithm>
@@ -21,94 +23,17 @@
 
 #include "core/heap_bytes.h"
 #include "core/math.h"
+#include "core/object_fwd.h"
 
 struct Il2CppClass;
 struct Il2CppObject;
 
 namespace radical {
 
-// Unity's persistent class ids, for the types we model. The numbers match Unity's so
-// serialized data can be mapped onto them later.
-enum class ClassID : int32_t {
-    Object = 0,
-    GameObject = 1,
-    Component = 2,
-    Transform = 4,
-    Behaviour = 8,
-    Camera = 20,
-    AnimationClip = 74,
-    AudioListener = 81,
-    AudioSource = 82,
-    AudioClip = 83,
-    AnimatorController = 91,
-    Animator = 95,
-    MonoBehaviour = 114,
-    MonoScript = 115,
-    AnimatorOverrideController = 221,
-    // AudioMixer assets (runtime/audio/audio_mixer.h): the ids a build stores them under.
-    AudioMixer = 241,
-    AudioMixerGroup = 243,
-    AudioMixerSnapshot = 245,
-    RectTransform = 224,
-    PlayableDirector = 320,
-    // Assets (runtime/assets).
-    TextAsset = 49,
-    // Legacy text (runtime/text).
-    Font = 128,
-    // Render objects (runtime/render).
-    Material = 21,
-    MeshRenderer = 23,
-    Renderer = 25,
-    Texture = 27,
-    Texture2D = 28,
-    MeshFilter = 33,
-    Mesh = 43,
-    Shader = 48,
-    RenderTexture = 84,
-    SpriteRenderer = 212,
-    Sprite = 213,
-    CanvasRenderer = 222,
-    Canvas = 223,
-    CanvasGroup = 225,
-    SpriteMask = 331,
-    Grid = 156049354,
-    TilemapRenderer = 483693784,
-    SpriteShapeRenderer = 1971053207,
-    LineRenderer = 120,
-    TrailRenderer = 96,
-    Tilemap = 1839735485,
-    // Physics2D (runtime/physics2d).
-    Rigidbody2D = 50,
-    CircleCollider2D = 58,
-    PolygonCollider2D = 60,
-    BoxCollider2D = 61,
-    PhysicsMaterial2D = 62,
-    CompositeCollider2D = 66,
-    EdgeCollider2D = 68,
-    CapsuleCollider2D = 70,
-    PlatformEffector2D = 251,
-    SpringJoint2D = 231,
-    // Lighting (runtime/render/lighting.h).
-    Light = 108,
-    RenderSettings = 104,
-    // 3D colliders as data (bindings/box_collider.cpp).
-    BoxCollider = 65,
-    // ParticleSystem (runtime/particles).
-    ParticleSystem = 198,
-    ParticleSystemRenderer = 199,
-    // Native objects the spike creates without modelling (RenderTexture, AudioSource, ...).
-    Placeholder = -1,
-};
-
-const char* class_id_name(ClassID id);
-
-class Object;
 // Called by ~Object first, while the object is still whole as an Object (scripting/managed.cpp sets it, to release
 // the object's managed wrapper).
 using ObjectDestroyHook = void (*)(Object*);
 void set_object_destroy_hook(ObjectDestroyHook hook);
-
-class GameObject;
 
 // Monotonic epochs for AnimatorBindCache and PPtr/target invalidation (defined in object.cpp).
 uint64_t object_retire_epoch() noexcept;
@@ -840,9 +765,6 @@ uint64_t graveyard_flush_epoch() noexcept;
 using GraveyardFlushHook = void (*)();
 void set_graveyard_flush_hook(GraveyardFlushHook hook);
 
-// Offset of Object::instance_id inside every native object.
-int32_t instance_id_offset();
-
 // Scoped snapshot of live native objects.
 // Guarantee: while an ObjectSnapshot is alive, every Object* in it was fully constructed before publication
 // (derived constructors publish via register_object() only once built), and any other thread destroying an
@@ -1013,14 +935,6 @@ struct ObjectTableMemory {
 };
 ObjectTableMemory object_table_memory();
 HeapBytes object_table_bytes();
-Object* find_object(int32_t instance_id);
-// Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
-// Returns false without changing the object if another live object already owns instance_id.
-bool set_instance_id(Object* o, int32_t instance_id);
-
-// Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
-// zero and for pointers that are not live objects of ours.
-Object* object_from_ptr(intptr_t ptr);
 
 // Fast type-checked casts from Object* using ClassID where specialized (zero bytes added to Object),
 // falling back to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.

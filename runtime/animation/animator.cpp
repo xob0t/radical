@@ -21,6 +21,7 @@
 #include "core/object.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/properties.h"

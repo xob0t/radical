@@ -10,6 +10,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/object.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/io.h"
