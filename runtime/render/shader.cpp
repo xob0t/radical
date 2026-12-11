@@ -21,6 +21,7 @@
 #include "render/renderer.h"
 #include "player/first_use.h"
 #include "render/texture_pack.h"
+#include "serialize/asset_db.h"
 #include "serialize/bundle.h"
 #include "serialize/program.h"
 #include "serialize/value.h"

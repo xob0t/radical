@@ -21,7 +21,12 @@
 
 #include "gfx/device.h"
 #include "render/program_source.h"
-#include "serialize/asset_db.h"
+#include "serialize/object_handle.h"
+
+namespace radical::serialize {
+class AssetDatabase;
+struct Value;
+}  // namespace radical::serialize
 
 namespace radical::render {
 

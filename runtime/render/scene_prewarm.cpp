@@ -30,6 +30,7 @@
 #include "render/tilemap.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 namespace radical::render {
 

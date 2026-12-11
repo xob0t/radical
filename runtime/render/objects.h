@@ -11,7 +11,14 @@
 #include "gfx/device.h"
 #include "render/properties.h"
 #include "render/shader.h"
-#include "serialize/asset_db.h"
+#include "serialize/object_handle.h"
+
+namespace radical::serialize {
+class AssetDatabase;
+namespace unity {
+struct Texture2D;
+}  // namespace unity
+}  // namespace radical::serialize
 
 namespace radical::render {
 

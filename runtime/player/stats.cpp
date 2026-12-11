@@ -39,6 +39,7 @@
 #include "render/texture_subst.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "serialize/asset_db.h"
 #ifdef __vita__
 #include "gfx/gxm/gxm.h"
 #endif

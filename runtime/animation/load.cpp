@@ -17,6 +17,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/object.h"
+#include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 
 namespace radical::anim {

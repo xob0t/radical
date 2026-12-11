@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "serialize/asset_db.h"
+#include "serialize/object_handle.h"
 
 namespace radical {
 class Object;

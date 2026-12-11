@@ -75,6 +75,7 @@
 #include "render/objects.h"
 #include "render/program_source.h"
 #include "render/renderer.h"
+#include "serialize/asset_db.h"
 
 using namespace radical;
 using namespace radical::render;

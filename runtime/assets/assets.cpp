@@ -17,6 +17,7 @@
 #include "core/profile.h"
 #include "player/first_use.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
 namespace radical::assets {

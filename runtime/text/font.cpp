@@ -13,6 +13,7 @@
 #include "render/properties.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/classes.h"
 #include "text/raster.h"
 #include "text/sfnt.h"

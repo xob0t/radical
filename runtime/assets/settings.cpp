@@ -4,6 +4,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "serialize/asset_db.h"
 
 namespace radical::assets {
 
