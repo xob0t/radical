@@ -1240,6 +1240,16 @@ void init_coro_classes() {
     g_coro_cls.ienumerator = managed::find_class("System.Collections", "IEnumerator");
 }
 
+// Whether objects of `k` are IEnumerators. dn2cpp's class for IEnumerator in a game's signatures isn't always the
+// one find_class returns, so a class that implements none we know of still counts when it has MoveNext (an iterator
+// method's compiler-made class implements it explicitly).
+bool is_enumerator_class(Il2CppClass* k) {
+    if (!k) return false;
+    return (g_coro_cls.ienumerator && managed::is_subclass(k, g_coro_cls.ienumerator)) ||
+           find_method_hier(k, "MoveNext", 0) != nullptr ||
+           find_method_hier(k, "System.Collections.IEnumerator.MoveNext", 0) != nullptr;
+}
+
 void finish_coroutine(CoroutineState* c) {
     if (!c || c->done) return;
     c->done = true;
@@ -1262,10 +1272,7 @@ YieldKind yield_kind(Il2CppClass* ck) {
     else if (g_coro_cls.async_operation && managed::is_subclass(ck, g_coro_cls.async_operation)) k = YieldKind::AsyncOp;
     else if (g_coro_cls.coroutine && managed::is_subclass(ck, g_coro_cls.coroutine)) k = YieldKind::Coroutine;
     else if (g_coro_cls.custom_yield && managed::is_subclass(ck, g_coro_cls.custom_yield)) k = YieldKind::Custom;
-    else if ((g_coro_cls.ienumerator && managed::is_subclass(ck, g_coro_cls.ienumerator)) ||
-             find_method_hier(ck, "MoveNext", 0) != nullptr ||
-             find_method_hier(ck, "System.Collections.IEnumerator.MoveNext", 0) != nullptr)
-        k = YieldKind::Enumerator;
+    else if (is_enumerator_class(ck)) k = YieldKind::Enumerator;
     g_yield_kinds.emplace(ck, k);
     return k;
 }
@@ -5425,7 +5432,17 @@ Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& m
     const MethodInfo* m = find(arg ? 1u : 0u);
     if (!m && !arg) m = find(1u);
     if (!m) return nullptr;
+    // A value-type parameter takes the value itself, not the box StartCoroutine(string, object) carries.
     void* args[1] = {arg};
+    if (il2cpp::il2cpp_method_get_param_count(m) == 1 &&
+        il2cpp::il2cpp_class_is_valuetype(il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0)))) {
+        if (!arg) {
+            RWARN_ONCE("player", "StartCoroutine(\"%s\") without a value: its parameter is a value type; not started",
+                       method_name.c_str());
+            return nullptr;
+        }
+        args[0] = il2cpp::il2cpp_object_unbox(arg);
+    }
     Il2CppObject* ret = nullptr;
     const int32_t owner_id = owner->instance_id;
     if (!managed::invoke(m, self, il2cpp::il2cpp_method_get_param_count(m) ? args : nullptr,
@@ -5435,7 +5452,7 @@ Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& m
     owner = live_mono_behaviour(owner_id);
     if (!ret || !owner) return nullptr;
     init_coro_classes();
-    if (g_coro_cls.ienumerator && managed::is_subclass(il2cpp::il2cpp_object_get_class(ret), g_coro_cls.ienumerator))
+    if (returns_enumerator(m) || is_enumerator_class(il2cpp::il2cpp_object_get_class(ret)))
         return start_coroutine(owner, ret, method_name);
     return nullptr;
 }
