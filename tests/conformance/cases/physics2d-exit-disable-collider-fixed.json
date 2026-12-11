@@ -1,0 +1,5 @@
+{
+  "probe": "physics2d-exit",
+  "case": "disable-collider-fixed",
+  "fps": 50
+}

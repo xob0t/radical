@@ -1,0 +1,6 @@
+{
+  "probe": "physics2d-exit",
+  "case": "destroy-immediate-fixed",
+  "fps": 50,
+  "xfail": "Unity's DestroyImmediate(gameObject) deactivates the GameObject before its exits and OnDisable (the receiver reads activeInHierarchy false); Radical's leaves it active until it is retired. The exits themselves match"
+}

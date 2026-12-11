@@ -17,9 +17,13 @@
 //   rules (a kinematic body against a static trigger fires; Box2D would make no contact). Collisions come from
 //   Box2D's touching, enabled contacts, grouped per collider pair. Messages go out after the step: every Exit, then
 //   every Enter, then every Stay, triggers before collisions in each. A pair whose kind changed (a collider made a
-//   trigger) or whose collider was disabled in between is an Exit and a new Enter. Before each message both colliders
-//   are checked again: a message whose collider an earlier handler destroyed (or disabled, for Enter and Stay) is
-//   dropped. Collision Stay is not sent while both bodies sleep.
+//   trigger) is an Exit and a new Enter. Before each message both colliders are checked again: a message whose
+//   collider an earlier handler destroyed (or disabled, for Enter and Stay) is dropped; once one side got it, the
+//   other side gets it too while its collider exists. Collision Stay is not sent while both bodies sleep.
+// - A collider disabled, deactivated or destroyed (Object.Destroy included, which Unity carries out later) leaves the
+//   world at once, and its contacts end then (colliders_leaving): with Physics2D.callbacksOnDisable, each gets its
+//   Exit in that call, both sides alive; during a dispatch the Exits wait until the messages of the current kind are
+//   out. Rigidbody2D.simulated = false is not a leave: its contacts end at the next step, whatever the switch.
 // - A Rigidbody2D frozen on both X and Y (RigidbodyConstraints2D) is a kinematic body to Box2D: immovable to
 //   others, as Unity's solver treats it. MovePosition's step ignores gravity and damping.
 // - PlatformEffector2D's one-way and side rules run in Box2D's PreSolve; a one-way contact disabled on first touch
@@ -171,6 +175,8 @@ public:
     // Bumped when the collider leaves the world or is enabled or disabled: a pair seen before and after such a change
     // is a new contact (Exit, then Enter), even when no step saw it apart.
     uint32_t epoch = 0;
+    // Object.Destroy was called on it (or its GameObject): out of the world until the destroy point retires it.
+    bool doomed = false;
     int32_t built_layer = -1;
     // The material in force (collider's, else the body's, else the project default), resolved at build.
     float friction = 0.4f, bounciness = 0.0f;
@@ -349,6 +355,12 @@ void mark_dirty();
 void mark_dirty(GameObject* root);
 // Behaviour.enabled changed (the player calls it for every Behaviour; only colliders matter).
 void behaviour_enabled_changed(Behaviour* b);
+// Colliders leave the world now (Unity's rule, conformance probe physics2d-exit): `o` is a GameObject (every collider
+// on it and below it: SetActive(false), a deactivating SetParent, Destroy, DestroyImmediate) or a Collider2D (Destroy,
+// DestroyImmediate). `destroyed`: a Destroy, which keeps them out until the object is retired. Their contacts end, and
+// with Physics2D.callbacksOnDisable each contact the scripts saw begin gets its Exit, to both sides, before this
+// returns (during a dispatch, after the messages of the current kind). Other objects are ignored.
+void colliders_leaving(Object* o, bool destroyed);
 // The physics world, made on first use; null before (no physics object yet).
 bool has_world();
 

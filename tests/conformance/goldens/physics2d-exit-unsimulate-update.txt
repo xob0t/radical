@@ -1,0 +1,91 @@
+BEGIN physics2d-exit unsimulate-update
+fixed 0.1
+fixed 0.2
+frame 0
+activated PairA
+late 0
+fixed 1.1
+msg to=VisitorA event=trigger-enter self=active other=ZoneA.col
+msg to=ZoneA event=trigger-enter self=active other=VisitorA.col
+frame 1
+activated PairB
+late 1
+fixed 2.1
+msg to=VisitorB event=trigger-enter self=active other=ZoneB.col
+msg to=ZoneB event=trigger-enter self=active other=VisitorB.col
+frame 2
+activated PairC
+late 2
+fixed 3.1
+msg to=BoxC event=collision-enter self=active collider=FloorC.col rigidbody=FloorC.rb otherCollider=BoxC.col otherRigidbody=BoxC.rb contacts=2
+msg to=FloorC event=collision-enter self=active collider=BoxC.col rigidbody=BoxC.rb otherCollider=FloorC.col otherRigidbody=FloorC.rb contacts=2
+frame 3
+activated PairD
+late 3
+fixed 4.1
+msg to=BoxD event=collision-enter self=active collider=FloorD.col rigidbody=FloorD.rb otherCollider=BoxD.col otherRigidbody=BoxD.rb contacts=2
+msg to=FloorD event=collision-enter self=active collider=BoxD.col rigidbody=BoxD.rb otherCollider=FloorD.col otherRigidbody=FloorD.rb contacts=2
+frame 4
+late 4
+fixed 5.1
+frame 5
+remove unsimulate VisitorA from Update
+removed
+overlap 1
+late 5
+fixed 6.1
+msg to=VisitorA event=trigger-exit self=active other=ZoneA.col
+msg to=ZoneA event=trigger-exit self=active other=VisitorA.col
+frame 6
+remove unsimulate ZoneB from Update
+removed
+overlap 1
+late 6
+fixed 7.1
+msg to=VisitorB event=trigger-exit self=active other=ZoneB.col
+msg to=ZoneB event=trigger-exit self=active other=VisitorB.col
+frame 7
+remove unsimulate BoxC from Update
+removed
+overlap 1
+late 7
+fixed 8.1
+msg to=BoxC event=collision-exit self=active collider=FloorC.col rigidbody=FloorC.rb otherCollider=BoxC.col otherRigidbody=BoxC.rb contacts=0
+msg to=FloorC event=collision-exit self=active collider=BoxC.col rigidbody=BoxC.rb otherCollider=FloorC.col otherRigidbody=FloorC.rb contacts=0
+frame 8
+remove unsimulate FloorD from Update
+removed
+overlap 0
+late 8
+fixed 9.1
+msg to=BoxD event=collision-exit self=active collider=FloorD.col rigidbody=FloorD.rb otherCollider=BoxD.col otherRigidbody=BoxD.rb contacts=0
+msg to=FloorD event=collision-exit self=active collider=BoxD.col rigidbody=BoxD.rb otherCollider=FloorD.col otherRigidbody=FloorD.rb contacts=0
+frame 9
+late 9
+fixed 10.1
+frame 10
+restored VisitorA
+late 10
+fixed 11.1
+msg to=VisitorA event=trigger-enter self=active other=ZoneA.col
+msg to=ZoneA event=trigger-enter self=active other=VisitorA.col
+frame 11
+restored ZoneB
+late 11
+fixed 12.1
+msg to=VisitorB event=trigger-enter self=active other=ZoneB.col
+msg to=ZoneB event=trigger-enter self=active other=VisitorB.col
+frame 12
+restored BoxC
+late 12
+fixed 13.1
+msg to=BoxC event=collision-enter self=active collider=FloorC.col rigidbody=FloorC.rb otherCollider=BoxC.col otherRigidbody=BoxC.rb contacts=2
+msg to=FloorC event=collision-enter self=active collider=BoxC.col rigidbody=BoxC.rb otherCollider=FloorC.col otherRigidbody=FloorC.rb contacts=2
+frame 13
+restored FloorD
+late 13
+fixed 14.1
+msg to=BoxD event=collision-enter self=active collider=FloorD.col rigidbody=FloorD.rb otherCollider=BoxD.col otherRigidbody=BoxD.rb contacts=2
+msg to=FloorD event=collision-enter self=active collider=BoxD.col rigidbody=BoxD.rb otherCollider=FloorD.col otherRigidbody=FloorD.rb contacts=2
+frame 14
+END

@@ -1477,7 +1477,9 @@ void run_stop_actions() {
         switch (a.action) {
             case 1: player::set_active(go, false); break;
             case 2: player::destroy(go); break;
-            case 3: player::send_physics_message(go, "OnParticleSystemStopped", nullptr); break;
+            case 3:
+                if (player::active_in_hierarchy(go)) player::send_physics_message(go, "OnParticleSystemStopped", nullptr);
+                break;
             default: break;
         }
     }
