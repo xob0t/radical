@@ -29,6 +29,7 @@ docs/gate.md. Standard library only.
 """
 
 import argparse
+import atexit
 import concurrent.futures as cf
 import contextlib
 import datetime as dt
@@ -327,6 +328,200 @@ def publish(tmp, out):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+class BuildLeases:
+    """The build entries (radical/<key>, ga/<game>/<key>) this gate uses, and the eviction of the least recently used
+    ones past the cap (gate.build_cache.max_gb, default 20). dn2cpp/<key> checkouts are used only under the build lock;
+    prune() deletes the ones unused for DN2CPP_DAYS when it gets that lock at once.
+
+    A gate leases an entry before it looks it up: its lease file, <cache>/leases/<pid>-<id>.json, lists the entries,
+    and is deleted when the gate ends (a dead gate's is ignored). Leasing marks the entry used now (the folder's
+    modification time). prune() runs at gate start and evicts only entries no live gate leases: it renames one away,
+    reads the leases again, and puts it back if a gate leased it meanwhile; a gate that looked it up in that moment
+    finds it missing and builds it again. Windows refuses to rename a folder whose files a run has open, which keeps
+    entries in use by a run safe as well. A running gate.py that has no lease file (one from before leases, which
+    can't say what it uses) stops eviction until it ends."""
+
+    DN2CPP_DAYS = 14
+
+    def __init__(self, cache, cfg):
+        self.cache = Path(cache)
+        self.dir = self.cache / "leases"
+        self.file = self.dir / f"{os.getpid()}-{random.getrandbits(48):012x}.json"
+        self.held = set()
+        bc = local_config.get("gate.build_cache", {}, config=cfg) or {}
+        self.max_bytes = float(bc.get("max_gb", 20)) * 2 ** 30
+        self.lock = threading.Lock()
+
+    def lease(self, entry):
+        entry = Path(entry)
+        with self.lock:
+            if str(entry) not in self.held:
+                self.held.add(str(entry))
+                self.dir.mkdir(parents=True, exist_ok=True)
+                tmp = self.file.with_name(self.file.name + ".tmp")
+                tmp.write_text(json.dumps({"pid": os.getpid(), "since": time.time(), "checkout": str(REPO),
+                                           "entries": sorted(self.held)}) + "\n", encoding="utf-8")
+                os.replace(tmp, self.file)
+        self.used(entry)
+
+    @staticmethod
+    def used(entry):
+        try:
+            os.utime(entry)
+        except OSError:
+            pass
+
+    def release(self):
+        with self.lock:
+            self.held.clear()
+            for f in (self.file, self.file.with_name(self.file.name + ".tmp")):
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def leased(self):
+        """Every entry a live gate leases (stale lease files are deleted)."""
+        out = set(self.held)
+        for f in self.dir.glob("*.json") if self.dir.is_dir() else []:
+            try:
+                lease = json.loads(f.read_text(encoding="utf-8"))
+                pid = int(lease["pid"])
+                entries = lease["entries"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # being replaced, or broken: a live gate rewrites it on its next lease
+            if pid != os.getpid() and not pid_alive(pid):
+                f.unlink(missing_ok=True)
+                continue
+            out.update(os.path.normcase(e) for e in entries)
+        return {os.path.normcase(e) for e in out}
+
+    def lease_pids(self):
+        pids = set()
+        for f in self.dir.glob("*.json") if self.dir.is_dir() else []:
+            try:
+                pids.add(int(json.loads(f.read_text(encoding="utf-8"))["pid"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                m = re.match(r"(\d+)-", f.name)  # being replaced: its name has the pid
+                if m:
+                    pids.add(int(m[1]))
+        return pids
+
+    @staticmethod
+    def running_gates():
+        """The pids of the gate.py processes running on this PC (None when they can't be listed)."""
+        try:
+            if os.name == "nt":
+                r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                    "Get-CimInstance Win32_Process -Filter \"Name like 'python%' or Name like 'py.exe'\""
+                                    " | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+                                   capture_output=True, text=True, timeout=60, creationflags=0x08000000)
+            else:
+                r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode:
+            return None
+        pids = set()
+        for line in r.stdout.splitlines():
+            pid, _, cmd = line.strip().replace("\t", " ").partition(" ")
+            if re.search(r"(^|[\\/\s])gate\.py(\s|\"|$)", cmd) and pid.isdigit() and int(pid) != os.getpid():
+                pids.add(int(pid))
+        return pids
+
+    def entries(self):
+        """(last use, bytes, folder) for every published build entry."""
+        out = []
+        groups = [self.cache / "radical"]
+        groups += [g for g in (self.cache / "ga").iterdir() if g.is_dir()] if (self.cache / "ga").is_dir() else []
+        for g in groups:
+            for e in g.iterdir() if g.is_dir() else []:
+                if ".tmp" in e.name or not e.is_dir():
+                    continue
+                size = 0
+                for root, _, files in os.walk(e):
+                    for n in files:
+                        try:
+                            size += os.stat(os.path.join(root, n)).st_size
+                        except OSError:
+                            pass
+                try:
+                    used = e.stat().st_mtime
+                except OSError:
+                    continue
+                out.append((used, size, e))
+        return sorted(out, key=lambda x: x[0])
+
+    def prune(self, build_lock=None):
+        """Evicts the least recently used entries no live gate leases until the rest fit under the cap, and deletes
+        the private copies and trash of gates that died. Returns (bytes before, bytes after, entries evicted)."""
+        if build_lock is not None and build_lock.acquire(lambda: True):  # only when no gate is building
+            try:
+                for ready in (self.cache / "dn2cpp").glob("*.ready"):
+                    where = ready.with_suffix("")
+                    try:
+                        old = time.time() - max(ready.stat().st_mtime, where.stat().st_mtime) > self.DN2CPP_DAYS * 86400
+                    except OSError:
+                        continue
+                    if old:
+                        ready.unlink(missing_ok=True)
+                        shutil.rmtree(where, ignore_errors=True)
+            finally:
+                build_lock.release()
+        ents = self.entries()
+        before = total = sum(s for _, s, _ in ents)
+        gone = 0
+        if total > self.max_bytes:
+            leased = self.leased()
+            gates = self.running_gates()
+            unleased = None if gates is None else gates - self.lease_pids()
+            if gates is None or unleased:
+                log("build cache: not evicting: " + ("the running gates can't be listed" if gates is None else
+                    f"gate.py {', '.join(map(str, sorted(unleased)))} runs without a lease (an older gate.py, or one "
+                    f"starting), so what it uses isn't known"))
+                self.sweep()
+                return before, total, 0
+            for used, size, e in ents:
+                if total <= self.max_bytes:
+                    break
+                if os.path.normcase(str(e)) in leased:
+                    continue
+                trash = e.with_name(f"{e.name}.tmp-{os.getpid()}-gone")
+                try:
+                    os.rename(e, trash)  # refused while a run has its files open
+                except OSError:
+                    continue
+                if os.path.normcase(str(e)) in self.leased():  # leased while it was being renamed: put it back
+                    try:
+                        os.rename(trash, e)
+                        continue
+                    except OSError:
+                        pass  # rebuilt meanwhile by the gate that leased it
+                shutil.rmtree(trash, ignore_errors=True)
+                total -= size
+                gone += 1
+        self.sweep()
+        return before, total, gone
+
+    def sweep(self):
+        """Private copies (<name>.tmp-<pid>-...) of gates that died, and older leftovers with no owner."""
+        groups = [self.cache / "radical"]
+        groups += [g for g in (self.cache / "ga").iterdir() if g.is_dir()] if (self.cache / "ga").is_dir() else []
+        now = time.time()
+        for g in groups:
+            for p in g.iterdir() if g.is_dir() else []:
+                if ".tmp" not in p.name:
+                    continue
+                m = re.search(r"\.tmp-(\d+)-", p.name)
+                try:
+                    dead = (m and int(m[1]) != os.getpid() and not pid_alive(m[1])) or \
+                        (not m and now - p.stat().st_mtime > 86400)
+                except OSError:
+                    continue
+                if dead:
+                    shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+
+
 def copy_item(src, to):
     """Copies a file or folder to `to` through a private name, so `to` appears complete or not at all."""
     to.parent.mkdir(parents=True, exist_ok=True)
@@ -461,6 +656,7 @@ class Builder:
         self.lock = FileLock(self.cache / "build.lock", "builds in the gate's gate-src worktrees and its cache")
         self._toolchain = None
         self.exe_keys = {}  # radical.exe path -> its cache key (a base run's cache key names the binary by it)
+        self.leases = BuildLeases(self.cache, cfg)
 
     def toolchain(self):
         """The compiler and CMake a radical.exe is built with: a toolchain update is a different binary."""
@@ -479,6 +675,7 @@ class Builder:
         key = subtree_key(REPO, commit, EXE_INPUTS, "exe", self.args.build_type, self.toolchain())
         out = self.cache / "radical" / key[:16]
         self.exe_keys[str(out / EXE)] = key
+        self.leases.lease(out)  # before the lookup: prune() never evicts a leased entry
         if (out / EXE).is_file():
             log(f"radical.exe {commit[:10]}: cached ({key[:12]})")
             return out / EXE
@@ -505,6 +702,7 @@ class Builder:
             (tmp / "key.json").write_text(json.dumps({"commit": commit, "key": key, "build_type": self.args.build_type,
                                                       "toolchain": self.toolchain()}) + "\n", encoding="utf-8")
             publish(tmp, out)
+            self.leases.used(out)
         return out / EXE
 
     def dn2cpp(self, commit):
@@ -518,6 +716,7 @@ class Builder:
         where = self.cache / "dn2cpp" / key
         ready = where.with_name(key + ".ready")  # outside the checkout: the pin check reads untracked files
         if ready.is_file():
+            self.leases.used(where)
             return where
         self.lock.note(f"making a dn2cpp checkout at {base[:10]}")
         with self.lock:
@@ -535,6 +734,7 @@ class Builder:
             git(where, "apply", "--whitespace=nowarn", str(pfile))
             pfile.unlink()
             ready.write_text(commit + "\n", encoding="utf-8")
+        self.leases.used(where)
         return where
 
     def game_assembly(self, game, entry, port, port_commit, commit, install):
@@ -562,6 +762,7 @@ class Builder:
               "env": {s["env"]: str(out / "staged" / s["env"]) for s in staged if s["env"]},
               "kept": out / "port"}
         pwt = self.wt_root / entry["port"] / "gate-src"
+        self.leases.lease(out)  # before the lookup: prune() never evicts a leased entry
 
         def complete():
             if not (out / "GameAssembly.dll").is_file():
@@ -617,6 +818,7 @@ class Builder:
                                                            "game_build": game_build_id(install)}) + "\n",
                                                encoding="utf-8")
             publish(tmp, out)
+            self.leases.used(out)
         return ga
 
     @staticmethod
@@ -1234,6 +1436,11 @@ def main(argv=None):
     schemas = schemas.resolve()
     b = Builder(cfg, a, reg, radical_main)
     b.build_log = out / "build.log"
+    atexit.register(b.leases.release)
+    size_before, size_after, evicted = b.leases.prune(b.lock)
+    log(f"build cache {b.cache}: {size_before / 2 ** 30:.1f} GiB"
+        + (f", {evicted} least recently used entries evicted: {size_after / 2 ** 30:.1f} GiB" if evicted else "")
+        + f" (cap {b.leases.max_bytes / 2 ** 30:.0f} GiB, gate.build_cache.max_gb)")
 
     base_commit, base_label = side_commit(a.base, REPO)
     if a.replay:

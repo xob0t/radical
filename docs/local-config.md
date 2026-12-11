@@ -28,6 +28,13 @@ Notes for agents that belong to one PC (which console to use when, who else uses
   "vita3k_locks": "<folder of the vita3k-<n>.lock files>",
   "obj_cache": "<folder of the shared dn2cpp object cache, or off>",
   "obj_cache_gb": 20,
+  "build": {
+    "ccache": "<ccache's folder, or off>",
+    "ccache_gb": 10,
+    "ccache_base_dir": "<ccache's base_dir; default: each checkout>",
+    "fetch_cache": "<folder of the fetched libraries, or off>",
+    "times": "<the build-time log (TSV), or off>"
+  },
   "vita_host": {
     "ssh": "<ssh destination>",
     "root": "<absolute folder on that host>",
@@ -44,6 +51,15 @@ Notes for agents that belong to one PC (which console to use when, who else uses
   while the named console's lock is held by another run. The vita-port-kit ports' shared console lock is
   `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` moves the kit folder).
 - **`obj_cache`**, **`obj_cache_gb`** (optional): where `tools/recovered/build.py` keeps the dn2cpp object cache that every checkout on the PC shares, and its size cap in GiB ([aot-runtime.md](aot-runtime.md)). Environment variables (`%LOCALAPPDATA%`, `$HOME`) and `~` in the folder are expanded. The cache writes only inside its own `radical-dn2cpp-obj` folder there, marked as its own, so the folder may be a shared one. `RADICAL_OBJ_CACHE` and `RADICAL_OBJ_CACHE_GB` override them; `off` turns the cache off.
+- **`build`** (optional): the engine build's caches and build-time log, which CMake reads at each configure
+  ([build.md](build.md)). `ccache` and `fetch_cache` are folders shared by every checkout (defaults
+  `%LOCALAPPDATA%\radical\ccache` and `...\fetch`), `ccache_gb` ccache's cap in GiB, `ccache_base_dir` the folder
+  ccache makes paths relative to (default: the checkout being built, which is what lets worktrees at any path share
+  objects), `times` the TSV each build appends a line to (default `%LOCALAPPDATA%\radical\build-times.tsv`). `off`
+  turns one off. `RADICAL_CCACHE`, `RADICAL_CCACHE_GB`, `RADICAL_CCACHE_BASE_DIR`, `RADICAL_FETCH_CACHE` and
+  `RADICAL_BUILD_TIMES` (environment or `-D`) override them.
+- **`gate`** (optional): the gate's settings, including `gate.build_cache.max_gb`, the cap of its built radical.exe
+  and GameAssembly entries ([gate.md](gate.md), "Local config").
 - **`vita3k_locks`**: the folder of the `vita3k-<n>.lock` files `lock.py` takes for Vita3K instance `<n>`. Every
   session that runs instances on the same host must use the same folder. `RADICAL_VITA3K_LOCKS` overrides it.
 - **`vita_host`**: the Linux host, reached over ssh, with Docker and the `vitasdk/vitasdk` image, that builds Vita

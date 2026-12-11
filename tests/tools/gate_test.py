@@ -238,5 +238,43 @@ with tempfile.TemporaryDirectory() as tmp:
     expect(rc2.prune() == 1 and rc2.lookup("g", "b" * 64) is None and rc2.lookup("g", "c" * 64),
            "past the size cap, the oldest goes first")
 
+    # BuildLeases: least recently used build entries go past the cap; leased ones and their neighbours stay.
+    bc = tmp / "gate-cache"
+    ents = {}
+    for i, rel in enumerate(("radical/old", "ga/g/old", "radical/leased", "ga/g/mid", "radical/new")):
+        e = bc / rel
+        e.mkdir(parents=True)
+        (e / "blob").write_bytes(b"x" * 1000)
+        os.utime(e, (1000 + i * 100, 1000 + i * 100))
+        ents[rel] = e
+    (bc / "radical" / "dead.tmp-999999-1").mkdir()  # a private copy of a gate that died
+    (bc / "dn2cpp").mkdir()
+    leases = gate.BuildLeases(bc, {})
+    other = bc / "leases" / "1-other.json"  # a live gate's lease (this process stands in for it)
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps({"pid": os.getpid(), "entries": [str(ents["radical/leased"])]}))
+    dead = bc / "leases" / "999999-dead.json"  # a dead gate's lease counts for nothing
+    dead.write_text(json.dumps({"pid": 999999, "entries": [str(ents["ga/g/old"])]}))
+    leases.max_bytes = 2500
+    leases.running_gates = lambda: {4242}  # a gate.py with no lease: nothing is evicted while it runs
+    expect(leases.prune()[2] == 0 and all(e.exists() for e in ents.values()), "an unleased gate.py stops eviction")
+    leases.running_gates = lambda: {os.getpid()}  # every running gate has a lease
+    before, after, gone = leases.prune()
+    left = {rel for rel, e in ents.items() if e.exists()}
+    expect(before == 5000 and after == 2000 and gone == 3, f"prune sizes: {before} {after} {gone}")
+    expect(left == {"radical/leased", "radical/new"}, f"LRU eviction skips leased entries: {sorted(left)}")
+    expect(not dead.exists() and other.exists(), "a dead gate's lease is deleted, a live one's kept")
+    expect(not (bc / "radical" / "dead.tmp-999999-1").exists(), "a dead gate's private copy is swept")
+    leases.lease(ents["radical/new"])
+    expect(json.loads(leases.file.read_text())["entries"] == [str(ents["radical/new"])], "lease file lists the entry")
+    expect(ents["radical/new"].stat().st_mtime > time.time() - 60, "leasing marks the entry used")
+    other.unlink()
+    leases.max_bytes = 0
+    leases.prune()
+    expect(ents["radical/new"].exists() and not ents["radical/leased"].exists(),
+           "an entry this gate leases stays; an unleased one goes")
+    leases.release()
+    expect(not leases.file.exists(), "release deletes the lease file")
+
 print("gate tests: " + ("ok" if not failed else f"{failed} failed"))
 sys.exit(1 if failed else 0)

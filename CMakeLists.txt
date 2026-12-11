@@ -20,6 +20,171 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+# ---- Build caches shared by every checkout on the PC (docs/build.md) ----
+# Settings: a -D cache variable, else the environment variable of the same name, else the local config's "build"
+# object (docs/local-config.md), else the default. None of them changes what is built, only how fast.
+set(_radical_build_cfg "")
+if(DEFINED ENV{RADICAL_LOCAL_CONFIG})
+  set(_radical_cfg_file "$ENV{RADICAL_LOCAL_CONFIG}")
+elseif(CMAKE_HOST_WIN32)
+  set(_radical_cfg_file "$ENV{LOCALAPPDATA}/radical/local.json")
+elseif(DEFINED ENV{XDG_CONFIG_HOME})
+  set(_radical_cfg_file "$ENV{XDG_CONFIG_HOME}/radical/local.json")
+else()
+  set(_radical_cfg_file "$ENV{HOME}/.config/radical/local.json")
+endif()
+if(EXISTS "${_radical_cfg_file}" AND NOT IS_DIRECTORY "${_radical_cfg_file}")
+  file(READ "${_radical_cfg_file}" _radical_bom LIMIT 3 HEX)
+  if(_radical_bom STREQUAL "efbbbf")
+    file(READ "${_radical_cfg_file}" _radical_cfg OFFSET 3)
+  else()
+    file(READ "${_radical_cfg_file}" _radical_cfg)
+  endif()
+  string(JSON _radical_build_cfg ERROR_VARIABLE _radical_cfg_err GET "${_radical_cfg}" build)
+  if(_radical_cfg_err)
+    set(_radical_build_cfg "")
+  endif()
+endif()
+
+# radical_build_setting(<NAME> <config key> <default> <out>): RADICAL_<NAME> from -D, the environment or the config.
+# Paths may use %VAR%, $VAR, ${VAR} and a leading ~, as everywhere in the local config.
+function(radical_build_setting name key default out)
+  if(DEFINED ${name} AND NOT "${${name}}" STREQUAL "")
+    set(v "${${name}}")
+  elseif(DEFINED ENV{${name}} AND NOT "$ENV{${name}}" STREQUAL "")
+    set(v "$ENV{${name}}")
+  else()
+    set(v "")
+    if(_radical_build_cfg)
+      string(JSON v ERROR_VARIABLE err GET "${_radical_build_cfg}" ${key})
+      if(err)
+        set(v "")
+      endif()
+    endif()
+    if(v STREQUAL "")
+      set(v "${default}")
+    endif()
+  endif()
+  foreach(form "%([A-Za-z0-9_]+)%" "\\$\\{([A-Za-z0-9_]+)\\}" "\\$([A-Za-z0-9_]+)")
+    while(v MATCHES "${form}")
+      set(whole "${CMAKE_MATCH_0}")
+      set(var "${CMAKE_MATCH_1}")
+      if(NOT DEFINED ENV{${var}})
+        message(WARNING "${name}: the environment variable ${var} isn't set; using the default")
+        set(v "${default}")
+        break()
+      endif()
+      string(REPLACE "${whole}" "$ENV{${var}}" v "${v}")
+    endwhile()
+  endforeach()
+  if(v MATCHES "^~([/\\\\].*)?$")
+    if(CMAKE_HOST_WIN32)
+      string(REGEX REPLACE "^~" "$ENV{USERPROFILE}" v "${v}")
+    else()
+      string(REGEX REPLACE "^~" "$ENV{HOME}" v "${v}")
+    endif()
+  endif()
+  string(TOLOWER "${v}" lower)
+  if(lower MATCHES "^(off|0|no|false|none)$")
+    set(v "off")
+  elseif(IS_ABSOLUTE "${v}")
+    file(TO_CMAKE_PATH "${v}" v)
+  endif()
+  set(${out} "${v}" PARENT_SCOPE)
+endfunction()
+
+if(CMAKE_HOST_WIN32)
+  file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/radical" _radical_cache_home)
+elseif(DEFINED ENV{XDG_CACHE_HOME})
+  set(_radical_cache_home "$ENV{XDG_CACHE_HOME}/radical")
+else()
+  set(_radical_cache_home "$ENV{HOME}/.cache/radical")
+endif()
+
+# Fetched libraries (FetchContent): each pinned repository and tag is fetched once per PC into the fetch cache and
+# every later configure, in any checkout, uses that copy instead of cloning it again. radical_fetch_declare() takes
+# FetchContent_Declare's arguments; the copy is made after the first checkout fetched it. Off on the Vita (its build
+# host keeps its build folder, and with it the fetched sources).
+radical_build_setting(RADICAL_FETCH_CACHE fetch_cache "${_radical_cache_home}/fetch" RADICAL_FETCH_CACHE_DIR)
+if(RADICAL_FETCH_CACHE_DIR MATCHES "^([Oo][Nn]|1|auto)$")
+  set(RADICAL_FETCH_CACHE_DIR "${_radical_cache_home}/fetch")
+endif()
+if(VITA OR RADICAL_FETCH_CACHE_DIR STREQUAL "off" OR CMAKE_VERSION VERSION_LESS 3.21)
+  set(RADICAL_FETCH_CACHE_DIR "")
+endif()
+function(radical_fetch_declare name)
+  include(FetchContent)
+  FetchContent_Declare(${name} ${ARGN})
+  cmake_parse_arguments(arg "" "GIT_REPOSITORY;GIT_TAG" "" ${ARGN})
+  string(TOUPPER "${name}" up)
+  if(NOT RADICAL_FETCH_CACHE_DIR OR NOT arg_GIT_REPOSITORY OR NOT arg_GIT_TAG OR DEFINED FETCHCONTENT_SOURCE_DIR_${up})
+    return()
+  endif()
+  string(SHA256 key "${arg_GIT_REPOSITORY}\n${arg_GIT_TAG}\n")
+  string(SUBSTRING "${key}" 0 16 key)
+  set(shared "${RADICAL_FETCH_CACHE_DIR}/${name}-${key}")
+  if(EXISTS "${shared}/.radical-fetch")
+    set(FETCHCONTENT_SOURCE_DIR_${up} "${shared}" PARENT_SCOPE)
+  else()
+    set_property(GLOBAL APPEND PROPERTY RADICAL_FETCH_PUBLISH "${name}|${shared}")
+  endif()
+endfunction()
+# Copies what this configure fetched into the fetch cache (without .git), published by a rename so a configure in
+# another checkout sees a whole copy or none.
+function(radical_fetch_publish)
+  get_property(items GLOBAL PROPERTY RADICAL_FETCH_PUBLISH)
+  foreach(item IN LISTS items)
+    string(REPLACE "|" ";" item "${item}")
+    list(GET item 0 name)
+    list(GET item 1 shared)
+    if(EXISTS "${shared}" OR NOT IS_DIRECTORY "${${name}_SOURCE_DIR}")
+      continue()
+    endif()
+    string(RANDOM LENGTH 12 tag)
+    set(tmp "${shared}.tmp-${tag}")
+    file(COPY "${${name}_SOURCE_DIR}/" DESTINATION "${tmp}" PATTERN ".git" EXCLUDE)
+    file(WRITE "${tmp}/.radical-fetch" "${name}\n")
+    file(RENAME "${tmp}" "${shared}" RESULT failed NO_REPLACE)
+    if(failed)
+      file(REMOVE_RECURSE "${tmp}")  # another configure published it first
+    endif()
+  endforeach()
+endfunction()
+
+if(NOT VITA)
+  # Paths in objects relative to the checkout (debug info, __FILE__): a build's objects are then the same in every
+  # checkout, which a compiler cache shared by the checkouts relies on, and nothing in a binary names its checkout.
+  add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+
+  # The compiler cache: ccache (the WinLibs toolchain has it beside gcc) when it is found, unless RADICAL_CCACHE is
+  # off or a launcher was given (-DCMAKE_<LANG>_COMPILER_LAUNCHER). Its settings travel on its command line, so no
+  # ccache.conf is needed: base_dir makes the checkout's paths relative (hits across checkouts), hash_dir=false
+  # leaves the build folder out of the key (debug info names it only relative to the checkout, above).
+  radical_build_setting(RADICAL_CCACHE ccache "${_radical_cache_home}/ccache" RADICAL_CCACHE_DIR)
+  if(RADICAL_CCACHE_DIR MATCHES "^([Oo][Nn]|1|auto)$")
+    set(RADICAL_CCACHE_DIR "${_radical_cache_home}/ccache")
+  endif()
+  radical_build_setting(RADICAL_CCACHE_GB ccache_gb 10 RADICAL_CCACHE_GB_VALUE)
+  radical_build_setting(RADICAL_CCACHE_BASE_DIR ccache_base_dir "${CMAKE_SOURCE_DIR}" RADICAL_CCACHE_BASE)
+  set(RADICAL_CCACHE_USED OFF)
+  if(NOT RADICAL_CCACHE_DIR STREQUAL "off" AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    get_filename_component(_radical_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(RADICAL_CCACHE_PROGRAM ccache HINTS "${_radical_cc_dir}")
+    if(RADICAL_CCACHE_PROGRAM AND EXISTS "${RADICAL_CCACHE_PROGRAM}")
+      if(NOT RADICAL_CCACHE_GB_VALUE MATCHES "^[0-9]+(\\.[0-9]+)?$")
+        set(RADICAL_CCACHE_GB_VALUE 10)
+      endif()
+      set(_radical_launcher "${RADICAL_CCACHE_PROGRAM}" "cache_dir=${RADICAL_CCACHE_DIR}"
+          "base_dir=${RADICAL_CCACHE_BASE}" "hash_dir=false" "max_size=${RADICAL_CCACHE_GB_VALUE}G"
+          "stats_log=${CMAKE_BINARY_DIR}/ccache-stats.log")
+      set(CMAKE_C_COMPILER_LAUNCHER ${_radical_launcher})
+      set(CMAKE_CXX_COMPILER_LAUNCHER ${_radical_launcher})
+      set(RADICAL_CCACHE_USED ON)
+      message(STATUS "ccache: ${RADICAL_CCACHE_DIR} (${RADICAL_CCACHE_GB_VALUE} GiB, base ${RADICAL_CCACHE_BASE})")
+    endif()
+  endif()
+endif()
+
 if(VITA)
   # newlib hides POSIX and GNU declarations (fseeko, strnlen) under strict -std=c++17.
   add_compile_definitions(_GNU_SOURCE)
@@ -608,6 +773,34 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   set_tests_properties(${radical_tests} PROPERTIES ENVIRONMENT "RADICAL_WINDOW=hidden")
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
+
+  # The build-time log (docs/build.md): a line per build that links radical (target "radical") and one per build of
+  # every default target that links anything ("all"), appended to a TSV outside the checkout. It reads only
+  # .ninja_log and ccache's stats log and can't fail the build.
+  radical_build_setting(RADICAL_BUILD_TIMES times "${_radical_cache_home}/build-times.tsv" RADICAL_BUILD_TIMES_FILE)
+  if(RADICAL_BUILD_TIMES_FILE MATCHES "^([Oo][Nn]|1|auto)$")
+    set(RADICAL_BUILD_TIMES_FILE "${_radical_cache_home}/build-times.tsv")
+  endif()
+  if(NOT RADICAL_BUILD_TIMES_FILE STREQUAL "off" AND CMAKE_GENERATOR MATCHES "Ninja")
+    set(_radical_times_cmd ${CMAKE_COMMAND} "-DTIMES=${RADICAL_BUILD_TIMES_FILE}" "-DCHECKOUT=${CMAKE_SOURCE_DIR}"
+        "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCCACHE=${RADICAL_CCACHE_USED}")
+    set(_radical_times_script -P "${CMAKE_SOURCE_DIR}/tools/build_times.cmake")
+    add_custom_command(TARGET radical POST_BUILD
+      COMMAND ${_radical_times_cmd} -DTARGET=radical ${_radical_times_script} VERBATIM)
+    set(_radical_all_exes)
+    foreach(t IN LISTS radical_targets)
+      get_target_property(t_type ${t} TYPE)
+      get_target_property(t_excluded ${t} EXCLUDE_FROM_ALL)
+      if(t_type STREQUAL "EXECUTABLE" AND NOT t_excluded)
+        list(APPEND _radical_all_exes ${t})
+      endif()
+    endforeach()
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/build-times.stamp
+      COMMAND ${_radical_times_cmd} -DTARGET=all ${_radical_times_script}
+      COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/build-times.stamp
+      DEPENDS ${_radical_all_exes} VERBATIM)
+    add_custom_target(radical_build_times ALL DEPENDS ${CMAKE_BINARY_DIR}/build-times.stamp)
+  endif()
 elseif(VITA AND RADICAL_VITA_GAME)
   # A game on the Vita: its dn2cpp output, the dn2cpp runtime and Boehm (runtime/dn2cpp), and the engine, in one VPK.
   include(hosts/vita/game.cmake)
@@ -615,3 +808,6 @@ elseif(VITA)
   # The Vita host (vitasdk's toolchain file sets VITA): engine probes through the GXM backend.
   include(hosts/vita/vita.cmake)
 endif()
+
+# What this configure fetched goes into the fetch cache for the next checkout (radical_fetch_declare above).
+radical_fetch_publish()

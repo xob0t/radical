@@ -54,7 +54,7 @@ While a `vpk` stage is building on the Vita host, leave Radical's sources alone.
 
 ## Build and run
 
-- Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
+- Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`. ccache and the fetch cache are shared by every checkout, so a fresh worktree builds in a minute or two when another checkout built similar code; each build appends a line to the build-time log ([docs/build.md](docs/build.md)).
 - Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`. In a worktree, regenerate them or pass `--schemas <main checkout>/work/typetrees`.
 - Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<game folder>" --frames N`. With `--work <dir>`, also pass `--schemas`.
 - Relative paths in `--game`, `--work`, `--schemas`, `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, `RADICAL_AUDIO=wav:` and `RADICAL_TEST_CALLS` resolve against the directory you launch from.
