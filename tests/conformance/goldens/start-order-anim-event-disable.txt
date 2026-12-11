@@ -1,0 +1,32 @@
+BEGIN start-order anim-event-disable
+frame 0
+late 0
+eof 0
+fixed 0
+frame 1
+enable animator
+frame 1 done
+coroutine 1
+event activate Evented
+awake Evented f00
+enable Evented f00
+late 1
+loop disable Evented
+eof 1
+fixed 1
+frame 2
+coroutine 2
+late 2
+eof 2
+fixed 2
+frame 3
+activate Evented again
+enable Evented f00
+start Evented f00
+coroutine 3
+late 3
+eof 3
+frame 4
+update Evented f00
+frame 5
+END
