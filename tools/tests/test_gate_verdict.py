@@ -3,8 +3,11 @@
     python -I -m unittest discover -s tools/tests
 """
 
+import hashlib
 import importlib.util
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -46,9 +49,12 @@ def ab(**kw):
 
 
 class ColabResultTest(unittest.TestCase):
-    def test_identical_ab_passes(self):
+    def test_identical_ab_passes_with_reduced_coverage(self):
         r = verdict.colab_result(ab(), {"death": 2766})
         self.assertEqual((r["status"], r["first"], r["death"]), ("PASS", None, (2766, 2766)))
+        self.assertEqual(r["coverage"], "reduced")
+        self.assertIn("reduced coverage: Colab (Linux, null renderer) compares traces, death frames and exit codes only",
+                      r["notes"])
 
     def test_trace_split_is_a_diff_from_its_frame(self):
         r = verdict.colab_result(ab(traces_identical=False, first_trace_diff={
@@ -66,6 +72,106 @@ class ColabResultTest(unittest.TestCase):
         self.assertEqual(r["status"], "DIFF")
         self.assertIn("death frame 2766→2801", r["notes"])
         self.assertIn("base death 2766 ≠ baseline 2700", r["notes"])
+
+
+class ColabReportTest(unittest.TestCase):
+    META = {"base": "b", "candidate": "c", "tier": "full", "runtime": "colab", "elapsed": "9 min",
+            "colab_tool": {"name": "colab_build.py", "sha256": "0123456789abcdef" * 4, "bytes": 336424}}
+
+    def test_colab_rows_say_reduced_and_the_footer_names_the_tool(self):
+        rows = [{"game": "rubinite", "route": "beast-win", "frames": 16025, "first": None, "death": (2766, 2766),
+                 **verdict.colab_result(ab(), {"death": 2766})},
+                {"game": "t2d", "route": "level1", "frames": 3100, "status": "PASS", "first": None, "notes": [],
+                 "death": (None, None)}]
+        md = verdict.report_md(rows, self.META)
+        self.assertIn("| rubinite | beast-win | 16025 | **PASS** (reduced) |", md)
+        self.assertIn("| t2d | level1 | 3100 | **PASS** |  |", md)
+        self.assertIn("2 pass, 0 diff, 0 fail (1 with reduced coverage: Colab compares traces, death frames and exit "
+                      "codes only).", md)
+        self.assertIn("Colab tool: colab_build.py sha256 0123456789abcdef (336424 bytes).", md)
+
+    def test_a_local_gate_has_no_colab_footer(self):
+        md = verdict.report_md([], {**self.META, "colab_tool": None})
+        self.assertNotIn("Colab", md)
+        self.assertIn("0 pass, 0 diff, 0 fail. Runtime", md)
+
+
+# A stand-in for the Colab tool: records its command line and answers with the ab-report.json the gate reads.
+FAKE_TOOL = """
+import json, sys
+from pathlib import Path
+a = sys.argv[1:]
+out = Path(a[a.index("--out") + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "argv.json").write_text(json.dumps(a))
+if "--no-report" not in " ".join(a):
+    (out / "ab-report.json").write_text(json.dumps({
+        "base": {"rc": 0}, "pr": {"rc": 0}, "traces_identical": False,
+        "first_trace_diff": {"line": 2, "base": "RUB_TRACE f=40 a", "pr": "RUB_TRACE f=40 b"},
+        "shot_results": [], "death_frame": {"base": 90, "pr": 95}}))
+"""
+
+
+class ColabToolTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.tool = self.dir / "colab_build.py"
+        self.tool.write_text(FAKE_TOOL, encoding="utf-8")
+        self.saved = gate.colab_tool
+        gate.colab_tool = lambda: self.tool
+
+    def tearDown(self):
+        gate.colab_tool = self.saved
+        self.tmp.cleanup()
+
+    def test_identity_is_the_files_digest_and_size(self):
+        ident = gate.colab_tool_identity()
+        data = self.tool.read_bytes()
+        self.assertEqual(ident, {"name": "colab_build.py", "sha256": hashlib.sha256(data).hexdigest(),
+                                 "bytes": len(data)})
+        self.tool.write_text(FAKE_TOOL + "# edited\n", encoding="utf-8")
+        self.assertNotEqual(gate.colab_tool_identity()["sha256"], ident["sha256"])
+
+    def test_no_tool_exits_naming_what_is_missing(self):
+        self.tool.unlink()
+        with self.assertRaises(SystemExit) as cm:
+            gate.colab_tool_identity()
+        msg = str(cm.exception)
+        self.assertIn("no Colab tool (colab_build.py in the local config folder", msg)
+        self.assertIn('docs/gate.md, "Colab"', msg)
+
+    def job(self, **route):
+        port = self.dir / "port"
+        return {"out": self.dir / "g" / "r" / "colab", "port_wt": port, "radical": self.dir / "radical",
+                "base_ref": "a" * 40, "cand_ref": "WORKTREE", "env": {"RADICAL_FIXED_DT": "50", "GAME_X": "1"},
+                "staged": {"RUBINITE_FMOD_EVENTS": str(self.dir / "events.json")}, "traces": ["RUB_TRACE "],
+                "linked": self.dir / "linked",
+                "route": {"frames": 100, "input": "in.txt", "calls": "calls.txt", "death": 90, **route}}
+
+    def test_contract_the_gate_passes_and_reads(self):
+        j = self.job()
+        r = gate.colab_route(j)
+        a = json.loads((j["out"] / "argv.json").read_text())
+        self.assertEqual(a[:2], ["run", str(j["port_wt"])])
+        for flag, value in (("--radical", str(j["radical"])), ("--base-ref", "a" * 40), ("--pr-ref", "WORKTREE"),
+                            ("--frames", "100"), ("--fixed-dt", "50"), ("--out", str(j["out"])),
+                            ("--route", str(j["port_wt"] / "in.txt")), ("--calls", str(j["port_wt"] / "calls.txt")),
+                            ("--trace-prefix", "RUB_TRACE "), ("--linked", str(j["linked"])),
+                            ("--upload-env", f"RUBINITE_FMOD_EVENTS={self.dir / 'events.json'}")):
+            self.assertEqual(a[a.index(flag) + 1], value, flag)
+        self.assertIn("--ab", a)
+        self.assertIn("--no-dxvk", a)
+        envs = [a[i + 1] for i, x in enumerate(a) if x == "--env"]
+        self.assertEqual(envs, ["GAME_X=1", "RADICAL_STATE_HASH=1"])
+        self.assertEqual((r["status"], r["first"], r["death"], r["coverage"]), ("DIFF", 40, (90, 95), "reduced"))
+
+    def test_no_report_is_a_reduced_fail(self):
+        j = self.job()
+        j["traces"] = ["--no-report"]  # the fake tool then writes no ab-report.json
+        r = gate.colab_route(j)
+        self.assertEqual((r["status"], r["coverage"]), ("FAIL", "reduced"))
+        self.assertIn("colab exit 0, no ab-report.json", r["notes"])
 
 
 if __name__ == "__main__":
