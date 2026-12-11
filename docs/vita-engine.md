@@ -121,7 +121,7 @@ What a frame holds: the cull visits about 370 sprites over 2.5 camera passes, an
 | Submission: single sprite draws | 0.97 | ~22 µs a draw |
 | Submission: batches | 0.41 | ~21 µs a draw |
 
-- **GXM's CPU share of a draw** (`RADICAL_GPU_PROFILE=1`, whose timers add to it) is 15.8 µs: patch 1.8, state 2.2, uniforms 4.7, textures 1.9, streams and draw 5.2. The rest of a sprite draw's ~22 µs is the draw plan (`execute_pass_draw_plan`) and the sprite's own path.
+- **GXM's CPU share of a draw** (`RADICAL_GPU_PROFILE=1`, whose timers add to it) is 15.8 µs: patch 1.8, state 2.2, uniforms 4.7, textures 1.9, streams and draw 5.2. The rest of a sprite draw's ~22 µs is the draw plan (`execute_pass_draw_plan`) and the sprite's own path. Each of the profile's six timers costs 0.84 µs, so about 5 µs of the 15.8 is the profiler's ("What a draw submission costs", below).
 - **On PC the cull costs the same cycles per sprite** (~1,500). A cycle-counter split on PC: the transform cache 43%, the bounds cache checks 18%, the frustum test 14%, sort key and push 15%, identity checks 10%. The PC visits 536 transforms a frame for about 370 sprites.
 
 ### Tried, measured, not kept
@@ -144,8 +144,64 @@ What follows from these:
   - the per-draw cost of single sprite draws (the draw plan and GXM state);
   - a dense per-renderer cull record that the renderer's setters keep current. That needs every SpriteRenderer field write to go through a setter.
 
+## What a draw submission costs on the console
+
+Measured 2026-12-11 on a real console (444/222/166 MHz), base `86c9a74`. Two tools:
+
+- **The submission benchmark** (`hosts/vita/submit_bench.cpp`; `tools/vita-engine/build.sh --submit-bench`, then `tools/vita-console/run.py probes`). It times 400 draws of 4×4-pixel quads in a scene and takes the median of 9 repeats. The cases: the device's `draw()` with one thing changing between draws, raw `sceGxm` calls, and GXM's precomputed states. The "mixed" cases change the vertex layout, blend, texture and transform on every draw, as a game's single sprite draws do. Each runs twice, once with the caches warm and once with 32 KiB of other data read between draws ("thrashed", that read's own time subtracted).
+- **The profile**: `RADICAL_GPU_PROFILE=1` with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` (a fight's `RUB_PERF_SEG` window) logs the per-draw stage times, what each draw changes, a histogram of draw times, and `sceGxmBeginScene`/`sceGxmEndScene` per scene. Each stage timer costs 0.84 µs (`platform::now()`, a syscall).
+
+What the calls cost the CPU, warm caches (µs a draw):
+
+| Case | µs |
+|---|---:|
+| `sceGxmDraw` alone | 0.35 |
+| + `SetVertexStream` | 0.67 |
+| + `SetFragmentTexture` | 1.02 |
+| + `ReserveVertexDefaultUniformBuffer` and a 144-byte copy | 1.01 |
+| + `SetVertexDefaultUniformBuffer` (our own memory) and the copy | 0.98 |
+| + `Set{Vertex,Fragment}Program` (same programs) | 0.46 |
+| A sprite: reserve and copy, texture, stream, draw | 2.02 |
+| The same as a precomputed vertex/fragment state and draw, built ahead | 0.71 |
+| The device, nothing changing | 1.34 |
+| The device, a sprite (transform, texture and buffer change) | 4.45 |
+| Mixed, through the device / raw calls / precomputed states built per draw | 5.66 / 2.41 / 3.11 |
+| Mixed, thrashed: device / raw / precomputed built per draw / raw, recorded then replayed together | 15.5 / 7.7 / 9.2 / 4.4 |
+
+In a game, `RADICAL_GPU_PROFILE=1` over the fight window, Rubinite's `RubFightBench`:
+
+| Fight | Draws / frame | Scenes / frame | GXM µs a draw (profiled) | Changes per draw: vertex program, fragment program, textures, streams | Uniform bytes packed per draw (vertex, fragment) | `sceGxmBeginScene`, `sceGxmEndScene` µs a scene |
+|---|---:|---:|---:|---|---|---|
+| `EyesTreeLevel` | 89 | 2.5 | 15.6 | 0.64, 0.58, 0.78, 1.07 | 163, 11 | 29, 124 |
+| `NestlingLevel` | 48 | 2.0 | 17.4 | 0.64, 0.57, 0.93, 1.07 | 162, 20 | 35, 123 |
+| `PlagueRootLevel` | 59 | 2.9 | 18.1 | 0.71, 0.60, 1.07, 1.31 | 161, 18 | 28, 119 |
+
+What follows:
+- **Nothing of note is redundant.** The device already skips unchanged programs, state, uniform buffers, textures and streams (#402). In a fight nearly every draw changes its programs, uniforms, texture and stream: the draws that stay single are the ones whose material or texture differs from both neighbours. Without the profile's ~5 µs of timers a draw costs about 10–13 µs in a game, against 5.7 µs for the same changes with warm caches. Of the 10–13 µs, `sceGxmDraw` takes about 3.5 µs and each uniform reserve about 0.8 µs. The device's own bookkeeping is most of the rest.
+- **No GXM call waits.** In 59k draws of `EyesTreeLevel`, 119 calls of `sceGxmDraw` or a reserve took over 20 µs, 8.4 ms in all: GXM's rings never filled.
+- **A scene's begin and end cost about 150 µs.** With the GPU idle, the bench's scene takes 30 µs to begin (with its clear) and 80 µs to end, on a 64×64 and a 960×544 target alike. In a fight that is 0.32–0.43 ms a frame. It doesn't wait for the GPU: 1700 of `EyesTreeLevel`'s 1727 `sceGxmEndScene` calls took 100–200 µs, and 15 took longer. It is a fixed cost per scene, so only fewer scenes would cut it.
+
+### Tried, measured, not kept
+
+- **Precomputed states** (`sceGxmPrecomputedVertexState`, `...FragmentState`, `sceGxmDrawPrecomputed`). They are cheap when built ahead (0.71 µs against 2.02). But a game's draw changes its uniforms, texture and stream, so the states would be built per draw in GPU-visible memory, and that costs more than the plain calls: 3.11 against 2.41 µs warm, 9.2 against 7.7 thrashed.
+- **Uniform buffers in our own memory** (`sceGxmSet*DefaultUniformBuffer`): the same cost as GXM's reserve (0.98 against 1.01 µs), as #402 found.
+- **Deferred submission.** In the bench, recording draws and replaying their `sceGxm` calls together at the scene's end cut a thrashed draw from 7.7 to 4.4 µs. The experiment made the device do that for every draw. `draw()` kept only what can't wait (the scene, its depth and stencil tracking, the streams' memory) and recorded the rest, with the constants, textures and samplers set between draws. The recorded commands went through the device's caches and the same `sceGxm` calls when the scene ended, or before anything that reads or changes what they use. The code is on the branch `gxm/deferred-submission-experiment`. With it, the bench's thrashed mixed draw through the device went from 16.1 to 10.6 µs in that run, and the console's screenshots stayed byte-identical. In the game it gained nothing (one VPK, `RADICAL_GXM_DEFER=0` against the default, A B B A, `RADICAL_FIXED_DT=50`; CPU is `work_ms` without `gpu_wait_ms`):
+
+  | Fight | fps A → B | CPU ms a frame, mean A → B | p90 A → B | Dropped a minute A → B |
+  |---|---|---|---|---|
+  | `EyesTreeLevel` | 57.45 → 57.50 | 15.43 → 15.68 | 18.98 → 19.43 | 154 → 146 |
+  | `NestlingLevel` | 59.03 → 58.74 | 13.40 → 14.10 | 17.62 → 18.75 | 54 → 72 |
+  | `PlagueRootLevel` | 56.08 → 56.19 | 16.73 → 16.73 | 19.95 → 19.66 | 242 → 236 |
+
+  The CPU profile shows the time moving, not going away. In `EyesTreeLevel`, the zones that make draws lost 0.98 ms a frame (`scene_sprites` 2.69 → 1.95, `overlay_canvases` 0.93 → 0.69), and the zones where the replay ran gained 1.05 ms (`player: render` 0.80 → 1.54, `present` 0.72 → 1.02). The replayed draw cost 16.8 µs in the profile, against 18.6 µs for one made at once, so replaying draws back to back barely warmed anything. A game's draw is slow because each one touches different programs, textures and uniform layouts, not because the renderer's work between draws evicts GXM's.
+
+What's left:
+- Fewer scenes (each costs ~150 µs of CPU), and fewer draws: batching, which is the renderer's work.
+- The device's own share of a draw, about half of it: its per-program and per-texture data, whatever order the draws come in.
+
 ## Known GXM & Vita engine gaps
 
+- **Two-sided stencil on a console.** The stencil probe's two-sided case (`hosts/vita/main.cpp`, "two-sided (front Replace 7, back Zero)") fails on a console, at `86c9a74` too (2026-12-11). The front and back states reach the opposite windings (`kGxmFrontIsClockwise` in `device_gxm.cpp`).
 - **GXM features not yet implemented:** mips of linear textures (non-power-of-two sides) and run-time `GenerateMips`, MSAA, cube/3D textures, non-square BC swizzle validation, and hardware instancing.
 - **Memory tuning:** platform-sized renderer batch rings (currently 4 + 1 MiB).
 - **Minor cleanup:** remaining `%zu` format strings in debug-only dumpers/probes if invoked on Vita.

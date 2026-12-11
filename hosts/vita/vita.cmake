@@ -49,6 +49,13 @@ if(RADICAL_VITA_GPU_BENCH)
   target_compile_definitions(radical_vita PRIVATE RADICAL_VITA_GPU_BENCH=1)
   target_link_libraries(radical_vita PRIVATE ScePower_stub)
 endif()
+# The GXM submission benchmark (hosts/vita/submit_bench.cpp) in place of the probes: -DRADICAL_VITA_SUBMIT_BENCH=ON.
+option(RADICAL_VITA_SUBMIT_BENCH "run the GXM submission benchmark instead of the probes" OFF)
+if(RADICAL_VITA_SUBMIT_BENCH)
+  target_sources(radical_vita PRIVATE hosts/vita/submit_bench.cpp)
+  target_compile_definitions(radical_vita PRIVATE RADICAL_VITA_SUBMIT_BENCH=1)
+  target_link_libraries(radical_vita PRIVATE ScePower_stub)
+endif()
 # Every new thread gets at least 256 KiB of stack (see main.cpp); a link map for size reports.
 # __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends;
 # without it the link fails at some code sizes ("segment 1 overlaps"), as the game VPK's does.
