@@ -467,6 +467,25 @@ namespace RadicalConformance
                 sp.late2.SetActive(false);
                 OrderTree(sp.late1.transform, false);
                 OrderTree(sp.late2.transform, false);
+                // The director-play case: a director whose timeline's activation track turns Dummy on from 0 s.
+                GameObject cut = Child(order.transform, "Cut");
+                GameObject dummy = Child(cut.transform, "Dummy");
+                dummy.SetActive(false);
+                dummy.AddComponent<StartOrderA>().key = "d";
+                var cutTimeline = ScriptableObject.CreateInstance<TimelineAsset>();
+                cutTimeline.name = "CutTimeline";
+                Save(cutTimeline, "CutTimeline.playable");
+                ActivationTrack cutActivation = cutTimeline.CreateTrack<ActivationTrack>(null, "Dummy");
+                TimelineClip on = cutActivation.CreateDefaultClip();
+                on.start = 0;
+                on.duration = 1;
+                EditorUtility.SetDirty(cutTimeline);
+                PlayableDirector cutDirector = cut.AddComponent<PlayableDirector>();
+                cutDirector.playableAsset = cutTimeline;
+                cutDirector.playOnAwake = false;
+                cutDirector.timeUpdateMode = DirectorUpdateMode.GameTime;
+                cutDirector.SetGenericBinding(cutActivation, dummy);
+                sp.director = cutDirector;
                 sp.inst1 = Child(order.transform, "I1").transform;
                 sp.inst2 = Child(order.transform, "I2").transform;
                 // The first scene's own tree, at its root: it wakes with the scene in every run, and logs only in the

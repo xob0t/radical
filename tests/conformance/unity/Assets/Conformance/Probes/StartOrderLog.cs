@@ -56,6 +56,7 @@ namespace RadicalConformance
         protected void Awake()
         {
             Log("awake");
+            if (Group() == "scene" && !initialScene) StartOrderProbe.SceneWoke = true;
             if (On && Conf.Case == "ids") Conf.Line("id " + Group() + " " + (Clone() ? tree : key) + " " + GetInstanceID());
         }
         protected void OnEnable() { Log("enable"); }

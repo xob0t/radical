@@ -12,9 +12,12 @@
 //   instantiate     the prefab instantiated twice from Update, under I2, then under I1
 //   clone-activate  the inactive tree Late1 instantiated under I1 (nothing wakes), then activated the next frame
 //   random-seed     not a run: logs Random.value before any InitState (it differs per launch in Unity)
-//   reenable        Late1 activated; the next frame f00's script disabled and enabled again, and f05's GameObject
-//                   deactivated and activated again (the Update order after: does a re-enabled script move to the end?)
+//   reenable        Late1 activated; the next frame scripts f05 and f00 disabled and enabled again, in that order
+//                   (the Update order after: does a re-enabled script move to the end, and skip this frame's Update?)
 //   activate-fixed  Late2 activated from FixedUpdate (the frame 1's first step; "fixed N" lines mark each step)
+//   async           LoadSceneAsync("StartOrder", Additive), logged from the first frame after its scripts woke
+//   director-play   a director played from Update: its activation track turns Dummy on in the DirectorUpdate pass,
+//                   not inside Play()
 //   ids             not a run: activate and clone-activate together, with each script's instance ID at its Awake
 using System.Collections;
 using UnityEngine;
@@ -28,9 +31,14 @@ namespace RadicalConformance
         public GameObject prefab;
         public GameObject late1, late2;
         public Transform inst1, inst2;
+        public UnityEngine.Playables.PlayableDirector director;
         GameObject m_clone;
 
-        public override int Frames { get { return 8; } }
+        int m_loadedFrame = -1;
+        // Set by the first script of a loaded scene to wake (StartOrderLog).
+        public static bool SceneWoke;
+
+        public override int Frames { get { return Conf.Case == "async" ? 3000 : 8; } }
 
         void Awake()
         {
@@ -39,7 +47,11 @@ namespace RadicalConformance
 
         protected override void Step()
         {
-            Conf.Line("frame " + Frame);
+            // An async load takes wall-clock time: its frames are logged from the first Update after its scripts woke,
+            // counted from there (AsyncOperation.completed isn't used: when it fires is another behaviour).
+            if (m_loadedFrame < 0 && SceneWoke) m_loadedFrame = Frame - 1;
+            if (Conf.Case != "async" || Frame <= 1) Conf.Line("frame " + Frame);
+            else if (m_loadedFrame >= 0) Conf.Line("frame load+" + (Frame - m_loadedFrame));
             if (Frame == 1)
             {
                 switch (Conf.Case)
@@ -67,6 +79,15 @@ namespace RadicalConformance
                         Conf.Line("instantiate I1");
                         Instantiate(prefab, inst1);
                         break;
+                    case "director-play":
+                        Conf.Line("play");
+                        director.Play();
+                        Conf.Line("played");
+                        break;
+                    case "async":
+                        Conf.Line("load StartOrder additive async");
+                        SceneManager.LoadSceneAsync("StartOrder", LoadSceneMode.Additive);
+                        break;
                     case "ids":
                         m_clone = Instantiate(late1, inst1);
                         late2.SetActive(true);
@@ -90,31 +111,26 @@ namespace RadicalConformance
             }
             if (Frame == 2 && Conf.Case == "reenable")
             {
-                foreach (StartOrderLog log in late1.GetComponentsInChildren<StartOrderLog>())
-                {
-                    if (log.key == "f00")
-                    {
-                        Conf.Line("toggle f00");
-                        log.enabled = false;
-                        log.enabled = true;
-                    }
-                    if (log.key == "f05")
-                    {
-                        Conf.Line("toggle f05's GameObject");
-                        log.gameObject.SetActive(false);
-                        log.gameObject.SetActive(true);
-                    }
-                }
+                // Scripts picked by key (which GameObject holds a key changes between player builds): f05, then f00.
+                StartOrderLog[] logs = late1.GetComponentsInChildren<StartOrderLog>();
+                foreach (string key in new[] { "f05", "f00" })
+                    foreach (StartOrderLog log in logs)
+                        if (log.key == key)
+                        {
+                            Conf.Line("toggle " + key);
+                            log.enabled = false;
+                            log.enabled = true;
+                        }
                 Conf.Line("frame 2 done");
             }
-            if (Frame == 5) Finish();
+            if (Conf.Case == "async" ? m_loadedFrame >= 0 && Frame == m_loadedFrame + 4 : Frame == 5) Finish();
         }
 
         int m_fixedSteps;
 
         void FixedUpdate()
         {
-            if (Frame < 0 || Frame > 2) return;
+            if (Frame < 0 || Frame > 2 || Conf.Case == "async") return;
             Conf.Line("fixed " + Frame);
             if (Frame == 1 && m_fixedSteps++ == 0 && Conf.Case == "activate-fixed")
             {
@@ -128,14 +144,14 @@ namespace RadicalConformance
             for (;;)
             {
                 yield return null;
-                if (Frame >= 0 && Frame <= 3) Conf.Line("coroutine " + Frame);
+                if (Frame >= 0 && Frame <= 3 && Conf.Case != "async") Conf.Line("coroutine " + Frame);
             }
         }
 
         // Whether a Start comes before or after the frame's LateUpdate pass.
         void LateUpdate()
         {
-            if (Frame >= 0 && Frame <= 3) Conf.Line("late " + Frame);
+            if (Frame >= 0 && Frame <= 3 && Conf.Case != "async") Conf.Line("late " + Frame);
         }
     }
 }

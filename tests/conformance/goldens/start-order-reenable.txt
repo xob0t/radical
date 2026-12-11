@@ -71,13 +71,10 @@ coroutine 1
 late 1
 fixed 1
 frame 2
+toggle f05
+enable Late1 f05
 toggle f00
 enable Late1 f00
-toggle f05's GameObject
-enable Late1 f10
-enable Late1 f05
-enable Late1 f04
-enable Late1 f03
 frame 2 done
 update Late1 f20
 update Late1 f19
@@ -89,10 +86,13 @@ update Late1 f14
 update Late1 f13
 update Late1 f12
 update Late1 f11
+update Late1 f10
 update Late1 f09
 update Late1 f08
 update Late1 f07
 update Late1 f06
+update Late1 f04
+update Late1 f03
 update Late1 f02
 update Late1 f01
 coroutine 2
@@ -109,17 +109,17 @@ update Late1 f14
 update Late1 f13
 update Late1 f12
 update Late1 f11
+update Late1 f10
 update Late1 f09
 update Late1 f08
 update Late1 f07
 update Late1 f06
-update Late1 f02
-update Late1 f01
-update Late1 f00
-update Late1 f10
-update Late1 f05
 update Late1 f04
 update Late1 f03
+update Late1 f02
+update Late1 f01
+update Late1 f05
+update Late1 f00
 coroutine 3
 late 3
 frame 4
@@ -133,17 +133,17 @@ update Late1 f14
 update Late1 f13
 update Late1 f12
 update Late1 f11
+update Late1 f10
 update Late1 f09
 update Late1 f08
 update Late1 f07
 update Late1 f06
-update Late1 f02
-update Late1 f01
-update Late1 f00
-update Late1 f10
-update Late1 f05
 update Late1 f04
 update Late1 f03
+update Late1 f02
+update Late1 f01
+update Late1 f05
+update Late1 f00
 frame 5
 update Late1 f20
 update Late1 f19
@@ -155,15 +155,15 @@ update Late1 f14
 update Late1 f13
 update Late1 f12
 update Late1 f11
+update Late1 f10
 update Late1 f09
 update Late1 f08
 update Late1 f07
 update Late1 f06
-update Late1 f02
-update Late1 f01
-update Late1 f00
-update Late1 f10
-update Late1 f05
 update Late1 f04
 update Late1 f03
+update Late1 f02
+update Late1 f01
+update Late1 f05
+update Late1 f00
 END
