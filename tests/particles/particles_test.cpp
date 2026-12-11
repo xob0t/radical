@@ -33,6 +33,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
 

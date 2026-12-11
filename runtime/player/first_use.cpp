@@ -23,6 +23,7 @@
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "render/texture_subst.h"
+#include "serialize/asset_db.h"
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
 #include "serialize/serialized_file.h"

@@ -14,6 +14,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
+#include "serialize/asset_db.h"
 #include "serialize/classes.h"
 #include "serialize/program.h"
 

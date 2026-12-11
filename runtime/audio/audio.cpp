@@ -27,6 +27,7 @@
 #include "player/first_use.h"
 #include "player/player.h"
 #include "player/timing.h"
+#include "serialize/asset_db.h"
 #include "serialize/io.h"
 
 namespace radical::audio {

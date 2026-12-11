@@ -23,6 +23,7 @@
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
 
 using namespace radical;

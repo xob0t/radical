@@ -15,6 +15,7 @@
 #include "core/rect_offset.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/io.h"
 #include "core/property_name.h"
 

@@ -9,6 +9,7 @@
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "serialize/asset_db.h"
 
 namespace radical::render {
 

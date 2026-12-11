@@ -29,6 +29,7 @@
 #include "render/ui.h"
 #include "render/visibility.h"
 #include "render/scene_internal.h"
+#include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
 namespace radical::render {

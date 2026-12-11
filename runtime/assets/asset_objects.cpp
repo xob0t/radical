@@ -7,6 +7,7 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 
 namespace radical {

@@ -14,7 +14,14 @@
 #include <vector>
 
 #include "core/object_fwd.h"
-#include "serialize/asset_db.h"
+#include "serialize/object_handle.h"
+
+namespace radical::serialize {
+class AssetDatabase;
+namespace unity {
+struct PPtr;
+}  // namespace unity
+}  // namespace radical::serialize
 
 struct Il2CppClass;
 struct Il2CppObject;

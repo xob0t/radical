@@ -20,6 +20,7 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
 #include "core/property_name.h"
 

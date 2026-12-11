@@ -77,6 +77,7 @@
 #include "render/objects.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 namespace radical::player {
 

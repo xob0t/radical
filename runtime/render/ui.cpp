@@ -24,6 +24,7 @@
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
 namespace radical::render {
