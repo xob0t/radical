@@ -77,7 +77,7 @@ const char* const kColumns[] = {"frame", "work_ms", "frame_ms", "excluded_ms", "
                                 "au_main_ms", "au_start_ms", "au_read_ms", "au_open_ms", "au_file_ms",
                                 "au_worker_reads", "au_worker_opens", "au_worker_ms", "au_starts", "au_start_delay_ms",
                                 "au_waiting", "au_primes", "au_out_gaps", "au_out_gap_ms", "au_mix_max_ms",
-                                "host_ms"};
+                                "au_mix_ms", "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
@@ -1183,7 +1183,7 @@ void frame_end(int frame, double work_seconds) {
                              float(au.worker_opens), float(au.worker_seconds * 1000), float(au.starts),
                              float(au.start_delay_max * 1000), float(au.waiting), float(au.primes),
                              float(au.out_gaps), float(au.out_gap_seconds * 1000), float(au.mix_max_seconds * 1000),
-                             0.0f};
+                             float(au.mix_seconds * 1000), 0.0f};
         static_assert(sizeof row / sizeof row[0] == kBaseColumns, "a value for every column");
         record(row, kBaseColumns);
         g_trim_seconds = 0;

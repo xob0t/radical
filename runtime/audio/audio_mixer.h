@@ -17,7 +17,10 @@
 // delta (the mixer's updateMode) and sends what changed to the buses.
 //
 // Not modelled: the effects (reverb, echo, filters, EQ, compressor, duck volume, sends and receives: their parameters
-// are kept and answer GetFloat, but no effect runs), solo, and mixer suspension. A game with more groups in play than
+// are kept and answer GetFloat, but no effect runs), solo, and mixer suspension. The mixer has an SFX Reverb and sends
+// they could run on (Mixer::BusEffect::Kind::Reverb, Mixer::set_bus_send, which FMOD ports use); what's missing is
+// reading m_MixerConstant's effects (EffectConstant: its type, group, send target, parameter indices) and turning
+// Unity's SFX Reverb parameters (Room, Room HF, Decay HF Ratio, Reflections, ... in mB) into the reverb's. A game with more groups in play than
 // free buses routes the extra groups into their nearest parent that has one (logged once).
 //
 // Main thread only.

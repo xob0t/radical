@@ -285,6 +285,15 @@ void start() {
     cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
     cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
     cfg.frame_driven = g.frame_driven;
+    // Bus reverbs (reverb.h): full, half rate (half their work on the mixer thread) or off (their dry level only). Off
+    // on the PS Vita by default: in Rubinite's church (its always-on SFX reverb and the room's hall) they took the
+    // mixer from 4.7 to 7.6 ms per 1024-frame block at full rate and to 6.4 ms at half rate (docs/vita-game.md).
+#if defined(__vita__)
+    cfg.reverb_divisor = 0;
+#endif
+    if (const std::string rv = env("RADICAL_AUDIO_REVERB"); rv == "half") cfg.reverb_divisor = 2;
+    else if (rv == "off") cfg.reverb_divisor = 0;
+    else if (rv == "full") cfg.reverb_divisor = 1;
     // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 256 KiB of each
     // played streaming clip (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on
     // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:. A prime keeps
@@ -757,6 +766,7 @@ FrameFigures take_frame() {
         f.out_gaps = int(o2.gaps);
         f.out_gap_seconds = o2.gap_seconds;
         f.mix_max_seconds = o2.mix_max_seconds;
+        f.mix_seconds = o2.mix_seconds;
     }
     return f;
 }
@@ -1173,8 +1183,9 @@ void shutdown() {
         const OutputFigures o = output_totals();
         if (!g.frame_driven)
             RLOG("audio", "output: %llu grains, %llu after the device ran dry (%.1f ms of silence); longest mixer call %.2f ms, "
-                 "longest time between grains %.2f ms",
+                 "mean %.3f ms over %llu calls; longest time between grains %.2f ms",
                  (unsigned long long)o.grains, (unsigned long long)o.gaps, o.gap_seconds * 1000, o.mix_max_seconds * 1000,
+                 o.mixes ? o.mix_seconds * 1000 / double(o.mixes) : 0.0, (unsigned long long)o.mixes,
                  o.interval_max_seconds * 1000);
         uint64_t memory = 0, ahead = 0;
         size_t loaded = 0;

@@ -393,6 +393,9 @@ struct Mixer::BusEffectState {
     // Persistent envelope & smoothed gain state.
     float env_l = 0.0f, env_r = 0.0f;
     float cur_gain_l = 1.0f, cur_gain_r = 1.0f;
+    // Reverb: its state, made on the main thread (add_bus_effect) and handed over in the command; a replaced one
+    // goes back in the command, so it is freed on the main thread too. ~Mixer frees the last ones.
+    Reverb* reverb = nullptr;
 
     void configure(const BusEffect& fx, int rate, int block, bool preserve_state) {
         const bool keep = preserve_state && initialized && kind == fx.kind;
@@ -426,6 +429,11 @@ struct Mixer::BusEffectState {
             if (!keep) {
                 env_l = env_r = 0.0f;
                 cur_gain_l = cur_gain_r = makeup_lin;
+            }
+        } else if (kind == BusEffect::Kind::Reverb) {
+            if (reverb) {
+                reverb->configure(fx.reverb);
+                if (!keep) reverb->clear();
             }
         } else {
             const float rel_ms = std::isfinite(fx.release_ms) ? std::clamp(fx.release_ms, 1.0f, 1000.0f) : 10.0f;
@@ -465,6 +473,10 @@ struct Mixer::Bus {
     float* buf = nullptr;  // stereo float[block * 2], allocated on main thread, freed in ~Mixer
     int effect_count = 0;
     BusEffectState effects[kMaxBusEffects];
+    // Sends (set_bus_send): after the effects, the bus's signal times the gain into the target bus.
+    int send_count = 0;
+    int send_to[kMaxBusSends] = {};
+    float send_gain[kMaxBusSends] = {}, send_target_gain[kMaxBusSends] = {};
 };
 
 struct Mixer::Command {
@@ -483,6 +495,7 @@ struct Mixer::Command {
         BusAddEffect,
         SetSourceBus,
         BusPitch,
+        BusSend,
     } type;
     explicit Command(Type t) : type(t) {}
     std::shared_ptr<SourceShared> src;
@@ -500,6 +513,7 @@ struct Mixer::Command {
     bool reset_state = true;
     BusEffect effect{};
     std::unique_ptr<float[]> bus_buf;  // transferred to Bus::buf on mixer thread; spare freed on main thread
+    std::unique_ptr<Reverb> reverb;    // BusAddEffect (Reverb): made on the main thread; a replaced one comes back
 };
 
 struct Mixer::CommandBatch {
@@ -621,7 +635,10 @@ Mixer::~Mixer() {
     delete_batches(retired_head_);
     delete_batches(free_batches_);
     if (buses_) {
-        for (int i = 0; i < kMaxBuses; i++) delete[] buses_[i].buf;
+        for (int i = 0; i < kMaxBuses; i++) {
+            delete[] buses_[i].buf;
+            for (BusEffectState& fx : buses_[i].effects) delete fx.reverb;
+        }
     }
 }
 
@@ -1191,6 +1208,15 @@ void Mixer::set_bus(int bus_id, int parent_bus_id, float gain, float post_gain) 
 
 void Mixer::clear_bus_effects(int bus_id, bool reset_state) {
     if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    BusShadow& sh = bus_shadow_[bus_id];
+    if (reset_state) {
+        sh = BusShadow{};
+    } else {
+        // As the mixer does: the slots that were in use keep their state, the others forget theirs.
+        for (int i = sh.count; i < kMaxBusEffects; i++) sh.used[i] = false;
+        sh.count = 0;
+        sh.preserve = true;
+    }
     Command c(Command::BusClearEffects);
     c.bus_id = bus_id;
     c.reset_state = reset_state;
@@ -1202,7 +1228,34 @@ void Mixer::add_bus_effect(int bus_id, const BusEffect& fx) {
     Command c(Command::BusAddEffect);
     c.bus_id = bus_id;
     c.effect = fx;
+    // The reverb's delay lines are allocated here, not on the mixer thread; if the effect it lands on keeps its own
+    // (a re-add that preserves state), this one comes back and is freed with the command.
+    BusShadow& sh = bus_shadow_[bus_id];
+    if (sh.count < kMaxBusEffects) {
+        const int slot = sh.count++;
+        if (fx.kind == BusEffect::Kind::Reverb) {
+            const int need = Reverb::pre_capacity_for(config_.rate, fx.reverb, config_.reverb_divisor);
+            const bool keep = sh.preserve && sh.used[slot] && sh.kind[slot] == BusEffect::Kind::Reverb &&
+                              sh.reverb_pre[slot] >= need;
+            if (!keep) {
+                c.reverb = std::make_unique<Reverb>(config_.rate, fx.reverb, config_.reverb_divisor);
+                sh.reverb_pre[slot] = c.reverb->pre_capacity();
+            }
+        }
+        sh.kind[slot] = fx.kind;
+        sh.used[slot] = true;
+    }
     ensure_bus_buf(bus_id, c.bus_buf);
+    push(std::move(c));
+}
+
+void Mixer::set_bus_send(int bus_id, int target_bus_id, float gain) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses || target_bus_id <= 0 || target_bus_id >= kMaxBuses || target_bus_id == bus_id)
+        return;
+    Command c(Command::BusSend);
+    c.bus_id = bus_id;
+    c.parent_bus_id = target_bus_id;
+    c.bus_gain = sanitize_gain(gain);
     push(std::move(c));
 }
 
@@ -1423,6 +1476,7 @@ void Mixer::apply(Command& c) {
                         b.effects[i].env_l = b.effects[i].env_r = 0.0f;
                         b.effects[i].cur_gain_l = b.effects[i].cur_gain_r = 1.0f;
                     }
+                    b.send_count = 0;
                 } else {
                     b.preserve_effect_state = true;
                     for (int i = prev_count; i < kMaxBusEffects; i++) {
@@ -1442,6 +1496,22 @@ void Mixer::apply(Command& c) {
                 }
                 if (b.effect_count < kMaxBusEffects) {
                     BusEffectState& st = b.effects[b.effect_count++];
+                    if (c.effect.kind == BusEffect::Kind::Reverb) {
+                        // Keep the reverb this slot had (and its tail) on a re-add that preserves state, if its
+                        // pre-delay is long enough; else take the new one and hand the old back to the main thread.
+                        // The main thread sent no new one when this slot keeps its own (BusShadow).
+                        const bool keep = b.preserve_effect_state && st.initialized && st.reverb &&
+                                          st.kind == BusEffect::Kind::Reverb &&
+                                          (!c.reverb || st.reverb->pre_capacity() >= c.reverb->pre_capacity());
+                        if (!keep) {
+                            Reverb* old = st.reverb;
+                            st.reverb = c.reverb.release();
+                            c.reverb.reset(old);
+                        }
+                    } else if (st.reverb) {
+                        c.reverb.reset(st.reverb);  // the slot holds another effect now
+                        st.reverb = nullptr;
+                    }
                     st.configure(c.effect, config_.rate, config_.block, b.preserve_effect_state);
                     if (st.use_sidechain && st.sidechain_bus > 0) bus_order_dirty_ = true;
                 }
@@ -1449,6 +1519,21 @@ void Mixer::apply(Command& c) {
             break;
         case Command::BusPitch:
             if (c.bus_id > 0 && c.bus_id < kMaxBuses) buses_[c.bus_id].pitch = c.pitch;
+            break;
+        case Command::BusSend:
+            if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
+                Bus& b = buses_[c.bus_id];
+                int at = -1;
+                for (int i = 0; i < b.send_count; i++)
+                    if (b.send_to[i] == c.parent_bus_id) at = i;
+                if (at < 0 && c.bus_gain > 0.0f && b.send_count < kMaxBusSends) {
+                    at = b.send_count++;
+                    b.send_to[at] = c.parent_bus_id;
+                    b.send_gain[at] = 0.0f;  // ramps up from silence
+                    bus_order_dirty_ = true;
+                }
+                if (at >= 0) b.send_target_gain[at] = c.bus_gain;
+            }
             break;
         case Command::SetSourceBus:
             for (size_t i = 0; i < voice_count_; i++) {
@@ -1622,6 +1707,7 @@ void Mixer::rebuild_bus_order() {
         const Bus& b = buses_[id];
         if (!b.configured) continue;
         if (b.parent > 0) add_edge(id, b.parent);
+        for (int i = 0; i < b.send_count; i++) add_edge(id, b.send_to[i]);
         for (int e = 0; e < b.effect_count; e++) {
             const BusEffectState& fx = b.effects[e];
             if (fx.kind == BusEffect::Kind::Compressor && fx.use_sidechain && fx.sidechain_bus > 0) {
@@ -1835,6 +1921,17 @@ void Mixer::process_buses(float* out, int n) {
         Bus& b = buses_[id];
         if (!b.configured || !b.buf) continue;
         if (!bus_has_audio_[id]) {
+            // A reverb still ringing keeps the bus going on silence, for its tail.
+            for (int e = 0; e < b.effect_count; e++) {
+                const BusEffectState& fx = b.effects[e];
+                if (fx.kind == BusEffect::Kind::Reverb && fx.reverb && fx.reverb->ringing()) {
+                    std::memset(b.buf, 0, size_t(n) * 2 * sizeof(float));
+                    bus_has_audio_[id] = true;
+                    break;
+                }
+            }
+        }
+        if (!bus_has_audio_[id]) {
             b.gain = b.target_gain;
             b.post_gain = b.target_post_gain;
             for (int e = 0; e < b.effect_count; e++) {
@@ -1862,7 +1959,7 @@ void Mixer::process_buses(float* out, int n) {
                                              ? std::pow(fx.env_r * fx.inv_thresh_lin, fx.slope)
                                              : 1.0f);
                     }
-                } else {
+                } else if (fx.kind == BusEffect::Kind::Limiter) {
                     if (fx.env_l > fx.ceiling_lin) {
                         fx.env_l *= fx.block_rel_coeff;
                         if (fx.env_l < fx.ceiling_lin) fx.env_l = fx.ceiling_lin;
@@ -1899,10 +1996,40 @@ void Mixer::process_buses(float* out, int n) {
                 apply_compressor_block(b.buf, det_buf, n, fx.linked, fx.fast_attack, fx.thresh_lin, fx.inv_thresh_lin,
                                        fx.slope, fx.makeup_lin, fx.atk_coeff, fx.rel_coeff, fx.atk_sample_coeff,
                                        fx.rel_sample_coeff, fx.env_l, fx.env_r, fx.cur_gain_l, fx.cur_gain_r, true);
-            } else {
+            } else if (fx.kind == BusEffect::Kind::Limiter) {
                 apply_limiter_block(b.buf, n, fx.linked, fx.ceiling_lin, fx.makeup_lin, fx.rel_coeff, fx.env_l,
                                     fx.env_r);
+            } else if (fx.reverb) {
+                fx.reverb->process(b.buf, n);
             }
+        }
+
+        // Sends, after the effects (ramped; a send ramped down to silence is removed).
+        for (int i = 0; i < b.send_count;) {
+            const int t = b.send_to[i];
+            const float from = b.send_gain[i], to = b.send_target_gain[i];
+            Bus& tb = buses_[t];
+            if ((from != 0.0f || to != 0.0f) && tb.configured && tb.buf) {
+                if (!bus_has_audio_[t]) {
+                    std::memset(tb.buf, 0, size_t(n) * 2 * sizeof(float));
+                    bus_has_audio_[t] = true;
+                }
+                for (int k = 0; k < n; k++) {
+                    const float g = k < kRampFrames ? from + (to - from) * (float(k + 1) / float(kRampFrames)) : to;
+                    tb.buf[2 * k] += b.buf[2 * k] * g;
+                    tb.buf[2 * k + 1] += b.buf[2 * k + 1] * g;
+                }
+            }
+            b.send_gain[i] = to;
+            if (to == 0.0f) {
+                b.send_count--;
+                b.send_to[i] = b.send_to[b.send_count];
+                b.send_gain[i] = b.send_gain[b.send_count];
+                b.send_target_gain[i] = b.send_target_gain[b.send_count];
+                bus_order_dirty_ = true;
+                continue;
+            }
+            i++;
         }
 
         // Sum into parent bus or master output (leaving b.buf intact for any downstream sidechain consumer).

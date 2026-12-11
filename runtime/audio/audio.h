@@ -19,6 +19,8 @@
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
 //   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
 //                                always logged)
+//   RADICAL_AUDIO_REVERB=full|half|off  bus reverbs (Radical.Audio.AddBusReverb) at the output rate, at half of it,
+//                                or off (their dry level only, no tail). Default: full; off on the PS Vita
 //
 // The output opens lazily, on the first audio call. If the device can't open, the engine
 // falls back to null, so dspTime keeps running and the game goes on.
@@ -168,6 +170,7 @@ struct FrameFigures {
     int out_gaps = 0;          // grains the output handed over after the device ran dry (output.h, OutputFigures)
     double out_gap_seconds = 0;  // the silence they made
     double mix_max_seconds = 0;  // the output thread's longest mixer call
+    double mix_seconds = 0;      // and all its mixer calls' time
 };
 FrameFigures take_frame();
 

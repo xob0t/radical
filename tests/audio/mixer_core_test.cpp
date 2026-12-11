@@ -959,6 +959,183 @@ void test_device_loss_fallback() {
 
 }  // namespace
 
+void test_bus_reverb_and_sends() {
+    std::printf("Bus sends and the SFX reverb:\n");
+    constexpr int kRate = 48000;
+    auto click_clip = [](const char* name, int frames, float amp) {
+        std::vector<int16_t> pcm(size_t(frames) * 2, 0);
+        const int16_t v = int16_t(std::lround(amp * 32767.0f));
+        for (int i = 0; i < 32; i++) pcm[2 * i] = pcm[2 * i + 1] = v;  // a 32-frame click, then silence
+        return ClipAudio::from_pcm16(name, std::move(pcm), 2, kRate);
+    };
+    auto dc_clip = [](const char* name, int frames, float amp) {
+        std::vector<int16_t> pcm(size_t(frames) * 2, int16_t(std::lround(amp * 32767.0f)));
+        return ClipAudio::from_pcm16(name, std::move(pcm), 2, kRate);
+    };
+    auto rms_db = [](const Rig& rig, int64_t from, int64_t to) {
+        double e = 0;
+        for (int64_t i = from; i < to; i++) e += double(rig.l(i)) * rig.l(i) + double(rig.r(i)) * rig.r(i);
+        return 10.0 * std::log10(std::max(1e-30, e / double(2 * (to - from))));
+    };
+
+    // 1. A send: bus 1 (nothing to its parent) sends half of its signal to bus 2, which goes to the output.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(1, 0, 1.0f, 0.0f);
+        rig.mixer.set_bus(2, 0, 1.0f, 1.0f);
+        rig.mixer.set_bus_send(1, 2, 0.5f);
+        Source s;
+        s.clip = dc_clip("send_dc", 8192, 0.4f);
+        rig.mixer.set_source_bus(s, 1, 1.0f);
+        rig.mixer.play(s);
+        rig.run(8192);
+        check(std::fabs(rig.l(4000) - 0.2f) < 2e-3f, "a 0.5 send carries half the bus into its target: got %.4f, want 0.2",
+              double(rig.l(4000)));
+        rig.mixer.set_bus_send(1, 2, 0.0f);  // removed: nothing reaches the output any more
+        rig.run(2048);
+        check(std::fabs(rig.l(8192 + 1500)) < 1e-6f, "a send set to 0 stops: got %.6f", double(rig.l(8192 + 1500)));
+    }
+
+    // 2. Dry level alone (wet off): the bus is the input times the dry gain.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(3, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.wet_db = -80.0f;
+        fx.reverb.dry_db = -6.0206f;
+        rig.mixer.add_bus_effect(3, fx);
+        Source s;
+        s.clip = dc_clip("dry_dc", 4096, 0.4f);
+        rig.mixer.set_source_bus(s, 3, 1.0f);
+        rig.mixer.play(s);
+        rig.run(4096);
+        check(std::fabs(rig.l(3000) - 0.2f) < 2e-3f, "reverb dry -6 dB, wet off: got %.4f, want 0.2", double(rig.l(3000)));
+    }
+
+    // 2b. Reverbs off (MixerConfig::reverb_divisor 0): the dry level still applies, and nothing follows the sound.
+    {
+        MixerConfig cfg = Rig::cfg(kRate, 32, 512);
+        cfg.reverb_divisor = 0;
+        Rig rig(cfg);
+        rig.mixer.set_bus(3, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.wet_db = 0.0f;
+        fx.reverb.dry_db = -6.0206f;
+        rig.mixer.add_bus_effect(3, fx);
+        Source s;
+        s.clip = dc_clip("off_dc", 4096, 0.4f);
+        rig.mixer.set_source_bus(s, 3, 1.0f);
+        rig.mixer.play(s);
+        rig.run(4096 + 9600);
+        check(std::fabs(rig.l(3000) - 0.2f) < 2e-3f && std::fabs(rig.l(4096 + 4800)) < 1e-6f,
+              "reverb off: dry -6 dB applies (%.4f, want 0.2), no tail after the sound (%.6f)", double(rig.l(3000)),
+              double(rig.l(4096 + 4800)));
+    }
+
+    // 3. A click into a wet-only reverb: a tail that goes on after the source has ended (the bus has no voice in it),
+    //    decays at the set decay time (60 dB in decay_ms), and dies faster with a shorter decay.
+    for (float decay_ms : {1000.0f, 2500.0f, -1000.0f}) {
+        // A negative decay here: 1000 ms with the tank at half rate (MixerConfig::reverb_divisor 2).
+        const bool half = decay_ms < 0;
+        decay_ms = std::fabs(decay_ms);
+        MixerConfig cfg = Rig::cfg(kRate, 32, 512);
+        cfg.reverb_divisor = half ? 2 : 1;
+        Rig rig(cfg);
+        rig.mixer.set_bus(4, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.decay_ms = decay_ms;
+        fx.reverb.hf_decay_ratio = 100.0f;
+        fx.reverb.wet_db = 0.0f;
+        fx.reverb.dry_db = -80.0f;
+        rig.mixer.add_bus_effect(4, fx);
+        Source s;
+        s.clip = click_clip("click", 1024, 0.9f);
+        rig.mixer.set_source_bus(s, 4, 1.0f);
+        rig.mixer.play(s);
+        rig.run(kRate * 3);
+        // Level over two windows 200 ms long, 300 ms apart, after the early part.
+        const double a = rms_db(rig, kRate * 3 / 10, kRate * 5 / 10), b = rms_db(rig, kRate * 6 / 10, kRate * 8 / 10);
+        const double slope = (a - b) / 0.3;  // dB per second
+        const double want = 60.0 / (decay_ms / 1000.0);
+        check(a > -90.0 && slope > want * 0.7 && slope < want * 1.3,
+              "reverb decay %.0f ms%s: the tail goes on with the bus empty (%.1f dB) and falls %.1f dB/s (want %.1f)",
+              double(decay_ms), half ? " (half rate)" : "", a, slope, want);
+        check(rms_db(rig, kRate * 3 - 4800, kRate * 3) < a - 30.0, "reverb %.0f ms: the tail dies away",
+              double(decay_ms));
+    }
+
+    // 4. A reverb re-added after a clear that keeps state (a snapshot lowering its wet level by 6 dB): the tail goes on
+    //    from where it was, 6 dB down, instead of starting over empty.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(6, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.decay_ms = 3000.0f;
+        fx.reverb.hf_decay_ratio = 100.0f;
+        fx.reverb.wet_db = 0.0f;
+        fx.reverb.dry_db = -80.0f;
+        rig.mixer.add_bus_effect(6, fx);
+        Source s;
+        s.clip = click_clip("click_keep", 1024, 0.9f);
+        rig.mixer.set_source_bus(s, 6, 1.0f);
+        rig.mixer.play(s);
+        rig.run(kRate / 2);
+        const double before = rms_db(rig, kRate / 2 - 4800, kRate / 2);
+        rig.mixer.clear_bus_effects(6, false);
+        fx.reverb.wet_db = -6.0f;
+        rig.mixer.add_bus_effect(6, fx);
+        rig.run(kRate / 2);
+        const double after = rms_db(rig, kRate / 2 + 1024, kRate / 2 + 1024 + 4800);
+        // 3 s decay: 20 dB/s, so about -2 dB over the ~0.11 s between the windows, plus the -6 dB.
+        check(after < before - 6.5 && after > before - 10.0,
+              "a reverb re-added keeping state keeps its tail: %.1f dB, then %.1f dB at wet -6 dB", before, after);
+    }
+
+    // 5. The HF decay ratio: at 25% the high band falls faster than the low band.
+    {
+        Rig rig(kRate);
+        rig.mixer.set_bus(5, 0, 1.0f, 1.0f);
+        Mixer::BusEffect fx;
+        fx.kind = Mixer::BusEffect::Kind::Reverb;
+        fx.reverb.decay_ms = 2000.0f;
+        fx.reverb.hf_decay_ratio = 25.0f;
+        fx.reverb.hf_reference_hz = 4000.0f;
+        fx.reverb.wet_db = 0.0f;
+        fx.reverb.dry_db = -80.0f;
+        rig.mixer.add_bus_effect(5, fx);
+        Source s;
+        s.clip = click_clip("click_hf", 1024, 0.9f);
+        rig.mixer.set_source_bus(s, 5, 1.0f);
+        rig.mixer.play(s);
+        rig.run(kRate);
+        // Band energies by a DFT over 100 ms Hann windows: 200-400 Hz and 5-7 kHz.
+        auto band = [&](int64_t from, double f0, double f1) {
+            const int N = 4800;
+            double e = 0;
+            for (double f = f0; f <= f1; f += 10.0 * kRate / N) {
+                double re = 0, im = 0;
+                for (int i = 0; i < N; i++) {
+                    const double w = 2 * kPi * f * i / kRate;
+                    const double v = rig.l(from + i) * (0.5 - 0.5 * std::cos(2 * kPi * i / N));  // Hann
+                    re += v * std::cos(w);
+                    im -= v * std::sin(w);
+                }
+                e += re * re + im * im;
+            }
+            return e;
+        };
+        const double lo_drop = 10 * std::log10(band(kRate / 10, 200, 400) / std::max(1e-30, band(kRate / 2, 200, 400)));
+        const double hi_drop = 10 * std::log10(band(kRate / 10, 5000, 7000) / std::max(1e-30, band(kRate / 2, 5000, 7000)));
+        // 0.4 s apart: the low band falls about 0.4 * 30 = 12 dB (decay 2 s), 5-7 kHz at least 3x as much.
+        check(lo_drop > 8.0 && lo_drop < 16.0 && hi_drop > 3.0 * lo_drop,
+              "HF decay ratio 25%%: 5-7 kHz falls %.1f dB in 0.4 s, 200-400 Hz %.1f dB", hi_drop, lo_drop);
+    }
+}
+
 int main() {
     test_play_scheduled_intro_loop();
     test_play_stop_position();
@@ -976,6 +1153,7 @@ int main() {
     test_listener_pause();
     test_output_peak_limiter();
     test_bus_dynamics();
+    test_bus_reverb_and_sends();
     test_device_loss_fallback();
     return finish_suite("audio_mixer_core");
 }

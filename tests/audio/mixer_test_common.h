@@ -68,6 +68,7 @@ struct Rig {
     Mixer mixer;
     std::vector<float> out;  // everything rendered
     explicit Rig(int rate, int real = 32, int virt = 512) : mixer(cfg(rate, real, virt)) {}
+    explicit Rig(const MixerConfig& c) : mixer(c) {}
     static MixerConfig cfg(int rate, int real, int virt) {
         MixerConfig c;
         c.rate = rate;

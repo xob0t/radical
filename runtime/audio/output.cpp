@@ -15,7 +15,7 @@ namespace {
 
 // The output figures, in microseconds: a window (take_output_figures) and the run's totals.
 struct Figures {
-    std::atomic<uint64_t> grains{0}, gaps{0}, gap_us{0}, mix_max_us{0}, interval_max_us{0};
+    std::atomic<uint64_t> grains{0}, gaps{0}, gap_us{0}, mix_max_us{0}, interval_max_us{0}, mixes{0}, mix_us{0};
 };
 Figures g_window, g_total;
 
@@ -27,8 +27,11 @@ void raise_max(std::atomic<uint64_t>& m, uint64_t v) {
     }
 }
 
-OutputFigures figures_of(uint64_t grains, uint64_t gaps, uint64_t gap_us, uint64_t mix_max_us, uint64_t interval_max_us) {
+OutputFigures figures_of(uint64_t grains, uint64_t gaps, uint64_t gap_us, uint64_t mix_max_us, uint64_t interval_max_us,
+                         uint64_t mixes, uint64_t mix_us) {
     OutputFigures f;
+    f.mixes = mixes;
+    f.mix_seconds = double(mix_us) / 1e6;
     f.grains = grains;
     f.gaps = gaps;
     f.gap_seconds = double(gap_us) / 1e6;
@@ -70,6 +73,10 @@ void note_mix(double seconds) {
     const uint64_t us = to_us(seconds);
     raise_max(g_window.mix_max_us, us);
     raise_max(g_total.mix_max_us, us);
+    g_window.mixes.fetch_add(1, std::memory_order_relaxed);
+    g_total.mixes.fetch_add(1, std::memory_order_relaxed);
+    g_window.mix_us.fetch_add(us, std::memory_order_relaxed);
+    g_total.mix_us.fetch_add(us, std::memory_order_relaxed);
 }
 
 void note_grain(double interval_seconds) {
@@ -90,12 +97,13 @@ void note_gap(double seconds) {
 
 OutputFigures take_output_figures() {
     return figures_of(g_window.grains.exchange(0), g_window.gaps.exchange(0), g_window.gap_us.exchange(0),
-                      g_window.mix_max_us.exchange(0), g_window.interval_max_us.exchange(0));
+                      g_window.mix_max_us.exchange(0), g_window.interval_max_us.exchange(0), g_window.mixes.exchange(0),
+                      g_window.mix_us.exchange(0));
 }
 
 OutputFigures output_totals() {
     return figures_of(g_total.grains.load(), g_total.gaps.load(), g_total.gap_us.load(), g_total.mix_max_us.load(),
-                      g_total.interval_max_us.load());
+                      g_total.interval_max_us.load(), g_total.mixes.load(), g_total.mix_us.load());
 }
 
 bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& port) {

@@ -76,6 +76,7 @@
 #include <vector>
 
 #include "audio/clip.h"
+#include "audio/reverb.h"
 #include "core/native_thread.h"
 
 namespace radical::audio {
@@ -255,6 +256,8 @@ struct MixerConfig {
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
     int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
     int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
+    // Bus reverbs (reverb.h): 1 full rate, 2 half rate, 0 off (their dry level only). RADICAL_AUDIO_REVERB.
+    int reverb_divisor = 1;
 };
 
 class Mixer {
@@ -295,8 +298,9 @@ public:
     // Generic audio bus routing & dynamics (0 = direct to master; valid bus IDs: 1..kMaxBuses-1).
     static constexpr int kMaxBuses = 64;
     static constexpr int kMaxBusEffects = 4;
+    static constexpr int kMaxBusSends = 4;
     struct BusEffect {
-        enum class Kind : uint8_t { Compressor, Limiter } kind = Kind::Compressor;
+        enum class Kind : uint8_t { Compressor, Limiter, Reverb } kind = Kind::Compressor;
         float threshold_db = 0.0f;  // Compressor: [-60, 0] dB
         float ratio = 1.0f;         // Compressor: [1, 50]
         float attack_ms = 20.0f;    // Compressor: [0.01, 500] ms
@@ -306,10 +310,15 @@ public:
         bool linked = true;         // stereo-linked detection
         bool use_sidechain = false; // Compressor: detect from sidechain_bus (or silence if <= 0)
         int sidechain_bus = 0;      // Compressor: 1..kMaxBuses-1 when use_sidechain is true
+        ReverbParams reverb;        // Reverb (reverb.h): FMOD's / Unity's SFX Reverb parameters
     };
     void set_bus(int bus_id, int parent_bus_id, float gain, float post_gain);
     void clear_bus_effects(int bus_id, bool reset_state = true);
     void add_bus_effect(int bus_id, const BusEffect& fx);
+    // A send: the bus's output after its effects, times `gain`, also goes into `target_bus_id` (a return bus, often
+    // with a reverb). Up to kMaxBusSends per bus; a gain of 0 removes the send. Ramped like the bus gains. A bus is
+    // processed before the buses it sends to (a send that would close a cycle is logged and dropped from the order).
+    void set_bus_send(int bus_id, int target_bus_id, float gain);
     void set_source_bus(Source& s, int bus_id, float input_scale = 1.0f);
     // A bus's pitch (AudioMixerGroup pitch): multiplies the pitch of every voice routed into the bus or into the
     // buses under it. 1 by default.
@@ -477,6 +486,16 @@ private:
     float listener_volume_ = 1;
     bool listener_paused_ = false;
     bool bus_allocated_[kMaxBuses] = {};
+    // Main thread: what each bus's effect slots hold as the mixer will see them, so a reverb re-added after a clear that
+    // keeps state (a snapshot changing its levels) allocates no new delay lines when the mixer keeps the old ones.
+    struct BusShadow {
+        int count = 0;
+        bool preserve = false;
+        BusEffect::Kind kind[kMaxBusEffects] = {};
+        bool used[kMaxBusEffects] = {};
+        int reverb_pre[kMaxBusEffects] = {};
+    };
+    BusShadow bus_shadow_[kMaxBuses];
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
     std::mutex queue_mutex_;
     CommandBatch* pending_ = nullptr;        // guarded by queue_mutex_

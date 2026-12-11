@@ -60,6 +60,7 @@ add_library(radical_audio STATIC
   runtime/audio/decoder.cpp
   runtime/audio/clip.cpp
   runtime/audio/mixer.cpp
+  runtime/audio/reverb.cpp
   runtime/audio/output.cpp
 )
 if(WIN32)
