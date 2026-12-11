@@ -1189,21 +1189,24 @@ static void probe_det_math() {
     uint64_t parts[detmath::digest::kParts];
     const uint64_t d = detmath::digest::compute(parts);
     const double digest_ms = (platform::now() - t0) * 1000;
-    char hex[17];
-    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)d);
-    check(d == detmath::digest::kGolden, std::string("det_math digest 0x") + hex + " (PC and Linux: 0x60f990f8a11247f0)");
     std::string per;
     for (int i = 0; i < detmath::digest::kParts; ++i) {
         char b[48];
         std::snprintf(b, sizeof b, " %s %016llx", detmath::digest::kPartNames[i], (unsigned long long)parts[i]);
         per += b;
     }
-    // FPSCR: FZ (bit 24) flushes subnormals to zero, DN (bit 25) gives the default NaN. Again with both off.
+    // FPSCR: FZ (bit 24) flushes subnormals to zero, DN (bit 25) gives the default NaN; a console starts threads with
+    // both on, where a PC is IEEE. With both off the digest must be the PC's: the same arithmetic. With them on it
+    // differs where a result passes through a subnormal (exp, log, pow, atan2), as any float arithmetic does.
     write_fpscr(fpscr & ~((1u << 24) | (1u << 25)));
     const uint64_t d_ieee = detmath::digest::compute();
     write_fpscr(fpscr);
-    RLOG("host", "det_math: FPSCR 0x%08x (FZ %u, DN %u); digest with FZ and DN off 0x%016llx; per function:%s",
-         (unsigned)fpscr, (unsigned)((fpscr >> 24) & 1), (unsigned)((fpscr >> 25) & 1), (unsigned long long)d_ieee,
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)d_ieee);
+    check(d_ieee == detmath::digest::kGolden,
+          std::string("det_math digest with FZ and DN off 0x") + hex + " (PC and Linux: 0x60f990f8a11247f0)");
+    RLOG("host", "det_math: FPSCR 0x%08x (FZ %u, DN %u); digest in this mode 0x%016llx, per function:%s",
+         (unsigned)fpscr, (unsigned)((fpscr >> 24) & 1), (unsigned)((fpscr >> 25) & 1), (unsigned long long)d,
          per.c_str());
     const int n = 200000;
     volatile float sink = 0;
