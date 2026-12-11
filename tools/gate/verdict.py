@@ -1,0 +1,176 @@
+"""The engine gate's verdicts: two runs' facts (gate.collect) compared into PASS / DIFF / FAIL, the --replay and Colab
+rows, and the markdown report. Pure: no files, processes, caches or locks; gate.py runs things and imports these by
+name (gate.compare, gate.report_md, ... stay importable from gate). docs/gate.md says what each result means.
+"""
+
+import re
+
+FRAME = re.compile(r"\bf=(\d+)\b")
+SHOT = re.compile(r"shot-(\d+)")
+
+
+def shot_frame(name):
+    m = SHOT.search(name)
+    return int(m.group(1)) if m else None
+
+
+def missing_evidence(f, route):
+    """What one run should have left for compare() and didn't, as notes (empty when complete).
+
+    Every run has RADICAL_STATE_HASH=1, so it writes one state record per frame it ran: the route's frames, or, when
+    the game called Application.Quit, the frames up to the one it quit in (the icall report's "Frames completed").
+    Every frame in route["shots"] must have a screenshot. A run missing any of it can't be called identical to
+    another: whatever isn't there wasn't compared."""
+    out = []
+    frames = {fr for fr, _ in f.get("state", [])}
+    expect = f.get("frames_done") if f.get("quit") and f.get("frames_done") is not None else route.get("frames")
+    if not frames:
+        out.append("no state hash records (state.tsv missing or empty)")
+    elif expect is not None:
+        lost = sorted(set(range(expect)) - frames)
+        if lost:
+            out.append(f"state hash records for {expect - len(lost)} of {expect} frames (none from f={lost[0]})")
+    got = {shot_frame(n) for n in f.get("shots", {})}
+    lost = sorted(set(route.get("shots") or []) - got)
+    if lost:
+        out.append(f"no shot at {', '.join(str(x) for x in lost)}")
+    return out
+
+
+def compare(base, cand, route):
+    """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs. FAIL when a run failed or
+    left incomplete evidence (missing_evidence): a PASS means everything the route asks for was there and identical."""
+    notes, firsts = [], []
+    status = "PASS"
+    for side, f in (("base", base), ("candidate", cand)):
+        if f["rc"] != 0:
+            status = "FAIL"
+            notes.append(f"{side} exit {f['rc']}")
+        if not f["log_lines"]:
+            status = "FAIL"
+            notes.append(f"{side} wrote no radical.log")
+        lost = missing_evidence(f, route)
+        if lost:
+            status = "FAIL"
+            notes += [f"{side}: {n}" for n in lost]
+    if base["exceptions"] != cand["exceptions"]:
+        notes.append(f"exceptions {base['exceptions']}→{cand['exceptions']}")
+    tb, tc = base["traces"], cand["traces"]
+    if tb != tc:
+        for i in range(max(len(tb), len(tc))):
+            a = tb[i] if i < len(tb) else None
+            b = tc[i] if i < len(tc) else None
+            if a != b:
+                m = FRAME.search(a or b or "")
+                f = int(m.group(1)) if m else None
+                if f is not None:
+                    firsts.append(f)
+                notes.append(f"traces part at line {i + 1}" + (f" (f={f})" if f is not None else "")
+                             + f", {len(tb)}→{len(tc)} lines")
+                break
+    sb, sc = dict(base["state"]), dict(cand["state"])
+    state_differs = False
+    if sb and sc:  # a side without any is FAIL above
+        diff = [f for f in sorted(set(sb) & set(sc)) if sb[f] != sc[f]]
+        if diff:
+            firsts.append(diff[0])
+            notes.append(f"state hash differs from f={diff[0]}")
+        elif set(sb) != set(sc):  # one run went on (or stopped) where the other didn't: a game that quit, say
+            firsts.append(min(set(sb) ^ set(sc)))
+            notes.append(f"state hash frames {len(sb)}→{len(sc)}")
+        state_differs = bool(diff) or set(sb) != set(sc)
+    shots_b, shots_c = base["shots"], cand["shots"]
+    bad = sorted(n for n in set(shots_b) | set(shots_c) if shots_b.get(n) != shots_c.get(n))
+    if bad:
+        fr = [shot_frame(n) for n in bad if shot_frame(n) is not None]
+        if fr:
+            firsts.append(min(fr))
+        notes.append(f"{len(bad)}/{len(set(shots_b) | set(shots_c))} shots differ ({', '.join(bad[:3])}"
+                     + (", ..." if len(bad) > 3 else "") + ")")
+    if base["death"] != cand["death"]:
+        notes.append(f"death frame {base['death']}→{cand['death']}")
+        if base["death"] and cand["death"]:
+            firsts.append(min(base["death"], cand["death"]))
+    expect = route.get("death")
+    if expect and base["death"] != expect:
+        notes.append(f"base death {base['death']} ≠ baseline {expect}")
+    differs = (tb != tc or bad or base["death"] != cand["death"] or base["exceptions"] != cand["exceptions"]
+               or state_differs)
+    if status == "PASS" and differs:
+        status = "DIFF"
+    return {"status": status, "first": min(firsts) if firsts else None, "notes": notes,
+            "death": (base["death"], cand["death"]), "expect_death": expect}
+
+
+def replay_result(facts, game, name, route, n):
+    """--replay: every run against the first. PASS when all are identical; else the worst result, the earliest first
+    differing frame, and which runs differ."""
+    first = facts[(game, name, "run1")]
+    status, firsts, notes, deaths = "PASS", [], [], [first["death"]]
+    for i in range(2, n + 1):
+        c = compare(first, facts[(game, name, f"run{i}")], route)
+        deaths.append(c["death"][1])
+        if c["status"] != "PASS":
+            status = "FAIL" if "FAIL" in (status, c["status"]) else "DIFF"
+            notes.append(f"run{i}: " + "; ".join(n_ for n_ in c["notes"] if not n_.startswith("base death")))
+            if c["first"] is not None:
+                firsts.append(c["first"])
+    expect = route.get("death")
+    if expect and any(d != expect for d in deaths):
+        notes.append("deaths " + ", ".join(str(d) for d in deaths) + f" (baseline {expect})")
+    return {"status": status, "first": min(firsts) if firsts else None, "notes": notes,
+            "death": (first["death"], first["death"] if len(set(deaths)) == 1 else "/".join(map(str, deaths))),
+            "expect_death": expect}
+
+
+def colab_result(rep, r):
+    """A Colab A/B's ab-report.json (colab_build.py run --ab) as a row, for route `r`."""
+    notes, firsts, status = [], [], "PASS"
+    for side in ("base", "pr"):
+        if rep[side].get("rc") != 0:
+            status = "FAIL"
+            notes.append(f"{side} exit {rep[side].get('rc')}")
+    ftd = rep.get("first_trace_diff")
+    if not rep.get("traces_identical", True) and ftd:
+        m = FRAME.search(ftd.get("base") or ftd.get("pr") or "")
+        if m:
+            firsts.append(int(m.group(1)))
+        notes.append(f"traces part at line {ftd.get('line', 0) + 1}" + (f" (f={m.group(1)})" if m else ""))
+    bad = [s["shot"] for s in rep.get("shot_results", []) if s.get("status") != "identical"]
+    if bad:
+        fr = [shot_frame(n) for n in bad if shot_frame(n) is not None]
+        if fr:
+            firsts.append(min(fr))
+        notes.append(f"{len(bad)} shots differ")
+    d = rep.get("death_frame", {})
+    death = (d.get("base"), d.get("pr"))
+    if death[0] != death[1]:
+        notes.append(f"death frame {death[0]}→{death[1]}")
+    if r.get("death") and death[0] != r["death"]:
+        notes.append(f"base death {death[0]} ≠ baseline {r['death']}")
+    notes.append("colab (Linux, null renderer)")
+    if status == "PASS" and (bad or not rep.get("traces_identical", True) or death[0] != death[1]):
+        status = "DIFF"
+    return {"status": status, "first": min(firsts) if firsts else None, "notes": notes, "death": death,
+            "expect_death": r.get("death")}
+
+
+def report_md(rows, meta):
+    title = (f"{meta['base']}, {meta['replay']} runs of each route" if meta.get("replay")
+             else f"{meta['candidate']} vs {meta['base']}")
+    out = [f"### Engine gate: {title} ({meta['tier']} tier)", "",
+           "| Game | Route | Frames | Result | First diff | " + ("Death (each run)" if meta.get("replay")
+                                                                  else "Death (base → cand)") + " | Notes |",
+           "|---|---|---:|---|---:|---|---|"]
+    for m in meta.get("mismatches") or []:
+        out[1:1] = ["", f"> **{m}**", ""]
+    for r in rows:
+        d = r["death"]
+        death = "" if d == (None, None) else (f"{d[0]}" if d[0] == d[1] else f"{d[0]} → {d[1]}")
+        out.append(f"| {r['game']} | {r['route']} | {r['frames']} | **{r['status']}** | {'' if r['first'] is None else r['first']} | {death} | "
+                   f"{'; '.join(r['notes'])} |")
+    counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("PASS", "DIFF", "FAIL")}
+    out += ["", f"{counts['PASS']} pass, {counts['DIFF']} diff, {counts['FAIL']} fail. Runtime: {meta['runtime']}. "
+            + (f"Base runs: {meta['base_cache']}. " if meta.get("base_cache") else "")
+            + f"Generated by `tools/gate/gate.py` ({meta['elapsed']})."]
+    return "\n".join(out) + "\n"

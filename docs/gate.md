@@ -31,6 +31,9 @@ complete but over different frames (one quit and the other didn't) is a DIFF fro
 incomplete base run is never cached, and a fresh one is not held against its cache entry. A stale expected `death` stays
 a note (below).
 
+The comparison and the report are `tools/gate/verdict.py` (pure: facts in, rows and markdown out); `gate.py` builds,
+runs, caches and collects each run's facts (`collect`), and its tests are `tools/tests/test_gate*.py`.
+
 A DIFF isn't a failure by itself: a change that is meant to move the game (physics, timing) shows up as one. Say in the PR
 why the routes moved, and whether they moved toward the real game.
 
