@@ -8,6 +8,7 @@ python -I tools/gate/gate.py                       # this checkout (uncommitted 
 python -I tools/gate/gate.py --tier full --post 450  # full tier, then comment the table on PR #450
 python -I tools/gate/gate.py --games rubinite --routes beast-win,ghost-win
 python -I tools/gate/gate.py --replay 3 --tier full  # does every route replay? (3 runs of the base, no A/B)
+python -I tools/gate/gate.py --no-base-cache       # run the base side even when an earlier gate's run of it is cached
 python -I tools/gate/gate.py --list                # registered games and routes
 ```
 
@@ -39,16 +40,63 @@ why the routes moved, and whether they moved toward the real game.
    `tools/dn2cpp-radical`, `tools/api.json`, `tools/port_locate.py`) and the installed game's build: when a change
    doesn't touch them, both sides run
    the same GameAssembly. A `prebuilt` runtime (T2D's recovered IL2CPP build) is the port checkout's own.
-4. **Runs.** Each route runs on both sides, each in an emptied folder, with `RADICAL_WINDOW=hidden`,
-   `RADICAL_AUDIO=null`, `--frames`, `RADICAL_STATE_HASH=1` and the game's own settings (`RADICAL_FIXED_DT`, ...), at
-   idle priority, at most `--jobs` (default 2) at a time. Longest routes go first. A run inherits no `RADICAL_*` or
-   `<GAME>_*` variable (`RUBINITE_*`, ...) from the shell the gate starts in: one left set there would reach both
-   sides alike and move every route away from its baseline without a DIFF. The gate names the ones it drops.
+4. **Runs.** Each route runs on both sides (the base side may come from the cache, "Cached base runs" below), each in
+   an emptied folder, with `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null`, `--frames`, `RADICAL_STATE_HASH=1` and the
+   game's own settings (`RADICAL_FIXED_DT`, ...), at idle priority, at most `--jobs` (default 2) at a time. Longest
+   routes go first. A run inherits no `RADICAL_*` or `<GAME>_*` variable (`RUBINITE_*`, ...) from the shell the gate
+   starts in: one left set there would reach both sides alike and move every route away from its baseline without a
+   DIFF. The gate names the ones it drops.
 5. **Compare** (above). The state hash is `<work>/run/state.tsv` ([run-harness.md](run-harness.md), "State hash"); the
    row gives its first differing frame, and `tools/state_diff.py <base run> <candidate run>` shows what moved
    (`RADICAL_STATE_HASH_DETAIL=<frame>` dumps per-object values). It covers the engine's objects: for a game that
    keeps its state in managed code (T2D), screenshots and exceptions are what count. A route's `death` is the expected baseline death frame:
    when the base side doesn't reach it, the row says so (the baseline in the port's docs is stale, or main moved).
+
+### Cached base runs
+
+Most gates on a day are against the same few main commits, and a route must replay (below), so a base run that an
+earlier gate on this PC already made with the same inputs would only repeat it. The gate keeps each passing base run
+in the cache (`<cache>/runs/<game>/<key>`) and a later gate with the same key reads it instead of running the base
+side; its row says `base: cached (<when>, gate <stamp>)`, and the report's last line counts the cached, run and
+published base runs. The candidate side always runs, even when its key is the base's. On a warm base this about halves
+a gate: [measured below](#tiers).
+
+The key is everything that decides a run's output:
+
+- the base side's radical.exe cache key (its source trees, build type, compiler and CMake);
+- the game's runtime: a built GameAssembly's cache key and which of its `staged` files exist, or for a `prebuilt` one
+  the sizes and times of its files and staged files;
+- the installed game's build (as in the GameAssembly key), the typetree schemas' contents;
+- the route as registered (`frames`, `shots`, `args`, `shot_dirs`, `calls_allow`; not `tier` or the expected
+  `death`) and the contents of its copied `input` and `calls` files;
+- the game's `env`, `traces` and `death` prefix;
+- the PC: the OS build and the display drivers, which move screenshots without any file the gate reads changing;
+- the gate's own part: `RUN_CACHE_VERSION` in `gate.py` and the source of `run_route` and `collect` (how a run is
+  made and read), so editing them misses the old entries by itself. Bump `RUN_CACHE_VERSION` for a change to what a
+  run is given or what is compared that lives elsewhere in `gate.py`.
+
+An entry holds what the comparison reads (`facts.json.gz`: exit code, exception and log line counts, the trace lines,
+the death frame, the state hash, shot hashes), the run's `state.tsv`, its screenshots (and `shot_dirs` PNGs) and its
+`radical.log` gzipped; a cached base run's folder gets them back, so `tools/state_diff.py`, an image viewer and a log
+diff work on it as on a fresh one. `meta.json` names the key's fields, when and by which gate it was made. Only a run
+that exited 0 with a log is kept. Entries follow the build cache's rules: written under a private name, renamed into
+place, never rewritten, read without a lock.
+
+- `--no-base-cache` runs the base side fresh. A fresh base run whose key has an entry is checked against it, and one
+  with no entry is published.
+- `--replay N` never takes a run from the cache. When a route replays (PASS), its first run is published, or checked
+  against the entry it has.
+- **Self-check.** On every gate, each cached route is run fresh anyway with probability 1 in 10
+  (`gate.base_cache.verify`) and checked against its entry; `--verify-base-cache` does it for every cached route. A
+  disagreement is a determinism bug (the route doesn't replay with that build): the gate prints `BASE CACHE MISMATCH`
+  with what differs from which frame, puts it above the table, uses the fresh run for the row, retires the entry for
+  good (`<entry>.mismatch` beside it; that key is never cached again) and exits 1. Run `--replay 3` on that route to
+  find what moves. The 1-in-10 default costs about a tenth of the saving, and an entry that ten gates read is checked
+  about once. Run `--verify-base-cache` after a change to how runs are made that the key may not cover.
+- **Eviction.** At the end of every gate, entries older than 14 days go, then the oldest until the rest fit in 4 GB
+  (`gate.base_cache.max_days`, `gate.base_cache.max_gb`). An entry is renamed away before it is deleted; a gate that
+  loses the race to read it runs the base side instead. A full-tier Rubinite base is about 80 MB, mostly screenshots,
+  so the cap holds about fifty.
 
 ### Several gates at once
 
@@ -79,6 +127,8 @@ Any number of agents can run `gate.py` on one PC at the same time:
   unlink" and "Permission denied"). Moving a `gate-src` worktree retries for a minute, then names the likely cause.
 - **If a build fails with a moved worktree,** something other than a gate used `gate-src`. The gate's worktrees are
   its own: don't build, edit or check out anything in them; make your own worktree.
+- **Cached base runs are shared.** Two gates that miss the same key both run it; the first to finish publishes it, the
+  other keeps its own run for its row and leaves the entry as it is.
 - **Runs don't queue.** `--jobs` limits one gate's radical.exe at a time, not the PC's; two gates at `--jobs 2` run
   four. Agents sharing the PC agree on how many gates run at once.
 
@@ -101,10 +151,10 @@ given with `--linked`.
 
 ## Tiers
 
-| Tier | Covers | Time on a warm cache, 2 jobs |
+| Tier | Covers | Time on a warm build cache, 2 jobs: base run / base cached |
 |---|---|---|
-| `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 1 minute |
-| `full` | Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | about 9 minutes for Rubinite's fourteen |
+| `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 30 s / 20 s |
+| `full` | Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | Rubinite's fourteen: about 6 / 3 minutes |
 
 A cold cache adds the builds: radical.exe about 9 minutes from scratch (a minute or two after a small change), Rubinite's
 GameAssembly about 12, a private port's 3 to 5.
@@ -177,6 +227,7 @@ All optional (`docs/local-config.md`):
 "gate": {
   "cache": "<folder for built radical.exe and GameAssemblies>",
   "worktrees": "<folder for the gate's own worktrees>",
+  "base_cache": {"max_gb": 4, "max_days": 14, "verify": 0.1},
   "ports": {"rubinite": "<port checkout>"},
   "games": {"<private game>": {"...": "an entry as above"}}
 }

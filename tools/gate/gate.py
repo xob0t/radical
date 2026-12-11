@@ -11,6 +11,8 @@ gets its GameAssembly built from the port's commit with that side's Radical, cac
 Radical trees that go into it (runtime/dn2cpp, the pipeline, the dn2cpp patch): when the change doesn't touch them,
 both sides run the same GameAssembly. Every route then runs on both sides, hidden, silent, with --frames and the
 game's deterministic settings (RADICAL_FIXED_DT, ...), at most --jobs radical.exe at a time, each in an empty folder.
+A base run that an earlier gate on this PC made with the same inputs comes from the cache (RunCache); the candidate side
+always runs.
 
 The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
 RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
@@ -30,9 +32,12 @@ import argparse
 import concurrent.futures as cf
 import contextlib
 import datetime as dt
+import functools
+import gzip
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -56,6 +61,11 @@ EXC = re.compile(r"^E .*(exception|Exception)")
 STATE = re.compile(r"\bf=(\d+)\s+h=(\S+)")
 FRAME = re.compile(r"\bf=(\d+)\b")
 SHOT = re.compile(r"shot-(\d+)")
+# What every run gets besides the registry's settings (run_route).
+RUN_ENV = {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_STATE_HASH": "1"}
+# The cached base results' format and meaning (RunCache). Bump it when what a run is given changes outside the key's
+# fields (run_route's command line or environment), or when collect() reads a file a cached entry doesn't hold.
+RUN_CACHE_VERSION = 2  # 2: facts gzipped
 
 
 def log(msg):
@@ -450,6 +460,7 @@ class Builder:
         self.build_log = None
         self.lock = FileLock(self.cache / "build.lock", "builds in the gate's gate-src worktrees and its cache")
         self._toolchain = None
+        self.exe_keys = {}  # radical.exe path -> its cache key (a base run's cache key names the binary by it)
 
     def toolchain(self):
         """The compiler and CMake a radical.exe is built with: a toolchain update is a different binary."""
@@ -467,6 +478,7 @@ class Builder:
     def exe(self, commit):
         key = subtree_key(REPO, commit, EXE_INPUTS, "exe", self.args.build_type, self.toolchain())
         out = self.cache / "radical" / key[:16]
+        self.exe_keys[str(out / EXE)] = key
         if (out / EXE).is_file():
             log(f"radical.exe {commit[:10]}: cached ({key[:12]})")
             return out / EXE
@@ -654,7 +666,7 @@ def run_route(job):
     work.mkdir(parents=True)
     ctx = {"out": str(out), "work": str(work), "port": str(job["port"])}
     env = run_base_env(job["env_prefixes"])
-    env.update(RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_STATE_HASH="1")
+    env.update(RUN_ENV)
     env.update({k: v for k, v in job["ga"].get("env", {}).items() if Path(v).exists()})
     env.update({k: expand_vars(str(v), ctx) for k, v in job["env"].items()})
     r = job["route"]
@@ -725,6 +737,259 @@ def collect(out, job):
                 shots[str(png.relative_to(d)).replace("\\", "/")] = hashlib.sha256(png.read_bytes()).hexdigest()
     return {"exceptions": sum(1 for ln in lines if EXC.search(ln)), "log_lines": len(lines), "traces": traces,
             "death": death, "state": state, "shots": shots}
+
+
+# ---------------------------------------------------------------- the base result cache
+# A route must replay (docs/gate.md), so a base run whose inputs all match an earlier gate's base run would only repeat
+# it. RunCache keeps the base runs' results under <cache>/runs/<game>/<key>, keyed by everything that decides a run's
+# output (base_key_fields), and a later gate reads them instead of running the base side again. Entries follow the
+# build cache's rules: written under a private name, renamed into place, never rewritten; readers take no lock.
+
+def files_fingerprint(*paths):
+    """Size and modification time of every file in `paths` (files or folders): a prebuilt runtime or a staged folder
+    that is rebuilt in place gets a different fingerprint."""
+    h = hashlib.sha256()
+    for p in paths:
+        if p is None:
+            continue
+        p = Path(p)
+        items = [p] if p.is_file() else sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else []
+        h.update(f"{p.name}:{len(items)}\n".encode())
+        for f in items:
+            st = f.stat()
+            h.update(f"{f.relative_to(p).as_posix() if f != p else ''}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def content_fingerprint(folder):
+    """A hash of the files in `folder` and their contents (the typetree schemas: a few MB)."""
+    h = hashlib.sha256()
+    folder = Path(folder)
+    for f in sorted(x for x in folder.rglob("*") if x.is_file()) if folder.is_dir() else []:
+        h.update(f.relative_to(folder).as_posix().encode() + b"\0" + hashlib.sha256(f.read_bytes()).digest())
+    return h.hexdigest()[:16]
+
+
+def machine_id():
+    """The OS build and the display drivers: what moves screenshots and timings on one PC without any file the gate
+    reads changing. The cache is per PC (it lives in the local cache folder), so nothing more is needed."""
+    import platform
+    parts = [platform.platform()]
+    if os.name == "nt":
+        import winreg
+        try:
+            cls = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                 r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}")
+        except OSError:
+            cls = None
+        for i in range(64) if cls else ():
+            try:
+                sub = winreg.EnumKey(cls, i)
+            except OSError:
+                break
+            try:
+                with winreg.OpenKey(cls, sub) as k:
+                    parts.append(f"{winreg.QueryValueEx(k, 'DriverDesc')[0]} {winreg.QueryValueEx(k, 'DriverVersion')[0]}")
+            except OSError:
+                pass
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
+
+
+def runtime_key(ga):
+    """The game runtime a run loads: a built GameAssembly's cache key and which staged files it has (an optional one
+    added later is a different run), or for a prebuilt one, a fingerprint of its files and staged files."""
+    present = sorted(k for k, v in ga.get("env", {}).items() if Path(v).exists())
+    if ga["key"] != "prebuilt":
+        return f"{ga['key']} staged {','.join(present)}"
+    return "prebuilt " + files_fingerprint(ga["dir"], ga.get("il2cpp_data"), *(ga["env"][k] for k in present))
+
+
+@functools.lru_cache(maxsize=None)
+def run_code_version():
+    """The gate's own part of a run's output: RUN_CACHE_VERSION plus the source of run_route and collect and the
+    patterns collect reads with, so an edit to how a run is made or read misses the old entries without a bump. Read
+    once, when the gate starts (main): the source comes from the file, which may be edited while a gate runs."""
+    import inspect
+    h = hashlib.sha256(f"v{RUN_CACHE_VERSION}\n{json.dumps(RUN_ENV, sort_keys=True)}\n".encode())
+    for fn in (run_route, collect):
+        h.update(inspect.getsource(fn).encode())
+    for rx in (EXC, STATE, FRAME, SHOT):
+        h.update(rx.pattern.encode() + b"\n")
+    return h.hexdigest()[:16]
+
+
+def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, route, route_root):
+    """Everything that decides a run's output, by name (an entry's meta.json keeps them, to see why two runs missed)."""
+    files = {}
+    for k in ("input", "calls"):
+        if route.get(k):
+            files[k] = hashlib.sha256((Path(route_root) / route[k]).read_bytes()).hexdigest()[:16]
+    return {"gate": run_code_version(), "exe": exe_key, "runtime": runtime_key(ga), "game_build": game_build,
+            "schemas": schemas_id, "machine": machine, "game": game,
+            # tier and death (the expected baseline) don't change what a run does; compare() reads them afresh.
+            "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death")}, sort_keys=True),
+            "route_files": files,
+            "env": json.dumps(entry.get("env", {}), sort_keys=True),
+            "traces": entry.get("traces", []), "death_prefix": entry.get("death")}
+
+
+def base_key(fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+class RunCache:
+    """Base runs' results: facts.json.gz (what compare() reads: exit code, exception and log line counts, trace lines,
+    the death frame, the state hash, shot hashes), meta.json (the key's fields, when and by which gate), and files/:
+    the run's state.tsv, its screenshots and the shot_dirs PNGs, and radical.log gzipped, so a cached base run's folder
+    still works with tools/state_diff.py, an image viewer and a log diff. Only runs that exited 0 with a log are kept.
+
+    An entry that ever disagrees with a fresh run of the same key gets <entry>.mismatch beside it (never inside: a
+    published entry isn't rewritten) and is never read again. prune() deletes entries past the age limit, then the
+    oldest past the size cap, each renamed away first; a reader that loses the race falls back to a fresh run."""
+
+    def __init__(self, root, cfg):
+        self.root = Path(root)
+        bc = local_config.get("gate.base_cache", {}, config=cfg) or {}
+        self.max_bytes = float(bc.get("max_gb", 4)) * 2 ** 30
+        self.max_days = float(bc.get("max_days", 14))
+        self.verify = float(bc.get("verify", 0.1))
+
+    def entry(self, game, key):
+        return self.root / game / key[:32]
+
+    @staticmethod
+    def mismatch_mark(e):
+        return e.with_name(e.name + ".mismatch")
+
+    def lookup(self, game, key):
+        e = self.entry(game, key)
+        if self.mismatch_mark(e).exists():
+            return None
+        try:
+            meta = json.loads((e / "meta.json").read_text(encoding="utf-8"))
+            with gzip.open(e / "facts.json.gz", "rt", encoding="utf-8") as f:
+                facts = json.load(f)
+        except (OSError, ValueError, EOFError):
+            return None
+        if meta.get("key") != key:
+            return None
+        facts["state"] = [tuple(x) for x in facts.get("state", [])]
+        return {"entry": e, "meta": meta, "facts": facts}
+
+    @staticmethod
+    def restore(hit, out):
+        """Writes a cached run's files into the run folder `out` (emptied first), as the run left them."""
+        out = Path(out)
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        src = hit["entry"] / "files"
+        for f in sorted(src.rglob("*")) if src.is_dir() else []:
+            if not f.is_file():
+                continue
+            to = out / f.relative_to(src)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            if f.name == "radical.log.gz":
+                with gzip.open(f, "rb") as i, open(to.with_name("radical.log"), "wb") as o:
+                    shutil.copyfileobj(i, o)
+            else:
+                shutil.copy2(f, to)
+        (out / "cached.json").write_text(json.dumps({"entry": str(hit["entry"]), **hit["meta"]}, indent=1) + "\n",
+                                         encoding="utf-8")
+
+    def publish(self, game, key, fields, out, facts, info):
+        """Keeps a fresh base run (folder `out`, its facts) under `key`. False when the run failed or the key has an
+        entry already (an earlier gate's, or one that won the race)."""
+        if facts.get("rc") != 0 or not facts.get("log_lines"):
+            return False
+        e = self.entry(game, key)
+        if e.exists() or self.mismatch_mark(e).exists():
+            return False
+        out = Path(out)
+        tmp = private_name(e)
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            files = tmp / "files"
+            keep = [out / "work" / "run" / "state.tsv", out / "work" / "state.tsv"]
+            keep += sorted((out / "work" / "render").rglob("*.png")) if (out / "work" / "render").is_dir() else []
+            for d in info.get("shot_dirs", []):
+                keep += sorted((out / d).rglob("*.png")) if (out / d).is_dir() else []
+            for f in keep:
+                if f.is_file():
+                    to = files / f.relative_to(out)
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, to)
+            logf = out / "work" / "run" / "radical.log"
+            if logf.is_file():
+                to = files / "work" / "run" / "radical.log.gz"
+                to.parent.mkdir(parents=True, exist_ok=True)
+                with open(logf, "rb") as i, gzip.open(to, "wb", compresslevel=6) as o:
+                    shutil.copyfileobj(i, o)
+            tmp.mkdir(parents=True, exist_ok=True)
+            with gzip.open(tmp / "facts.json.gz", "wt", encoding="utf-8", compresslevel=6) as f:
+                json.dump(facts, f)
+            size = sum(f.stat().st_size for f in tmp.rglob("*") if f.is_file())
+            meta = {"key": key, "fields": fields, "created": time.time(),
+                    "when": time.strftime("%Y-%m-%d %H:%M"), "size": size, **info}
+            (tmp / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+            os.rename(tmp, e)
+            return True
+        except OSError:
+            if not e.exists():
+                log(f"base cache: couldn't publish {e.name} for {game}/{info.get('route')}")
+            return False
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def mark_mismatch(self, e, text):
+        try:
+            self.mismatch_mark(Path(e)).write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def entries(self):
+        out = []
+        for gdir in self.root.iterdir() if self.root.is_dir() else []:
+            for e in gdir.iterdir() if gdir.is_dir() else []:
+                if ".tmp-" in e.name or e.name.endswith(".mismatch") or not e.is_dir():
+                    continue
+                try:
+                    meta = json.loads((e / "meta.json").read_text(encoding="utf-8"))
+                    out.append((float(meta["created"]), int(meta.get("size", 0)), e))
+                except (OSError, ValueError, KeyError, TypeError):
+                    if time.time() - e.stat().st_mtime > 3600:  # a broken entry, not one being written
+                        out.append((0.0, 0, e))
+        return sorted(out, key=lambda x: x[0])
+
+    def prune(self, now=None):
+        """Deletes entries older than max_days, then the oldest until the rest fit in max_gb; and the private copies
+        and mismatch marks of gates that died. Returns how many entries it deleted."""
+        now = time.time() if now is None else now
+        ents = self.entries()
+        total = sum(s for _, s, _ in ents)
+        gone = 0
+        for created, size, e in ents:
+            if now - created <= self.max_days * 86400 and total <= self.max_bytes:
+                continue
+            trash = e.with_name(f"{e.name}.tmp-{os.getpid()}-gone")
+            try:
+                os.rename(e, trash)  # a reader that has the entry's files open keeps it (Windows refuses the rename)
+            except OSError:
+                continue
+            shutil.rmtree(trash, ignore_errors=True)
+            mark = self.mismatch_mark(e)
+            mark.unlink(missing_ok=True)
+            total -= size
+            gone += 1
+        for gdir in self.root.iterdir() if self.root.is_dir() else []:
+            for p in gdir.iterdir() if gdir.is_dir() else []:
+                try:
+                    old = now - p.stat().st_mtime > max(self.max_days * 86400, 86400)
+                except OSError:
+                    continue
+                if old and (".tmp-" in p.name or (p.name.endswith(".mismatch")
+                                                    and not p.with_name(p.name[:-len(".mismatch")]).exists())):
+                    shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        return gone
 
 
 def shot_frame(name):
@@ -891,6 +1156,8 @@ def report_md(rows, meta):
            "| Game | Route | Frames | Result | First diff | " + ("Death (each run)" if meta.get("replay")
                                                                   else "Death (base → cand)") + " | Notes |",
            "|---|---|---:|---|---:|---|---|"]
+    for m in meta.get("mismatches") or []:
+        out[1:1] = ["", f"> **{m}**", ""]
     for r in rows:
         d = r["death"]
         death = "" if d == (None, None) else (f"{d[0]}" if d[0] == d[1] else f"{d[0]} → {d[1]}")
@@ -898,7 +1165,8 @@ def report_md(rows, meta):
                    f"{'; '.join(r['notes'])} |")
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("PASS", "DIFF", "FAIL")}
     out += ["", f"{counts['PASS']} pass, {counts['DIFF']} diff, {counts['FAIL']} fail. Runtime: {meta['runtime']}. "
-            f"Generated by `tools/gate/gate.py` ({meta['elapsed']})."]
+            + (f"Base runs: {meta['base_cache']}. " if meta.get("base_cache") else "")
+            + f"Generated by `tools/gate/gate.py` ({meta['elapsed']})."]
     return "\n".join(out) + "\n"
 
 
@@ -922,9 +1190,14 @@ def main(argv=None):
     ap.add_argument("--post", metavar="PR", help="comment the report on this PR (gh pr comment)")
     ap.add_argument("--replay", type=int, metavar="N", help="no A/B: run each route N times on the base side and "
                     "compare every run with the first (a route must replay; docs/gate.md)")
+    ap.add_argument("--no-base-cache", action="store_true", help="run the base side fresh even when an earlier "
+                    "gate's identical base run is cached (it is still checked against the cache and published)")
+    ap.add_argument("--verify-base-cache", action="store_true", help="run every cached base route fresh too and "
+                    "check it against its cached result (by default 1 cached route in 10 is checked)")
     ap.add_argument("--list", action="store_true", help="print the registered games and routes and exit")
     a = ap.parse_args(argv)
     t_start = time.time()
+    run_code_version()
     for stream in (sys.stdout, sys.stderr):  # the table has arrows; a Windows console may be cp1251/cp1252
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -1053,6 +1326,14 @@ def main(argv=None):
     runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
     runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
 
+    # The base side's cache keys (RunCache): every local route's base run, or with --replay its first run.
+    rcache = RunCache(b.cache / "runs", cfg)
+    if not a.no_base_cache and not a.replay:
+        rcache.verify = 1.0 if a.verify_base_cache else rcache.verify
+    machine, schemas_id = machine_id(), content_fingerprint(schemas)
+    game_builds = {g: game_build_id(installs[g]) for g, *_ in plan}
+    exe_key = b.exe_keys[str(built["base"][0])] if "base" in built else None
+
     env_prefixes = tuple(sorted({"RADICAL_"} | {g.upper() + "_" for g in reg}))
     dropped = sorted(k for k in os.environ if k.upper().startswith(env_prefixes))
     if dropped:
@@ -1079,10 +1360,63 @@ def main(argv=None):
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
                              "env_prefixes": env_prefixes,
                              "out": out / g / rn / side})
-    # Longest routes first, so the two sides of a route run side by side and the tail is short.
-    jobs.sort(key=lambda j: (-j["route"]["frames"], j["game"], j["name"], j["side"]))
+                if side in ("base", "run1"):
+                    jobs[-1]["cache_fields"] = base_key_fields(exe_key, gas[g], game_builds[g], schemas_id, machine,
+                                                               g, e, r, route_roots[g])
+                    jobs[-1]["cache_key"] = base_key(jobs[-1]["cache_fields"])
     facts = {}
     results = {}
+    cache_notes, mismatches, cache_stats = {}, [], {"cached": 0, "fresh": 0, "checked": 0, "published": 0}
+    for j in [j for j in jobs if j.get("cache_key")]:
+        hit = rcache.lookup(j["game"], j["cache_key"])
+        if hit is None:
+            continue
+        j["cached"] = hit
+        if a.replay or a.no_base_cache or random.random() < rcache.verify:
+            continue  # runs fresh, and is checked against the cached result
+        try:
+            RunCache.restore(hit, j["out"])
+        except OSError as ex:  # pruned by another gate meanwhile
+            log(f"{j['game']}/{j['name']} base: cached entry unreadable ({ex}); running it")
+            del j["cached"]
+            continue
+        m = hit["meta"]
+        facts[(j["game"], j["name"], "base")] = hit["facts"]
+        cache_notes[(j["game"], j["name"])] = f"base: cached ({m.get('when')}, gate {m.get('gate')})"
+        cache_stats["cached"] += 1
+        j["skip"] = True
+        log(f"{j['game']}/{j['name']} base: cached ({m.get('when')}, gate {m.get('gate')}, {hit['entry'].name[:12]})")
+    jobs = [j for j in jobs if not j.get("skip")]
+
+    def checked_against_cache(j, res):
+        """A fresh base run whose key has a cached result: they must match (a route must replay)."""
+        hit = j["cached"]
+        cache_stats["checked"] += 1
+        if res.get("rc") != 0:
+            return
+        c = compare(hit["facts"], res, j["route"])
+        key = (j["game"], j["name"])
+        if c["status"] == "PASS":
+            cache_notes[key] = f"base: fresh, matches its cached run ({hit['meta'].get('when')})"
+            return
+        what = "; ".join(n for n in c["notes"] if not n.startswith("base death")) or "differs"
+        text = (f"BASE CACHE MISMATCH: {j['game']}/{j['name']}: a fresh base run differs from the cached one of the "
+                f"same key ({hit['meta'].get('when')}, gate {hit['meta'].get('gate')}): {what}"
+                + f". The route doesn't replay (a determinism bug); the fresh run is used and the entry is retired "
+                  f"({hit['entry']}).")
+        log("!" * 20 + " " + text)
+        rcache.mark_mismatch(hit["entry"], text)
+        mismatches.append(text)
+        cache_notes[key] = "**base cache mismatch** (see above)"
+
+    def published(j, res):
+        info = {"gate": out.name, "commit": base_commit, "game": j["game"], "route": j["name"],
+                "shot_dirs": j["route"].get("shot_dirs", [])}
+        if rcache.publish(j["game"], j["cache_key"], j["cache_fields"], j["out"], res, info):
+            cache_stats["published"] += 1
+
+    # Longest routes first, so the two sides of a route run side by side and the tail is short.
+    jobs.sort(key=lambda j: (-j["route"]["frames"], j["game"], j["name"], j["side"]))
     with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
         futs = {pool.submit(run_route, j): j for j in jobs}
         cfuts = {pool.submit(colab_route, j): j for j in colab_jobs} if colab_jobs else {}
@@ -1096,6 +1430,12 @@ def main(argv=None):
                     "status": "FAIL", "first": None, "notes": [f"gate error: {ex}"], "death": (None, None)}
             if fut in futs:
                 facts[(j["game"], j["name"], j["side"])] = res
+                if j.get("cache_key") and j["side"] == "base":
+                    cache_stats["fresh"] += 1
+                    if j.get("cached"):
+                        checked_against_cache(j, res)
+                    else:
+                        published(j, res)
             else:
                 results[(j["game"], j["name"])] = res
 
@@ -1104,13 +1444,26 @@ def main(argv=None):
         for rn, r in routes.items():
             if (g, rn) not in results and a.replay:
                 results[(g, rn)] = replay_result(facts, g, rn, r, a.replay)
+                # A route that replays keeps its first run as a cached base; a cached one is checked against it.
+                j1 = next((j for j in jobs if (j["game"], j["name"], j["side"]) == (g, rn, "run1")), None)
+                cache_stats["fresh"] += 1 if j1 else 0
+                if j1 and j1.get("cached"):
+                    checked_against_cache(j1, facts[(g, rn, "run1")])
+                elif j1 and results[(g, rn)]["status"] == "PASS":
+                    published(j1, facts[(g, rn, "run1")])
             elif (g, rn) not in results:
                 results[(g, rn)] = compare(facts[(g, rn, "base")], facts[(g, rn, "candidate")], r)
             res = results[(g, rn)]
+            if (g, rn) in cache_notes:
+                res = {**res, "notes": res["notes"] + [cache_notes[(g, rn)]]}
             rows.append({"game": g, "route": rn, "frames": r["frames"], **res})
     elapsed = f"{(time.time() - t_start) / 60:.1f} min"
+    pruned = rcache.prune()
     meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed,
-            "replay": a.replay}
+            "replay": a.replay, "mismatches": mismatches,
+            "base_cache": (f"{cache_stats['cached']} cached, {cache_stats['fresh']} run"
+                           + (f" ({cache_stats['checked']} checked against the cache)" if cache_stats["checked"] else "")
+                           + f", {cache_stats['published']} published" + (f", {pruned} pruned" if pruned else ""))}
     md = report_md(rows, meta)
     (out / "report.md").write_text(md, encoding="utf-8")
     (out / "report.json").write_text(json.dumps({"meta": meta, "rows": rows}, indent=1, default=str) + "\n",
@@ -1123,7 +1476,7 @@ def main(argv=None):
             log("gh pr comment failed")
     # TODO(nightly/bisect): a mode that gates main's last N merges nightly and bisects a DIFF to the first commit that
     # moves a route (reusing the cached radical.exe per commit), writing the report to a dashboard issue.
-    return 0 if all(r["status"] == "PASS" for r in rows) else 1
+    return 0 if all(r["status"] == "PASS" for r in rows) and not mismatches else 1
 
 
 if __name__ == "__main__":
