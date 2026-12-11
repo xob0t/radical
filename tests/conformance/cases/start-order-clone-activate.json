@@ -1,0 +1,5 @@
+{
+  "probe": "start-order",
+  "case": "clone-activate",
+  "fps": 50
+}

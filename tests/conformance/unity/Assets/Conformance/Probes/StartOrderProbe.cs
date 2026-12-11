@@ -28,6 +28,7 @@ using UnityEngine.SceneManagement;
 namespace RadicalConformance
 {
     [DefaultExecutionOrder(-500)]
+    [ConformanceProbe("start-order")]
     public class StartOrderProbe : Probe
     {
         public GameObject prefab;

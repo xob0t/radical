@@ -6,6 +6,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("components")]
     public class ComponentsProbe : Probe
     {
         public GameObject target;

@@ -1,0 +1,6 @@
+{
+  "probe": "animator",
+  "case": "crossfade",
+  "fps": 50,
+  "ulps": 4
+}

@@ -5,6 +5,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("find")]
     public class FindProbe : Probe
     {
         public GameObject enemy1, enemy2, dup1;

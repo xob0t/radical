@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("float")]
     public class FloatProbe : Probe
     {
         struct Holder { public float x; }

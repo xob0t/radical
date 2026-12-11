@@ -13,6 +13,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("joint")]
     public class JointProbe : Probe
     {
         public static JointProbe Instance;

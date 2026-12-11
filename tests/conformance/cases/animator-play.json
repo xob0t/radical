@@ -1,0 +1,6 @@
+{
+  "probe": "animator",
+  "case": "play",
+  "fps": 50,
+  "ulps": 4
+}

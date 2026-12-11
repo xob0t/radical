@@ -1,0 +1,5 @@
+{
+  "probe": "start-order",
+  "case": "activate-fixed",
+  "fps": 25
+}

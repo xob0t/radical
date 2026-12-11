@@ -1,0 +1,5 @@
+{
+  "probe": "time",
+  "case": "relative",
+  "fps": 30
+}

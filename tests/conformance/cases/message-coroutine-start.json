@@ -1,0 +1,5 @@
+{
+  "probe": "message-coroutine",
+  "case": "start",
+  "fps": 50
+}

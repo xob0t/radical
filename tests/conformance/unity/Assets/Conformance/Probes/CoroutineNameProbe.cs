@@ -7,6 +7,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("coroutine-name")]
     public class CoroutineNameProbe : Probe
     {
         public override int Frames { get { return 10; } }

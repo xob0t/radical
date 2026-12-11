@@ -1,0 +1,5 @@
+{
+  "probe": "start-order",
+  "case": "instantiate",
+  "fps": 50
+}

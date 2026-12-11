@@ -8,6 +8,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("typename")]
     public class TypeNameProbe : Probe
     {
         static readonly string[] Names =

@@ -6,6 +6,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("coroutine")]
     public class CoroutineProbe : Probe
     {
         Coroutine m_restart;

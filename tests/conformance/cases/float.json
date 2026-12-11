@@ -1,0 +1,5 @@
+{
+  "probe": "float",
+  "fps": 50,
+  "build": "mono"
+}
