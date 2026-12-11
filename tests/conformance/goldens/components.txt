@@ -3,4 +3,8 @@ lowpass found=1 type=UnityEngine.AudioLowPassFilter enabled=1 activeAndEnabled=1
 highpass found=1 type=UnityEngine.AudioHighPassFilter enabled=0 activeAndEnabled=0
 lowpass-after found=1 type=UnityEngine.AudioLowPassFilter enabled=0 activeAndEnabled=0
 highpass-after found=1 type=UnityEngine.AudioHighPassFilter enabled=1 activeAndEnabled=1
+copy-lowpass found=1 type=UnityEngine.AudioLowPassFilter enabled=1 activeAndEnabled=1
+copy-highpass found=1 type=UnityEngine.AudioHighPassFilter enabled=0 activeAndEnabled=0
+copy-lowpass-after found=1 type=UnityEngine.AudioLowPassFilter enabled=0 activeAndEnabled=0
+copy-highpass-after found=1 type=UnityEngine.AudioHighPassFilter enabled=1 activeAndEnabled=1
 END

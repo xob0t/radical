@@ -3869,6 +3869,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     auto* sp = static_cast<Placeholder*>(src_c);
                     auto* dp = new Placeholder();
                     dp->component = sp->component;
+                    dp->enabled = sp->enabled;  // a Behaviour keeps its enabled state, as in Unity's Instantiate
                     dp->serialized_class_id = sp->serialized_class_id;
                     dst_c = dp;
                     break;
