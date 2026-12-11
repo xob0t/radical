@@ -582,7 +582,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         // The variants the routes first drew after the load (a material made or re-keyworded at run time, an object
         // only the preload above loaded, after the scene's shader warm-up): materialized now, grouped by shader so
         // each shader's program blob segment is read once.
-        size_t variants = 0, variants_listed = 0;
+        size_t variants = 0, variants_listed = 0, variants_held_back = 0;
         {
             std::vector<std::pair<const render::ShaderData*, const Entry*>> wanted;
             std::vector<std::shared_ptr<render::ShaderData>> keep;
@@ -623,6 +623,19 @@ void scene_load_end(int32_t handle, const std::string& scene) {
                     over_time++;
                     continue;
                 }
+                // The objects' reserve before each variant too: a variant's parameters, program and its shader's
+                // decompressed segment are C heap. With the heap low it is left to its first draw, as before the list.
+                if (const int64_t free_heap = platform::c_heap_free_bytes(); free_heap >= 0 && free_heap < kKeepFree) {
+                    static bool logged = false;
+                    if (!logged) {
+                        logged = true;
+                        RWARN("first-use", "'%s': shader variants left to their first draw: %.1f MiB of C heap free, "
+                              "under the %lld MiB the preload keeps (logged once)", scene.c_str(),
+                              free_heap / 1048576.0, (long long)(kKeepFree >> 20));
+                    }
+                    variants_held_back++;
+                    continue;
+                }
                 if (render::warm_variant(*sd, e->pass, e->stage, e->keywords)) variants++;
             }
             render::release_variant_warm_cache();
@@ -633,9 +646,9 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         if (g_trace.f) g_trace.phase = was;
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "
              "for the C heap, %zu past the %.0f ms of the scene's own load); %zu of %zu listed textures uploaded; "
-             "%zu of %zu listed shader variants ready; %.2f MiB read ahead; in %.1f ms",
+             "%zu of %zu listed shader variants ready (%zu held back for the C heap); %.2f MiB read ahead; in %.1f ms",
              scene.c_str(), loaded, ready, missing, held_back, over_time, budget * 1000.0, ps.textures_uploaded,
-             textures.size(), variants, variants_listed,
+             textures.size(), variants, variants_listed, variants_held_back,
              (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0,
              (platform::now() - t0) * 1000.0);
     }

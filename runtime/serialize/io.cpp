@@ -23,6 +23,8 @@ public:
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (offset > size_ || len > size_ - offset) return false;
         if (len == 0) return true;
+        // Untimed unless a read observer is set (a first-use trace): one relaxed load on every read.
+        if (!read_observed()) return seek(offset) && std::fread(dst, 1, len, f_) == len;
         const auto t0 = std::chrono::steady_clock::now();
         const bool ok = seek(offset) && std::fread(dst, 1, len, f_) == len;
         const uint64_t ns = uint64_t(

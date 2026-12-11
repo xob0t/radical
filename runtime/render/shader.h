@@ -270,8 +270,14 @@ struct ShaderData {
     const SubShader* active() const;
 };
 
-// Materializes the variant of one stage of `pass` (of the active subshader) for `keywords`, as a draw with a material
-// of those keywords would, if its program is precompiled (the Vita: never a run-time compile); the first-use list's
+// The variant with exactly `keywords` (its own keyword set, as a first-use trace records it), made ready: no global
+// keyword takes part and nothing close is taken instead. Null when the shader has no such variant or doesn't know a
+// keyword.
+const ProgramVariant* select_exact_variant(const ShaderData& s, const StageProgram& p,
+                                           const std::vector<std::string>& keywords, bool only_if_precompiled = false);
+
+// Materializes the variant of one stage of `pass` (of the active subshader) with exactly `keywords`
+// (select_exact_variant), if its program is precompiled (the Vita: never a run-time compile); the first-use list's
 // preload. A run of calls for one shader keeps its decompressed blob segment between them until
 // release_variant_warm_cache(). A variant no Cg program covers is made too (nothing is compiled for it; its draws
 // draw nothing). Whether the variant was made.
