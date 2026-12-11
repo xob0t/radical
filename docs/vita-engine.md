@@ -104,6 +104,46 @@ Shipped PC games carry D3D11 DXBC, so every PS Vita pass runs Cg compiled to GXP
 
 Per-game probe runs, screenshots, shader timings, and memory plans live in each game port repository's `docs/` (for example, `t2d-radical/docs/` and `rubinite-radical/docs/`).
 
+## Where a sprite's CPU time goes on the console
+
+Measured 2026-12-11 on a real console in Rubinite's `EyesTreeLevel`, the fight whose rendering costs the most CPU (`RubFightBench`, `RADICAL_FIXED_DT=50`, VPK with `--precompile-shaders`, 0 shaders compiled at run time). Window f300–950, `RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0`, with temporary counters inside `render_camera_scene_components` (`runtime/render/sprite.cpp`). In bench #5's profile (port `docs/vita.md`), `scene_sprites` and `cull_and_sort` together cost 4.1 ms a frame.
+
+What a frame holds: the cull visits about 370 sprites over 2.5 camera passes, and about 230 pass the frustum. Of those, about 105 are drawn from promoted static batches (9 to 11 runs), 50 to 75 from dynamic batches (8 to 11 runs), and about 40 one at a time. The single draws are high-vertex sprites (over 64 vertices) and sprites whose material or texture differs from both neighbours.
+
+| Stage | ms a frame | Per item |
+|---|---:|---|
+| Sprite cull loop | 1.26 | 3.4 µs per sprite visited |
+| …of which the transform cache's check of the sprite's chain (at most; timed as a separate pass that also read each renderer's first fields) | ≤ 0.9 | ~1.45 transforms checked per sprite |
+| Sort + the rest of `cull_and_sort` | 0.29 | |
+| Batching scan: batch keys, mask tests (`scene_sprites` self) | 0.60 | |
+| Static batch check: hash, member compares | 0.48 | ~4.5 µs per member |
+| Dynamic batch vertex build | 0.31 | |
+| Submission: single sprite draws | 0.97 | ~22 µs a draw |
+| Submission: batches | 0.41 | ~21 µs a draw |
+
+- **GXM's CPU share of a draw** (`RADICAL_GPU_PROFILE=1`, whose timers add to it) is 15.8 µs: patch 1.8, state 2.2, uniforms 4.7, textures 1.9, streams and draw 5.2. The rest of a sprite draw's ~22 µs is the draw plan (`execute_pass_draw_plan`) and the sprite's own path.
+- **On PC the cull costs the same cycles per sprite** (~1,500). A cycle-counter split on PC: the transform cache 43%, the bounds cache checks 18%, the frustum test 14%, sort key and push 15%, identity checks 10%. The PC visits 536 transforms a frame for about 370 sprites.
+
+### Tried, measured, not kept
+
+All are generic, and all kept the gate's screenshots byte-identical (17 of 17 routes). The code is on the branch `render/static-sprite-tracking-experiment`.
+
+- **Replaying unchanged static runs.** A promoted run whose members, and the item after it, were unchanged since its last full check was submitted from its buffers without batch keys, hash or member compares. About 6.5 runs a frame replayed. `scene_sprites` went from 2.46 to 2.69 ms in EyesTree and from 1.35 to 1.44 ms in PlagueRoot: the attempt at every list position and the cheaper member checks cost more than they saved.
+- **Checking a transform by `transform_version` instead of its pose.** This makes the cache's hot entry 40 bytes instead of 68 on ARMv7. The cull went from 1.26 to 1.20 ms, within run-to-run spread. Every local pose write already goes through `mark_transform_changed()`.
+- **Skipping the transform cache for unmoved sprites, with an eager subtree stamp.** Marked transforms were logged, and each pass stamped their whole subtrees before the cull. PlagueRoot got far worse: frame p50 16.8 → 19.9 ms, 263 → 700 dropped frames a minute. A pose change high in a hierarchy re-stamped tens of thousands of transforms each pass.
+- **The same skip with per-transform rounds.** Each write stamps the transform with the current round, each pass starts a round, and the cull walks a sprite's ancestors. `cull_and_sort` went from 1.53 to 1.44 ms in EyesTree. The scoreboard A/B (main `b33ebcc` against it, 2 to 3 runs each, A B B A) shows no gain:
+  - EyesTree: 58.18 → 58.19 fps, 104 → 101 dropped a minute.
+  - Nestling: 58.97 → 58.68 fps, 58 → 74 dropped a minute.
+  - PlagueRoot: 57.51 → 57.33 fps, 162 → 173 dropped a minute.
+  - The C heap peak rose 0.8 MiB in PlagueRoot: 4 bytes on each of 62k transforms, 8 on each of 17k sprite renderers.
+
+What follows from these:
+- An unchanged sprite's cull cost is not its transform chain. It is reading the renderer itself (about 300 bytes, its cull cache at the end) and the per-sprite logic.
+- The draw side's largest cost is submission, ~22 µs a draw, half of it in GXM.
+- So the next candidates are:
+  - the per-draw cost of single sprite draws (the draw plan and GXM state);
+  - a dense per-renderer cull record that the renderer's setters keep current. That needs every SpriteRenderer field write to go through a setter.
+
 ## Known GXM & Vita engine gaps
 
 - **GXM features not yet implemented:** mips of linear textures (non-power-of-two sides) and run-time `GenerateMips`, MSAA, cube/3D textures, non-square BC swizzle validation, and hardware instancing.
