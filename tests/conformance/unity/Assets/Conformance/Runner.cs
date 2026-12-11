@@ -6,6 +6,7 @@ namespace RadicalConformance
     [DefaultExecutionOrder(-1000)]
     public class Runner : MonoBehaviour
     {
+        public static Runner Instance;
         public Transform probes;
         Probe m_probe;
         int m_frames;
@@ -13,6 +14,7 @@ namespace RadicalConformance
 
         void Awake()
         {
+            Instance = this;
             Application.logMessageReceived += OnLog;
             AudioListener.volume = 0f;
             AudioListener.pause = true;

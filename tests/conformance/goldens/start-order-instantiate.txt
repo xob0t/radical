@@ -1,0 +1,61 @@
+BEGIN start-order instantiate
+frame 0
+late 0
+fixed 0
+frame 1
+instantiate I2
+awake I2 h0
+enable I2 h0
+awake I2 h1
+enable I2 h1
+awake I2 h2
+enable I2 h2
+awake I2 h3
+enable I2 h3
+awake I2 h4
+enable I2 h4
+instantiate I1
+awake I1 h0
+enable I1 h0
+awake I1 h1
+enable I1 h1
+awake I1 h2
+enable I1 h2
+awake I1 h3
+enable I1 h3
+awake I1 h4
+enable I1 h4
+frame 1 done
+start I2 h0
+start I2 h1
+start I2 h2
+start I2 h3
+start I2 h4
+start I1 h0
+start I1 h1
+start I1 h2
+start I1 h3
+start I1 h4
+coroutine 1
+late 1
+fixed 1
+frame 2
+update I2 h0
+update I2 h1
+update I2 h2
+update I2 h3
+update I2 h4
+update I1 h0
+update I1 h1
+update I1 h2
+update I1 h3
+update I1 h4
+coroutine 2
+late 2
+fixed 2
+frame 3
+coroutine 3
+late 3
+frame 4
+frame 5
+END

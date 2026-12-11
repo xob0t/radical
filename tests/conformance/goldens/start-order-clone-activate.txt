@@ -1,0 +1,106 @@
+BEGIN start-order clone-activate
+frame 0
+late 0
+fixed 0
+frame 1
+instantiate Late1 in I1
+frame 1 done
+coroutine 1
+late 1
+fixed 1
+frame 2
+activate the clone
+awake I1 h0
+enable I1 h0
+awake I1 h1
+enable I1 h1
+awake I1 h2
+enable I1 h2
+awake I1 h3
+enable I1 h3
+awake I1 h4
+enable I1 h4
+awake I1 h5
+enable I1 h5
+awake I1 h6
+enable I1 h6
+awake I1 h7
+enable I1 h7
+awake I1 h8
+enable I1 h8
+awake I1 h9
+enable I1 h9
+awake I1 h10
+enable I1 h10
+awake I1 h11
+enable I1 h11
+awake I1 h12
+enable I1 h12
+awake I1 h13
+enable I1 h13
+awake I1 h14
+enable I1 h14
+awake I1 h15
+enable I1 h15
+awake I1 h16
+enable I1 h16
+awake I1 h17
+enable I1 h17
+awake I1 h18
+enable I1 h18
+awake I1 h19
+enable I1 h19
+awake I1 h20
+enable I1 h20
+frame 2 done
+start I1 h0
+start I1 h1
+start I1 h2
+start I1 h3
+start I1 h4
+start I1 h5
+start I1 h6
+start I1 h7
+start I1 h8
+start I1 h9
+start I1 h10
+start I1 h11
+start I1 h12
+start I1 h13
+start I1 h14
+start I1 h15
+start I1 h16
+start I1 h17
+start I1 h18
+start I1 h19
+start I1 h20
+coroutine 2
+late 2
+fixed 2
+frame 3
+update I1 h0
+update I1 h1
+update I1 h2
+update I1 h3
+update I1 h4
+update I1 h5
+update I1 h6
+update I1 h7
+update I1 h8
+update I1 h9
+update I1 h10
+update I1 h11
+update I1 h12
+update I1 h13
+update I1 h14
+update I1 h15
+update I1 h16
+update I1 h17
+update I1 h18
+update I1 h19
+update I1 h20
+coroutine 3
+late 3
+frame 4
+frame 5
+END

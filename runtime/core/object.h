@@ -505,6 +505,15 @@ public:
     MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
     ~MonoBehaviour() override { begin_destroy(); }
     int32_t execution_order = 0;
+    // Unity's instance-ID order, which orders scripts of equal execution order woken by an activation (SetActive,
+    // enabling, Instantiate): Unity wakes them by instance ID, highest first. A script loaded from a scene has a
+    // positive ID that rises in file order (load_order, from 1); one made at run time (Instantiate, AddComponent) has
+    // a negative ID that falls in creation order (load_order 0, ordered by Object::creation). activation_order_less.
+    uint64_t load_order = 0;
+    // When OnEnable was last sent (a global sequence). Unity's Update, LateUpdate and FixedUpdate lists keep scripts of
+    // equal execution order in the order they were enabled; one disabled and enabled again moves to the end, and isn't
+    // called in a pass that was already running when it was enabled.
+    uint64_t enable_seq = 0;
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;

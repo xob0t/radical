@@ -293,10 +293,25 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
 // A listed script that is still there to get messages (not destroyed since the list was made).
 inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
+// The order of the per-frame lists (FixedUpdate, Update, LateUpdate, OnRenderObject): execution order, then the order
+// the scripts were enabled (Unity appends a script to its list when it is enabled; MonoBehaviour::enable_seq).
 inline bool script_order_less(const MonoBehaviour* a, const MonoBehaviour* b) {
     if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+    if (a->enable_seq != b->enable_seq) return a->enable_seq < b->enable_seq;
     return a->creation < b->creation;
 }
+
+// The order an activation wakes scripts in (SetActive, Instantiate): execution order, then Unity's instance ID,
+// highest first (MonoBehaviour::load_order): scripts loaded from a scene in reverse file order, then the ones made at
+// run time in the order they were made.
+inline bool activation_order_less(const MonoBehaviour* a, const MonoBehaviour* b) {
+    if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+    if (a->load_order != b->load_order) return a->load_order > b->load_order;
+    return a->creation < b->creation;
+}
+
+// MonoBehaviour::enable_seq's source. A tick pass calls only the scripts enabled before it started.
+uint64_t g_enable_seq = 0;
 
 constexpr uint8_t kTickBitFixedUpdate = 1u << 0;
 constexpr uint8_t kTickBitUpdate = 1u << 1;
@@ -320,7 +335,13 @@ struct ActiveTickList {
 
     void add(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
              profile::Counter* prof_counter = nullptr) {
-        if (!mb || (mb->tick_mask & bit)) return;
+        if (!mb) return;
+        if (mb->tick_mask & bit) {
+            // Still listed from before a disable (pruned only at the next snapshot): enabled again, it moves to its
+            // new place (enable_seq).
+            needs_sort = dirty = true;
+            return;
+        }
         mb->tick_mask |= bit;
         if (!entries.empty() && script_order_less(mb, entries.back().mb)) needs_sort = true;
         const uint32_t cur_gen = managed::wrapper_rebind_generation();
@@ -599,6 +620,7 @@ void awake_and_enable(MonoBehaviour* mb) {
     if (!run_awake && (!can_enable || !m.on_enable)) {
         if (can_enable) {
             mb->enabled_active = true;
+            mb->enable_seq = ++g_enable_seq;
             if (mb->did_start) note_tick_active(mb);
             enqueue_pending_start(mb);
         }
@@ -620,6 +642,7 @@ void awake_and_enable(MonoBehaviour* mb) {
     if (mb->enabled && !mb->enabled_active && mb->game_object && !mb->game_object->destroying &&
         active_in_hierarchy(mb->game_object)) {
         mb->enabled_active = true;
+        mb->enable_seq = ++g_enable_seq;
         if (mb->did_start) note_tick_active(mb);
         if (m.on_enable) {
             const char* phase_name = report::message_slot_name(m.on_enable_slot);
@@ -1982,9 +2005,10 @@ void run_pending_starts(const std::string& where) {
         g_pending_starts.swap(live_ids);
         if (candidates.empty()) return;
         if (candidates.size() > 1) {
-            std::sort(candidates.begin(), candidates.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
-                if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
-                return a->creation < b->creation;
+            // Execution order, then the order they were queued in (when they were enabled), as Unity's delayed
+            // Start calls run.
+            std::stable_sort(candidates.begin(), candidates.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
+                return a->execution_order < b->execution_order;
             });
         }
         const size_t seen_pending = g_pending_starts.size();
@@ -2052,11 +2076,15 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
     auto invoke_direct = il2cpp::radical_invoke_direct_void0;
     auto direct_lookup = il2cpp::radical_method_direct_void0;
     const bool from_tick = (tick != nullptr);
+    // A script enabled again during this pass (disabled and enabled, or its GameObject deactivated and activated)
+    // waits for the next one, as in Unity: it left the list and joins it at the end.
+    const uint64_t pass_enable_seq = g_enable_seq;
 
     for (const DispatchEntry& e : *list) {
         MonoBehaviour* mb = e.mb;
         if (from_tick) {
-            if (!mb->enabled_active || mb->destroying || mb->destroyed) [[unlikely]] continue;
+            if (!mb->enabled_active || mb->destroying || mb->destroyed || mb->enable_seq > pass_enable_seq)
+                [[unlikely]] continue;
         } else {
             if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
         }
@@ -3460,7 +3488,7 @@ void sort_mbs_execution_order(std::vector<MbEntry>& mbs) {
     if (n <= 1) return;
     bool sorted = true;
     for (size_t i = 1; i < n; i++) {
-        if (script_order_less(mbs[i].mb, mbs[i - 1].mb)) {
+        if (activation_order_less(mbs[i].mb, mbs[i - 1].mb)) {
             sorted = false;
             break;
         }
@@ -3471,7 +3499,7 @@ void sort_mbs_execution_order(std::vector<MbEntry>& mbs) {
         for (size_t i = 1; i < n; i++) {
             const MbEntry key = mbs[i];
             size_t j = i;
-            while (j > 0 && script_order_less(key.mb, mbs[j - 1].mb)) {
+            while (j > 0 && activation_order_less(key.mb, mbs[j - 1].mb)) {
                 mbs[j] = mbs[j - 1];
                 --j;
             }
@@ -3480,7 +3508,7 @@ void sort_mbs_execution_order(std::vector<MbEntry>& mbs) {
         return;
     }
     std::stable_sort(mbs.begin(), mbs.end(),
-                     [](const MbEntry& a, const MbEntry& b) { return script_order_less(a.mb, b.mb); });
+                     [](const MbEntry& a, const MbEntry& b) { return activation_order_less(a.mb, b.mb); });
 }
 
 void reset_inactive_directors_in_subtree(GameObject* root);
@@ -3988,14 +4016,12 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         }
     }
 
-    // Pass 4: Awake and OnEnable active clones synchronously, in execution order.
+    // Pass 4: Awake and OnEnable active clones synchronously, in activation order (the clones are made at run time:
+    // depth first, as made).
     std::vector<MonoBehaviour*> to_wake;
     to_wake.reserve(mb_pairs.size());
     for (const auto& [_, dst_mb] : mb_pairs) to_wake.push_back(dst_mb);
-    std::stable_sort(to_wake.begin(), to_wake.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
-        if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
-        return a->creation < b->creation;
-    });
+    std::stable_sort(to_wake.begin(), to_wake.end(), activation_order_less);
     std::vector<int32_t> wake_ids;
     wake_ids.reserve(to_wake.size());
     for (MonoBehaviour* mb : to_wake) wake_ids.push_back(mb->instance_id);
@@ -6002,6 +6028,9 @@ int run(const Options& options) {
                 physics2d::fixed_update(step_dt, state.fixed_time);
             }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
+            // Unity's delayed calls of this step: first the Start of scripts enabled since the last such pass (in
+            // this step's FixedUpdate or physics callbacks), then the WaitForFixedUpdate coroutines.
+            if (!g_pending_starts.empty()) run_pending_starts(where + " fixed");
             {
                 std::optional<profile::Scope> sc;
                 if (c_coro_fixed) sc.emplace(c_coro_fixed);
@@ -6021,6 +6050,9 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
+            // The Start of scripts enabled during Update come first in Unity's delayed calls after Update, so they
+            // get this frame's LateUpdate.
+            run_pending_starts(where);
             {
                 std::optional<profile::Scope> sc;
                 if (c_coro_upd) sc.emplace(c_coro_upd);
