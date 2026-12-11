@@ -14,6 +14,7 @@ using UnityEngine.Playables;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("timeline")]
     public class TimelineProbe : Probe
     {
         public PlayableDirector manual, auto, chained, odd, oddChained, act, actChained;

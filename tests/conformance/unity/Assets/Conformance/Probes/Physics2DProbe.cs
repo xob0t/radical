@@ -9,6 +9,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("physics2d")]
     public class Physics2DProbe : Probe
     {
         Rigidbody2D m_discrete, m_continuous, m_mover;

@@ -1,0 +1,6 @@
+{
+  "probe": "visibility",
+  "case": "reenable",
+  "fps": 50,
+  "graphics": true
+}

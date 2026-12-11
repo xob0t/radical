@@ -1,5 +1,5 @@
 // Time: deltaTime, time, fixedTime, fixedDeltaTime and the FixedUpdate count per frame (Unity's tick clock), run at
-// several capture frame rates (probes.json), through timeScale 0 and 0.5 and a fixedDeltaTime change.
+// several capture frame rates (tests/conformance/cases), through timeScale 0 and 0.5 and a fixedDeltaTime change.
 // Cases (Conf.Case):
 //   default   every value as it is, from the first frame, plus Time.frameCount, Time.inFixedTimeStep and a
 //             maximumDeltaTime set below the frame's delta
@@ -11,6 +11,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("time")]
     public class TimeProbe : Probe
     {
         int m_fixed;  // FixedUpdates since the last Update

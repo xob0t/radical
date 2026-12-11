@@ -1,0 +1,6 @@
+{
+  "probe": "visibility",
+  "case": "reader",
+  "fps": 50,
+  "graphics": true
+}

@@ -589,6 +589,9 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
     add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
              test --radical-exe $<TARGET_FILE:radical>)
     set_tests_properties(unity_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 1800)
+    # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.
+    add_test(NAME conformance_cases COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
+             check)
   endif()
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.

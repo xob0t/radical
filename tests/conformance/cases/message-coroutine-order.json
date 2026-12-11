@@ -1,0 +1,6 @@
+{
+  "probe": "message-coroutine",
+  "case": "order",
+  "fps": 50,
+  "xfail": "coroutines waiting on yield return null resume in the order they last yielded in Unity (a coroutine that yielded during Update resumes before one that yielded in the previous coroutine pass); Radical resumes them in the order they were started"
+}

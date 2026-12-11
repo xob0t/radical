@@ -7,6 +7,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("message-coroutine")]
     public class MessageCoroutineProbe : Probe
     {
         public static MessageCoroutineProbe Instance;

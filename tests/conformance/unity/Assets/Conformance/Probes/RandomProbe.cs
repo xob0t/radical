@@ -5,6 +5,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("random")]
     public class RandomProbe : Probe
     {
         protected override void Step()

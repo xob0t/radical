@@ -1,0 +1,6 @@
+{
+  "probe": "float",
+  "fps": 50,
+  "golden": "float",
+  "xfail": "dn2cpp's default float semantics are IEEE float32 (the Vita's); Unity's Mono keeps float32 intermediates in double, which only --dn2cpp-float-semantics mono reproduces (radical#444)"
+}

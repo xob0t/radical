@@ -1,6 +1,6 @@
 // Renderer visibility: Renderer.isVisible and the OnBecameVisible / OnBecameInvisible / OnWillRenderObject messages,
 // with sprites made in code and cameras of the probe's own (the scene's camera is turned off). Needs a player that
-// renders (probes.json "graphics"): with -nographics no camera renders and nothing is ever visible.
+// renders (a case file's "graphics"): with -nographics no camera renders and nothing is ever visible.
 //
 // Every line carries the probe's frame (Frame, 0 at its first Update) and the phase it was written in: A (Awake),
 // S (Start), F (FixedUpdate), U (Update), L (LateUpdate), R:<camera> (Camera.onPreCull), Q:<camera>
@@ -36,6 +36,7 @@ using UnityEngine;
 namespace RadicalConformance
 {
     [DefaultExecutionOrder(-900)]
+    [ConformanceProbe("visibility")]
     public class VisibilityProbe : Probe
     {
         public static VisibilityProbe Instance;

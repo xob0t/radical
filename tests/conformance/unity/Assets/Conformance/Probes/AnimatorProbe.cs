@@ -9,6 +9,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("animator")]
     public class AnimatorProbe : Probe
     {
         public Animator actor;

@@ -6,6 +6,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("anim-event-coroutine")]
     public class AnimEventCoroutineProbe : Probe
     {
         public AnimEventCoroutineTarget target;

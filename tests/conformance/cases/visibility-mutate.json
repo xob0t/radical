@@ -1,0 +1,6 @@
+{
+  "probe": "visibility",
+  "case": "mutate",
+  "fps": 50,
+  "graphics": true
+}

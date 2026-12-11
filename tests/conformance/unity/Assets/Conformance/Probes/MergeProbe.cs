@@ -9,6 +9,7 @@ using UnityEngine.SceneManagement;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("merge")]
     public class MergeProbe : Probe
     {
         AsyncOperation load;

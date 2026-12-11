@@ -6,15 +6,18 @@ checked in), and in Radical on every test run, compared line by line. docs/confo
     python -I tools/conformance/conformance.py build [--variant default|mono|all]   # Radical's dn2cpp build of it
     python -I tools/conformance/conformance.py test [ID...]      # radical.exe runs the probes and compares (ctest)
     python -I tools/conformance/conformance.py list
+    python -I tools/conformance/conformance.py check             # the case files, probe docs and goldens agree
+    python -I tools/conformance/conformance.py docs              # the probe table and the xfail list (Markdown)
 
 Unity is only the oracle: `player` and `goldens` need the Unity editor; `build` and `test` need only the player that
 `player` made (its scene data and its managed assemblies) and Radical. Nothing of the player is checked in: it holds
 Unity's engine modules and class libraries.
 
-Where things are: the probes' Unity sources in tests/conformance/unity, the runs in tests/conformance/probes.json, the
-goldens in tests/conformance/goldens, everything built or run in <work> (--work, default this checkout's
-work/conformance). The player is looked for in --player, RADICAL_CONFORMANCE_PLAYER, <work>/player, then the main
-checkout's work/conformance/player (worktrees share it), and must have been built from the probe sources as they are now.
+Where things are: the probes' Unity sources in tests/conformance/unity, one file per run in
+tests/conformance/cases/<id>.json, one per probe describing it in tests/conformance/probes/<probe>.md, the goldens in
+tests/conformance/goldens, everything built or run in <work> (--work, default this checkout's work/conformance). The
+player is looked for in --player, RADICAL_CONFORMANCE_PLAYER, <work>/player, then the main checkout's
+work/conformance/player (worktrees share it), and must have been built from the probe sources as they are now.
 The Unity editor: --unity, RADICAL_UNITY_EDITOR, else the version's standard install folders. Mono.Cecil (Radical's
 build): --cecil, else the vita-port-kit's (VITA_PORT_KIT_HOME, else %LOCALAPPDATA%/vita-port-kit).
 
@@ -26,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -37,6 +41,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SUITE = ROOT / "tests" / "conformance"
 UNITY_SRC = SUITE / "unity"
 GOLDENS = SUITE / "goldens"
+CASES = SUITE / "cases"
+PROBE_DOCS = SUITE / "probes"
 UNITY_VERSION = "6000.3.23f1"
 PRODUCT = "RadicalConformance"
 DATA = PRODUCT + "_Data"
@@ -67,8 +73,24 @@ def main_checkout():
         return ROOT
 
 
+# A case file's fields (docs/conformance.md, "How a run works"); its id is the file's name.
+CASE_FIELDS = {"probe": str, "case": str, "fps": int, "ulps": int, "build": str, "golden": str, "graphics": bool,
+               "xfail": str}
+BUILDS = ("default", "mono")
+
+
 def runs():
-    return json.loads((SUITE / "probes.json").read_text(encoding="utf-8"))["runs"]
+    """Every run, from tests/conformance/cases/<id>.json, in id order."""
+    out = []
+    for f in sorted(CASES.glob("*.json"), key=lambda f: f.stem):
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            fail(f"{f.relative_to(ROOT).as_posix()}: {e}")
+        if not isinstance(r, dict) or "id" in r:
+            fail(f"{f.relative_to(ROOT).as_posix()}: a JSON object without an id (the file name is the id)")
+        out.append(dict(r, id=f.stem))
+    return out
 
 
 def pick(ids):
@@ -498,7 +520,7 @@ def cmd_test(a):
                 print(f"  {rid}: xfail ({n} lines differ): {r['xfail']}")
                 results["xfail"].append(rid)
             else:
-                print(f"  {rid}: XPASS: matches Unity now; remove its xfail in probes.json")
+                print(f"  {rid}: XPASS: matches Unity now; remove its xfail in cases/{rid}.json")
                 results["xpass"].append(rid)
             continue
         if n == 0:
@@ -516,6 +538,119 @@ def cmd_test(a):
         sys.exit(SKIP)
 
 
+def case_problems(r):
+    """What is wrong with one run's case file."""
+    bad = []
+    for k, v in r.items():
+        if k == "id":
+            continue
+        if k not in CASE_FIELDS:
+            bad.append(f"unknown field {k!r}")
+        elif type(v) is not CASE_FIELDS[k]:
+            bad.append(f"{k} must be of type {CASE_FIELDS[k].__name__}")
+    for k in ("probe", "fps"):
+        if k not in r:
+            bad.append(f"no {k}")
+    if r.get("build", "default") not in BUILDS:
+        bad.append(f"build must be one of {', '.join(BUILDS)}")
+    if isinstance(r.get("fps"), int) and r["fps"] <= 0:
+        bad.append("fps must be positive")
+    if isinstance(r.get("ulps"), int) and r["ulps"] < 0:
+        bad.append("ulps must not be negative")
+    if "xfail" in r and not str(r["xfail"]).strip():
+        bad.append("an xfail needs its reason")
+    if r.get("graphics") is False:
+        bad.append("leave graphics out instead of false")
+    return bad
+
+
+def declared_probes():
+    """The probes the Unity sources declare: [ConformanceProbe("<name>")] on a Probe subclass."""
+    names = {}
+    pat = re.compile(r'^[ \t]*\[\s*ConformanceProbe\s*\(\s*"([^"]+)"\s*\)\s*\]', re.M)  # not in comments
+    for f in sorted(UNITY_SRC.rglob("*.cs")):
+        for name in pat.findall(f.read_text(encoding="utf-8")):
+            names.setdefault(name, []).append(f.relative_to(ROOT).as_posix())
+    return names
+
+
+def cmd_check(a):
+    """The case files, the probe docs, the probes the Unity sources declare and the goldens agree. Needs nothing
+    built."""
+    problems = []
+    all_runs = runs()
+    ids = {r["id"] for r in all_runs}
+    declared = declared_probes()
+    for name, files in declared.items():
+        if len(files) > 1:
+            problems.append(f"probe {name} is declared more than once: {', '.join(files)}")
+    used = {}
+    for r in all_runs:
+        where = f"cases/{r['id']}.json"
+        problems += [f"{where}: {p}" for p in case_problems(r)]
+        probe = r.get("probe")
+        used.setdefault(probe, []).append(r["id"])
+        if probe not in declared:
+            problems.append(f"{where}: no [ConformanceProbe(\"{probe}\")] in tests/conformance/unity")
+        if "golden" in r:
+            if r["golden"] not in ids:
+                problems.append(f"{where}: golden {r['golden']} is no run")
+            elif r["golden"] == r["id"]:
+                problems.append(f"{where}: golden names the run itself")
+            elif "golden" in next(o for o in all_runs if o["id"] == r["golden"]):
+                problems.append(f"{where}: golden {r['golden']} uses another run's golden itself")
+        elif not (GOLDENS / f"{r['id']}.txt").is_file():
+            problems.append(f"{where}: no golden goldens/{r['id']}.txt (conformance.py goldens {r['id']})")
+    for name in sorted(declared):
+        if name not in used:
+            problems.append(f"probe {name} has no case in tests/conformance/cases")
+        if not (PROBE_DOCS / f"{name}.md").is_file():
+            problems.append(f"probe {name} has no tests/conformance/probes/{name}.md")
+    for f in sorted(PROBE_DOCS.glob("*")):
+        if f.suffix != ".md" or f.stem not in declared:
+            problems.append(f"tests/conformance/probes/{f.name}: no such probe")
+    for f in sorted(GOLDENS.glob("*")):
+        if f.suffix != ".txt" or f.stem not in ids or "golden" in next(r for r in all_runs if r["id"] == f.stem):
+            problems.append(f"goldens/{f.name}: no run records it")
+    for f in sorted(CASES.glob("*")):
+        if f.suffix != ".json":
+            problems.append(f"cases/{f.name}: not a case file (cases/<id>.json)")
+    for p in problems:
+        print(f"  {p}")
+    print(f"conformance: {len(all_runs)} runs of {len(used)} probes: "
+          + (f"{len(problems)} problems" if problems else "ok"))
+    sys.exit(1 if problems else 0)
+
+
+def run_label(r):
+    extra = []
+    if r.get("build", "default") != "default":
+        extra.append(f"{r['build']} build")
+    if "golden" in r:
+        extra.append(f"{r['golden']}'s golden")
+    if "xfail" in r:
+        extra.append("xfail")
+    return f"`{r['id']}`" + (f" ({', '.join(extra)})" if extra else "")
+
+
+def cmd_docs(a):
+    """The probe table and the known differences, made from the probe docs and the case files (docs/conformance.md
+    keeps the prose; this is the generated part, printed rather than checked in so probe PRs never conflict over it)."""
+    by_probe = {}
+    for r in runs():
+        by_probe.setdefault(r["probe"], []).append(r)
+    out = ["| Probe | What it checks | Runs |", "|---|---|---|"]
+    for probe in sorted(by_probe):
+        doc = PROBE_DOCS / f"{probe}.md"
+        text = doc.read_text(encoding="utf-8").strip() if doc.is_file() else "(no tests/conformance/probes doc)"
+        text = "<br>".join(" ".join(p.split()) for p in text.split("\n\n")).replace("|", "\\|")
+        out.append(f"| `{probe}` | {text} | {', '.join(run_label(r) for r in by_probe[probe])} |")
+    xfails = [r for rs in by_probe.values() for r in rs if "xfail" in r]
+    out += ["", "Known differences (xfail):", ""]
+    out += [f"- `{r['id']}`: {r['xfail']}" for r in sorted(xfails, key=lambda r: r["id"])] or ["- none"]
+    print("\n".join(out))
+
+
 def cmd_list(a):
     for r in runs():
         extra = f" build={r['build']}" if "build" in r else ""
@@ -527,8 +662,8 @@ def cmd_list(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["player", "goldens", "build", "test", "list"])
-    ap.add_argument("ids", nargs="*", help="goldens/test: only these runs (probes.json ids)")
+    ap.add_argument("command", choices=["player", "goldens", "build", "test", "list", "check", "docs"])
+    ap.add_argument("ids", nargs="*", help="goldens/test: only these runs (tests/conformance/cases/<id>.json)")
     ap.add_argument("--work", type=Path, default=ROOT / "work" / "conformance")
     ap.add_argument("--player", help="the conformance player folder")
     ap.add_argument("--unity", help=f"Unity {UNITY_VERSION}'s Unity.exe (player)")
@@ -538,7 +673,8 @@ def main(argv=None):
     ap.add_argument("--schemas", help="test: the type-tree schemas folder")
     a = ap.parse_args(argv)
     a.work = a.work.resolve()
-    {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list}[a.command](a)
+    {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
+     "check": cmd_check, "docs": cmd_docs}[a.command](a)
 
 
 if __name__ == "__main__":

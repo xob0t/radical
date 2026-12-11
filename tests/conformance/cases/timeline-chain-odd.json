@@ -1,0 +1,6 @@
+{
+  "probe": "timeline",
+  "case": "chain-odd",
+  "fps": 50,
+  "ulps": 4
+}

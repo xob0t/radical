@@ -1,0 +1,6 @@
+{
+  "probe": "timeline",
+  "case": "manual",
+  "fps": 50,
+  "ulps": 16
+}

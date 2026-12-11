@@ -7,6 +7,7 @@ using UnityEngine;
 
 namespace RadicalConformance
 {
+    [ConformanceProbe("uivertex")]
     public class UIVertexStreamProbe : Probe
     {
         static UIVertex Vertex(int i)

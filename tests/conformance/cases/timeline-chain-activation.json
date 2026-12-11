@@ -1,0 +1,6 @@
+{
+  "probe": "timeline",
+  "case": "chain-activation",
+  "fps": 50,
+  "ulps": 4
+}
