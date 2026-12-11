@@ -1,0 +1,99 @@
+BEGIN exec-order add
+frame 0
+late 0
+fixed 0
+fixed 0
+frame 1
+awake None a00
+enable None a00
+awake Pos100 a01
+enable Pos100 a01
+awake Neg200 a02
+enable Neg200 a02
+awake Derived a03
+enable Derived a03
+awake FromAbstract a04
+enable FromAbstract a04
+awake Data a05
+enable Data a05
+awake Both a06
+enable Both a06
+awake Both2 a07
+enable Both2 a07
+awake DataNeg a08
+enable DataNeg a08
+awake Zero a09
+enable Zero a09
+awake Base a10
+enable Base a10
+awake Override a11
+enable Override a11
+awake Pos100b a12
+enable Pos100b a12
+frame 1 done
+start None a00
+start Pos100 a01
+start Neg200 a02
+start Derived a03
+start FromAbstract a04
+start Data a05
+start Both a06
+start Both2 a07
+start DataNeg a08
+start Zero a09
+start Base a10
+start Override a11
+start Pos100b a12
+late 1
+late Neg200 a02
+late Both2 a07
+late DataNeg a08
+late FromAbstract a04
+late Derived a03
+late Base a10
+late None a00
+late Zero a09
+late Data a05
+late Override a11
+late Both a06
+late Pos100 a01
+late Pos100b a12
+fixed 1
+fixed Neg200 a02
+fixed Both2 a07
+fixed DataNeg a08
+fixed FromAbstract a04
+fixed Derived a03
+fixed Base a10
+fixed None a00
+fixed Zero a09
+fixed Data a05
+fixed Override a11
+fixed Both a06
+fixed Pos100 a01
+fixed Pos100b a12
+fixed 1
+frame 2
+update Neg200 a02
+update Both2 a07
+update DataNeg a08
+update FromAbstract a04
+update Derived a03
+update Base a10
+update None a00
+update Zero a09
+update Data a05
+update Override a11
+update Both a06
+update Pos100 a01
+update Pos100b a12
+late 2
+fixed 2
+fixed 2
+frame 3
+late 3
+fixed 3
+fixed 3
+frame 4
+late 4
+END

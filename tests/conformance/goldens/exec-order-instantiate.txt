@@ -1,0 +1,177 @@
+BEGIN exec-order instantiate
+frame 0
+late 0
+fixed 0
+fixed 0
+frame 1
+awake Neg200 h6
+enable Neg200 h6
+awake Neg200 h23
+enable Neg200 h23
+awake Both2 h8
+enable Both2 h8
+awake Both2 h25
+enable Both2 h25
+awake DataNeg h7
+enable DataNeg h7
+awake DataNeg h16
+enable DataNeg h16
+awake FromAbstract h11
+enable FromAbstract h11
+awake FromAbstract h20
+enable FromAbstract h20
+awake Derived h1
+enable Derived h1
+awake Derived h10
+enable Derived h10
+awake Base h13
+enable Base h13
+awake Base h22
+enable Base h22
+awake Zero h3
+enable Zero h3
+awake None h4
+enable None h4
+awake Zero h12
+enable Zero h12
+awake None h21
+enable None h21
+awake Data h2
+enable Data h2
+awake Data h19
+enable Data h19
+awake Override h5
+enable Override h5
+awake Override h14
+enable Override h14
+awake Both h15
+enable Both h15
+awake Both h24
+enable Both h24
+awake Pos100 h0
+enable Pos100 h0
+awake Pos100b h9
+enable Pos100b h9
+awake Pos100 h17
+enable Pos100 h17
+awake Pos100b h18
+enable Pos100b h18
+frame 1 done
+start Neg200 h6
+start Neg200 h23
+start Both2 h8
+start Both2 h25
+start DataNeg h7
+start DataNeg h16
+start FromAbstract h11
+start FromAbstract h20
+start Derived h1
+start Derived h10
+start Base h13
+start Base h22
+start Zero h3
+start None h4
+start Zero h12
+start None h21
+start Data h2
+start Data h19
+start Override h5
+start Override h14
+start Both h15
+start Both h24
+start Pos100 h0
+start Pos100b h9
+start Pos100 h17
+start Pos100b h18
+late 1
+late Neg200 h6
+late Neg200 h23
+late Both2 h8
+late Both2 h25
+late DataNeg h7
+late DataNeg h16
+late FromAbstract h11
+late FromAbstract h20
+late Derived h1
+late Derived h10
+late Base h13
+late Base h22
+late Zero h3
+late None h4
+late Zero h12
+late None h21
+late Data h2
+late Data h19
+late Override h5
+late Override h14
+late Both h15
+late Both h24
+late Pos100 h0
+late Pos100b h9
+late Pos100 h17
+late Pos100b h18
+fixed 1
+fixed Neg200 h6
+fixed Neg200 h23
+fixed Both2 h8
+fixed Both2 h25
+fixed DataNeg h7
+fixed DataNeg h16
+fixed FromAbstract h11
+fixed FromAbstract h20
+fixed Derived h1
+fixed Derived h10
+fixed Base h13
+fixed Base h22
+fixed Zero h3
+fixed None h4
+fixed Zero h12
+fixed None h21
+fixed Data h2
+fixed Data h19
+fixed Override h5
+fixed Override h14
+fixed Both h15
+fixed Both h24
+fixed Pos100 h0
+fixed Pos100b h9
+fixed Pos100 h17
+fixed Pos100b h18
+fixed 1
+frame 2
+update Neg200 h6
+update Neg200 h23
+update Both2 h8
+update Both2 h25
+update DataNeg h7
+update DataNeg h16
+update FromAbstract h11
+update FromAbstract h20
+update Derived h1
+update Derived h10
+update Base h13
+update Base h22
+update Zero h3
+update None h4
+update Zero h12
+update None h21
+update Data h2
+update Data h19
+update Override h5
+update Override h14
+update Both h15
+update Both h24
+update Pos100 h0
+update Pos100b h9
+update Pos100 h17
+update Pos100b h18
+late 2
+fixed 2
+fixed 2
+frame 3
+late 3
+fixed 3
+fixed 3
+frame 4
+late 4
+END

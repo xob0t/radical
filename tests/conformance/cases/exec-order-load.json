@@ -1,0 +1,6 @@
+{
+  "probe": "exec-order",
+  "case": "load",
+  "fps": 25,
+  "xfail": "Radical doesn't read [DefaultExecutionOrder] yet: those scripts run at order 0"
+}

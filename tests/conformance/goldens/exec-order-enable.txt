@@ -1,0 +1,52 @@
+BEGIN exec-order enable
+frame 0
+late 0
+fixed 0
+fixed 0
+frame 1
+awake Both2 e2
+awake DataNeg e3
+awake None e0
+awake Data e1
+awake Both e4
+frame 1 done
+late 1
+fixed 1
+fixed 1
+frame 2
+enable None e0
+enable Data e1
+enable Both2 e2
+enable DataNeg e3
+enable Both e4
+frame 2 done
+start None e0
+start Data e1
+start Both2 e2
+start DataNeg e3
+start Both e4
+late 2
+late Both2 e2
+late DataNeg e3
+late None e0
+late Data e1
+late Both e4
+fixed 2
+fixed Both2 e2
+fixed DataNeg e3
+fixed None e0
+fixed Data e1
+fixed Both e4
+fixed 2
+frame 3
+update Both2 e2
+update DataNeg e3
+update None e0
+update Data e1
+update Both e4
+late 3
+fixed 3
+fixed 3
+frame 4
+late 4
+END
