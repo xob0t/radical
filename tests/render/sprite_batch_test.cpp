@@ -19,6 +19,7 @@
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
 #include "render/line.h"

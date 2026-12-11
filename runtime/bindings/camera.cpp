@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/class_cache.h"
 #include "core/object.h"
+#include "render/camera.h"
 #include "render/renderer.h"
 #include "player/player.h"
 #include "scripting/icalls.h"

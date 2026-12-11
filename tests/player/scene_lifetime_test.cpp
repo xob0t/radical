@@ -22,8 +22,11 @@
 #include <utility>
 #include <vector>
 
+#include "animation/objects.h"
 #include "core/object.h"
+#include "player/director.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"

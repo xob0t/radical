@@ -7,7 +7,9 @@
 #include <vector>
 
 #include "animation/animation.h"
+#include "animation/objects.h"
 #include "animation/timeline.h"
+#include "core/animation_curve.h"
 #include "core/log.h"
 #include "player/active.h"
 #include "player/player.h"

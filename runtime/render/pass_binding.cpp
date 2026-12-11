@@ -27,6 +27,7 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/timing.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"

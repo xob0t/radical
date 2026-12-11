@@ -27,6 +27,7 @@
 #include "particles/particles.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"

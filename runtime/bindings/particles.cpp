@@ -14,6 +14,7 @@
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"

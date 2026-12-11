@@ -11,6 +11,7 @@
 #include "player/first_use.h"
 #include "player/player.h"
 #include "render/bc_decode.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/objects.h"

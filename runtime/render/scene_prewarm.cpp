@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "core/env_switch.h"
@@ -20,6 +21,7 @@
 #include "gfx/gxm/gxm.h"
 #endif
 #include "particles/particles.h"
+#include "player/director.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"

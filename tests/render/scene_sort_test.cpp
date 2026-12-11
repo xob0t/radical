@@ -22,6 +22,7 @@
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
+#include "render/camera.h"
 #include "test_env.h"
 #include "player/player.h"
 #include "render/formats.h"

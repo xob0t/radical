@@ -27,6 +27,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "animation/timeline.h"
 #include "core/object.h"
 #include "player/player.h"

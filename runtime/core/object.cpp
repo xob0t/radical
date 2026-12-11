@@ -12,9 +12,13 @@
 #include <unordered_set>
 #include <utility>
 
+#include "animation/objects.h"
+#include "core/animation_curve.h"
 #include "core/cond_var.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "core/rect_offset.h"
+#include "player/director.h"
 
 namespace radical {
 

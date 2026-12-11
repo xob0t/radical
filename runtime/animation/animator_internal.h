@@ -13,6 +13,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "core/math.h"
 #include "core/object.h"
 #include "core/profile.h"

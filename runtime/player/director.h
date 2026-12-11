@@ -1,0 +1,106 @@
+// The native PlayableDirector (UnityEngine.Playables.PlayableDirector) and its parsed Timeline tracks. player/director.cpp
+// plays it; animation/timeline.h times its AnimationTracks.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "core/math.h"
+#include "core/object.h"
+
+namespace radical {
+
+struct NativeAnimationCurve;
+
+class PlayableDirector final : public Behaviour {
+public:
+    PlayableDirector() : Behaviour(ClassID::PlayableDirector, DeferRegister{}) { register_object(); }
+    ~PlayableDirector() override { begin_destroy(); }
+    int32_t playable_asset_id = 0;
+    int32_t initial_state = 1;  // 0 Paused, 1 Playing (playOnAwake)
+    int32_t wrap_mode = 2;      // 0 Hold, 1 Loop, 2 None
+    int32_t update_mode = 1;    // 0 DSPClock, 1 GameTime, 2 UnscaledGameTime, 3 Manual
+    double initial_time = 0.0;
+    double time = 0.0;
+    double duration = 0.0;
+    int32_t play_state = 0;     // 0 Paused, 1 Playing
+    bool graph_active = false;  // true from Play() until Stop(), including while Paused
+    // The PlayableGraph scripts reach through playableGraph: a new version each time a graph is made, so a handle to
+    // a destroyed graph stops being valid, and its root playable's speed (time moves by dt * speed; 0 holds it).
+    uint32_t graph_version = 0;
+    double root_speed = 1.0;
+    bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
+    bool started_initial = false;
+    bool tracks_parsed = false;
+    // The directors' pass (player.cpp's update_directors) it holds its start time on after Play(): Unity's director
+    // doesn't advance on its first update after Play, so time is 0 at LateUpdate on the frame it is played from
+    // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
+    // event.
+    int64_t hold_pass = -1;
+    // Play() made or restarted the graph and it hasn't been evaluated yet: Unity evaluates a played graph (its activation
+    // and animation tracks) in its first directors' pass (hold_pass), not inside Play().
+    bool eval_pending = false;
+
+    Object* playable_asset() const;
+    void set_playable_asset(Object* o);
+
+    // Keyed by instance_id so bindings never dangle across graveyard flushes or Transform->RectTransform upgrades.
+    struct SceneBinding {
+        int32_t key_id = 0;
+        int32_t value_id = 0;
+    };
+    std::vector<SceneBinding> scene_bindings;
+    // The exposed-reference table (ExposedReference.Resolve, GetReferenceValue): PropertyName id -> instance id.
+    struct ExposedReference {
+        int32_t name_id = 0;
+        int32_t value_id = 0;
+    };
+    std::vector<ExposedReference> exposed_references;
+
+    struct ActivationTrackState {
+        int32_t target_id = 0;
+        int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
+        bool initial_active = false;
+        bool captured_initial = false;
+        struct Clip {
+            double start = 0.0;
+            double end = 0.0;
+        };
+        std::vector<Clip> clips;
+    };
+    std::vector<ActivationTrackState> activation_tracks;
+    bool has_activation_track = false;  // any unmuted ActivationTrack, bound or not (director_advance)
+
+    // An AnimationTrack (TimelineClips of AnimationPlayableAssets, or its recorded infinite clip) and its override
+    // tracks, driving the Animator it is bound to.
+    struct AnimationClipState {
+        double start = 0.0, end = 0.0;  // timeline seconds
+        double clip_in = 0.0, time_scale = 1.0;
+        int32_t pre_mode = 0, post_mode = 0;  // TimelineClip.ClipExtrapolation: 0 None, 1 Hold, 2 Loop, 3 PingPong, 4 Continue
+        double pre_time = 0.0, post_time = 0.0;
+        double mix_in = 0.0, mix_out = 0.0;  // blend (or ease) durations
+        // The clip's authored mix curves (TimelineClip.mixInCurve / mixOutCurve); null: Timeline's defaults.
+        std::shared_ptr<NativeAnimationCurve> mix_in_curve, mix_out_curve;
+        int32_t clip_id = 0;                 // the AnimationClip
+        int32_t loop = 0;                    // AnimationPlayableAsset.LoopMode: 0 UseSourceAsset, 1 On, 2 Off
+        // Root transform offsets (the track's composed with the clip's, see anim::TimelineSample), when the track
+        // applies transform offsets; remove_start: AnimationPlayableAsset.removeStartOffset.
+        bool root_offset = false, remove_start = false;
+        Vector3 offset_pos{0, 0, 0};
+        Quaternion offset_rot{0, 0, 0, 1};
+        // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
+        bool infinite = false;
+        double reach() const { return start - pre_time; }  // the earliest time it contributes
+    };
+    struct AnimationTrackState {
+        int32_t animator_id = 0;
+        // [0] the track, then its override tracks in order; each layer's clips by reach().
+        std::vector<std::vector<AnimationClipState>> layers;
+    };
+    std::vector<AnimationTrackState> animation_tracks;
+};
+
+RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
+
+}  // namespace radical

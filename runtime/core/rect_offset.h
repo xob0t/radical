@@ -1,0 +1,19 @@
+// UnityEngine.RectOffset's native side (core/object.cpp).
+#pragma once
+
+#include <cstdint>
+
+namespace radical {
+
+// Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).
+struct NativeRectOffset {
+    int32_t left = 0;
+    int32_t right = 0;
+    int32_t top = 0;
+    int32_t bottom = 0;
+};
+NativeRectOffset* create_rect_offset(int32_t left = 0, int32_t right = 0, int32_t top = 0, int32_t bottom = 0);
+NativeRectOffset* rect_offset_from_ptr(intptr_t ptr);
+void destroy_rect_offset(intptr_t ptr);
+
+}  // namespace radical

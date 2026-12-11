@@ -23,6 +23,7 @@
 #include "core/unity_math.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/shader.h"

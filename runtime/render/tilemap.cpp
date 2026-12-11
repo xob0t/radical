@@ -13,11 +13,13 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/class_cache.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/material.h"
 #include "render/renderer.h"

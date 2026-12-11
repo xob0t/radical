@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/animation_curve.h"
 #include "core/det_math.h"
 
 namespace radical::anim {

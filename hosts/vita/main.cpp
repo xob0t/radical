@@ -67,6 +67,7 @@
 #include "input/input.h"
 #include "player/player.h"
 #include "player/probe_texture_pack.h"
+#include "render/camera.h"
 #include "render/texture_pack.h"
 #include "render/texture_pack_file.h"
 #include "render/image.h"

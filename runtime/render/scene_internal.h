@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/class_cache.h"
 #include "core/object.h"
 #include "render/matrix.h"
 #include "render/renderer.h"

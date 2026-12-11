@@ -3,6 +3,7 @@
 #pragma once
 
 #include "core/object.h"
+#include "player/director.h"
 
 namespace radical::anim {
 

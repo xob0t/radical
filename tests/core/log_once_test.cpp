@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "animation/objects.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "render/tilemap.h"

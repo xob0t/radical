@@ -8,6 +8,7 @@
 #include "bindings/managed_list.h"
 #include "core/object.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"

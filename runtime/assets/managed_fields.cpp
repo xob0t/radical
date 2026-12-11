@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "core/animation_curve.h"
 #include "core/log.h"
 #include "core/object.h"
+#include "core/rect_offset.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/io.h"

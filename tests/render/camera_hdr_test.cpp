@@ -15,6 +15,7 @@
 #include "assets/settings.h"
 #include "core/object.h"
 #include "gfx/device.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "player/player.h"

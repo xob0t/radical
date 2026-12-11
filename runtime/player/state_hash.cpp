@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "animation/animation.h"
+#include "animation/objects.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/object.h"
