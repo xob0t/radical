@@ -1,0 +1,20 @@
+BEGIN system-info rt-formats
+rtf format=ARGB32 supported=1 blend=1
+rtf format=Depth supported=1 blend=0
+rtf format=ARGBHalf supported=1 blend=1
+rtf format=RGB565 supported=1 blend=1
+rtf format=ARGB4444 supported=1 blend=1
+rtf format=ARGB1555 supported=1 blend=1
+rtf format=Default supported=1 blend=1
+rtf format=ARGB2101010 supported=1 blend=1
+rtf format=DefaultHDR supported=1 blend=1
+rtf format=ARGBFloat supported=1 blend=1
+rtf format=RGFloat supported=1 blend=1
+rtf format=RGHalf supported=1 blend=1
+rtf format=RFloat supported=1 blend=1
+rtf format=RHalf supported=1 blend=1
+rtf format=R8 supported=1 blend=1
+rtf format=BGRA32 supported=1 blend=1
+rtf format=RGB111110Float supported=1 blend=1
+rtf format=RG16 supported=1 blend=1
+END

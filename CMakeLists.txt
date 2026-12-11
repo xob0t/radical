@@ -549,7 +549,8 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
   # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
   radical_add_test(default_format
-    SOURCES tests/render/default_format_test.cpp runtime/render/formats.cpp runtime/render/crunch.cpp)
+    SOURCES tests/render/default_format_test.cpp runtime/render/formats.cpp runtime/render/crunch.cpp
+    runtime/gfx/caps.cpp)
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)

@@ -98,6 +98,8 @@ target_sources(radical_runtime PRIVATE
   runtime/render/ui.cpp
   runtime/bindings/graphics.cpp
   runtime/bindings/texture.cpp
+  runtime/bindings/system_info.cpp
+  runtime/gfx/caps.cpp
   runtime/bindings/mesh.cpp
   runtime/bindings/material.cpp
   runtime/bindings/shader.cpp

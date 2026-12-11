@@ -1,0 +1,6 @@
+{
+  "probe": "system-info",
+  "case": "device",
+  "fps": 50,
+  "graphics": true
+}

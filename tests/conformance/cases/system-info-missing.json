@@ -1,0 +1,7 @@
+{
+  "probe": "system-info",
+  "case": "missing",
+  "fps": 50,
+  "graphics": true,
+  "xfail": "Radical has no compute, geometry or tessellation shaders, 3D or array textures, instancing, shadows, MRT, random-write targets, CopyTexture, MSAA textures, async readback or fences yet, and draws no shadow-map, integer or 16-bit UNorm targets: it reports them missing (runtime/gfx/caps.cpp)"
+}

@@ -272,7 +272,7 @@ RADICAL_ICALL("UnityEngine.Application::SetLogCallbackDefined(System.Boolean)", 
     managed::set_log_callback_defined(defined);
 }
 
-// --- SystemInfo --------------------------------------------------------------------------
+// --- SystemInfo: the device and OS (the graphics capabilities are in system_info.cpp) ------
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceModel_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_device_model, (ManagedSpanWrapper* ret)) {
@@ -287,10 +287,6 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName_Injected(UnityEngine.Bindin
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_os, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Windows");
-}
-
-RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsUVStartsAtTop()", bool, system_info_get_graphics_uv_starts_at_top, ()) {
-    return gfx::kUVStartsAtTop;
 }
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystemFamily()", int32_t, system_info_get_os_family, ()) {
@@ -313,17 +309,3 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsMemorySize()", int32_t, system
     return 2048;
 }
 
-RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
-              system_info_get_gpu_name, (ManagedSpanWrapper* ret)) {
-    managed::set_out_string(ret, "Radical D3D11");
-}
-
-RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVendor_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
-              system_info_get_gpu_vendor, (ManagedSpanWrapper* ret)) {
-    managed::set_out_string(ret, "Radical");
-}
-
-RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
-              system_info_get_gpu_version, (ManagedSpanWrapper* ret)) {
-    managed::set_out_string(ret, "Direct3D 11.0");
-}

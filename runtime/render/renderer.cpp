@@ -19,6 +19,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "gfx/caps.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "player/timing.h"
@@ -2798,6 +2799,53 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     flush_batch(batch);
 }
 
+// Camera.depthTextureMode Depth: Unity draws the ShadowCaster passes of the camera's opaque objects (queue 2500 and
+// below) into _CameraDepthTexture, cleared to the far plane, before the camera's own draw, and image effects sample it.
+// Radical's devices don't sample depth yet, so the texture is the cleared far plane (0 with reversed Z), which is
+// Unity's own when the camera draws no opaque shadow caster: a 2D game's sprites are transparent. A camera that does
+// draw some still gets the far plane everywhere, and the log says so once.
+void camera_depth_texture(Camera* cam, const std::vector<Item>& items) {
+    if (!(cam->depth_texture_mode & 1)) return;
+    gfx::Device* dev = device();
+    if (!dev) return;
+    static const int32_t id = property_id("_CameraDepthTexture");
+    static RenderTexture* far = nullptr;  // the run's, never destroyed
+    if (!far) {
+        far = new RenderTexture();
+        far->name = "_CameraDepthTexture";
+        far->managed_class = render_classes().render_texture;
+        far->hide_flags = 61;  // HideAndDontSave, as the engine's other internal objects
+        far->width = far->height = 1;
+        far->color_format = fmt::R8G8B8A8_UNorm;
+        far->depth_format = 0;
+        bump_texture_state_generation();
+        if (!far->create() || !far->color) return;
+        bind_device_target(far);
+        set_pixel_viewport({0, 0, 1, 1});
+        const float depth = gfx::caps().reversed_z ? 0.0f : 1.0f;
+        const float clear[4] = {depth, depth, depth, depth};
+        dev->clear(true, clear, false, 0.0f, false, 0);
+        RLOG("render", "camera depth texture: the far plane (opaque shadow casters aren't drawn into it)");
+    }
+    global_properties().set_texture(id, far);
+    static bool warned = false;
+    if (warned) return;
+    for (const Item& it : items) {
+        const Material* m = it.q && !it.q->quad_data ? it.q->material : nullptr;
+        const SubShader* sub = m && m->shader && m->shader->data ? m->shader->data->active() : nullptr;
+        if (!sub || m->queue() > 2500) continue;
+        for (const ShaderPass& pass : sub->passes)
+            for (const auto& t : pass.tags)
+                if (strcasecmp(t.first.c_str(), "LightMode") == 0 && strcasecmp(t.second.c_str(), "ShadowCaster") == 0) {
+                    RWARN("render", "camera %s wants a depth texture and draws opaque shadow casters (%s): they aren't "
+                          "in it, it holds the far plane",
+                          cam->game_object ? cam->game_object->name.c_str() : "?", m->name.c_str());
+                    warned = true;
+                    return;
+                }
+    }
+}
+
 void end_of_camera(Camera* cam) {
     // Items for this camera are drawn once.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [&](const Queued& q) { return q.camera == cam; }),
@@ -3065,6 +3113,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             }
             begin_camera_lighting();
             items = resolve_queue(cam);
+            camera_depth_texture(cam, items);
             g_active = scene;
             bind_device_target(scene);
             // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;

@@ -259,6 +259,17 @@ RADICAL_ICALL("UnityEngine.Camera::set_allowHDR_Injected(System.IntPtr,System.Bo
     if (Camera* c = object_cast<Camera>(self)) c->allow_hdr = value;
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_depthTextureMode_Injected(System.IntPtr)", int32_t, camera_get_depth_texture_mode,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->depth_texture_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_depthTextureMode_Injected(System.IntPtr,UnityEngine.DepthTextureMode)", void,
+              camera_set_depth_texture_mode, (intptr_t self, int32_t value)) {
+    if (Camera* c = object_cast<Camera>(self)) c->depth_texture_mode = value;
+}
+
 RADICAL_ICALL("UnityEngine.Camera::ScreenPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,MonoOrStereoscopicEye,UnityEngine.Ray&)",
               void, camera_screen_point_to_ray_6000_3, (intptr_t self, const Vector2* pos, int32_t eye, Ray* ret)) {
     render::camera_screen_point_to_ray(object_cast<Camera>(self), pos->x, pos->y, ret->origin, ret->direction);

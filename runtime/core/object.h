@@ -497,6 +497,9 @@ public:
     // (render::camera_effect_format).
     bool allow_hdr = true;
     bool use_physical_properties = false;
+    // Camera.depthTextureMode (DepthTextureMode flags: 1 Depth, 2 DepthNormals, 4 MotionVectors); never serialized.
+    // Depth sets _CameraDepthTexture before the camera draws (render::camera_depth_texture).
+    int32_t depth_texture_mode = 0;
     Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
 };
 

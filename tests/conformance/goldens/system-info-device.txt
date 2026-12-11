@@ -1,0 +1,15 @@
+BEGIN system-info device
+cap graphicsDeviceType=Direct3D11
+cap graphicsShaderLevel=50
+cap graphicsUVStartsAtTop=1
+cap usesReversedZBuffer=1
+cap supportsImageEffects=1
+cap supportsRenderTextures=1
+cap npotSupport=Full
+cap maxTextureSize=16384
+cap maxCubemapSize=16384
+cap supportsTextureWrapMirrorOnce=1
+cap usesLoadStoreActions=0
+cap hasHiddenSurfaceRemovalOnGPU=0
+cap supports32bitsIndexBuffer=1
+END
