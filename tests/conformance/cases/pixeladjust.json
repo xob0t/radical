@@ -1,0 +1,6 @@
+{
+  "probe": "pixeladjust",
+  "fps": 50,
+  "ulps": 16,
+  "graphics": true
+}

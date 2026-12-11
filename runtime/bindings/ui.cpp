@@ -102,10 +102,14 @@ RADICAL_ICALL("UnityEngine.Canvas::set_vertexColorAlwaysGammaSpace_Injected(Syst
     if (auto* c = object_cast<Canvas>(self)) c->vertex_color_always_gamma_space = v;
 }
 
+// A nested canvas takes its root's pixelPerfect unless it overrides it (Canvas.overridePixelPerfect).
 RADICAL_ICALL("UnityEngine.Canvas::get_pixelPerfect_Injected(System.IntPtr)", bool, canvas_get_pixel_perfect,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c && c->pixel_perfect;
+    if (!c) return false;
+    if (c->override_pixel_perfect) return c->pixel_perfect;
+    Canvas* root = c->root_canvas();
+    return root ? root->pixel_perfect : c->pixel_perfect;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)", void,
@@ -656,37 +660,65 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::Clear_Injected(System.IntPtr)", void,
 
 // --- RectTransformUtility -------------------------------------------------------------------
 
-RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System.IntPtr,System.IntPtr,UnityEngine.Rect&)",
-              void, rtu_pixel_adjust_rect, (intptr_t rt_ptr, intptr_t canvas_ptr, Rect* ret)) {
-    if (!ret) return;
-    auto* rt = object_cast<RectTransform>(rt_ptr);
-    *ret = rt ? rt->rect() : Rect{0, 0, 0, 0};
-}
+namespace {
 
-// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a screen-space
-// canvas (Graphic.PixelAdjustPoint asks only on pixel-perfect ones; UI.Text moves its whole mesh by what its first
-// vertex moves). The point goes to the root canvas's pixels (its local space times the scale factor, from the screen
-// position of its pivot), is rounded there (halves to even), and comes back.
-RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector2&)",
-              void, rtu_pixel_adjust_point, (const Vector2* point, intptr_t elem_ptr, intptr_t canvas_ptr, Vector2* ret)) {
-    if (!ret) return;
-    *ret = point ? *point : Vector2{0, 0};
-    auto* elem = object_cast<Transform>(elem_ptr);
-    auto* canvas = object_cast<Canvas>(canvas_ptr);
-    if (!point || !elem || !canvas) return;
+// A point of an element (in its local space) moved onto the screen's pixel grid, on a screen-space canvas. The point
+// goes to the root canvas's pixels (its local space times the scale factor, from the screen position of its pivot), is
+// rounded there (halves up, as Unity does: conformance probe pixeladjust), and comes back. False (the point as it is) on a world-space canvas or one with no
+// scale.
+bool pixel_adjust(Vector2 point, Transform* elem, Canvas* canvas, Vector2& out) {
+    out = point;
+    if (!elem || !canvas) return false;
     Canvas* root = canvas->root_canvas();
-    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0 || !root->game_object) return;
+    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0 || !root->game_object) return false;
     Transform* rt = root->game_object->transform();
-    if (!rt) return;
+    if (!rt) return false;
     Vector2 pivot{0.5f, 0.5f};
     if (rt->class_id == ClassID::RectTransform) pivot = static_cast<RectTransform*>(rt)->pivot;
     const Rect screen = root->pixel_rect();
     const float ox = screen.x + screen.width * pivot.x, oy = screen.y + screen.height * pivot.y;
     const float k = root->scale_factor;
-    const Vector3 local = rt->inverse_transform_point(elem->transform_point(Vector3{point->x, point->y, 0}));
-    const float sx = std::nearbyint(ox + local.x * k), sy = std::nearbyint(oy + local.y * k);
+    const Vector3 local = rt->inverse_transform_point(elem->transform_point(Vector3{point.x, point.y, 0}));
+    const float sx = std::floor(ox + local.x * k + 0.5f), sy = std::floor(oy + local.y * k + 0.5f);
     const Vector3 snapped = elem->inverse_transform_point(rt->transform_point(Vector3{(sx - ox) / k, (sy - oy) / k, local.z}));
-    *ret = Vector2{snapped.x, snapped.y};
+    out = Vector2{snapped.x, snapped.y};
+    return true;
+}
+
+}  // namespace
+
+// RectTransformUtility.PixelAdjustRect: the element's rect with its corners moved onto the screen's pixel grid
+// (Graphic.GetPixelAdjustedRect asks only on pixel-perfect screen-space canvases; Image, RawImage and the rest draw
+// that rect). Both corners snap as PixelAdjustPoint snaps a point, so an edge never sits half way across a pixel.
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System.IntPtr,System.IntPtr,UnityEngine.Rect&)",
+              void, rtu_pixel_adjust_rect, (intptr_t rt_ptr, intptr_t canvas_ptr, Rect* ret)) {
+    if (!ret) return;
+    auto* rt = object_cast<RectTransform>(rt_ptr);
+    if (!rt) {
+        *ret = Rect{0, 0, 0, 0};
+        return;
+    }
+    const Rect r = rt->rect();
+    *ret = r;
+    Vector2 a, b;
+    auto* canvas = object_cast<Canvas>(canvas_ptr);
+    if (!pixel_adjust(Vector2{r.x, r.y}, rt, canvas, a) || !pixel_adjust(Vector2{r.x + r.width, r.y + r.height}, rt, canvas, b))
+        return;
+    const float x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
+    *ret = Rect{x0, y0, std::max(a.x, b.x) - x0, std::max(a.y, b.y) - y0};
+}
+
+// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a screen-space
+// canvas (Graphic.PixelAdjustPoint asks only on pixel-perfect ones; UI.Text moves its whole mesh by what its first
+// vertex moves).
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector2&)",
+              void, rtu_pixel_adjust_point, (const Vector2* point, intptr_t elem_ptr, intptr_t canvas_ptr, Vector2* ret)) {
+    if (!ret) return;
+    if (!point) {
+        *ret = Vector2{0, 0};
+        return;
+    }
+    pixel_adjust(*point, object_cast<Transform>(elem_ptr), object_cast<Canvas>(canvas_ptr), *ret);
 }
 
 // RectTransformUtility.RectangleContainsScreenPoint (GraphicRaycaster's hit test). `offset` is
