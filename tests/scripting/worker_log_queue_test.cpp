@@ -34,15 +34,23 @@ Run run(size_t capacity, int threads, int per_thread) {
     r.seen.resize(size_t(threads));
     std::atomic<int> done{0};
     std::atomic<uint64_t> ok{0};
+    // Workers hold their second half until the main thread has taken a batch, so the messages arrive over two takes
+    // at least, one with the toggled handler unsubscribed and one with it subscribed. Without this, a loaded machine
+    // (parallel ctest, 2 vCPUs) could run the workers to the end before the first take: one batch, all on one side.
+    std::atomic<bool> first_take{false};
     std::vector<std::thread> workers;
     for (int t = 0; t < threads; t++)
         workers.emplace_back([&, t] {
-            for (int i = 0; i < per_thread; i++)
+            for (int i = 0; i < per_thread; i++) {
+                if (i == per_thread / 2)
+                    while (!first_take.load()) std::this_thread::yield();
                 if (q.push({std::to_string(t) + " " + std::to_string(i), "", 3})) ok++;
+            }
             done++;
         });
     std::vector<WorkerLogQueue::Message> batch;
-    bool second_subscribed = false;  // a handler the main thread subscribes and unsubscribes between takes
+    // A handler the main thread subscribes and unsubscribes between takes that delivered something: off for the first.
+    bool second_subscribed = false;
     for (;;) {
         const bool finished = done.load() == threads;
         r.dropped += q.take(batch);
@@ -52,7 +60,10 @@ Run run(size_t capacity, int threads, int per_thread) {
             r.delivered++;
             if (second_subscribed) r.toggled_calls++;
         }
-        second_subscribed = !second_subscribed;
+        if (!batch.empty()) {
+            second_subscribed = !second_subscribed;
+            first_take.store(true);
+        }
         if (finished && batch.empty()) break;
         std::this_thread::yield();
     }

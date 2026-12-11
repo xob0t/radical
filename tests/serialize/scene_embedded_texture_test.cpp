@@ -15,6 +15,7 @@
 #include "assets/scene.h"
 #include "render/objects.h"
 #include "serialize/asset_db.h"
+#include "test_assert.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -269,9 +270,8 @@ void write_file(const fs::path& p, const std::vector<uint8_t>& bytes) {
 }  // namespace
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / "radical_scene_embedded_texture_test";
-    std::error_code ec;
-    fs::remove_all(root, ec);
+    radical::test::TempDir tmp("radical_scene_embedded_texture_test_");
+    const fs::path root = tmp.path();
     const fs::path data_dir = root / "data";
     const fs::path schema_dir = root / "schemas";
 
@@ -334,8 +334,8 @@ int main() {
                "Mesh::source() retains stable (file, path_id) across release_object_table()");
     }
 
-    // On Windows AssetDatabase keeps open handles to globalgamemanagers/level0 until process exit.
-    fs::remove_all(root, ec);
+    // On Windows AssetDatabase keeps open handles to globalgamemanagers/level0 until process exit, so TempDir may
+    // not remove the folder; its next use sweeps it.
     std::printf("scene_embedded_texture tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

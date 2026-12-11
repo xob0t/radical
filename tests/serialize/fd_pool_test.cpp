@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "serialize/fd_pool.h"
+#include "test_assert.h"
 #include "serialize/pooled_fs.h"
 
 using radical::serialize::FdPool;
@@ -116,8 +117,13 @@ void busy_waits() {
     int fb = pool.acquire(b);               // b in use
     std::atomic<int> fa{-100};
     std::thread t([&] { fa = pool.acquire(a); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    expect(fa == -100 && pool.open_count() == 1 && fs.open.count(fb), "a read waits while the only descriptor is in use");
+    // Until the thread is waiting in acquire() (the pool counts it), not a fixed sleep: under load the thread may not
+    // have reached acquire() in 50 ms, and then it never waits at all.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pool.stats().waits < 1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    expect(fa == -100 && pool.open_count() == 1 && fs.open.count(fb) && pool.stats().waits >= 1,
+           "a read waits while the only descriptor is in use");
     pool.release(b);
     t.join();
     expect(fa >= 0 && b->fd < 0 && pool.open_count() == 1, "it opens once the descriptor is released, within the cap");
@@ -151,11 +157,16 @@ void emfile_recovers() {
             x = nullptr;
         }
     FdPool::Slot* lone = pool.add("lone");
+    const uint64_t emfile_before = pool.stats().emfile;
     const auto t0 = std::chrono::steady_clock::now();
     int fd = pool.acquire(lone);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     expect(fd == kTooMany && lone->busy == 0 && pool.open_count() == 0, "no descriptor anywhere: the error comes back");
-    expect(ms < 10000, "and the retries are bounded");
+    // Bounded by count (FdPool's kMaxEmfileAttempts, 64), not by wall time: each retry waits up to 50 ms on a timed
+    // condition variable, ~3 s in all, which a loaded machine (parallel ctest, idle priority) can stretch a lot.
+    const uint64_t retries = pool.stats().emfile - emfile_before;
+    expect(retries >= 1 && retries <= 64, "and the retries are bounded");
+    expect(ms < 120000, "and they end (a hang guard, not a timing check)");
 }
 
 void external_and_shed() {
@@ -235,8 +246,8 @@ void threads_many_files() {
 // The file system over real files, with a fake process limit (RADICAL_IO_FD_LIMIT's path).
 void pooled_file_system() {
     namespace fsys = std::filesystem;
-    const fsys::path dir = fsys::temp_directory_path() / ("radical_fd_pool_test_" + std::to_string(std::rand()));
-    fsys::create_directories(dir);
+    radical::test::TempDir tmp("radical_fd_pool_test_");
+    const fsys::path dir = tmp.path();
     std::vector<std::string> paths;
     for (int i = 0; i < 10; i++) {
         std::string p = (dir / ("f" + std::to_string(i))).string();
@@ -300,8 +311,6 @@ void pooled_file_system() {
         std::lock_guard<std::mutex> lk(m);
         expect(files.empty(), "every descriptor closed with its files");
     }
-    std::error_code ec;
-    fsys::remove_all(dir, ec);
 }
 
 }  // namespace

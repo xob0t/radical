@@ -8,6 +8,7 @@
 // holds up neither the file nor RESULT; RADICAL_LOG_SYNC=1 writes each line before the call returns.
 // Writes under the build folder (ctest's working directory). The lines also go to stderr, which
 // ctest keeps.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -63,6 +64,23 @@ int index_of(const std::vector<std::string>& lines, const std::string& text) {
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+// Waits until `done` (polled every ms), at most `seconds`: for a state another thread reaches, which a loaded machine
+// (parallel ctest, a 2-vCPU VM) can delay far past any fixed sleep. A step that never gets there fails, not hangs.
+template <class F>
+bool wait_until(F done, double seconds = 30.0) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        sleep_ms(1);
+    }
+    return true;
+}
+
+// Until `n` callers have waited for room since log_open: each is in its RLOG, holding its turn in the queue.
+bool wait_room_waiters(unsigned long long n) {
+    return wait_until([n] { return radical::log_room_waits_for_test() >= n; });
+}
+
 double thread_cpu_seconds() {
 #ifdef _WIN32
     FILETIME ct{}, et{}, kt{}, ut{};
@@ -83,7 +101,10 @@ double thread_cpu_seconds() {
 // Ends the test if a step hangs (a deadlock is what some of these look for).
 class Watchdog {
 public:
+    // A hang detector, not a timing check: each step gets 4x its stated seconds and at least a minute, which a
+    // deadlock never reaches and a starved run (a loaded machine runs this test 5x slower) always does.
     Watchdog(int seconds, std::string what) : what_(std::move(what)) {
+        seconds = std::max(seconds * 4, 60);
         thread_ = std::thread([this, seconds] {
             for (int i = 0; i < seconds * 100; i++) {
                 if (done_.load()) return;
@@ -182,9 +203,10 @@ int main() {
                 logged++;
             }
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // Until the filler waits for room (not a fixed 200 ms: under load it may not have logged a line by then).
+        const bool waited = wait_room_waiters(1);
         const int while_held = logged.load();
-        expect(while_held > 0 && while_held <= int(radical::kLogQueueBytes / 1000) + 1,
+        expect(waited && while_held > 0 && while_held <= int(radical::kLogQueueBytes / 1000) + 1,
                "a full queue makes the caller wait (" + std::to_string(while_held) + " lines queued while the writer was held)");
         radical::log_hold_writer_for_test(false);
         filler.join();
@@ -239,13 +261,17 @@ int main() {
             RLOG("order", "long %s", std::string(3900, 'L').c_str());
             long_done.store(true);
         });
-        sleep_ms(200);
+        // The long line holds its turn before the short one is logged (a fixed sleep let a delayed long thread come
+        // second under load, and the order check then failed).
+        const bool long_waits = wait_room_waiters(1);
         std::thread short_line([&] {
             RLOG("order", "short");
             short_done.store(true);
         });
-        sleep_ms(200);
-        expect(!long_done.load() && !short_done.load(), "with no room for the first, the second waits too");
+        const bool short_waits = wait_room_waiters(2);
+        sleep_ms(50);  // were the short line let through, it would be done by now
+        expect(long_waits && short_waits && !long_done.load() && !short_done.load(),
+               "with no room for the first, the second waits too");
         radical::log_hold_writer_for_test(false);
         long_line.join();
         short_line.join();
@@ -498,7 +524,8 @@ int main() {
             while (ReadFile(read_end, buf, sizeof buf, &n, nullptr) && n) {
             }
         });
-        expect(radical::log_console_idle_for_test(10), "a console read again catches up");
+        // Returns once the console is idle: the bound only has to outlast a starved run.
+        expect(radical::log_console_idle_for_test(60), "a console read again catches up");
         radical::log_close();
         radical::log_console_idle_for_test(10);
         std::fflush(stderr);
@@ -676,7 +703,7 @@ int main() {
             RERROR("gc", "emergency while thread stopped inside cv notify");
             emerg_done.store(true);
         });
-        for (int i = 0; i < 1000 && !emerg_done.load(); i++) sleep_ms(1);
+        wait_until([&] { return emerg_done.load(); });  // blocked for good if it touches the held CV
         const bool completed_without_block = emerg_done.load() && !g_deadlocked.load();
         g_release_notify.store(true);
         emerg.join();

@@ -44,6 +44,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "test_assert.h"
 
 namespace {
 
@@ -736,9 +737,8 @@ int main() {
 
     // 4. Reloading from AssetDatabase after UnloadUnusedAssets() recreates fresh assets with identical pixels/text.
     {
-        const fs::path root = fs::temp_directory_path() / "radical_unload_unused_assets_test";
-        std::error_code ec;
-        fs::remove_all(root, ec);
+        radical::test::TempDir tmp("radical_unload_unused_assets_test_");
+        const fs::path root = tmp.path();
         const fs::path data_dir = root / "data";
         const fs::path schema_dir = root / "schemas";
 
@@ -816,7 +816,6 @@ int main() {
 
         // Clean up reloaded assets so subsequent tests start clean.
         player::unload_unused_assets("test-reload-cleanup");
-        fs::remove_all(root, ec);
     }
 
     // 5. LoadSceneMode.Single automatically unloads unused assets; Additive does not.

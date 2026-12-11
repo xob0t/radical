@@ -157,6 +157,9 @@ using LogCvNotifyHookForTest = void (*)(void* cv);
 void log_set_cv_notify_hook_for_test(LogCvNotifyHookForTest hook);
 // Returns the current dropped-line counter (for testing NOWAIT drops in sync mode).
 unsigned long long log_dropped_for_test();
+// Callers that have waited for room in the queue since log_open (the count log_close reports), read under the
+// queue's lock: a test knows a thread is waiting in its RLOG rather than sleeping and hoping it got there.
+unsigned long long log_room_waits_for_test();
 // When non-null, called by the writer thread right after finishing a partial write (while inflight == 1
 // and batch_done < batch_n), simulating a thread paused between writes during emergency_drain.
 using LogInflightHookForTest = void (*)();

@@ -6,7 +6,8 @@
 // - physics messages (player::has_physics_message / send_physics_message, through find_message, which
 //   OnRenderImage's lookup shares): OnTriggerEnter2D(ref Collider2D) alone is no receiver; next to a by-value
 //   OnTriggerEnter2D(Collider2D), the by-value one is called;
-// - StartCoroutine(string): Run(ref int) alone isn't started; Run(int) is;
+// - StartCoroutine(string, object): Run(ref int) alone isn't started; Run(int) is, with the unboxed value (and,
+//   with no value for its int, isn't: radical#477);
 // - animation events: OnHit(ref string) gets no call; OnHit(string) gets the event's string;
 // - a yielded AsyncOperation is done when the native operation its m_Ptr names is, with no managed call (Unity 6's
 //   isDone is an icall, which AOT builds don't invoke by reflection); without m_Ptr, its managed get_isDone is asked;
@@ -73,6 +74,9 @@ FakeClass g_run_val{"RunVal", {{"Run", {&kInt}}}, {}};
 // Animation-event receivers.
 FakeClass g_hit_ref{"HitRef", {{"OnHit", {&kStringRef}}}, {}};
 FakeClass g_hit_val{"HitVal", {{"OnHit", {&kString}}}, {}};
+// System.Int32, the one value type: a parameter of kInt's class. A box holds the value past the (fake) header.
+FakeClass g_int32{"Int32", {}, {}};
+constexpr size_t kBoxHeader = 16;
 // AsyncOperation: m_Ptr past the (fake) header, and a managed get_isDone.
 FakeClass g_async{"AsyncOperation", {{"get_isDone", {}}}, {{"m_Ptr", 16}}};
 
@@ -88,6 +92,7 @@ struct Invoked {
     const FakeMethod* method;
     const void* self;
     std::string string_arg;
+    int int_arg = 0;  // an int parameter's value (args[0] points to it)
 };
 std::vector<Invoked> g_invoked;
 
@@ -127,7 +132,11 @@ void install_fake_runtime() {
     il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* { return real(fm(m)->owner); };
     il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int { return reinterpret_cast<const FakeType*>(t)->type_enum; };
     il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) -> bool { return reinterpret_cast<const FakeType*>(t)->byref; };
-    il2cpp::il2cpp_class_from_type = [](const Il2CppType*) -> Il2CppClass* { return real(&g_hit_val); };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+        return reinterpret_cast<const FakeType*>(t)->type_enum == IL2CPP_TYPE_I4 ? real(&g_int32) : real(&g_hit_val);
+    };
+    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass* k) -> bool { return k == real(&g_int32); };
+    il2cpp::il2cpp_object_unbox = [](Il2CppObject* o) -> void* { return reinterpret_cast<char*>(o) + kBoxHeader; };
     il2cpp::il2cpp_class_is_enum = [](const Il2CppClass*) -> bool { return false; };
     il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
         void* o = std::calloc(1, 64);
@@ -152,9 +161,18 @@ void install_fake_runtime() {
             auto it = g_strings.find(args[0]);
             if (it != g_strings.end()) inv.string_arg = it->second;
         }
+        if (args && !fm(m)->params.empty() && fm(m)->params[0]->type_enum == IL2CPP_TYPE_I4 && !fm(m)->params[0]->byref)
+            std::memcpy(&inv.int_arg, args[0], sizeof(int));
         g_invoked.push_back(inv);
         return nullptr;
     };
+}
+
+// A boxed int, as StartCoroutine(string, object) gets it.
+Il2CppObject* box_int(int v) {
+    Il2CppObject* o = il2cpp::il2cpp_object_new(real(&g_int32));
+    std::memcpy(reinterpret_cast<char*>(o) + kBoxHeader, &v, sizeof v);
+    return o;
 }
 
 int calls_of(const char* method) {
@@ -243,15 +261,20 @@ int main() {
                "and the by-value OnTriggerEnter2D(Collider2D) is the one called");
     }
 
-    // 2. StartCoroutine(string).
+    // 2. StartCoroutine(string, object).
     {
         MonoBehaviour* ref = script(&g_run_ref);
         MonoBehaviour* val = script(&g_run_val);
         g_invoked.clear();
+        player::start_coroutine_by_name(ref, "Run", box_int(3));
         player::start_coroutine_by_name(ref, "Run", nullptr);
-        expect(g_invoked.empty(), "StartCoroutine(\"Run\") doesn't start Run(ref int)");
+        expect(g_invoked.empty(), "StartCoroutine(\"Run\", 3) doesn't start Run(ref int), nor without a value");
+        player::start_coroutine_by_name(val, "Run", box_int(3));
+        expect(g_invoked.size() == 1 && g_invoked[0].method == &g_run_val.methods[0] && g_invoked[0].int_arg == 3,
+               "it starts Run(int), with the unboxed 3");
+        g_invoked.clear();
         player::start_coroutine_by_name(val, "Run", nullptr);
-        expect(g_invoked.size() == 1 && g_invoked[0].method == &g_run_val.methods[0], "it starts Run(int)");
+        expect(g_invoked.empty(), "with no value for Run(int)'s int it isn't started (radical#477)");
     }
 
     // 3. Animation events.
