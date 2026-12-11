@@ -2130,4 +2130,6 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
     run_stop_actions();
 }
 
+HeapBytes identity_plays_memory() { return unordered_heap_bytes(g_identity_plays); }
+
 }  // namespace radical::particles

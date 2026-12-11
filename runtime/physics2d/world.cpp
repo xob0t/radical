@@ -3787,4 +3787,12 @@ float depth_of(const Collider2D* c) {
 
 }  // namespace detail
 
+HeapBytes step_cache_memory() {
+    HeapBytes h = unordered_heap_bytes(g_certs);
+    h.add(vector_heap_bytes(g_sort_keys));
+    h.add(vector_heap_bytes(g_pairs_sorted));
+    h.add(vector_heap_bytes(g_deferred_exits));
+    return h;
+}
+
 }  // namespace radical::physics2d

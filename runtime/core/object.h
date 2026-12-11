@@ -414,11 +414,15 @@ public:
     // enabling, Instantiate): Unity wakes them by instance ID, highest first. A script loaded from a scene has a
     // positive ID that rises in file order (load_order, from 1); one made at run time (Instantiate, AddComponent) has
     // a negative ID that falls in creation order (load_order 0, ordered by Object::creation). activation_order_less.
-    uint64_t load_order = 0;
+    // 32 bits, as Unity's instance IDs: four billion scripts loaded from scenes before it wraps.
+    uint32_t load_order = 0;
     // When OnEnable was last sent (a global sequence). Unity's Update, LateUpdate and FixedUpdate lists keep scripts of
     // equal execution order in the order they were enabled; one disabled and enabled again moves to the end, and isn't
     // called in a pass that was already running when it was enabled.
-    uint64_t enable_seq = 0;
+    // 32 bits (as load_order: 4 bytes a script instead of 16 with the padding a 64-bit field takes on the Vita),
+    // compared by their difference (player.cpp's enable_seq_before), so the order holds across a wrap for scripts
+    // enabled fewer than 2^31 enables apart.
+    uint32_t enable_seq = 0;
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;

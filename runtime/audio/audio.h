@@ -142,6 +142,8 @@ struct MemoryStats {
     uint64_t in_memory_bytes = 0;
     uint64_t read_ahead_bytes = 0;
     size_t fsb5_banks = 0;
+    uint64_t fsb5_bank_bytes = 0;  // the open banks' header tables (their sounds and seek tables)
+    uint64_t reverb_bytes = 0;     // the bus reverbs' delay lines (none with RADICAL_AUDIO_REVERB=off)
 };
 MemoryStats memory_stats();
 

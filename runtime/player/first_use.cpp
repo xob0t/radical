@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +14,7 @@
 
 #include "assets/assets.h"
 #include "audio/audio.h"
+#include "core/heap_bytes.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
@@ -123,26 +125,50 @@ void on_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns) 
 
 // ---- The list --------------------------------------------------------------------------------------------------
 
+// The list stays in memory for the whole run (a scene can load again), about 20,000 lines for a game: an entry is
+// 32 bytes, its file name and a variant's keywords are shared (List::files, List::keyword_sets).
 struct Entry {
+    int64_t path_id = 0;
+    int32_t cls = 0;    // the class the routes loaded at (file, path id); 0: not recorded
+    uint32_t size = 0;  // and its serialized size
+    uint32_t keywords = 0;  // var: the variant's keywords (List::keyword_sets)
+    uint16_t file = 0;      // List::files
+    uint16_t pass = 0;      // var: the pass of the active subshader
     bool tex = false;   // the texture's texels (else the object)
     bool var = false;   // a variant of the shader object (pass, stage, keywords): materialized ahead
     bool bank = false;  // an audio bank under StreamingAssets (`file`): opened and its header table read ahead
     bool root = false;  // loaded at the top level on a route (the preload loads these; the rest come with them)
     bool in_load = false;  // P: a texture the scene's own load used on every route: read ahead, never preloaded
-    std::string file;
-    int64_t path_id = 0;
-    int32_t cls = 0;    // the class the routes loaded at (file, path id); 0: not recorded
-    uint32_t size = 0;  // and its serialized size
-    int pass = 0;                       // var: the pass of the active subshader
     gfx::Stage stage = gfx::Stage::Vertex;  // var
-    std::vector<std::string> keywords;  // var: the variant's keywords
 };
 struct List {
     bool tried = false;
     std::unordered_map<std::string, std::vector<Entry>> scenes;
+    std::vector<std::string> files;                      // Entry::file
+    std::vector<std::vector<std::string>> keyword_sets;  // Entry::keywords
     size_t entries = 0;
 };
 List g_list;
+
+const std::string& file_of(const Entry& e) { return g_list.files[e.file]; }
+const std::vector<std::string>& keywords_of(const Entry& e) { return g_list.keyword_sets[e.keywords]; }
+
+HeapBytes list_heap_bytes() {
+    HeapBytes h = unordered_heap_bytes(g_list.scenes);
+    for (const auto& [name, entries] : g_list.scenes) {
+        h.add(string_heap_bytes(name));
+        h.add(vector_heap_bytes(entries));
+    }
+    h.add(vector_heap_bytes(g_list.files));
+    for (const std::string& f : g_list.files) h.add(string_heap_bytes(f));
+    h.add(vector_heap_bytes(g_list.keyword_sets));
+    for (const std::vector<std::string>& k : g_list.keyword_sets) {
+        h.add(vector_heap_bytes(k));
+        for (const std::string& w : k) h.add(string_heap_bytes(w));
+    }
+    return h;
+}
+size_t list_bytes() { return list_heap_bytes().cost; }
 
 const std::vector<Entry>* list_for(const std::string& scene) {
     if (!g_list.tried) {
@@ -164,6 +190,8 @@ const std::vector<Entry>* list_for(const std::string& scene) {
             return nullptr;
         }
         size_t bad = 0;
+        std::unordered_map<std::string, uint16_t> file_ids;
+        std::map<std::vector<std::string>, uint32_t> keyword_ids;
         // Whole lines, however long: a variant's line carries all its keywords.
         std::string text;
         for (char buf[4096]; size_t got = std::fread(buf, 1, sizeof buf, f);) text.append(buf, got);
@@ -194,7 +222,18 @@ const std::vector<Entry>* list_for(const std::string& scene) {
             en.tex = cols[1] == "tex";
             en.var = cols[1] == "var";
             en.bank = cols[1] == "bank";
-            en.file = cols[2];
+            {
+                auto [fit, added] = file_ids.emplace(cols[2], uint16_t(g_list.files.size()));
+                if (added) {
+                    if (g_list.files.size() >= 0xffff) {
+                        file_ids.erase(fit);
+                        bad++;
+                        continue;
+                    }
+                    g_list.files.push_back(cols[2]);
+                }
+                en.file = fit->second;
+            }
             en.path_id = std::strtoll(cols[3].c_str(), nullptr, 10);
             en.root = cols[4].find('L') != std::string::npos;
             en.in_load = cols[4].find('P') != std::string::npos;
@@ -209,7 +248,11 @@ const std::vector<Entry>* list_for(const std::string& scene) {
                     bad++;
                     continue;
                 }
-                en.pass = int(en.size);
+                if (en.size > 0xffff) {
+                    bad++;
+                    continue;
+                }
+                en.pass = uint16_t(en.size);
                 en.size = 0;
                 std::vector<std::string> words;
                 for (size_t a = 0, b; a <= cols[7].size(); a = b + 1) {
@@ -222,14 +265,20 @@ const std::vector<Entry>* list_for(const std::string& scene) {
                     continue;
                 }
                 en.stage = words[0] == "vs" ? gfx::Stage::Vertex : gfx::Stage::Fragment;
-                en.keywords.assign(words.begin() + 1, words.end());
+                std::vector<std::string> kw(words.begin() + 1, words.end());
+                auto [kit, added] = keyword_ids.emplace(std::move(kw), uint32_t(g_list.keyword_sets.size()));
+                if (added) g_list.keyword_sets.push_back(kit->first);
+                en.keywords = kit->second;
             }
             g_list.scenes[cols[0]].push_back(std::move(en));
             g_list.entries++;
         }
         std::fclose(f);
-        RLOG("first-use", "%s: %zu entries for %zu scenes%s", path.c_str(), g_list.entries, g_list.scenes.size(),
-             bad ? " (some lines not understood)" : "");
+        for (auto& [name, entries] : g_list.scenes) entries.shrink_to_fit();
+        g_list.files.shrink_to_fit();
+        g_list.keyword_sets.shrink_to_fit();
+        RLOG("first-use", "%s: %zu entries for %zu scenes%s, %.2f MiB", path.c_str(), g_list.entries,
+             g_list.scenes.size(), bad ? " (some lines not understood)" : "", list_bytes() / 1048576.0);
     }
     auto it = g_list.scenes.find(scene);
     return it == g_list.scenes.end() || it->second.empty() ? nullptr : &it->second;
@@ -238,7 +287,7 @@ const std::vector<Entry>* list_for(const std::string& scene) {
 // The object an entry names, if the data still has it as the routes saw it: the same class and serialized size at
 // (file, path id), the size for every class but Texture2D. Anything else (a list made for other data) is left to the game's own lazy load.
 ser::ObjectHandle resolve(const Entry& e) {
-    ser::SerializedFile* f = assets::db().file(e.file);
+    ser::SerializedFile* f = assets::db().file(file_of(e));
     if (!f || is_scene_file(f) || f->object_table_released()) return {};
     const ser::ObjectInfo* info = f->find(e.path_id);
     if (!info) return {};
@@ -250,7 +299,7 @@ ser::ObjectHandle resolve(const Entry& e) {
         static int logged = 0;
         if (logged++ < 8)
             RWARN("first-use", "%s path id %lld: class %d, %u bytes; the list has class %d, %u bytes: left to the game",
-                  e.file.c_str(), (long long)e.path_id, h.class_id(), unsigned(f->object_size(*info)), e.cls,
+                  file_of(e).c_str(), (long long)e.path_id, h.class_id(), unsigned(f->object_size(*info)), e.cls,
                   unsigned(e.size));
         return {};
     }
@@ -452,7 +501,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
         Item it;
         if (e.tex) {
             uint64_t bytes = 0;
-            it.tex_index = render::texture_subst::find_listed(e.file, e.path_id, &bytes);
+            it.tex_index = render::texture_subst::find_listed(file_of(e), e.path_id, &bytes);
             if (it.tex_index < 0 || texels.count(it.tex_index)) continue;
             // A texture the routes' loads used and this load didn't: not this path's.
             if (complement && e.in_load) continue;
@@ -532,6 +581,10 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         static profile::Counter* const c_preload = profile::counter("scene: first-use preload");
         profile::Scope timed(c_preload);
         const double t0 = platform::now();
+        // The process's memory around the preload and the variants (the Vita: the C heap's arena and what is allocated
+        // in it), for the log line: what the preload keeps, and the peak a variant's decompressed segment leaves.
+        const platform::ProcessMemory mem0 = platform::process_memory();
+        platform::ProcessMemory mem1;
         // The preload hides in a load that is already a hitch: it takes at most as long as the scene's own load did,
         // so a light load (a transition overlay's) stays light. What doesn't fit is read ahead for its first use.
         auto began = g_load_began.find(scene);
@@ -555,7 +608,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
                 continue;
             }
             size_t bytes = 0;
-            if (audio::preopen_fsb5_bank(e.file, &bytes)) {
+            if (audio::preopen_fsb5_bank(file_of(e), &bytes)) {
                 banks++;
                 bank_bytes += bytes;
             } else {
@@ -607,6 +660,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         // only the preload above loaded, after the scene's shader warm-up): materialized now, grouped by shader so
         // each shader's program blob segment is read once.
         size_t variants = 0, variants_listed = 0, variants_held_back = 0;
+        mem1 = platform::process_memory();
         {
             std::vector<std::pair<const render::ShaderData*, const Entry*>> wanted;
             std::vector<std::shared_ptr<render::ShaderData>> keep;
@@ -656,10 +710,11 @@ void scene_load_end(int32_t handle, const std::string& scene) {
                     variants_held_back++;
                     continue;
                 }
-                if (render::warm_variant(*sd, e->pass, e->stage, e->keywords)) variants++;
+                if (render::warm_variant(*sd, e->pass, e->stage, keywords_of(*e))) variants++;
             }
             render::release_variant_warm_cache();
         }
+        const platform::ProcessMemory mem2 = platform::process_memory();
         g_preloading = true;  // the complement's look at textures isn't a use
         start_read_ahead(scene, *list, true);
         g_preloading = false;
@@ -667,11 +722,14 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "
              "for the C heap, %zu past the %.0f ms of the scene's own load); %zu of %zu listed textures uploaded; "
              "%zu of %zu listed shader variants ready (%zu held back for the C heap); %zu of %zu listed audio banks "
-             "open (%.1f KiB of header tables); %.2f MiB read ahead; in %.1f ms",
+             "open (%.1f KiB of header tables); %.2f MiB read ahead; in %.1f ms; memory (private / in use) %.1f / %.1f "
+             "MiB, %.1f / %.1f before the variants, %.1f / %.1f after",
              scene.c_str(), loaded, ready, missing, held_back, over_time, budget * 1000.0, ps.textures_uploaded,
              textures.size(), variants, variants_listed, variants_held_back, banks, banks_listed, bank_bytes / 1024.0,
              (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0,
-             (platform::now() - t0) * 1000.0);
+             (platform::now() - t0) * 1000.0, mem0.private_bytes / 1048576.0, mem0.working_set / 1048576.0,
+             mem1.private_bytes / 1048576.0, mem1.working_set / 1048576.0, mem2.private_bytes / 1048576.0,
+             mem2.working_set / 1048576.0);
     }
     if (g_trace.f) {
         g_trace.phase = Phase::Run;
@@ -803,5 +861,7 @@ void shutdown() {
         g_trace.f = nullptr;
     }
 }
+
+HeapBytes list_memory() { return list_heap_bytes(); }
 
 }  // namespace radical::first_use

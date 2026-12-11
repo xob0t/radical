@@ -18,6 +18,7 @@
 #include "audio/audio_mixer.h"
 #include "audio/bank_io.h"
 #include "audio/output.h"
+#include "audio/reverb.h"
 #include "audio/worker_log.h"
 #include "core/env_switch.h"
 #include "core/log.h"
@@ -1221,7 +1222,10 @@ MemoryStats memory_stats() {
         }
         std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
         m.fsb5_banks = g_fsb5_banks.size();
+        for (const auto& [key, bank] : g_fsb5_banks)
+            if (bank) m.fsb5_bank_bytes += bank_header_bytes(*bank);
     }
+    m.reverb_bytes = Reverb::live_bytes();
     return m;
 }
 

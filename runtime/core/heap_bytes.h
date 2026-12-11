@@ -37,4 +37,22 @@ struct HeapBytes {
     }
 };
 
+// A std::vector's buffer (its capacity, not its size).
+template <class V>
+HeapBytes vector_heap_bytes(const V& v) {
+    HeapBytes h;
+    h.add(v.capacity() * sizeof(typename V::value_type));
+    return h;
+}
+
+// A node-based hash container (std::unordered_map / unordered_set): a block per element (the next pointer, the
+// element and, where the library caches it, its hash) and the bucket array.
+template <class C>
+HeapBytes unordered_heap_bytes(const C& c) {
+    HeapBytes h;
+    h.add_repeated(c.size(), sizeof(void*) + sizeof(size_t) + sizeof(typename C::value_type));
+    if (c.bucket_count() > 1) h.add(c.bucket_count() * sizeof(void*));
+    return h;
+}
+
 }  // namespace radical
