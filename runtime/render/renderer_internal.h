@@ -1,0 +1,301 @@
+// What renderer.cpp shares with the queue's batching (batching.cpp): the queued draws, the pass a draw prepares
+// and sends, and the batches' ring buffers. Not for other areas.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gfx/device.h"
+#include "render/material.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/ring_space.h"
+#include "render/shader.h"
+
+namespace radical::render::detail {
+
+// --- the queue (Graphics.DrawMesh and the quad batches) ----------------------------------------
+
+struct QuadVertex {
+    float pos[3];
+    float uv[2];
+};
+
+struct QuadBatchData {
+    std::vector<QuadVertex> vertices;
+    std::vector<uint16_t> indices;
+};
+
+struct Queued {
+    Mesh* mesh;
+    int submesh;
+    Matrix4 matrix;
+    Material* material;
+    int layer;
+    Camera* camera;
+    PropertySheet props;
+    bool has_props;
+    uint64_t order;
+    // Non-null for batched quad runs submitted via quad_batch_flush() instead of a Mesh.
+    std::shared_ptr<QuadBatchData> quad_data;
+    uint32_t quad_first_vert = 0, quad_vert_count = 0;
+    uint32_t quad_first_idx = 0, quad_idx_count = 0;
+    float quad_sort_z = 0.0f;
+    int quad_page = -1;
+    float quad_ku = 1.0f, quad_kv = 1.0f;
+    gfx::Sampler quad_sampler;
+    bool quad_independent = false;
+    Texture2D* quad_stand_in = nullptr;
+};
+extern std::vector<Queued> g_queue;
+
+// --- what a draw binds ----------------------------------------------------------------------------
+
+// Property ids of the values the engine fills.
+struct Builtins {
+    enum Kind : uint8_t {
+        None = 0,
+        ObjectToWorld, WorldToObject, MatrixVP, MatrixV, MatrixInvV, MatrixP, MatrixMVP, MatrixMV,
+        WorldTransformParams, Time, SinTime, CosTime, DeltaTime, ProjectionParams, ScreenParams,
+        ZBufferParams, OrthoParams, CameraPos, CameraProjection, CameraInvProjection, ColorSpaceDouble,
+    };
+    int32_t object_to_world, world_to_object, matrix_vp, matrix_v, matrix_inv_v, matrix_p, matrix_mvp, matrix_mv,
+        world_transform_params, time, sin_time, cos_time, delta_time, projection_params, screen_params, zbuffer_params,
+        ortho_params, camera_pos, camera_projection, camera_inv_projection, color_space_double, lod_fade, main_tex,
+        glstate_mvp, glstate_mv;
+    std::vector<uint8_t> kinds;  // indexed by property_id for O(1) dispatch
+    Builtins() {
+        auto reg = [&](const char* name, Kind k) -> int32_t {
+            int32_t id = property_id(name);
+            if (k != None && id >= 0) {
+                if (size_t(id) >= kinds.size()) kinds.resize(size_t(id) + 1, None);
+                kinds[size_t(id)] = k;
+            }
+            return id;
+        };
+        object_to_world = reg("unity_ObjectToWorld", ObjectToWorld);
+        world_to_object = reg("unity_WorldToObject", WorldToObject);
+        matrix_vp = reg("unity_MatrixVP", MatrixVP);
+        matrix_v = reg("unity_MatrixV", MatrixV);
+        matrix_inv_v = reg("unity_MatrixInvV", MatrixInvV);
+        matrix_p = reg("glstate_matrix_projection", MatrixP);
+        matrix_mvp = reg("unity_MatrixMVP", MatrixMVP);
+        matrix_mv = reg("unity_MatrixMV", MatrixMV);
+        glstate_mvp = reg("glstate_matrix_mvp", MatrixMVP);
+        glstate_mv = reg("glstate_matrix_modelview0", MatrixMV);
+        world_transform_params = reg("unity_WorldTransformParams", WorldTransformParams);
+        time = reg("_Time", Time);
+        sin_time = reg("_SinTime", SinTime);
+        cos_time = reg("_CosTime", CosTime);
+        delta_time = reg("unity_DeltaTime", DeltaTime);
+        projection_params = reg("_ProjectionParams", ProjectionParams);
+        screen_params = reg("_ScreenParams", ScreenParams);
+        zbuffer_params = reg("_ZBufferParams", ZBufferParams);
+        ortho_params = reg("unity_OrthoParams", OrthoParams);
+        camera_pos = reg("_WorldSpaceCameraPos", CameraPos);
+        camera_projection = reg("unity_CameraProjection", CameraProjection);
+        camera_inv_projection = reg("unity_CameraInvProjection", CameraInvProjection);
+        color_space_double = reg("unity_ColorSpaceDouble", ColorSpaceDouble);
+        lod_fade = reg("unity_LODFade", None);
+        main_tex = reg("_MainTex", None);
+    }
+    uint8_t kind_of(int32_t id) const {
+        return (id >= 0 && size_t(id) < kinds.size()) ? kinds[size_t(id)] : uint8_t(None);
+    }
+};
+const Builtins& builtins();
+
+// A texture pack's substitution for one draw (render/texture_pack.h): what the device gets for one
+// texture property instead of the stand-in's own (empty) texture. The draw's properties are left
+// as they are, so values derived from the texture (_TexelSize, _ST) stay the original's.
+struct Substitute {
+    int32_t prop = -1;            // the property replaced (_MainTex); -1: none
+    gfx::Texture* gpu = nullptr;  // bound instead; null with `independent`: the shader's default
+    gfx::Sampler sampler;         // the page's (texture_pack::Mapping)
+    int page = -1;                // the page pinned for this draw
+    bool independent = false;     // the pass was shown not to read it
+};
+
+struct Props {
+    const PropertySheet* mpb = nullptr;
+    const PropertySheet* material = nullptr;
+    const ShaderData* shader = nullptr;
+    const Substitute* sub = nullptr;
+};
+
+struct CamEnv {
+    uint64_t gl_ver = 0;
+    Matrix4 view = Matrix4::identity();
+    Matrix4 proj_gl = Matrix4::identity();
+    Matrix4 proj_gpu = Matrix4::identity();
+    Matrix4 vp = Matrix4::identity();
+    mutable bool has_inv_v = false;
+    mutable bool has_inv_proj_gl = false;
+    mutable Matrix4 inv_v = Matrix4::identity();
+    mutable Matrix4 inv_proj_gl = Matrix4::identity();
+    bool into_texture = false;
+    int target_w = 0, target_h = 0;
+    const Camera* camera = nullptr;
+
+    const Matrix4& view_inverse() const {
+        if (!has_inv_v) {
+            inv_v = view.inverse();
+            has_inv_v = true;
+        }
+        return inv_v;
+    }
+    const Matrix4& proj_gl_inverse() const {
+        if (!has_inv_proj_gl) {
+            inv_proj_gl = proj_gl.inverse();
+            has_inv_proj_gl = true;
+        }
+        return inv_proj_gl;
+    }
+};
+
+extern const CamEnv kDefaultCamEnv;
+
+struct DrawEnv {
+    Matrix4 world = Matrix4::identity();
+    const CamEnv* cam = &kDefaultCamEnv;
+    bool into_texture = false;
+};
+
+DrawEnv make_env(const Matrix4& world);
+
+// Everything one pass of a draw sends to the device apart from its geometry, in the order it's
+// sent: per stage (vertex, then fragment) its constant buffers, its textures each with its
+// sampler, its inline samplers; then the programs and the pipeline state.
+struct PreparedPass {
+    struct Constants {
+        gfx::Stage stage;
+        int slot;
+        size_t offset, size;  // in data
+        uint64_t version = 0;
+    };
+    struct Tex {
+        gfx::Stage stage;
+        int slot;
+        gfx::Texture* texture;
+        int sampler_slot;  // -1: none
+        gfx::Sampler sampler;
+    };
+    struct Samp {
+        gfx::Stage stage;
+        int slot;
+        gfx::Sampler sampler;
+    };
+    const ProgramVariant* vs = nullptr;
+    const ProgramVariant* ps = nullptr;
+    PairPrograms programs;  // the device programs the pair runs (render/shader.h)
+    gfx::PipelineState state;
+    std::vector<Constants> constants;
+    std::vector<uint8_t> data;
+    std::vector<Tex> textures;
+    std::vector<Samp> samplers;
+
+    void clear() {
+        vs = ps = nullptr;
+        programs = PairPrograms();
+        constants.clear();
+        data.clear();
+        textures.clear();
+        samplers.clear();
+    }
+};
+
+// Active PreparedPasses whose raw gfx::Texture* entries have not yet been submitted to the device
+// (pending draw batch, candidate pass being built, or same-matrix batch pass). Reclaim skips any
+// texture referenced here so uploading a later item's texture cannot evict an unsubmitted batch's
+// texture before submission.
+extern std::vector<const PreparedPass*> g_pending_passes;
+
+struct ScopedPendingPass {
+    explicit ScopedPendingPass(const PreparedPass* pp) { g_pending_passes.push_back(pp); }
+    ~ScopedPendingPass() { g_pending_passes.pop_back(); }
+    ScopedPendingPass(const ScopedPendingPass&) = delete;
+    ScopedPendingPass& operator=(const ScopedPendingPass&) = delete;
+};
+
+// True when both send exactly the same to the device.
+bool same_pass(const PreparedPass& a, const PreparedPass& b);
+// What draw_pass would send for this pass; false if the pass draws nothing.
+bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
+                  const DrawEnv& env, PreparedPass& out);
+// Sends a prepared pass and draws geometry with it.
+void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry);
+// Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
+void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
+               const DrawEnv& env, gfx::DrawCall geometry);
+// Whether a camera pass is drawn lit for this camera (renderer.cpp).
+bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
+                    const std::vector<std::string>& keywords);
+// Draws a ForwardBase pass as Unity's forward path does (renderer.cpp).
+void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
+                   const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
+                   const gfx::DrawCall& call);
+bool pass_drawn_by_camera(const ShaderPass& p);
+
+// A mesh draw call and the attribute list it points at.
+struct MeshCall {
+    gfx::DrawCall call;
+    gfx::VertexAttrib attribs[Mesh::kChannels];
+};
+
+inline bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
+    return mesh && mesh->geometry(submesh, mc.call, mc.attribs);
+}
+
+// A queued draw as one camera draws it: the queue entry stays as it was queued; a texture pack's
+// substitution lives here, with the page copy of the mesh it draws (held until the camera is done).
+struct Item {
+    Queued* q = nullptr;
+    Mesh* mesh = nullptr;    // what the passes that bind _MainTex draw: q->mesh, or its page copy
+    Mesh* source = nullptr;  // what every other pass draws: q->mesh as it is
+    Substitute sub;
+    std::shared_ptr<Mesh> hold;
+    Texture2D* stand_in = nullptr;
+};
+
+// A draw of `mesh` with `p`: its texture pack substitution, if _MainTex is a stand-in (renderer.cpp).
+void resolve_pack(Mesh* mesh, int submesh, const ShaderData& sd, int pass_index, const std::vector<std::string>& kw,
+                  const Props& p, Item& it);
+// Pins the item's page before it is prepared (renderer.cpp).
+void acquire_item(Item& it, Mesh* source_mesh);
+
+// --- batching (batching.cpp) ------------------------------------------------------------------
+
+bool batching_enabled();
+bool subshader_disables_batching(const SubShader& sub);
+// Bit 0: pure canonical_object_transform (no _Flip).
+// Bit 1: canonical_object_transform or canonical_object_transform_with_flip (safe when _Flip == (1, 1)).
+uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVariant* ps);
+// A matrix whose world positions the CPU computes exactly as the GPU does.
+bool cpu_exact_matrix(const Matrix4& m);
+bool cpu_affine_matrix(const Matrix4& m);
+
+// The batches' vertices and indices: a ring buffer each, written in place (render/ring_space.h).
+struct Ring {
+    std::unique_ptr<gfx::Buffer> buf;
+    RingSpace space;
+    uint64_t buffer_gen = 0;
+};
+extern Ring g_ring[2];
+
+// Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
+size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes);
+// Makes the rings, at the first frame rendered.
+void make_rings(gfx::Device* dev);
+// After the frame's present: the rings' ranges this frame wrote are fenced, and those the GPU is done with are free.
+void rings_end_frame(gfx::Device* dev);
+
+void release_item(Item& it);
+// The camera's share of the queue, each draw resolved for it.
+std::vector<Item> resolve_queue(Camera* cam);
+// Draws the camera's resolved queue in Unity's order, merging what can be merged.
+void draw_items(Camera* cam, std::vector<Item>& items);
+
+}  // namespace radical::render::detail
