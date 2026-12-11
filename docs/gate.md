@@ -162,11 +162,35 @@ Any number of agents can run `gate.py` on one PC at the same time:
 
 `--colab` A/Bs the games whose entry has `"colab": true` on Colab, through the Colab tool's `run --ab` (its README is
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
-(`--no-dxvk`), so its rows compare traces, death frames and exit codes. Its screenshots and state hash are never
-compared with Windows runs, but its traces and death frames can be: a Linux run and a Windows run of the same commit
+(`--no-dxvk`), so its rows compare traces, death frames and exit codes only: no state hash, no screenshots, and none
+of a local row's completeness checks. Such a row says `**PASS** (reduced)` and its notes start `reduced coverage`,
+and the report's last line counts them: a reduced PASS is weaker evidence than a local one. Its screenshots and state
+hash are never compared with Windows runs, but its traces and death frames can be: a Linux run and a Windows run of the same commit
 play the same, line for line (all fourteen Rubinite win routes, checked for the PR that added `core/det_math.h`). A
 route that parts between the two is a platform dependence in the engine, the same kind that would part the Vita
 from PC (below).
+
+#### The Colab tool
+
+The Colab tool is `colab_build.py` in the local config folder. It isn't in this repo, so a checkout alone can't
+reproduce or review it, and the report pins which one ran instead: a `--colab` gate logs the tool's SHA-256 and size
+when it starts, writes them to `report.json` (`meta.colab_tool`) and names them on the report's last line
+(`Colab tool: colab_build.py sha256 <first 16 hex> (<bytes> bytes)`). Two gates whose digests differ ran different
+tools. Without the tool, `--colab` exits before building anything, saying so; run without `--colab` to gate every game
+here.
+
+What the gate needs from it, per route (`colab_route` in `gate.py`, `colab_result` in `verdict.py`; the tests in
+`tools/tests/test_gate_verdict.py` check this with a stand-in tool):
+
+- It is run as `python -I colab_build.py run <port worktree> --radical <checkout> --ab --base-ref <commit>
+  --pr-ref <commit|WORKTREE> --no-dxvk --frames <n> --fixed-dt <RADICAL_FIXED_DT> --out <folder>`, plus `--route` and
+  `--calls` (the route's files in the port worktree), `--env K=V` for each of the game's settings and
+  `RADICAL_STATE_HASH=1`, `--upload-env K=<file>` for each staged file, `--trace-prefix <p>` per trace prefix, and
+  `--linked <folder>` when the runtime has one. Its output goes to `<folder>-colab.log`.
+- It writes `<out>/ab-report.json` with `base.rc` and `pr.rc` (0 when the run exited 0), `traces_identical`,
+  `first_trace_diff` (`line`, 0-based, and the `base`/`pr` lines, whose `f=` gives the first diff),
+  `shot_results` (each `{"shot", "status"}`, `"identical"` or not) and `death_frame` (`base`, `pr`).
+- Its exit code isn't read: a route with no `ab-report.json` is a FAIL (`colab exit <rc>, no ab-report.json`).
 
 #### Why Linux and Windows play the same
 

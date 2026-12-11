@@ -55,8 +55,8 @@ import local_config  # noqa: E402
 sys.path.insert(0, str(HERE))
 # The comparison of two runs' facts and the report: pure, no files or processes (verdict.py). Imported by name so
 # gate.compare, gate.report_md ... stay where callers and tests find them.
-from verdict import (FRAME, SHOT, colab_result, compare, missing_evidence, replay_result,  # noqa: E402,F401
-                     report_md, shot_frame)
+from verdict import (COLAB_COVERAGE, FRAME, SHOT, colab_result, compare, missing_evidence,  # noqa: E402,F401
+                     replay_result, report_md, shot_frame)
 
 IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW
 EXE = "radical.exe" if os.name == "nt" else "radical"
@@ -1213,9 +1213,27 @@ class RunCache:
 
 # ---------------------------------------------------------------- colab
 
+def colab_tool():
+    """The Colab tool: colab_build.py in the local config folder. It isn't part of this repo (docs/gate.md, "Colab")."""
+    return Path(os.environ.get("LOCALAPPDATA", "")) / "radical" / "colab_build.py"
+
+
+def colab_tool_identity(tool=None):
+    """Which Colab tool a --colab gate ran, for its report: the file's SHA-256 and size. Exits, saying what is missing,
+    when there is no tool: its rows would all FAIL with nothing to say why."""
+    tool = Path(tool) if tool else colab_tool()
+    try:
+        data = tool.read_bytes()
+    except OSError as ex:
+        raise SystemExit(f"--colab: no Colab tool ({tool.name} in the local config folder: {ex.strerror or ex}). It "
+                         "isn't in this repo; see docs/gate.md, \"Colab\", for what it must do. Run without --colab to "
+                         "gate every game here.")
+    return {"name": tool.name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
 def colab_route(job):
     """One route A/B'd on Colab (colab_build.py run --ab), as the local rows."""
-    tool = Path(os.environ.get("LOCALAPPDATA", "")) / "radical" / "colab_build.py"
+    tool = colab_tool()
     out = Path(job["out"])
     shutil.rmtree(out, ignore_errors=True)
     r = job["route"]
@@ -1244,7 +1262,7 @@ def colab_route(job):
     rep_p = out / "ab-report.json"
     if not rep_p.is_file():
         return {"status": "FAIL", "first": None, "notes": [f"colab exit {rc}, no ab-report.json"], "death": (None, None),
-                "expect_death": r.get("death")}
+                "expect_death": r.get("death"), "coverage": COLAB_COVERAGE}
     return colab_result(json.loads(rep_p.read_text(encoding="utf-8")), r)
 
 
@@ -1342,6 +1360,9 @@ def main(argv=None):
         raise SystemExit("no routes selected")
 
     colab_games = {g for g, e, *_ in plan if a.colab and e.get("colab")}
+    colab_id = colab_tool_identity() if colab_games else None  # before any build: no tool, no Colab rows
+    if colab_id:
+        log(f"Colab tool {colab_id['name']} sha256 {colab_id['sha256'][:16]} ({colab_id['bytes']} bytes)")
 
     def port_view(e, port, pc):
         """A worktree of the port at `pc` that nothing resets or rebuilds (made once, under the build lock)."""
@@ -1512,7 +1533,8 @@ def main(argv=None):
             except Exception as ex:  # a crash in the gate itself is a FAIL for that route
                 res = {"rc": f"gate error: {ex}", "exceptions": 0, "log_lines": 0, "traces": [], "death": None,
                        "state": [], "shots": {}} if fut in futs else {
-                    "status": "FAIL", "first": None, "notes": [f"gate error: {ex}"], "death": (None, None)}
+                    "status": "FAIL", "first": None, "notes": [f"gate error: {ex}"], "death": (None, None),
+                    "coverage": COLAB_COVERAGE}
             if fut in futs:
                 facts[(j["game"], j["name"], j["side"])] = res
                 if j.get("cache_key") and j["side"] == "base":
@@ -1545,7 +1567,7 @@ def main(argv=None):
     elapsed = f"{(time.time() - t_start) / 60:.1f} min"
     pruned = rcache.prune()
     meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed,
-            "replay": a.replay, "mismatches": mismatches,
+            "replay": a.replay, "mismatches": mismatches, "colab_tool": colab_id,
             "base_cache": (f"{cache_stats['cached']} cached, {cache_stats['fresh']} run"
                            + (f" ({cache_stats['checked']} checked against the cache)" if cache_stats["checked"] else "")
                            + f", {cache_stats['published']} published" + (f", {pruned} pruned" if pruned else ""))}
