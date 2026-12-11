@@ -1,0 +1,39 @@
+BEGIN visibility mutate
+A f=-1 A=0 B=0
+S f=-1 A=0 B=0
+U f=0 A=0 B=0
+L f=0 A=0 B=0
+U f=1 A=0 B=0
+L f=1 A=0 B=0
+U f=2 A=0 B=0
+L f=2 A=0 B=0
+M f=2 R:C1 A OnBecameVisible
+M f=2 A tinted itself and disabled B
+M f=2 R:C1 B OnBecameVisible isVisible=0 enabled=1
+U f=3 A=1 B=0
+L f=3 A=1 B=0
+PIX f=3 red
+U f=4 A=1 B=0
+L f=4 A=1 B=0
+PIX f=4 red
+U f=5 A=1 B=0
+L f=5 A=1 B=0
+U f=6 A=1 B=0
+L f=6 A=1 B=0
+U f=7 A=1 B=0
+L f=7 A=1 B=0
+U f=8 A=1 B=0
+L f=8 A=1 B=0
+U f=9 A=1 B=0
+L f=9 A=1 B=0
+U f=10 A=1 B=0
+L f=10 A=1 B=0
+U f=11 A=1 B=0
+L f=11 A=1 B=0
+U f=12 A=1 B=0
+L f=12 A=1 B=0
+U f=13 A=1 B=0
+L f=13 A=1 B=0
+U f=14 A=1 B=0
+L f=14 A=1 B=0
+END

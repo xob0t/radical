@@ -92,6 +92,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/scene_prewarm.cpp
   runtime/render/shader.cpp
   runtime/render/sprite.cpp
+  runtime/render/visibility.cpp
   runtime/render/tilemap.cpp
   runtime/render/texture.cpp
   runtime/render/ui.cpp

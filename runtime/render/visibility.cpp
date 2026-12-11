@@ -1,0 +1,198 @@
+// Renderer visibility from the cameras' culling: visibility.h.
+#include "render/visibility.h"
+
+#include <vector>
+
+#include "core/object.h"
+#include "player/player.h"
+#include "render/sprite.h"
+
+namespace radical::render {
+
+namespace detail {
+VisibilityState g_visibility;
+}  // namespace detail
+
+namespace {
+
+using detail::g_visibility;
+
+VisibilityMessageHook g_hook = nullptr;
+// The last frame in which a camera rendered (0: none yet). isVisible is "drawn in that frame or in this one".
+uint32_t g_last_rendered = 0;
+// A camera rendered in this frame; one has ever rendered.
+bool g_rendered = false;
+bool g_ever_rendered = false;
+// Stamps were turned on after frames had been drawn without them: isVisible answers enabled && activeInHierarchy
+// until a frame from this one on has been drawn with them.
+uint32_t g_stamps_valid_from = 0;
+// Renderers in the visible set (Renderer::visible_slot is the index).
+std::vector<Renderer*> g_visible;
+// Renderers a cull took in that weren't in the set: they join it, with their messages, once that cull is over.
+std::vector<Renderer*> g_entered;
+std::vector<int32_t> g_scratch_ids;
+uint64_t g_off_events = 0;
+
+void set_add(Renderer* r) {
+    if (r->visible_slot >= 0) return;
+    r->visible_slot = int32_t(g_visible.size());
+    g_visible.push_back(r);
+}
+
+void set_remove(Renderer* r) {
+    if (r->visible_slot < 0) return;
+    const size_t i = size_t(r->visible_slot);
+    Renderer* last = g_visible.back();
+    g_visible[i] = last;
+    last->visible_slot = int32_t(i);
+    g_visible.pop_back();
+    r->visible_slot = -1;
+}
+
+bool renderer_on(const Renderer* r) {
+    return r->enabled && !r->destroying && !r->is_destroyed() && r->game_object && !r->game_object->destroying &&
+           !r->game_object->is_destroyed() && player::active_in_hierarchy(r->game_object);
+}
+
+GameObject* live_game_object(int32_t id) {
+    Object* o = find_object(id);
+    return (o && o->class_id == ClassID::GameObject && !o->is_destroyed()) ? static_cast<GameObject*>(o) : nullptr;
+}
+
+// Sends `message` to the GameObjects in g_scratch_ids (taken first: the scripts may destroy anything).
+void send_to_collected(VisibilityMessage message) {
+    if (g_scratch_ids.empty()) return;
+    std::vector<int32_t> ids;
+    ids.swap(g_scratch_ids);
+    if (g_hook)
+        for (int32_t id : ids)
+            if (GameObject* go = live_game_object(id)) g_hook(go, message);
+    ids.clear();
+    if (g_scratch_ids.empty()) g_scratch_ids.swap(ids);  // keep the capacity
+}
+
+void on_activity_changed(GameObject* go) {
+    if (!go || go->active_in_hierarchy()) return;
+    ++g_off_events;
+    if (g_visibility.stamp) visibility_game_object_off(go);
+}
+
+void enable_stamps() {
+    if (g_visibility.stamp) return;
+    g_visibility.stamp = true;
+    // Drawn before without stamps: this frame's draws may be partly unstamped too, so from the next frame on.
+    if (g_ever_rendered) g_stamps_valid_from = g_visibility.frame + (g_rendered ? 1 : 0);
+}
+
+}  // namespace
+
+void set_visibility_message_hook(VisibilityMessageHook hook) { g_hook = hook; }
+
+void visibility_track_became_messages() {
+    if (g_visibility.track) return;
+    g_visibility.track = true;
+    enable_stamps();
+}
+
+bool renderer_is_visible(const Renderer* r) {
+    if (!r) return false;
+    if (!g_visibility.stamp) enable_stamps();
+    if (g_stamps_valid_from != 0 && g_last_rendered < g_stamps_valid_from) return renderer_on(r);
+    // Drawn in the last frame that rendered, or already in this one. Disabled or inactive: invisible at once.
+    return r->seen_frame != 0 && r->seen_frame >= g_last_rendered && renderer_on(r);
+}
+
+void detail::visibility_entered(Renderer* r) { g_entered.push_back(r); }
+
+void visibility_note_render() {
+    if (!g_ever_rendered) add_game_object_activity_hook(on_activity_changed);
+    g_rendered = true;
+    g_ever_rendered = true;
+}
+
+uint64_t visibility_off_events() { return g_off_events; }
+
+bool visibility_after_cull() {
+    if (g_entered.empty()) return false;
+    // By id: the handlers may disable, destroy or make anything, and may render (a nested cull fills g_entered anew).
+    std::vector<int32_t> ids;
+    ids.reserve(g_entered.size());
+    for (Renderer* r : g_entered)
+        if (r) ids.push_back(r->instance_id);
+    g_entered.clear();
+    bool ran = false;
+    for (int32_t id : ids) {
+        Object* o = find_object(id);
+        auto* r = o && !o->is_destroyed() ? dynamic_cast<Renderer*>(o) : nullptr;
+        if (!r || r->destroying || !r->game_object || r->game_object->is_destroyed()) continue;
+        // Unity's order: in turn, each checked when its turn comes. One an earlier handler turned off still gets its
+        // message but doesn't become visible (its stamp was cleared with it).
+        if (r->visible_slot < 0 && r->seen_frame == g_visibility.frame && renderer_on(r)) set_add(r);
+        g_scratch_ids.push_back(r->game_object->instance_id);
+        send_to_collected(VisibilityMessage::BecameVisible);
+        ran = true;
+    }
+    return ran;
+}
+
+void visibility_frame_start() {
+    if (g_rendered) {
+        g_last_rendered = g_visibility.frame;
+        g_rendered = false;
+        if (g_visibility.track) {
+            for (size_t i = g_visible.size(); i-- > 0;) {
+                if (i >= g_visible.size()) continue;
+                Renderer* r = g_visible[i];
+                if (r->seen_frame == g_last_rendered && renderer_on(r)) continue;
+                set_remove(r);
+                if (r->game_object) g_scratch_ids.push_back(r->game_object->instance_id);
+            }
+            send_to_collected(VisibilityMessage::BecameInvisible);
+        }
+    }
+    if (++g_visibility.frame == 0) g_visibility.frame = 1;  // wrapped: 0 means "never drawn"
+}
+
+void visibility_renderer_off(Renderer* r) {
+    if (!r) return;
+    ++g_off_events;
+    r->seen_frame = 0;  // drawn again in this frame, it enters again
+    if (r->visible_slot < 0) return;
+    set_remove(r);
+    if (r->game_object) {
+        g_scratch_ids.push_back(r->game_object->instance_id);
+        send_to_collected(VisibilityMessage::BecameInvisible);
+    }
+}
+
+void visibility_game_object_off(GameObject* go) {
+    if (!go || !g_visibility.stamp) return;
+    bool any = false;
+    for (Component* c : go->components) {
+        auto* r = dynamic_cast<Renderer*>(c);
+        if (!r) continue;
+        r->seen_frame = 0;
+        if (r->visible_slot < 0) continue;
+        set_remove(r);
+        any = true;
+    }
+    if (!any) return;
+    g_scratch_ids.push_back(go->instance_id);
+    send_to_collected(VisibilityMessage::BecameInvisible);
+}
+
+void set_renderer_enabled(Renderer* r, bool enabled) {
+    if (!r) return;
+    r->enabled = enabled;
+    if (!enabled) visibility_renderer_off(r);
+}
+
+void visibility_forget(Renderer* r) {
+    if (!r) return;
+    ++g_off_events;
+    set_remove(r);
+    for (Renderer*& e : g_entered)
+        if (e == r) e = nullptr;
+}
+
+}  // namespace radical::render

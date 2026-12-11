@@ -1,0 +1,79 @@
+// Renderer visibility as Unity has it: Renderer.isVisible and OnBecameVisible / OnBecameInvisible, from the cameras'
+// culling (render_camera_scene_components), with no culling of their own.
+//
+// Unity's rules (the conformance probe `visibility`, recorded in Unity 6's player):
+// - A renderer becomes visible while a camera culls it in. OnBecameVisible goes to the scripts on its GameObject
+//   during that camera's cull, after Camera.onPreCull and before OnPreRender and the draw, and isVisible reads true
+//   from then on. Every camera that renders counts: an enabled one, one that renders into a RenderTexture, one a
+//   script renders with Camera.Render; a camera whose culling mask leaves the renderer's layer out doesn't.
+// - The messages for one cull go out in turn. A renderer that an earlier handler disabled still gets its
+//   OnBecameVisible, but doesn't become visible (isVisible false, and no OnBecameInvisible later).
+// - It stays visible while any camera draws it each frame. A frame in which no camera drew it makes it invisible at
+//   the start of the next frame, before that frame's FixedUpdate and Update (OnBecameInvisible, isVisible false).
+// - Disabling the renderer (a script or an animation), deactivating its GameObject or destroying it makes it
+//   invisible at once (OnBecameInvisible in that call). Enabled again in the same frame, the next camera that draws
+//   it makes it visible again.
+// - A renderer is invisible until it has been drawn once: isVisible is false in Awake, Start and the first frame's
+//   Update and LateUpdate.
+// - The messages go to every script on the GameObject, enabled or not; one returning IEnumerator runs as a coroutine.
+// - Not here yet: OnWillRenderObject (the probe's `willrender` case records Unity's calls).
+//
+// Cost: nothing until the game needs it. The cull stamps the renderers it draws (one store each) only once a script
+// has read isVisible or a script class with OnBecameVisible / OnBecameInvisible has been seen; the visible set and the
+// messages only in the second case. A game whose first isVisible read comes after frames were drawn unstamped gets
+// enabled && activeInHierarchy (Radical's earlier answer) until the next frame has been drawn.
+#pragma once
+
+#include <cstdint>
+
+namespace radical {
+class GameObject;
+}
+
+namespace radical::render {
+
+class Renderer;
+
+enum class VisibilityMessage : uint8_t { BecameVisible, BecameInvisible };
+
+// The player's side: sends `message` to the scripts on `go` (render can't run scripts itself).
+using VisibilityMessageHook = void (*)(GameObject* go, VisibilityMessage message);
+void set_visibility_message_hook(VisibilityMessageHook hook);
+
+// A script class with OnBecameVisible or OnBecameInvisible exists: stamps, the visible set and its messages from now on.
+void visibility_track_became_messages();
+
+// Renderer.isVisible (the first call turns the stamps on).
+bool renderer_is_visible(const Renderer* r);
+
+// The render side (renderer.cpp): a camera is drawing (a frame's camera or Camera.Render); its cull is done, before
+// OnPreRender and the draw: OnBecameVisible for what it culled in. Returns true if any script ran (the caller
+// rechecks what it is about to draw).
+void visibility_note_render();
+bool visibility_after_cull();
+
+// The player's side: the start of a frame, before its scripts (renderers no camera drew last frame turn invisible).
+void visibility_frame_start();
+
+// A renderer is disabled, its GameObject deactivated or it is being destroyed: invisible at once.
+void visibility_renderer_off(Renderer* r);
+void visibility_game_object_off(GameObject* go);
+// Every write of Renderer::enabled from the engine (the icall, animation): the off-transition above when it turns off.
+void set_renderer_enabled(Renderer* r, bool enabled);
+// A renderer's memory goes: forget it without messages.
+void visibility_forget(Renderer* r);
+// Counts renderers turned off (disabled, deactivated, destroyed) since start-up: a cull's list is rechecked after
+// scripts ran only when it moved.
+uint64_t visibility_off_events();
+
+namespace detail {
+struct VisibilityState {
+    uint32_t frame = 1;           // the player's frame, as visibility counts it (0 is "never drawn")
+    bool stamp = false;           // the cull stamps what it draws
+    bool track = false;           // visible set and OnBecameVisible/Invisible kept
+};
+extern VisibilityState g_visibility;
+void visibility_entered(Renderer* r);
+}  // namespace detail
+
+}  // namespace radical::render

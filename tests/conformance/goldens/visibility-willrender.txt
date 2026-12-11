@@ -1,0 +1,65 @@
+BEGIN visibility willrender
+A f=-1 In=0 Out=0 Off=0
+S f=-1 In=0 Out=0 Off=0
+U f=0 In=0 Out=0 Off=0
+L f=0 In=0 Out=0 Off=0
+M f=0 R:C1 In OnBecameVisible
+W f=0 R:C1 In camera=C1 isVisible=1
+W f=0 R:C2 In camera=C2 isVisible=1
+U f=1 In=1 Out=0 Off=0
+L f=1 In=1 Out=0 Off=0
+W f=1 R:C1 In camera=C1 isVisible=1
+W f=1 R:C2 In camera=C2 isVisible=1
+U f=2 In=1 Out=0 Off=0
+L f=2 In=1 Out=0 Off=0
+W f=2 R:C1 In camera=C1 isVisible=1
+W f=2 R:C2 In camera=C2 isVisible=1
+U f=3 In=1 Out=0 Off=0
+L f=3 In=1 Out=0 Off=0
+W f=3 R:C1 In camera=C1 isVisible=1
+W f=3 R:C2 In camera=C2 isVisible=1
+U f=4 In=1 Out=0 Off=0
+L f=4 In=1 Out=0 Off=0
+W f=4 R:C1 In camera=C1 isVisible=1
+W f=4 R:C2 In camera=C2 isVisible=1
+U f=5 In=1 Out=0 Off=0
+L f=5 In=1 Out=0 Off=0
+W f=5 R:C1 In camera=C1 isVisible=1
+W f=5 R:C2 In camera=C2 isVisible=1
+U f=6 In=1 Out=0 Off=0
+L f=6 In=1 Out=0 Off=0
+W f=6 R:C1 In camera=C1 isVisible=1
+W f=6 R:C2 In camera=C2 isVisible=1
+U f=7 In=1 Out=0 Off=0
+L f=7 In=1 Out=0 Off=0
+W f=7 R:C1 In camera=C1 isVisible=1
+W f=7 R:C2 In camera=C2 isVisible=1
+U f=8 In=1 Out=0 Off=0
+L f=8 In=1 Out=0 Off=0
+W f=8 R:C1 In camera=C1 isVisible=1
+W f=8 R:C2 In camera=C2 isVisible=1
+U f=9 In=1 Out=0 Off=0
+L f=9 In=1 Out=0 Off=0
+W f=9 R:C1 In camera=C1 isVisible=1
+W f=9 R:C2 In camera=C2 isVisible=1
+U f=10 In=1 Out=0 Off=0
+L f=10 In=1 Out=0 Off=0
+W f=10 R:C1 In camera=C1 isVisible=1
+W f=10 R:C2 In camera=C2 isVisible=1
+U f=11 In=1 Out=0 Off=0
+L f=11 In=1 Out=0 Off=0
+W f=11 R:C1 In camera=C1 isVisible=1
+W f=11 R:C2 In camera=C2 isVisible=1
+U f=12 In=1 Out=0 Off=0
+L f=12 In=1 Out=0 Off=0
+W f=12 R:C1 In camera=C1 isVisible=1
+W f=12 R:C2 In camera=C2 isVisible=1
+U f=13 In=1 Out=0 Off=0
+L f=13 In=1 Out=0 Off=0
+W f=13 R:C1 In camera=C1 isVisible=1
+W f=13 R:C2 In camera=C2 isVisible=1
+U f=14 In=1 Out=0 Off=0
+L f=14 In=1 Out=0 Off=0
+W f=14 R:C1 In camera=C1 isVisible=1
+W f=14 R:C2 In camera=C2 isVisible=1
+END

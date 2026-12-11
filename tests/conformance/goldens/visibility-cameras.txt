@@ -1,0 +1,41 @@
+BEGIN visibility cameras
+A f=-1 A=0 B=0 X=0 T=0
+S f=-1 A=0 B=0 X=0 T=0
+U f=0 A=0 B=0 X=0 T=0
+L f=0 A=0 B=0 X=0 T=0
+M f=0 R:C3 T OnBecameVisible isVisible=1 enabled=1
+M f=0 R:C1 A OnBecameVisible isVisible=1 enabled=1
+M f=0 R:C2 B OnBecameVisible isVisible=1 enabled=1
+U f=1 A=1 B=1 X=0 T=1
+L f=1 A=1 B=1 X=0 T=1
+U f=2 A=1 B=1 X=0 T=1
+L f=2 A=1 B=1 X=0 T=1
+U f=3 A=1 B=1 X=0 T=1
+L f=3 A=1 B=1 X=0 T=1
+M f=3 E B OnBecameInvisible isVisible=0 enabled=1
+U f=4 A=1 B=0 X=0 T=1
+L f=4 A=1 B=0 X=0 T=1
+U f=5 A=1 B=0 X=0 T=1
+L f=5 A=1 B=0 X=0 T=1
+M f=5 R:C2 B OnBecameVisible isVisible=1 enabled=1
+U f=6 A=1 B=1 X=0 T=1
+L f=6 A=1 B=1 X=0 T=1
+U f=7 A=1 B=1 X=0 T=1
+L f=7 A=1 B=1 X=0 T=1
+M f=7 E A OnBecameInvisible isVisible=0 enabled=1
+U f=8 A=0 B=1 X=0 T=1
+L f=8 A=0 B=1 X=0 T=1
+U f=9 A=0 B=1 X=0 T=1
+L f=9 A=0 B=1 X=0 T=1
+M f=9 R:C1 A OnBecameVisible isVisible=1 enabled=1
+U f=10 A=1 B=1 X=0 T=1
+L f=10 A=1 B=1 X=0 T=1
+U f=11 A=1 B=1 X=0 T=1
+L f=11 A=1 B=1 X=0 T=1
+U f=12 A=1 B=1 X=0 T=1
+L f=12 A=1 B=1 X=0 T=1
+U f=13 A=1 B=1 X=0 T=1
+L f=13 A=1 B=1 X=0 T=1
+U f=14 A=1 B=1 X=0 T=1
+L f=14 A=1 B=1 X=0 T=1
+END

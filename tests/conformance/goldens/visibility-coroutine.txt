@@ -1,0 +1,42 @@
+BEGIN visibility coroutine
+A f=-1 In=0 Mover=0
+S f=-1 In=0 Mover=0
+U f=0 In=0 Mover=0
+L f=0 In=0 Mover=0
+M f=0 R:C1 In OnBecameVisible step=0 isVisible=1
+M f=0 R:C1 Mover OnBecameVisible step=0 isVisible=1
+U f=1 In=1 Mover=1
+M f=1 U In OnBecameVisible step=1 isVisible=1
+M f=1 U Mover OnBecameVisible step=1 isVisible=1
+L f=1 In=1 Mover=1
+U f=2 In=1 Mover=1
+L f=2 In=1 Mover=1
+U f=3 In=1 Mover=1
+L f=3 In=1 Mover=1
+M f=3 E Mover OnBecameInvisible step=0 isVisible=0
+U f=4 In=1 Mover=0
+L f=4 In=1 Mover=0
+U f=5 In=1 Mover=0
+M f=5 U Mover OnBecameInvisible step=1 isVisible=0
+L f=5 In=1 Mover=0
+U f=6 In=1 Mover=0
+L f=6 In=1 Mover=0
+M f=6 R:C1 Mover OnBecameVisible step=0 isVisible=1
+U f=7 In=1 Mover=1
+M f=7 U Mover OnBecameVisible step=1 isVisible=1
+L f=7 In=1 Mover=1
+U f=8 In=1 Mover=1
+L f=8 In=1 Mover=1
+U f=9 In=1 Mover=1
+L f=9 In=1 Mover=1
+U f=10 In=1 Mover=1
+L f=10 In=1 Mover=1
+U f=11 In=1 Mover=1
+L f=11 In=1 Mover=1
+U f=12 In=1 Mover=1
+L f=12 In=1 Mover=1
+U f=13 In=1 Mover=1
+L f=13 In=1 Mover=1
+U f=14 In=1 Mover=1
+L f=14 In=1 Mover=1
+END

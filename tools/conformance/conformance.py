@@ -272,13 +272,23 @@ def cmd_goldens(a):
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
         # -batchmode -nographics: no window, no GPU; the project has Unity's audio off and the Runner mutes the
-        # listener. The player's working directory is the run folder.
-        cmd = [str(exe), "-batchmode", "-nographics", "-logFile", str(logs / f"unity-{r['id']}.log"),
-               "-conf-probe", r["probe"], "-conf-case", r.get("case", "default"), "-conf-out", str(tmp),
-               "-conf-fps", str(r["fps"])]
-        try:
-            subprocess.run(cmd, cwd=str(tmp.parent), timeout=180, creationflags=flags(BELOW_NORMAL))
-        except subprocess.TimeoutExpired:
+        # listener. The player's working directory is the run folder. A "graphics" run needs cameras that render
+        # (Renderer.isVisible), so the player gets its GPU and a window, on a desktop of its own that nobody sees
+        # (hidden_launch.py).
+        conf = ["-logFile", str(logs / f"unity-{r['id']}.log"),
+                "-conf-probe", r["probe"], "-conf-case", r.get("case", "default"), "-conf-out", str(tmp),
+                "-conf-fps", str(r["fps"])]
+        if r.get("graphics"):
+            ok = run_on_hidden_desktop([str(exe), "-screen-fullscreen", "0", "-screen-width", "320",
+                                        "-screen-height", "180"] + conf, tmp.parent, 180)
+        else:
+            try:
+                subprocess.run([str(exe), "-batchmode", "-nographics"] + conf, cwd=str(tmp.parent), timeout=180,
+                               creationflags=flags(BELOW_NORMAL))
+                ok = True
+            except subprocess.TimeoutExpired:
+                ok = False
+        if not ok:
             print(f"  {r['id']}: Unity's player timed out")
             failed += 1
             continue
@@ -293,6 +303,16 @@ def cmd_goldens(a):
         print(f"  {r['id']}: {len(text.splitlines())} lines" + ("" if old is None else
                                                                " (unchanged)" if old == text else " (CHANGED)"))
     sys.exit(1 if failed else 0)
+
+
+def run_on_hidden_desktop(argv, cwd, timeout_s):
+    """Runs a player that renders where nobody sees it. False on timeout."""
+    if os.name != "nt":
+        fail("graphics runs record goldens on Windows only")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import hidden_launch
+    with hidden_launch.HiddenProcess(argv, cwd) as p:
+        return p.wait(timeout_s) is not None
 
 
 # ---- build: Radical's direct-Mono pipeline and dn2cpp on the player's assemblies -------------------------------------

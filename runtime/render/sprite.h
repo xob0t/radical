@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,9 @@ public:
     bool enabled = true;
     bool force_rendering_off = false;
     bool receive_shadows = true;
+    // Visibility (visibility.h): the last frame a camera drew it (0: never), its place in the visible set (-1: out).
+    uint32_t seen_frame = 0;
+    int32_t visible_slot = -1;
     bool has_property_block = false;
     bool has_custom_bounds = false;
     bool has_primary_shared_ = false;
@@ -344,7 +348,11 @@ Material* default_sprite_material();
 
 // Renders all active SpriteRenderers, MeshRenderers, and ScreenSpaceCamera/WorldSpace Canvases
 // visible to `cam` in Unity sorting order (sorting layer -> sorting order -> render queue -> depth).
-void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1);
+// `after_cull`, if given, runs once the camera's cull is over and before anything is drawn (render_frame: OnPreRender,
+// the target, the clear, the queued draws); false stops the camera (it went in a script). It runs on every path,
+// whether or not the camera culls anything in.
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1,
+                                    const std::function<bool()>* after_cull = nullptr);
 
 // The mesh of a sprite drawn in Tiled mode at `target_size` (local units, around the pivot): the borders keep their
 // size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).
