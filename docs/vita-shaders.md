@@ -122,7 +122,7 @@ TMP's programs assume Unity 6's TMP meshes: `TEXCOORD0` is (u, v, 0, scale), neg
 
 ## Verifying
 
-- `tools/vita-engine/build.sh --gpu-bench` builds the GXM fill benchmark (`hosts/vita/gpu_bench.cpp`) in place of the probes, and `tools/vita-console/run.py probes` runs it on a console. It measures what a 960x544 pass costs the GPU by shader shape (constant, Sprites/Default, two textures, dependent read, alpha cut, arithmetic, Amplify Color's LUT), by precision (as written, `fastprecision`, half), by source (size, BC3, linear, render target, point vs bilinear), by target (depth/stencil in CDRAM or LPDDR, none, R8, the back buffer), and what a scene costs on its own. It also reads back the precision probes. Only a console's times mean anything; Vita3K checks that it draws.
+- `tools/vita-engine/build.sh --gpu-bench` builds the GXM fill benchmark (`hosts/vita/gpu_bench.cpp`) in place of the probes, and `tools/vita-console/run.py probes` runs it on a console. It measures what a 960x544 pass costs the GPU by shader shape (constant, Sprites/Default, two textures, dependent read, alpha cut, arithmetic, Amplify Color's LUT), by precision (as written, `fastprecision`, half), by source (size, BC3, with and without a mip chain, linear, render target, point vs bilinear), by target (depth/stencil in CDRAM or LPDDR, none, R8, the back buffer), and what a scene costs on its own. It also reads back the precision probes, and the mip probes: a chain whose levels are each one colour, drawn at 1:1 to 8:1, must read the level that size picks. Only a console's times mean anything; Vita3K checks that it draws.
 
 - `ctest --test-dir build -R cg_programs` checks:
   - the manifest's rules;
