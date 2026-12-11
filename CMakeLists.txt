@@ -545,15 +545,19 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
-    radical_add_test(object
-      SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
-              runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
-      LIBS radical_native_thread winmm)
+    foreach(t object object_cast)
+      radical_add_test(${t}
+        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+                runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
+        LIBS radical_native_thread winmm)
+    endforeach()
   else()
-    radical_add_test(object
-      SOURCES tests/core/object_test.cpp runtime/core/object.cpp runtime/core/log.cpp
-              runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
-      LIBS radical_native_thread)
+    foreach(t object object_cast)
+      radical_add_test(${t}
+        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+                runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
+        LIBS radical_native_thread)
+    endforeach()
   endif()
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp

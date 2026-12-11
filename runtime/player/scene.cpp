@@ -426,7 +426,7 @@ void dont_destroy_on_load(Object* obj) {
     if (!obj) return;
     GameObject* go = nullptr;
     if (obj->class_id == ClassID::GameObject) go = static_cast<GameObject*>(obj);
-    else if (auto* c = dynamic_cast<Component*>(obj)) go = c->game_object;
+    else if (auto* c = fast_object_cast<Component>(obj)) go = c->game_object;
     if (!go) return;
     if (Transform* t = go->transform(); t && t->parent) {
         RWARN("scene", "DontDestroyOnLoad only works for root GameObjects or components on root GameObjects ('%s')",

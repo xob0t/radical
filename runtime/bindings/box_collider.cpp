@@ -91,7 +91,7 @@ Object* load_box(ser::ObjectHandle h) {
 Component* make_box() { return new BoxCollider(); }
 
 Component* clone_box(const Component* src) {
-    auto* s = dynamic_cast<const BoxCollider*>(src);
+    auto* s = fast_object_cast<BoxCollider>(src);
     if (!s) return nullptr;
     auto* c = new BoxCollider();
     c->enabled = s->enabled;

@@ -37,16 +37,16 @@ void Font::resolve_refs() {
     if (refs_resolved_) return;
     refs_resolved_ = true;
     if (!ref_file) return;
-    if (auto* m = dynamic_cast<render::Material*>(assets::load(ref_file, material_ref))) material_id_ = m->instance_id;
-    if (auto* t = dynamic_cast<render::Texture2D*>(assets::load(ref_file, texture_ref))) texture_id_ = t->instance_id;
+    if (auto* m = fast_object_cast<render::Material>(assets::load(ref_file, material_ref))) material_id_ = m->instance_id;
+    if (auto* t = fast_object_cast<render::Texture2D>(assets::load(ref_file, texture_ref))) texture_id_ = t->instance_id;
     for (const u::PPtr& p : fallback_refs)
-        if (auto* fb = dynamic_cast<Font*>(assets::load(ref_file, p)); fb && fb != this)
+        if (auto* fb = fast_object_cast<Font>(assets::load(ref_file, p)); fb && fb != this)
             fallback_ids_.push_back(fb->instance_id);
 }
 
 render::Material* Font::material() {
     resolve_refs();
-    return material_id_ ? dynamic_cast<render::Material*>(find_object(material_id_)) : nullptr;
+    return material_id_ ? fast_object_cast<render::Material>(find_object(material_id_)) : nullptr;
 }
 
 void Font::set_material(render::Material* m) {
@@ -56,7 +56,7 @@ void Font::set_material(render::Material* m) {
 
 render::Texture2D* Font::texture() {
     resolve_refs();
-    return texture_id_ ? dynamic_cast<render::Texture2D*>(find_object(texture_id_)) : nullptr;
+    return texture_id_ ? fast_object_cast<render::Texture2D>(find_object(texture_id_)) : nullptr;
 }
 
 void Font::set_texture_for_test(render::Texture2D* t) {
@@ -68,7 +68,7 @@ std::vector<Font*> Font::fallbacks() {
     resolve_refs();
     std::vector<Font*> out;
     for (int32_t id : fallback_ids_)
-        if (auto* f = dynamic_cast<Font*>(find_object(id)); f && f != this) out.push_back(f);
+        if (auto* f = fast_object_cast<Font>(find_object(id)); f && f != this) out.push_back(f);
     return out;
 }
 

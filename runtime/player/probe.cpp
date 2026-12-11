@@ -248,7 +248,7 @@ void probe_resources() {
         check(clip && class_name(clip) == "UnityEngine.AudioClip", "Load(\"%s\", AudioClip) -> %s", apath.c_str(),
               class_name(clip).c_str());
         auto* native = clip ? object_from_ptr(managed::cached_ptr(clip)) : nullptr;
-        auto* nc = dynamic_cast<AudioClip*>(native);
+        auto* nc = fast_object_cast<AudioClip>(native);
         float len = unbox<float>(get(clip, "get_length"));
         check(nc && len == nc->length && len > 0, "AudioClip.length = %.6g s (data %.6g)", len, nc ? nc->length : -1.0f);
         if (nc)
@@ -282,7 +282,7 @@ void probe_audio() {
     AudioClip* data_clip = nullptr;
     for (size_t i = 0; rm && i < rm->container.size() && !data_clip; i++) {
         serialize::ObjectHandle h = assets::db().resolve(ggm, rm->container[i].object);
-        if (h && h.class_id() == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
+        if (h && h.class_id() == 83) data_clip = fast_object_cast<AudioClip>(assets::load(h));
     }
     check(data_clip && !data_clip->resource.empty(), "the data's Resources have an AudioClip with a bank");
     if (!data_clip || data_clip->resource.empty()) return;

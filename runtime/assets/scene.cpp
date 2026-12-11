@@ -118,7 +118,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
-        auto* c = dynamic_cast<Component*>(o);
+        auto* c = fast_object_cast<Component>(o);
         if (!c || !o->is_component()) {
             RWARN("scene", "GameObject '%s': component (%d, %lld) is not a component", go->name.c_str(), p.file_id,
                   (long long)p.path_id);
@@ -126,7 +126,7 @@ Object* load_game_object(ser::ObjectHandle h) {
         }
         go->add_component(c, false);
     }
-    if (go->components.empty() || !dynamic_cast<Transform*>(go->components[0]))
+    if (go->components.empty() || !fast_object_cast<Transform>(go->components[0]))
         RWARN("scene", "GameObject '%s': first component is not a Transform", go->name.c_str());
     return go;
 }
@@ -142,11 +142,11 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_rotation = {d.local_rotation.x, d.local_rotation.y, d.local_rotation.z, d.local_rotation.w};
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
-    t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    t->parent = fast_object_cast<Transform>(load(h.file, d.father));
     if (t->parent) bump_transform_reparent_generation();
     if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
-        if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
+        if (auto* c = fast_object_cast<Transform>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
     if (defer_prefab && t->game_object) g_deferred_active_gos.push_back(t->game_object);
     return t;
@@ -168,11 +168,11 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->size_delta = {d.size_delta.x, d.size_delta.y};
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
-    t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    t->parent = fast_object_cast<Transform>(load(h.file, d.father));
     if (t->parent) bump_transform_reparent_generation();
     if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
-        if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
+        if (auto* c = fast_object_cast<Transform>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
     if (defer_prefab && t->game_object) g_deferred_active_gos.push_back(t->game_object);
     return t;
@@ -284,7 +284,7 @@ Object* load_animator(ser::ObjectHandle h) {
     a->write_defaults_on_disable = d.write_defaults_on_disable;
     adopt(h, a);
     a->set_avatar(load(h.file, d.avatar));
-    a->controller = dynamic_cast<RuntimeAnimatorController*>(load(h.file, d.controller));
+    a->controller = fast_object_cast<RuntimeAnimatorController>(load(h.file, d.controller));
     a->ensure_initialized();
     attach(h, d.game_object);
     return a;
@@ -398,7 +398,7 @@ void discover_postprocess_shaders(ser::SerializedFile* file, const std::string& 
 Object* load_mono_behaviour(ser::ObjectHandle h) {
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
-    auto* script = dynamic_cast<MonoScript*>(load(h.file, d.script));
+    auto* script = fast_object_cast<MonoScript>(load(h.file, d.script));
     if (!script || !script->script_class) {
         // Unity keeps a behaviour whose script is missing, without an instance.
         RWARN("scene", "%s path id %lld: MonoBehaviour with a missing script (%s)", h.file->name().c_str(),
@@ -534,7 +534,7 @@ bool load_scene(int index, LoadedScene& out) {
             } file_guard{prev_file};
             for (const ser::ObjectInfo& o : f->objects()) {
                 Object* obj = load(ser::ObjectHandle{f, &o});
-                if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+                if (auto* go = fast_object_cast<GameObject>(obj)) out.game_objects.push_back(go);
             }
         }
         // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
@@ -544,10 +544,10 @@ bool load_scene(int index, LoadedScene& out) {
         std::unordered_set<Object*> seen_standalone;
         for (const ser::ObjectInfo& o : f->objects()) {
             Object* obj = load(ser::ObjectHandle{f, &o});
-            if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
+            if (!obj || obj->persistent_asset || fast_object_cast<GameObject>(obj)) continue;
             if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
                 if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
-                    if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) {
+                    if (auto* mb = fast_object_cast<MonoBehaviour>(obj)) {
                         // Unity's instance IDs of loaded objects rise in file order (MonoBehaviour::load_order).
                         static uint64_t next_load_order = 0;
                         mb->load_order = ++next_load_order;

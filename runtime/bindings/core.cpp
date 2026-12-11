@@ -461,7 +461,7 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
         for (Transform* c : t->children)
             if (c && c->game_object) children.push_back(c->game_object->instance_id);
         for (int32_t id : children)
-            received |= broadcast_message(dynamic_cast<GameObject*>(find_object(id)), name, value);
+            received |= broadcast_message(fast_object_cast<GameObject>(find_object(id)), name, value);
     }
     return received;
 }
@@ -477,7 +477,7 @@ void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, 
             g = t && t->parent ? t->parent->game_object : nullptr;
         }
         for (int32_t id : ancestors)
-            if (auto* g = dynamic_cast<GameObject*>(find_object(id)))
+            if (auto* g = fast_object_cast<GameObject>(find_object(id)))
                 received |= player::send_message(g, name, value, 1);
     } else {
         received = broadcast_message(go, name, value);
@@ -570,33 +570,46 @@ RADICAL_ICALL("UnityEngine.Component::GetComponentsForListInternal_Injected(Syst
     return_components(out, k, false, result_list);
 }
 
-// An engine Behaviour Radical doesn't model is a Placeholder that keeps its enabled state (Placeholder::enabled).
-static Placeholder* behaviour_placeholder(intptr_t self) {
-    auto* p = object_cast<Placeholder>(self);
-    return p && p->enabled >= 0 ? p : nullptr;
+// A Behaviour's enabled state: Behaviour::enabled, or for an engine Behaviour Radical doesn't model, its Placeholder's
+// (Placeholder::enabled, -1 for a placeholder that isn't a Behaviour). One object lookup and class_id tests, no RTTI:
+// these run for every enabled / isActiveAndEnabled read a script makes.
+struct BehaviourEnabled {
+    Component* component = nullptr;  // null: not a Behaviour (or a destroyed one)
+    int8_t* placeholder_enabled = nullptr;
+    bool* enabled = nullptr;
+    bool get() const { return placeholder_enabled ? *placeholder_enabled != 0 : *enabled; }
+};
+
+static BehaviourEnabled behaviour_enabled(intptr_t self) {
+    BehaviourEnabled out;
+    Object* o = object_from_ptr(self);
+    if (Placeholder* p = fast_object_cast<Placeholder>(o)) {
+        if (p->enabled >= 0) out.component = p, out.placeholder_enabled = &p->enabled;
+    } else if (Behaviour* b = fast_object_cast<Behaviour>(o)) {
+        out.component = b, out.enabled = &b->enabled;
+    }
+    return out;
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_enabled_Injected(System.IntPtr)", bool, behaviour_get_enabled, (intptr_t self)) {
-    if (Placeholder* p = behaviour_placeholder(self)) return p->enabled != 0;
-    Behaviour* b = object_cast<Behaviour>(self);
-    return b && b->enabled;
+    const BehaviourEnabled e = behaviour_enabled(self);
+    return e.component && e.get();
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.Boolean)", void, behaviour_set_enabled,
               (intptr_t self, bool enabled)) {
-    if (Placeholder* p = behaviour_placeholder(self)) {
-        p->enabled = enabled ? 1 : 0;
+    const BehaviourEnabled e = behaviour_enabled(self);
+    if (e.placeholder_enabled) {
+        *e.placeholder_enabled = enabled ? 1 : 0;
         return;
     }
-    player::set_behaviour_enabled(object_cast<Behaviour>(self), enabled);
+    player::set_behaviour_enabled(static_cast<Behaviour*>(e.component), enabled);
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.IntPtr)", bool,
               behaviour_get_is_active_and_enabled, (intptr_t self)) {
-    if (Placeholder* p = behaviour_placeholder(self))
-        return p->enabled != 0 && player::active_in_hierarchy_for_scripts(p->game_object);
-    Behaviour* b = object_cast<Behaviour>(self);
-    return b && b->enabled && player::active_in_hierarchy_for_scripts(b->game_object);
+    const BehaviourEnabled e = behaviour_enabled(self);
+    return e.component && e.get() && player::active_in_hierarchy_for_scripts(e.component->game_object);
 }
 
 RADICAL_ICALL("UnityEngine.MonoBehaviour::IsObjectMonoBehaviour_Injected(System.IntPtr)", bool, mono_behaviour_is,

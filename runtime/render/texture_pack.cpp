@@ -475,7 +475,7 @@ Reread reread_of(const TextAsset* text) {
     serialize::ObjectHandle h = assets::handle_of(text);
     if (!h) return nullptr;
     return [h](std::vector<uint8_t>& storage, const uint8_t*& d, size_t& n) {
-        auto* t = dynamic_cast<TextAsset*>(assets::load(h));
+        auto* t = fast_object_cast<TextAsset>(assets::load(h));
         if (!t) return false;
         if (t->is_lazy()) {
             const size_t sz = t->byte_size();

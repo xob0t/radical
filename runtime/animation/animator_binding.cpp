@@ -698,7 +698,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
             }
             s.discrete = true;
         } else if (b.attribute == kEnabled && comp->class_id != ClassID::Placeholder &&
-                   (dynamic_cast<Behaviour*>(comp) || is_renderer(comp))) {
+                   (fast_object_cast<Behaviour>(comp) || is_renderer(comp))) {
             s.kind = is_renderer(comp) ? Kind::RendererEnabled : Kind::BehaviourEnabled;
         } else if (auto it = properties().find(prop_key(cid, b.attribute)); it != properties().end()) {
             if (it->second.is_field) {
@@ -765,7 +765,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t 
     } else {
         auto it = rt.paths.find(b.path);
         if (it == rt.paths.end()) return -1;  // nothing at that path (Unity skips it too)
-        t = dynamic_cast<Transform*>(find_object(it->second));
+        t = fast_object_cast<Transform>(find_object(it->second));
     }
     Il2CppClass* sk = b.type_id == 114 ? clip.resolve_binding_script(binding_index) : nullptr;
     return bind_one_resolved(rt, t, b, sk);

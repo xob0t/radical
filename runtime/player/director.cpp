@@ -173,7 +173,7 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
     if (out.empty()) {
         Il2CppObject* infinite = nullptr;
         read_field_val(track_obj, "m_InfiniteClip", &infinite);
-        auto* clip = dynamic_cast<AnimationClip*>(object_from_ptr(managed::cached_ptr(infinite)));
+        auto* clip = fast_object_cast<AnimationClip>(object_from_ptr(managed::cached_ptr(infinite)));
         if (clip && clip->length > 0.0f) {
             // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time (less the offset) over the
             // whole timeline, held at its ends by the clip's own sampling.
@@ -205,8 +205,8 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
 void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
     PlayableDirector::AnimationTrackState st;
     Object* bound = track_binding(pd, track_obj);
-    Animator* animator = dynamic_cast<Animator*>(bound);
-    if (auto* go = dynamic_cast<GameObject*>(bound))
+    Animator* animator = fast_object_cast<Animator>(bound);
+    if (auto* go = fast_object_cast<GameObject>(bound))
         for (Component* c : go->components)
             if (c && c->class_id == ClassID::Animator && !c->destroying) {
                 animator = static_cast<Animator*>(c);
@@ -248,7 +248,7 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                 double local = 0.0;
                 float w = 1.0f;
                 if (!anim::timeline_clip_at(c, t, at_end, local, w) || w <= 0.0f) continue;
-                auto* clip = dynamic_cast<AnimationClip*>(find_object(c.clip_id));
+                auto* clip = fast_object_cast<AnimationClip>(find_object(c.clip_id));
                 if (!clip || clip->length <= 0.0f) continue;
                 const double len = clip->length;
                 // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
@@ -270,7 +270,7 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
         }
     }
     for (auto& [animator_id, layers] : poses) {
-        auto* a = dynamic_cast<Animator*>(find_object(animator_id));
+        auto* a = fast_object_cast<Animator>(find_object(animator_id));
         if (!a || a->destroying) continue;
         anim::set_timeline_pose(a, pd_id, std::move(layers));
         if (sync) anim::apply_timeline_now(a);
@@ -286,7 +286,7 @@ void release_animation_tracks(PlayableDirector* pd) {
     std::vector<int32_t> animators;
     for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
     for (int32_t aid : animators) {
-        anim::release_timeline(dynamic_cast<Animator*>(find_object(aid)), pd_id);
+        anim::release_timeline(fast_object_cast<Animator>(find_object(aid)), pd_id);
         if (!live_director(pd_id)) return;
     }
 }
@@ -319,7 +319,7 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
                 Object* value = b.value_id ? find_object(b.value_id) : nullptr;
                 GameObject* target = nullptr;
                 if (value && value->class_id == ClassID::GameObject) target = static_cast<GameObject*>(value);
-                else if (auto* c = dynamic_cast<Component*>(value)) target = c->game_object;
+                else if (auto* c = fast_object_cast<Component>(value)) target = c->game_object;
                 if (target && !target->destroyed) act_state.target_id = target->instance_id;
                 break;
             }
@@ -501,7 +501,7 @@ bool release_graph(PlayableDirector* pd) {
         std::vector<int32_t> animators;
         for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
         for (int32_t aid : animators) {
-            auto* a = dynamic_cast<Animator*>(find_object(aid));
+            auto* a = fast_object_cast<Animator>(find_object(aid));
             if (a && anim::timeline_director(a) == pd_id && a->game_object &&
                 !g_unloading_scenes.count(a->game_object->scene_handle))
                 anim::apply_timeline_now(a);

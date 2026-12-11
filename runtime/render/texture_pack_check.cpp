@@ -171,7 +171,7 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
     for (int k = 0; k < sources; k++) {
         const ManifestSource& src = man.sources[size_t(k)];
         serialize::ObjectHandle h = find_source(src);
-        auto* text = h ? dynamic_cast<TextAsset*>(assets::load(h)) : nullptr;
+        auto* text = h ? fast_object_cast<TextAsset>(assets::load(h)) : nullptr;
         if (!text) {
             fail_all(k, "no TextAsset in the game's data has its bytes (" + std::to_string(src.size) + " bytes, SHA-256 " +
                             hex(src.sha256, 32).substr(0, 16) + "...)");

@@ -629,7 +629,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
                         continue;
                     }
                 }
-                auto* sh = dynamic_cast<render::Shader*>(assets::load(h));
+                auto* sh = fast_object_cast<render::Shader>(assets::load(h));
                 if (!sh || sh->is_destroyed() || !sh->data) continue;
                 keep.push_back(sh->data);
                 wanted.push_back({sh->data.get(), &e});
