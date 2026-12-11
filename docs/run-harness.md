@@ -38,6 +38,8 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | `RADICAL_PHYSICS2D_LOG=1` | every Physics2D trigger and collision event (Stay too) in the log; without it, the first 64 Enter/Exit events | `runtime/physics2d/world.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | wraps implemented icalls in counting thunks for `icall-report.txt` (default `1` on PC; default `0` on PS Vita where implemented icalls are bound directly; `RADICAL_ICALL_TRACE` forces counting on; stubbed icalls are always counted) | `runtime/scripting/icalls.cpp` |
 | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
+| `RADICAL_FIRST_USE_TRACE=<file>` | the first-use trace: what the game loads, the texels it reads, the shader variants it makes and the audio banks it opens after a scene's own objects are in ("First-use lists" below) | `runtime/player/first_use.cpp` |
+| `RADICAL_FIRST_USE=<file>` or `=none` | the first-use list to load with each listed scene; unset, `<data>/radical-first-use.txt` when the data folder has one; `none` or `0` turns it off | `runtime/player/first_use.cpp` |
 | `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox`; a `frame <n> load-scene <build index>` line loads a build scene through the engine's loader (no game method, so no allowlist entry); a `frame <n> gc-collect` line runs a full collection of the managed heap (no allowlist entry either). On the PS Vita the harness works only in a VPK built with `--vita-test-controls` (docs/vita-game.md, the host); there a run with `RADICAL_TEST_CALLS` saves in `<out>/sandbox/<product>`, the harness's sandbox, so its calls never touch the player's saves | `runtime/player/test_calls.h` |
 | `RADICAL_TEST_CALLS_ALLOW=<entries>` or `=@<file>` | the methods `RADICAL_TEST_CALLS` may call, each by its exact signature (`Namespace.Class.method(iib)`: `i` int32, `b` bool; entries split by `;`, `,` or white space). Unset or empty, every call is refused: the engine allows nothing by itself, the port names what its run needs | `runtime/player/test_calls.h` |
 
@@ -46,6 +48,18 @@ Relative paths in these are resolved against the folder radical.exe is started f
 ## What a run leaves
 
 Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), `run/frames.tsv` (per-frame times), `run/state.tsv` with `RADICAL_STATE_HASH`, the sandbox the game saved into (`sandbox/`), and the screenshots.
+
+## First-use lists
+
+A port's routes make the same first uses on every run: the first `Resources.Load` of a menu's data, an attack's sprites, a prefab's first spawn. A first-use list names them so the engine loads them during the scene's own load, not on a visible frame. The whole mechanism is in [first-use.md](first-use.md); a port's cycle is:
+
+1. **Record.** Run each route with `RADICAL_FIRST_USE_TRACE=<file>`, one trace per run, on a device that draws (Windows' D3D11, hidden). A null-renderer run reads no texels, so its trace has no texture rows. Add traces from the device the list is for (a console's runs with the same variable), since what only that device does is only in its traces.
+2. **Merge.** `python -I tools/first_use.py make <trace>... -o radical-first-use.txt` merges them into one list in first-use order. The same traces always give the same list. `make` refuses traces that load objects but read no texels unless `--allow-no-textures`.
+3. **Ship.** The port keeps the list with its data and stages it as `<data>/radical-first-use.txt`, which the engine reads by default. `RADICAL_FIRST_USE=<file>` points at another, and `=none` runs without one.
+4. **Check.** Run a route with the list and its trace on, then `python -I tools/first_use.py lazy <trace> --fail`: it prints the storage reads still left to the game's frames and exits 1 if there are any. `audit <trace> --min-ms 5` ranks what each scene's first uses cost.
+5. **Retrace** when the routes, the game's data or the port's passes and compat change. The engine uses a line only while the data still has an object of the recorded class and serialized size at that file and path ID, so a stale list degrades to the game's own lazy loads rather than loading the wrong object.
+
+First-use traces are not icall traces or state hashes: they measure loads and reads, not behaviour.
 
 ## State hash
 
