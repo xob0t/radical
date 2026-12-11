@@ -61,7 +61,6 @@ its SHA-256 for the probe's texture-pack check, and is removed after the run. Pa
 """
 
 import argparse
-import ftplib
 import hashlib
 import json
 import os
@@ -109,6 +108,30 @@ from run_metrics import (  # noqa: E402,F401
     format_ab_summary,
 )
 
+# Deploy and its FTP helpers (tree listing, streamed SHA-256, eboot swap) live in console_deploy.py; re-exported
+# here like run_metrics.
+from console_deploy import (  # noqa: E402,F401
+    EBOOT_MAX_BYTES,
+    PROMOTER_FILES,
+    plain_entries,
+    remove_if_present,
+    _ManifestTooLarge,
+    stream_sha256_or_none,
+    _IncompleteListing,
+    _EbootSwapFailed,
+    list_tree,
+    _is_promoter_extra,
+    _hash_order_key,
+    _iter_remote_sha256,
+    _put_vpk_entry,
+    _rename_checked,
+    _FTP_ERRORS,
+    _atomic_replace_eboot,
+    _ensure_apps_stopped,
+    _compare_non_eboot,
+    deploy_vpk,
+)
+
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
 PROBE_REQUEST = "ux0:radical-data/texture-pack.request"
@@ -118,23 +141,7 @@ BACKUP_MANIFEST = "backup-manifest.json"
 MANIFEST_MAX_BYTES = 64 << 20        # runtime/render/texture_pack.cpp & hosts/vita/main.cpp: 64 MiB limit
 PROBE_MANIFEST_MAX_BYTES = MANIFEST_MAX_BYTES
 PROBE_REQUEST_MAX_BYTES = 399        # hosts/vita/main.cpp: char buf[400], fread(..., sizeof buf - 1, ...)
-EBOOT_MAX_BYTES = 256 << 20          # safety cap for streaming eboot.bin hash over FTP
 SHADER_CACHE_MAX_BYTES = 64 << 20    # safety cap for streaming shader-cache.bin hash over FTP
-# Exact set of files Vita's promoter (ScePromoterUtil) generates inside ux0:app/<TITLE>/ during VPK install.
-# Never exempt whole directories so unexpected files under sce_sys/package/ or sce_pfs/ still trigger full install.
-PROMOTER_FILES = frozenset((
-    "sce_sys/package/head.bin",
-    "sce_sys/package/work.bin",
-    "sce_sys/package/stat.bin",
-    "sce_sys/package/tail.bin",
-    "sce_sys/package/temp.bin",
-    "sce_sys/package/body.bin",
-    "sce_sys/package/cert.bin",
-    "sce_sys/keystone",
-    "sce_sys/clearsign",
-    "sce_pfs/files.db",
-    "sce_pfs/unicv.db",
-))
 STAGE_META_FILES = frozenset((
     ".radical-stage",
     ".radical-stage.json",
@@ -333,15 +340,6 @@ def app_running(c, title):
     if not m:
         return None, out
     return (m.group(1).strip() not in ("none", "")), out
-
-
-def plain_entries(folder, entries):
-    """A listing's entries, once every name is checked (device.plain_name): nothing is removed or written for a
-    listing with a name that could reach outside the folder."""
-    bad = [n for n, _, _ in entries if not device.plain_name(n)]
-    if bad:
-        raise device.Failed(f"{folder}: the listing has names that aren't plain: {bad[:5]!r}")
-    return entries
 
 
 def empty_folder(c, folder, keep=()):
@@ -721,355 +719,13 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log, abort_path
     return data, time.time() - t_launch, f"no RESULT line in {seconds} s"
 
 
-def remove_if_present(c, path):
-    """Removes a file from the console if present, reconnecting once on a dropped FTP socket."""
-    for attempt in range(2):
-        try:
-            c.remove(path)
-            return
-        except ftplib.error_perm:
-            return
-        except device.LOST:
-            if attempt == 0:
-                c.close()
-                continue
-            return
-        except Exception:
-            return
-
-
 def valid_data_path(path):
     """A path inside ux0:radical-data/, made of plain names (no .., no trailing or doubled slashes)."""
     return (bool(re.fullmatch(r"ux0:radical-data/[A-Za-z0-9_./-]+", path))
             and all(device.plain_name(p) for p in path.split(":", 1)[1].split("/")))
 
 
-# ---- fast FTP tree listing, eboot-only deploy, and pre-run integrity checks ----
-
-class _IncompleteListing(Exception):
-    pass
-
-
-class _EbootSwapFailed(Exception):
-    pass
-
-
-def list_tree(c, folder):
-    """Recursively lists `folder` over FTP, returning {rel_lower: (rel, size)} or None if `folder` itself does not
-    exist. Raises _IncompleteListing if any subdirectory reported by its parent fails to list or if case-colliding
-    entries appear."""
-    top = c.listing(folder)
-    if top is None:
-        return None
-    out = {}
-
-    def walk(cur_dir, prefix, entries):
-        for name, is_dir, sz in plain_entries(cur_dir, entries):
-            rel = f"{prefix}/{name}" if prefix else name
-            if is_dir:
-                sub = c.listing(f"{cur_dir}/{name}")
-                if sub is None:
-                    raise _IncompleteListing(f"incomplete FTP listing: could not list {cur_dir}/{name}")
-                walk(f"{cur_dir}/{name}", rel, sub)
-            else:
-                low = rel.lower()
-                if low in out:
-                    raise _IncompleteListing(f"duplicate case-insensitive entry under {folder}: {out[low][0]!r} and {rel!r}")
-                out[low] = (rel, int(sz))
-
-    walk(folder, "", top)
-    return out
-
-
-def _is_promoter_extra(rel_lower, vpk_entries):
-    if rel_lower in vpk_entries:
-        return False
-    return rel_lower in PROMOTER_FILES
-
-
-def _hash_order_key(rel_lower):
-    """Check high-signal files first so a mismatch triggers fallback to full install immediately."""
-    priority = {
-        "sce_sys/param.sfo": 0,
-        "radical-game.txt": 1,
-        "shader-cache.bin": 2,
-        "cg/cg-programs.txt": 3,
-    }
-    if rel_lower in priority:
-        return (priority[rel_lower], rel_lower)
-    if rel_lower.startswith("sce_sys/"):
-        return (4, rel_lower)
-    return (5, rel_lower)
-
-
-def _iter_remote_sha256(c, base_dir, rel_paths):
-    """Yields (rel, sha256_or_None) for each path under base_dir. On a real Console, reuses a single binary FTP
-    session without per-file NOOP/TYPE I round-trips while checking the lock receipt before every file."""
-    if not hasattr(c, "ftp"):
-        for rel in rel_paths:
-            data = c.get_or_none(f"{base_dir}/{rel}")
-            yield rel, (hashlib.sha256(data).hexdigest() if data is not None else None)
-        return
-
-    ftp = None
-    for rel in rel_paths:
-        path = f"{base_dir}/{rel}"
-        digest = None
-        for attempt in range(2):
-            try:
-                if ftp is None:
-                    ftp = c.ftp()
-                    ftp.voidcmd("TYPE I")
-                else:
-                    c.check_lock()
-                h = hashlib.sha256()
-                with ftp.transfercmd(f"RETR {path}") as conn:
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                ftp.voidresp()
-                digest = h.hexdigest()
-                break
-            except ftplib.error_perm:
-                digest = None
-                break
-            except device.LOST:
-                if hasattr(c, "_drop_ftp"):
-                    c._drop_ftp()
-                else:
-                    c.close()
-                ftp = None
-                if attempt == 1:
-                    raise
-        yield rel, digest
-
-
-def _put_vpk_entry(c, vpk, entry_name, remote_path):
-    """Streams one entry from `vpk` to `remote_path` over FTP."""
-    with zipfile.ZipFile(vpk) as z:
-        if hasattr(c, "ftp"):
-            with z.open(entry_name, "r") as fh:
-                c.ftp().storbinary(f"STOR {remote_path}", fh, blocksize=1 << 18)
-        else:
-            c.put_bytes(z.read(entry_name), remote_path)
-
-
-def _rename_checked(c, src, dst):
-    """Renames `src` -> `dst`, reconciling over a fresh connection if the FTP reply is lost."""
-    try:
-        c.rename(src, dst)
-        return True
-    except device.LOST:
-        c.close()
-        return c.size(dst) is not None and c.size(src) is None
-
-
-_FTP_ERRORS = (*ftplib.all_errors, *device.LOST, OSError)
-
-
-def _atomic_replace_eboot(c, vpk, meta, app_dir, live_rel="eboot.bin"):
-    """Replaces `app_dir/eboot.bin` safely:
-    1. Uploads to a temporary file and reads back its full SHA-256 to verify size and bytes.
-    2. Renames the existing live eboot to a backup name, then renames the verified temp file into place.
-    3. Only removes the backup once the new live eboot is confirmed in place.
-    4. On any error, cleans up the temp file and restores the backup eboot if moved, raising _EbootSwapFailed
-       so the caller leaves a working app and falls back to a full promoter install."""
-    live = f"{app_dir}/{live_rel}"
-    live_dst = f"{app_dir}/eboot.bin"
-    tok = secrets.token_hex(4)
-    tmp = f"{app_dir}/eboot.bin.tmp-{tok}"
-    bak = f"{app_dir}/eboot.bin.bak-{tok}"
-    max_bytes = max(EBOOT_MAX_BYTES, meta.eboot_size + (1 << 20))
-
-    # 1. Upload to temporary name and verify full readback SHA-256 before touching live eboot.bin.
-    try:
-        _put_vpk_entry(c, vpk, meta.eboot_name, tmp)
-        res = stream_sha256_or_none(c, tmp, max_bytes)
-    except (*_FTP_ERRORS, _ManifestTooLarge) as e:
-        c.close()
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed(f"eboot temp STOR/readback failed ({e})") from None
-
-    if res is None:
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed("uploaded temp eboot disappeared before readback")
-    got_sz, got_sha = res
-    if got_sz != meta.eboot_size or got_sha != meta.eboot_sha256:
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed(
-            f"uploaded temp eboot verification failed (size {got_sz} vs {meta.eboot_size}, "
-            f"sha {got_sha[:12]} vs {meta.eboot_sha256[:12]})"
-        )
-
-    # 2. Move old live eboot aside as backup (if present).
-    had_live = c.size(live) is not None
-    moved_live = False
-    if had_live:
-        try:
-            moved_live = _rename_checked(c, live, bak)
-        except _FTP_ERRORS as e:
-            remove_if_present(c, tmp)
-            raise _EbootSwapFailed(f"could not back up live eboot ({e})") from None
-        if not moved_live:
-            remove_if_present(c, tmp)
-            raise _EbootSwapFailed("live eboot rename to backup did not land")
-
-    # 3. Move verified temp eboot into live slot; restore backup on any failure.
-    swapped = False
-    swap_err = None
-    try:
-        swapped = _rename_checked(c, tmp, live_dst)
-    except _FTP_ERRORS as e:
-        swap_err = str(e)
-
-    if swapped:
-        try:
-            res2 = stream_sha256_or_none(c, live_dst, max_bytes)
-            confirmed = bool(res2 is not None and res2[0] == meta.eboot_size and res2[1] == meta.eboot_sha256)
-        except (*_FTP_ERRORS, _ManifestTooLarge) as e:
-            c.close()
-            confirmed = False
-            swap_err = f"post-swap verify failed ({e})"
-    else:
-        confirmed = False
-
-    if not confirmed:
-        # Restore backup if we moved the original live eboot and live_dst is missing/wrong.
-        c.close()
-        remove_if_present(c, tmp)
-        if moved_live and c.size(bak) is not None:
-            if c.size(live_dst) is not None:
-                remove_if_present(c, live_dst)
-            try:
-                _rename_checked(c, bak, live)
-            except _FTP_ERRORS:
-                pass
-        raise _EbootSwapFailed(f"eboot swap failed ({swap_err or 'rename did not land'}); restored previous eboot")
-
-    # 4. New live eboot is confirmed -> remove backup.
-    if moved_live:
-        remove_if_present(c, bak)
-
-
-def _ensure_apps_stopped(c):
-    c.cmd("quit all", timeout=5)
-    status = device.app_status(c)
-    if status not in ("none", None):
-        if not device.quit_all(c):
-            raise device.Failed(f"{c.host}: could not quit running app ({status}) before deploying")
-
-
-def _compare_non_eboot(c, app_dir, meta):
-    """Returns (None, tree) when every non-eboot entry of `meta` matches `app_dir` on the console by name, size, and
-    SHA-256 (case-insensitively, ignoring only exact known promoter files); otherwise returns a concise reason string."""
-    try:
-        tree = list_tree(c, app_dir)
-    except _IncompleteListing as e:
-        return str(e)
-    if tree is None:
-        return f"{app_dir} is not installed"
-
-    remote_non_eboot = {
-        low: val for low, val in tree.items()
-        if low != "eboot.bin" and not _is_promoter_extra(low, meta.entries)
-    }
-    want_keys = set(meta.non_eboot)
-    have_keys = set(remote_non_eboot)
-    missing = sorted(want_keys - have_keys)
-    if missing:
-        return f"missing {len(missing)} installed file(s): {', '.join(missing[:3])}"
-    extra = sorted(have_keys - want_keys)
-    if extra:
-        return f"extra {len(extra)} installed file(s): {', '.join(extra[:3])}"
-
-    for low in sorted(want_keys, key=_hash_order_key):
-        rel, want_sz, _ = meta.non_eboot[low]
-        _, have_sz = remote_non_eboot[low]
-        if have_sz != want_sz:
-            return f"size mismatch on {rel} (console {have_sz} != VPK {want_sz})"
-
-    ordered_keys = sorted(want_keys, key=_hash_order_key)
-    rel_list = [remote_non_eboot[low][0] for low in ordered_keys]
-    key_by_rel = {remote_non_eboot[low][0]: low for low in ordered_keys}
-    for rel, got_sha in _iter_remote_sha256(c, app_dir, rel_list):
-        low = key_by_rel[rel]
-        want_rel, _, want_sha = meta.non_eboot[low]
-        if got_sha is None:
-            return f"unreadable installed file {want_rel}"
-        if got_sha != want_sha:
-            return f"hash mismatch on {want_rel} (console {got_sha[:12]} != VPK {want_sha[:12]})"
-    return None, tree
-
-
-def deploy_vpk(c, vpk, meta, mode="auto"):
-    """Deploys `vpk` onto `c` using `mode`:
-      - 'none': skip install completely
-      - 'full': always run vitacompanion promoter install
-      - 'auto': compare all non-eboot entries by name/size/SHA-256; if they match, safely swap eboot.bin via
-                temp upload + SHA-256 readback + recoverable rename (or skip upload if eboot.bin already matches),
-                otherwise fall back to full promoter install.
-    Returns a dict: {'method': 'none'|'up-to-date'|'eboot-only'|'full', 'reason': str, 'elapsed_s': float}."""
-    if mode == "none":
-        return {"method": "none", "reason": "no-install", "elapsed_s": 0.0}
-
-    t0 = time.monotonic()
-    _ensure_apps_stopped(c)
-    app_dir = f"ux0:app/{meta.title_id}"
-
-    if mode == "full":
-        reply = c.install(str(vpk))
-        elapsed = time.monotonic() - t0
-        print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-        return {"method": "full", "reason": "forced", "elapsed_s": elapsed}
-
-    if mode != "auto":
-        raise device.Failed(f"unknown deploy mode: {mode!r}")
-
-    if not meta.has_eboot:
-        fallback = "VPK has no eboot.bin"
-        tree = None
-    else:
-        cmp = _compare_non_eboot(c, app_dir, meta)
-        if isinstance(cmp, str):
-            fallback = cmp
-            tree = None
-        else:
-            fallback, tree = cmp
-
-    if fallback is None:
-        eboot_info = tree.get("eboot.bin") if tree else None
-        live_rel = eboot_info[0] if eboot_info is not None else "eboot.bin"
-        eboot_remote = f"{app_dir}/{live_rel}"
-        if eboot_info is not None and eboot_info[1] == meta.eboot_size:
-            res = stream_sha256_or_none(c, eboot_remote, max(meta.eboot_size, 1) + (1 << 20))
-            if res is not None and res[1] == meta.eboot_sha256:
-                elapsed = time.monotonic() - t0
-                print(f"deploy (up-to-date): {meta.title_id} matches VPK ({elapsed:.1f} s)", flush=True)
-                return {"method": "up-to-date", "reason": "all VPK entries match console", "elapsed_s": elapsed}
-        try:
-            _atomic_replace_eboot(c, vpk, meta, app_dir, live_rel=live_rel)
-        except _EbootSwapFailed as e:
-            c.close()
-            fallback = str(e)
-        else:
-            elapsed = time.monotonic() - t0
-            mib = meta.eboot_size / (1 << 20)
-            print(f"deploy (eboot-only): verified & swapped {mib:.1f} MiB eboot.bin at {app_dir}/eboot.bin ({elapsed:.1f} s)",
-                  flush=True)
-            return {
-                "method": "eboot-only",
-                "reason": "non-eboot entries matched; verified temp upload & swapped eboot.bin over FTP",
-                "elapsed_s": elapsed,
-            }
-
-    print(f"deploy: eboot-only skipped ({fallback}); running full install", flush=True)
-    reply = c.install(str(vpk))
-    elapsed = time.monotonic() - t0
-    print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-    return {"method": "full", "reason": fallback, "elapsed_s": elapsed}
-
+# ---- pre-run integrity checks (FTP tree listing and eboot-only deploy: console_deploy.py) ----
 
 def _matches_hex_prefix(actual, expected):
     if not actual or not expected:
@@ -1832,48 +1488,6 @@ def verdict(dest, run_id, frames, clear_saves=False, expected_save_root=None, cl
         if done != frames:
             return f"the icall report says {done if done is not None else 'no'} frames completed, not {frames}"
     return None
-
-
-class _ManifestTooLarge(Exception):
-    pass
-
-
-def stream_sha256_or_none(c, path, max_bytes):
-    """Streams `path` from the console into SHA-256 without buffering the file whole, returning (size, hex) or None
-    when the file does not exist. Raises _ManifestTooLarge if FTP SIZE or streamed bytes exceed `max_bytes`."""
-    sz = c.size(path)
-    if sz is not None and sz > max_bytes:
-        raise _ManifestTooLarge(sz)
-    h = hashlib.sha256()
-    total = 0
-
-    def on_chunk(chunk):
-        nonlocal total
-        total += len(chunk)
-        if total > max_bytes:
-            raise _ManifestTooLarge(total)
-        h.update(chunk)
-
-    if hasattr(c, "ftp"):
-        try:
-            c.ftp().retrbinary(f"RETR {path}", on_chunk)
-        except ftplib.error_perm:
-            return None
-        except _ManifestTooLarge:
-            if hasattr(c, "_drop_ftp"):
-                c._drop_ftp()
-            else:
-                c.close()
-            raise
-        return total, h.hexdigest()
-
-    data = c.get_or_none(path)
-    if data is None:
-        return None
-    if len(data) > max_bytes:
-        raise _ManifestTooLarge(len(data))
-    on_chunk(data)
-    return total, h.hexdigest()
 
 
 # ---- A/B runs on each console and parallel orchestration (schedules and summary math: run_metrics.py) ----
