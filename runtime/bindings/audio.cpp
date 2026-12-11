@@ -491,6 +491,49 @@ RADICAL_ICALL("Radical.Audio::AddBusLimiter(System.Int32,System.Single,System.Si
     m->add_bus_effect(bus_id, fx);
 }
 
+// FMOD's (and Unity's AudioMixer) SFX Reverb on a bus (audio/reverb.h): the thirteen parameters in FMOD's order.
+RADICAL_ICALL(
+    "Radical.Audio::AddBusReverb(System.Int32,System.Single,System.Single,System.Single,System.Single,System.Single,"
+    "System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,System.Single)",
+    void, radical_audio_add_bus_reverb,
+    (int32_t bus_id, float decay_ms, float early_delay_ms, float late_delay_ms, float hf_reference_hz,
+     float hf_decay_ratio, float diffusion, float density, float low_shelf_hz, float low_shelf_gain_db,
+     float high_cut_hz, float early_late_mix, float wet_db, float dry_db)) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    if (!m) return;
+    audio::Mixer::BusEffect fx;
+    fx.kind = audio::Mixer::BusEffect::Kind::Reverb;
+    audio::ReverbParams& p = fx.reverb;
+    p.decay_ms = decay_ms;
+    p.early_delay_ms = early_delay_ms;
+    p.late_delay_ms = late_delay_ms;
+    p.hf_reference_hz = hf_reference_hz;
+    p.hf_decay_ratio = hf_decay_ratio;
+    p.diffusion = diffusion;
+    p.density = density;
+    p.low_shelf_hz = low_shelf_hz;
+    p.low_shelf_gain_db = low_shelf_gain_db;
+    p.high_cut_hz = high_cut_hz;
+    p.early_late_mix = early_late_mix;
+    p.wet_db = wet_db;
+    p.dry_db = dry_db;
+    RLOG("audio", "bus %d reverb: decay %.0f ms, delays %.0f/%.0f ms, HF %.0f Hz x%.0f%%, diffusion %.0f%%, density %.0f%%, "
+         "low shelf %.0f Hz %+.1f dB, high cut %.0f Hz, early/late %.0f%%, wet %+.1f dB, dry %+.1f dB",
+         int(bus_id), double(decay_ms), double(early_delay_ms), double(late_delay_ms), double(hf_reference_hz),
+         double(hf_decay_ratio), double(diffusion), double(density), double(low_shelf_hz), double(low_shelf_gain_db),
+         double(high_cut_hz), double(early_late_mix), double(wet_db), double(dry_db));
+    m->add_bus_effect(bus_id, fx);
+}
+
+// False when a new send is refused (no slot left on the bus, or it would close a cycle): the caller may try again.
+RADICAL_ICALL("Radical.Audio::SetBusSend(System.Int32,System.Int32,System.Single)", bool, radical_audio_set_bus_send,
+              (int32_t bus_id, int32_t target_bus_id, float gain)) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m != nullptr && m->set_bus_send(bus_id, target_bus_id, gain);
+}
+
 RADICAL_ICALL("Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,System.Single)", void,
               radical_audio_set_source_bus, (Il2CppObject* source_obj, int32_t bus_id, float input_scale)) {
     audio::MainCall timed;

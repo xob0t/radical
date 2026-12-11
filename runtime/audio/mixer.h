@@ -76,6 +76,7 @@
 #include <vector>
 
 #include "audio/clip.h"
+#include "audio/reverb.h"
 #include "core/native_thread.h"
 
 namespace radical::audio {
@@ -255,6 +256,8 @@ struct MixerConfig {
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
     int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
     int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
+    // Bus reverbs (reverb.h) off: their dry level only, no tail. RADICAL_AUDIO_REVERB=off; the PS Vita's default.
+    bool reverbs_off = false;
 };
 
 class Mixer {
@@ -295,8 +298,9 @@ public:
     // Generic audio bus routing & dynamics (0 = direct to master; valid bus IDs: 1..kMaxBuses-1).
     static constexpr int kMaxBuses = 64;
     static constexpr int kMaxBusEffects = 4;
+    static constexpr int kMaxBusSends = 8;
     struct BusEffect {
-        enum class Kind : uint8_t { Compressor, Limiter } kind = Kind::Compressor;
+        enum class Kind : uint8_t { Compressor, Limiter, Reverb } kind = Kind::Compressor;
         float threshold_db = 0.0f;  // Compressor: [-60, 0] dB
         float ratio = 1.0f;         // Compressor: [1, 50]
         float attack_ms = 20.0f;    // Compressor: [0.01, 500] ms
@@ -306,10 +310,21 @@ public:
         bool linked = true;         // stereo-linked detection
         bool use_sidechain = false; // Compressor: detect from sidechain_bus (or silence if <= 0)
         int sidechain_bus = 0;      // Compressor: 1..kMaxBuses-1 when use_sidechain is true
+        ReverbParams reverb;        // Reverb (reverb.h): FMOD's / Unity's SFX Reverb parameters
     };
     void set_bus(int bus_id, int parent_bus_id, float gain, float post_gain);
     void clear_bus_effects(int bus_id, bool reset_state = true);
     void add_bus_effect(int bus_id, const BusEffect& fx);
+    // A send: the bus's output after its effects, times `gain`, also goes into `target_bus_id` (a return bus, often
+    // with a reverb). Ramped like the bus gains; a gain of 0 turns the send off and frees its slot (at once on a bus
+    // that carries nothing). A bus is processed before the buses it sends to. False when a new send is refused: the
+    // bus has kMaxBusSends on already, or the target feeds this bus (a cycle).
+    bool set_bus_send(int bus_id, int target_bus_id, float gain);
+    // clear_bus_effects and the add_bus_effect calls after it reach the mixer as one edit, so it never mixes a block
+    // with half a chain; the edit goes when anything else is sent to the mixer, or here (once a frame, audio.cpp).
+    void flush_staged();
+    // New sends the mixer refused (cycles, no slot).
+    uint64_t sends_refused() const { return sends_refused_.load(std::memory_order_relaxed); }
     void set_source_bus(Source& s, int bus_id, float input_scale = 1.0f);
     // A bus's pitch (AudioMixerGroup pitch): multiplies the pitch of every voice routed into the bus or into the
     // buses under it. 1 by default.
@@ -438,6 +453,11 @@ private:
     struct Command;
     struct CommandBatch;
     void push(Command&& c);
+    void push_now(Command&& c);
+    Command& staged(int bus_id);
+    bool send_reaches(int from, int to) const;   // main thread
+    bool mixer_reaches(int from, int to) const;  // mixer thread
+    void remove_send(Bus& b, int i);
     void flush_to_main_locked();
     std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop);
     void mix_block(float* out);
@@ -477,6 +497,25 @@ private:
     float listener_volume_ = 1;
     bool listener_paused_ = false;
     bool bus_allocated_[kMaxBuses] = {};
+    // Main thread: what each bus's effect slots hold as the mixer will see them, so a reverb re-added after a clear that
+    // keeps state (a snapshot changing its levels) allocates no new delay lines when the mixer keeps the old ones.
+    struct BusShadow {
+        int count = 0;
+        bool preserve = false;
+        BusEffect::Kind kind[kMaxBusEffects] = {};
+        bool used[kMaxBusEffects] = {};
+        int reverb_pre[kMaxBusEffects] = {};
+    };
+    BusShadow bus_shadow_[kMaxBuses];
+    // Main thread: each bus's parent and sends as set, for refusing sends; and the open effect edits.
+    struct SendShadow {
+        int count = 0;
+        int to[kMaxBusSends] = {};
+    };
+    SendShadow send_shadow_[kMaxBuses];
+    int parent_shadow_[kMaxBuses] = {};
+    std::unique_ptr<Command> staged_[kMaxBuses];
+    int staged_count_ = 0;
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
     std::mutex queue_mutex_;
     CommandBatch* pending_ = nullptr;        // guarded by queue_mutex_
@@ -509,6 +548,7 @@ private:
     bool bus_order_dirty_ = false;
     bool bus_has_audio_[kMaxBuses] = {};
     std::atomic<uint64_t> bus_cycle_mask_{0};
+    std::atomic<uint64_t> sends_refused_{0};
     float master_ = 1, master_target_ = 1;
     float limiter_attenuation_ = 0.0f;
     float limiter_release_coeff_ = 0.0f;

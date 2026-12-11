@@ -58,6 +58,8 @@ struct OutputFigures {
     uint64_t gaps = 0;              // grains that came after the device ran dry
     double gap_seconds = 0;         // the silence those gaps made, estimated from the queue's drain time
     double mix_max_seconds = 0;     // the longest single mixer call (Mixer::render)
+    uint64_t mixes = 0;             // mixer calls timed, and their time: the mean cost of a block
+    double mix_seconds = 0;
     double interval_max_seconds = 0;  // the longest time between two grains handed over (Vita)
 };
 void note_mix(double seconds);

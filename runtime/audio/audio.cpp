@@ -285,6 +285,14 @@ void start() {
     cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
     cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
     cfg.frame_driven = g.frame_driven;
+    // Bus reverbs (reverb.h) on, or off (their dry level only). Off on the PS Vita by default: in Rubinite's church
+    // (its always-on SFX reverb and the room's hall) they took the mixer from 4.7 to 7.6 ms per 1024-frame block
+    // (docs/vita-game.md).
+#if defined(__vita__)
+    cfg.reverbs_off = true;
+#endif
+    if (const std::string rv = env("RADICAL_AUDIO_REVERB"); rv == "off") cfg.reverbs_off = true;
+    else if (rv == "full") cfg.reverbs_off = false;
     // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 256 KiB of each
     // played streaming clip (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on
     // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:. A prime keeps
@@ -757,6 +765,7 @@ FrameFigures take_frame() {
         f.out_gaps = int(o2.gaps);
         f.out_gap_seconds = o2.gap_seconds;
         f.mix_max_seconds = o2.mix_max_seconds;
+        f.mix_seconds = o2.mix_seconds;
     }
     return f;
 }
@@ -813,6 +822,7 @@ void note_awake(AudioSourceComponent* s) {
 
 void update_frame(float delta_time, float unscaled_delta_time) {
     update_mixers(delta_time, unscaled_delta_time);
+    if (g.mixer) g.mixer->flush_staged();  // the frame's bus effect edits, each whole
     // Play On Awake. Unity plays a source when it is added to the audio manager (created, enabled or activated);
     // scripts that then play, stop or reclip it override that, which awake_touched stands for here. The queue holds
     // only sources that woke since the last frame, so a frame where none did costs nothing.
@@ -1036,6 +1046,7 @@ void clear_fsb5_bank_cache() {
 
 void end_frame(double dt) {
     if (!g.mixer) return;
+    g.mixer->flush_staged();  // bus effect edits made after update_frame
     if (!g.frame_driven) {
         g.mixer->collect();
         feed_primes();
@@ -1173,8 +1184,9 @@ void shutdown() {
         const OutputFigures o = output_totals();
         if (!g.frame_driven)
             RLOG("audio", "output: %llu grains, %llu after the device ran dry (%.1f ms of silence); longest mixer call %.2f ms, "
-                 "longest time between grains %.2f ms",
+                 "mean %.3f ms over %llu calls; longest time between grains %.2f ms",
                  (unsigned long long)o.grains, (unsigned long long)o.gaps, o.gap_seconds * 1000, o.mix_max_seconds * 1000,
+                 o.mixes ? o.mix_seconds * 1000 / double(o.mixes) : 0.0, (unsigned long long)o.mixes,
                  o.interval_max_seconds * 1000);
         uint64_t memory = 0, ahead = 0;
         size_t loaded = 0;
