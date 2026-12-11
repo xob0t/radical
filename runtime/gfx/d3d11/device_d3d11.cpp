@@ -458,6 +458,7 @@ public:
 private:
     void bind_targets();
     bool create_backbuffer_views(int width, int height);
+    void start_backbuffer_frame();
     ID3D11BlendState* blend_state(const BlendState& b);
     ID3D11RasterizerState* raster_state(const PipelineState& s);
     ID3D11DepthStencilState* depth_state(const PipelineState& s);
@@ -947,6 +948,19 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
             rd.Format = fmt;
             rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
             dev_->CreateRenderTargetView(t->tex, &rd, &t->rtv);
+        }
+    }
+    // A new target starts cleared (colour 0; depth 0, reversed-Z far; stencil 0) rather than on whatever memory the
+    // driver gave it: a game may blend into a RenderTexture, or sample it, before anything clears it, and its frames
+    // would then depend on that memory, which differs from run to run (start_backbuffer_frame does the back buffer's).
+    if (!data) {
+        if (t->rtv && desc.render_target) {
+            const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            ctx_->ClearRenderTargetView(t->rtv, zero);
+        }
+        if (t->dsv) {
+            const bool stencil = desc.format == Format::D24S8 || desc.format == Format::D32FS8;
+            ctx_->ClearDepthStencilView(t->dsv, D3D11_CLEAR_DEPTH | (stencil ? D3D11_CLEAR_STENCIL : 0u), 0.0f, 0);
         }
     }
     if (data) update_texture(t.get(), 0, data, pitch);
@@ -1600,6 +1614,7 @@ void D3D11Device::present(int vsync) {
     swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
     // The flip model unbinds the back buffer.
     targets_dirty_ = true;
+    start_backbuffer_frame();
 #else
     (void)vsync;
     if (frame_swap_ && !frame_swap_failed_) {
@@ -1607,13 +1622,31 @@ void D3D11Device::present(int vsync) {
         const auto t0 = std::chrono::steady_clock::now();
         HRESULT hr = frame_swap_->Present(0, 0, nullptr);
         present_wait_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (SUCCEEDED(hr)) return;
+        if (SUCCEEDED(hr)) {
+            start_backbuffer_frame();
+            return;
+        }
         RWARN("d3d11", "frame swap chain Present failed (0x%08x); flushing only from now on",
               static_cast<unsigned int>(hr));
         frame_swap_failed_ = true;
     }
     if (ctx_) ctx_->Flush();
+    start_backbuffer_frame();
 #endif
+}
+
+// Each frame's back buffer starts as the Vita's display does (device_gxm.cpp: the display's depth-stencil surface has
+// background depth 0 and no force-load, so every scene starts at reversed-Z far with stencil 0): colour 0, depth 0
+// and stencil 0. Nothing else defines them: the flip model leaves the back buffer's contents undefined after Present,
+// and the back buffer's own depth-stencil is cleared only by a camera that renders straight to the screen. A game whose
+// cameras render into textures and blit would otherwise test its overlay UI's stencil and depth against whatever memory
+// the buffer was made on, and two runs of one build could draw different frames.
+void D3D11Device::start_backbuffer_frame() {
+    if (bb_rtv_) {
+        const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        ctx_->ClearRenderTargetView(bb_rtv_, zero);
+    }
+    if (bb_depth_.dsv) ctx_->ClearDepthStencilView(bb_depth_.dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
 }
 
 bool D3D11Device::create_backbuffer_views(int width, int height) {
@@ -1673,6 +1706,7 @@ bool D3D11Device::create_backbuffer_views(int width, int height) {
     bb_depth_.desc.width = width;
     bb_depth_.desc.height = height;
     bb_depth_.desc.format = Format::D24S8;
+    start_backbuffer_frame();
     return true;
 }
 
