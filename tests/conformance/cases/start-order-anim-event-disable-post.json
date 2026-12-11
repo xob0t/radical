@@ -1,0 +1,5 @@
+{
+  "probe": "start-order",
+  "case": "anim-event-disable-post",
+  "fps": 50
+}

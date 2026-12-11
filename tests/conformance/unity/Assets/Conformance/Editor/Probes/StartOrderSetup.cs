@@ -1,8 +1,10 @@
 // The start-order probe (StartOrderProbe.cs): the same tree of logging scripts at the main scene's root (the `initial`
 // case), in a scene of its own (StartOrder, for the load cases), under two inactive objects (Late1, Late2) and as a
-// prefab; plus a director whose timeline's activation track turns an object on.
+// prefab; plus a director whose timeline's activation track turns an object on, and an Animator whose
+// AnimationEvent does.
 using System.Collections.Generic;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Playables;
@@ -194,6 +196,21 @@ namespace RadicalConformance
             cutDirector.timeUpdateMode = DirectorUpdateMode.GameTime;
             cutDirector.SetGenericBinding(cutActivation, dummy);
             sp.director = cutDirector;
+            // The anim-event case: a disabled Animator whose clip's AnimationEvent at 0.01 s turns Evented on.
+            GameObject evented = Child(order, "Evented");
+            evented.SetActive(false);
+            evented.AddComponent<StartOrderA>().key = "e";
+            evented.AddComponent<StartOrderLateLog>();
+            AnimationClip eventClip = Clip("ActivateEvent", 1f, 0f, 0f);
+            AnimationUtility.SetAnimationEvents(eventClip, new[] { new AnimationEvent { time = 0.01f, functionName = "OnActivate" } });
+            Save(eventClip, "ActivateEvent.anim");
+            AnimatorController eventCtrl = NewController("ActivateEvent.controller");
+            eventCtrl.layers[0].stateMachine.AddState("Play").motion = eventClip;
+            Transform eventBody;
+            Animator animated = Actor(order, "Animated", eventCtrl, out eventBody);
+            animated.gameObject.AddComponent<StartOrderEvent>().target = evented;
+            animated.enabled = false;
+            sp.animated = animated;
             sp.inst1 = Child(order, "I1").transform;
             sp.inst2 = Child(order, "I2").transform;
             // The first scene's own tree, at its root: it wakes with the scene in every run, and logs only in the

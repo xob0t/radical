@@ -20,9 +20,19 @@
 //   async           LoadSceneAsync("StartOrder", Additive), logged from the first frame after its scripts woke
 //   director-play   a director played from Update: its activation track turns Dummy on in the DirectorUpdate pass,
 //                   not inside Play()
+//   anim-event      an Animator enabled from Update: its AnimationEvent turns Evented on in the Animator's update
+//                   (both cases also log "eof N" from a WaitForEndOfFrame coroutine: does the Start come before the
+//                   frame's end?)
+//   anim-event-late anim-event, with the LateUpdate of a script on Evented that has no Start
+//   anim-event-disable       anim-event, and a PlayerLoop system at the end of PreLateUpdate (where UniTask's
+//                            LastPreLateUpdate runs) turns Evented off again that frame: before the frame's last
+//                            delayed-call pass (PostLateUpdate.ScriptRunDelayedDynamicFrameRate), so it doesn't start;
+//                            the probe turns it on again from frame 3's Update
+//   anim-event-disable-post  the same from a system at the start of PostLateUpdate
 //   ids             not a run: activate and clone-activate together, with each script's instance ID at its Awake
 using System.Collections;
 using UnityEngine;
+using UnityEngine.LowLevel;
 using UnityEngine.SceneManagement;
 
 namespace RadicalConformance
@@ -35,6 +45,8 @@ namespace RadicalConformance
         public GameObject late1, late2;
         public Transform inst1, inst2;
         public UnityEngine.Playables.PlayableDirector director;
+        public Animator animated;
+        public static int CurrentFrame = -1;
         GameObject m_clone;
 
         int m_loadedFrame = -1;
@@ -43,13 +55,20 @@ namespace RadicalConformance
 
         public override int Frames { get { return Conf.Case == "async" ? 3000 : 8; } }
 
+        static StartOrderProbe s_probe;
+        bool m_loopDisabled;
+
         void Awake()
         {
+            s_probe = this;
+            if (Conf.Case == "anim-event-disable") InsertLoop(typeof(UnityEngine.PlayerLoop.PreLateUpdate), false);
+            if (Conf.Case == "anim-event-disable-post") InsertLoop(typeof(UnityEngine.PlayerLoop.PostLateUpdate), true);
             if (Conf.Case == "random-seed") Conf.Line("random " + Conf.F(Random.value));
         }
 
         protected override void Step()
         {
+            CurrentFrame = Frame;
             // An async load takes wall-clock time: its frames are logged from the first Update after its scripts woke,
             // counted from there (AsyncOperation.completed isn't used: when it fires is another behaviour).
             if (m_loadedFrame < 0 && SceneWoke) m_loadedFrame = Frame - 1;
@@ -87,6 +106,13 @@ namespace RadicalConformance
                         director.Play();
                         Conf.Line("played");
                         break;
+                    case "anim-event":
+                    case "anim-event-late":
+                    case "anim-event-disable":
+                    case "anim-event-disable-post":
+                        Conf.Line("enable animator");
+                        animated.enabled = true;
+                        break;
                     case "async":
                         Conf.Line("load StartOrder additive async");
                         SceneManager.LoadSceneAsync("StartOrder", LoadSceneMode.Additive);
@@ -113,6 +139,11 @@ namespace RadicalConformance
                         break;
                 }
                 Conf.Line("frame 1 done");
+            }
+            if (Frame == 3 && Conf.Case.StartsWith("anim-event-disable"))
+            {
+                Conf.Line("activate Evented again");
+                Evented().SetActive(true);
             }
             if (Frame == 2 && m_clone != null)
             {
@@ -150,8 +181,47 @@ namespace RadicalConformance
             }
         }
 
+        IEnumerator EndOfFrames()
+        {
+            for (;;)
+            {
+                yield return new WaitForEndOfFrame();
+                if (Frame >= 0 && Frame <= 3) Conf.Line("eof " + Frame);
+            }
+        }
+
+        GameObject Evented() { return animated.GetComponent<StartOrderEvent>().target; }
+
+        // A system of the probe's own, first or last among `phase`'s subsystems.
+        static void InsertLoop(System.Type phase, bool first)
+        {
+            PlayerLoopSystem root = PlayerLoop.GetCurrentPlayerLoop();
+            for (int i = 0; i < root.subSystemList.Length; i++)
+            {
+                if (root.subSystemList[i].type != phase) continue;
+                var subs = new System.Collections.Generic.List<PlayerLoopSystem>(root.subSystemList[i].subSystemList);
+                var mine = new PlayerLoopSystem { type = typeof(StartOrderProbe), updateDelegate = FromLoop };
+                if (first) subs.Insert(0, mine);
+                else subs.Add(mine);
+                root.subSystemList[i].subSystemList = subs.ToArray();
+            }
+            PlayerLoop.SetPlayerLoop(root);
+        }
+
+        // Turns Evented off again the first time it finds it on (the frame its AnimationEvent turned it on).
+        static void FromLoop()
+        {
+            if (s_probe == null || s_probe.m_loopDisabled || s_probe.animated == null) return;
+            GameObject evented = s_probe.Evented();
+            if (!evented.activeSelf) return;
+            s_probe.m_loopDisabled = true;
+            Conf.Line("loop disable Evented");
+            evented.SetActive(false);
+        }
+
         IEnumerator Start()
         {
+            if (Conf.Case == "director-play" || Conf.Case.StartsWith("anim-event")) StartCoroutine(EndOfFrames());
             for (;;)
             {
                 yield return null;

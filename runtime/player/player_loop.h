@@ -36,6 +36,8 @@ enum class Native {
     DirectorUpdateAnimationBegin,          // PreLateUpdate: Animators
     ParticleSystemBeginUpdateAll,          // PreLateUpdate: particle systems
     ScriptRunBehaviourLateUpdate,          // PreLateUpdate: LateUpdate messages
+    ScriptRunDelayedDynamicFrameRateLate,  // PostLateUpdate: the frame's last delayed calls (Start of what was turned on
+                                           // after Update), after DirectorLateUpdate and the systems a game put there
     FinishFrameRendering,                  // PostLateUpdate: cameras render
     TriggerEndOfFrameCallbacks,            // PostLateUpdate: WaitForEndOfFrame coroutines
     Count
