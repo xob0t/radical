@@ -182,6 +182,11 @@ public:
         uint64_t sprite_bounds_epoch = 0;
         uint32_t world_ver = 0;
         uint32_t transform_creation = 0;
+        // The transform round (core/object.h) when the world matrix and AABB here were last checked through the
+        // transform cache, and whether the transform or an ancestor is a RectTransform (whose matrix also follows
+        // its layout, so it is always checked). 0: not checked yet.
+        uint32_t world_round = 0;
+        bool chain_rect = false;
         uint32_t sprite_creation = 0;
         uint32_t sprite_bounds_ver = 0;
         Vector3 wc{0, 0, 0};
@@ -373,6 +378,10 @@ bool sprite_extended_batch_enabled();
 void set_sprite_extended_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
 bool sprite_static_batch_enabled();
 void set_sprite_static_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
+// Whether the sprite cull takes an unmoved transform's cache slot without the cache's check of its ancestors
+// (RADICAL_SPRITE_WORLD_SKIP, default on).
+bool sprite_world_skip_enabled();
+void set_sprite_world_skip_for_test(int mode);  // -1: env default, 0: off, 1: on
 void clear_static_sprite_batches();
 SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world);
 bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std::vector<Vector3>& out_pos,

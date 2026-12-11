@@ -1307,7 +1307,9 @@ void clear_sprite_mask_bits(Camera* cam) {
 struct TransformWorldCache {
     static constexpr uint32_t kInvalid = ~uint32_t(0);
     struct HotEntry {
-        // First 28 bytes (32B ARMv7 cache line 0): touched on same-pass & parent-hit fast paths.
+        // The transform's version when its world matrix was last made (Transform::transform_version: every local
+        // pose write bumps it), checked when a new pass validates the entry.
+        uint64_t tver = 0;
         const Transform* key = nullptr;
         const Transform* parent = nullptr;
         uint32_t creation = 0;
@@ -1315,11 +1317,8 @@ struct TransformWorldCache {
         uint32_t world_ver = 0;
         uint32_t parent_ver = 0;
         uint32_t parent_slot = kInvalid;
-        // Local TRS snapshot (touched when validating a new pass).
-        Vector3 pos{0, 0, 0};
-        Quaternion rot{0, 0, 0, 1};
-        Vector3 scale{1, 1, 1};
     };
+    static_assert(sizeof(void*) != 4 || sizeof(HotEntry) <= 40, "HotEntry: one 32-byte line and a word on ARMv7");
     std::vector<HotEntry> hot;
     std::vector<Matrix4> worlds;      // cold: parallel to `hot`, untouched on static culled hits
     std::vector<uint32_t> free_slots; // recycled in-place by sweep_stale() so live indices never move
@@ -1412,23 +1411,6 @@ struct TransformWorldCache {
         return idx;
     }
 
-    static bool local_trs_equal(const HotEntry& e, const Transform* t) {
-        static_assert(offsetof(HotEntry, rot) == offsetof(HotEntry, pos) + sizeof(Vector3),
-                      "HotEntry TRS must be contiguous");
-        static_assert(offsetof(HotEntry, scale) == offsetof(HotEntry, rot) + sizeof(Quaternion),
-                      "HotEntry TRS must be contiguous");
-        constexpr size_t kTrsBytes = sizeof(Vector3) + sizeof(Quaternion) + sizeof(Vector3);
-        if (reinterpret_cast<const char*>(&t->local_rotation) ==
-                reinterpret_cast<const char*>(&t->local_position) + sizeof(Vector3) &&
-            reinterpret_cast<const char*>(&t->local_scale) ==
-                reinterpret_cast<const char*>(&t->local_rotation) + sizeof(Quaternion)) {
-            return std::memcmp(&e.pos, &t->local_position, kTrsBytes) == 0;
-        }
-        return std::memcmp(&e.pos, &t->local_position, sizeof(Vector3)) == 0 &&
-               std::memcmp(&e.rot, &t->local_rotation, sizeof(Quaternion)) == 0 &&
-               std::memcmp(&e.scale, &t->local_scale, sizeof(Vector3)) == 0;
-    }
-
     uint32_t bump_ver() {
         uint32_t v = ++next_world_ver;
         if (v == 0) v = ++next_world_ver;
@@ -1440,7 +1422,10 @@ struct TransformWorldCache {
         const Transform* p = t->parent;
         const uint32_t pver = (parent_idx != kInvalid) ? hot[parent_idx].world_ver : 0u;
         const bool is_rt = (t->class_id == ClassID::RectTransform);
-        if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) && local_trs_equal(e, t)) {
+        // Unchanged: the same parent, whose world matrix is the same, and no write of the local pose since (a
+        // RectTransform's matrix also follows its layout, so it is always made again).
+        if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) &&
+            e.tver == t->transform_version) {
             e.parent_slot = parent_idx;
             e.checked_stamp = pass_stamp;
             return idx;
@@ -1452,9 +1437,7 @@ struct TransformWorldCache {
         e.parent = p;
         e.parent_ver = pver;
         e.parent_slot = parent_idx;
-        e.pos = t->local_position;
-        e.rot = t->local_rotation;
-        e.scale = t->local_scale;
+        e.tver = t->transform_version;
         if (!same_mat) {
             worlds[idx] = new_world;
             e.world_ver = bump_ver();
@@ -1553,6 +1536,18 @@ struct TransformWorldCache {
             __builtin_prefetch(&hot[s], 0, 0);
             __builtin_prefetch(reinterpret_cast<const char*>(&hot[s]) + 32, 0, 0);
         }
+    }
+
+    // The slot of `t` (created as `creation`), taken as validated this pass without checking it: for a caller that
+    // knows `t`'s world matrix hasn't changed since the slot last held it (core/object.h, the transform rounds).
+    // kInvalid when the slot isn't `t`'s any more.
+    uint32_t adopt_unchanged(const Transform* t, uint32_t creation) {
+        const uint32_t s = t->render_world_slot;
+        if (!use_inline_slots || s >= hot.size()) return kInvalid;
+        HotEntry& e = hot[s];
+        if (e.key != t || e.creation != creation || e.world_ver == 0u) return kInvalid;
+        e.checked_stamp = pass_stamp;
+        return s;
     }
 
     const Matrix4& world_at(uint32_t idx) const { return worlds[idx]; }
@@ -1927,6 +1922,23 @@ bool sprite_static_batch_enabled() {
         const char* e = std::getenv("RADICAL_SPRITE_STATIC_BATCH");
         on = !(e && std::strcmp(e, "0") == 0);
         if (!on) RLOG("render", "static sprite batch cache off (RADICAL_SPRITE_STATIC_BATCH=0)");
+    }
+    return on != 0;
+}
+
+// RADICAL_SPRITE_WORLD_SKIP=0 turns off the cull's skip of the transform cache for sprites whose transform hasn't
+// moved (render_camera_scene_components), for A/B runs.
+static int g_sprite_world_skip_override = -1;
+
+void set_sprite_world_skip_for_test(int mode) { g_sprite_world_skip_override = mode; }
+
+bool sprite_world_skip_enabled() {
+    if (g_sprite_world_skip_override >= 0) return g_sprite_world_skip_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_SPRITE_WORLD_SKIP");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "sprite cull transform skip off (RADICAL_SPRITE_WORLD_SKIP=0)");
     }
     return on != 0;
 }
@@ -3247,6 +3259,7 @@ bool scan_prefetch_enabled() {
     }
     return on != 0;
 }
+
 }  // namespace
 
 void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
@@ -3261,6 +3274,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     } after{after_cull};
     visibility_note_render();
+    // A new round of transform changes: what moves from here on is stamped with it.
+    const uint32_t world_round = begin_transform_change_round();
     if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
     const uint32_t mask = cam->culling_mask;
     const bool use_fast = cull_cache_enabled();
@@ -3422,6 +3437,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     g_active_sprites.collect_in_mask(mask, active_buf);
     const size_t n_sp = active_buf.size();
+    const bool world_skip = use_fast && use_shared && sprite_world_skip_enabled();
     Renderer* const* sp_data = active_buf.data();
     // On consoles this loop is bound by memory latency: each sprite is several dependent cache misses (the renderer
     // and its cull cache, its transform, the transform's cache entry, its material). Prefetch in stages: a renderer's
@@ -3482,7 +3498,29 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             if (!t) continue;
         }
 
-        const uint32_t tslot = tcache.resolve_idx(t);
+        // A transform whose world hasn't moved since this sprite last checked it through the cache (neither it nor an
+        // ancestor changed since that round) keeps its cache slot: taken as is, without the cache's validation of the
+        // chain (its slots, versions and parents).
+        uint32_t tslot = TransformWorldCache::kInvalid;
+        if (world_skip && cc.world_round != 0 && cc.transform == t && !cc.chain_rect) {
+            const uint32_t since = cc.world_round;
+            bool moved = false;
+            for (const Transform* a = t; a; a = a->parent)
+                if (a->world_change_round >= since) {
+                    moved = true;
+                    break;
+                }
+            if (!moved) tslot = tcache.adopt_unchanged(t, cc.transform_creation);
+        }
+        if (tslot == TransformWorldCache::kInvalid) {
+            tslot = tcache.resolve_idx(t);
+            if (world_skip) {
+                bool rect = false;
+                for (const Transform* a = t; a && !rect; a = a->parent) rect = a->class_id == ClassID::RectTransform;
+                cc.chain_rect = rect;
+                cc.world_round = world_round;
+            }
+        }
         const uint32_t wver = tcache.world_ver_at(tslot);
         Vector3 wc, we, pivot_wp;
         bool has_extents = false;
@@ -3504,8 +3542,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                 // bounds version when the bounds epoch moved): stamp the epochs, so the next pass takes the fast path
                 // again. Without this only a bounds recompute stamped them, and once anything was destroyed (most
                 // frames of a fight) every sprite whose bounds held still re-ran the slow checks on every pass.
-                cc.graveyard_epoch = gy_epoch;
-                cc.sprite_bounds_epoch = sb_epoch;
+                // Written only when they moved: an unchanged sprite's cache line stays clean.
+                if (cc.graveyard_epoch != gy_epoch) cc.graveyard_epoch = gy_epoch;
+                if (cc.sprite_bounds_epoch != sb_epoch) cc.sprite_bounds_epoch = sb_epoch;
             } else {
                 if (sp->is_destroyed()) continue;
                 Vector3 lc, le;

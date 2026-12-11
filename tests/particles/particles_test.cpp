@@ -55,7 +55,7 @@ bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps;
 
 GameObject* make_go(const char* name, Vector3 pos = {0, 0, 0}) {
     GameObject* go = player::create_game_object(name);
-    go->transform()->local_position = pos;
+    go->transform()->local_position = pos; go->transform()->mark_transform_changed();
     go->scene_handle = 1;
     return go;
 }
@@ -288,14 +288,14 @@ int main() {
         c.shape.enabled = false;
         GameObject* go = ps->game_object;
         Transform* tr = go->transform();
-        tr->local_position = {0, 0, 0};
+        tr->local_position = {0, 0, 0}; tr->mark_transform_changed();
         go->set_active_self(false);
         reconcile(ps);
         // Simulate ObjectPool.SpawnFromPool: activate first (triggers play_on_awake), then move.
         go->set_active_self(true);
         reconcile(ps);
         expect(ps->particle_count() == 0, "pooled prewarm: no particles emitted before move/update");
-        tr->local_position = {100.0f, 200.0f, 0.0f};
+        tr->local_position = {100.0f, 200.0f, 0.0f}; tr->mark_transform_changed();
         update(1.0f / 60.0f, 1.0f / 60.0f, 1.0f / 30.0f);
         bool all_at_new_pos = !ps->particles.empty();
         for (const Particle& p : ps->particles) {
@@ -469,8 +469,8 @@ int main() {
         play(world);
         emit(local, 1);
         emit(world, 1);
-        local->game_object->transform()->local_position = {5, 0, 0};
-        world->game_object->transform()->local_position = {5, 0, 0};
+        local->game_object->transform()->local_position = {5, 0, 0}; local->game_object->transform()->mark_transform_changed();
+        world->game_object->transform()->local_position = {5, 0, 0}; world->game_object->transform()->mark_transform_changed();
         step(local, 0.02f);
         step(world, 0.02f);
         expect(near(local->particles[0].position.x, 0), "local space: the particle keeps its local position");
@@ -485,7 +485,7 @@ int main() {
         play(ps);
         step(ps, 0.02f);
         for (int i = 1; i <= 10; i++) {
-            ps->game_object->transform()->local_position = {float(i) * 0.5f, 0, 0};
+            ps->game_object->transform()->local_position = {float(i) * 0.5f, 0, 0}; ps->game_object->transform()->mark_transform_changed();
             step(ps, 0.02f);
         }
         expect_count(ps, 10, "rate over distance: 2 per unit over 5 units");
@@ -587,7 +587,7 @@ int main() {
         ps->edit().emission.rate_over_distance = MinMaxCurve(1.0f);
         play(ps);
         step(ps, 0.02f);
-        ps->game_object->transform()->local_position = {10, 0, 0};
+        ps->game_object->transform()->local_position = {10, 0, 0}; ps->game_object->transform()->mark_transform_changed();
         step(ps, 0.02f);
         float lo = 1e9f, hi = -1e9f;
         for (const Particle& p : ps->particles) {
@@ -702,7 +702,7 @@ int main() {
         update(dt, dt, 0.03f);  // first update establishes baseline position at {0, 0, 0}
         clear(ps);
         for (int i = 1; i <= 10; i++) {
-            ps->game_object->transform()->local_position = {float(i), 0, 0};
+            ps->game_object->transform()->local_position = {float(i), 0, 0}; ps->game_object->transform()->mark_transform_changed();
             update(dt, dt, 0.03f);
         }
         float lo = 1e9f, hi = -1e9f;
@@ -752,7 +752,7 @@ int main() {
         // Return to pool (still sitting at (2, 0, 0)), then recycle at (10, 0, 0) with SetActive BEFORE move (50 fps).
         player::set_active(go, false);
         player::set_active(go, true);
-        go->transform()->local_position = {10, 0, 0};
+        go->transform()->local_position = {10, 0, 0}; go->transform()->mark_transform_changed();
         update(0.02f, 0.02f, 0.03f);
         bool recycle50_ok = ps->particle_count() == 4;
         for (const Particle& p : ps->particles)
@@ -762,7 +762,7 @@ int main() {
         // Recycle again from (10, 0, 0) to (25, 0, 0) at 18 fps (two sub-steps per frame).
         player::set_active(go, false);
         player::set_active(go, true);
-        go->transform()->local_position = {25, 0, 0};
+        go->transform()->local_position = {25, 0, 0}; go->transform()->mark_transform_changed();
         update(1.0f / 18.0f, 1.0f / 18.0f, 0.03f);
         bool recycle18_ok = ps->particle_count() == 4;
         for (const Particle& p : ps->particles)
@@ -782,7 +782,7 @@ int main() {
         b.count = MinMaxCurve(3.0f);
         c.emission.bursts.push_back(b);
         play(ps);
-        ps->game_object->transform()->local_position = {12, 0, 0};
+        ps->game_object->transform()->local_position = {12, 0, 0}; ps->game_object->transform()->mark_transform_changed();
         update(0.02f, 0.02f, 0.03f);
         bool ok = ps->particle_count() == 3;
         for (const Particle& p : ps->particles) ok = ok && near(p.position.x, 12.0f);
@@ -806,7 +806,7 @@ int main() {
             // Move steadily at 18 units/s for one 18-fps frame (1.0 unit total).
             const int frames = int(std::lround((1.0f / 18.0f) / dt));
             for (int i = 1; i <= frames; i++) {
-                ps->game_object->transform()->local_position = {float(i) / float(frames), 0, 0};
+                ps->game_object->transform()->local_position = {float(i) / float(frames), 0, 0}; ps->game_object->transform()->mark_transform_changed();
                 update(dt, dt, max_step);
             }
             std::vector<float> xs;
@@ -911,7 +911,7 @@ int main() {
         // Hierarchy scaling on a transform scaled (3, 1.5): the quad stretches on each axis without 3D start size.
         ps->edit().main.scaling_mode = 0;
         reconcile(ps);
-        ps->game_object->transform()->local_scale = {3, 1.5f, 1};
+        ps->game_object->transform()->local_scale = {3, 1.5f, 1}; ps->game_object->transform()->mark_transform_changed();
         const float max_size = r->max_particle_size;
         r->max_particle_size = 0;  // no viewport cap
         bake_mesh(r, nullptr, 3, mesh);
@@ -922,15 +922,15 @@ int main() {
         // so without rotation/scale (which divides by scale 2) the quad center must bake at x=6 (not 11).
         ps->edit().main.scaling_mode = 0;
         reconcile(ps);
-        ps->game_object->transform()->local_position = {10, 0, 0};
-        ps->game_object->transform()->local_scale = {2, 2, 2};
+        ps->game_object->transform()->local_position = {10, 0, 0}; ps->game_object->transform()->mark_transform_changed();
+        ps->game_object->transform()->local_scale = {2, 2, 2}; ps->game_object->transform()->mark_transform_changed();
         ps->particles[0].position = {1, 0, 0};
         bake_mesh(r, nullptr, 2, mesh);
         v = positions();
         expect(v.size() == 4 && near(0.5f * (v[0].x + v[2].x), 6.0f),
                "BakeMesh with BakePosition only (scale 2, pos 10, local 1) bakes center at x=6");
         ps->particles[0].position = {0, 0, 0};
-        ps->game_object->transform()->local_scale = {1, 1, 1};
+        ps->game_object->transform()->local_scale = {1, 1, 1}; ps->game_object->transform()->mark_transform_changed();
         r->max_particle_size = max_size;
         r->render_mode = 5;
         bake_mesh(r, nullptr, 3, mesh);
@@ -1080,15 +1080,15 @@ int main() {
         // and a new render_frame stamp recomputes moved local-space bounds even with the same particle count.
         ps->edit().main.simulation_space = 0;  // Local
         ps->particles[0].position = {0, 0, 0};
-        go->transform()->local_position = {5, 0, 0};
+        go->transform()->local_position = {5, 0, 0}; go->transform()->mark_transform_changed();
         Vector3 cm0{}, em0{};
         expect(renderer_world_bounds(pr, cm0, em0, -1) && std::fabs(cm0.x - 5.0f) < 1e-3f,
                "uncached Camera.Render() call computes current local-space bounds");
-        go->transform()->local_position = {25, 0, 0};
+        go->transform()->local_position = {25, 0, 0}; go->transform()->mark_transform_changed();
         Vector3 cm1{}, em1{};
         expect(renderer_world_bounds(pr, cm1, em1, 43) && std::fabs(cm1.x - 25.0f) < 1e-3f,
                "new render_frame stamp recomputes bounds after local-space move (not poisoned by Camera.Render)");
-        go->transform()->local_position = {50, 0, 0};
+        go->transform()->local_position = {50, 0, 0}; go->transform()->mark_transform_changed();
         Vector3 cm2{}, em2{};
         expect(renderer_world_bounds(pr, cm2, em2, -1) && std::fabs(cm2.x - 50.0f) < 1e-3f,
                "uncached Camera.Render() call ignores prior render_frame cache");
@@ -1435,7 +1435,7 @@ int main() {
 
         // renderer_world_bounds: uniform non-stretched fast path matches non-uniform emitter scale.
         pr->render_mode = 0;
-        go->transform()->local_scale = {3.0f, 1.5f, 1.0f};
+        go->transform()->local_scale = {3.0f, 1.5f, 1.0f}; go->transform()->mark_transform_changed();
         cfg.main.scaling_mode = 1;  // Local
         ps->particles = {make_p({10, 0, 0}, 0.0f, 0.0f, {0, 0, 0})};  // sx=sy=2 -> hx=3, hy=1.5 -> rad=sqrt(11.25)*1.001
         Vector3 bc{}, be{};
@@ -1818,18 +1818,18 @@ int main() {
                                       const Vector3& parent_scale, const Vector3& local_pos, const Vector3& local_scale,
                                       auto configure) {
             GameObject* p_pre = make_go("prewarm_parent_a", parent_pos);
-            p_pre->transform()->local_rotation = parent_rot;
-            p_pre->transform()->local_scale = parent_scale;
+            p_pre->transform()->local_rotation = parent_rot; p_pre->transform()->mark_transform_changed();
+            p_pre->transform()->local_scale = parent_scale; p_pre->transform()->mark_transform_changed();
             GameObject* p_ref = make_go("prewarm_parent_b", parent_pos);
-            p_ref->transform()->local_rotation = parent_rot;
-            p_ref->transform()->local_scale = parent_scale;
+            p_ref->transform()->local_rotation = parent_rot; p_ref->transform()->mark_transform_changed();
+            p_ref->transform()->local_scale = parent_scale; p_ref->transform()->mark_transform_changed();
 
             ParticleSystem* ps_pre = make_system("prewarm_a", local_pos);
             ParticleSystem* ps_ref = make_system("prewarm_b", local_pos);
             ps_pre->game_object->transform()->set_parent(p_pre->transform(), false);
             ps_ref->game_object->transform()->set_parent(p_ref->transform(), false);
-            ps_pre->game_object->transform()->local_scale = local_scale;
-            ps_ref->game_object->transform()->local_scale = local_scale;
+            ps_pre->game_object->transform()->local_scale = local_scale; ps_pre->game_object->transform()->mark_transform_changed();
+            ps_ref->game_object->transform()->local_scale = local_scale; ps_ref->game_object->transform()->mark_transform_changed();
 
             configure(ps_pre->edit());
             configure(ps_ref->edit());
@@ -1861,8 +1861,8 @@ int main() {
 
             bool ok = !ps_pre->particles.empty() && systems_bit_identical(ps_pre, ps_ref);
             // Also step once more after moving the emitter to verify post-prewarm baseline state matches.
-            ps_pre->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z};
-            ps_ref->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z};
+            ps_pre->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z}; ps_pre->game_object->transform()->mark_transform_changed();
+            ps_ref->game_object->transform()->local_position = {local_pos.x + 1.5f, local_pos.y - 0.5f, local_pos.z}; ps_ref->game_object->transform()->mark_transform_changed();
             step(ps_pre, 0.02f);
             step(ps_ref, 0.02f);
             ok = ok && systems_bit_identical(ps_pre, ps_ref);
@@ -1951,7 +1951,7 @@ int main() {
         // 3. Custom space + Sprite shape + constant orbital/radial/offset/force + inherit_velocity custom velocity.
         {
             GameObject* custom_go = make_go("prewarm_custom_space", {7.0f, -3.0f, 0.0f});
-            custom_go->transform()->local_rotation = rot_z30;
+            custom_go->transform()->local_rotation = rot_z30; custom_go->transform()->mark_transform_changed();
             auto* sp_tex = new render::Texture2D();
             sp_tex->width = 64;
             sp_tex->height = 32;

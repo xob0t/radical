@@ -167,7 +167,7 @@ Camera* make_camera(render::RenderTexture* target, bool ortho = true) {
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    t->local_position = {0.0f, 0.0f, -10.0f};
+    t->local_position = {0.0f, 0.0f, -10.0f}; t->mark_transform_changed();
     go->set_active_self(true);
     auto* cam = new Camera();
     go->add_component(cam);
@@ -211,7 +211,7 @@ GameObject* make_sprite_go(SceneScope& sc, render::Sprite* sp, Color color, rend
     auto* t = new Transform();
     go->add_component(t);
     if (parent) t->set_parent(parent, false);
-    t->local_position = {0.0f, 0.0f, z};
+    t->local_position = {0.0f, 0.0f, z}; t->mark_transform_changed();
     auto* sr = new render::SpriteRenderer();
     sr->sprite = sp;
     sr->color = color;
@@ -229,7 +229,7 @@ GameObject* make_shape_go(SceneScope& sc, Color color, render::Material* mat, fl
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    t->local_position = {0.0f, 0.0f, z};
+    t->local_position = {0.0f, 0.0f, z}; t->mark_transform_changed();
     auto* ss = new render::SpriteShapeRenderer();
     ss->color = color;
     ss->set_shared_material(0, mat);
@@ -287,7 +287,7 @@ GameObject* make_trail_go(SceneScope& sc, Color color, render::Material* mat, fl
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    t->local_position = {5.0f, 0.0f, z};
+    t->local_position = {5.0f, 0.0f, z}; t->mark_transform_changed();
     auto* tr = new render::TrailRenderer();
     tr->time = 10.0f;
     tr->emitting = true;
@@ -322,7 +322,7 @@ GameObject* make_tilemap_go(SceneScope& sc, render::Sprite* sp, Color color, ren
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    t->local_position = {0.0f, 0.0f, z};
+    t->local_position = {0.0f, 0.0f, z}; t->mark_transform_changed();
     auto* tm = new render::Tilemap();
     tm->tile_anchor = {0.0f, 0.0f, 0.0f};
     tm->matrices.push_back(render::Matrix4::identity());
@@ -355,7 +355,7 @@ GameObject* make_particle_go(SceneScope& sc, Color color, render::Material* mat,
     auto* go = new GameObject();
     auto* t = new Transform();
     go->add_component(t);
-    t->local_position = {0.0f, 0.0f, z};
+    t->local_position = {0.0f, 0.0f, z}; t->mark_transform_changed();
     auto* ps = new particles::ParticleSystem();
     particles::Particle p{};
     p.position = {0.0f, 0.0f, 0.0f};
@@ -389,7 +389,7 @@ GameObject* make_left_mask_go(SceneScope& sc, render::Sprite* half_sp, render::M
     go->add_component(t);
     if (parent) t->set_parent(parent, false);
     // 5x10 quad centred at x=-2.5 covers x in [-5, 0], y in [-5, +5] (left half of camera view).
-    t->local_position = {-2.5f, 0.0f, 5.0f};
+    t->local_position = {-2.5f, 0.0f, 5.0f}; t->mark_transform_changed();
     auto* sm = new render::SpriteMask();
     sm->sprite = half_sp;
     sm->set_shared_material(0, mat);
@@ -913,7 +913,7 @@ int main() {
         SceneScope sc;
         make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 5);
         GameObject* right_mask = make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 5, kLayerDefault, 10);
-        right_mask->transform()->local_position = {2.5f, 0.0f, 5.0f};  // covers right half x in [0, 5]
+        right_mask->transform()->local_position = {2.5f, 0.0f, 5.0f}; right_mask->transform()->mark_transform_changed();  // covers right half x in [0, 5]
         make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 3, 1);    // in Mask1 only -> left = RED
         make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 8, 1);  // in Mask2 only -> right = GREEN
         expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_green(right),
@@ -970,7 +970,7 @@ int main() {
             auto* t = new Transform();
             go->add_component(t);
             t->set_parent(parent, false);
-            t->local_position = local_pos;
+            t->local_position = local_pos; t->mark_transform_changed();
             auto* cr = new render::CanvasRenderer();
             go->add_component(cr);
             cr->color = tint;
@@ -991,7 +991,7 @@ int main() {
             auto* cgo = new GameObject();
             auto* ct = new Transform();
             cgo->add_component(ct);
-            ct->local_position = {0.0f, 0.0f, 5.0f};
+            ct->local_position = {0.0f, 0.0f, 5.0f}; ct->mark_transform_changed();
             auto* cv = new render::Canvas();
             cv->render_mode = 2;  // WorldSpace
             cgo->add_component(cv);
@@ -1024,7 +1024,7 @@ int main() {
             auto* cgo = new GameObject();
             auto* ct = new Transform();
             cgo->add_component(ct);
-            ct->local_position = {0.0f, 0.0f, 5.0f};
+            ct->local_position = {0.0f, 0.0f, 5.0f}; ct->mark_transform_changed();
             auto* cv = new render::Canvas();
             cv->render_mode = 2;  // WorldSpace
             cgo->add_component(cv);
@@ -1075,7 +1075,7 @@ int main() {
             auto* go = new GameObject();
             auto* t = new Transform();
             go->add_component(t);
-            t->local_position = {-2.0f, 0.0f, 5.0f};
+            t->local_position = {-2.0f, 0.0f, 5.0f}; t->mark_transform_changed();
             auto* tm = new render::Tilemap();
             tm->tile_anchor = {0.0f, 0.0f, 0.0f};
             tm->matrices.push_back(render::Matrix4::identity());
@@ -1121,7 +1121,7 @@ int main() {
             auto* go = new GameObject();
             auto* t = new Transform();
             go->add_component(t);
-            t->local_position = {-1.0f, 0.0f, 5.0f};
+            t->local_position = {-1.0f, 0.0f, 5.0f}; t->mark_transform_changed();
             auto* tm = new render::Tilemap();
             tm->tile_anchor = {0.0f, 0.0f, 0.0f};
             tm->matrices.push_back(render::Matrix4::identity());
@@ -1158,7 +1158,7 @@ int main() {
                 auto* go = new GameObject();
                 auto* t = new Transform();
                 go->add_component(t);
-                t->local_position = {0.0f, 0.0f, 5.0f};
+                t->local_position = {0.0f, 0.0f, 5.0f}; t->mark_transform_changed();
                 auto* tm = new render::Tilemap();
                 tm->tile_anchor = {0.0f, 0.0f, 0.0f};
                 tm->matrices.push_back(render::Matrix4::identity());
@@ -1230,7 +1230,7 @@ int main() {
             auto* go = new GameObject();
             auto* t = new Transform();
             go->add_component(t);
-            t->local_position = {0.0f, 0.0f, 5.0f};
+            t->local_position = {0.0f, 0.0f, 5.0f}; t->mark_transform_changed();
             auto* tm = new render::Tilemap();
             tm->tile_anchor = {0.0f, 0.0f, 0.0f};
             tm->matrices.push_back(render::Matrix4::identity());
@@ -1277,7 +1277,7 @@ int main() {
             auto* go = new GameObject();
             auto* t = new Transform();
             go->add_component(t);
-            t->local_position = {-1.0f, 0.0f, 5.0f};
+            t->local_position = {-1.0f, 0.0f, 5.0f}; t->mark_transform_changed();
             auto* tm = new render::Tilemap();
             tm->tile_anchor = {0.0f, 0.0f, 0.0f};
             tm->matrices.push_back(render::Matrix4::identity());
@@ -1338,24 +1338,24 @@ int main() {
         auto* root_go = new GameObject();
         auto* root_t = new Transform();
         root_go->add_component(root_t);
-        root_t->local_position = {1.5f, -2.0f, 3.0f};
-        root_t->local_scale = {-2.0f, 0.5f, 3.0f};  // non-uniform + negative scale, identity rotation
+        root_t->local_position = {1.5f, -2.0f, 3.0f}; root_t->mark_transform_changed();
+        root_t->local_scale = {-2.0f, 0.5f, 3.0f}; root_t->mark_transform_changed();  // non-uniform + negative scale, identity rotation
         sc.track(root_go);
 
         auto* mid_go = new GameObject();
         auto* mid_t = new Transform();
         mid_go->add_component(mid_t);
         mid_t->set_parent(root_t, false);
-        mid_t->local_position = {4.0f, 2.0f, -1.0f};
-        mid_t->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg Z
-        mid_t->local_scale = {1.0f, -1.5f, 2.0f};
+        mid_t->local_position = {4.0f, 2.0f, -1.0f}; mid_t->mark_transform_changed();
+        mid_t->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f}; mid_t->mark_transform_changed();  // 90 deg Z
+        mid_t->local_scale = {1.0f, -1.5f, 2.0f}; mid_t->mark_transform_changed();
 
         auto* leaf_go = new GameObject();
         auto* leaf_t = new Transform();
         leaf_go->add_component(leaf_t);
         leaf_t->set_parent(mid_t, false);
-        leaf_t->local_position = {0.5f, 1.0f, 0.25f};
-        leaf_t->local_scale = {2.0f, 3.0f, -1.0f};
+        leaf_t->local_position = {0.5f, 1.0f, 0.25f}; leaf_t->mark_transform_changed();
+        leaf_t->local_scale = {2.0f, 3.0f, -1.0f}; leaf_t->mark_transform_changed();
 
         const render::Matrix4 ref_root =
             render::Matrix4::trs(root_t->local_position, root_t->local_rotation, root_t->local_scale);
@@ -1379,7 +1379,7 @@ int main() {
             auto* ct = new Transform();
             child->add_component(ct);
             ct->set_parent(cur_t, false);
-            ct->local_position = {depth == 0 ? -2.5f : 0.0f, 0.0f, 0.0f};
+            ct->local_position = {depth == 0 ? -2.5f : 0.0f, 0.0f, 0.0f}; ct->mark_transform_changed();
             child->set_active_self(true);
             cur_t = ct;
         }
@@ -1387,7 +1387,7 @@ int main() {
         expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
                "TransformMatrixCache (>64 deep chain): sprite draws on left half");
         // Mutating an ancestor between renders must invalidate cache immediately.
-        deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f};
+        deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f}; deep_root->transform()->mark_transform_changed();
         expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right),
                "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
     }
@@ -1428,7 +1428,7 @@ int main() {
             GameObject* parent_go = new GameObject();
             auto* parent_t = new Transform();
             parent_go->add_component(parent_t);
-            parent_t->local_position = {-2.5f, 0.0f, 0.0f};
+            parent_t->local_position = {-2.5f, 0.0f, 0.0f}; parent_t->mark_transform_changed();
             parent_go->set_active_self(true);
             sc.track(parent_go);
             make_sprite_go(sc, half_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, parent_t);
@@ -1491,12 +1491,12 @@ int main() {
 
             // Rotate camera 45 deg around Z (exercises non-axis-aligned ortho plane path); sprite at (4,4,5) ->
             // rotated x = (4*cos + 4*sin) > 5 (outside), sprite at (0,0,5) still center.
-            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.38268343f, 0.92387953f};
+            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.38268343f, 0.92387953f}; cam->game_object->transform()->mark_transform_changed();
             cam->game_object->transform()->mark_transform_changed();
             sgo->transform()->set_local_position({0.0f, 0.0f, 5.0f});
             expect(render_and_sample_lr(cam, rt, left, right) && read_rt_px(rt, 32, 32, px) && is_blue(px),
                    "rotated ortho frustum: center sprite draws");
-            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+            cam->game_object->transform()->local_rotation = {0.0f, 0.0f, 0.0f, 1.0f}; cam->game_object->transform()->mark_transform_changed();
             cam->game_object->transform()->mark_transform_changed();
             retire_object(sp);
             flush_graveyard();

@@ -2379,7 +2379,7 @@ int main() {
 
                 auto* cam_go = make_named_go("cull_cam");
                 auto* cam_tr = new Transform();
-                cam_tr->local_position = {0, 0, -10};
+                cam_tr->local_position = {0, 0, -10}; cam_tr->mark_transform_changed();
                 cam_go->add_component(cam_tr);
                 auto* cam = new Camera();
                 cam->orthographic = true;
@@ -2394,7 +2394,7 @@ int main() {
                                        Transform* parent = nullptr) {
                     auto* go = make_named_go(name);
                     auto* tr = new Transform();
-                    tr->local_position = pos;
+                    tr->local_position = pos; tr->mark_transform_changed();
                     go->add_component(tr);
                     if (parent) tr->set_parent(parent, false);
                     auto* sr = make_sprite_renderer(go, sp, mat);
@@ -2444,21 +2444,22 @@ int main() {
                 expect(dev.drawn_ps_tex0.empty(), "12a: layer-changed MeshRenderer excluded by camera mask");
                 mesh_go->set_active_self(false);
 
-                // 12b. TransformWorldCache + SpriteRenderer::CullCache invalidation on direct parent move & bounds edit.
+                // 12b. TransformWorldCache + SpriteRenderer::CullCache invalidation on a parent's move (a pose write marks the
+                // transform changed, as every runtime writer does) & bounds edit.
                 auto* parent_go = make_named_go("cull_parent");
                 auto* parent_tr = new Transform();
-                parent_tr->local_position = {0, 0, 0};
+                parent_tr->local_position = {0, 0, 0}; parent_tr->mark_transform_changed();
                 parent_go->add_component(parent_tr);
                 auto [cg, ct, csr] = make_sp_obj("cull_child", sp2, mat_tr2, {0, 0, 0}, 0, parent_tr);
 
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 4);
                 expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: child sprite inside frustum draws");
-                parent_tr->local_position = {50, 0, 0};
+                parent_tr->local_position = {50, 0, 0}; parent_tr->mark_transform_changed();
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 5);
                 expect(dev.drawn_ps_tex0.empty(), "12b: direct parent transform move invalidates cached world AABB");
-                parent_tr->local_position = {0, 0, 0};
+                parent_tr->local_position = {0, 0, 0}; parent_tr->mark_transform_changed();
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 6);
                 expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: moving parent back draws child again");
@@ -2468,6 +2469,43 @@ int main() {
                 expect(dev.drawn_ps_tex0.empty(), "12b: set_custom_bounds invalidates cached world AABB");
                 csr->reset_custom_bounds();
                 cg->set_active_self(false);
+
+                // 12b'. The cull's skip of an unmoved transform (sprite_world_skip_enabled): any ancestor's move or a
+                // reparent sends the sprite back through the transform cache, with the skip on as with it off.
+                for (int skip = 1; skip >= 0; --skip) {
+                    set_sprite_world_skip_for_test(skip);
+                    const char* tag = skip ? "12b' (skip on)" : "12b' (skip off)";
+                    auto* g_go = make_named_go("skip_grand");
+                    auto* g_tr = new Transform();
+                    g_go->add_component(g_tr);
+                    auto* p_go = make_named_go("skip_parent");
+                    auto* p_tr = new Transform();
+                    p_go->add_component(p_tr);
+                    auto [sg, st, ssr] = make_sp_obj("skip_child", sp2, mat_tr2, {0, 0, 0}, 0, p_tr);
+                    auto drawn = [&](int f) {
+                        dev.drawn_ps_tex0.clear();
+                        render_camera_scene_components(cam, f);
+                        return dev.drawn_ps_tex0.size();
+                    };
+                    expect_eq(drawn(20), size_t(1), (std::string(tag) + ": child draws").c_str());
+                    expect_eq(drawn(21), size_t(1), (std::string(tag) + ": unmoved child still draws").c_str());
+                    p_tr->set_local_position({50, 0, 0});
+                    expect_eq(drawn(22), size_t(0), (std::string(tag) + ": parent's move culls the child").c_str());
+                    p_tr->set_local_position({0, 0, 0});
+                    expect_eq(drawn(23), size_t(1), (std::string(tag) + ": parent's move back draws it again").c_str());
+                    expect_eq(drawn(24), size_t(1), (std::string(tag) + ": and it stays drawn").c_str());
+                    p_tr->set_parent(g_tr, false);
+                    g_tr->set_local_position({0, 60, 0});
+                    expect_eq(drawn(25), size_t(0), (std::string(tag) + ": reparented under a moved grandparent: culled").c_str());
+                    expect_eq(drawn(26), size_t(0), (std::string(tag) + ": stays culled").c_str());
+                    g_tr->set_local_position({0, 0, 0});
+                    expect_eq(drawn(27), size_t(1), (std::string(tag) + ": grandparent back: drawn").c_str());
+                    p_tr->set_parent(nullptr, true);
+                    g_tr->set_local_position({0, 60, 0});
+                    expect_eq(drawn(28), size_t(1), (std::string(tag) + ": unparented, the grandparent's move no longer moves it").c_str());
+                    sg->set_active_self(false);
+                }
+                set_sprite_world_skip_for_test(-1);
 
                 // 12c. Packed sort keys + incremental prev_perm sort + insertion sort + ties + out-of-range + fudge.
                 auto [o0g, o0t, o0r] = make_sp_obj("op_near", sp0, mat_op0, {0, 0, 1.0f}, 10);
@@ -2506,7 +2544,7 @@ int main() {
                 t4r->sorting_order = 0;
                 auto* ps_go = make_named_go("cull_ps");
                 auto* ps_tr = new Transform();
-                ps_tr->local_position = {0, 0, 2.0f};  // dist = 12
+                ps_tr->local_position = {0, 0, 2.0f}; ps_tr->mark_transform_changed();  // dist = 12
                 ps_go->add_component(ps_tr);
                 auto* ps_sys = new particles::ParticleSystem();
                 auto* ps_ren = new particles::ParticleSystemRenderer();
@@ -3262,7 +3300,7 @@ int main() {
             cam_go14->layer = 19;
             auto* cam_t14 = new Transform();
             cam_go14->add_component(cam_t14);
-            cam_t14->local_position = {0.0f, 0.0f, -10.0f};
+            cam_t14->local_position = {0.0f, 0.0f, -10.0f}; cam_t14->mark_transform_changed();
             auto* cam14 = new Camera();
             cam_go14->add_component(cam14);
             cam14->orthographic = true;
@@ -3274,7 +3312,7 @@ int main() {
                 go->layer = 19;
                 auto* t = new Transform();
                 go->add_component(t);
-                t->local_position = {x, 0.0f, 0.0f};
+                t->local_position = {x, 0.0f, 0.0f}; t->mark_transform_changed();
                 auto* sr = make_sprite_renderer(go, sp, mat14);
                 sr->color = col;
                 sr->sorting_order = order;
@@ -3315,7 +3353,7 @@ int main() {
             expect_eq(dev.write_buffer_calls, 0, "14a: white static batch hit performs zero buffer writes");
 
             // Mutating transform of one sprite invalidates cache immediately on frame 105.
-            g_h2->transform()->local_position.x = 5.0f;
+            g_h2->transform()->local_position.x = 5.0f; g_h2->transform()->mark_transform_changed();
             render_frame(105);
             expect_eq(dev.draw_calls, 3, "14a: moving a member invalidates cached static batch immediately");
 
@@ -3349,8 +3387,8 @@ int main() {
             auto [g_r1, sr_r1] = make_sr14(sp_hi, 0.0f, {1, 1, 1, 1}, 10);
             auto [g_r2, sr_r2] = make_sr14(sp_hi, 2.0f, {1, 1, 1, 1}, 11);
             const Quaternion q45{0.0f, 0.0f, 0.38268343f, 0.92387953f};
-            g_r1->transform()->local_rotation = q45;
-            g_r2->transform()->local_rotation = q45;
+            g_r1->transform()->local_rotation = q45; g_r1->transform()->mark_transform_changed();
+            g_r2->transform()->local_rotation = q45; g_r2->transform()->mark_transform_changed();
             for (int f = 120; f <= 125; ++f) {
                 render_frame(f);
                 expect_eq(dev.draw_calls, 2, "14b: rotated high-vertex sprites stay unbatched");
@@ -3396,6 +3434,7 @@ int main() {
             sr_d2->sprite = sp_lo;
             render_frame(143);
             expect(dev.write_buffer_calls > 0, "14d: forget_sprite_in_renderers evicted cached static batch");
+
 
             player::state.frame_count = saved_fc;
             clear_static_sprite_batches();
@@ -3447,7 +3486,7 @@ int main() {
 
             auto* cam_go = new GameObject();
             auto* cam_t = new Transform();
-            cam_t->local_position = {0, 0, -10};
+            cam_t->local_position = {0, 0, -10}; cam_t->mark_transform_changed();
             cam_go->add_component(cam_t);
             auto* cam = new Camera();
             cam->orthographic = true;
@@ -3465,7 +3504,7 @@ int main() {
             auto make_trail = [&](float x, Material* mat, bool with_points) {
                 auto* go = new GameObject();
                 auto* t = new Transform();
-                t->local_position = {x, 0, 0};
+                t->local_position = {x, 0, 0}; t->mark_transform_changed();
                 go->add_component(t);
                 auto* tr = new TrailRenderer();
                 go->add_component(tr);
@@ -3512,7 +3551,7 @@ int main() {
             auto make_line = [&](float x, Material* mat) {
                 auto* go = new GameObject();
                 auto* t = new Transform();
-                t->local_position = {x, 0, 0};
+                t->local_position = {x, 0, 0}; t->mark_transform_changed();
                 go->add_component(t);
                 auto* lr = new LineRenderer();
                 go->add_component(lr);
@@ -3550,7 +3589,7 @@ int main() {
             auto make_cam16 = []() {
                 auto* go = new GameObject();
                 auto* t = new Transform();
-                t->local_position = {0, 0, -10};
+                t->local_position = {0, 0, -10}; t->mark_transform_changed();
                 go->add_component(t);
                 auto* cam = new Camera();
                 cam->orthographic = true;
@@ -3642,7 +3681,7 @@ int main() {
                 auto make_sr16 = [&](float x) {
                     auto* go = new GameObject();
                     auto* t = new Transform();
-                    t->local_position = {x, 0, 0};
+                    t->local_position = {x, 0, 0}; t->mark_transform_changed();
                     go->add_component(t);
                     auto* sr = make_sprite_renderer(go, sp_grab, mat_grab);
                     sr->sorting_order = 1;
@@ -3797,12 +3836,12 @@ int main() {
                 sp_alpha->recompute_bounds();
                 auto* ga0 = new GameObject();
                 auto* ta0 = new Transform();
-                ta0->local_position = {-2, 0, 0};
+                ta0->local_position = {-2, 0, 0}; ta0->mark_transform_changed();
                 ga0->add_component(ta0);
                 auto* sra0 = make_sprite_renderer(ga0, sp_alpha, mat_ovr);
                 auto* ga1 = new GameObject();
                 auto* ta1 = new Transform();
-                ta1->local_position = {2, 0, 0};
+                ta1->local_position = {2, 0, 0}; ta1->mark_transform_changed();
                 ga1->add_component(ta1);
                 auto* sra1 = make_sprite_renderer(ga1, sp_alpha, mat_ovr);
 
@@ -3851,7 +3890,7 @@ int main() {
                 auto make_masked_sr = [&](float x, int32_t interaction, int32_t order, bool flip_x) {
                     auto* go = new GameObject();
                     auto* t = new Transform();
-                    t->local_position = {x, 0, 0};
+                    t->local_position = {x, 0, 0}; t->mark_transform_changed();
                     go->add_component(t);
                     auto* sr = make_sprite_renderer(go, sp_m, mat_m);
                     sr->mask_interaction = interaction;
@@ -3954,7 +3993,7 @@ int main() {
                 for (int k = 0; k < 8; ++k) {
                     auto* go = new GameObject();
                     auto* t = new Transform();
-                    t->local_position = {float(k) * 0.5f - 2.0f, 0.0f, 0.0f};
+                    t->local_position = {float(k) * 0.5f - 2.0f, 0.0f, 0.0f}; t->mark_transform_changed();
                     go->add_component(t);
                     auto* sr = make_sprite_renderer(go, sp_big, mat_s);
                     sr->color = {0.2f + 0.08f * float(k), 0.5f, 0.8f, 1.0f};
@@ -3991,7 +4030,7 @@ int main() {
                 auto* srmv0 = make_sprite_renderer(gmv0, sp_q, mat_s);
                 auto* gmv1 = new GameObject();
                 auto* tmv1 = new Transform();
-                tmv1->local_position = {2.0f, 0.0f, 0.0f};
+                tmv1->local_position = {2.0f, 0.0f, 0.0f}; tmv1->mark_transform_changed();
                 gmv1->add_component(tmv1);
                 auto* srmv1 = make_sprite_renderer(gmv1, sp_q, mat_s);
 
@@ -4405,7 +4444,7 @@ int main() {
                 auto* parent_go = new GameObject();
                 auto* parent_t = new Transform();
                 parent_go->add_component(parent_t);
-                parent_t->local_position = {10, 20, 0};
+                parent_t->local_position = {10, 20, 0}; parent_t->mark_transform_changed();
                 auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
                 c_rt->set_parent(parent_t, false);
                 canvas->update_rect_transform(false);
@@ -4414,7 +4453,7 @@ int main() {
                 expect_eq(c_rt->transform_version, ver1, "17f: parented overlay canvas hits fast-skip on unchanged frame");
 
                 // Direct parent mutation (without mark_transform_changed) must break fast-skip and re-drive rt.
-                parent_t->local_position.x = 50.0f;
+                parent_t->local_position.x = 50.0f; parent_t->mark_transform_changed();
                 canvas->update_rect_transform(false);
                 expect(c_rt->transform_version != ver1, "17f: direct parent TRS mutation breaks parented overlay fast-skip");
                 expect_near(c_rt->position().x, 480.0f, 1e-3f, "17f: parented overlay canvas re-centers world X after parent move");
@@ -4423,7 +4462,7 @@ int main() {
                 auto* cam_go = new GameObject();
                 auto* cam_t = new Transform();
                 cam_go->add_component(cam_t);
-                cam_t->local_position = {0, 0, -10};
+                cam_t->local_position = {0, 0, -10}; cam_t->mark_transform_changed();
                 auto* cam = new Camera();
                 cam_go->add_component(cam);
                 cam->orthographic = true;
@@ -4439,13 +4478,13 @@ int main() {
                 auto* other_go = new GameObject();
                 auto* other_t = new Transform();
                 other_go->add_component(other_t);
-                other_t->local_position = {99, 0, 0};
+                other_t->local_position = {99, 0, 0}; other_t->mark_transform_changed();
                 other_t->mark_transform_changed();
                 cam_canvas->update_rect_transform(false);
                 expect_eq(cc_rt->transform_version, cver1,
                           "17f: camera canvas hits fast-skip despite unrelated global transform change");
 
-                cam_t->local_position.x = 7.0f;
+                cam_t->local_position.x = 7.0f; cam_t->mark_transform_changed();
                 cam_canvas->update_rect_transform(false);
                 expect(cc_rt->transform_version != cver1, "17f: direct camera move breaks camera canvas fast-skip");
                 expect_near(cc_rt->position().x, 7.0f, 1e-3f, "17f: camera canvas follows moved camera");
@@ -4669,7 +4708,7 @@ int main() {
                 auto* cam_go = new GameObject();
                 auto* cam_t = new Transform();
                 cam_go->add_component(cam_t);
-                cam_t->local_position = {0, 0, -10};
+                cam_t->local_position = {0, 0, -10}; cam_t->mark_transform_changed();
                 auto* cam = new Camera();
                 cam_go->add_component(cam);
                 cam->orthographic = true;

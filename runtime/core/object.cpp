@@ -1654,6 +1654,13 @@ uint64_t bump_transform_change_generation() noexcept {
     return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
+uint32_t g_transform_change_round = 1;
+
+uint32_t begin_transform_change_round() {
+    if (++g_transform_change_round == 0) g_transform_change_round = 1;
+    return g_transform_change_round;
+}
+
 uint64_t transform_reparent_generation() noexcept {
     return g_transform_reparent_gen.load(std::memory_order_acquire);
 }

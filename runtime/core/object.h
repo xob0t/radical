@@ -374,24 +374,42 @@ uint64_t bump_transform_change_generation() noexcept;
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
 
+// Rounds of transform changes, for caches that keep a world matrix across frames (sprite.cpp's cull):
+// mark_transform_changed() stamps the transform with the current round (Transform::world_change_round), and
+// begin_transform_change_round() starts the next one. A world matrix computed during round R is still current while
+// neither its transform nor any ancestor has a stamp >= R (a world matrix changes only through a local pose or a
+// parent change of the transform or an ancestor, and each marks that transform). Main thread only, as the writes are.
+extern uint32_t g_transform_change_round;
+uint32_t begin_transform_change_round();
+
 class Transform : public Component {
 public:
     Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
     void on_retire() override;
-    Vector3 local_position{0, 0, 0};
-    Quaternion local_rotation{0, 0, 0, 1};
-    Vector3 local_scale{1, 1, 1};
+    // What a cache's check of an unchanged transform reads, first (sprite.cpp's cull): parent, cache slot, version,
+    // round; the local pose after them.
     Transform* parent = nullptr;
     // Direct slot index in sprite.cpp's shared TransformWorldCache (~0u when unassigned).
     mutable uint32_t render_world_slot = ~uint32_t(0);
-    std::vector<Transform*> children;
-    // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents.
+    // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents. Every write
+    // of the local pose goes through mark_transform_changed(), so physics2d's pose sync and sprite.cpp's
+    // TransformWorldCache read this instead of comparing the pose. Kept beside `parent` and `render_world_slot`: the
+    // cache's check of an unchanged transform reads those three.
     uint64_t transform_version = bump_transform_change_generation();
+    // The round of this transform's last local pose or parent change (begin_transform_change_round).
+    uint32_t world_change_round = 0;
+    Vector3 local_position{0, 0, 0};
+    Quaternion local_rotation{0, 0, 0, 1};
+    Vector3 local_scale{1, 1, 1};
+    std::vector<Transform*> children;
     mutable uint64_t cached_world_version = 0;
     mutable uint64_t cached_world_epoch = 0;
 
-    void mark_transform_changed() noexcept { transform_version = bump_transform_change_generation(); }
+    void mark_transform_changed() noexcept {
+        transform_version = bump_transform_change_generation();
+        world_change_round = g_transform_change_round;
+    }
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
     void set_position(const Vector3& world_pos);

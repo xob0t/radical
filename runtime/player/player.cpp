@@ -3225,7 +3225,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->children = std::move(old->children);
             if (!rt->children.empty()) bump_transform_reparent_generation();
             for (Transform* ch : rt->children)
-                if (ch) ch->parent = rt;
+                if (ch) {
+                    ch->parent = rt;
+                    ch->mark_transform_changed();  // a new parent: caches keyed on the old one recompute
+                }
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
