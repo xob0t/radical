@@ -2,7 +2,9 @@
 
     python -I -B tools/frames.py <frames.tsv> [first-last ...] [--markdown]
 
-For each range of frames (default: the whole run from frame 10): the frame work time (p50, p99, max; the texture
+For each range of frames (default: the whole run from frame 10): what the player sees (stutter(): the frame interval's
+p50, p99 and max, the 1% low in fps, frames over 33 and 50 ms, and the dropped frames, from the Vita's display flips or
+estimated from the frame interval, in all and a minute), the frame work time (p50, p99, max; the texture
 pack's end-of-frame trim is part of it, and trim_ms shows it alone), the texture pack's pages (resident at the end and
 at most, drawn per frame, the frames that loaded pages, loads and load time per such frame; with loading ahead, the
 loads read on the main thread and those of pages the worker prepared, the main thread's worst load time in a frame, the
@@ -72,7 +74,105 @@ SPLIT = ('tp_main_open_ms', 'tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decod
          'tp_worker_read_ms', 'tp_worker_hash_ms', 'tp_worker_decode_ms', 'tp_worker_gated_ms')
 
 
-def summarize(rows, first, last):
+VBLANK_MS = 1000.0 / 59.94  # the PS Vita's display; a PC's is close enough for counting repeats
+TOOLING_LAG = 3  # frames after a screenshot whose display figures it may still hold (the display queue's two, and one)
+
+
+def tooling_frames(rows, shots=()):
+    """Frames whose display figures test tooling made: a frame that spent time in it (excluded_ms, Radical's
+    RADICAL_RENDER_SHOT read-back) or one of `shots` (for a record from before excluded_ms: the run's
+    RADICAL_RENDER_SHOT frames), and the TOOLING_LAG frames after it, which the display queue's flips trail into."""
+    marked = {int(r['frame']) for r in rows if r.get('excluded_ms', 0) > 0.5} | set(shots)
+    return {f + k for f in marked for k in range(TOOLING_LAG + 1)}
+
+
+def run_shots(tsv_path):
+    """RADICAL_RENDER_SHOT's frames from the run.txt beside a console run's frames.tsv (empty when there is none)."""
+    import os
+    import re
+    p = os.path.join(os.path.dirname(os.path.abspath(tsv_path)), 'run.txt')
+    try:
+        with open(p, encoding='utf-8') as f:
+            m = re.search(r'RADICAL_RENDER_SHOT=([0-9,]+)', f.read())
+    except OSError:
+        return ()
+    return tuple(int(v) for v in m.group(1).split(',') if v) if m else ()
+
+
+def stutter(sel, shots=()):
+    """What the player sees over rows `sel` (frames.tsv rows): the frame interval (frame_ms, the wall time from one
+    frame's end to the next; work_ms in a record from before it), its p99, the 1% low (the frame rate over the slowest
+    1% of frames, at least one) and the longest frame; and the dropped frames: with the Vita's disp_ columns, the
+    vblanks that repeated a picture (disp_missed, from the display's own flips) and the longest a picture stayed on
+    screen (disp_max_ms); without them, estimated from frame_ms as the vblanks each frame took past its first. Per
+    minute of the frames' wall time. With the display columns there is also the on-screen 1% low: the same over the
+    times the pictures stayed on screen (each row's longest, disp_max_ms, and its other flips sharing the rest of its
+    vblanks), which leaves out the frame-interval jitter the display queue absorbed. The display's flips trail the frames by up to two (the display queue), so a range
+    should start and end a few frames from a stall it is meant to count. A screenshot's frame and the few after it
+    (tooling_frames) are left out of the display figures: the game didn't make those repeats."""
+    if not sel:
+        return None
+    tooling = tooling_frames(sel, shots)
+    col = 'frame_ms' if 'frame_ms' in sel[0] else 'work_ms'
+    intervals = [r[col] for r in sel]
+    slow = sorted(intervals, reverse=True)[:max(1, len(intervals) // 100)]
+    seconds = sum(intervals) / 1000.0
+    disp = 'disp_missed' in sel[0]
+    if disp:
+        game = [r for r in sel if int(r['frame']) not in tooling]
+        dropped = sum(r['disp_missed'] for r in game)
+        vblanks = sum(r.get('disp_vblanks', 0) for r in game)
+        if vblanks > 0:
+            seconds = vblanks * VBLANK_MS / 1000.0
+        shown_max = max((r.get('disp_max_ms', 0) for r in game), default=0.0)
+        # The pictures' times on screen: each row's longest, and the rest of its vblanks shared by its other flips.
+        shown = []
+        for r in game:
+            flips, vb = int(r.get('disp_flips', 0)), r.get('disp_vblanks', 0)
+            if flips <= 0 or vb <= 0:
+                continue
+            longest = r.get('disp_max_ms', 0)
+            shown.append(longest)
+            if flips > 1:
+                shown += [max(0.0, vb * VBLANK_MS - longest) / (flips - 1)] * (flips - 1)
+        slow_shown = sorted(shown, reverse=True)[:max(1, len(shown) // 100)]
+        low1_shown = 1000.0 * len(slow_shown) / sum(slow_shown) if shown and sum(slow_shown) > 0 else None
+    else:
+        dropped = sum(max(0, round(v / VBLANK_MS) - 1) for v in intervals)
+        shown_max = None
+        low1_shown = None
+    mean_slow = sum(slow) / len(slow)
+    return {
+        'interval_col': col,
+        'frame_p50': quantile(intervals, 0.5),
+        'frame_p99': quantile(intervals, 0.99),
+        'frame_max': max(intervals),
+        'low1_fps': 1000.0 / mean_slow if mean_slow > 0 else 0.0,
+        'low1_shown_fps': low1_shown,
+        'over_33': sum(1 for v in intervals if v > 2 * VBLANK_MS),
+        'over_50': sum(1 for v in intervals if v > 50.0),
+        'dropped_source': 'display' if disp else 'estimated',
+        'dropped': dropped,
+        'dropped_per_min': dropped / (seconds / 60.0) if seconds > 0 else 0.0,
+        'shown_max_ms': shown_max,
+        'seconds': seconds,
+        'tooling_frames': len([r for r in sel if int(r['frame']) in tooling]),
+    }
+
+
+def stutter_text(st):
+    """One line for stutter()'s figures."""
+    shown = f", the longest on screen {st['shown_max_ms']:.1f} ms" if st['shown_max_ms'] is not None else ''
+    low = f"1% low {st['low1_fps']:.1f} fps"
+    if st.get('low1_shown_fps') is not None:
+        low += f" (on screen {st['low1_shown_fps']:.1f})"
+    return (f"frame interval ({st['interval_col']}) p50 {st['frame_p50']:.2f} p99 {st['frame_p99']:.2f} max "
+            f"{st['frame_max']:.1f} ms, {low}, {st['over_33']} frames over 33 ms "
+            f"({st['over_50']} over 50); {st['dropped']:.0f} dropped frames ({st['dropped_source']}), "
+            f"{st['dropped_per_min']:.1f} a minute{shown}")
+
+
+def summarize(rows, first, last, shots=()):
     sel = [r for r in rows if first <= r['frame'] <= last]
     if not sel:
         return None
@@ -128,6 +228,7 @@ def summarize(rows, first, last):
         'gc_alloc_kib_p50': quantile([r.get('gc_alloc_kib', 0) for r in sel], 0.5),
         'gc_alloc_kib_max': max((r.get('gc_alloc_kib', 0) for r in sel), default=0),
         'audio': 'au_plays' in sel[0],
+        'stutter': stutter(sel, shots),
         'peaks': {},
     }
     if out['audio']:
@@ -156,10 +257,10 @@ def summarize(rows, first, last):
             'au_out_gap_ms': sum(r.get('au_out_gap_ms', 0) for r in sel),
             'au_mix_max_ms': max((r.get('au_mix_max_ms', 0) for r in sel), default=0),
         })
-    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
+    base = {'frame', 'work_ms', 'frame_ms', 'excluded_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
             'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
     for k in sel[0]:
-        if k not in base and not k.startswith(('tp_', 'au_')):
+        if k not in base and not k.startswith(('tp_', 'au_', 'disp_')):
             out['peaks'][k] = max(r[k] for r in sel)
     return out
 
@@ -186,8 +287,9 @@ def main(argv=None):
     for r in a.ranges or [f'{default_first}-{last}']:
         lo, _, hi = r.partition('-')
         ranges.append((int(lo), int(hi)))
+    shots = run_shots(a.tsv)
     for lo, hi in ranges:
-        s = summarize(rows, lo, hi)
+        s = summarize(rows, lo, hi, shots)
         if not s:
             print(f'{lo}-{hi}: no frames')
             continue
@@ -241,7 +343,10 @@ def main(argv=None):
                 stop_max = s['gc_stop_max'] if s['gc_stops'] else s['gc_pause_ms_max']
                 cells += (f" {s['gc_collections']:.0f}, {s['gc_ms']:.0f} ms ({s['gc_pause_ms']:.0f} stopped, max "
                           f"{stop_max:.1f}) |")
+            st = s['stutter']
             print(f"| {s['frames']} | {s['work_p50']:.2f} / {s['work_p99']:.2f} / {s['work_max']:.1f} | "
+                  f"{st['frame_p99']:.1f} / {st['frame_max']:.1f} | {st['low1_fps']:.1f} | "
+                  f"{st['dropped_per_min']:.1f} ({st['dropped']:.0f}) | "
                   f"{s['tp_resident_max']:.1f} | {s['tp_drawn_p50']:.0f} ({s['tp_drawn_max']:.0f}) | "
                   f"{s['tp_loads']:.0f} in {s['tp_load_frames']} frames (max {s['tp_loads_per_frame_max']:.0f}, "
                   f"{s['tp_load_ms_max']:.1f} ms) | {s['tp_evictions']:.0f} |{cells} {peaks} |")
@@ -252,6 +357,7 @@ def main(argv=None):
                   f"{s['tp_loads']:.0f} loads in {s['tp_load_frames']} frames (at most {s['tp_loads_per_frame_max']:.0f} "
                   f"a frame; load time per such frame p50 {s['tp_load_ms_p50']:.2f} max {s['tp_load_ms_max']:.2f} ms), "
                   f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source{ahead}{gc}; peaks: {peaks}")
+            print(f"  stutter: {stutter_text(s['stutter'])}")
     return 0
 
 

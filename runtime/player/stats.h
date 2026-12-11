@@ -24,9 +24,21 @@
 // rows, so a crash loses at most the last chunk; at most 1,000,000 rows, and the log says when the
 // limit cut it off or a write failed), with a header naming the columns:
 //   frame, work_ms                      the frame's work, trim_ms included
+//   frame_ms                            the wall time since the previous frame's end: that frame's pacing
+//                                       wait (vblank, targetFrameRate), then this frame's work. Frames as
+//                                       the player gets them; the Vita's disp_ columns say what the screen
+//                                       showed
+//   excluded_ms                         test tooling's time in the frame (RADICAL_RENDER_SHOT's read-back
+//                                       and encoding), left out of work_ms and frame_ms; the display still
+//                                       waited for it, so its repeats aren't the game's (tools/frames.py
+//                                       leaves them out)
 //   trim_ms                             the texture pack's trim at the frame's end (it may wait for
 //                                       the GPU), timed as part of the frame's work
-//   draw_mesh, device_draws,
+//   draw_mesh, device_draws             DrawMesh calls the scripts made, and the device's draws
+//   fixed_steps, instantiated,
+//   objects_loaded                      the frame's FixedUpdate steps (more than one: a catch-up), its
+//                                       Object.Instantiate calls and the objects it read from the data
+//                                       (core/frame_counts.h)
 //   tp_resident_mib, tp_in_flight_mib   the texture pack's pages on the device at the frame's end
 //   tp_drawn, tp_loads, tp_evictions, tp_waits, tp_load_ms, tp_wait_ms, tp_redirected, tp_from_source
 //                                       the frame's pages drawn from, loads, evictions, waits for
@@ -70,7 +82,7 @@
 //                                       mixer call
 //   host_ms                             the time taken by the host's columns, after the frame's
 //                                       work and not in work_ms (the Vita's include kernel queries)
-//   then the host's own columns (set_host_columns; the Vita's heaps).
+//   then the host's own columns (set_host_columns; the Vita's heaps and its display flips).
 // With a texture pack open, the end of the run also gets a "texture-pack per frame" line: how many
 // frames loaded pages, and the loads and load time per frame among them (p50, p99, max).
 #pragma once

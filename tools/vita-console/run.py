@@ -45,7 +45,8 @@ ab:
 - With two (or more) hosts (--host ip1,ip2 or repeated --host), runs each console in parallel under its own lock
   (A/B on the first, B/A on the second), falls back to the free console alone if one is busy, compares each console
   only against itself, and combines the within-device deltas.
-- Records per-run frames.tsv metrics (p50/p90 work_ms, fps, stalls) and phase timings (lock wait, deploy, boot to
+- Records per-run frames.tsv metrics (p50/p90 work_ms, fps, stalls; stutter: dropped frames a minute, 1% low, the
+  longest frame, from tools/frames.py) and phase timings (lock wait, deploy, boot to
   frame 0, scene warp, measurement window).
 
 The screen (--screen off, the default; docs/vita-console.md, "The screen"): a game run's run.txt gets
@@ -81,6 +82,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import device  # noqa: E402
+
+sys.path.insert(0, str(HERE.parent))
+import frames as frames_tsv  # noqa: E402  (tools/frames.py: the stutter figures)
 
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
@@ -1649,6 +1653,7 @@ def parse_run_metrics(dest, window=None, window_marker=DEFAULT_WINDOW_MARKER, st
         "work_mean": (sum(work) / len(work)) if work else 0.0,
         "work_max": max(work) if work else 0.0,
         "fps": fps,
+        "stutter": frames_tsv.stutter(sel, frames_tsv.run_shots(tsv_path)),
         "stall_ms": stall_ms,
         "stalls": stalls,
         "stalls_100ms": stalls_100,
@@ -1832,7 +1837,8 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     (dest / "console-run.txt").write_text(
         f"host {c.host}\ntitle {title}\nrun {run_id}\nwall {secs:.1f} s\n{how}\n"
         f"phases {format_phases_line(metrics['phases'])}\n"
-        f"save_root {save_mode.sandbox_root or REAL_SAVES_ROOT}\n"
+        + (f"stutter {frames_tsv.stutter_text(metrics['stutter'])}\n" if metrics.get("stutter") else "")
+        + f"save_root {save_mode.sandbox_root or REAL_SAVES_ROOT}\n"
         f"save_backup {backup_dir or 'none'}\n"
         f"saves {saves or 'none named in the log'}\n"
         f"quit {'confirmed' if ended else 'NOT confirmed: the run marker stays'}\n",
@@ -1840,6 +1846,8 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     )
     print(f"results: {dest}", flush=True)
     print(f"phases: {format_phases_line(metrics['phases'])}", flush=True)
+    if metrics.get("stutter"):
+        print(f"stutter (frames {metrics['frames_range']}): {frames_tsv.stutter_text(metrics['stutter'])}", flush=True)
     why = verdict(
         dest, run_id, a.frames,
         clear_saves=save_mode.clear_real,
@@ -2105,6 +2113,33 @@ def _run_valid_for_ab(r):
     return True
 
 
+def _agg_stutter(sts):
+    """The A/B state's stutter figures over its runs: the mean dropped frames a minute and 1% low, the longest frame
+    interval and picture on screen. Empty when a run has none (a record from before frames_tsv.stutter)."""
+    if not sts or any(not st for st in sts):
+        return {}
+    shown = [st["shown_max_ms"] for st in sts if st.get("shown_max_ms") is not None]
+    return {
+        "dropped_per_min": _mean([st["dropped_per_min"] for st in sts]),
+        "dropped_source": sts[0]["dropped_source"],
+        "low1_fps": _mean([st["low1_fps"] for st in sts]),
+        "frame_max": max(st["frame_max"] for st in sts),
+        "shown_max_ms": max(shown) if shown else None,
+    }
+
+
+def _sub_or_none(b, a):
+    return None if a is None or b is None else b - a
+
+
+def _stutter_cells(s):
+    if s.get("dropped_per_min") is None:
+        return ""
+    shown = f", on screen max {s['shown_max_ms']:.1f}ms" if s.get("shown_max_ms") is not None else ""
+    return (f" dropped={s['dropped_per_min']:.1f}/min ({s['dropped_source']}) 1%low={s['low1_fps']:.1f}fps"
+            f" frame max {s['frame_max']:.1f}ms{shown}")
+
+
 def summarize_ab(device_results, label_a="A", label_b="B", wall_total_s=0.0):
     """Compares each device ONLY against itself, excluding failed or incomplete-window runs, then combines
     within-device deltas across devices."""
@@ -2131,6 +2166,7 @@ def summarize_ab(device_results, label_a="A", label_b="B", wall_total_s=0.0):
                 "stalls_total": sum(m["stalls"] for m in ms),
                 "p50_runs": [m["work_p50"] for m in ms],
                 "fps_runs": [m["fps"] for m in ms],
+                **_agg_stutter([m.get("stutter") for m in ms]),
             }
 
         sa, sb = agg(a_runs), agg(b_runs)
@@ -2146,6 +2182,8 @@ def summarize_ab(device_results, label_a="A", label_b="B", wall_total_s=0.0):
                 "fps": sb["fps"] - sa["fps"],
                 "fps_pct": _pct_delta(sa["fps"], sb["fps"]),
                 "stalls": sb["stalls_mean"] - sa["stalls_mean"],
+                "dropped_per_min": _sub_or_none(sb.get("dropped_per_min"), sa.get("dropped_per_min")),
+                "low1_fps": _sub_or_none(sb.get("low1_fps"), sa.get("low1_fps")),
             }
         device_time_s = dev.get("device_time_s")
         if device_time_s is None:
@@ -2238,6 +2276,8 @@ def format_ab_summary(summary):
                 f" p50={m['work_p50']:.2f}ms p90={m['work_p90']:.2f}ms fps={m['fps']:.2f}"
                 f" stalls(>{m['stall_ms']:.0f}ms)={m['stalls']} (max {m['work_max']:.1f}ms)"
             )
+            if m.get("stutter"):
+                lines.append(f"        stutter: {frames_tsv.stutter_text(m['stutter'])}")
             lines.append(
                 f"        phases: lock={p['lock_wait_s']:.1f}s deploy={p['deploy_s']:.1f}s"
                 f" verify={p['verify_s']:.1f}s boot={boot} warp={p['scene_warp_s']:.1f}s"
@@ -2248,11 +2288,13 @@ def format_ab_summary(summary):
             lines.append(
                 f"  State A ({la}, n={sa['n']}): p50={sa['work_p50']:.2f}ms p90={sa['work_p90']:.2f}ms"
                 f" fps={sa['fps']:.2f} stalls={sa['stalls_mean']:.1f}/run ({sa['stalls_total']} total, max {sa['work_max']:.1f}ms)"
+                + _stutter_cells(sa)
             )
         if sb:
             lines.append(
                 f"  State B ({lb}, n={sb['n']}): p50={sb['work_p50']:.2f}ms p90={sb['work_p90']:.2f}ms"
                 f" fps={sb['fps']:.2f} stalls={sb['stalls_mean']:.1f}/run ({sb['stalls_total']} total, max {sb['work_max']:.1f}ms)"
+                + _stutter_cells(sb)
             )
         if d:
             lines.append(
@@ -2261,6 +2303,8 @@ def format_ab_summary(summary):
                 f" p90 {d['work_p90_ms']:+.2f}ms ({d['work_p90_pct']:+.2f}%),"
                 f" fps {d['fps']:+.2f} ({d['fps_pct']:+.2f}%),"
                 f" stalls {d['stalls']:+.1f}/run"
+                + (f", dropped {d['dropped_per_min']:+.1f}/min, 1% low {d['low1_fps']:+.1f} fps"
+                   if d.get("dropped_per_min") is not None else "")
             )
 
     comb = summary.get("combined_delta")

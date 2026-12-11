@@ -16,6 +16,7 @@
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "audio/audio.h"
+#include "core/frame_counts.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
@@ -65,7 +66,7 @@ constexpr int kThreadLines = 60;
 constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up" line
 
 // The per-frame record (frames.tsv, player/frame_record.h): kColumns values a frame, then the host's.
-const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "device_draws", "tp_resident_mib",
+const char* const kColumns[] = {"frame", "work_ms", "frame_ms", "excluded_ms", "trim_ms", "draw_mesh", "device_draws", "fixed_steps", "instantiated", "objects_loaded", "tp_resident_mib",
                                 "tp_in_flight_mib", "tp_drawn", "tp_loads", "tp_evictions", "tp_waits", "tp_load_ms",
                                 "tp_wait_ms", "tp_redirected", "tp_from_source", "tp_main_loads", "tp_preload_hits",
                                 "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms", "tp_preload_queued",
@@ -89,6 +90,7 @@ double g_trim_seconds = 0;  // the last trim(), part of the frame's work
 // Frames that loaded pages: their loads and load time, for the run's "texture-pack per frame" line.
 std::vector<float> g_load_counts, g_load_ms;
 size_t g_recorded_frames = 0;
+double g_last_frame_end = -1;  // platform::now() at the previous frame_end (-1 before the first)
 
 // Opt-in GPU timestamp record (RADICAL_GPU_PROFILE=1 -> gpu-profile.tsv beside frames.tsv).
 std::FILE* g_gpu_file = nullptr;
@@ -1113,6 +1115,13 @@ void profile_window_frame(int frame, float ms) {
 void frame_end(int frame, double work_seconds) {
     // Less test tooling (profile::Excluded: the screenshots), as every per-frame figure is.
     float ms = float(std::max(0.0, work_seconds - profile::frame_excluded_seconds()) * 1000.0);
+    // frame_ms: the wall time since the previous frame ended, that frame's pacing wait and then this frame's work; the
+    // frame interval as the game loop runs it. Test tooling's time (the screenshots) is left out, as from work_ms.
+    const double end = platform::now();
+    const float frame_ms = g_last_frame_end >= 0
+                               ? float(std::max(0.0, end - g_last_frame_end - profile::frame_excluded_seconds()) * 1000.0)
+                               : ms;
+    g_last_frame_end = end;
     // A slow frame with the GC's used bytes before and after: a drop means a collection ran.
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
     if (ms >= kSlowMs && frame > 0 && g_slow_logged < kSlowLines) {
@@ -1150,7 +1159,11 @@ void frame_end(int frame, double work_seconds) {
     }
     {
         const DrawFrame& d = g_draw_window.back();
-        const float row[] = {float(frame), ms, float(g_trim_seconds * 1000), float(d.draw_mesh), float(d.device_draws),
+        uint32_t counts[frame_counts::kKinds];
+        frame_counts::take(counts);
+        const float row[] = {float(frame), ms, frame_ms, float(profile::frame_excluded_seconds() * 1000.0), float(g_trim_seconds * 1000), float(d.draw_mesh), float(d.device_draws),
+                             float(counts[frame_counts::FixedSteps]), float(counts[frame_counts::Instantiated]),
+                             float(counts[frame_counts::ObjectsLoaded]),
                              float(mib(double(tp.resident))), float(mib(double(tp.in_flight))), float(tp.drawn),
                              float(tp.loads), float(tp.evictions), float(tp.waits), float(tp.load_seconds * 1000),
                              float(tp.wait_seconds * 1000), float(tp.redirected), float(tp.from_source),

@@ -38,7 +38,10 @@ To summarize per-frame telemetry from any PC, Vita3K, or console run:
 
 ```
 python -I -B tools/frames.py <run>/frames.tsv [first-last ...]
+python -I -B tools/spikes.py <run folder> [<more runs>] [--window FIRST-LAST] [--ms 33] [--frames]
 ```
+
+`frames.py` reports stutter beside the work time: the frame interval's p50, p99 and max, the 1% low (fps over the slowest 1% of frames, and with the Vita's display columns the same over the pictures' times on screen), frames over 33 and 50 ms, and dropped frames in all and a minute (from `disp_missed` on the Vita; estimated from `frame_ms` elsewhere). `tools/vita-console/run.py` prints the same figures for each `game` run and each A/B state. `spikes.py` classifies each slow frame (work over `--ms`, or the frame behind a missed vblank) by what made it slow: GPU or display wait, first-use I/O, GC, Instantiate and scene activation, FixedUpdate catch-up, UI canvas rebuilds, device memory, audio, a script (named), rendering, destroys. It reads the record's columns and, for profiled runs (`RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0 RADICAL_PROFILE_SLOW_MS=<ms>`), each slow frame's counters from `radical.log`, and ranks the classes by their time over the median frame.
 
 The game's `_Data` folder must be staged where the pack's `vita.data` points (`ux0:radical-data/<game>/Data`, with type-tree schemas in `ux0:radical-data/typetrees`) before launching. Each port stages its own data after verifying build identity; `vita_emu.sh` and `tools/vita-console/run.py` refuse to run if the data is missing.
 
@@ -86,7 +89,9 @@ The Vita counterpart of `hosts/common/host_common.cpp` and `hosts/pc/main.cpp`:
 3. **Managed thread & init:** Runs managed code on a 4 MiB pthread with `GC_stackbottom` at its top; opens `AssetDatabase`, initializes the managed runtime and icalls, configures device paths (`persistentDataPath` = `ux0:data/radical/<product>`, `dataPath`, `streamingAssetsPath`), loads `app0:cg/cg-programs.txt` if present, opens any configured texture pack, and runs the shared `player::engine_managed_init` + `player::run` loop.
 4. **Clocks:** Applies maximum standard app clocks at startup (CPU 444 MHz, GPU 222 MHz, GPU crossbar 166 MHz, up from system default 333/111 MHz), logs read-back values, and re-applies on `ScePower` / `SceAppMgr` resume notifications. `RADICAL_VITA_CLOCKS=system` leaves default clocks for A/B comparison, and `RADICAL_VITA_GPU_MHZ=<41..222>` overrides the GPU clock while keeping the CPU clock; Vita3K ignores clock calls.
 5. **Per-frame telemetry (`frames.tsv`):** Written in flushed 120-row chunks (`player/frame_record.h`, up to 1,000,000 rows) beside `icall-report.txt`. Columns cover:
-   - Frame timing: `work_ms` (including `trim_ms`, excluding `RADICAL_RENDER_SHOT` read-back/PNG work wrapped in `profile::Excluded`), `host_ms`, `draw_mesh`, `device_draws`.
+   - Frame timing: `work_ms` (including `trim_ms`, excluding `RADICAL_RENDER_SHOT` read-back/PNG work wrapped in `profile::Excluded`), `frame_ms` (wall time from the previous frame's end: its pacing wait, then this frame's work), `host_ms`, `draw_mesh`, `device_draws`.
+   - Burst work (`core/frame_counts.h`): `fixed_steps` (more than one: a FixedUpdate catch-up), `instantiated` (`Object.Instantiate` calls), `objects_loaded` (objects read from the data: first uses).
+   - Display (what the player saw): `disp_flips`, `disp_vblanks`, `disp_missed`, `disp_max_ms`. The display queue's callback notes the vblank each buffer latched at (`sceDisplayGetVcount`), so a picture that stayed on screen past its present's vsync counts one dropped frame per extra vblank (`disp_missed`), and `disp_max_ms` is the longest a picture stayed. Flips trail the main thread by up to the queue's two frames. The run's end logs `display: ... dropped frames a minute`.
    - Memory & GXM: `c_heap_used_mib`, `c_heap_taken_mib`, `gc_heap_mib`, `cdram_used_mib`, `lpddr_used_mib`, `kernel_user_free_mib`, `kernel_cdram_free_mib`, `gpu_wait_ms`, `gxm_blocks_made`, `gxm_blocks_released`, `gxm_block_ms`, `gxm_clear_ms`.
    - GC: `gc_collections`, `gc_ms`, `gc_pause_ms`, `gc_stops`, `gc_stop_max_ms`, `gc_slice_ms`, `gc_alloc_kib` (sampled atomically under `GC_call_with_alloc_lock`).
    - Audio & texture pack: `au_*` columns (when tracing audio) and `tp_*` residency, load, eviction, and preload columns.

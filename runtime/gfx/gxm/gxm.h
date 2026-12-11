@@ -101,6 +101,20 @@ struct FrameFigures {
 };
 FrameFigures take_frame_figures();
 
+// What reached the screen since the last call, from the display queue's callback: each flip notes the vblank its
+// buffer latched at, so the time the buffer before it stayed on screen is a count of vblanks. A flip meant to show for
+// `vsync` vblanks (1 when the present doesn't wait) that stayed longer repeated its picture: the player saw a dropped
+// frame for each vblank over. Flips happen after the GPU has drawn the frame, up to the display queue's depth (two
+// frames) after the present that queued it, so a stall in the main thread shows here a frame or two later.
+struct DisplayFigures {
+    uint32_t flips = 0;           // buffers latched
+    uint32_t vblanks = 0;         // the vblanks the buffers before them were shown for (the run's first flip has none)
+    uint32_t missed_vblanks = 0;  // of those, the ones past each flip's vsync: repeats, dropped frames
+    double max_interval_ms = 0;   // the longest a buffer stayed on screen
+    uint32_t flips_lost = 0;      // flips not read in time (more than the record holds between two calls)
+};
+DisplayFigures take_display_figures();
+
 // Packs RGBA8 rows into RGBA4444 (GXM U4U4U4U4_ABGR: R in bits 0-3, A in 12-15), rounding each
 // channel to the nearest of 16 levels. Half the memory of RGBA8 for atlases that tolerate it.
 void pack_rgba4444(const uint8_t* rgba, size_t pixels, uint16_t* out);

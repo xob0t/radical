@@ -25,6 +25,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "audio/audio.h"
+#include "core/frame_counts.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/platform.h"
@@ -93,6 +94,11 @@ struct Messages {
     profile::Counter* fixed_update_prof = nullptr;
     profile::Counter* update_prof = nullptr;
     profile::Counter* late_update_prof = nullptr;
+    // RADICAL_PROFILE: the activation messages too, so a slow SetActive, Instantiate or scene load names its scripts.
+    profile::Counter* awake_prof = nullptr;
+    profile::Counter* on_enable_prof = nullptr;
+    profile::Counter* on_disable_prof = nullptr;
+    profile::Counter* start_prof = nullptr;
 };
 
 const char* class_assembly_name(Il2CppClass* klass);
@@ -170,6 +176,10 @@ const Messages& messages_of(Il2CppClass* klass) {
         if (m.update) m.update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Update");
         if (m.late_update)
             m.late_update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "LateUpdate");
+        if (m.awake) m.awake_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Awake");
+        if (m.on_enable) m.on_enable_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "OnEnable");
+        if (m.on_disable) m.on_disable_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "OnDisable");
+        if (m.start) m.start_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Start");
     }
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
@@ -532,10 +542,11 @@ void enqueue_pending_start(MonoBehaviour* mb) {
 
 // Sends one message using a pre-resolved MessageSlot* when the caller already manages phase.
 bool send_slot(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, void** args = nullptr,
-               const char* coroutine_name = nullptr) {
+               const char* coroutine_name = nullptr, profile::Counter* prof = nullptr) {
     if (!method || !mb || mb->destroyed) return true;
     Il2CppObject* self = managed::wrapper_of(mb);
     if (!self) return true;
+    profile::Scope timed(prof);  // a no-op without RADICAL_PROFILE (the counter is null then)
     report::note_message_begin(slot);
     const bool as_coroutine = coroutine_name && returns_enumerator(method);
     const int32_t mb_id = mb->instance_id;
@@ -586,7 +597,7 @@ void awake_and_enable(MonoBehaviour* mb) {
         mb->did_awake = true;
         const char* phase_name = report::message_slot_name(m.awake_slot);
         icalls::set_phase(phase_name, std::strlen(phase_name));
-        send_slot(mb, m.awake, m.awake_slot);
+        send_slot(mb, m.awake, m.awake_slot, nullptr, nullptr, m.awake_prof);
         // Awake might have destroyed this object or disabled it.
         mb = resolve_mb_fast(mb, mb_id, epoch0);
         if (!mb || mb->destroying) return;
@@ -598,7 +609,7 @@ void awake_and_enable(MonoBehaviour* mb) {
         if (m.on_enable) {
             const char* phase_name = report::message_slot_name(m.on_enable_slot);
             icalls::set_phase(phase_name, std::strlen(phase_name));
-            send_slot(mb, m.on_enable, m.on_enable_slot);
+            send_slot(mb, m.on_enable, m.on_enable_slot, nullptr, nullptr, m.on_enable_prof);
             mb = resolve_mb_fast(mb, mb_id, epoch0);
             if (!mb || mb->destroying) return;
         }
@@ -615,7 +626,7 @@ void send_disable(MonoBehaviour* mb) {
     if (!m.on_disable) return;
     const char* phase_name = report::message_slot_name(m.on_disable_slot);
     icalls::PhaseScope guard(phase_name, std::strlen(phase_name));
-    send_slot(mb, m.on_disable, m.on_disable_slot);
+    send_slot(mb, m.on_disable, m.on_disable_slot, nullptr, nullptr, m.on_disable_prof);
 }
 
 }  // namespace
@@ -1908,7 +1919,8 @@ void run_pending_starts(const std::string& where) {
                                         report::message_slot_name(m.start_slot));
             const size_t len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
             icalls::PhaseScope start_phase(phase_buf, len);
-            send_slot(mb, m.start, m.start_slot, nullptr, "Start");  // `IEnumerator Start` runs as a coroutine
+            // `IEnumerator Start` runs as a coroutine.
+            send_slot(mb, m.start, m.start_slot, nullptr, "Start", m.start_prof);
             // Re-collect and re-sort only if Start() enqueued new pending scripts.
             if (g_pending_starts.size() != seen_pending) {
                 again = true;
@@ -3438,6 +3450,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     // pointer here is checked with `destroyed` after a callback rather than dereferenced blindly.
     if (!original || original->destroyed) return nullptr;
     if (parent && parent->destroyed) parent = nullptr;
+    // frames.tsv's instantiated column, and the profile's counter (its total takes in the clones' Awake and OnEnable).
+    frame_counts::add(frame_counts::Instantiated);
+    static profile::Counter* const c_instantiate = profile::counter("player: Instantiate");
+    profile::Scope timed(profile::enabled() ? c_instantiate : nullptr);
     GameObject* root_go = nullptr;
     if (original->class_id == ClassID::GameObject) {
         root_go = static_cast<GameObject*>(original);
@@ -5704,6 +5720,7 @@ int run(const Options& options) {
             state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;
         }
+        frame_counts::add(frame_counts::FixedSteps, uint32_t(steps));
         state.in_fixed_update = false;
         player_loop::end_fixed_steps();
         {

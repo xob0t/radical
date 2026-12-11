@@ -10,6 +10,7 @@
 #include "assets/asset_objects.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
+#include "core/frame_counts.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "player/first_use.h"
@@ -515,6 +516,7 @@ Object* load(ser::ObjectHandle h) {
     }
     Object* o = nullptr;
     first_use::LoadScope traced(h);
+    frame_counts::add(frame_counts::ObjectsLoaded);
     auto f = registry().factories.find(cid);
     if (f != registry().factories.end()) {
         profile::Scope timed(profile::enabled() ? load_counter(cid) : nullptr);
