@@ -34,6 +34,9 @@ why the routes moved, and whether they moved toward the real game.
    commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`) and
    the toolchain. A
    side whose trees are unchanged is never rebuilt, so a change outside those trees runs the same binary on both sides.
+   The build goes through the same CMake as any checkout's, so it uses ccache and the fetch cache ([build.md](build.md))
+   and shares their objects with the agents' worktrees; the cache key doesn't depend on them, since a compiler cache
+   doesn't change what is built.
 3. **The game's runtime per side.** A `dn2cpp` game is built by the port's own build, in the gate's worktree of the port
    at the port's commit, with `RADICAL_ROOT` pointing at that side's Radical. It is cached by the port's tree and the
    Radical trees that go into a GameAssembly (`runtime/dn2cpp`, `runtime/scripting/il2cpp_api.h`, `tools/recovered`,
@@ -108,9 +111,9 @@ Any number of agents can run `gate.py` on one PC at the same time:
   takes no lock: a gate whose builds are all cached starts its runs at once, even while another gate is building,
   and a waiting gate stops waiting as soon as another gate has built what it wanted.
 - **Nothing a run reads moves under it.** Runs read only cache entries, never `gate-src`. An entry is written under
-  a private name and renamed into place when complete, and a published entry is never deleted or rewritten (another
-  gate's runs may have its `GameAssembly.dll` loaded); an entry cached before its `staged` list grew only gets the
-  missing items, each renamed into place. A route's `input` and `calls` files are copied into the run folder
+  a private name and renamed into place when complete, and a published entry is never rewritten; an entry cached
+  before its `staged` list grew only gets the missing items, each renamed into place. Entries are deleted only by
+  the eviction below, never while a gate holds them. A route's `input` and `calls` files are copied into the run folder
   (`inputs/<game>/`) before anything runs, so both sides replay the same files even when the port checkout changes
   during the gate. The `gate-<commit>` views of a port are made once and never reset.
 - **Keys cover what goes into a build.** radical.exe: Radical's `CMakeLists.txt`, `runtime/`, `hosts/`, the build
@@ -129,6 +132,16 @@ Any number of agents can run `gate.py` on one PC at the same time:
   its own: don't build, edit or check out anything in them; make your own worktree.
 - **Cached base runs are shared.** Two gates that miss the same key both run it; the first to finish publishes it, the
   other keeps its own run for its row and leaves the entry as it is.
+- **Build entries are evicted least recently used first.** At the start of every gate, when the built radical.exe
+  and GameAssembly entries (`<cache>/radical`, `<cache>/ga`) together pass `gate.build_cache.max_gb` (20 GB), the
+  ones used longest ago go until the rest fit; the log's first lines give the size before and after. A gate leases
+  every entry it uses before it looks it up (`<cache>/leases/<pid>-<id>.json`, deleted when the gate ends; a dead
+  gate's lease counts for nothing), and an entry any live gate leases is never evicted. Eviction renames an entry
+  away, reads the leases again and puts the entry back if a gate leased it meanwhile; a gate that looked for it in
+  that moment builds it again. Windows refuses to rename a folder whose files a run has open, which protects an entry
+  in use as well. A radical.exe entry is about 190 MB (its debug info), a GameAssembly 100 to 200 MB. The pinned
+  dn2cpp checkouts (`<cache>/dn2cpp`, used only under the build lock) unused for 14 days go when the gate gets the
+  build lock at once, and private copies of gates that died go too.
 - **Runs don't queue.** `--jobs` limits one gate's radical.exe at a time, not the PC's; two gates at `--jobs 2` run
   four. Agents sharing the PC agree on how many gates run at once.
 
@@ -156,8 +169,9 @@ given with `--linked`.
 | `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 30 s / 20 s |
 | `full` | Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | Rubinite's fourteen: about 6 / 3 minutes |
 
-A cold cache adds the builds: radical.exe about 9 minutes from scratch (a minute or two after a small change), Rubinite's
-GameAssembly about 12, a private port's 3 to 5.
+A cold cache adds the builds: radical.exe a minute or two when ccache already has its objects (another checkout built
+the same code; [build.md](build.md)), 10 minutes or more when nothing is cached, Rubinite's GameAssembly about 12, a
+private port's 3 to 5.
 
 Use `fast` while working and `full` before a PR that touches physics, timing, animation, scripting order or rendering.
 
@@ -228,6 +242,7 @@ All optional (`docs/local-config.md`):
   "cache": "<folder for built radical.exe and GameAssemblies>",
   "worktrees": "<folder for the gate's own worktrees>",
   "base_cache": {"max_gb": 4, "max_days": 14, "verify": 0.1},
+  "build_cache": {"max_gb": 20},
   "ports": {"rubinite": "<port checkout>"},
   "games": {"<private game>": {"...": "an entry as above"}}
 }

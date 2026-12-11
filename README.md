@@ -41,6 +41,8 @@ python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1   # type-tree sc
 
 The schemas come from UnityPy's type-tree package, whose source data has no licence, so they are generated on your machine and never committed.
 
+When `ccache` is on the path or beside the compiler (WinLibs ships it), the build uses it, and the fetched libraries are kept once per PC, so a new checkout builds what another one already built in a minute or two. [docs/build.md](docs/build.md) has the settings and the build-time log.
+
 For native Linux x86-64 builds (null renderer or DXVK-native offscreen D3D11), see [docs/linux.md](docs/linux.md). For PS Vita builds (`vitasdk`), see [docs/vita-engine.md](docs/vita-engine.md) and [docs/vita-game.md](docs/vita-game.md).
 
 ## Running

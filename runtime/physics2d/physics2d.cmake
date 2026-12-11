@@ -5,7 +5,7 @@ include(FetchContent)
 # Box2D v2.4.2 (MIT), the engine Unity's classic Physics2D is built on. Its release tag, pinned by commit, not
 # vendored; fetched with git as the other libraries are (runtime/render/render.cmake). Only its sources are built:
 # its own CMake project isn't configured.
-FetchContent_Declare(box2d
+radical_fetch_declare(box2d
   GIT_REPOSITORY https://github.com/erincatto/box2d.git
   GIT_TAG 411acc32eb6d4f2e96fc70ddbdf01fe5f9b16230  # v2.4.2
   SOURCE_SUBDIR no-cmake  # no such folder: nothing of the repository's own build is configured

@@ -7,12 +7,12 @@ include(FetchContent)
 # libvorbis decodes FSB5 Vorbis, and its encoder rebuilds the Vorbis setup headers FSB5 leaves
 # out (see decoder.h). Their own CMake projects aren't used: SOURCE_SUBDIR names a directory
 # without a CMakeLists.txt, so MakeAvailable only downloads, and the sources are built below.
-FetchContent_Declare(xiph_ogg
+radical_fetch_declare(xiph_ogg
   GIT_REPOSITORY https://github.com/xiph/ogg.git
   GIT_TAG be05b13e98b048f0b5a0f5fa8ce514d56db5f822  # v1.3.6
   SOURCE_SUBDIR radical-no-cmake
 )
-FetchContent_Declare(xiph_vorbis
+radical_fetch_declare(xiph_vorbis
   GIT_REPOSITORY https://github.com/xiph/vorbis.git
   GIT_TAG 0657aee69dec8508a0011f47f3b69d7538e9d262  # v1.3.7
   SOURCE_SUBDIR radical-no-cmake

@@ -6,14 +6,14 @@ include(FetchContent)
 # stb_image / stb_image_write (public domain or MIT), fetched at a pinned commit, not vendored.
 # Fetched with git rather than as an archive: CMake builds without a CA bundle can't verify
 # GitHub's certificate, git can.
-FetchContent_Declare(stb
+radical_fetch_declare(stb
   GIT_REPOSITORY https://github.com/nothings/stb.git
   GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 )
 FetchContent_MakeAvailable(stb)  # header-only: no CMakeLists, so this only downloads it
 # Wuffs (Apache-2.0), the PNG decoder for ImageConversion.LoadImage: about twice as fast as
 # stb_image on T2D's 4096x4096 atlases. Its release-only mirror, at a pinned tag, not vendored.
-FetchContent_Declare(wuffs
+radical_fetch_declare(wuffs
   GIT_REPOSITORY https://github.com/google/wuffs-mirror-release-c.git
   GIT_TAG v0.3.6
   GIT_SHALLOW TRUE
@@ -22,7 +22,7 @@ FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its ow
 # LZ4 (lib/: BSD 2-Clause), the reference library: texture pack pages stored as LZ4 blocks are
 # decoded with its bounds-checked LZ4_decompress_safe (render/texture_pack_preload.h). Its release
 # tag, pinned by commit, not vendored. Only lib/lz4.c is built (the block format; no frames, no HC).
-FetchContent_Declare(lz4
+radical_fetch_declare(lz4
   GIT_REPOSITORY https://github.com/lz4/lz4.git
   GIT_TAG ebb370ca83af193212df4dcbadcc5d87bc0de2f0  # v1.10.0
   SOURCE_SUBDIR lib/no-cmake  # the repository's CMake project (build/cmake) isn't used
@@ -36,7 +36,7 @@ target_link_libraries(radical_runtime PUBLIC radical_lz4)
 # is built; its CMake project isn't used. lz4's lib/ has an xxhash.h of its own (0.6, no XXH3), so
 # xxHash's folder is on no one's include path but this library's: the rest of Radical calls
 # core/xxh3.h.
-FetchContent_Declare(xxhash
+radical_fetch_declare(xxhash
   GIT_REPOSITORY https://github.com/Cyan4973/xxHash.git
   GIT_TAG e626a72bc2321cd320e953a0ccf1584cad60f363  # v0.8.3
   SOURCE_SUBDIR no-cmake  # no such folder: nothing of the repository's own build is configured
@@ -54,7 +54,7 @@ target_link_libraries(radical_runtime PUBLIC radical_xxhash)
 # bcdec (MIT or the Unlicense, single header): decodes BC1-BC7 blocks on the CPU for a device that can't sample a
 # texture's block format or size (render/bc_decode.h; GXM has no BC7, and its block formats need power-of-two sides).
 # Pinned by commit, not vendored.
-FetchContent_Declare(bcdec
+radical_fetch_declare(bcdec
   GIT_REPOSITORY https://github.com/iOrange/bcdec.git
   GIT_TAG 80859ed3b7afb1c527a2a99d70c61457bea72d0c
 )
