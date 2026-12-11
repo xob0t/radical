@@ -32,9 +32,10 @@ namespace RadicalConformance
             if (string.IsNullOrEmpty(output)) throw new System.Exception("-confOut <player folder> is required");
             Settings();
             string scene = MakeScene();
+            string extra = MakeExtraScene();
             var options = new BuildPlayerOptions
             {
-                scenes = new[] { scene },
+                scenes = new[] { scene, extra },
                 locationPathName = Path.Combine(output, ProductName + ".exe"),
                 target = BuildTarget.StandaloneWindows64,
                 options = BuildOptions.None,
@@ -224,6 +225,16 @@ namespace RadicalConformance
             return c;
         }
 
+        // The merge probe's second scene (MergeProbe.cs): one root, ExtraRoot, with the ticker.
+        static string MakeExtraScene()
+        {
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            new GameObject("ExtraRoot").AddComponent<MergeTicker>();
+            string path = Gen + "/ConformanceExtra.unity";
+            EditorSceneManager.SaveScene(scene, path);
+            return path;
+        }
+
         static string MakeScene()
         {
             if (!AssetDatabase.IsValidFolder(Gen)) AssetDatabase.CreateFolder("Assets", "Generated");
@@ -245,6 +256,7 @@ namespace RadicalConformance
             ProbeRoot(probes, "float").AddComponent<FloatProbe>();
             ProbeRoot(probes, "random").AddComponent<RandomProbe>();
             ProbeRoot(probes, "physics2d").AddComponent<Physics2DProbe>();
+            ProbeRoot(probes, "merge").AddComponent<MergeProbe>();
             ProbeRoot(probes, "coroutine").AddComponent<CoroutineProbe>();
             ProbeRoot(probes, "coroutine-name").AddComponent<CoroutineNameProbe>();
             GameObject messages = ProbeRoot(probes, "message-coroutine");

@@ -4329,6 +4329,10 @@ int32_t scene_count() { return int32_t(g_scenes.size()); }
 
 int32_t active_scene_handle() { return g_active_scene_handle; }
 
+// The scenes whose sceneUnloaded is being sent (an unload inside a handler nests): their records are gone from
+// g_scenes, but the handler reads the scene's name, path and build index, as in Unity, with isLoaded false.
+std::vector<SceneRecord> g_reported_unloads;
+
 const SceneRecord* find_scene(int32_t handle) {
     if (handle == -1) {
         static const SceneRecord ddol{-1, -1, "DontDestroyOnLoad", "DontDestroyOnLoad", true};
@@ -4336,6 +4340,8 @@ const SceneRecord* find_scene(int32_t handle) {
     }
     for (const SceneRecord& s : g_scenes)
         if (s.handle == handle) return &s;
+    for (auto it = g_reported_unloads.rbegin(); it != g_reported_unloads.rend(); ++it)
+        if (it->handle == handle) return &*it;
     return nullptr;
 }
 
@@ -5224,6 +5230,12 @@ bool unload_scene_runtime(int32_t handle) {
         if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
     }
     reclaim_scene_standalone(handle);
+    SceneRecord reported;
+    reported.handle = handle;
+    reported.name = name;
+    for (const SceneRecord& s : g_scenes)
+        if (s.handle == handle) reported = s;
+    reported.loaded = false;
     g_scenes.erase(std::remove_if(g_scenes.begin(), g_scenes.end(),
                                   [&](const SceneRecord& s) { return s.handle == handle; }),
                    g_scenes.end());
@@ -5239,8 +5251,20 @@ bool unload_scene_runtime(int32_t handle) {
     }
     g_unloading_scenes.erase(handle);
     notify_active_scene_changed();
+    g_reported_unloads.push_back(std::move(reported));
     fire_scene_unloaded_event(handle);
+    g_reported_unloads.pop_back();
     return true;
+}
+
+bool merge_scenes(int32_t source, int32_t destination) {
+    if (!scene_is_loaded(source) || !scene_is_loaded(destination)) return false;
+    if (source == destination) return true;  // Unity: nothing happens, and nothing is thrown
+    RLOG("scene", "MergeScenes(%d -> %d)", source, destination);
+    for (GameObject* root : scene_root_game_objects(source)) move_game_object_to_scene(root, destination);
+    // The destination is active before the source goes, so the unload doesn't pick some other loaded scene.
+    if (g_active_scene_handle == source) g_active_scene_handle = destination;
+    return unload_scene_runtime(source);
 }
 
 bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index) {

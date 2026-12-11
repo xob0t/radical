@@ -226,6 +226,10 @@ void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver obser
 using SceneLoadedObserver = void (*)(int32_t handle);
 void set_scene_loaded_observer_for_test(SceneLoadedObserver observer);
 void move_game_object_to_scene(GameObject* go, int32_t handle);
+// SceneManager.MergeScenes: the source scene's root GameObjects move to the destination, the source is unloaded
+// (sceneUnloaded), and when it was the active scene the destination becomes active. Merging a scene into itself
+// does nothing. False (Unity throws ArgumentException) when either scene isn't loaded.
+bool merge_scenes(int32_t source, int32_t destination);
 
 // AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
 intptr_t create_completed_async_op();

@@ -780,6 +780,15 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneAsyncInterna
     return scene ? player::queue_unload_scene_async(*scene) : 0;
 }
 
+// Unity: MergeScenes(sourceScene, destinationScene) throws ArgumentException for an invalid or unloaded scene; merging
+// a scene into itself does nothing (conformance `merge`).
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MergeScenes_Injected(UnityEngine.SceneManagement.Scene&,UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_merge_scenes, (int32_t* source, int32_t* destination)) {
+    if (!source || !destination || !player::merge_scenes(*source, *destination))
+        managed::raise("System", "ArgumentException",
+                       "MergeScenes: the source and destination scenes must be valid and loaded");
+}
+
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)",
               void, scene_manager_move_go, (intptr_t go, int32_t* scene)) {
     if (scene) player::move_game_object_to_scene(object_cast<GameObject>(go), *scene);
