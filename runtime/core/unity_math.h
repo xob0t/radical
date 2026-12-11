@@ -44,8 +44,9 @@ inline Quaternion qnormalize(const Quaternion& q) {
 inline Quaternion axis_angle(const Vector3& axis, float radians) {
     float len = length(axis);
     if (len <= 1e-5f) return {0, 0, 0, 1};
-    float s = detmath::sin(radians * 0.5f) / len;
-    return {axis.x * s, axis.y * s, axis.z * s, detmath::cos(radians * 0.5f)};
+    const detmath::SinCos h = detmath::sincos(radians * 0.5f);
+    float s = h.s / len;
+    return {axis.x * s, axis.y * s, axis.z * s, h.c};
 }
 
 inline Quaternion from_euler_rad(const Vector3& e) {

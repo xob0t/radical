@@ -336,13 +336,15 @@ RADICAL_ICALL("UnityEngine.Random::GetRandomUnitCircle(UnityEngine.Vector2&)", v
     // sqrt(1 - value) for the same draw (tests/conformance random-shapes).
     float a = um::random_range(rng(), 0, 2 * um::kPi);
     float r = std::sqrt(um::random_range(rng(), 0, 1));
-    *ret = {r * detmath::cos(a), r * detmath::sin(a)};
+    const detmath::SinCos sc = detmath::sincos(a);
+    *ret = {r * sc.c, r * sc.s};
 }
 
 RADICAL_ICALL("UnityEngine.Random::get_onUnitCircle_Injected(UnityEngine.Vector2&)", void, random_on_unit_circle,
               (Vector2 * ret)) {
     float a = um::random_range(rng(), 0, 2 * um::kPi);
-    *ret = {detmath::cos(a), detmath::sin(a)};
+    const detmath::SinCos sc = detmath::sincos(a);
+    *ret = {sc.c, sc.s};
 }
 
 namespace {
@@ -350,7 +352,8 @@ Vector3 on_unit_sphere() {
     float z = um::random_range(rng(), -1, 1);
     float a = um::random_range(rng(), 0, 2 * um::kPi);
     float r = std::sqrt(std::fmax(0.0f, 1 - z * z));
-    return {r * detmath::cos(a), r * detmath::sin(a), z};
+    const detmath::SinCos sc = detmath::sincos(a);
+    return {r * sc.c, r * sc.s, z};
 }
 }  // namespace
 

@@ -302,8 +302,7 @@ Affine relative_to(const Pose& pose, const Affine& m) {
     uint32_t bits;
     std::memcpy(&bits, &pose.angle, sizeof(bits));
     if (!have || bits != last_bits) {
-        last_c = detmath::cos(pose.angle);
-        last_s = detmath::sin(pose.angle);
+        detmath::sincos(pose.angle, last_s, last_c);
         last_bits = bits;
         have = true;
     }
@@ -683,7 +682,8 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     }
     const float delta = wrap_angle(angle - now.angle);
     if (std::fabs(delta) > 1e-6f) {
-        const Quaternion q{0, 0, detmath::sin(delta * 0.5f), detmath::cos(delta * 0.5f)};
+        const detmath::SinCos h = detmath::sincos(delta * 0.5f);
+        const Quaternion q{0, 0, h.s, h.c};
         t->set_rotation(q * t->rotation());
     }
     const Pose next_synced{p.x, p.y, wrap_angle(angle)};
@@ -1245,7 +1245,8 @@ Vector2 body_anchor(const Transform* t, Vector2 p) {
     const Affine w = world_affine(t);
     const float angle = transform_pose(t).angle;
     const float x = w.a * p.x + w.c * p.y, y = w.b * p.x + w.d * p.y;
-    const float c = detmath::cos(angle), s = detmath::sin(angle);
+    const detmath::SinCos sc = detmath::sincos(angle);
+    const float c = sc.c, s = sc.s;
     return {c * x + s * y, -s * x + c * y};
 }
 
@@ -1640,7 +1641,8 @@ public:
             const b2Vec2 out = side == 0 ? wm.normal : -wm.normal;  // from the platform toward the other collider
             Transform* t = transform_of(plat);
             const float up_angle = (t ? transform_pose(t).angle : 0.0f) + (e->rotational_offset + 90.0f) * kDeg;
-            const b2Vec2 up{detmath::cos(up_angle), detmath::sin(up_angle)};
+            const detmath::SinCos ua = detmath::sincos(up_angle);
+            const b2Vec2 up{ua.c, ua.s};
             const float ang = detmath::acos(std::clamp(b2Dot(out, up), -1.0f, 1.0f)) / kDeg;
             if (e->use_one_way) {
                 // Decided at first touch and kept until the colliders part: a body coming up from below passes all
@@ -3382,7 +3384,8 @@ void set_body_angle(Rigidbody2D* rb, float radians) {
     if (!rb->body) {
         if (Transform* t = transform_of(rb)) {
             const float d = wrap_angle(radians - transform_pose(t).angle);
-            t->set_rotation(Quaternion{0, 0, detmath::sin(d * 0.5f), detmath::cos(d * 0.5f)} * t->rotation());
+            const detmath::SinCos h = detmath::sincos(d * 0.5f);
+            t->set_rotation(Quaternion{0, 0, h.s, h.c} * t->rotation());
         }
         return;
     }

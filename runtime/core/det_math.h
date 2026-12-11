@@ -22,6 +22,14 @@ namespace radical::detmath {
 float sin(float x);
 float cos(float x);
 void sincos(float x, float& s, float& c);
+struct SinCos {
+    float s, c;
+};
+inline SinCos sincos(float x) {
+    SinCos r;
+    sincos(x, r.s, r.c);
+    return r;
+}
 float tan(float x);
 float asin(float x);
 float acos(float x);

@@ -203,7 +203,8 @@ std::vector<Collider2D*> attached_colliders(Rigidbody2D* rb, bool triggers) {
 }
 
 Vector2 rotate(Vector2 v, float a) {
-    const float c = detmath::cos(a), s = detmath::sin(a);
+    const detmath::SinCos sc = detmath::sincos(a);
+    const float c = sc.c, s = sc.s;
     return {c * v.x - s * v.y, s * v.x + c * v.y};
 }
 
@@ -948,7 +949,8 @@ RADICAL_ICALL("UnityEngine.ContactFilter2D::IsFilteringNormalAngle_Injected(Unit
 }
 RADICAL_ICALL("UnityEngine.ContactFilter2D::IsFilteringNormalAngleUsingAngle(System.Single)",
               bool, contact_filter2d_filters_angle, (ContactFilter * f, float angle)) {
-    return f && !filter_normal({detmath::cos(angle * kDeg), detmath::sin(angle * kDeg)}, *f);
+    const detmath::SinCos n = detmath::sincos(angle * kDeg);
+    return f && !filter_normal({n.c, n.s}, *f);
 }
 
 // --- Rigidbody2D ------------------------------------------------------------------------------------------------
@@ -1737,7 +1739,8 @@ RADICAL_ICALL("UnityEngine.PolygonCollider2D::CreatePrimitive_Internal_Injected(
     std::vector<Vector2> p;
     for (int32_t i = 0; i < sides; i++) {
         const float a = 2 * 3.14159265358979f * float(i) / float(sides);
-        p.push_back({offset->x + detmath::cos(a) * scale->x * 0.5f, offset->y + detmath::sin(a) * scale->y * 0.5f});
+        const detmath::SinCos sc = detmath::sincos(a);
+        p.push_back({offset->x + sc.c * scale->x * 0.5f, offset->y + sc.s * scale->y * 0.5f});
     }
     c->paths = {p};
     collider_changed(c);

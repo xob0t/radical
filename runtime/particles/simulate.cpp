@@ -323,7 +323,8 @@ Vector3 random_unit(Rand& r) {
     const float z = r.value() * 2 - 1;
     const float a = r.value() * 2 * kPi;
     const float s = std::sqrt(std::max(0.0f, 1 - z * z));
-    return {s * detmath::cos(a), s * detmath::sin(a), z};
+    const detmath::SinCos sc = detmath::sincos(a);
+    return {s * sc.c, s * sc.s, z};
 }
 
 // A [0, 1) fraction for an arc or radius in its mode: Random, Loop, PingPong, BurstSpread; snapped to `spread`.
@@ -353,8 +354,9 @@ Quaternion euler_deg(Vector3 e) {
     // Quaternion.Euler: z, then x, then y.
     auto axis = [](float deg, int a) {
         const float h = deg * kDeg2Rad * 0.5f;
-        Quaternion q{0, 0, 0, detmath::cos(h)};
-        (&q.x)[a] = detmath::sin(h);
+        const detmath::SinCos sc = detmath::sincos(h);
+        Quaternion q{0, 0, 0, sc.c};
+        (&q.x)[a] = sc.s;
         return q;
     };
     return axis(e.y, 1) * axis(e.x, 0) * axis(e.z, 2);
@@ -466,7 +468,8 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
             const float a = arc_angle();
             const bool shell = s.type == kConeShell || s.type == kConeVolumeShell;
             const float f = radial_fraction(2, shell);
-            const float ca = detmath::cos(a), sa = detmath::sin(a);
+            const detmath::SinCos sc = detmath::sincos(a);
+            const float ca = sc.c, sa = sc.s;
             const float tilt = ps_shape.cone_angle_rad * f;
             const float st = (tilt == 0.0f) ? 0.0f : detmath::sin(tilt);
             const float ct = (tilt == 0.0f) ? 1.0f : detmath::cos(tilt);
@@ -479,7 +482,8 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
         case kCircleEdge: {
             const float a = arc_angle();
             const float f = radial_fraction(2, s.type == kCircleEdge);
-            const Vector3 d{detmath::cos(a), detmath::sin(a), 0};
+            const detmath::SinCos sc = detmath::sincos(a);
+            const Vector3 d{sc.c, sc.s, 0};
             pos = d * (radius * f);
             dir = d;
             break;
@@ -492,10 +496,12 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
         }
         case kDonut: {
             const float a = arc_angle();
-            const Vector3 ring{detmath::cos(a), detmath::sin(a), 0};
+            const detmath::SinCos sc = detmath::sincos(a);
+            const Vector3 ring{sc.c, sc.s, 0};
             const float b = r.value() * 2 * kPi;
             const float tube = s.donut_radius * radial_fraction(2, false);
-            const Vector3 off = ring * (detmath::cos(b) * tube) + Vector3{0, 0, detmath::sin(b) * tube};
+            const detmath::SinCos sb = detmath::sincos(b);
+            const Vector3 off = ring * (sb.c * tube) + Vector3{0, 0, sb.s * tube};
             pos = ring * radius + off;
             const float len = length(off);
             dir = len > 1e-6f ? off * (1.0f / len) : ring;
@@ -1009,16 +1015,13 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.vel_orb_y = vel.orbital_y.scalar;
             pu.vel_orb_z = vel.orbital_z.scalar;
             if (pu.vel_orb_x != 0) {
-                pu.vel_orb_cx = detmath::cos(pu.vel_orb_x * dt);
-                pu.vel_orb_sx = detmath::sin(pu.vel_orb_x * dt);
+                detmath::sincos(pu.vel_orb_x * dt, pu.vel_orb_sx, pu.vel_orb_cx);
             }
             if (pu.vel_orb_y != 0) {
-                pu.vel_orb_cy = detmath::cos(pu.vel_orb_y * dt);
-                pu.vel_orb_sy = detmath::sin(pu.vel_orb_y * dt);
+                detmath::sincos(pu.vel_orb_y * dt, pu.vel_orb_sy, pu.vel_orb_cy);
             }
             if (pu.vel_orb_z != 0) {
-                pu.vel_orb_cz = detmath::cos(pu.vel_orb_z * dt);
-                pu.vel_orb_sz = detmath::sin(pu.vel_orb_z * dt);
+                detmath::sincos(pu.vel_orb_z * dt, pu.vel_orb_sz, pu.vel_orb_cz);
             }
         }
         pu.vel_has_rad = !is_const_zero(vel.radial);
@@ -1256,7 +1259,8 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                             Vector3 rel = p.position - ctr;
                             auto turn = [&](float a, int axis) {
                                 if (a == 0) return;
-                                const float ca = detmath::cos(a * dt), sa = detmath::sin(a * dt);
+                                const detmath::SinCos sc = detmath::sincos(a * dt);
+                                const float ca = sc.c, sa = sc.s;
                                 float* q = &rel.x;
                                 const int i0 = (axis + 1) % 3, i1 = (axis + 2) % 3;
                                 const float a0 = q[i0], a1 = q[i1];

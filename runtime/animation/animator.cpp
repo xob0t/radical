@@ -485,9 +485,10 @@ using unity_math::kDeg2Rad;
 
 Quaternion euler_to_quat(float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
-    const Quaternion qx{detmath::sin(hx), 0, 0, detmath::cos(hx)};
-    const Quaternion qy{0, detmath::sin(hy), 0, detmath::cos(hy)};
-    const Quaternion qz{0, 0, detmath::sin(hz), detmath::cos(hz)};
+    const detmath::SinCos sx = detmath::sincos(hx), sy = detmath::sincos(hy), sz = detmath::sincos(hz);
+    const Quaternion qx{sx.s, 0, 0, sx.c};
+    const Quaternion qy{0, sy.s, 0, sy.c};
+    const Quaternion qz{0, 0, sz.s, sz.c};
     return qy * qx * qz;  // Unity's Euler order: z, then x, then y
 }
 
