@@ -1,0 +1,9 @@
+BEGIN asset-object default
+asset activeSelf=1 activeInHierarchy=0 child_activeSelf=1 child_activeInHierarchy=0 enabled=1 isActiveAndEnabled=0 in_children=2 in_children_inactive=2 in_child=1
+SendMessage DontRequireReceiver
+SendMessage RequireReceiver
+BroadcastMessage
+SendMessageUpwards from the child
+Component.SendMessage
+done
+END

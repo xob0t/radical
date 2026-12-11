@@ -380,12 +380,12 @@ RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", 
 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
               game_object_get_active_in_hierarchy, (intptr_t self)) {
-    return player::active_in_hierarchy(object_cast<GameObject>(self));
+    return player::active_in_hierarchy_for_scripts(object_cast<GameObject>(self));
 }
 
 // The obsolete GameObject.active: Unity 6.3 answers it with activeInHierarchy, and sets it as SetActive.
 RADICAL_ICALL("UnityEngine.GameObject::get_active_Injected(System.IntPtr)", bool, game_object_get_active, (intptr_t self)) {
-    return player::active_in_hierarchy(object_cast<GameObject>(self));
+    return player::active_in_hierarchy_for_scripts(object_cast<GameObject>(self));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::set_active_Injected(System.IntPtr,System.Boolean)", void, game_object_set_active_obsolete,
@@ -463,6 +463,7 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
 }
 
 void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
+    if (go && go->persistent_asset) return;  // an asset: no one gets it, and no error (player::send_message)
     bool received = false;
     if (upwards) {
         std::vector<int32_t> ancestors;
@@ -589,9 +590,9 @@ RADICAL_ICALL("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.
 RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.IntPtr)", bool,
               behaviour_get_is_active_and_enabled, (intptr_t self)) {
     if (Placeholder* p = behaviour_placeholder(self))
-        return p->enabled != 0 && p->game_object && player::active_in_hierarchy(p->game_object);
+        return p->enabled != 0 && player::active_in_hierarchy_for_scripts(p->game_object);
     Behaviour* b = object_cast<Behaviour>(self);
-    return b && b->enabled && b->game_object && player::active_in_hierarchy(b->game_object);
+    return b && b->enabled && player::active_in_hierarchy_for_scripts(b->game_object);
 }
 
 RADICAL_ICALL("UnityEngine.MonoBehaviour::IsObjectMonoBehaviour_Injected(System.IntPtr)", bool, mono_behaviour_is,
