@@ -211,6 +211,26 @@ public:
         bool aabb_valid = false;
         bool valid = false;
     } trigger_cache;
+    // world.cpp's motion certificate for the trigger pass: where its body was when an epoch's first step tested all of
+    // its trigger pairs, and how far it may move from there before one of their verdicts could change.
+    struct TriggerRef {
+        uint32_t epoch = 0;        // the epoch it was referenced in (0: none)
+        uint32_t dirty_epoch = 0;  // the epoch in which it moved past its slack: it is tested every step until the next
+        float px = 0, py = 0, c = 1, s = 0;
+        float slack = 0;  // for its pairs other than `close`: how far it may move, twice over
+        float min_x = 0, min_y = 0, max_x = 0, max_y = 0;  // its trigger-pass AABB then
+        bool aabb_set = false;
+        // Its pairs with the least room, checked by how far it moved relative to the other collider.
+        struct Close {
+            const Collider2D* other = nullptr;   // world.cpp's g_tref_retired says when it is gone
+            float px = 0, py = 0, c = 1, s = 0;  // its body in the other's body's frame at the epoch's start
+            float room = 0;                      // certified_overlap's room
+            float slack = 0;                     // what it would add to `slack`
+        };
+        static constexpr int kClose = 4;
+        Close close[kClose];
+        uint8_t close_count = 0;
+    } trigger_ref;
 
     void changed();
 };
@@ -484,6 +504,10 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
 void set_substep_cache_enabled_for_test(bool enabled);
+// TEST-ONLY: override RADICAL_PHYSICS2D_MOTION_CERTS, and how many colliders the trigger pass has counted unchanged by
+// their motion certificates since reset_for_test (world.cpp, "Motion certificates").
+void set_motion_certificates_enabled_for_test(bool enabled);
+uint64_t motion_certified_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();
 // Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).

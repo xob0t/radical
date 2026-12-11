@@ -121,12 +121,17 @@ struct StepCol {
     bool is_aa_box = false;
     bool aabb_ready = false;
     bool trigger_dirty = true;
+    // A collider counted unchanged by its motion certificate: how far its AABB can be from its AABB at the epoch's start
+    // (below 0: not one). The scan's buckets take that AABB grown by it, and the exact one only when that one passes.
+    float tref_grow = -1.0f;
+    float tref_allowance = 0.0f;  // on an epoch's first step: tref_allowance at its body's transform
 };
 std::vector<StepCol> g_step_cols;
 
 struct FlatAabb {
     float min_x, min_y, max_x, max_y;
     int32_t step_idx;
+    bool grown = false;  // a bound on the AABB (StepCol::tref_grow): test the exact one when it passes
 };
 
 // Cross-frame / sub-step dirty-tracking caches (toggleable via RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 for A/B).
@@ -174,6 +179,41 @@ std::vector<int32_t> g_step_dirty_indices;
 std::vector<int32_t> g_dirty_trig_todo;
 std::vector<int32_t> g_dirty_solid_todo;
 bool g_trigger_used_tree_query = false;
+
+// Motion certificates for the trigger pass (find_trigger_pairs, "Motion certificates"). An epoch's first step tests
+// every moved collider's trigger pairs, as any step does, and gives each of them a slack; on the epoch's later steps a
+// collider that moved less than half its slack since then counts as unchanged.
+uint32_t g_tref_epoch = 0;
+bool g_tref_active = false;     // g_tref_epoch's references hold
+bool g_tref_recording = false;  // this step is g_tref_epoch's first: the tests give the slacks
+uint32_t g_tref_backoff = 0, g_tref_backoff_left = 0;
+uint32_t g_tref_epoch_cert = 0;  // colliders counted unchanged by their certificate, in this epoch
+uint32_t g_tref_step_cert = 0;   // and in the last step
+uint64_t g_tref_total_cert = 0;  // and in all (motion_certified_for_test)
+uint32_t g_tref_step_extra = 0;  // colliders the last step tested only because an earlier step in the epoch moved them
+float g_tref_allowance_max = 0.0f;  // the largest StepCol::tref_allowance on the epoch's first step
+uint32_t g_tref_step_dirty = 0;  // colliders the last step tested for having moved past their slacks, or without one
+// Colliders retired since the epoch began (close pairs name others by pointer; one in here is gone). An epoch that
+// sees more ends. A plain array: colliders are destroyed at exit too.
+constexpr size_t kTrefMaxRetired = 64;
+const Collider2D* g_tref_retired[kTrefMaxRetired];
+size_t g_tref_retired_n = 0;
+float collider_motion(const b2Transform& from, const b2Transform& to, float reach);
+// A collider's motion is scaled by this against its slack: the certificates' own (1 + 1e-4) and how much the rounding
+// allowance can grow with the motion (tref_allowance).
+constexpr float kTrefMotionScale = 1.001f;
+// An epoch's first step notes the AABB gaps of the colliders a scan skips only when they are nearer than this; every
+// slack is capped at what the gap to a farther one gives (tref_finish).
+constexpr float kTrefGapReach = 0.5f;
+int g_motion_certs_override = -1;  // -1: read env, 0: off, 1: on
+bool motion_certificates_enabled() {
+    if (g_motion_certs_override >= 0) return g_motion_certs_override != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_PHYSICS2D_MOTION_CERTS");
+        return !v || *v != '0';
+    }();
+    return on;
+}
 
 constexpr float kTriggerAabbPad = 1e-4f;
 constexpr uint32_t kLinearScanThreshold = 128;
@@ -498,15 +538,26 @@ Collider2D::Collider2D(ClassID shape) : Behaviour(shape, DeferRegister{}) {
     g_pending.insert(this);
     register_object();
 }
+void tref_retired(const Collider2D* c) {
+    if (!g_tref_active) return;
+    if (g_tref_retired_n >= kTrefMaxRetired) {
+        g_tref_active = false;
+        return;
+    }
+    g_tref_retired[g_tref_retired_n++] = c;
+}
+
 Collider2D::~Collider2D() {
     begin_destroy();
     g_collider_retire_gen++;
+    tref_retired(this);
     destroy_fixtures(this);
     registry_remove(g_colliders, this);
     g_pending.erase(this);
 }
 void Collider2D::on_retire() {
     g_collider_retire_gen++;
+    tref_retired(this);
     destroy_fixtures(this);
     step_idx = -1;
     epoch++;
@@ -1737,6 +1788,58 @@ void refresh_layer_matrix_cache() {
     g_trigger_cache_dirty = true;
 }
 
+// A bound on one collider's share of certificate_margin at its body's transform `xf`: certificate_margin(a, b) is at
+// most tref_allowance(a) + tref_allowance(b), and moving a body by m raises its share by less than 3e-4 m.
+float tref_allowance(const b2Transform& xf, float reach) {
+    return 1e-4f * (0.5f + reach + std::fabs(xf.p.x) + std::fabs(xf.p.y)) +
+           32.0f * b2_epsilon * (std::max(std::fabs(xf.p.x), std::fabs(xf.p.y)) + reach);
+}
+
+// A bound on collider_motion without its square roots: |d| <= |dx| + |dy|.
+inline float collider_motion_l1(const b2Transform& from, const b2Transform& to, float reach) {
+    return std::fabs(to.p.x - from.p.x) + std::fabs(to.p.y - from.p.y) +
+           (std::fabs(to.q.c - from.q.c) + std::fabs(to.q.s - from.q.s)) * reach;
+}
+
+// Whether a referenced collider's pairs still have the verdicts they had at its epoch's start, its body now at `xf`
+// ("Motion certificates", at find_trigger_pairs); `moved` is a bound on how far it moved since. Each test tries the
+// bound without square roots first: it is never below collider_motion, so it passes only where that passes.
+bool tref_holds(const Collider2D* c, const b2Transform& xf, float& moved) {
+    const Collider2D::TriggerRef& ref = c->trigger_ref;
+    if (c->reach < 0.0f) return false;
+    b2Transform from;
+    from.p.Set(ref.px, ref.py);
+    from.q.s = ref.s;
+    from.q.c = ref.c;
+    const float budget = 0.5f * ref.slack;
+    moved = collider_motion_l1(from, xf, c->reach);
+    if (!(moved * kTrefMotionScale < budget)) {
+        moved = collider_motion(from, xf, c->reach);
+        if (!(moved * kTrefMotionScale < budget)) return false;
+    }
+    if (ref.close_count == 0) return true;
+    const float own = tref_allowance(xf, c->reach);
+    for (int i = 0; i < ref.close_count; i++) {
+        const Collider2D::TriggerRef::Close& cl = ref.close[i];
+        const Collider2D* o = cl.other;
+        if (g_tref_retired_n > 0 &&
+            std::find(g_tref_retired, g_tref_retired + g_tref_retired_n, o) != g_tref_retired + g_tref_retired_n)
+            continue;  // gone: no pair
+        if (!o->host) continue;  // out of the world: no pair
+        // How far its points moved in the other's body's frame: their distance or depth changed by no more.
+        b2Transform rel_from;
+        rel_from.p.Set(cl.px, cl.py);
+        rel_from.q.s = cl.s;
+        rel_from.q.c = cl.c;
+        const b2Transform& o_xf = o->host->GetTransform();
+        const b2Transform rel_now = b2MulT(o_xf, xf);
+        const float allowance = 2.0f * (own + tref_allowance(o_xf, o->reach));
+        if (cl.room - collider_motion_l1(rel_from, rel_now, c->reach) * kTrefMotionScale > allowance) continue;
+        if (!(cl.room - collider_motion(rel_from, rel_now, c->reach) * kTrefMotionScale > allowance)) return false;
+    }
+    return true;
+}
+
 void build_step_cols() {
     static profile::Counter* p_cols = nullptr;
     profile::Scope timed(physics_counter(p_cols, "physics2d: step colliders"));
@@ -1757,6 +1860,37 @@ void build_step_cols() {
     g_override_ct_moving_count = 0;
     const bool cache_on = substep_cache_enabled();
     const bool check_msgs = !g_sink && g_default_sink != nullptr;
+    // The motion certificates' epoch. An epoch ends when its last step counted no collider unchanged by a certificate
+    // or tested more colliders only for having moved earlier in it than it saved. One that saved nothing waits a few
+    // steps (up to 8) before the next.
+    if (!cache_on || g_trigger_cache_dirty || !motion_certificates_enabled()) {
+        g_tref_active = false;
+        g_tref_recording = false;
+    } else {
+        if (g_tref_active && !g_tref_recording &&
+            (g_tref_step_cert == 0 || 4 * (g_tref_step_extra + g_tref_step_dirty) > g_tref_step_cert)) {
+            g_tref_backoff = g_tref_epoch_cert == 0 ? std::min<uint32_t>(g_tref_backoff * 2 + 1, 8) : 0;
+            g_tref_backoff_left = g_tref_backoff;
+            g_tref_active = false;
+        }
+        g_tref_recording = false;
+        if (!g_tref_active) {
+            if (g_tref_backoff_left > 0) {
+                g_tref_backoff_left--;
+            } else {
+                g_tref_epoch++;
+                g_tref_active = true;
+                g_tref_recording = true;
+                g_tref_epoch_cert = 0;
+                g_tref_retired_n = 0;
+            }
+        }
+    }
+    g_tref_step_cert = 0;
+    g_tref_step_extra = 0;
+    g_tref_step_dirty = 0;
+    g_tref_allowance_max = 0.0f;
+    const bool tref_check = g_tref_active && !g_tref_recording;
     // A collider out of the world was left with step_idx -1 and its trigger cache invalid when its fixtures went
     // (destroy_fixtures): only the ones in it are walked.
     refresh_live();
@@ -1799,13 +1933,63 @@ void build_step_cols() {
         sc.multi_fixture = c->multi_fixture;
         const b2Transform& xf = sc.host->GetTransform();
         Collider2D::TriggerCache& tc = c->trigger_cache;
-        const bool unchanged =
-            cache_on && !g_trigger_cache_dirty && tc.valid && tc.host == sc.host && tc.px == xf.p.x &&
-            tc.py == xf.p.y && tc.s == xf.q.s && tc.c == xf.q.c && tc.build_seq == c->build_seq &&
+        const bool same_kind =
+            cache_on && !g_trigger_cache_dirty && tc.valid && tc.host == sc.host && tc.build_seq == c->build_seq &&
             tc.epoch == sc.epoch && tc.include_layers == sc.include_layers && tc.exclude_layers == sc.exclude_layers &&
             tc.priority == sc.priority && tc.layer == sc.layer && tc.own_body == sc.own_body &&
             tc.moving == sc.moving && tc.is_trigger == sc.is_trigger;
-        sc.trigger_dirty = !unchanged;
+        const bool same_place = tc.px == xf.p.x && tc.py == xf.p.y && tc.s == xf.q.s && tc.c == xf.q.c;
+        Collider2D::TriggerRef& ref = c->trigger_ref;
+        bool unchanged = same_kind && same_place;
+        bool certified = false;
+        if (tref_check) {
+            if (ref.dirty_epoch == g_tref_epoch) {
+                // It moved past its slack, or changed, earlier in this epoch: tested every step until the epoch ends.
+                if (unchanged) g_tref_step_extra++;
+                else if (same_kind) g_tref_step_dirty++;
+                unchanged = false;
+            } else if (ref.epoch == g_tref_epoch) {
+                // Referenced: checked every step, moved or not (a close pair's other collider may have moved).
+                float moved = 0.0f;
+                if (same_kind && tref_holds(c, xf, moved)) {
+                    if (!unchanged) {
+                        certified = true;
+                        if (ref.aabb_set) sc.tref_grow = moved * kTrefMotionScale + tref_allowance(xf, c->reach);
+                        g_tref_step_cert++;
+                        g_tref_epoch_cert++;
+                        g_tref_total_cert++;
+                    }
+                } else {
+                    ref.dirty_epoch = g_tref_epoch;
+                    if (same_kind) g_tref_step_dirty++;
+                    unchanged = false;
+                }
+            } else if (!unchanged) {
+                // Changed, or moved without a reference in this epoch (it was unchanged at its start, or is new).
+                ref.dirty_epoch = g_tref_epoch;
+                if (same_kind) g_tref_step_dirty++;
+            }
+        }
+        // An epoch's first step also tests the colliders on awake bodies that didn't move since the last step (a hit-stop
+        // holds some still), so that they have references when they move again.
+        if (g_tref_recording && unchanged && sc.moving && !sc.asleep) unchanged = false;
+        sc.trigger_dirty = !unchanged && !certified;
+        if (g_tref_recording) {
+            sc.tref_allowance = tref_allowance(xf, c->reach);
+            g_tref_allowance_max = std::max(g_tref_allowance_max, sc.tref_allowance);
+        }
+        if (g_tref_recording && sc.trigger_dirty) {
+            // Referenced: its tests this step give its slack.
+            ref.epoch = g_tref_epoch;
+            ref.dirty_epoch = 0;
+            ref.px = xf.p.x;
+            ref.py = xf.p.y;
+            ref.s = xf.q.s;
+            ref.c = xf.q.c;
+            ref.slack = c->reach >= 0.0f ? std::numeric_limits<float>::max() : -1.0f;
+            ref.close_count = 0;
+            ref.aabb_set = false;
+        }
         if (unchanged) {
             if (tc.aabb_valid) {
                 sc.min_x = tc.min_x;
@@ -2198,40 +2382,11 @@ struct PairKeyHash {
 std::unordered_map<uint64_t, OverlapCert, PairKeyHash> g_certs;
 uint32_t g_certs_pruned_at = 0;
 
-// colliders_overlap_fast's verdict, from the pair's certificate when it still holds.
-bool certified_overlap(const StepCol& sa, const b2Transform& xfA, const StepCol& sb, const b2Transform& xfB, bool ab_ok,
-                       bool ba_ok) {
-    // Pairs with a circle and no other shapes have their own quick tests (shapes_overlap_fast).
-    const bool worth = sa.col->reach >= 0.0f && sb.col->reach >= 0.0f &&
-                       (sa.multi_fixture || sb.multi_fixture || (sa.col->all_polygons && sb.col->all_polygons));
-    if (!worth || !substep_cache_enabled()) return colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
-    const bool a_lo = sa.id < sb.id;
-    const StepCol& lo = a_lo ? sa : sb;
-    const StepCol& hi = a_lo ? sb : sa;
-    const b2Transform& xf_lo = a_lo ? xfA : xfB;
-    const b2Transform& xf_hi = a_lo ? xfB : xfA;
-    OverlapCert& cert = g_certs[pair_key(sa.id, sb.id)];
-    cert.used = g_prep_serial;
-    if (cert.value > 0.0f && cert.creation_lo == lo.col->creation && cert.creation_hi == hi.col->creation &&
-        cert.seq_lo == lo.col->build_seq && cert.seq_hi == hi.col->build_seq) {
-        const float moved = collider_motion(cert.xf_lo, xf_lo, cert.reach_lo) +
-                            collider_motion(cert.xf_hi, xf_hi, cert.reach_hi);
-        const float allowance = cert.margin + certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
-        if (cert.value - moved * (1.0f + 1e-4f) > allowance) return cert.verdict;
-    }
-    const bool verdict = colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
-    // A new certificate from this test: the deepest overlapping sub-shape pair, or the closest pair's clearance.
-    cert.creation_lo = lo.col->creation;
-    cert.creation_hi = hi.col->creation;
-    cert.seq_lo = lo.col->build_seq;
-    cert.seq_hi = hi.col->build_seq;
-    cert.xf_lo = xf_lo;
-    cert.xf_hi = xf_hi;
-    cert.verdict = verdict;
-    cert.value = 0.0f;
-    cert.reach_lo = lo.col->reach;
-    cert.reach_hi = hi.col->reach;
-    cert.margin = certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
+// A certificate's value for colliders `lo` and `hi` at these transforms, given the test's verdict: the deepest
+// overlapping sub-shape pair, or the closest pair's clearance; 0 when that is within the rounding margin or there is
+// none (a pair within the margin has neither).
+float certificate_value(const StepCol& lo, const b2Transform& xf_lo, const StepCol& hi, const b2Transform& xf_hi,
+                        bool verdict, float margin) {
     // Sub-shapes whose fixtures' AABBs are apart: the AABBs' gap (they hold the shapes where they are now). Others:
     // their shapes' depth or clearance.
     float depth = 0.0f, clear = std::numeric_limits<float>::max();
@@ -2250,9 +2405,63 @@ bool certified_overlap(const StepCol& sa, const b2Transform& xfA, const StepCol&
             clear = std::min(clear, b.clear);
         }
     }
-    // Only a certificate that agrees with the test is kept (a pair within the margin has neither).
-    if (verdict && depth > cert.margin) cert.value = depth;
-    else if (!verdict && clear > cert.margin && clear < std::numeric_limits<float>::max()) cert.value = clear;
+    // Only a certificate that agrees with the test is kept.
+    if (verdict && depth > margin) return depth;
+    if (!verdict && clear > margin && clear < std::numeric_limits<float>::max()) return clear;
+    return 0.0f;
+}
+
+// colliders_overlap_fast's verdict, from the pair's certificate when it still holds. With `room`, on a motion
+// certificates' epoch's first step (g_tref_recording): how much further the pair can move apart from or into each other
+// before the verdict could change, less the certificate's rounding allowance where it was made; or below 0 when there is
+// no certificate.
+bool certified_overlap(const StepCol& sa, const b2Transform& xfA, const StepCol& sb, const b2Transform& xfB, bool ab_ok,
+                       bool ba_ok, float* room = nullptr) {
+    // Pairs with a circle and no other shapes have their own quick tests (shapes_overlap_fast).
+    const bool reach_ok = sa.col->reach >= 0.0f && sb.col->reach >= 0.0f;
+    const bool worth = reach_ok && (sa.multi_fixture || sb.multi_fixture || (sa.col->all_polygons && sb.col->all_polygons));
+    const bool a_lo = sa.id < sb.id;
+    const StepCol& lo = a_lo ? sa : sb;
+    const StepCol& hi = a_lo ? sb : sa;
+    const b2Transform& xf_lo = a_lo ? xfA : xfB;
+    const b2Transform& xf_hi = a_lo ? xfB : xfA;
+    if (!worth || !substep_cache_enabled()) {
+        const bool verdict = colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
+        if (room) {
+            *room = -1.0f;
+            if (reach_ok) {
+                const float margin = certificate_margin(xf_lo, lo.col->reach, xf_hi, hi.col->reach);
+                const float value = certificate_value(lo, xf_lo, hi, xf_hi, verdict, margin);
+                if (value > 0.0f) *room = value - margin;
+            }
+        }
+        return verdict;
+    }
+    OverlapCert& cert = g_certs[pair_key(sa.id, sb.id)];
+    cert.used = g_prep_serial;
+    if (cert.value > 0.0f && cert.creation_lo == lo.col->creation && cert.creation_hi == hi.col->creation &&
+        cert.seq_lo == lo.col->build_seq && cert.seq_hi == hi.col->build_seq) {
+        const float moved = collider_motion(cert.xf_lo, xf_lo, cert.reach_lo) +
+                            collider_motion(cert.xf_hi, xf_hi, cert.reach_hi);
+        const float allowance = cert.margin + certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
+        if (cert.value - moved * (1.0f + 1e-4f) > allowance) {
+            if (room) *room = cert.value - moved * (1.0f + 1e-4f) - cert.margin;
+            return cert.verdict;
+        }
+    }
+    const bool verdict = colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
+    cert.creation_lo = lo.col->creation;
+    cert.creation_hi = hi.col->creation;
+    cert.seq_lo = lo.col->build_seq;
+    cert.seq_hi = hi.col->build_seq;
+    cert.xf_lo = xf_lo;
+    cert.xf_hi = xf_hi;
+    cert.verdict = verdict;
+    cert.reach_lo = lo.col->reach;
+    cert.reach_hi = hi.col->reach;
+    cert.margin = certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
+    cert.value = certificate_value(lo, xf_lo, hi, xf_hi, verdict, cert.margin);
+    if (room) *room = cert.value > 0.0f ? cert.value - cert.margin : -1.0f;
     return verdict;
 }
 
@@ -2264,6 +2473,117 @@ void prune_certificates() {
         if (g_prep_serial - it->second.used > 1024) it = g_certs.erase(it);
         else ++it;
     }
+}
+
+// --- Motion certificates --------------------------------------------------------------------------------------------
+//
+// In a FixedUpdate catch-up every moving collider moves a little each step, so each step tested all of their trigger
+// pairs again (mostly from their overlap certificates, above). An epoch's first step tests them as any step does, and
+// also the colliders on awake bodies that didn't move. For each collider it tested it keeps where its body was and the
+// room of each of its pairs: certified_overlap's room for the pairs it tested, and for the colliders it could pair with
+// whose AABBs it skipped, their AABBs' gap; both less both colliders' rounding allowances twice. The kClose pairs with
+// the least room are its close pairs; the least room among the rest, capped at what a gap of kTrefGapReach gives (gaps
+// that wide aren't noted), is its slack.
+//
+// On the epoch's later steps a referenced collider counts as unchanged when it moved less than half its slack (scaled
+// by kTrefMotionScale) and, for each close pair, it moved less than the pair's room relative to the other collider's
+// body. Its pairs with other unchanged colliders are carried from the last step, and moved colliders still test it.
+//
+// Why that is the full test's result. A pair's verdict holds while the two shapes move less, relative to each other,
+// than its room (the overlap certificates' argument). For two unchanged colliders x and y: if the pair is a close pair
+// of either, that one checked the relative motion. Otherwise it is in both slacks: x and y moved m_x < s_x / 2 and
+// m_y < s_y / 2, so m_x + m_y < (s_x + s_y) / 2 <= the pair's room, and the relative motion is at most m_x + m_y. Both
+// were unchanged on every step since the epoch began (a collider that fails its checks is tested every step until the
+// epoch ends), so each step carried the verdict the first step found. A collider without a reference in the epoch
+// counts as unchanged only while it has not moved since the epoch began (it is then in the slacks and close pairs of
+// the colliders that moved), and a collider made in the epoch is tested every step.
+
+// One of `self`'s pairs: among its close pairs when it has less slack than the closest kept so far, else into its slack.
+inline void tref_add(Collider2D* self, const StepCol& other, float room, float v) {
+    Collider2D::TriggerRef& r = self->trigger_ref;
+    if (r.epoch != g_tref_epoch) return;
+    if (!(v < r.slack)) return;
+    Collider2D::TriggerRef::Close* slot = nullptr;
+    if (r.close_count < Collider2D::TriggerRef::kClose) {
+        slot = &r.close[r.close_count++];
+    } else {
+        slot = &r.close[0];
+        for (int i = 1; i < Collider2D::TriggerRef::kClose; i++)
+            if (r.close[i].slack > slot->slack) slot = &r.close[i];
+        if (!(v < slot->slack)) {
+            r.slack = v;
+            return;
+        }
+        r.slack = std::min(r.slack, slot->slack);  // the one it replaces
+    }
+    // Where `self`'s body was in the other's body's frame.
+    const b2Transform rel = b2MulT(other.host->GetTransform(), self->host->GetTransform());
+    slot->other = other.col;
+    slot->px = rel.p.x;
+    slot->py = rel.p.y;
+    slot->c = rel.q.c;
+    slot->s = rel.q.s;
+    slot->room = room;
+    slot->slack = v;
+}
+
+// A pair's room (certified_overlap's) into both colliders' references.
+inline void tref_note(const StepCol& a, const StepCol& b, float room) {
+    const float v = room - 2.0f * (a.tref_allowance + b.tref_allowance);
+    tref_add(a.col, b, room, v);
+    tref_add(b.col, a, room, v);
+}
+
+// Whether a dirty trigger and a collider it scans could ever be a trigger pair (test_dirty_trig_candidate's tests that
+// don't depend on where they are).
+inline bool trig_may_pair(const StepCol& self_s, const StepCol& os, bool symmetric) {
+    if (os.col == self_s.col) return false;
+    if (!self_s.own_body && self_s.host == os.host) return false;
+    if (!self_s.moving && !os.moving) return false;
+    const bool ab_ok = may_contact_step(self_s, os);
+    const bool ba_ok = os.is_trigger ? (symmetric ? ab_ok : may_contact_step(os, self_s)) : false;
+    return ab_ok || ba_ok;
+}
+
+// The same for a dirty solid and a clean trigger it scans (test_dirty_solid_candidate).
+inline bool solid_may_pair(const StepCol& self_s, const StepCol& os) {
+    if (os.col == self_s.col) return false;
+    if (!self_s.own_body && self_s.host == os.host) return false;
+    if (!self_s.moving && !os.moving) return false;
+    return may_contact_step(os, self_s);
+}
+
+// A collider the scan skipped for its AABB: their AABBs' gap, less the rounding (the AABBs hold the shapes, as the
+// fixtures' do in certificate_value), is its room. Only colliders that could pair count.
+inline void tref_note_gap(const StepCol& self_s, const StepCol& os, float gap, bool symmetric, bool solid) {
+    if (gap >= kTrefGapReach) return;  // tref_finish's cap covers it
+    if (!(solid ? solid_may_pair(self_s, os) : trig_may_pair(self_s, os, symmetric))) return;
+    tref_note(self_s, os, gap - self_s.tref_allowance - os.tref_allowance);
+}
+
+inline float aabb_gap(const FlatAabb& p, float ax0, float ay0, float ax1, float ay1) {
+    return std::max(std::max(p.min_x - ax1, ax0 - p.max_x), std::max(p.min_y - ay1, ay0 - p.max_y));
+}
+
+
+// A bucket's entry for a collider: its AABB, or for one counted unchanged by its motion certificate, a bound on it from
+// its AABB at the epoch's start, so that its shapes' AABB is made only when a scan comes near.
+inline FlatAabb bucket_aabb(StepCol& sc, int32_t si) {
+    if (sc.tref_grow >= 0.0f) {
+        const Collider2D::TriggerRef& r = sc.col->trigger_ref;
+        const float g = sc.tref_grow;
+        return FlatAabb{r.min_x - g, r.min_y - g, r.max_x + g, r.max_y + g, si, true};
+    }
+    ensure_step_aabb(sc);
+    return FlatAabb{sc.min_x, sc.min_y, sc.max_x, sc.max_y, si, false};
+}
+
+// Whether a bucket entry that passed a scan's AABB test is near the scanning AABB with its exact AABB too.
+inline bool exact_near(const FlatAabb& p, float ax0, float ay0, float ax1, float ay1) {
+    if (!p.grown) return true;
+    StepCol& os = g_step_cols[size_t(p.step_idx)];
+    ensure_step_aabb(os);
+    return !(os.max_x < ax0 || os.min_x > ax1 || os.max_y < ay0 || os.min_y > ay1);
 }
 
 inline void push_trigger_pair(std::vector<Pair>& out, const StepCol& sa, int32_t idx_a,
@@ -2294,9 +2614,11 @@ inline void test_dirty_trig_candidate(const StepCol& self_s, int32_t self_idx, c
     const bool ab_ok = may_contact_step(self_s, os);
     const bool ba_ok = os.is_trigger ? (symmetric ? ab_ok : may_contact_step(os, self_s)) : false;
     if (!ab_ok && !ba_ok) return;
-    if (certified_overlap(self_s, self_xf, os, os.host->GetTransform(), ab_ok, ba_ok)) {
-        push_trigger_pair(out, self_s, self_idx, os, o_idx);
-    }
+    float room = 0.0f;
+    const bool hit = certified_overlap(self_s, self_xf, os, os.host->GetTransform(), ab_ok, ba_ok,
+                                       g_tref_recording ? &room : nullptr);
+    if (g_tref_recording) tref_note(self_s, os, room);
+    if (hit) push_trigger_pair(out, self_s, self_idx, os, o_idx);
 }
 
 inline void test_dirty_solid_candidate(const StepCol& self_s, int32_t self_idx, const b2Transform& self_xf,
@@ -2304,9 +2626,11 @@ inline void test_dirty_solid_candidate(const StepCol& self_s, int32_t self_idx, 
     if (!self_s.own_body && self_s.host == os.host) return;
     if (!self_s.moving && !os.moving) return;
     if (!may_contact_step(os, self_s)) return;
-    if (certified_overlap(os, os.host->GetTransform(), self_s, self_xf, true, false)) {
-        push_trigger_pair(out, self_s, self_idx, os, o_idx);
-    }
+    float room = 0.0f;
+    const bool hit = certified_overlap(os, os.host->GetTransform(), self_s, self_xf, true, false,
+                                       g_tref_recording ? &room : nullptr);
+    if (g_tref_recording) tref_note(self_s, os, room);
+    if (hit) push_trigger_pair(out, self_s, self_idx, os, o_idx);
 }
 
 struct TriggerQuery final : b2QueryCallback {
@@ -2543,8 +2867,7 @@ void find_trigger_pairs(std::vector<Pair>& out) {
                 const bool put_all = need_override_all;
                 const bool put_ct = need_override_ct && !sc.trigger_dirty && sc.is_trigger;
                 if (!put_all && !put_ct) continue;
-                ensure_step_aabb(sc);
-                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                const FlatAabb fa = bucket_aabb(sc, int32_t(si));
                 if (put_all) g_override_all_buf.push_back(fa);
                 if (put_ct) g_override_ct_buf.push_back(fa);
             } else {
@@ -2553,8 +2876,7 @@ void find_trigger_pairs(std::vector<Pair>& out) {
                 const bool put_all = (needed_all_layers & lbit) != 0;
                 const bool put_ct = (needed_ct_layers & lbit) != 0 && !sc.trigger_dirty && sc.is_trigger;
                 if (!put_all && !put_ct) continue;
-                ensure_step_aabb(sc);
-                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                const FlatAabb fa = bucket_aabb(sc, int32_t(si));
                 if (put_all) g_layer_all_buf[all_cursor[sc.layer]++] = fa;
                 if (put_ct) g_layer_ct_buf[ct_cursor[sc.layer]++] = fa;
             }
@@ -2578,18 +2900,33 @@ void find_trigger_pairs(std::vector<Pair>& out) {
                 const FlatAabb* p = g_layer_all_buf.data() + g_layer_all_start[lay];
                 const FlatAabb* end = p + g_layer_all_count[lay];
                 for (; p != end; ++p) {
-                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) continue;
+                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) {
+                        if (g_tref_recording) {
+                            const StepCol& os = g_step_cols[size_t(p->step_idx)];
+                            tref_note_gap(sc, os, aabb_gap(*p, ax0, ay0, ax1, ay1), symmetric, false);
+                        }
+                        continue;
+                    }
+                    if (!exact_near(*p, ax0, ay0, ax1, ay1)) continue;
                     test_dirty_trig_candidate(sc, si, xf, g_step_cols[size_t(p->step_idx)], p->step_idx, symmetric, out);
                 }
             }
             if (need_override_all) {
                 for (const FlatAabb& fa : g_override_all_buf) {
-                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) continue;
+                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) {
+                        if (g_tref_recording) {
+                            const StepCol& os = g_step_cols[size_t(fa.step_idx)];
+                            tref_note_gap(sc, os, aabb_gap(fa, ax0, ay0, ax1, ay1), symmetric, false);
+                        }
+                        continue;
+                    }
+                    if (!exact_near(fa, ax0, ay0, ax1, ay1)) continue;
                     test_dirty_trig_candidate(sc, si, xf, g_step_cols[size_t(fa.step_idx)], fa.step_idx, symmetric, out);
                 }
             }
         } else {
             g_trigger_used_tree_query = true;
+            g_tref_active = false;  // the tree's queries give no slacks
             Collider2D* c = sc.col;
             const b2AABB tight{{sc.min_x, sc.min_y}, {sc.max_x, sc.max_y}};
             for (b2Fixture* f : c->fixtures) {
@@ -2627,18 +2964,33 @@ void find_trigger_pairs(std::vector<Pair>& out) {
                 const FlatAabb* p = g_layer_ct_buf.data() + g_layer_ct_start[lay];
                 const FlatAabb* end = p + g_layer_ct_count[lay];
                 for (; p != end; ++p) {
-                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) continue;
+                    if (p->max_x < ax0 || p->min_x > ax1 || p->max_y < ay0 || p->min_y > ay1) {
+                        if (g_tref_recording) {
+                            const StepCol& os = g_step_cols[size_t(p->step_idx)];
+                            tref_note_gap(sc, os, aabb_gap(*p, ax0, ay0, ax1, ay1), false, true);
+                        }
+                        continue;
+                    }
+                    if (!exact_near(*p, ax0, ay0, ax1, ay1)) continue;
                     test_dirty_solid_candidate(sc, si, xf, g_step_cols[size_t(p->step_idx)], p->step_idx, out);
                 }
             }
             if (need_override_ct) {
                 for (const FlatAabb& fa : g_override_ct_buf) {
-                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) continue;
+                    if (fa.max_x < ax0 || fa.min_x > ax1 || fa.max_y < ay0 || fa.min_y > ay1) {
+                        if (g_tref_recording) {
+                            const StepCol& os = g_step_cols[size_t(fa.step_idx)];
+                            tref_note_gap(sc, os, aabb_gap(fa, ax0, ay0, ax1, ay1), false, true);
+                        }
+                        continue;
+                    }
+                    if (!exact_near(fa, ax0, ay0, ax1, ay1)) continue;
                     test_dirty_solid_candidate(sc, si, xf, g_step_cols[size_t(fa.step_idx)], fa.step_idx, out);
                 }
             }
         } else {
             g_trigger_used_tree_query = true;
+            g_tref_active = false;  // the tree's queries give no slacks
             Collider2D* c = sc.col;
             const b2AABB tight{{sc.min_x, sc.min_y}, {sc.max_x, sc.max_y}};
             for (b2Fixture* f : c->fixtures) {
@@ -3249,6 +3601,22 @@ void step(float dt, uint32_t layers) {
     build_step_cols();
     g_pairs_next.clear();
     find_trigger_pairs(g_pairs_next);
+    if (g_tref_recording && g_tref_active) {
+        // tref_finish: every referenced collider's slack is capped at what the gap to a collider farther than
+        // kTrefGapReach gives (those weren't noted), and its AABB at the epoch's start is kept for the buckets' bounds
+        // (bucket_aabb).
+        for (StepCol& sc : g_step_cols) {
+            Collider2D::TriggerRef& r = sc.col->trigger_ref;
+            if (r.epoch != g_tref_epoch) continue;
+            r.slack = std::min(r.slack, kTrefGapReach - 3.0f * (sc.tref_allowance + g_tref_allowance_max));
+            ensure_step_aabb(sc);
+            r.min_x = sc.min_x;
+            r.min_y = sc.min_y;
+            r.max_x = sc.max_x;
+            r.max_y = sc.max_y;
+            r.aabb_set = true;
+        }
+    }
     find_collision_pairs(g_pairs_next);
     make_events(g_pairs_next);
     g_pairs.swap(g_pairs_next);
@@ -3523,13 +3891,27 @@ void log_event_hash_summary() {
 
 void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
+    g_tref_active = false;
     g_certs.clear();
     g_pose_sync_dirty = true;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
 }
 
+void set_motion_certificates_enabled_for_test(bool enabled) {
+    g_motion_certs_override = enabled ? 1 : 0;
+    g_tref_active = false;
+}
+
+uint64_t motion_certified_for_test() { return g_tref_total_cert; }
+
 void reset_for_test() {
+    g_motion_certs_override = -1;
+    g_tref_active = false;
+    g_tref_recording = false;
+    g_tref_backoff = g_tref_backoff_left = 0;
+    g_tref_total_cert = 0;
+    g_tref_retired_n = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;

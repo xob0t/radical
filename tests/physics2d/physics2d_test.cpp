@@ -2134,6 +2134,153 @@ int main() {
                "pose sync's kept walk below a body: the same rebuilds and collider-to-body affines as the full walk");
     }
 
+    // 24. Motion certificates: in a FixedUpdate catch-up, a chain of overlapping triggers moving together (one of them
+    //     sliding out of its neighbour), circles moving into a wall, a trigger with four escorts moving with it (more
+    //     pairs than it keeps as close pairs) reaching a static one, a trigger moved once into a moving flock's way in
+    //     the middle of an epoch, one made, one disabled and one destroyed in the middle, give the same events as the trigger pass
+    //     without them and as the uncached full scan, step for step; and the certificates are used.
+    {
+        struct StepRecord {
+            int step;
+            EventKind kind;
+            int32_t a, b;
+            bool operator==(const StepRecord& o) const {
+                return step == o.step && kind == o.kind && a == o.a && b == o.b;
+            }
+        };
+        uint64_t certified = 0;
+        auto run = [&](bool cache_enabled, bool certs_enabled) -> std::vector<StepRecord> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            set_motion_certificates_enabled_for_test(certs_enabled);
+            settings().gravity = {0, 0};
+            int32_t next_id = 2400001;
+            // A static wall and a static area trigger.
+            GameObject* wall_go = make_go("wall", {4.0f, 0.0f, 0.0f}, 0);
+            Collider2D* wall = add_box(wall_go, {1.0f, 6.0f});
+            set_instance_id(wall, next_id++);
+            GameObject* area_go = make_go("area", {-3.0f, 0.0f, 0.0f}, 0);
+            Collider2D* area = add_box(area_go, {4.0f, 4.0f}, true);
+            set_instance_id(area, next_id++);
+            // The chain: four box triggers on their own bodies, overlapping their neighbours by 0.05, moving right
+            // together; the last one slower, so it slides out of the third.
+            std::vector<GameObject*> chain;
+            std::vector<Rigidbody2D*> chain_rb;
+            std::vector<Collider2D*> chain_col;
+            for (int i = 0; i < 4; i++) {
+                GameObject* go = make_go("seg", {-0.95f * i, 1.0f, 0.0f}, 0);
+                Collider2D* c = add_box(go, {1.0f, 0.5f}, true);
+                set_instance_id(c, next_id++);
+                Rigidbody2D* rb = add_body(go, 1);
+                set_body_velocity(rb, {i == 3 ? 1.6f : 2.0f, 0.0f});
+                chain.push_back(go);
+                chain_rb.push_back(rb);
+                chain_col.push_back(c);
+            }
+            // Circles on one moving body, heading into the wall's side, turning a little.
+            GameObject* push_go = make_go("pushers", {3.08f, -1.0f, 0.0f}, 0);
+            Rigidbody2D* push_rb = add_body(push_go, 1);
+            std::vector<GameObject*> pushers;
+            for (int i = 0; i < 3; i++) {
+                GameObject* go = make_go("pusher", {0.0f, 0.0f, 0.0f}, 0);
+                go->transform()->set_parent(push_go->transform(), false);
+                go->transform()->set_local_position({0.0f, 0.6f * i, 0.0f});
+                Collider2D* c = add_circle(go, 0.2f);
+                c->is_trigger = true;
+                set_instance_id(c, next_id++);
+                pushers.push_back(go);
+            }
+            set_body_velocity(push_rb, {1.0f, 0.0f});
+            set_body_angular_velocity(push_rb, 3.0f);
+            // A trigger with four escorts on their own bodies, moving with it and overlapping it a little (its
+            // closest pairs, which it keeps as close pairs), heading for a static trigger 0.1 away: that pair is in
+            // its slack.
+            GameObject* crowd_go = make_go("crowd", {-2.2f, -2.5f, 0.0f}, 0);
+            Collider2D* crowd = add_box(crowd_go, {0.3f, 0.3f}, true);
+            set_instance_id(crowd, next_id++);
+            Rigidbody2D* crowd_rb = add_body(crowd_go, 1);
+            set_body_velocity(crowd_rb, {2.0f, 0.0f});
+            std::vector<GameObject*> row;
+            const Vector3 escort_at[] = {{-2.2f, -2.34f, 0.0f}, {-2.2f, -2.66f, 0.0f}, {-2.36f, -2.5f, 0.0f},
+                                         {-2.36f, -2.34f, 0.0f}};
+            for (const Vector3& at : escort_at) {
+                GameObject* go = make_go("escort", at, 0);
+                Collider2D* c = add_box(go, {0.04f, 0.04f}, true);
+                set_instance_id(c, next_id++);
+                set_body_velocity(add_body(go, 1), {2.0f, 0.0f});
+                row.push_back(go);
+            }
+            GameObject* target_go = make_go("target", {-1.45f, -2.5f, 0.0f}, 0);
+            Collider2D* target = add_box(target_go, {0.2f, 0.06f}, true);
+            set_instance_id(target, next_id++);
+            row.push_back(target_go);
+            // A flock of 32 small triggers far off, moving apart from everything: the epoch's bulk, as a real scene's
+            // many moving colliders are.
+            GameObject* flock_head = nullptr;  // the right end of its first row
+            for (int i = 0; i < 32; i++) {
+                GameObject* go = make_go("flock", {20.0f + 0.5f * float(i % 8), 20.0f + 0.5f * float(i / 8), 0.0f}, 0);
+                Collider2D* c = add_box(go, {0.1f, 0.1f}, true);
+                set_instance_id(c, next_id++);
+                set_body_velocity(add_body(go, 1), {0.5f, 0.2f});
+                row.push_back(go);
+                if (i == 7) flock_head = go;
+            }
+            // A static trigger moved once (in the middle of an epoch, without a reference in it) out of the area to just
+            // ahead of one of the flock.
+            GameObject* still_go = make_go("still", {-1.3f, -1.0f, 0.0f}, 0);
+            Collider2D* still = add_box(still_go, {0.4f, 0.4f}, true);
+            set_instance_id(still, next_id++);
+            std::vector<StepRecord> log;
+            int s = 0;
+            auto step = [&](float dt) {
+                g_seen.clear();
+                fixed_update(dt);
+                s++;
+                for (const Event& e : g_seen) log.push_back({s, e.kind, e.collider_a, e.collider_b});
+            };
+            for (int i = 0; i < 10; i++) step(0.02f);
+            GameObject* late_go = nullptr;
+            for (int i = 0; i < 400; i++) {  // a hit-stop's catch-up
+                if (i == 60) {  // 0.004 ahead of the flock's head, skins (0.01 each) apart (0.1 wide; this one 0.4)
+                    const Vector3 head = flock_head->transform()->local_position;
+                    still_go->transform()->set_position({head.x + 0.05f + 0.024f + 0.2f, head.y, 0.0f});
+                }
+                if (i == 150) {
+                    late_go = make_go("late", {-0.9f, 1.0f, 0.0f}, 0);
+                    Collider2D* late = add_box(late_go, {0.3f, 0.3f}, true);
+                    set_instance_id(late, next_id++);
+                }
+                if (i == 220) player::set_behaviour_enabled(chain_col[1], false);
+                if (i == 300) destroy(chain[2]);
+                step(0.02f * 0.03f);
+            }
+            for (int i = 0; i < 20; i++) step(0.02f);
+            if (late_go) destroy(late_go);
+            destroy(still_go);
+            for (GameObject* go : row) destroy(go);
+            destroy(crowd_go);
+            for (GameObject* go : pushers) destroy(go);
+            destroy(push_go);
+            for (int i : {0, 1, 3}) destroy(chain[size_t(i)]);
+            destroy(area_go);
+            destroy(wall_go);
+            certified = motion_certified_for_test();
+            return log;
+        };
+        const std::vector<StepRecord> full = run(false, false);
+        const std::vector<StepRecord> plain = run(true, false);
+        const std::vector<StepRecord> certs = run(true, true);
+        const uint64_t used = certified;
+        int burst_events = 0;
+        for (const StepRecord& r : full)
+            if (r.step > 10 && r.step <= 410) burst_events++;
+        std::printf("    motion certificates: %d events in the catch-up, %llu colliders counted unchanged\n",
+                    burst_events, static_cast<unsigned long long>(used));
+        expect(burst_events >= 6 && used > 500 && full == plain && plain == certs,
+               "motion certificates: a moving chain, circles into a wall, an escorted trigger, one moved once into "
+               "a flock's way, a new, a disabled and a destroyed collider match the trigger pass without them and the full scan");
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
