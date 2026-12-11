@@ -1,0 +1,22 @@
+BEGIN async-op hold
+load
+held isDone=0 progress=f:3F666666
+update A+0
+allow
+coroutine A+0
+late A+0
+awake isDone=0 progress=f:3F666666
+enable
+sceneLoaded AsyncOp Additive
+yield resumed load isDone=1 progress=f:3F800000
+completed load isDone=1 progress=f:3F800000
+start
+update A+1
+update scene
+coroutine A+1
+late A+1
+update A+2
+coroutine A+2
+late A+2
+update A+3
+END

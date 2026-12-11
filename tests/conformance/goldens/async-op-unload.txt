@@ -1,0 +1,33 @@
+BEGIN async-op unload
+load
+awake isDone=0 progress=f:3F666666
+enable
+sceneLoaded AsyncOp Additive
+yield resumed load isDone=1 progress=f:3F800000
+completed load isDone=1 progress=f:3F800000
+start
+update L+0
+update scene
+coroutine L+0
+late L+0
+update L+1
+coroutine L+1
+late L+1
+update L+2
+unload
+disable
+destroy
+sceneUnloaded AsyncOp
+yield resumed unload isDone=1 progress=f:3F800000
+completed unload isDone=1 progress=f:3F800000
+update U+0
+coroutine U+0
+late U+0
+update U+1
+coroutine U+1
+late U+1
+update U+2
+coroutine U+2
+late U+2
+update U+3
+END
