@@ -378,7 +378,7 @@ const bool g_registered = [] {
     player::register_component_maker("UnityEngine.PlatformEffector2D", make_effector, clone_component);
     // Unity configures a joint it adds (AddComponent) at once, from where its bodies are then.
     player::register_component_maker("UnityEngine.SpringJoint2D", make_spring_joint, clone_component, [](Component* c) {
-        if (auto* j = dynamic_cast<Joint2D*>(c)) configure_joint(j, true, true);
+        if (auto* j = fast_object_cast<Joint2D>(c)) configure_joint(j, true, true);
     });
     return true;
 }();
@@ -387,7 +387,7 @@ const bool g_registered = [] {
 
 Component* clone_component(const Component* src) {
     if (!src) return nullptr;
-    if (auto* s = dynamic_cast<const Rigidbody2D*>(src)) {
+    if (auto* s = fast_object_cast<Rigidbody2D>(src)) {
         auto* d = new Rigidbody2D();
         d->body_type = s->body_type;
         d->simulated = s->simulated;
@@ -411,7 +411,7 @@ Component* clone_component(const Component* src) {
         d->center_of_mass = s->center_of_mass;
         return d;
     }
-    if (auto* s = dynamic_cast<const Collider2D*>(src)) {
+    if (auto* s = fast_object_cast<Collider2D>(src)) {
         auto* d = new Collider2D(s->class_id);
         d->enabled = s->enabled;
         d->density = s->density;
@@ -442,7 +442,7 @@ Component* clone_component(const Component* src) {
         d->use_delaunay_mesh = s->use_delaunay_mesh;
         return d;
     }
-    if (auto* s = dynamic_cast<const PlatformEffector2D*>(src)) {
+    if (auto* s = fast_object_cast<PlatformEffector2D>(src)) {
         auto* d = new PlatformEffector2D();
         d->enabled = s->enabled;
         d->use_collider_mask = s->use_collider_mask;
@@ -456,7 +456,7 @@ Component* clone_component(const Component* src) {
         d->side_arc = s->side_arc;
         return d;
     }
-    if (auto* s = dynamic_cast<const Joint2D*>(src)) {
+    if (auto* s = fast_object_cast<Joint2D>(src)) {
         auto* d = new Joint2D(s->class_id);
         d->enabled = s->enabled;
         d->enable_collision = s->enable_collision;

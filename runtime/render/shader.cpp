@@ -1135,7 +1135,7 @@ void warmup_scene_shaders() {
                 if (!db.load(h, peek) || peek.name.empty() || !has_cg_program_for_shader(peek.name)) continue;
             }
 #endif
-            auto* sh = dynamic_cast<Shader*>(assets::load(h));
+            auto* sh = fast_object_cast<Shader>(assets::load(h));
             if (!sh || sh->is_destroyed() || !sh->data || !sh->data->active()) continue;
             if (!st.warmed_extra.insert(sh->data.get()).second) continue;
             warm_extra_shader(*sh->data);

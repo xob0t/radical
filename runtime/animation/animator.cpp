@@ -1326,7 +1326,7 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
         if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
     bool received = false;
     for (int32_t sid : scripts) {
-        auto* mb = dynamic_cast<MonoBehaviour*>(find_object(sid));
+        auto* mb = fast_object_cast<MonoBehaviour>(find_object(sid));
         if (!mb || mb->destroying || !mb->managed_class.load()) continue;
         const Receiver& r = receiver_of(mb->managed_class.load(), e.function);
         if (!r.method) continue;

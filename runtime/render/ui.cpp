@@ -3164,7 +3164,7 @@ Object* load_canvas(ser::ObjectHandle h) {
     c->sorting_order = d.sorting_order;
     c->target_display = d.target_display;
     assets::adopt(h, c);
-    c->world_camera = dynamic_cast<Camera*>(assets::load(h.file, d.camera));
+    c->world_camera = fast_object_cast<Camera>(assets::load(h.file, d.camera));
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return c;
 }

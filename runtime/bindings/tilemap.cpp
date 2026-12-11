@@ -125,7 +125,7 @@ bool resolve_from_asset(Tilemap* tm, const Vector3Int& p, Object* asset, Tilemap
     static FieldInfo* f_matrix = il::il2cpp_class_get_field_from_name(tile_data, "m_Transform");
     static FieldInfo* f_flags = il::il2cpp_class_get_field_from_name(tile_data, "m_Flags");
     out = Tilemap::CellData{};
-    out.sprite = dynamic_cast<Sprite*>(object_field(boxed, f_sprite));
+    out.sprite = fast_object_cast<Sprite>(object_field(boxed, f_sprite));
     value_field(boxed, f_color, out.color);
     value_field(boxed, f_matrix, out.matrix);
     int32_t flags = 0;
@@ -158,7 +158,7 @@ bool resolve_from_asset(Tilemap* tm, const Vector3Int& p, Object* asset, Tilemap
     if (has && sprites) {
         const uint32_t n = il::il2cpp_array_length(sprites);
         auto** items = static_cast<Il2CppObject**>(managed::array_data(sprites));
-        for (uint32_t i = 0; i < n; i++) out.anim.sprites.push_back(dynamic_cast<Sprite*>(native_of(items[i])));
+        for (uint32_t i = 0; i < n; i++) out.anim.sprites.push_back(fast_object_cast<Sprite>(native_of(items[i])));
         out.anim.speed = speed;
         out.anim.time_offset = start;
         out.anim.flags = uint32_t(anim_flags);

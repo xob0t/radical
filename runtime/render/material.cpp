@@ -138,7 +138,7 @@ Object* load_material(serialize::ObjectHandle h) {
     auto* mat = new Material();
     mat->name = std::move(m.name);
     mat->managed_class = render_classes().material;
-    mat->shader = dynamic_cast<Shader*>(assets::load(h.file, m.shader));
+    mat->shader = fast_object_cast<Shader>(assets::load(h.file, m.shader));
     mat->render_queue = m.custom_render_queue;
     mat->keywords = std::move(m.valid_keywords);
     if (mat->keywords.empty() && !m.shader_keywords.empty()) {
@@ -154,7 +154,7 @@ Object* load_material(serialize::ObjectHandle h) {
         int32_t id = property_id(t.name);
         const float st[4] = {t.value.scale.x, t.value.scale.y, t.value.offset.x, t.value.offset.y};
         mat->props.set_texture_st(id, st);
-        mat->props.set_texture(id, dynamic_cast<Texture*>(assets::load(h.file, t.value.texture)));
+        mat->props.set_texture(id, fast_object_cast<Texture>(assets::load(h.file, t.value.texture)));
     }
     for (const auto& f : m.floats) mat->props.set_float(property_id(f.name), f.value);
     for (const auto& f : m.ints) mat->props.set_float(property_id(f.name), float(f.value));
@@ -211,12 +211,12 @@ Shader* find_shader(const std::string& name) {
                                "Resources/unity default resources", "Resources/unity_builtin_extra"})
         index_file(db.file(common));
     auto it = idx.by_name.find(name);
-    if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
+    if (it != idx.by_name.end()) return fast_object_cast<Shader>(assets::load(it->second));
     // On miss, discover remaining sharedassets*.assets (never unloaded level* scene files, which do not ship shaders).
     db.discover_shared();
     for (serialize::SerializedFile* f : db.files()) index_file(f);
     it = idx.by_name.find(name);
-    if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
+    if (it != idx.by_name.end()) return fast_object_cast<Shader>(assets::load(it->second));
     return nullptr;
 }
 

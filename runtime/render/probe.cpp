@@ -306,7 +306,7 @@ void phase1(const std::vector<Camera*>& cameras) {
     Camera* first = cameras.empty() ? nullptr : cameras.front();
     g.camera = first ? managed::wrapper_of(first) : nullptr;
     g.target = first && first->target_texture && !first->target_texture->is_destroyed()
-                   ? dynamic_cast<RenderTexture*>(first->target_texture)
+                   ? fast_object_cast<RenderTexture>(first->target_texture)
                    : nullptr;
     note(g.camera != nullptr, "the frame's first camera has a managed wrapper (" + std::to_string(cameras.size()) +
                                   " camera(s) this frame)");

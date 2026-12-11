@@ -282,7 +282,7 @@ void apply_common_renderer(Renderer* r, ser::ObjectHandle h, const D& d) {
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
     for (const u::PPtr& mp : d.materials)
-        r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
+        r->push_shared_material(fast_object_cast<Material>(assets::load(h.file, mp)));
     // Setting game_object here would make GameObject::add_component skip the renderer;
     // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
     if (!d.game_object.null()) assets::load(h.file, d.game_object);

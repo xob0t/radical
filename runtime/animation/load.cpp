@@ -555,7 +555,7 @@ Object* load_animator_controller(ser::ObjectHandle h) {
     ctrl->name = r.name;
     assets::adopt(h, ctrl);
     ctrl->clips.reserve(r.clips.size());
-    for (const u::PPtr& p : r.clips) ctrl->clips.push_back(dynamic_cast<AnimationClip*>(assets::load(h.file, p)));
+    for (const u::PPtr& p : r.clips) ctrl->clips.push_back(fast_object_cast<AnimationClip>(assets::load(h.file, p)));
 
     auto d = std::make_shared<ControllerData>();
     for (TosData& t : r.tos) d->names.emplace(t.first, std::move(t.second));
@@ -662,11 +662,11 @@ Object* load_animator_override_controller(ser::ObjectHandle h) {
     auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
     ctrl->name = std::move(r.name);
     assets::adopt(h, ctrl);
-    ctrl->base_controller = dynamic_cast<RuntimeAnimatorController*>(assets::load(h.file, r.controller));
+    ctrl->base_controller = fast_object_cast<RuntimeAnimatorController>(assets::load(h.file, r.controller));
     ctrl->overrides.reserve(r.clips.size());
     for (const OverrideData& ov : r.clips) {
-        auto* orig = dynamic_cast<AnimationClip*>(assets::load(h.file, ov.original));
-        auto* repl = dynamic_cast<AnimationClip*>(assets::load(h.file, ov.replacement));
+        auto* orig = fast_object_cast<AnimationClip>(assets::load(h.file, ov.original));
+        auto* repl = fast_object_cast<AnimationClip>(assets::load(h.file, ov.replacement));
         if (orig && repl) ctrl->overrides.push_back({orig, repl});
     }
     return ctrl;
@@ -787,7 +787,7 @@ Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
     }
     const Binding& b = bindings[binding_index];
     Object* so = resolve(b.script_file_id, b.script_path_id);
-    auto* script = dynamic_cast<MonoScript*>(so);
+    auto* script = fast_object_cast<MonoScript>(so);
     Il2CppClass* sk = script ? script->script_class : nullptr;
     std::lock_guard<std::mutex> lock(resolve_mutex);
     if (binding_scripts.size() < bindings.size()) {

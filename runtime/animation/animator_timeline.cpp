@@ -287,7 +287,7 @@ void apply_timelines() {
     std::vector<Animator*> anims;
     std::vector<std::pair<Animator*, int32_t>> orphaned;
     for (size_t i = 0; i < reg.size();) {
-        auto* a = dynamic_cast<Animator*>(find_object(reg[i]));
+        auto* a = fast_object_cast<Animator>(find_object(reg[i]));
         if (!a || a->destroying || !a->timeline) {
             reg[i] = reg.back();
             reg.pop_back();
@@ -300,14 +300,14 @@ void apply_timelines() {
     std::vector<int32_t> orphan_ids;
     for (const auto& [a, director] : orphaned) orphan_ids.push_back(a->instance_id);
     for (size_t i = 0; i < orphan_ids.size(); i++) {
-        auto* a = dynamic_cast<Animator*>(find_object(orphan_ids[i]));
+        auto* a = fast_object_cast<Animator>(find_object(orphan_ids[i]));
         if (a && a->timeline) release_timeline(a, a->timeline->director_id);
     }
     std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
     std::vector<int32_t> ids;
     for (Animator* a : anims) ids.push_back(a->instance_id);
     for (int32_t id : ids) {
-        auto* a = dynamic_cast<Animator*>(find_object(id));
+        auto* a = fast_object_cast<Animator>(find_object(id));
         if (!a || a->destroying || !a->timeline) continue;
         if (!animator_runs(a)) {
             a->timeline->pending = false;

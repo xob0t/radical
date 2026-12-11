@@ -66,7 +66,7 @@ Light::~Light() {
 
 Texture* Light::cookie() const {
     if (!cookie_id) return nullptr;
-    auto* t = dynamic_cast<Texture*>(find_object(cookie_id));
+    auto* t = fast_object_cast<Texture>(find_object(cookie_id));
     return t && !t->is_destroyed() ? t : nullptr;
 }
 
@@ -473,7 +473,7 @@ void gather(const Camera* cam) {
                         f.ambient_ground[i] == 0.0f;
     f.spot_cookie = nullptr;
     if (rs.spot_cookie_id)
-        if (auto* tex = dynamic_cast<Texture*>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
+        if (auto* tex = fast_object_cast<Texture>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
             f.spot_cookie = tex;
 }
 

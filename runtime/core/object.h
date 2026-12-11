@@ -672,12 +672,20 @@ struct ObjectTableMemory {
 ObjectTableMemory object_table_memory();
 HeapBytes object_table_bytes();
 
-// Fast type-checked casts from Object* using ClassID where specialized (zero bytes added to Object),
-// falling back to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
+template <class T>
+inline constexpr bool kObjectCastTraitMissing = false;
+
+// Fast type-checked casts from Object* using ClassID (zero bytes added to Object). Every Object type cast this way
+// needs a specialization below (RADICAL_OBJECT_CAST_CLASS_ID or RADICAL_OBJECT_CAST_PRED, next to its class), visible
+// where the cast is: there is no RTTI fallback, because dynamic_cast costs a hierarchy walk per call on hot binding
+// paths (Behaviour.enabled through Placeholder, #491). Debug builds assert exact agreement with RTTI.
 template <class T>
 struct ObjectCastTraits {
-    static T* cast(Object* o) { return dynamic_cast<T*>(o); }
-    static const T* cast(const Object* o) { return dynamic_cast<const T*>(o); }
+    static_assert(kObjectCastTraitMissing<T>,
+                  "object_cast<T>: no ObjectCastTraits<T>; add RADICAL_OBJECT_CAST_CLASS_ID/PRED for T, or include its "
+                  "header");
+    static T* cast(Object*);
+    static const T* cast(const Object*);
 };
 
 template <>
@@ -776,6 +784,7 @@ RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
 RADICAL_OBJECT_CAST_PRED(Behaviour, class_is_behaviour_base);
 RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
 RADICAL_OBJECT_CAST_CLASS_ID(GameObject, ClassID::GameObject);
+RADICAL_OBJECT_CAST_CLASS_ID(Placeholder, ClassID::Placeholder);
 
 template <class T>
 T* fast_object_cast(Object* o) {

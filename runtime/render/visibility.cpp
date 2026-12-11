@@ -124,7 +124,7 @@ bool visibility_after_cull() {
     bool ran = false;
     for (int32_t id : ids) {
         Object* o = find_object(id);
-        auto* r = o && !o->is_destroyed() ? dynamic_cast<Renderer*>(o) : nullptr;
+        auto* r = o && !o->is_destroyed() ? fast_object_cast<Renderer>(o) : nullptr;
         if (!r || r->destroying || !r->game_object || r->game_object->is_destroyed()) continue;
         // Unity's order: in turn, each checked when its turn comes. One an earlier handler turned off still gets its
         // message but doesn't become visible (its stamp was cleared with it).
@@ -170,7 +170,7 @@ void visibility_game_object_off(GameObject* go) {
     if (!go || !g_visibility.stamp) return;
     bool any = false;
     for (Component* c : go->components) {
-        auto* r = dynamic_cast<Renderer*>(c);
+        auto* r = fast_object_cast<Renderer>(c);
         if (!r) continue;
         r->seen_frame = 0;
         if (r->visible_slot < 0) continue;

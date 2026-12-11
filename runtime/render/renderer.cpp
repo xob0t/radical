@@ -160,7 +160,7 @@ void capture_render_shots(const std::vector<Camera*>& cameras) {
     std::vector<RenderTexture*> saved;
     for (Camera* cam : cameras) {
         auto* rt = cam && cam->target_texture && !cam->target_texture->is_destroyed()
-                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       ? fast_object_cast<RenderTexture>(cam->target_texture)
                        : nullptr;
         if (!rt || std::find(saved.begin(), saved.end(), rt) != saved.end()) continue;
         saved.push_back(rt);
@@ -543,7 +543,7 @@ gfx::Texture* default_texture(const std::string& name) {
 
 void camera_target_size(const Camera* c, int& w, int& h) {
     if (c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed()) {
-        if (auto* rt = dynamic_cast<RenderTexture*>(c->target_texture)) {
+        if (auto* rt = fast_object_cast<RenderTexture>(c->target_texture)) {
             w = rt->width;
             h = rt->height;
             return;
@@ -560,7 +560,7 @@ Rect camera_pixel_rect(const Camera* c) {
     camera_target_size(c, w, h);
     // A camera that renders into a texture always covers all of it: rect is ignored (Camera.targetTexture).
     const bool to_texture = c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed() &&
-                            dynamic_cast<RenderTexture*>(c->target_texture);
+                            fast_object_cast<RenderTexture>(c->target_texture);
     Rect r = c && !to_texture ? c->rect : Rect{0, 0, 1, 1};
     const float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
     const float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
@@ -782,7 +782,7 @@ void render_camera_scene(Camera* cam) {
     g_current = cam;
     touch_gl();
     auto* target = (cam->target_texture && !cam->target_texture->is_destroyed())
-                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       ? fast_object_cast<RenderTexture>(cam->target_texture)
                        : nullptr;
     begin_camera_lighting();
     std::vector<Item> items = resolve_queue(cam);
@@ -847,7 +847,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     };
     auto live_target = [](Camera* c) -> RenderTexture* {
         if (!c || c->is_destroyed() || !c->target_texture || c->target_texture->is_destroyed()) return nullptr;
-        return dynamic_cast<RenderTexture*>(c->target_texture);
+        return fast_object_cast<RenderTexture>(c->target_texture);
     };
     // If a later screen camera has image effects (OnRenderImage) without clearing color, earlier
     // screen cameras accumulate into a shared temporary target so the effect receives their output.

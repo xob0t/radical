@@ -1456,7 +1456,7 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
             if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
         Il2CppClass* value_class = value ? il2cpp::il2cpp_object_get_class(value) : nullptr;
         for (int32_t id : scripts) {
-            auto* mb = dynamic_cast<MonoBehaviour*>(find_object(id));
+            auto* mb = fast_object_cast<MonoBehaviour>(find_object(id));
             if (!mb || mb->destroying || !mb->managed_class.load()) continue;
             const MessageReceiver& r = message_receiver(mb->managed_class.load(), name, value_class);
             if (!r.method) continue;
@@ -2040,7 +2040,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
     } else if (klass == managed::classes.transform) {
         return go->transform();  // a GameObject has exactly one Transform
     } else if (managed::classes.rect_transform && klass == managed::classes.rect_transform) {
-        if (auto* existing = dynamic_cast<RectTransform*>(go->transform())) return existing;
+        if (auto* existing = fast_object_cast<RectTransform>(go->transform())) return existing;
         auto* rt = new RectTransform();
         rt->managed_class = managed::classes.rect_transform;
         if (Transform* old = go->transform()) {
@@ -2499,7 +2499,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     const bool activity_may_change = go->active_self() && (old_parent_active != new_parent_active);
     const int32_t root_id = go->instance_id;
     const uint64_t epoch0 = graveyard_flush_epoch();
-    auto* rt = dynamic_cast<RectTransform*>(t);
+    auto* rt = fast_object_cast<RectTransform>(t);
     const Rect rect_before = rt ? rt->rect() : Rect{0, 0, 0, 0};
     if (activity_may_change) {
         ActivityScratchScope scratch_scope;
@@ -2560,7 +2560,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     GameObject* root_go = nullptr;
     if (original->class_id == ClassID::GameObject) {
         root_go = static_cast<GameObject*>(original);
-    } else if (auto* comp = dynamic_cast<Component*>(original); comp && comp->game_object) {
+    } else if (auto* comp = fast_object_cast<Component>(original); comp && comp->game_object) {
         root_go = comp->game_object;
     }
 
@@ -2982,14 +2982,14 @@ void destroy_immediate(Object* obj) {
         }
         return;
     }
-    if (auto* c = dynamic_cast<Component*>(obj)) {
+    if (auto* c = fast_object_cast<Component>(obj)) {
         c->destroying = true;
         if (c->game_object) {
             if (Transform* tr = c->game_object->transform()) tr->bump_subtree_structure();
         }
         if (c->class_id == ClassID::MonoBehaviour) disable_and_destroy_script(static_cast<MonoBehaviour*>(c));
         if (c->class_id == ClassID::PlayableDirector) director_destroyed(static_cast<PlayableDirector*>(c));
-        if (auto* r = dynamic_cast<render::Renderer*>(c)) render::visibility_renderer_off(r);
+        if (auto* r = fast_object_cast<render::Renderer>(c)) render::visibility_renderer_off(r);
         retire(c);
         return;
     }

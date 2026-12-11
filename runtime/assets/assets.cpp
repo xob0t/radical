@@ -811,7 +811,7 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
         }
         ser::unity::MonoBehaviour mb;
         if (!db().load(h, mb, false)) return nullptr;
-        auto* script = dynamic_cast<MonoScript*>(load(h.file, mb.script));
+        auto* script = fast_object_cast<MonoScript>(load(h.file, mb.script));
         return script ? script->script_class : nullptr;
     }
     return engine_class(cid);

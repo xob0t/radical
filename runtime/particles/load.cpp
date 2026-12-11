@@ -1040,7 +1040,7 @@ Object* load_renderer(ser::ObjectHandle h) {
     pr->sorting_order = d.sorting_order;
     pr->mask_interaction = d.mask_interaction;
     for (const u::PPtr& mp : d.materials) {
-        pr->push_shared_material(dynamic_cast<render::Material*>(assets::load(h.file, mp)));
+        pr->push_shared_material(fast_object_cast<render::Material>(assets::load(h.file, mp)));
     }
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     pr->render_mode = d.render_mode;
@@ -1090,12 +1090,12 @@ const bool g_registered = [] {
 
 Component* clone_component(const Component* src) {
     if (!src) return nullptr;
-    if (auto* s = dynamic_cast<const ParticleSystem*>(src)) {
+    if (auto* s = fast_object_cast<ParticleSystem>(src)) {
         auto* d = new ParticleSystem();
         d->config = s->config;  // shared until either is written (edit())
         return d;
     }
-    if (auto* s = dynamic_cast<const ParticleSystemRenderer*>(src)) {
+    if (auto* s = fast_object_cast<ParticleSystemRenderer>(src)) {
         auto* d = new ParticleSystemRenderer();
         render::copy_renderer_fields(s, d);
         d->render_mode = s->render_mode;

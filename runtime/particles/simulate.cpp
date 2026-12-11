@@ -462,9 +462,9 @@ void prepare_shape(const ShapeModule& s, PreparedShape& out) {
         case kSpriteRenderer: {
             const render::Sprite* sp = nullptr;
             if (s.type == kSprite && s.sprite_id) {
-                sp = dynamic_cast<const render::Sprite*>(find_object(s.sprite_id));
+                sp = fast_object_cast<render::Sprite>(find_object(s.sprite_id));
             } else if (s.sprite_renderer_id) {
-                if (auto* sr = dynamic_cast<const render::SpriteRenderer*>(find_object(s.sprite_renderer_id)))
+                if (auto* sr = fast_object_cast<render::SpriteRenderer>(find_object(s.sprite_renderer_id)))
                     sp = sr->sprite;
             }
             if (sp && !sp->is_destroyed()) {
@@ -733,7 +733,7 @@ int resolve_subs(ParticleSystem* parent, int32_t type, SubTarget* out, int max) 
         const SubEmitter& e = list[slot];
         if (n >= max) break;
         if (e.type != type || !e.system_id) continue;
-        auto* sub = dynamic_cast<ParticleSystem*>(find_object(e.system_id));
+        auto* sub = fast_object_cast<ParticleSystem>(find_object(e.system_id));
         if (!sub || sub->is_destroyed() || sub == parent || !sub->game_object || sub->persistent_asset) continue;
         sub->sub_emitter = true;
         note_sub_depth(sub, parent);
@@ -1470,7 +1470,7 @@ void run_stop_actions() {
     if (g_stop_actions.empty()) return;
     g_stop_scratch.swap(g_stop_actions);  // actions may stop other systems: they queue for the next frame
     for (const StopAction& a : g_stop_scratch) {
-        auto* ps = dynamic_cast<ParticleSystem*>(find_object(a.ps_id));
+        auto* ps = fast_object_cast<ParticleSystem>(find_object(a.ps_id));
         if (!ps || ps->is_destroyed() || !ps->game_object || ps->game_object->is_destroyed()) continue;
         // Played again (Stop then Play in one frame, a pooled effect reactivated) or alive again: not stopped.
         if (ps->generation != a.generation || ps->playing || !ps->particles.empty()) continue;
@@ -1792,7 +1792,7 @@ bool has_unreconciled() { return g_pending_unreconciled.load(std::memory_order_a
 
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids) {
     for (int32_t id : tree_ids) {
-        auto* go = dynamic_cast<GameObject*>(find_object(id));
+        auto* go = fast_object_cast<GameObject>(find_object(id));
         if (!go || go->is_destroyed()) continue;
         // A copy: play() may run nothing managed, but keep the loop independent of the component list.
         for (size_t i = 0; i < go->components.size(); i++) {

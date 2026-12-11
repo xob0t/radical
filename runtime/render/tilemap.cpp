@@ -2633,7 +2633,7 @@ Object* load_tilemap(ser::ObjectHandle h) {
         return (r.ref_count == 0 || r.data.null()) ? nullptr : assets::load(h.file, r.data);
     };
     tm->sprites.reserve(d.sprites.size());
-    for (const PPtrRef& r : d.sprites) tm->sprites.push_back(dynamic_cast<Sprite*>(load_ref(r)));
+    for (const PPtrRef& r : d.sprites) tm->sprites.push_back(fast_object_cast<Sprite>(load_ref(r)));
     tm->assets.reserve(d.assets.size());
     for (const PPtrRef& r : d.assets) {
         Object* o = load_ref(r);
@@ -2681,7 +2681,7 @@ Object* load_tilemap(ser::ObjectHandle h) {
             an.speed = a.speed;
             an.time_offset = a.offset;
             an.flags = a.flags;
-            for (const u::PPtr& p : a.sprites) an.sprites.push_back(dynamic_cast<Sprite*>(assets::load(h.file, p)));
+            for (const u::PPtr& p : a.sprites) an.sprites.push_back(fast_object_cast<Sprite>(assets::load(h.file, p)));
             tm->anims.push_back(std::move(an));
         }
         t->anim = it->second;
@@ -2742,7 +2742,7 @@ Object* load_tilemap_renderer(ser::ObjectHandle h) {
     r->sorting_layer_id = d.sorting_layer_id;
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
-    for (const u::PPtr& p : d.materials) r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, p)));
+    for (const u::PPtr& p : d.materials) r->push_shared_material(fast_object_cast<Material>(assets::load(h.file, p)));
     r->chunk_size = {d.chunk_size.x, d.chunk_size.y, d.chunk_size.z};
     r->chunk_culling_bounds = {d.chunk_culling_bounds.x, d.chunk_culling_bounds.y, d.chunk_culling_bounds.z};
     r->max_chunk_count = d.max_chunk_count;

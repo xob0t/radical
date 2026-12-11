@@ -3564,7 +3564,7 @@ void apply_renderer_data(Renderer* r, ser::ObjectHandle h, const D& d) {
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
     for (const u::PPtr& mp : d.materials) {
-        r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
+        r->push_shared_material(fast_object_cast<Material>(assets::load(h.file, mp)));
     }
     // Setting game_object here would make GameObject::add_component skip the renderer;
     // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
@@ -3676,12 +3676,12 @@ Object* load_sprite(ser::ObjectHandle h) {
     sp->is_polygon = d.is_polygon;
 
     const SpriteRDData& rd = d.rd;
-    sp->texture = dynamic_cast<Texture2D*>(assets::load(h.file, rd.texture));
-    sp->alpha_texture = dynamic_cast<Texture2D*>(assets::load(h.file, rd.alpha_texture));
+    sp->texture = fast_object_cast<Texture2D>(assets::load(h.file, rd.texture));
+    sp->alpha_texture = fast_object_cast<Texture2D>(assets::load(h.file, rd.alpha_texture));
     for (const SecondaryTexData& item : rd.secondary_textures) {
         Sprite::SecondaryTexture st;
         st.name = item.name;
-        st.texture = dynamic_cast<Texture2D*>(assets::load(h.file, item.texture));
+        st.texture = fast_object_cast<Texture2D>(assets::load(h.file, item.texture));
         if (!st.name.empty() && st.texture) sp->secondary_textures.push_back(std::move(st));
     }
     sp->texture_rect = {rd.texture_rect.x, rd.texture_rect.y, rd.texture_rect.width, rd.texture_rect.height};
@@ -3814,7 +3814,7 @@ Object* load_sprite_renderer(ser::ObjectHandle h) {
     assets::adopt(h, sr);
 
     apply_renderer_data(sr, h, d);
-    sr->sprite = dynamic_cast<Sprite*>(assets::load(h.file, d.sprite));
+    sr->sprite = fast_object_cast<Sprite>(assets::load(h.file, d.sprite));
     sr->color = {d.color.r, d.color.g, d.color.b, d.color.a};
     sr->flip_x = d.flip_x;
     sr->flip_y = d.flip_y;
@@ -3834,7 +3834,7 @@ Object* load_mesh_filter(ser::ObjectHandle h) {
     mf->managed_class = render_classes().mesh_filter;
     assets::adopt(h, mf);
 
-    mf->shared_mesh = dynamic_cast<Mesh*>(assets::load(h.file, d.mesh));
+    mf->shared_mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh));
     // Attached by its GameObject (see apply_renderer_data).
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return mf;
@@ -3879,7 +3879,7 @@ Object* load_sprite_mask(ser::ObjectHandle h) {
     assets::adopt(h, sm);
 
     apply_renderer_data(sm, h, d);
-    sm->sprite = dynamic_cast<Sprite*>(assets::load(h.file, d.sprite));
+    sm->sprite = fast_object_cast<Sprite>(assets::load(h.file, d.sprite));
     sm->alpha_cutoff = d.alpha_cutoff;
     sm->front_sorting_layer_id = d.front_sorting_layer_id;
     sm->front_sorting_order = d.front_sorting_order;

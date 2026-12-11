@@ -28,7 +28,7 @@ Component* make_audio_source() {
 
 Component* clone_audio_source(const Component* src_c) {
     auto* dst = new AudioSourceComponent();
-    if (auto* src = dynamic_cast<const AudioSourceComponent*>(src_c)) {
+    if (auto* src = fast_object_cast<AudioSourceComponent>(src_c)) {
         dst->enabled = src->enabled;
         dst->source.volume = src->source.volume;
         dst->source.pitch = src->source.pitch;
