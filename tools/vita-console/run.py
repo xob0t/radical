@@ -61,8 +61,6 @@ its SHA-256 for the probe's texture-pack check, and is removed after the run. Pa
 """
 
 import argparse
-import csv
-import ftplib
 import hashlib
 import json
 import os
@@ -86,6 +84,54 @@ import device  # noqa: E402
 sys.path.insert(0, str(HERE.parent))
 import frames as frames_tsv  # noqa: E402  (tools/frames.py: the stutter figures)
 
+# Pure frames.tsv / phase / A-B math lives in run_metrics.py; run.py re-exports it so callers and tests keep
+# importing these names from here.
+from run_metrics import (  # noqa: E402,F401
+    DEFAULT_STALL_MS,
+    DEFAULT_WINDOW_MARKER,
+    _quantile,
+    parse_window_spec,
+    read_frames_tsv,
+    _format_frame_ranges,
+    parse_run_metrics,
+    format_phases_line,
+    _invert_schedule,
+    _balanced_abba,
+    build_ab_schedules,
+    _mean,
+    _pct_delta,
+    _run_valid_for_ab,
+    _agg_stutter,
+    _sub_or_none,
+    _stutter_cells,
+    summarize_ab,
+    format_ab_summary,
+)
+
+# Deploy and its FTP helpers (tree listing, streamed SHA-256, eboot swap) live in console_deploy.py; re-exported
+# here like run_metrics.
+from console_deploy import (  # noqa: E402,F401
+    EBOOT_MAX_BYTES,
+    PROMOTER_FILES,
+    plain_entries,
+    remove_if_present,
+    _ManifestTooLarge,
+    stream_sha256_or_none,
+    _IncompleteListing,
+    _EbootSwapFailed,
+    list_tree,
+    _is_promoter_extra,
+    _hash_order_key,
+    _iter_remote_sha256,
+    _put_vpk_entry,
+    _rename_checked,
+    _FTP_ERRORS,
+    _atomic_replace_eboot,
+    _ensure_apps_stopped,
+    _compare_non_eboot,
+    deploy_vpk,
+)
+
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
 PROBE_REQUEST = "ux0:radical-data/texture-pack.request"
@@ -95,25 +141,7 @@ BACKUP_MANIFEST = "backup-manifest.json"
 MANIFEST_MAX_BYTES = 64 << 20        # runtime/render/texture_pack.cpp & hosts/vita/main.cpp: 64 MiB limit
 PROBE_MANIFEST_MAX_BYTES = MANIFEST_MAX_BYTES
 PROBE_REQUEST_MAX_BYTES = 399        # hosts/vita/main.cpp: char buf[400], fread(..., sizeof buf - 1, ...)
-EBOOT_MAX_BYTES = 256 << 20          # safety cap for streaming eboot.bin hash over FTP
 SHADER_CACHE_MAX_BYTES = 64 << 20    # safety cap for streaming shader-cache.bin hash over FTP
-DEFAULT_WINDOW_MARKER = r"\bframes=(\d+)-(\d+)\b"
-DEFAULT_STALL_MS = 50.0
-# Exact set of files Vita's promoter (ScePromoterUtil) generates inside ux0:app/<TITLE>/ during VPK install.
-# Never exempt whole directories so unexpected files under sce_sys/package/ or sce_pfs/ still trigger full install.
-PROMOTER_FILES = frozenset((
-    "sce_sys/package/head.bin",
-    "sce_sys/package/work.bin",
-    "sce_sys/package/stat.bin",
-    "sce_sys/package/tail.bin",
-    "sce_sys/package/temp.bin",
-    "sce_sys/package/body.bin",
-    "sce_sys/package/cert.bin",
-    "sce_sys/keystone",
-    "sce_sys/clearsign",
-    "sce_pfs/files.db",
-    "sce_pfs/unicv.db",
-))
 STAGE_META_FILES = frozenset((
     ".radical-stage",
     ".radical-stage.json",
@@ -312,15 +340,6 @@ def app_running(c, title):
     if not m:
         return None, out
     return (m.group(1).strip() not in ("none", "")), out
-
-
-def plain_entries(folder, entries):
-    """A listing's entries, once every name is checked (device.plain_name): nothing is removed or written for a
-    listing with a name that could reach outside the folder."""
-    bad = [n for n, _, _ in entries if not device.plain_name(n)]
-    if bad:
-        raise device.Failed(f"{folder}: the listing has names that aren't plain: {bad[:5]!r}")
-    return entries
 
 
 def empty_folder(c, folder, keep=()):
@@ -700,355 +719,13 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log, abort_path
     return data, time.time() - t_launch, f"no RESULT line in {seconds} s"
 
 
-def remove_if_present(c, path):
-    """Removes a file from the console if present, reconnecting once on a dropped FTP socket."""
-    for attempt in range(2):
-        try:
-            c.remove(path)
-            return
-        except ftplib.error_perm:
-            return
-        except device.LOST:
-            if attempt == 0:
-                c.close()
-                continue
-            return
-        except Exception:
-            return
-
-
 def valid_data_path(path):
     """A path inside ux0:radical-data/, made of plain names (no .., no trailing or doubled slashes)."""
     return (bool(re.fullmatch(r"ux0:radical-data/[A-Za-z0-9_./-]+", path))
             and all(device.plain_name(p) for p in path.split(":", 1)[1].split("/")))
 
 
-# ---- fast FTP tree listing, eboot-only deploy, and pre-run integrity checks ----
-
-class _IncompleteListing(Exception):
-    pass
-
-
-class _EbootSwapFailed(Exception):
-    pass
-
-
-def list_tree(c, folder):
-    """Recursively lists `folder` over FTP, returning {rel_lower: (rel, size)} or None if `folder` itself does not
-    exist. Raises _IncompleteListing if any subdirectory reported by its parent fails to list or if case-colliding
-    entries appear."""
-    top = c.listing(folder)
-    if top is None:
-        return None
-    out = {}
-
-    def walk(cur_dir, prefix, entries):
-        for name, is_dir, sz in plain_entries(cur_dir, entries):
-            rel = f"{prefix}/{name}" if prefix else name
-            if is_dir:
-                sub = c.listing(f"{cur_dir}/{name}")
-                if sub is None:
-                    raise _IncompleteListing(f"incomplete FTP listing: could not list {cur_dir}/{name}")
-                walk(f"{cur_dir}/{name}", rel, sub)
-            else:
-                low = rel.lower()
-                if low in out:
-                    raise _IncompleteListing(f"duplicate case-insensitive entry under {folder}: {out[low][0]!r} and {rel!r}")
-                out[low] = (rel, int(sz))
-
-    walk(folder, "", top)
-    return out
-
-
-def _is_promoter_extra(rel_lower, vpk_entries):
-    if rel_lower in vpk_entries:
-        return False
-    return rel_lower in PROMOTER_FILES
-
-
-def _hash_order_key(rel_lower):
-    """Check high-signal files first so a mismatch triggers fallback to full install immediately."""
-    priority = {
-        "sce_sys/param.sfo": 0,
-        "radical-game.txt": 1,
-        "shader-cache.bin": 2,
-        "cg/cg-programs.txt": 3,
-    }
-    if rel_lower in priority:
-        return (priority[rel_lower], rel_lower)
-    if rel_lower.startswith("sce_sys/"):
-        return (4, rel_lower)
-    return (5, rel_lower)
-
-
-def _iter_remote_sha256(c, base_dir, rel_paths):
-    """Yields (rel, sha256_or_None) for each path under base_dir. On a real Console, reuses a single binary FTP
-    session without per-file NOOP/TYPE I round-trips while checking the lock receipt before every file."""
-    if not hasattr(c, "ftp"):
-        for rel in rel_paths:
-            data = c.get_or_none(f"{base_dir}/{rel}")
-            yield rel, (hashlib.sha256(data).hexdigest() if data is not None else None)
-        return
-
-    ftp = None
-    for rel in rel_paths:
-        path = f"{base_dir}/{rel}"
-        digest = None
-        for attempt in range(2):
-            try:
-                if ftp is None:
-                    ftp = c.ftp()
-                    ftp.voidcmd("TYPE I")
-                else:
-                    c.check_lock()
-                h = hashlib.sha256()
-                with ftp.transfercmd(f"RETR {path}") as conn:
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                ftp.voidresp()
-                digest = h.hexdigest()
-                break
-            except ftplib.error_perm:
-                digest = None
-                break
-            except device.LOST:
-                if hasattr(c, "_drop_ftp"):
-                    c._drop_ftp()
-                else:
-                    c.close()
-                ftp = None
-                if attempt == 1:
-                    raise
-        yield rel, digest
-
-
-def _put_vpk_entry(c, vpk, entry_name, remote_path):
-    """Streams one entry from `vpk` to `remote_path` over FTP."""
-    with zipfile.ZipFile(vpk) as z:
-        if hasattr(c, "ftp"):
-            with z.open(entry_name, "r") as fh:
-                c.ftp().storbinary(f"STOR {remote_path}", fh, blocksize=1 << 18)
-        else:
-            c.put_bytes(z.read(entry_name), remote_path)
-
-
-def _rename_checked(c, src, dst):
-    """Renames `src` -> `dst`, reconciling over a fresh connection if the FTP reply is lost."""
-    try:
-        c.rename(src, dst)
-        return True
-    except device.LOST:
-        c.close()
-        return c.size(dst) is not None and c.size(src) is None
-
-
-_FTP_ERRORS = (*ftplib.all_errors, *device.LOST, OSError)
-
-
-def _atomic_replace_eboot(c, vpk, meta, app_dir, live_rel="eboot.bin"):
-    """Replaces `app_dir/eboot.bin` safely:
-    1. Uploads to a temporary file and reads back its full SHA-256 to verify size and bytes.
-    2. Renames the existing live eboot to a backup name, then renames the verified temp file into place.
-    3. Only removes the backup once the new live eboot is confirmed in place.
-    4. On any error, cleans up the temp file and restores the backup eboot if moved, raising _EbootSwapFailed
-       so the caller leaves a working app and falls back to a full promoter install."""
-    live = f"{app_dir}/{live_rel}"
-    live_dst = f"{app_dir}/eboot.bin"
-    tok = secrets.token_hex(4)
-    tmp = f"{app_dir}/eboot.bin.tmp-{tok}"
-    bak = f"{app_dir}/eboot.bin.bak-{tok}"
-    max_bytes = max(EBOOT_MAX_BYTES, meta.eboot_size + (1 << 20))
-
-    # 1. Upload to temporary name and verify full readback SHA-256 before touching live eboot.bin.
-    try:
-        _put_vpk_entry(c, vpk, meta.eboot_name, tmp)
-        res = stream_sha256_or_none(c, tmp, max_bytes)
-    except (*_FTP_ERRORS, _ManifestTooLarge) as e:
-        c.close()
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed(f"eboot temp STOR/readback failed ({e})") from None
-
-    if res is None:
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed("uploaded temp eboot disappeared before readback")
-    got_sz, got_sha = res
-    if got_sz != meta.eboot_size or got_sha != meta.eboot_sha256:
-        remove_if_present(c, tmp)
-        raise _EbootSwapFailed(
-            f"uploaded temp eboot verification failed (size {got_sz} vs {meta.eboot_size}, "
-            f"sha {got_sha[:12]} vs {meta.eboot_sha256[:12]})"
-        )
-
-    # 2. Move old live eboot aside as backup (if present).
-    had_live = c.size(live) is not None
-    moved_live = False
-    if had_live:
-        try:
-            moved_live = _rename_checked(c, live, bak)
-        except _FTP_ERRORS as e:
-            remove_if_present(c, tmp)
-            raise _EbootSwapFailed(f"could not back up live eboot ({e})") from None
-        if not moved_live:
-            remove_if_present(c, tmp)
-            raise _EbootSwapFailed("live eboot rename to backup did not land")
-
-    # 3. Move verified temp eboot into live slot; restore backup on any failure.
-    swapped = False
-    swap_err = None
-    try:
-        swapped = _rename_checked(c, tmp, live_dst)
-    except _FTP_ERRORS as e:
-        swap_err = str(e)
-
-    if swapped:
-        try:
-            res2 = stream_sha256_or_none(c, live_dst, max_bytes)
-            confirmed = bool(res2 is not None and res2[0] == meta.eboot_size and res2[1] == meta.eboot_sha256)
-        except (*_FTP_ERRORS, _ManifestTooLarge) as e:
-            c.close()
-            confirmed = False
-            swap_err = f"post-swap verify failed ({e})"
-    else:
-        confirmed = False
-
-    if not confirmed:
-        # Restore backup if we moved the original live eboot and live_dst is missing/wrong.
-        c.close()
-        remove_if_present(c, tmp)
-        if moved_live and c.size(bak) is not None:
-            if c.size(live_dst) is not None:
-                remove_if_present(c, live_dst)
-            try:
-                _rename_checked(c, bak, live)
-            except _FTP_ERRORS:
-                pass
-        raise _EbootSwapFailed(f"eboot swap failed ({swap_err or 'rename did not land'}); restored previous eboot")
-
-    # 4. New live eboot is confirmed -> remove backup.
-    if moved_live:
-        remove_if_present(c, bak)
-
-
-def _ensure_apps_stopped(c):
-    c.cmd("quit all", timeout=5)
-    status = device.app_status(c)
-    if status not in ("none", None):
-        if not device.quit_all(c):
-            raise device.Failed(f"{c.host}: could not quit running app ({status}) before deploying")
-
-
-def _compare_non_eboot(c, app_dir, meta):
-    """Returns (None, tree) when every non-eboot entry of `meta` matches `app_dir` on the console by name, size, and
-    SHA-256 (case-insensitively, ignoring only exact known promoter files); otherwise returns a concise reason string."""
-    try:
-        tree = list_tree(c, app_dir)
-    except _IncompleteListing as e:
-        return str(e)
-    if tree is None:
-        return f"{app_dir} is not installed"
-
-    remote_non_eboot = {
-        low: val for low, val in tree.items()
-        if low != "eboot.bin" and not _is_promoter_extra(low, meta.entries)
-    }
-    want_keys = set(meta.non_eboot)
-    have_keys = set(remote_non_eboot)
-    missing = sorted(want_keys - have_keys)
-    if missing:
-        return f"missing {len(missing)} installed file(s): {', '.join(missing[:3])}"
-    extra = sorted(have_keys - want_keys)
-    if extra:
-        return f"extra {len(extra)} installed file(s): {', '.join(extra[:3])}"
-
-    for low in sorted(want_keys, key=_hash_order_key):
-        rel, want_sz, _ = meta.non_eboot[low]
-        _, have_sz = remote_non_eboot[low]
-        if have_sz != want_sz:
-            return f"size mismatch on {rel} (console {have_sz} != VPK {want_sz})"
-
-    ordered_keys = sorted(want_keys, key=_hash_order_key)
-    rel_list = [remote_non_eboot[low][0] for low in ordered_keys]
-    key_by_rel = {remote_non_eboot[low][0]: low for low in ordered_keys}
-    for rel, got_sha in _iter_remote_sha256(c, app_dir, rel_list):
-        low = key_by_rel[rel]
-        want_rel, _, want_sha = meta.non_eboot[low]
-        if got_sha is None:
-            return f"unreadable installed file {want_rel}"
-        if got_sha != want_sha:
-            return f"hash mismatch on {want_rel} (console {got_sha[:12]} != VPK {want_sha[:12]})"
-    return None, tree
-
-
-def deploy_vpk(c, vpk, meta, mode="auto"):
-    """Deploys `vpk` onto `c` using `mode`:
-      - 'none': skip install completely
-      - 'full': always run vitacompanion promoter install
-      - 'auto': compare all non-eboot entries by name/size/SHA-256; if they match, safely swap eboot.bin via
-                temp upload + SHA-256 readback + recoverable rename (or skip upload if eboot.bin already matches),
-                otherwise fall back to full promoter install.
-    Returns a dict: {'method': 'none'|'up-to-date'|'eboot-only'|'full', 'reason': str, 'elapsed_s': float}."""
-    if mode == "none":
-        return {"method": "none", "reason": "no-install", "elapsed_s": 0.0}
-
-    t0 = time.monotonic()
-    _ensure_apps_stopped(c)
-    app_dir = f"ux0:app/{meta.title_id}"
-
-    if mode == "full":
-        reply = c.install(str(vpk))
-        elapsed = time.monotonic() - t0
-        print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-        return {"method": "full", "reason": "forced", "elapsed_s": elapsed}
-
-    if mode != "auto":
-        raise device.Failed(f"unknown deploy mode: {mode!r}")
-
-    if not meta.has_eboot:
-        fallback = "VPK has no eboot.bin"
-        tree = None
-    else:
-        cmp = _compare_non_eboot(c, app_dir, meta)
-        if isinstance(cmp, str):
-            fallback = cmp
-            tree = None
-        else:
-            fallback, tree = cmp
-
-    if fallback is None:
-        eboot_info = tree.get("eboot.bin") if tree else None
-        live_rel = eboot_info[0] if eboot_info is not None else "eboot.bin"
-        eboot_remote = f"{app_dir}/{live_rel}"
-        if eboot_info is not None and eboot_info[1] == meta.eboot_size:
-            res = stream_sha256_or_none(c, eboot_remote, max(meta.eboot_size, 1) + (1 << 20))
-            if res is not None and res[1] == meta.eboot_sha256:
-                elapsed = time.monotonic() - t0
-                print(f"deploy (up-to-date): {meta.title_id} matches VPK ({elapsed:.1f} s)", flush=True)
-                return {"method": "up-to-date", "reason": "all VPK entries match console", "elapsed_s": elapsed}
-        try:
-            _atomic_replace_eboot(c, vpk, meta, app_dir, live_rel=live_rel)
-        except _EbootSwapFailed as e:
-            c.close()
-            fallback = str(e)
-        else:
-            elapsed = time.monotonic() - t0
-            mib = meta.eboot_size / (1 << 20)
-            print(f"deploy (eboot-only): verified & swapped {mib:.1f} MiB eboot.bin at {app_dir}/eboot.bin ({elapsed:.1f} s)",
-                  flush=True)
-            return {
-                "method": "eboot-only",
-                "reason": "non-eboot entries matched; verified temp upload & swapped eboot.bin over FTP",
-                "elapsed_s": elapsed,
-            }
-
-    print(f"deploy: eboot-only skipped ({fallback}); running full install", flush=True)
-    reply = c.install(str(vpk))
-    elapsed = time.monotonic() - t0
-    print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-    return {"method": "full", "reason": fallback, "elapsed_s": elapsed}
-
+# ---- pre-run integrity checks (FTP tree listing and eboot-only deploy: console_deploy.py) ----
 
 def _matches_hex_prefix(actual, expected):
     if not actual or not expected:
@@ -1495,193 +1172,6 @@ def check_cross_console_integrity(reports, allow_stage_diff=False):
         check_cross_console_integrity(sub_reports, allow_stage_diff=allow_stage_diff)
 
 
-# ---- per-run frames.tsv and phase timing analysis ----
-
-def _quantile(values, q):
-    if not values:
-        return 0.0
-    v = sorted(values)
-    return v[int(q * (len(v) - 1) + 0.5)]
-
-
-def parse_window_spec(spec):
-    m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", spec or "")
-    if not m:
-        raise ValueError(f"invalid --window {spec!r}: expected FIRST-LAST (e.g. 510-1000)")
-    lo, hi = int(m.group(1)), int(m.group(2))
-    if lo > hi:
-        raise ValueError(f"invalid --window {spec!r}: start {lo} > end {hi}")
-    return lo, hi
-
-
-def read_frames_tsv(path):
-    """Reads frames.tsv as a list of float dicts (skipping a truncated last row on crash, matching tools/frames.py)."""
-    rows = []
-    skipped = 0
-    with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.reader(f, delimiter="\t")
-        header = next(reader, None)
-        if not header or header == [""]:
-            return rows, skipped
-        for values in reader:
-            if not values:
-                continue
-            if len(values) != len(header):
-                skipped += 1
-                continue
-            try:
-                rows.append({k: float(v) for k, v in zip(header, values)})
-            except ValueError:
-                skipped += 1
-    return rows, skipped
-
-
-def _format_frame_ranges(frames, max_ranges=6):
-    """Formats sorted integer frame indices as compact ranges (e.g. '31-39', '12, 15-18')."""
-    if not frames:
-        return ""
-    ranges = []
-    start = prev = frames[0]
-    for f in frames[1:]:
-        if f == prev + 1:
-            prev = f
-        else:
-            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
-            start = prev = f
-    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
-    if len(ranges) > max_ranges:
-        return ", ".join(ranges[:max_ranges]) + f", ... (+{len(ranges) - max_ranges} more)"
-    return ", ".join(ranges)
-
-
-def parse_run_metrics(dest, window=None, window_marker=DEFAULT_WINDOW_MARKER, stall_ms=DEFAULT_STALL_MS,
-                      lock_wait_s=0.0, deploy_s=0.0, verify_s=0.0, wall_s=0.0, fetch_s=0.0):
-    """Extracts per-run frames.tsv stats (p50/p90/p99/max work_ms, fps, stalls), validates full coverage of the
-    requested [lo, hi] measurement window, and computes phase timings."""
-    dest = Path(dest)
-    log_path = dest / "radical.log"
-    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
-    tsv_path = dest / "frames.tsv"
-    has_tsv = tsv_path.is_file()
-    rows, skipped = read_frames_tsv(tsv_path) if has_tsv else ([], 0)
-
-    lo = hi = None
-    window_source = "none"
-    if window is not None:
-        lo, hi = window if isinstance(window, tuple) else parse_window_spec(window)
-        window_source = "arg"
-    elif window_marker:
-        matches = list(re.finditer(window_marker, log_text))
-        if matches:
-            lo, hi = int(matches[-1].group(1)), int(matches[-1].group(2))
-            window_source = "log"
-    if lo is None and rows:
-        last_f = int(rows[-1]["frame"])
-        lo = 10 if last_f >= 10 else int(rows[0]["frame"])
-        hi = last_f
-        window_source = "default"
-
-    # Boot to frame 0 end (on-device process start -> frame 0 end)
-    m_boot = re.search(r"start-up: frame 0 ended ([0-9]+) ms after the process started", log_text)
-    boot_to_frame0_s = int(m_boot.group(1)) / 1000.0 if m_boot else None
-    if boot_to_frame0_s is None and rows and int(rows[0]["frame"]) == 0:
-        boot_to_frame0_s = (rows[0]["work_ms"] + rows[0].get("host_ms", 0.0)) / 1000.0
-
-    m_done = re.search(r"done in ([0-9.]+) s, exit code", log_text)
-    app_done_s = float(m_done.group(1)) if m_done else None
-
-    sel = [r for r in rows if lo is not None and lo <= r["frame"] <= hi]
-    work = [r["work_ms"] for r in sel]
-    scene_warp_s = (
-        sum(r["work_ms"] + r.get("host_ms", 0.0) for r in rows if lo is not None and 1 <= r["frame"] < lo) / 1000.0
-        if rows and lo is not None else 0.0
-    )
-    measurement_window_s = (
-        sum(r["work_ms"] + r.get("host_ms", 0.0) for r in sel) / 1000.0
-        if sel else 0.0
-    )
-    fps = (len(sel) / measurement_window_s) if measurement_window_s > 0 else 0.0
-    stalls = sum(1 for w in work if w > stall_ms)
-    stalls_100 = sum(1 for w in work if w > 100.0)
-    watchdog = (dest / "stall.txt").is_file()
-
-    # Validate full contiguous coverage of [lo, hi] so missing or truncated windows never silently produce deltas.
-    requested_window = f"{lo}-{hi}" if lo is not None else ""
-    window_expected = (hi - lo + 1) if lo is not None else 0
-    if not has_tsv:
-        window_complete = False
-        missing_frame_count = window_expected
-        missing_frames = requested_window
-        window_error = "frames.tsv is missing"
-    elif not rows or lo is None:
-        window_complete = False
-        missing_frame_count = window_expected
-        missing_frames = requested_window
-        window_error = "frames.tsv has no valid frame rows"
-    else:
-        present = {int(r["frame"]) for r in sel}
-        missing = [f for f in range(lo, hi + 1) if f not in present]
-        missing_frame_count = len(missing)
-        missing_frames = _format_frame_ranges(missing)
-        if missing:
-            window_complete = False
-            window_error = (
-                f"incomplete measurement window {lo}-{hi}: got {len(present)}/{window_expected} frames "
-                f"(missing {missing_frames})"
-            )
-        elif measurement_window_s <= 0.0:
-            window_complete = False
-            window_error = f"measurement window {lo}-{hi} has zero total duration"
-        else:
-            window_complete = True
-            window_error = None
-
-    return {
-        "frames_range": f"{int(sel[0]['frame'])}-{int(sel[-1]['frame'])}" if sel else requested_window,
-        "window_requested": requested_window,
-        "window_expected": window_expected,
-        "window_complete": window_complete,
-        "missing_frame_count": missing_frame_count,
-        "missing_frames": missing_frames,
-        "window_error": window_error,
-        "window_source": window_source,
-        "frame_count": len(sel),
-        "skipped_rows": skipped,
-        "work_p50": _quantile(work, 0.50),
-        "work_p90": _quantile(work, 0.90),
-        "work_p99": _quantile(work, 0.99),
-        "work_mean": (sum(work) / len(work)) if work else 0.0,
-        "work_max": max(work) if work else 0.0,
-        "fps": fps,
-        "stutter": frames_tsv.stutter(sel, frames_tsv.run_shots(tsv_path)),
-        "stall_ms": stall_ms,
-        "stalls": stalls,
-        "stalls_100ms": stalls_100,
-        "watchdog_stalls": watchdog,
-        "phases": {
-            "lock_wait_s": round(lock_wait_s, 3),
-            "deploy_s": round(deploy_s, 3),
-            "verify_s": round(verify_s, 3),
-            "boot_to_frame0_s": round(boot_to_frame0_s, 3) if boot_to_frame0_s is not None else None,
-            "scene_warp_s": round(scene_warp_s, 3),
-            "measurement_window_s": round(measurement_window_s, 3),
-            "app_done_s": round(app_done_s, 3) if app_done_s is not None else None,
-            "wall_s": round(wall_s, 3),
-            "fetch_s": round(fetch_s, 3),
-        },
-    }
-
-
-def format_phases_line(phases):
-    boot = f"{phases['boot_to_frame0_s']:.1f}s" if phases.get("boot_to_frame0_s") is not None else "n/a"
-    return (
-        f"lock {phases.get('lock_wait_s', 0.0):.1f}s | deploy {phases.get('deploy_s', 0.0):.1f}s"
-        f" | verify {phases.get('verify_s', 0.0):.1f}s | boot {boot}"
-        f" | warp {phases.get('scene_warp_s', 0.0):.1f}s | window {phases.get('measurement_window_s', 0.0):.1f}s"
-        f" | wall {phases.get('wall_s', 0.0):.1f}s"
-    )
-
-
 def _merge_env(shared, extra):
     """Merges shared and state-specific RADICAL_*=val lists so state-specific keys override shared keys."""
     out = []
@@ -2000,328 +1490,7 @@ def verdict(dest, run_id, frames, clear_saves=False, expected_save_root=None, cl
     return None
 
 
-class _ManifestTooLarge(Exception):
-    pass
-
-
-def stream_sha256_or_none(c, path, max_bytes):
-    """Streams `path` from the console into SHA-256 without buffering the file whole, returning (size, hex) or None
-    when the file does not exist. Raises _ManifestTooLarge if FTP SIZE or streamed bytes exceed `max_bytes`."""
-    sz = c.size(path)
-    if sz is not None and sz > max_bytes:
-        raise _ManifestTooLarge(sz)
-    h = hashlib.sha256()
-    total = 0
-
-    def on_chunk(chunk):
-        nonlocal total
-        total += len(chunk)
-        if total > max_bytes:
-            raise _ManifestTooLarge(total)
-        h.update(chunk)
-
-    if hasattr(c, "ftp"):
-        try:
-            c.ftp().retrbinary(f"RETR {path}", on_chunk)
-        except ftplib.error_perm:
-            return None
-        except _ManifestTooLarge:
-            if hasattr(c, "_drop_ftp"):
-                c._drop_ftp()
-            else:
-                c.close()
-            raise
-        return total, h.hexdigest()
-
-    data = c.get_or_none(path)
-    if data is None:
-        return None
-    if len(data) > max_bytes:
-        raise _ManifestTooLarge(len(data))
-    on_chunk(data)
-    return total, h.hexdigest()
-
-
-# ---- A/B scheduling, per-device comparison, and parallel orchestration ----
-
-def _invert_schedule(seq):
-    return ["B" if s == "A" else "A" for s in seq]
-
-
-def _balanced_abba(pairs, start_b=False):
-    seq = []
-    for i in range(pairs):
-        pair = ["B", "A"] if ((i % 2 == 1) ^ start_b) else ["A", "B"]
-        seq.extend(pair)
-    return seq
-
-
-def build_ab_schedules(hosts, order="auto", pairs=2):
-    """Builds per-host state schedules.
-    - order='auto':
-        * 1 host: balanced ABBA of length 2*pairs (default pairs=2 -> ['A','B','B','A'])
-        * 2+ hosts: split `pairs` across hosts (at least 1 pair per host so each compares against itself),
-          alternating start state (e.g. 2 hosts, pairs=2 -> host 0: ['A','B'], host 1: ['B','A']).
-    - explicit order (e.g. 'abba', 'ab', 'A,B,B,A'):
-        * host 0 runs as given, odd-indexed hosts run inverted (A <-> B) to balance order drift."""
-    if not hosts:
-        raise ValueError("build_ab_schedules requires at least one host")
-    if pairs < 1:
-        raise ValueError("--pairs must be >= 1")
-    norm = (order or "auto").strip().lower()
-    if norm == "auto":
-        n = len(hosts)
-        if n == 1:
-            return {hosts[0]: _balanced_abba(pairs, start_b=False)}
-        out = {}
-        base, rem = divmod(max(pairs, n), n)
-        for idx, h in enumerate(hosts):
-            hp = base + (1 if idx < rem else 0)
-            out[h] = _balanced_abba(hp, start_b=(idx % 2 == 1))
-        return out
-
-    tokens = [t.strip().upper() for t in re.split(r"[\s,]+", norm) if t.strip()]
-    if len(tokens) == 1 and re.fullmatch(r"[AB]+", tokens[0]):
-        seq = list(tokens[0])
-    elif tokens and all(t in ("A", "B") for t in tokens):
-        seq = tokens
-    else:
-        raise ValueError(f"invalid --order {order!r}: use auto, abba, baab, ab, ba, or comma-separated A/B")
-    if "A" not in seq or "B" not in seq:
-        raise ValueError(f"--order {order!r} must include both A and B")
-    return {h: (list(seq) if idx % 2 == 0 else _invert_schedule(seq)) for idx, h in enumerate(hosts)}
-
-
-def _mean(vals):
-    return sum(vals) / len(vals) if vals else 0.0
-
-
-def _pct_delta(a, b):
-    return ((b - a) / a * 100.0) if a else 0.0
-
-
-def _run_valid_for_ab(r):
-    if r.get("rc") != 0:
-        return False
-    m = r.get("metrics")
-    if not isinstance(m, dict):
-        return False
-    if not m.get("window_complete", True):
-        return False
-    if m.get("frame_count", 0) <= 0:
-        return False
-    return True
-
-
-def _agg_stutter(sts):
-    """The A/B state's stutter figures over its runs: the mean dropped frames a minute and 1% low, the longest frame
-    interval and picture on screen. Empty when a run has none (a record from before frames_tsv.stutter)."""
-    if not sts or any(not st for st in sts):
-        return {}
-    shown = [st["shown_max_ms"] for st in sts if st.get("shown_max_ms") is not None]
-    return {
-        "dropped_per_min": _mean([st["dropped_per_min"] for st in sts]),
-        "dropped_source": sts[0]["dropped_source"],
-        "low1_fps": _mean([st["low1_fps"] for st in sts]),
-        "frame_max": max(st["frame_max"] for st in sts),
-        "shown_max_ms": max(shown) if shown else None,
-    }
-
-
-def _sub_or_none(b, a):
-    return None if a is None or b is None else b - a
-
-
-def _stutter_cells(s):
-    if s.get("dropped_per_min") is None:
-        return ""
-    shown = f", on screen max {s['shown_max_ms']:.1f}ms" if s.get("shown_max_ms") is not None else ""
-    return (f" dropped={s['dropped_per_min']:.1f}/min ({s['dropped_source']}) 1%low={s['low1_fps']:.1f}fps"
-            f" frame max {s['frame_max']:.1f}ms{shown}")
-
-
-def summarize_ab(device_results, label_a="A", label_b="B", wall_total_s=0.0):
-    """Compares each device ONLY against itself, excluding failed or incomplete-window runs, then combines
-    within-device deltas across devices."""
-    per_device = []
-    for dev in device_results:
-        host = dev["host"]
-        runs = dev.get("runs", [])
-        ok_runs = [r for r in runs if _run_valid_for_ab(r)]
-        a_runs = [r for r in ok_runs if r["state"] == "A"]
-        b_runs = [r for r in ok_runs if r["state"] == "B"]
-
-        def agg(items):
-            if not items:
-                return None
-            ms = [r["metrics"] for r in items]
-            return {
-                "n": len(items),
-                "work_p50": _mean([m["work_p50"] for m in ms]),
-                "work_p90": _mean([m["work_p90"] for m in ms]),
-                "work_p99": _mean([m["work_p99"] for m in ms]),
-                "work_max": max(m["work_max"] for m in ms),
-                "fps": _mean([m["fps"] for m in ms]),
-                "stalls_mean": _mean([m["stalls"] for m in ms]),
-                "stalls_total": sum(m["stalls"] for m in ms),
-                "p50_runs": [m["work_p50"] for m in ms],
-                "fps_runs": [m["fps"] for m in ms],
-                **_agg_stutter([m.get("stutter") for m in ms]),
-            }
-
-        sa, sb = agg(a_runs), agg(b_runs)
-        delta = None
-        pairs_weight = min(len(a_runs), len(b_runs))
-        if sa and sb:
-            delta = {
-                "pairs": pairs_weight,
-                "work_p50_ms": sb["work_p50"] - sa["work_p50"],
-                "work_p50_pct": _pct_delta(sa["work_p50"], sb["work_p50"]),
-                "work_p90_ms": sb["work_p90"] - sa["work_p90"],
-                "work_p90_pct": _pct_delta(sa["work_p90"], sb["work_p90"]),
-                "fps": sb["fps"] - sa["fps"],
-                "fps_pct": _pct_delta(sa["fps"], sb["fps"]),
-                "stalls": sb["stalls_mean"] - sa["stalls_mean"],
-                "dropped_per_min": _sub_or_none(sb.get("dropped_per_min"), sa.get("dropped_per_min")),
-                "low1_fps": _sub_or_none(sb.get("low1_fps"), sa.get("low1_fps")),
-            }
-        device_time_s = dev.get("device_time_s")
-        if device_time_s is None:
-            dep_s = (dev.get("deploy") or {}).get("elapsed_s", 0.0)
-            ver_s = (dev.get("integrity") or {}).get("verify_s", 0.0)
-            device_time_s = dep_s + ver_s + sum(
-                ((r.get("metrics") or {}).get("phases", {}).get("wall_s", 0.0)
-                 + (r.get("metrics") or {}).get("phases", {}).get("fetch_s", 0.0))
-                for r in runs
-            )
-        per_device.append({
-            "host": host,
-            "deploy": dev.get("deploy"),
-            "integrity": dev.get("integrity"),
-            "lock_wait_s": dev.get("lock_wait_s", 0.0),
-            "device_time_s": round(device_time_s, 3),
-            "aborted": bool(dev.get("aborted")),
-            "runs": runs,
-            "A": sa,
-            "B": sb,
-            "delta": delta,
-        })
-
-    deltas = [d["delta"] for d in per_device if d["delta"] and d["delta"]["pairs"] > 0]
-    combined = None
-    if deltas:
-        total_w = sum(d["pairs"] for d in deltas)
-        combined = {
-            "devices": len(deltas),
-            "pairs": total_w,
-            "work_p50_ms": sum(d["work_p50_ms"] * d["pairs"] for d in deltas) / total_w,
-            "work_p50_pct": sum(d["work_p50_pct"] * d["pairs"] for d in deltas) / total_w,
-            "work_p90_ms": sum(d["work_p90_ms"] * d["pairs"] for d in deltas) / total_w,
-            "work_p90_pct": sum(d["work_p90_pct"] * d["pairs"] for d in deltas) / total_w,
-            "fps": sum(d["fps"] * d["pairs"] for d in deltas) / total_w,
-            "fps_pct": sum(d["fps_pct"] * d["pairs"] for d in deltas) / total_w,
-            "stalls": sum(d["stalls"] * d["pairs"] for d in deltas) / total_w,
-        }
-
-    total_device_s = sum(d["device_time_s"] for d in per_device)
-    all_ok = bool(per_device) and all(
-        (not d.get("aborted")) and d["runs"] and all(_run_valid_for_ab(r) for r in d["runs"])
-        and d["delta"] is not None
-        for d in per_device
-    )
-    return {
-        "label_a": label_a,
-        "label_b": label_b,
-        "all_passed": all_ok,
-        "wall_total_s": round(wall_total_s, 3),
-        "device_total_s": round(total_device_s, 3),
-        "per_device": per_device,
-        "combined_delta": combined,
-    }
-
-
-def format_ab_summary(summary):
-    la, lb = summary["label_a"], summary["label_b"]
-    lines = ["=== Vita Console A/B Summary ==="]
-    for dev in summary["per_device"]:
-        host = dev["host"]
-        dep = dev.get("deploy") or {}
-        integ = dev.get("integrity") or {}
-        lines.append(
-            f"\nDevice {host}: deploy={dep.get('method', '?')} ({dep.get('elapsed_s', 0.0):.1f}s: {dep.get('reason', '')})"
-            f", lock_wait={dev.get('lock_wait_s', 0.0):.1f}s, device_time={dev.get('device_time_s', 0.0):.1f}s"
-        )
-        if integ:
-            lines.append(
-                f"  verified: build={integ.get('build_id') or '-'} eboot={(integ.get('eboot_sha256') or '-')[:16]}"
-                f" shader={(integ.get('shader_cache_sha256') or 'none')[:16]}"
-                f" stage={(integ.get('stage_digest') or 'none')[:16]}"
-                f" subst={(integ.get('texture_subst_sha256') or 'none')[:16]}"
-            )
-        lines.append("  runs:")
-        for r in dev["runs"]:
-            m = r.get("metrics")
-            st_lbl = la if r["state"] == "A" else lb
-            valid = _run_valid_for_ab(r)
-            why = r.get("why") or (m.get("window_error") if isinstance(m, dict) else None)
-            status = "PASS" if valid else f"FAIL({why or r['rc']})"
-            if not isinstance(m, dict):
-                lines.append(f"    #{r['index']} [{r['state']}:{st_lbl}] {status}")
-                continue
-            p = m["phases"]
-            boot = f"{p['boot_to_frame0_s']:.1f}s" if p.get("boot_to_frame0_s") is not None else "n/a"
-            miss = f" MISSING={m['missing_frames']}" if m.get("missing_frame_count") else ""
-            lines.append(
-                f"    #{r['index']} [{r['state']}:{st_lbl}] {status} frames={m['frames_range']} (n={m['frame_count']}{miss})"
-                f" p50={m['work_p50']:.2f}ms p90={m['work_p90']:.2f}ms fps={m['fps']:.2f}"
-                f" stalls(>{m['stall_ms']:.0f}ms)={m['stalls']} (max {m['work_max']:.1f}ms)"
-            )
-            if m.get("stutter"):
-                lines.append(f"        stutter: {frames_tsv.stutter_text(m['stutter'])}")
-            lines.append(
-                f"        phases: lock={p['lock_wait_s']:.1f}s deploy={p['deploy_s']:.1f}s"
-                f" verify={p['verify_s']:.1f}s boot={boot} warp={p['scene_warp_s']:.1f}s"
-                f" window={p['measurement_window_s']:.1f}s wall={p['wall_s']:.1f}s fetch={p['fetch_s']:.1f}s"
-            )
-        sa, sb, d = dev["A"], dev["B"], dev["delta"]
-        if sa:
-            lines.append(
-                f"  State A ({la}, n={sa['n']}): p50={sa['work_p50']:.2f}ms p90={sa['work_p90']:.2f}ms"
-                f" fps={sa['fps']:.2f} stalls={sa['stalls_mean']:.1f}/run ({sa['stalls_total']} total, max {sa['work_max']:.1f}ms)"
-                + _stutter_cells(sa)
-            )
-        if sb:
-            lines.append(
-                f"  State B ({lb}, n={sb['n']}): p50={sb['work_p50']:.2f}ms p90={sb['work_p90']:.2f}ms"
-                f" fps={sb['fps']:.2f} stalls={sb['stalls_mean']:.1f}/run ({sb['stalls_total']} total, max {sb['work_max']:.1f}ms)"
-                + _stutter_cells(sb)
-            )
-        if d:
-            lines.append(
-                f"  Within-device delta ({lb} - {la} on {host}):"
-                f" p50 {d['work_p50_ms']:+.2f}ms ({d['work_p50_pct']:+.2f}%),"
-                f" p90 {d['work_p90_ms']:+.2f}ms ({d['work_p90_pct']:+.2f}%),"
-                f" fps {d['fps']:+.2f} ({d['fps_pct']:+.2f}%),"
-                f" stalls {d['stalls']:+.1f}/run"
-                + (f", dropped {d['dropped_per_min']:+.1f}/min, 1% low {d['low1_fps']:+.1f} fps"
-                   if d.get("dropped_per_min") is not None else "")
-            )
-
-    comb = summary.get("combined_delta")
-    if comb and len(summary["per_device"]) > 1:
-        lines.append(
-            f"\nCombined within-device delta ({lb} - {la}, {comb['devices']} consoles, {comb['pairs']} balanced pairs):"
-            f" p50 {comb['work_p50_ms']:+.2f}ms ({comb['work_p50_pct']:+.2f}%),"
-            f" p90 {comb['work_p90_ms']:+.2f}ms ({comb['work_p90_pct']:+.2f}%),"
-            f" fps {comb['fps']:+.2f} ({comb['fps_pct']:+.2f}%),"
-            f" stalls {comb['stalls']:+.1f}/run"
-        )
-    lines.append(
-        f"\nTotal wall: {summary['wall_total_s']:.1f} s | Total device time: {summary['device_total_s']:.1f} s"
-        f" | Status: {'PASS' if summary['all_passed'] else 'FAIL'}"
-    )
-    return "\n".join(lines)
-
+# ---- A/B runs on each console and parallel orchestration (schedules and summary math: run_metrics.py) ----
 
 def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified_cb=None, abort_path=None):
     """Runs deploy once + integrity check + scheduled A/B runs on one locked Console `c`."""
