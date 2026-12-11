@@ -57,7 +57,7 @@ Logs and the icall report go to `work/run/`, and saves go to a sandbox in `work/
 
 ## Working on it
 
-[AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, store-agnostic engine (store APIs belong in each port), hidden and silent test runs, one topic per pull request.
+[AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, store-agnostic engine (store APIs belong in each port), hidden and silent test runs, one topic per pull request. The scripts that land PRs and run a port's visual surveys are in `tools/orch/` ([docs/orchestration.md](docs/orchestration.md)).
 
 ## Acknowledgements
 
