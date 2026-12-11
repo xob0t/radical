@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1066,6 +1067,8 @@ intptr_t g_next_coro_id = 1;
 std::unordered_map<intptr_t, std::unique_ptr<CoroutineState>> g_coroutines_by_id;
 std::vector<intptr_t> g_coroutine_order;
 int g_coro_tick_depth = 0;
+std::deque<std::vector<intptr_t>> g_coro_snapshots;  // one scratch list per tick depth, reused (a deque: a nested
+                                                      // tick adding one keeps the outer ticks' lists in place)
 int64_t g_coro_frame = -1;  // -1 during initial scene Awake/OnEnable, then 0, 1, 2, ... per frame
 
 // Finalizers on IL2CPP's GC thread only enqueue released coroutine ids here; drained on the player thread.
@@ -1131,14 +1134,31 @@ const MethodInfo* find_method_hier(Il2CppClass* klass, const char* name, uint32_
     return nullptr;
 }
 
+// An enumerator class's MoveNext and Current, found by name once per class (a coroutine steps its enumerator every
+// frame, and every FixedUpdate step while it waits for one: the name walks and labels were most of a step's cost).
+// Each is found the first time it's needed, so a class's lookups happen at the same moments as without the cache.
+struct EnumeratorMethods {
+    bool move_next_found = false, current_found = false;
+    const MethodInfo* move_next = nullptr;
+    const MethodInfo* current = nullptr;
+    std::string move_next_what, current_what;  // the labels an exception is reported under
+};
+std::unordered_map<Il2CppClass*, EnumeratorMethods> g_enumerator_methods;
+
 bool call_enumerator_move_next(Il2CppObject* en) {
     if (!en) return false;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(en);
-    const MethodInfo* m = find_method_hier(k, "MoveNext", 0);
-    if (!m) m = find_method_hier(k, "System.Collections.IEnumerator.MoveNext", 0);
+    EnumeratorMethods& e = g_enumerator_methods[k];
+    if (!e.move_next_found) {
+        e.move_next_found = true;
+        e.move_next = find_method_hier(k, "MoveNext", 0);
+        if (!e.move_next) e.move_next = find_method_hier(k, "System.Collections.IEnumerator.MoveNext", 0);
+        if (e.move_next) e.move_next_what = managed::class_full_name(k) + ".MoveNext";
+    }
+    const MethodInfo* m = e.move_next;
     if (!m) return false;
     Il2CppObject* res = nullptr;
-    if (!managed::invoke(m, en, nullptr, (managed::class_full_name(k) + ".MoveNext").c_str(), &res)) return false;
+    if (!managed::invoke(m, en, nullptr, e.move_next_what.c_str(), &res)) return false;
     if (!res) return false;
     return *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(res) + managed::object_header_size()) != 0;
 }
@@ -1146,12 +1166,18 @@ bool call_enumerator_move_next(Il2CppObject* en) {
 Il2CppObject* call_enumerator_current(Il2CppObject* en) {
     if (!en) return nullptr;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(en);
-    const MethodInfo* m = find_method_hier(k, "System.Collections.IEnumerator.get_Current", 0);
-    if (!m) m = find_method_hier(k, "get_Current", 0);
-    if (!m) m = find_method_hier(k, "System.Collections.Generic.IEnumerator<System.Object>.get_Current", 0);
+    EnumeratorMethods& e = g_enumerator_methods[k];
+    if (!e.current_found) {
+        e.current_found = true;
+        e.current = find_method_hier(k, "System.Collections.IEnumerator.get_Current", 0);
+        if (!e.current) e.current = find_method_hier(k, "get_Current", 0);
+        if (!e.current) e.current = find_method_hier(k, "System.Collections.Generic.IEnumerator<System.Object>.get_Current", 0);
+        if (e.current) e.current_what = managed::class_full_name(k) + ".get_Current";
+    }
+    const MethodInfo* m = e.current;
     if (!m) return nullptr;
     Il2CppObject* res = nullptr;
-    managed::invoke(m, en, nullptr, (managed::class_full_name(k) + ".get_Current").c_str(), &res);
+    managed::invoke(m, en, nullptr, e.current_what.c_str(), &res);
     return res;
 }
 
@@ -1206,6 +1232,30 @@ void finish_coroutine(CoroutineState* c) {
     free_coroutine_handles(c);
 }
 
+// What a yielded object's class asks a coroutine to wait for: the first of step_coroutine's tests it passes. A class's
+// answer never changes, so it is worked out once per class (the subclass tests and the MoveNext name lookups each yield
+// used to repeat).
+enum class YieldKind : uint8_t { Seconds, Fixed, EndOfFrame, AsyncOp, Coroutine, Custom, Enumerator, Other };
+std::unordered_map<Il2CppClass*, YieldKind> g_yield_kinds;
+
+YieldKind yield_kind(Il2CppClass* ck) {
+    auto it = g_yield_kinds.find(ck);
+    if (it != g_yield_kinds.end()) return it->second;
+    YieldKind k = YieldKind::Other;
+    if (g_coro_cls.wait_for_seconds && managed::is_subclass(ck, g_coro_cls.wait_for_seconds)) k = YieldKind::Seconds;
+    else if (g_coro_cls.wait_for_fixed && managed::is_subclass(ck, g_coro_cls.wait_for_fixed)) k = YieldKind::Fixed;
+    else if (g_coro_cls.wait_for_eof && managed::is_subclass(ck, g_coro_cls.wait_for_eof)) k = YieldKind::EndOfFrame;
+    else if (g_coro_cls.async_operation && managed::is_subclass(ck, g_coro_cls.async_operation)) k = YieldKind::AsyncOp;
+    else if (g_coro_cls.coroutine && managed::is_subclass(ck, g_coro_cls.coroutine)) k = YieldKind::Coroutine;
+    else if (g_coro_cls.custom_yield && managed::is_subclass(ck, g_coro_cls.custom_yield)) k = YieldKind::Custom;
+    else if ((g_coro_cls.ienumerator && managed::is_subclass(ck, g_coro_cls.ienumerator)) ||
+             find_method_hier(ck, "MoveNext", 0) != nullptr ||
+             find_method_hier(ck, "System.Collections.IEnumerator.MoveNext", 0) != nullptr)
+        k = YieldKind::Enumerator;
+    g_yield_kinds.emplace(ck, k);
+    return k;
+}
+
 void step_coroutine(intptr_t coro_id) {
     init_coro_classes();
     for (int depth = 0; depth < 64; depth++) {
@@ -1245,7 +1295,8 @@ void step_coroutine(intptr_t coro_id) {
             return;
         }
         Il2CppClass* ck = il2cpp::il2cpp_object_get_class(cur);
-        if (g_coro_cls.wait_for_seconds && managed::is_subclass(ck, g_coro_cls.wait_for_seconds)) {
+        const YieldKind yk = yield_kind(ck);
+        if (yk == YieldKind::Seconds) {
             float secs = 0.0f;
             if (FieldInfo* f = find_field_hier(ck, "m_Seconds"))
                 std::memcpy(&secs, reinterpret_cast<const uint8_t*>(cur) + il2cpp::il2cpp_field_get_offset(f),
@@ -1255,21 +1306,21 @@ void step_coroutine(intptr_t coro_id) {
             c->resume_frame = g_coro_frame + 1;
             return;
         }
-        if (g_coro_cls.wait_for_fixed && managed::is_subclass(ck, g_coro_cls.wait_for_fixed)) {
+        if (yk == YieldKind::Fixed) {
             c->wait_kind = WaitKind::FixedUpdate;
             return;
         }
-        if (g_coro_cls.wait_for_eof && managed::is_subclass(ck, g_coro_cls.wait_for_eof)) {
+        if (yk == YieldKind::EndOfFrame) {
             c->wait_kind = WaitKind::EndOfFrame;
             return;
         }
-        if (g_coro_cls.async_operation && managed::is_subclass(ck, g_coro_cls.async_operation)) {
+        if (yk == YieldKind::AsyncOp) {
             set_coroutine_yielded(c, cur);
             c->wait_kind = WaitKind::AsyncOp;
             c->resume_frame = g_coro_frame + 1;
             return;
         }
-        if (g_coro_cls.coroutine && managed::is_subclass(ck, g_coro_cls.coroutine)) {
+        if (yk == YieldKind::Coroutine) {
             intptr_t child_id = 0;
             if (FieldInfo* f = find_field_hier(ck, "m_Ptr"))
                 std::memcpy(&child_id, reinterpret_cast<const uint8_t*>(cur) + il2cpp::il2cpp_field_get_offset(f),
@@ -1285,16 +1336,13 @@ void step_coroutine(intptr_t coro_id) {
             c->resume_frame = g_coro_frame + 1;
             return;
         }
-        if (g_coro_cls.custom_yield && managed::is_subclass(ck, g_coro_cls.custom_yield)) {
+        if (yk == YieldKind::Custom) {
             set_coroutine_yielded(c, cur);
             c->wait_kind = WaitKind::CustomYield;
             c->resume_frame = g_coro_frame + 1;
             return;
         }
-        const bool is_enum = (g_coro_cls.ienumerator && managed::is_subclass(ck, g_coro_cls.ienumerator)) ||
-                             find_method_hier(ck, "MoveNext", 0) != nullptr ||
-                             find_method_hier(ck, "System.Collections.IEnumerator.MoveNext", 0) != nullptr;
-        if (is_enum) {
+        if (yk == YieldKind::Enumerator) {
             c->stack.push_back({cur, il2cpp::il2cpp_gchandle_new(cur, false)});
             continue;
         }
@@ -1314,7 +1362,9 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
             prune_finished_coroutines();
         }
     } guard;
-    std::vector<intptr_t> snap = g_coroutine_order;
+    while (g_coro_snapshots.size() < size_t(g_coro_tick_depth)) g_coro_snapshots.emplace_back();
+    std::vector<intptr_t>& snap = g_coro_snapshots[size_t(g_coro_tick_depth - 1)];
+    snap.assign(g_coroutine_order.begin(), g_coroutine_order.end());
     for (intptr_t id : snap) {
         CoroutineState* c = find_coroutine(id);
         if (!c || c->done) continue;

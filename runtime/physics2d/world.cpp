@@ -50,6 +50,7 @@ b2Body* g_ground = nullptr;  // the static body world-anchored joints hold to (B
 std::vector<Rigidbody2D*> g_live_bodies;
 std::vector<Collider2D*> g_live_colliders;
 bool g_live_dirty = true;
+uint64_t g_live_gen = 0;  // bumped each time refresh_live() rebuilds the live lists
 // Steps begun (step's prep): a MovePosition/MoveRotation requested before a step its body missed (no b2Body then) is
 // dropped, as that step's prep would have dropped it.
 uint32_t g_prep_serial = 0;
@@ -212,6 +213,11 @@ uint64_t effective_world_version(const Transform* t, uint64_t epoch) {
 
 std::vector<Event> g_dispatch_events;
 std::vector<std::pair<int, Rigidbody2D*>> g_write_order;
+// g_write_order holds every live body, sorted by depth, for this live list and these parents: it is made again only
+// when either changes (refresh_live, a reparent), not on every step. Filtering it keeps the stable sort's order, so
+// the bodies written each step and their order are those of sorting the filtered list.
+bool g_write_order_valid = false;
+uint64_t g_write_order_live_gen = 0, g_write_order_parent_gen = 0;
 
 inline profile::Counter* physics_counter(profile::Counter*& slot, const char* name) {
     if (!profile::enabled()) return nullptr;
@@ -244,6 +250,7 @@ void registry_remove(std::vector<T*>& v, T* o) {
 void refresh_live() {
     if (!g_live_dirty) return;
     g_live_dirty = false;
+    g_live_gen++;
     g_live_bodies.clear();
     for (Rigidbody2D* rb : g_bodies)
         if (rb->body) g_live_bodies.push_back(rb);
@@ -1416,6 +1423,8 @@ void refresh_layer_matrix_cache() {
 }
 
 void build_step_cols() {
+    static profile::Counter* p_cols = nullptr;
+    profile::Scope timed(physics_counter(p_cols, "physics2d: step colliders"));
     refresh_layer_matrix_cache();
     g_step_cols.clear();
     g_step_dirty_indices.clear();
@@ -2683,20 +2692,26 @@ void step(float dt, uint32_t layers) {
     {
         static profile::Counter* p_write = nullptr;
         profile::Scope timed(physics_counter(p_write, "physics2d: write_pose"));
-        g_write_order.clear();
         // A body out of the world had interp_valid cleared when its b2Body went (destroy_body).
         refresh_live();
-        for (Rigidbody2D* rb : g_live_bodies) {
-            b2Body* b = rb->body;
-            if (!b || b->GetType() == b2_staticBody || !b->IsEnabled()) {
-                rb->interp_valid = false;
-                continue;
-            }
-            g_write_order.push_back({depth_of(transform_of(rb)), rb});
+        const uint64_t parent_gen = transform_reparent_generation();
+        if (!g_write_order_valid || g_write_order_live_gen != g_live_gen || g_write_order_parent_gen != parent_gen) {
+            g_write_order.clear();
+            for (Rigidbody2D* rb : g_live_bodies) g_write_order.push_back({depth_of(transform_of(rb)), rb});
+            std::stable_sort(g_write_order.begin(), g_write_order.end(),
+                             [](const auto& x, const auto& y) { return x.first < y.first; });
+            g_write_order_valid = true;
+            g_write_order_live_gen = g_live_gen;
+            g_write_order_parent_gen = parent_gen;
         }
-        std::stable_sort(g_write_order.begin(), g_write_order.end(),
-                         [](const auto& x, const auto& y) { return x.first < y.first; });
+        auto skipped = [](const Rigidbody2D* rb) {
+            const b2Body* b = rb->body;
+            return !b || b->GetType() == b2_staticBody || !b->IsEnabled();
+        };
+        for (Rigidbody2D* rb : g_live_bodies)
+            if (skipped(rb)) rb->interp_valid = false;
         for (const auto& [depth, rb] : g_write_order) {
+            if (skipped(rb)) continue;
             b2Body* b = rb->body;
             write_pose(rb, b->GetPosition(), b->GetAngle());
             rb->interp_to = {b->GetPosition().x, b->GetPosition().y, b->GetAngle()};
@@ -3035,6 +3050,7 @@ void reset_for_test() {
     g_dispatch_events.clear();
     g_saved_bodies.clear();
     g_write_order.clear();
+    g_write_order_valid = false;
     g_events.clear();
     g_one_way.clear();
     g_presolve.clear();
