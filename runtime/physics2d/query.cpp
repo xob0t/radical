@@ -5,6 +5,7 @@
 
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
+#include "core/det_math.h"
 #include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
@@ -275,7 +276,7 @@ bool filter_collider(const Collider2D* c, const ContactFilter& f) {
 
 bool filter_normal(Vector2 n, const ContactFilter& f) {
     if (!f.use_normal_angle) return true;
-    float ang = std::atan2(n.y, n.x) / kDeg;
+    float ang = detmath::atan2(n.y, n.x) / kDeg;
     if (ang < 0) ang += 360.0f;
     const bool inside = ang >= f.min_normal_angle && ang <= f.max_normal_angle;
     return f.use_outside_normal_angle ? !inside : inside;
@@ -359,7 +360,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
 }
 
 bool ray_args(Vector2 origin, Vector2 dir, b2Vec2& d) {
-    const float len = std::hypot(dir.x, dir.y);
+    const float len = detmath::hypot(dir.x, dir.y);
     if (!(len > 0) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return false;
     d = {dir.x / len, dir.y / len};
     return true;
@@ -404,7 +405,7 @@ void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule
     out.clear();
     prepare_query();
     if (!detail::world()) return;
-    const float len = std::hypot(dir.x, dir.y);
+    const float len = detmath::hypot(dir.x, dir.y);
     if (!(len > 0)) return;
     const b2Vec2 d{dir.x / len, dir.y / len};
     const float dist = query_distance(distance);
@@ -430,7 +431,7 @@ std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 
     std::vector<Hit> out;
     prepare_query();
     if (!detail::world()) return out;
-    const float len = std::hypot(dir.x, dir.y);
+    const float len = detmath::hypot(dir.x, dir.y);
     if (!(len > 0)) return out;
     const b2Vec2 d{dir.x / len, dir.y / len};
     const float dist = query_distance(distance);

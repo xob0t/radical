@@ -293,6 +293,15 @@ find_package(Threads REQUIRED)
 target_link_libraries(radical_native_thread PUBLIC Threads::Threads)
 target_link_libraries(radical_runtime PUBLIC radical_native_thread)
 
+# Float sin, cos, atan2, pow ... with the same bits on every platform (core/det_math.h): the engine's simulation and
+# its Box2D call them instead of the C library's, whose last bits differ between MinGW, glibc and the Vita's newlib.
+# Its own library so Box2D (runtime/physics2d/physics2d.cmake) and the unit tests link it too; no contraction into
+# fused multiply-adds, which round differently.
+add_library(radical_det_math STATIC runtime/core/det_math.cpp)
+target_include_directories(radical_det_math PRIVATE runtime)
+target_compile_options(radical_det_math PRIVATE -Wall -Wextra -ffp-contract=off)
+target_link_libraries(radical_runtime PUBLIC radical_det_math)
+
 # Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
 include(runtime/assets/assets.cmake OPTIONAL)   # loaded scenes and assets, Resources, prefs
 include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render objects, drawing
@@ -379,6 +388,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
       set(tgt "radical_${name}_test")
     endif()
     add_executable(${tgt} ${ARG_SOURCES})
+    target_link_libraries(${tgt} PRIVATE radical_det_math)  # core/unity_math.h's inline functions call it
     if(ARG_RUNTIME)
       target_link_libraries(${tgt} PRIVATE radical_runtime)
     endif()
@@ -508,6 +518,9 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(texture_budget SOURCES tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
   radical_add_test(exception_table SOURCES tests/scripting/exception_table_test.cpp)
   radical_add_test(unity_math SOURCES tests/core/unity_math_test.cpp runtime/core/unity_math.cpp)
+  # Float sin, cos, atan2, pow ... that are the same bits on every platform: C99's special values, an ulp of the
+  # libm's, and a digest of results that must be one constant everywhere.
+  radical_add_test(det_math SOURCES tests/core/det_math_test.cpp)
   radical_add_test(frame_record
     SOURCES tests/core/frame_record_test.cpp runtime/player/frame_record.cpp
     LIBS radical_native_thread BUILD_DIR)

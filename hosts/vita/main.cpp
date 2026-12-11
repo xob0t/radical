@@ -57,6 +57,8 @@
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "audio/audio.h"
+#include "core/det_math.h"
+#include "core/det_math_digest.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/sha256.h"
@@ -1212,6 +1214,65 @@ bool run_cg_jobs_batch(const std::string& jobs_path) {
 
 }  // namespace
 
+// core/det_math.h on the Vita's CPU: the digest of its results must be the PC's and Linux's (tests/core/det_math_test.cpp),
+// or the console plays a route differently from the gate. Also logs what a call costs against newlib's.
+static uint32_t read_fpscr() {
+    uint32_t v;
+    asm volatile("vmrs %0, fpscr" : "=r"(v));
+    return v;
+}
+
+static void write_fpscr(uint32_t v) { asm volatile("vmsr fpscr, %0" : : "r"(v)); }
+
+static void probe_det_math() {
+    const uint32_t fpscr = read_fpscr();
+    const double t0 = platform::now();
+    uint64_t parts[detmath::digest::kParts];
+    const uint64_t d = detmath::digest::compute(parts);
+    const double digest_ms = (platform::now() - t0) * 1000;
+    std::string per;
+    for (int i = 0; i < detmath::digest::kParts; ++i) {
+        char b[48];
+        std::snprintf(b, sizeof b, " %s %016llx", detmath::digest::kPartNames[i], (unsigned long long)parts[i]);
+        per += b;
+    }
+    // FPSCR: FZ (bit 24) flushes subnormals to zero, DN (bit 25) gives the default NaN; a console starts threads with
+    // both on, where a PC is IEEE. With both off the digest must be the PC's: the same arithmetic. With them on it
+    // differs where a result passes through a subnormal (exp, log, pow, atan2), as any float arithmetic does.
+    write_fpscr(fpscr & ~((1u << 24) | (1u << 25)));
+    const uint64_t d_ieee = detmath::digest::compute();
+    write_fpscr(fpscr);
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)d_ieee);
+    check(d_ieee == detmath::digest::kGolden,
+          std::string("det_math digest with FZ and DN off 0x") + hex + " (PC and Linux: 0x60f990f8a11247f0)");
+    RLOG("host", "det_math: FPSCR 0x%08x (FZ %u, DN %u); digest in this mode 0x%016llx, per function:%s",
+         (unsigned)fpscr, (unsigned)((fpscr >> 24) & 1), (unsigned)((fpscr >> 25) & 1), (unsigned long long)d,
+         per.c_str());
+    const int n = 200000;
+    volatile float sink = 0;
+    auto time_ns = [&](auto f) {
+        float acc = 0;
+        const double a = platform::now();
+        for (int i = 0; i < n; ++i) acc += f(float(i) * 1e-4f - 10.0f);
+        sink = acc;
+        return (platform::now() - a) * 1e9 / n;
+    };
+    const double det_sc = time_ns([](float x) { float s, c; detmath::sincos(x, s, c); return s + c; });
+    const double lib_sc = time_ns([](float x) { return sinf(x) + cosf(x); });
+    const double det_s = time_ns([](float x) { return detmath::sin(x); });
+    const double lib_s = time_ns([](float x) { return sinf(x); });
+    const double det_a = time_ns([](float x) { return detmath::atan2(x, 0.7f); });
+    const double lib_a = time_ns([](float x) { return atan2f(x, 0.7f); });
+    const double det_p = time_ns([](float x) { return detmath::pow(std::fabs(x) * 0.3f, 2.4f); });
+    const double lib_p = time_ns([](float x) { return powf(std::fabs(x) * 0.3f, 2.4f); });
+    (void)sink;
+    RLOG("host",
+         "det_math: digest in %.1f ms; ns a call, det_math / newlib: sincos %.0f / %.0f (sinf+cosf), sin %.0f / %.0f, "
+         "atan2 %.0f / %.0f, pow %.0f / %.0f",
+         digest_ms, det_sc, lib_sc, det_s, lib_s, det_a, lib_a, det_p, lib_p);
+}
+
 int main() {
     platform::note_thread(sceKernelGetThreadId());
     std::set_terminate(on_terminate);
@@ -1241,6 +1302,7 @@ int main() {
     RLOG("host", "GXM device up in %.1f ms", (platform::now() - t0) * 1000);
     probe_first_scene_fence(dev);  // first: it needs the device's first scene
     log_memory("device");
+    probe_det_math();
 #ifdef RADICAL_VITA_GPU_BENCH
     {
         // The GXM fill benchmark instead of the probes (hosts/vita/gpu_bench.cpp).

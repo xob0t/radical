@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 
+#include "core/det_math.h"
 #include "core/math.h"
 #include "core/unity_math.h"
 #include "player/player.h"
@@ -335,13 +336,15 @@ RADICAL_ICALL("UnityEngine.Random::GetRandomUnitCircle(UnityEngine.Vector2&)", v
     // sqrt(1 - value) for the same draw (tests/conformance random-shapes).
     float a = um::random_range(rng(), 0, 2 * um::kPi);
     float r = std::sqrt(um::random_range(rng(), 0, 1));
-    *ret = {r * std::cos(a), r * std::sin(a)};
+    const detmath::SinCos sc = detmath::sincos(a);
+    *ret = {r * sc.c, r * sc.s};
 }
 
 RADICAL_ICALL("UnityEngine.Random::get_onUnitCircle_Injected(UnityEngine.Vector2&)", void, random_on_unit_circle,
               (Vector2 * ret)) {
     float a = um::random_range(rng(), 0, 2 * um::kPi);
-    *ret = {std::cos(a), std::sin(a)};
+    const detmath::SinCos sc = detmath::sincos(a);
+    *ret = {sc.c, sc.s};
 }
 
 namespace {
@@ -349,7 +352,8 @@ Vector3 on_unit_sphere() {
     float z = um::random_range(rng(), -1, 1);
     float a = um::random_range(rng(), 0, 2 * um::kPi);
     float r = std::sqrt(std::fmax(0.0f, 1 - z * z));
-    return {r * std::cos(a), r * std::sin(a), z};
+    const detmath::SinCos sc = detmath::sincos(a);
+    return {r * sc.c, r * sc.s, z};
 }
 }  // namespace
 
@@ -363,7 +367,7 @@ RADICAL_ICALL("UnityEngine.Random::get_insideUnitSphere_Injected(UnityEngine.Vec
     // The direction's two draws, then the radius's (in statements: a call's arguments are evaluated in no set
     // order). Unity scales by powf(value, 1/3); cbrtf rounds differently for about half of the values.
     const Vector3 dir = on_unit_sphere();
-    const float r = std::pow(um::random_value(rng()), 1.0f / 3.0f);
+    const float r = detmath::pow(um::random_value(rng()), 1.0f / 3.0f);
     *ret = um::scale(dir, r);
 }
 

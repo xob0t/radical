@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/det_math.h"
 #include "core/math.h"
 
 namespace radical::render {
@@ -62,7 +63,7 @@ struct Matrix4 {
     // Matrix4x4.Perspective (fov in degrees).
     static Matrix4 perspective(float fov, float aspect, float n, float f) {
         Matrix4 o{};
-        float cot = 1.0f / std::tan(fov * 3.14159265358979f / 360.0f);
+        float cot = 1.0f / detmath::tan(fov * 3.14159265358979f / 360.0f);
         o.at(0, 0) = cot / aspect;
         o.at(1, 1) = cot;
         o.at(2, 2) = (f + n) / (n - f);

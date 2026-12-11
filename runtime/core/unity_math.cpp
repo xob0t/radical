@@ -148,8 +148,8 @@ Quaternion random_rotation_uniform(RandomState& st) {
     // Shoemake's uniform random rotation.
     float u1 = random_value(st), u2 = random_value(st), u3 = random_value(st);
     float a = std::sqrt(1 - u1), b = std::sqrt(u1);
-    return {a * std::sin(2 * kPi * u2), a * std::cos(2 * kPi * u2), b * std::sin(2 * kPi * u3),
-            b * std::cos(2 * kPi * u3)};
+    const detmath::SinCos p = detmath::sincos(2 * kPi * u2), q = detmath::sincos(2 * kPi * u3);
+    return {a * p.s, a * p.c, b * q.s, b * q.c};
 }
 
 void matrix_inverse(const float a[16], float out[16]) {

@@ -69,6 +69,8 @@ The hash covers, sorted by kind and then instance id (never by pointer or table 
 - every simulated Rigidbody2D on an active GameObject: position, angle, velocity and angular velocity, as the physics world has them;
 - every enabled Animator on an active GameObject: per layer, the current state's full path hash and normalized time.
 
+Compare hashes made on one platform with one renderer: the D3D11 path makes runtime objects the null renderer doesn't, so instance ids (and the hash) differ between a Windows run and a Colab run of the same route even when they play the same ([gate.md](gate.md), "Why Linux and Windows play the same"); compare their traces instead.
+
 Reading this state changes nothing a game can see: no managed code runs, and no Animator or physics state is made or advanced. A game that keeps its state in its own managed objects (a GameMaker-style runner drawing from scripts, say) shows little of it here; such a port still needs its own trace.
 
 `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` adds, on those frames, one line per entry after its record's `STATE` or `FIXED` line, with the values that went into the hash; the GameObject's path (names from the root, joined by `/`) goes last, since names may hold spaces:

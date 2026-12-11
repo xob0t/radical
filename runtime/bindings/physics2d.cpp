@@ -13,6 +13,7 @@
 
 #include "bindings/marshal.h"
 #include "box2d/box2d.h"
+#include "core/det_math.h"
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "physics2d/physics2d.h"
@@ -202,14 +203,15 @@ std::vector<Collider2D*> attached_colliders(Rigidbody2D* rb, bool triggers) {
 }
 
 Vector2 rotate(Vector2 v, float a) {
-    const float c = std::cos(a), s = std::sin(a);
+    const detmath::SinCos sc = detmath::sincos(a);
+    const float c = sc.c, s = sc.s;
     return {c * v.x - s * v.y, s * v.x + c * v.y};
 }
 
 float quaternion_z_angle(const Quaternion* q) {
     if (!q) return 0;
     const Vector3 x = ::radical::rotate(*q, Vector3{1, 0, 0});
-    return std::atan2(x.y, x.x);
+    return detmath::atan2(x.y, x.x);
 }
 
 // --- Collision messages -----------------------------------------------------------------------------------------
@@ -596,7 +598,7 @@ namespace {
 std::vector<Hit> linecast(const Vector2* a, const Vector2* b, const ContactFilter* f) {
     if (!a || !b) return {};
     const Vector2 d{b->x - a->x, b->y - a->y};
-    return raycast(*a, d, std::hypot(d.x, d.y), legacy_filter(f));
+    return raycast(*a, d, detmath::hypot(d.x, d.y), legacy_filter(f));
 }
 }  // namespace
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::Linecast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
@@ -606,7 +608,7 @@ RADICAL_ICALL("UnityEngine.PhysicsScene2D::Linecast_Internal_Injected(UnityEngin
     if (!a || !b) return;
     const Vector2 d{b->x - a->x, b->y - a->y};
     Hit h;
-    if (raycast_first(*a, d, std::hypot(d.x, d.y), legacy_filter(f), h)) *ret = to_managed(h);
+    if (raycast_first(*a, d, detmath::hypot(d.x, d.y), legacy_filter(f), h)) *ret = to_managed(h);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::LinecastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_linecast_array,
@@ -923,7 +925,7 @@ RADICAL_ICALL("UnityEngine.Physics2D::ClosestPoint_Rigidbody_Injected(UnityEngin
     float best = INFINITY;
     for (Collider2D* c : attached_colliders(body(b), true)) {
         const Vector2 q = closest_point(c, *p);
-        const float d = std::hypot(q.x - p->x, q.y - p->y);
+        const float d = detmath::hypot(q.x - p->x, q.y - p->y);
         if (d < best) {
             best = d;
             *ret = q;
@@ -947,7 +949,8 @@ RADICAL_ICALL("UnityEngine.ContactFilter2D::IsFilteringNormalAngle_Injected(Unit
 }
 RADICAL_ICALL("UnityEngine.ContactFilter2D::IsFilteringNormalAngleUsingAngle(System.Single)",
               bool, contact_filter2d_filters_angle, (ContactFilter * f, float angle)) {
-    return f && !filter_normal({std::cos(angle * kDeg), std::sin(angle * kDeg)}, *f);
+    const detmath::SinCos n = detmath::sincos(angle * kDeg);
+    return f && !filter_normal({n.c, n.s}, *f);
 }
 
 // --- Rigidbody2D ------------------------------------------------------------------------------------------------
@@ -1736,7 +1739,8 @@ RADICAL_ICALL("UnityEngine.PolygonCollider2D::CreatePrimitive_Internal_Injected(
     std::vector<Vector2> p;
     for (int32_t i = 0; i < sides; i++) {
         const float a = 2 * 3.14159265358979f * float(i) / float(sides);
-        p.push_back({offset->x + std::cos(a) * scale->x * 0.5f, offset->y + std::sin(a) * scale->y * 0.5f});
+        const detmath::SinCos sc = detmath::sincos(a);
+        p.push_back({offset->x + sc.c * scale->x * 0.5f, offset->y + sc.s * scale->y * 0.5f});
     }
     c->paths = {p};
     collider_changed(c);

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "core/det_math.h"
 #include "core/math.h"
 
 namespace radical::unity_math {
@@ -43,8 +44,9 @@ inline Quaternion qnormalize(const Quaternion& q) {
 inline Quaternion axis_angle(const Vector3& axis, float radians) {
     float len = length(axis);
     if (len <= 1e-5f) return {0, 0, 0, 1};
-    float s = std::sin(radians * 0.5f) / len;
-    return {axis.x * s, axis.y * s, axis.z * s, std::cos(radians * 0.5f)};
+    const detmath::SinCos h = detmath::sincos(radians * 0.5f);
+    float s = h.s / len;
+    return {axis.x * s, axis.y * s, axis.z * s, h.c};
 }
 
 inline Quaternion from_euler_rad(const Vector3& e) {
@@ -75,17 +77,17 @@ inline Vector3 to_euler_rad(const Quaternion& qin) {
     // cos(x) from the row it scales, not from asin's input: near x = 90 degrees that keeps y and z exact
     // until cos(x) itself is lost in rounding.
     float cx = std::sqrt(m10 * m10 + m11 * m11);
-    float x = std::atan2(sx, cx);
+    float x = detmath::atan2(sx, cx);
     if (cx > 1e-6f) {
         float m02 = 2 * (q.x * q.z + q.w * q.y);
         float m22 = 1 - 2 * (q.x * q.x + q.y * q.y);
-        y = std::atan2(m02, m22);
-        z = std::atan2(m10, m11);
+        y = detmath::atan2(m02, m22);
+        z = detmath::atan2(m10, m11);
     } else {
         // Gimbal lock (x = +-90 degrees): only y - z (or y + z) is defined; z is reported as 0.
         float m20 = 2 * (q.x * q.z - q.w * q.y);
         float m00 = 1 - 2 * (q.y * q.y + q.z * q.z);
-        y = std::atan2(-m20, m00);
+        y = detmath::atan2(-m20, m00);
         z = 0;
     }
     return {x, y, z};
@@ -106,9 +108,9 @@ inline Quaternion slerp_unclamped(const Quaternion& a, const Quaternion& bin, fl
         b = {-b.x, -b.y, -b.z, -b.w};
     }
     if (d > 0.9995f) return lerp_unclamped(a, b, t);
-    float theta = std::acos(d > 1 ? 1 : d);
-    float st = std::sin(theta);
-    float wa = std::sin((1 - t) * theta) / st, wb = std::sin(t * theta) / st;
+    float theta = detmath::acos(d > 1 ? 1 : d);
+    float st = detmath::sin(theta);
+    float wa = detmath::sin((1 - t) * theta) / st, wb = detmath::sin(t * theta) / st;
     return qnormalize({a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb});
 }
 
@@ -166,7 +168,7 @@ inline Quaternion look_rotation(const Vector3& forward, const Vector3& up) {
 inline void to_axis_angle(const Quaternion& qin, Vector3* axis, float* radians) {
     Quaternion q = qnormalize(qin);
     float w = q.w > 1 ? 1 : (q.w < -1 ? -1 : q.w);
-    *radians = 2 * std::acos(w);
+    *radians = 2 * detmath::acos(w);
     float s = std::sqrt(1 - w * w);
     if (s < 1e-6f) {
         *axis = {1, 0, 0};
@@ -195,7 +197,7 @@ inline Vector3 slerp(const Vector3& a, const Vector3& b, float t) {
     } else {
         axis = cross(na, nb);
     }
-    float angle = std::acos(d < -1 ? -1 : (d > 1 ? 1 : d));
+    float angle = detmath::acos(d < -1 ? -1 : (d > 1 ? 1 : d));
     return scale(rotate(axis_angle(axis, angle * t), na), len);
 }
 
@@ -207,7 +209,7 @@ inline Vector3 rotate_towards(const Vector3& current, const Vector3& target, flo
     if (lc > 1e-6f && lt > 1e-6f) {
         Vector3 nc = scale(current, 1 / lc), nt = scale(target, 1 / lt);
         float d = dot(nc, nt);
-        float angle = std::acos(d < -1 ? -1 : (d > 1 ? 1 : d));
+        float angle = detmath::acos(d < -1 ? -1 : (d > 1 ? 1 : d));
         float len = lc + std::fmax(-max_magnitude, std::fmin(max_magnitude, lt - lc));
         if (max_radians >= 0 && angle <= max_radians) return scale(nt, len);
         // Away from the target: at most as far as its opposite.
@@ -237,14 +239,14 @@ float half_to_float(uint16_t h);
 
 inline float gamma_to_linear(float v) {
     if (v <= 0.04045f) return v / 12.92f;
-    if (v < 1) return std::pow((v + 0.055f) / 1.055f, 2.4f);
-    return std::pow(v, 2.2f);
+    if (v < 1) return detmath::pow((v + 0.055f) / 1.055f, 2.4f);
+    return detmath::pow(v, 2.2f);
 }
 inline float linear_to_gamma(float v) {
     if (v <= 0) return 0;
     if (v <= 0.0031308f) return 12.92f * v;
-    if (v < 1) return 1.055f * std::pow(v, 0.4166667f) - 0.055f;
-    return std::pow(v, 0.45454545f);
+    if (v < 1) return 1.055f * detmath::pow(v, 0.4166667f) - 0.055f;
+    return detmath::pow(v, 0.45454545f);
 }
 
 // UnityEngine.Random: Xorshift128, with Unity's seeding (each word from the previous one by

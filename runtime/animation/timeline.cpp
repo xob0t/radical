@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/det_math.h"
+
 namespace radical::anim {
 
 namespace {
@@ -64,9 +66,10 @@ bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, b
 
 Quaternion euler_degrees(const Vector3& e) {
     const float k = 3.14159265358979f / 360.0f;  // half angle, radians
-    const Quaternion qx{std::sin(e.x * k), 0, 0, std::cos(e.x * k)};
-    const Quaternion qy{0, std::sin(e.y * k), 0, std::cos(e.y * k)};
-    const Quaternion qz{0, 0, std::sin(e.z * k), std::cos(e.z * k)};
+    const detmath::SinCos sx = detmath::sincos(e.x * k), sy = detmath::sincos(e.y * k), sz = detmath::sincos(e.z * k);
+    const Quaternion qx{sx.s, 0, 0, sx.c};
+    const Quaternion qy{0, sy.s, 0, sy.c};
+    const Quaternion qz{0, 0, sz.s, sz.c};
     return qy * qx * qz;
 }
 

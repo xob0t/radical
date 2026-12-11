@@ -57,13 +57,31 @@ function(radical_box2d_write rel text)
 endfunction()
 
 set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
-  include/box2d/b2_dynamic_tree.h include/box2d/b2_world.h)
+  include/box2d/b2_dynamic_tree.h include/box2d/b2_math.h include/box2d/b2_world.h)
 file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
 list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
 foreach(h ${RADICAL_B2_HEADERS})
   radical_box2d_read(text ${h})
   radical_box2d_write(${h} "${text}")
 endforeach()
+
+# A body's rotation (b2Rot from its angle, every step) and its angle back (b2Rot::GetAngle) use Radical's float sin,
+# cos and atan2 (core/det_math.h), not the C library's sinf, cosf and atan2f: those differ in the last bit between
+# MinGW, glibc and the Vita's newlib, and a rotation a bit off moved a whole fight (a boss died 1,700 frames apart on
+# Windows and Linux).
+radical_box2d_read(RADICAL_B2_MATH_H include/box2d/b2_math.h)
+radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
+  "#include \"b2_settings.h\"\n"
+  "#include \"b2_settings.h\"\n\n// Radical: platform-independent float trigonometry (runtime/core/det_math.h).\nnamespace radical { namespace detmath {\nvoid sincos(float x, float& s, float& c);\nfloat atan2(float y, float x);\n} }\n")
+radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
+  "#define\tb2Atan2(y, x)\tatan2f(y, x)"
+  "#define\tb2Atan2(y, x)\tradical::detmath::atan2(y, x)")
+foreach(fn "explicit b2Rot(float angle)" "void Set(float angle)")
+  radical_box2d_replace(RADICAL_B2_MATH_H include/box2d/b2_math.h
+    "${fn}\n\t{\n\t\t/// TODO_ERIN optimize\n\t\ts = sinf(angle);\n\t\tc = cosf(angle);"
+    "${fn}\n\t{\n\t\tradical::detmath::sincos(angle, s, c);")
+endforeach()
+radical_box2d_write(include/box2d/b2_math.h "${RADICAL_B2_MATH_H}")
 
 # Unity's CollisionDetectionMode2D: a contact gets a time-of-impact pass only when one of its two bodies is Continuous
 # (a Box2D bullet), whatever the bodies' types. Box2D also runs it for every dynamic body against static and kinematic
@@ -170,6 +188,7 @@ target_include_directories(radical_box2d PRIVATE ${box2d_SOURCE_DIR}/src ${box2d
 # Release asserts off (b2Assert is assert): the colliders Radical builds are checked before Box2D sees them
 # (physics2d/geometry.h).
 target_compile_definitions(radical_box2d PRIVATE NDEBUG)
+target_link_libraries(radical_box2d PUBLIC radical_det_math)
 target_link_libraries(radical_runtime PUBLIC radical_box2d)
 
 target_sources(radical_runtime PRIVATE

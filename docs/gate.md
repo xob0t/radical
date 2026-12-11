@@ -149,7 +149,32 @@ Any number of agents can run `gate.py` on one PC at the same time:
 
 `--colab` A/Bs the games whose entry has `"colab": true` on Colab, through the Colab tool's `run --ab` (its README is
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
-(`--no-dxvk`), so its rows compare traces, death frames and exit codes; they are never compared with Windows runs.
+(`--no-dxvk`), so its rows compare traces, death frames and exit codes. Its screenshots and state hash are never
+compared with Windows runs, but its traces and death frames can be: a Linux run and a Windows run of the same commit
+play the same, line for line (all fourteen Rubinite win routes, checked for the PR that added `core/det_math.h`). A
+route that parts between the two is a platform dependence in the engine, the same kind that would part the Vita
+from PC (below).
+
+#### Why Linux and Windows play the same
+
+Floating-point arithmetic (+ - * / sqrt) is exact IEEE-754 on every target and gives the same bits; the C library's
+transcendental functions don't. MinGW's UCRT, glibc and the Vita's newlib round `sinf`, `cosf`, `atan2f`, `powf` ...
+differently in the last bit, and a 2D game carries such a bit forward: Box2D rebuilds every body's rotation from its
+angle with `sinf`/`cosf` each step. Before `core/det_math.h`, Rubinite's `plague-root-win` boss died at frame 5082 on
+Windows and 6774 on Colab, and three more routes parted in their traces. So engine code whose result reaches
+simulated state (physics, animation, transforms, `Random`, particles) calls `radical::detmath::sin` and friends,
+computed with IEEE double arithmetic only and rounded once to float, never `std::sin` on floats; its unit test
+(`det_math`) checks a digest of the results that must be the same constant on every platform. Rendering and audio may
+use the C library: they don't feed back into the game.
+
+What is still per platform: a game's own `Math.Sin` and friends (dn2cpp calls the C library's double functions; Unity's
+`Mathf` rounds them back to float, where UCRT and glibc agreed on every one of 4 million inputs sampled), and the
+state hash (the D3D11 path makes runtime objects the null renderer doesn't, so instance ids differ, and the null
+renderer leaves some screen-space canvases unlaid out). And the PS Vita's float mode: a console starts its threads with flush-to-zero
+and default NaN on (FPSCR FZ and DN; the game host logs it at start-up), where a PC and Vita3K are IEEE. With both
+off, `det_math`'s digest on a console is the PC's (the engine probes check it); with them on, any float result that is
+or passes through a subnormal (|x| < 1.2e-38) differs, in `det_math`'s `exp`, `log`, `pow` and `atan2` and in plain
+arithmetic alike.
 
 The Colab tool builds its own GameAssembly on the VM. The gate hands it the game's linked assemblies with
 `--linked` and its `staged` files with `--upload-env` (Rubinite's FMOD events table: without it Colab's runs never
