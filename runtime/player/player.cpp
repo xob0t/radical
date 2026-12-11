@@ -26,6 +26,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "audio/audio.h"
+#include "core/env_switch.h"
 #include "core/frame_counts.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -4843,7 +4844,7 @@ bool g_unloading_unused = false;
 
 UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     UnloadUnusedAssetsStats stats;
-    if (const char* e = std::getenv("RADICAL_UNLOAD_UNUSED_ASSETS"); e && std::strcmp(e, "0") == 0) {
+    if (!env_switch("RADICAL_UNLOAD_UNUSED_ASSETS", true)) {
         gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
         return stats;
     }

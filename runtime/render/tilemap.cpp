@@ -13,6 +13,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "player/player.h"
@@ -58,10 +59,7 @@ size_t g_snapshot_gpu_bytes = 0;
 
 bool tilemap_anim_cache_enabled() {
     if (g_tilemap_anim_cache_override >= 0) return g_tilemap_anim_cache_override != 0;
-    static const bool enabled = []() {
-        const char* v = std::getenv("RADICAL_TILEMAP_ANIM_CACHE");
-        return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0));
-    }();
+    static const bool enabled = env_switch("RADICAL_TILEMAP_ANIM_CACHE", true);
     return enabled;
 }
 

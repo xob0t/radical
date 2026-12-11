@@ -15,6 +15,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "particles/particles.h"
@@ -504,8 +505,7 @@ namespace detail {
 bool cull_cache_enabled() {
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_CULL_CACHE");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_CULL_CACHE", true);
         if (!on) RLOG("render", "cull/sort cache off (RADICAL_CULL_CACHE=0)");
     }
     return on != 0;
@@ -1375,8 +1375,7 @@ bool sprite_extended_batch_enabled() {
     if (g_sprite_extended_batch_override >= 0) return g_sprite_extended_batch_override != 0;
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_SPRITE_BATCH_EXTENDED");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_SPRITE_BATCH_EXTENDED", true);
         if (!on) RLOG("render", "extended sprite batching off (RADICAL_SPRITE_BATCH_EXTENDED=0)");
     }
     return on != 0;
@@ -1388,8 +1387,7 @@ bool sprite_static_batch_enabled() {
     if (g_sprite_static_batch_override >= 0) return g_sprite_static_batch_override != 0;
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_SPRITE_STATIC_BATCH");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_SPRITE_STATIC_BATCH", true);
         if (!on) RLOG("render", "static sprite batch cache off (RADICAL_SPRITE_STATIC_BATCH=0)");
     }
     return on != 0;
@@ -2050,11 +2048,7 @@ void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
 }
 
 bool sprite_shape_cache_enabled() {
-    static const bool on = []() {
-        const char* v = std::getenv("RADICAL_SHAPE_CACHE");
-        if (!v || !*v) return true;
-        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
-    }();
+    static const bool on = env_switch("RADICAL_SHAPE_CACHE", true);
     return on;
 }
 

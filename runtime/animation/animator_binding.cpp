@@ -15,6 +15,7 @@
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "player/player.h"
@@ -1135,7 +1136,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         }
     }
 
-    static const bool trace = std::getenv("RADICAL_ANIM_TRACE") != nullptr;
+    static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
     if (trace) {
         size_t clips = 0, bindings = 0, bound = 0;
         if (rt.compiled_plan) {

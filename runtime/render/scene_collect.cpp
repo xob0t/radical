@@ -11,6 +11,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "particles/particles.h"
@@ -41,8 +42,7 @@ inline void note_culled_in(Renderer* r) {
 bool frustum_culling_enabled() {
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_FRUSTUM_CULL");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_FRUSTUM_CULL", true);
         if (!on) RLOG("render", "camera frustum culling off (RADICAL_FRUSTUM_CULL=0)");
     }
     return on != 0;
@@ -800,8 +800,7 @@ namespace detail {
 bool scan_prefetch_enabled() {
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_CULL_PREFETCH");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_CULL_PREFETCH", true);
         if (!on) RLOG("render", "sprite scan prefetching off (RADICAL_CULL_PREFETCH=0)");
     }
     return on != 0;

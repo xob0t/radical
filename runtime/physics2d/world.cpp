@@ -15,6 +15,7 @@
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
 #include "core/det_math.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -143,10 +144,7 @@ struct FlatAabb {
 int g_substep_cache_override = -1;  // -1: read env, 0: off, 1: on
 bool substep_cache_enabled() {
     if (g_substep_cache_override >= 0) return g_substep_cache_override != 0;
-    static const bool on = [] {
-        const char* v = std::getenv("RADICAL_PHYSICS2D_SUBSTEP_CACHE");
-        return !v || *v != '0';
-    }();
+    static const bool on = env_switch("RADICAL_PHYSICS2D_SUBSTEP_CACHE", true);
     return on;
 }
 uint64_t g_shape_change_gen = 1;
@@ -3017,8 +3015,8 @@ void log_summary() {
 int event_hash_mode() {
     static const int mode = [] {
         const char* v = std::getenv("RADICAL_PHYSICS2D_EVENT_HASH");
-        if (!v || !*v || *v == '0') return 0;
-        return *v == '2' ? 2 : 1;
+        if (!env_switch_value(v, false)) return 0;
+        return v[0] == '2' ? 2 : 1;
     }();
     return mode;
 }

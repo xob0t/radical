@@ -19,6 +19,7 @@
 #include "audio/bank_io.h"
 #include "audio/output.h"
 #include "audio/worker_log.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/platform.h"
@@ -164,8 +165,7 @@ bool priming() {
 
 // RADICAL_AUDIO_ASYNC_FSB5=0 restores synchronous main-thread reads for non-streaming CreateFsb5Clip() (comparisons).
 bool async_fsb5_enabled() {
-    const char* v = std::getenv("RADICAL_AUDIO_ASYNC_FSB5");
-    return !(v && *v == '0');
+    return env_switch("RADICAL_AUDIO_ASYNC_FSB5", true);
 }
 
 FrameFigures g_frame;  // since the last take_frame; main thread

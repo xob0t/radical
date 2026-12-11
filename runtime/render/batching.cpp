@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <vector>
 
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "render/lighting.h"
 #include "render/renderer.h"
@@ -58,8 +59,7 @@ namespace detail {
 bool batching_enabled() {
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_BATCHING");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_BATCHING", true);
         if (!on) RLOG("render", "draw batching off (RADICAL_BATCHING=0)");
     }
     return on != 0;

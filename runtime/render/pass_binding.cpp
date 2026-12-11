@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
@@ -1918,10 +1919,7 @@ void Material::PassDrawPlanDeleter::operator()(Material::PassDrawPlan* p) const 
 namespace {
 
 bool draw_plan_enabled() {
-    static const bool on = []() {
-        const char* v = std::getenv("RADICAL_DRAW_PLAN");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
+    static const bool on = env_switch("RADICAL_DRAW_PLAN", true);
     return on;
 }
 

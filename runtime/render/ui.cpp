@@ -13,6 +13,7 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/det_math.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "render/formats.h"
@@ -565,8 +566,7 @@ inline uint64_t next_canvas_mesh_version() {
 bool canvas_cache_enabled() {
     static int on = -1;
     if (on < 0) {
-        const char* e = std::getenv("RADICAL_CANVAS_CACHE");
-        on = !(e && std::strcmp(e, "0") == 0);
+        on = env_switch("RADICAL_CANVAS_CACHE", true);
         if (!on) RLOG("render", "canvas batch cache off (RADICAL_CANVAS_CACHE=0)");
     }
     return on != 0;
