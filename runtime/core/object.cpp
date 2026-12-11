@@ -1135,9 +1135,29 @@ void notify_ui_structure_changed_for(const GameObject* go) {
     notify_ui_structure_changed();
 }
 
+namespace {
+std::atomic<uint32_t> g_activation_seq{0};
+// The number a refresh_active_in_hierarchy call gives every GameObject it activates (0: none taken yet).
+thread_local uint32_t t_activation_batch = 0;
+}  // namespace
+
+uint32_t next_activation_seq() noexcept { return g_activation_seq.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+namespace {
+// The GameObjects one activation activated (marked with its batch number), numbered in hierarchy order. Only activated
+// nodes are walked: under a node it didn't activate, nothing was activated.
+void renumber_activated(Transform* t, uint32_t batch) {
+    GameObject* g = t ? t->game_object : nullptr;
+    if (!g || g->activation_seq != batch) return;
+    g->activation_seq = next_activation_seq();
+    for (Transform* ch : t->children) renumber_activated(ch, batch);
+}
+}  // namespace
+
 void GameObject::apply_active_in_hierarchy(bool v) {
     const bool changed = (active_in_hierarchy_ != v);
     active_in_hierarchy_ = v;
+    if (changed && v) activation_seq = t_activation_batch ? t_activation_batch : next_activation_seq();
     if (changed && activity_observer_mask_ != 0) {
         if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         notify_activity_changed(this);
@@ -1162,7 +1182,21 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
         notify_activity_changed(this);
     }
     if (!changed && !force_children) return;
+    // Everything this activates gets one batch number, then numbers of its own in hierarchy order (parents first,
+    // siblings in order), as Unity's active-object list takes a subtree activated at once: later reordering of the
+    // siblings doesn't change it (tests/conformance's find probe).
+    const uint32_t outer_batch = t_activation_batch;
+    if (v && !outer_batch) t_activation_batch = next_activation_seq();
+    const uint32_t batch = t_activation_batch;
+    if (changed && v) activation_seq = batch;
     propagate_active_to_children(transform(), v, force_children);
+    t_activation_batch = outer_batch;
+    if (v && !outer_batch) {
+        Transform* t = transform();
+        if (activation_seq == batch) renumber_activated(t, batch);
+        else if (t)
+            for (Transform* ch : t->children) renumber_activated(ch, batch);
+    }
 }
 
 void GameObject::set_active_self(bool active) {

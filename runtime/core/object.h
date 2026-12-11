@@ -736,6 +736,10 @@ uint16_t intern_tag(const std::string& tag);
 int32_t find_tag_id(const std::string& tag);
 const std::string& tag_from_id(uint16_t id);
 
+// When GameObjects became active in hierarchy, in order (GameObject::activation_seq): one number per GameObject made,
+// and one per GameObject an activation activates (a subtree activated at once numbered in hierarchy order).
+uint32_t next_activation_seq() noexcept;
+
 class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
@@ -746,6 +750,9 @@ public:
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
     uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
+    // When it last became active in hierarchy (made active, or activated again): GameObject.Find returns the earliest,
+    // as Unity's active-object list does.
+    uint32_t activation_seq = next_activation_seq();
 
     const std::string& tag() const { return tag_from_id(tag_id); }
     void set_tag(const std::string& t) { tag_id = intern_tag(t); }

@@ -2608,6 +2608,90 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
     return received;
 }
 
+namespace {
+// GameObject.Find's index: every GameObject with a name, by the name's hash and then creation, and those without one
+// (named after they were indexed: checked by name at each call). Valid while no GameObject is made or destroyed
+// (class_generation) and no object renamed (compact_name_rename_epoch); entries are filtered for being alive, active
+// and in a scene at each call, so activation and prefab finishing need no rebuild.
+struct FindEntry {
+    size_t hash;
+    uint32_t creation;
+    GameObject* go;
+};
+struct FindIndex {
+    std::vector<FindEntry> named;
+    std::vector<GameObject*> unnamed;
+    uint64_t class_gen = 0, rename_epoch = 0;
+    bool valid = false;
+};
+FindIndex g_find;
+
+void refresh_find_index() {
+    const uint64_t gen = class_generation(ClassID::GameObject);
+    const uint64_t renames = compact_name_rename_epoch();
+    if (g_find.valid && g_find.class_gen == gen && g_find.rename_epoch == renames) return;
+    g_find.class_gen = gen;
+    g_find.rename_epoch = renames;
+    g_find.valid = true;
+    g_find.named.clear();
+    g_find.unnamed.clear();
+    ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
+    for (Object* o : gos) {
+        auto* go = static_cast<GameObject*>(o);
+        if (go->name.empty()) g_find.unnamed.push_back(go);
+        else g_find.named.push_back({std::hash<std::string_view>()(go->name.view()), go->creation, go});
+    }
+    std::sort(g_find.named.begin(), g_find.named.end(), [](const FindEntry& a, const FindEntry& b) {
+        return a.hash != b.hash ? a.hash < b.hash : a.creation < b.creation;
+    });
+}
+
+// `go` is a live, active scene object whose parents' names are `parents` ('/'-separated, nearest last), and a root
+// when `rooted`.
+bool find_matches(GameObject* go, std::string_view parents, bool has_parents, bool rooted) {
+    if (go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return false;
+    Transform* t = go->transform();
+    if (!t) return false;
+    while (has_parents) {
+        const size_t slash = parents.rfind('/');
+        const std::string_view part = slash == std::string_view::npos ? parents : parents.substr(slash + 1);
+        t = t->parent;
+        if (!t || !t->game_object || t->game_object->name != part) return false;
+        if (slash == std::string_view::npos) break;
+        parents = parents.substr(0, slash);
+    }
+    return !rooted || !t->parent;
+}
+
+// Unity's order among matches: its active-object list, in the order objects became active.
+bool find_before(GameObject* a, GameObject* b) {
+    if (a->activation_seq != b->activation_seq) return a->activation_seq < b->activation_seq;
+    return a->creation < b->creation;
+}
+}  // namespace
+
+GameObject* find_game_object(std::string_view path) {
+    const bool rooted = !path.empty() && path[0] == '/';
+    if (rooted) path.remove_prefix(1);
+    const size_t slash = path.rfind('/');
+    const bool has_parents = slash != std::string_view::npos;
+    const std::string_view name = has_parents ? path.substr(slash + 1) : path;
+    const std::string_view parents = has_parents ? path.substr(0, slash) : std::string_view{};
+    refresh_find_index();
+    GameObject* best = nullptr;
+    const size_t h = std::hash<std::string_view>()(name);
+    auto it = std::lower_bound(g_find.named.begin(), g_find.named.end(), h,
+                               [](const FindEntry& e, size_t v) { return e.hash < v; });
+    for (; it != g_find.named.end() && it->hash == h; ++it)
+        if (it->go->name == name && (!best || find_before(it->go, best)) &&
+            find_matches(it->go, parents, has_parents, rooted))
+            best = it->go;
+    for (GameObject* go : g_find.unnamed)
+        if (go->name == name && (!best || find_before(go, best)) && find_matches(go, parents, has_parents, rooted))
+            best = go;
+    return best;
+}
+
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
     const int32_t want = find_tag_id(tag);
@@ -5794,6 +5878,7 @@ int run(const Options& options) {
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
         // Renderers no camera drew last frame turn invisible (OnBecameInvisible) before this frame's scripts run.
         render::visibility_frame_start();
+        managed::deliver_worker_logs();  // what other threads logged, to logMessageReceivedThreaded
         {
             static profile::Counter* const scene_ops = profile::counter("player: async scene ops");
             profile::Scope timed(scene_ops);

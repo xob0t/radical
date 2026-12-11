@@ -140,6 +140,13 @@ namespace RadicalConformance
             return go;
         }
 
+        static GameObject Tagged(Transform parent, string name, string id)
+        {
+            GameObject go = Child(parent, name);
+            go.AddComponent<FindTag>().id = id;
+            return go;
+        }
+
         // Probes/<name>, inactive until the Runner picks it.
         static GameObject ProbeRoot(Transform probes, string name)
         {
@@ -234,6 +241,23 @@ namespace RadicalConformance
                 blink.AddComponent<VisibilityWatcher>();
             }
             ProbeRoot(probes, "joint").AddComponent<JointProbe>();
+
+            // find: Level/Enemies/Enemy twice, Level/Boss, HUD, an inactive Ghost, Deep under an inactive Off, and Dup
+            // twice (one under Level), each candidate marked with a FindTag.
+            GameObject find = ProbeRoot(probes, "find");
+            FindProbe fp = find.AddComponent<FindProbe>();
+            GameObject level = Child(find.transform, "Level");
+            GameObject enemies = Child(level.transform, "Enemies");
+            fp.enemy1 = Tagged(enemies.transform, "Enemy", "enemy1");
+            fp.enemy2 = Tagged(enemies.transform, "Enemy", "enemy2");
+            Tagged(level.transform, "Boss", "boss");
+            Tagged(find.transform, "HUD", "hud");
+            Tagged(find.transform, "Ghost", "ghost").SetActive(false);
+            GameObject off = Child(level.transform, "Off");
+            Tagged(off.transform, "Deep", "deep");
+            off.SetActive(false);
+            fp.dup1 = Tagged(find.transform, "Dup", "dup1");
+            Tagged(level.transform, "Dup", "dup2");
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;

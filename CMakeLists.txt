@@ -255,6 +255,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
   radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
   radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
+  # Other threads' log messages, queued for the main thread to deliver: under load, with handlers changing.
+  radical_add_test(worker_log_queue SOURCES tests/scripting/worker_log_queue_test.cpp)
   # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
   radical_add_test(vita_gc SOURCES tests/dn2cpp/vita_gc_test.cpp)
   # The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) on upstream bdwgc, built as PC dn2cpp builds
@@ -462,6 +464,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # GameObject.SendMessage and MonoBehaviour.OnCancellationTokenCreated without a managed runtime.
   radical_add_test(send_message SOURCES tests/player/send_message_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(ui_vertex_stream SOURCES tests/render/ui_vertex_stream_test.cpp RUNTIME)
+  # GameObject.Find: active scene objects by name or path, from an index kept between calls; times it.
+  radical_add_test(find SOURCES tests/player/find_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(profile_script SOURCES tests/core/profile_script_test.cpp RUNTIME BUILD_DIR)
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
   radical_add_test(player_loop SOURCES tests/player/player_loop_test.cpp RUNTIME BUILD_DIR)
