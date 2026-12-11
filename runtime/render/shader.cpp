@@ -284,13 +284,6 @@ struct ShaderBlob {
         return (s >= 0 && size_t(s) < compressed.size()) ? int(s) : -1;
     }
 
-    size_t entry_end(size_t i) const {
-        if (!ensure_entries() || i >= entries.size()) return 0;
-        const Entry& e = entries[i];
-        if (e.offset < 0 || e.length < 0) return 0;
-        return size_t(e.offset) + size_t(e.length);
-    }
-
     bool slice_from_segment(size_t i, const std::vector<uint8_t>& seg_buf, const uint8_t*& p, size_t& n) const {
         if (!ensure_entries() || i >= entries.size()) return false;
         const Entry& e = entries[i];
