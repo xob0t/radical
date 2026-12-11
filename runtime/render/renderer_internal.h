@@ -1,5 +1,6 @@
-// What renderer.cpp shares with the queue's batching (batching.cpp): the queued draws, the pass a draw prepares
-// and sends, and the batches' ring buffers. Not for other areas.
+// What renderer.cpp shares with the queue's batching (batching.cpp) and with pass binding (pass_binding.cpp): the
+// renderer's matrices and target, the queued draws, the pass a draw prepares and sends, and the batches' ring
+// buffers. Not for other areas.
 #pragma once
 
 #include <cstddef>
@@ -15,7 +16,29 @@
 #include "render/ring_space.h"
 #include "render/shader.h"
 
-namespace radical::render::detail {
+namespace radical::render {
+
+namespace texture_pack {
+struct ManifestPass;
+}  // namespace texture_pack
+
+namespace detail {
+
+// --- the renderer's state (renderer.cpp) -----------------------------------------------------
+
+struct MatrixState {
+    Matrix4 view = Matrix4::identity();
+    Matrix4 proj = Matrix4::identity();  // GL-style
+    Matrix4 world = Matrix4::identity();
+};
+
+extern MatrixState g_gl;
+extern uint64_t g_gl_ver;
+extern Camera* g_current;
+extern int g_frame;
+extern bool g_target_is_texture;
+extern RenderTexture* g_target_rt;  // the device's colour target now; null: the back buffer
+extern int g_target_w, g_target_h;
 
 // --- the queue (Graphics.DrawMesh and the quad batches) ----------------------------------------
 
@@ -230,10 +253,10 @@ void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry);
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry);
-// Whether a camera pass is drawn lit for this camera (renderer.cpp).
+// Whether a camera pass is drawn lit for this camera (pass_binding.cpp).
 bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
                     const std::vector<std::string>& keywords);
-// Draws a ForwardBase pass as Unity's forward path does (renderer.cpp).
+// Draws a ForwardBase pass as Unity's forward path does (pass_binding.cpp).
 void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
                    const gfx::DrawCall& call);
@@ -260,10 +283,21 @@ struct Item {
     Texture2D* stand_in = nullptr;
 };
 
-// A draw of `mesh` with `p`: its texture pack substitution, if _MainTex is a stand-in (renderer.cpp).
+// --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
+
+enum class PassUse { None, MainTex, Other };
+// How a pass reads the stand-in `t`, from the reflection data.
+PassUse pass_use(const ProgramVariant* vs, const ProgramVariant* ps, const Texture* t, const Props& p);
+// The manifest's declaration for the programs this device runs for a pass; null for none.
+const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, const ProgramVariant* ps);
+bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<std::string>& kw, const ProgramVariant*& vs,
+              const ProgramVariant*& ps);
+// Whether a kZeroIndependent declaration holds for this draw.
+bool zero_holds(const texture_pack::ManifestPass& decl, const ProgramVariant* vs, const ProgramVariant* ps, const Props& p);
+// A draw of `mesh` with `p`: its texture pack substitution, if _MainTex is a stand-in.
 void resolve_pack(Mesh* mesh, int submesh, const ShaderData& sd, int pass_index, const std::vector<std::string>& kw,
                   const Props& p, Item& it);
-// Pins the item's page before it is prepared (renderer.cpp).
+// Pins the item's page before it is prepared.
 void acquire_item(Item& it, Mesh* source_mesh);
 
 // --- batching (batching.cpp) ------------------------------------------------------------------
@@ -298,4 +332,6 @@ std::vector<Item> resolve_queue(Camera* cam);
 // Draws the camera's resolved queue in Unity's order, merging what can be merged.
 void draw_items(Camera* cam, std::vector<Item>& items);
 
-}  // namespace radical::render::detail
+}  // namespace detail
+
+}  // namespace radical::render
