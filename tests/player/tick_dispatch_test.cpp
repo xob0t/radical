@@ -658,10 +658,14 @@ int main() {
     // 3. Destroy (deferred + immediate) then flush pruning with no dangling pointers across subsequent frames.
     expect_eq(join(filter_prefix(g_update_log[0], "Dest")), std::string("DestLive,DestDeferred,DestImmediate"),
               "frame 0 all 3 destroy-test scripts tick");
-    expect_eq(join(filter_prefix(g_update_log[1], "Dest")), std::string("DestLive,DestDeferred"),
-              "frame 1 DestroyImmediate skipped immediately while deferred Destroy finishes current frame");
+    // Unity (destroy-timing conformance probe): Destroy disables the scripts at once, so the deferred victim, destroyed
+    // in frame 1's FixedUpdate, gets no Update that frame either; it is destroyed after that step's delayed calls.
+    expect_eq(join(filter_prefix(g_update_log[1], "Dest")), std::string("DestLive"),
+              "frame 1 both DestroyImmediate and deferred Destroy skip the frame's Update");
+    expect_eq(join(filter_prefix(g_fixed_log[1], "Dest")), std::string("DestLive"),
+              "frame 1 deferred Destroy (from an earlier FixedUpdate) skips its own FixedUpdate after the call");
     expect_eq(join(filter_prefix(g_update_log[2], "Dest")), std::string("DestLive"),
-              "frame 2 deferred Destroy pruned after end-of-frame flush");
+              "frame 2 deferred Destroy pruned after its destroy point");
     expect_eq(join(filter_prefix(g_update_log[5], "Dest")), std::string("DestLive"),
               "frame 5 only DestLive remains after flush and compaction with no dangling pointers");
 
