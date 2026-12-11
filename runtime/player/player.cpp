@@ -2104,13 +2104,14 @@ void start_script(MonoBehaviour* mb, const char* where) {
 
 void run_pending_starts(const std::string& where) {
     if (g_pending_starts.empty()) return;
-    // A script's Start can queue more (Instantiate, SetActive, AddComponent): they start in this pass too, after the
-    // ones already queued, as Unity's delayed calls run what is added during the pass. Each segment of the queue is
-    // sorted on its own (execution order, then queue order), so a burst of spawns costs one sort per segment rather
-    // than a rescan of the whole queue per Start.
+    // Unity's delayed calls run in the order they were queued: a script's Start runs where it was first enabled,
+    // whatever its execution order (tests/conformance exec-order-enable: scripts enabled one by one start in the order
+    // enabled; exec-order-add: scripts added by AddComponent in the order added). A load or an activation enables its
+    // scripts in execution order, so theirs start in it. A script's Start can queue more (Instantiate, SetActive,
+    // AddComponent): they start in this pass too, after the ones already queued, as Unity's delayed calls run what is
+    // added during the pass.
     struct PendingStart {
         MonoBehaviour* mb;
-        size_t index;  // in g_pending_starts
         int32_t id;
     };
     static std::vector<PendingStart> s_batch;  // scratch, reused between passes
@@ -2124,16 +2125,12 @@ void run_pending_starts(const std::string& where) {
             const int32_t id = g_pending_starts[i];
             MonoBehaviour* mb = live_mono_behaviour(id);
             if (!mb || !listed_alive(mb) || !mb->start_pending) continue;
-            s_batch.push_back({mb, i, id});
+            s_batch.push_back({mb, id});
         }
         next = g_pending_starts.size();
-        // Unity queues a script's Start when it is first enabled. One disabled and enabled again before its Start
-        // keeps that place (tests/conformance start-order-reenable-unstarted), though its Update moves to the end:
-        // queue order, and a script queued twice (enqueue_pending_start after a disable) runs once, at its first place.
-        std::sort(s_batch.begin(), s_batch.end(), [](const PendingStart& a, const PendingStart& b) {
-            if (a.mb->execution_order != b.mb->execution_order) return a.mb->execution_order < b.mb->execution_order;
-            return a.index < b.index;
-        });
+        // One disabled and enabled again before its Start keeps its first place (tests/conformance
+        // start-order-reenable-unstarted), though its Update moves to the end: a script queued twice
+        // (enqueue_pending_start after a disable) runs once, at its first place (start_pending is cleared there).
         const uint64_t epoch0 = graveyard_flush_epoch();
         for (const PendingStart& c : s_batch) {
             MonoBehaviour* mb = resolve_mb_fast(c.mb, c.id, epoch0);
