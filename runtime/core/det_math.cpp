@@ -80,7 +80,7 @@ int reduce(float x, double& r) {
         const double fn = (xd * kInvPio2 + kToInt) - kToInt;
         // x - fn * pio2_1 is exact (Sterbenz); the two later parts carry pi/2 to 99 bits.
         r = ((xd - fn * kPio2_1) - fn * kPio2_2) - fn * kPio2_3;
-        return int(int64_t(fn));
+        return int(fn);  // |fn| <= 2^20: one conversion (int64_t would call a libgcc helper on ARM)
     }
     // Payne-Hanek: the exact product of x's 24-bit mantissa with 96 bits of 2/pi at x's exponent, as 2.62
     // fixed point (glibc's reduce_large; about 33 bits of the remainder are significant).

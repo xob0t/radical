@@ -1359,6 +1359,15 @@ int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
+    {
+        // The game thread's float mode. The Vita starts threads with FZ (subnormals flushed to zero) and DN (the
+        // default NaN) on, where a PC runs IEEE: results that are or pass through a subnormal (|x| < 1.2e-38) differ
+        // from the PC's in float arithmetic and in core/det_math.h's exp, log, pow and atan2 (docs/gate.md).
+        uint32_t fpscr;
+        asm volatile("vmrs %0, fpscr" : "=r"(fpscr));
+        RLOG("host", "FPSCR 0x%08x: flush-to-zero %s, default NaN %s", (unsigned)fpscr, (fpscr >> 24) & 1 ? "on" : "off",
+             (fpscr >> 25) & 1 ? "on" : "off");
+    }
     // A run that holds a published version (a port's run tool holds the version folder a staged link names, on the Vita host,
     // so a publish can't change it under the run) names that version's own folders, not the link.
     // A name that isn't a staged folder stops the run: falling back to the link would read what the hold protects.

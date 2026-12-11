@@ -157,7 +157,11 @@ use the C library: they don't feed back into the game.
 What is still per platform: a game's own `Math.Sin` and friends (dn2cpp calls the C library's double functions; Unity's
 `Mathf` rounds them back to float, where UCRT and glibc agreed on every one of 4 million inputs sampled), and the
 state hash (the D3D11 path makes runtime objects the null renderer doesn't, so instance ids differ, and the null
-renderer leaves some screen-space canvases unlaid out).
+renderer leaves some screen-space canvases unlaid out). And the PS Vita's float mode: a console starts its threads with flush-to-zero
+and default NaN on (FPSCR FZ and DN; the game host logs it at start-up), where a PC and Vita3K are IEEE. With both
+off, `det_math`'s digest on a console is the PC's (the engine probes check it); with them on, any float result that is
+or passes through a subnormal (|x| < 1.2e-38) differs, in `det_math`'s `exp`, `log`, `pow` and `atan2` and in plain
+arithmetic alike.
 
 The Colab tool builds its own GameAssembly on the VM. The gate hands it the game's linked assemblies with
 `--linked` and its `staged` files with `--upload-env` (Rubinite's FMOD events table: without it Colab's runs never

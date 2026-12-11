@@ -5,7 +5,11 @@
 // sinf/cosf, a pose's angle from atan2f, an Euler curve's quaternion. A route replayed on Windows and on
 // Linux then parted after a few thousand frames (a Rubinite boss died 1,700 frames apart). These are
 // computed with IEEE double arithmetic only (no libm call, no fused multiply-add; det_math.cpp is built
-// with -ffp-contract=off), so they are bit-identical wherever they run.
+// with -ffp-contract=off), so they are bit-identical wherever the arithmetic is IEEE: MinGW and glibc on x86-64,
+// Vita3K, and a PS Vita console with its float mode set to IEEE (the digest in core/det_math_digest.h, checked by the
+// unit test and the Vita's engine probes). A console starts its threads with flush-to-zero and default NaN on (FPSCR
+// FZ, DN): there exp, log, pow and atan2 differ from the PC's where an input, an intermediate or the result is
+// subnormal (|x| < 1.2e-38), as plain float arithmetic does; everything else is the same bits.
 //
 // Accuracy: the value is evaluated in double precision with fdlibm's kernels and rounded once to float,
 // so it is the correctly rounded float except, rarely, when the exact value lies within about 2^-50 of
