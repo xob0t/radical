@@ -1,5 +1,5 @@
 // Contract tests of a PlayableDirector's playback as cutscenes depend on it (player/player.cpp's director_*, and the
-// AnimationTrack pose animation/animator.cpp applies), headless with no managed runtime: the tracks stand for a parsed
+// AnimationTrack pose animation/animator_timeline.cpp applies), headless with no managed runtime: the tracks stand for a parsed
 // TimelineAsset (tracks_parsed), an ActivationTrack's target and an AnimationTrack's Animator are plain scene objects.
 // director_test.cpp covers the graph handle and the time step; this covers what the tracks do to the scene:
 // - Play -> Stop -> Play again: a Stop while an activation clip is on runs its post-playback (Revert) and releases

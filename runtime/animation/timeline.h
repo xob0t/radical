@@ -1,5 +1,5 @@
 // Timeline's clip timing for a PlayableDirector's AnimationTracks (player/player.cpp evaluates the tracks,
-// animation/animator.cpp applies the pose).
+// animation/animator_timeline.cpp applies the pose).
 #pragma once
 
 #include "core/object.h"
