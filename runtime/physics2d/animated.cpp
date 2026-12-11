@@ -20,7 +20,7 @@ void set(Component* c, float& field, float v) {
 }
 
 void set_flag(Component* c, bool& field, float v) {
-    const bool on = v > 0.5f;
+    const bool on = anim::float_to_bool(v);
     if (field == on) return;
     field = on;
     collider_changed(col(c), false);
