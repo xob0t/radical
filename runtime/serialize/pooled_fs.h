@@ -82,6 +82,13 @@ bool shed_descriptor();
 uint64_t this_thread_io_ns();
 void add_this_thread_io_ns(uint64_t ns);
 
+// Called after every read of the loader's files (StdFileSystem's and the pool's) on the thread that read: the file's
+// path, the offset, the bytes and the time it took. One observer (null: none); first-use traces log the main thread's
+// reads that no traced load accounts for.
+using ReadObserver = void (*)(const std::string& path, uint64_t offset, size_t len, uint64_t ns);
+void set_read_observer(ReadObserver observer);
+void notify_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns);
+
 // The size_t value of an environment variable, or 0.
 size_t env_count(const char* name);
 

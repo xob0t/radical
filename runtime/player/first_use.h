@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "serialize/asset_db.h"
 
@@ -74,6 +75,31 @@ private:
     double t0_ = 0;
     uint64_t io0_ = 0;
     bool on_ = false;
+};
+
+// Whether a trace is being written (RADICAL_FIRST_USE_TRACE): hot paths check this before they call in.
+bool tracing_variants();
+
+// Around a shader variant's first materialization (render/shader.cpp): the shader object, the pass of its active
+// subshader, the stage (gfx::Stage) and the variant's keywords. done(): it was made (else no row).
+class VariantScope {
+public:
+    VariantScope(const serialize::ObjectRef& shader, int pass, int stage, const std::vector<std::string>& keywords);
+    ~VariantScope();
+    void done() { done_ = true; }
+    VariantScope(const VariantScope&) = delete;
+    VariantScope& operator=(const VariantScope&) = delete;
+
+private:
+    serialize::ObjectRef shader_;
+    int pass_ = 0;
+    int stage_ = 0;
+    const std::vector<std::string>* keywords_ = nullptr;
+    uint64_t seq_ = 0;
+    double t0_ = 0;
+    uint64_t io0_ = 0;
+    bool on_ = false;
+    bool done_ = false;
 };
 
 // assets::load found `o` loaded: its first use, if the list loaded it ahead (clears preload_pinned).

@@ -12,6 +12,7 @@ namespace radical::serialize {
 namespace {
 
 std::atomic<PooledFileSystem*> g_pooled{nullptr};
+std::atomic<ReadObserver> g_read_observer{nullptr};
 thread_local uint64_t t_io_ns = 0;
 
 uint64_t now_ns() {
@@ -39,6 +40,8 @@ public:
         }
         counts_.reads++;
         counts_.bytes += len;
+        const uint64_t offset0 = offset;
+        const size_t len0 = len;
         const uint64_t t0 = now_ns();
         bool ok = true;
         auto* p = static_cast<uint8_t*>(dst);
@@ -60,6 +63,7 @@ public:
         const uint64_t spent = now_ns() - t0;
         counts_.ns += spent;
         t_io_ns += spent;
+        notify_read(slot_->path, offset0, len0, spent);
         return ok;
     }
 
@@ -75,6 +79,11 @@ private:
 
 uint64_t this_thread_io_ns() { return t_io_ns; }
 void add_this_thread_io_ns(uint64_t ns) { t_io_ns += ns; }
+
+void set_read_observer(ReadObserver observer) { g_read_observer.store(observer); }
+void notify_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns) {
+    if (ReadObserver o = g_read_observer.load(std::memory_order_relaxed)) o(path, offset, len, ns);
+}
 
 PooledFileSystem::PooledFileSystem(size_t cap, size_t limit, DescriptorOps ops)
     : ops_(std::move(ops)),

@@ -261,12 +261,22 @@ struct ShaderData {
     std::string fallback;
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;
+    // The Shader object it was loaded from (none for a shader built from bytes): what first-use traces name.
+    serialize::ObjectRef source;
 
     void build_property_index();
     const ShaderProperty* property(int32_t prop) const;
     // The subshader used to draw (the first one with a usable pass).
     const SubShader* active() const;
 };
+
+// Materializes the variant of one stage of `pass` (of the active subshader) for `keywords`, as a draw with a material
+// of those keywords would, if its program is precompiled (the Vita: never a run-time compile); the first-use list's
+// preload. A run of calls for one shader keeps its decompressed blob segment between them until
+// release_variant_warm_cache(). A variant no Cg program covers is made too (nothing is compiled for it; its draws
+// draw nothing). Whether the variant was made.
+bool warm_variant(const ShaderData& s, int pass, gfx::Stage stage, const std::vector<std::string>& keywords);
+void release_variant_warm_cache();
 
 // Loads a Shader object. Variant device programs and reflection are deferred until warmup_scene_shaders()
 // at scene load (or first selection for materials created or re-keyworded dynamically).

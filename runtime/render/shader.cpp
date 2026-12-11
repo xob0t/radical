@@ -18,6 +18,7 @@
 #include "render/program_source.h"
 #include "render/properties.h"
 #include "render/renderer.h"
+#include "player/first_use.h"
 #include "render/texture_pack.h"
 #include "serialize/bundle.h"
 #include "serialize/program.h"
@@ -375,6 +376,7 @@ struct StageCommonParams {
 namespace {
 
 bool g_warmup_keep_blob_cache = false;
+bool g_warm_no_cg_too = false;  // warm_variant: with only_if_precompiled, also a variant that has no Cg program
 std::vector<std::shared_ptr<const ShaderBlob>>* g_warmup_blobs = nullptr;
 size_t* g_warmup_materialized = nullptr;
 size_t* g_warmup_peak_cache = nullptr;
@@ -786,7 +788,9 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 cg && gfx::gxm::has_precompiled_entry(
                           key.stage, key.stage == gfx::Stage::Vertex ? cg->vertex : cg->fragment,
                           cg_defines(key, layout));
-            if (!precompiled) {
+            // warm_variant also makes a variant no Cg program covers (it draws nothing, and nothing is compiled for
+            // it): its first draw then doesn't read the shader's program blob either.
+            if (!precompiled && !(g_warm_no_cg_too && !cg)) {
                 pv.cbs.clear();
                 pv.textures.clear();
                 pv.samplers.clear();
@@ -2295,7 +2299,18 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
     return load_shader_value(tree, value);
 }
 
+namespace {
+std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, serialize::ObjectHandle h);
+}  // namespace
+
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
+    std::shared_ptr<ShaderData> d = load_shader_impl(db, h);
+    if (d) d->source = serialize::ObjectRef::from(h);
+    return d;
+}
+
+namespace {
+std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
     if (!h) return std::make_shared<ShaderData>();
     const TypeTree* tree = h.file->layout(*h.info).tree;
 #ifdef __vita__
@@ -2338,6 +2353,7 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     if (!tree) return std::make_shared<ShaderData>();
     return load_shader_value(*tree, value);
 }
+}  // namespace
 
 std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, const serialize::Value& value) {
     auto data = std::make_shared<ShaderData>();
@@ -2607,6 +2623,21 @@ void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {
 
 namespace {
 
+// ensure_variant_ready_impl for a variant selected from `s`: a first materialization after a scene's objects are in is
+// a first use the first-use trace records (the shader, pass, stage and the variant's keywords), since it may read the
+// shader's program blob from storage.
+void ready_variant(const ShaderData& s, const ProgramVariant& v, bool only_if_precompiled) {
+    if (v.materialized) return;
+    if (!first_use::tracing_variants() || !v.deferred || !s.source) {
+        ensure_variant_ready_impl(v, false, only_if_precompiled);
+        return;
+    }
+    const std::shared_ptr<const ProgramVariant::Deferred> def = v.deferred;
+    first_use::VariantScope traced(s.source, def->pass, int(def->stage), def->keyword_names);
+    ensure_variant_ready_impl(v, false, only_if_precompiled);
+    if (v.materialized) traced.done();
+}
+
 const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgram& p,
                                           const std::vector<std::string>& keywords, bool only_if_precompiled) {
     const StageProgram::LazyTable& tbl = *p.lazy;
@@ -2621,7 +2652,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
             if (size_t(idx) < tbl.materialized.size()) chosen = &tbl.materialized[size_t(idx)];
         }
         if (!chosen) return nullptr;
-        ensure_variant_ready_impl(*chosen, false, only_if_precompiled);
+        ready_variant(s, *chosen, only_if_precompiled);
         return chosen->materialized ? chosen : nullptr;
     };
     if (keywords.empty() && cache && cache->empty_gen.load(std::memory_order_acquire) == generation) {
@@ -2762,7 +2793,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
         }
     }
     if (!chosen) return nullptr;
-    ensure_variant_ready_impl(*chosen, false, only_if_precompiled);
+    ready_variant(s, *chosen, only_if_precompiled);
     return chosen->materialized ? chosen : nullptr;
 }
 
@@ -2773,7 +2804,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
         return nullptr;
     }
     if (p.variants.size() == 1) {
-        ensure_variant_ready_impl(p.variants[0], false, only_if_precompiled);
+        ready_variant(s, p.variants[0], only_if_precompiled);
         return p.variants[0].materialized ? &p.variants[0] : nullptr;
     }
     // The cache: one choice per set of material keywords, cleared when the global keywords change.
@@ -2784,7 +2815,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
         if (idx >= -1) {
             if (idx < 0) return nullptr;
             const ProgramVariant& chosen = p.variants[size_t(idx)];
-            ensure_variant_ready_impl(chosen, false, only_if_precompiled);
+            ready_variant(s, chosen, only_if_precompiled);
             return chosen.materialized ? &chosen : nullptr;
         }
     }
@@ -2811,7 +2842,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
             }
             if (chosen_idx < 0) return nullptr;
             const ProgramVariant& chosen = p.variants[size_t(chosen_idx)];
-            ensure_variant_ready_impl(chosen, false, only_if_precompiled);
+            ready_variant(s, chosen, only_if_precompiled);
             return chosen.materialized ? &chosen : nullptr;
         }
     }
@@ -2857,7 +2888,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
         }
     }
     if (!best) return nullptr;
-    ensure_variant_ready_impl(*best, false, only_if_precompiled);
+    ready_variant(s, *best, only_if_precompiled);
     return best->materialized ? best : nullptr;
 }
 
@@ -2870,6 +2901,41 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
 // among the shader's keywords (a set's first, its default), then the first in the data.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
     return select_variant_impl(s, p, keywords, /*only_if_precompiled=*/false);
+}
+
+namespace {
+std::vector<std::shared_ptr<const ShaderBlob>> g_variant_warm_blobs;  // segments warm_variant keeps for its shader
+}  // namespace
+
+bool warm_variant(const ShaderData& s, int pass, gfx::Stage stage, const std::vector<std::string>& keywords) {
+    if (!render::device()) return false;
+    const SubShader* sub = s.active();
+    if (!sub || pass < 0 || size_t(pass) >= sub->passes.size()) return false;
+    const ShaderPass& sp = sub->passes[size_t(pass)];
+    if (sp.type != 0) return false;
+    const StageProgram& prog = stage == gfx::Stage::Vertex ? sp.vs : sp.ps;
+    // Keep the decompressed segment for the next variant of this shader (warmup_scene_shaders' way).
+    const bool keep_was = g_warmup_keep_blob_cache;
+    auto* const blobs_was = g_warmup_blobs;
+    g_warmup_keep_blob_cache = true;
+    g_warmup_blobs = &g_variant_warm_blobs;
+#ifdef __vita__
+    const bool only_if_precompiled = true;  // never a run-time compile ahead of the draw
+#else
+    const bool only_if_precompiled = false;
+#endif
+    g_warm_no_cg_too = true;
+    const ProgramVariant* v = select_variant_impl(s, prog, keywords, only_if_precompiled);
+    g_warm_no_cg_too = false;
+    g_warmup_keep_blob_cache = keep_was;
+    g_warmup_blobs = blobs_was;
+    return v != nullptr;
+}
+
+void release_variant_warm_cache() {
+    for (const auto& b : g_variant_warm_blobs)
+        if (b) b->release_cache();
+    g_variant_warm_blobs.clear();
 }
 
 }  // namespace radical::render

@@ -2,6 +2,7 @@
 
     python -I tools/first_use.py make <trace.tsv>... -o <list.txt> [--phases load,run]
     python -I tools/first_use.py audit <trace.tsv>... [--min-ms 5] [--phases run] [--scene NAME]
+    python -I tools/first_use.py lazy <trace.tsv>... [--after FRAME] [--scene NAME] [--fail]
 
 make: merges the traces into the list a port ships (as <data>/radical-first-use.txt, or wherever RADICAL_FIRST_USE
 points). Per scene, every object and texture the routes loaded after the scene's own objects were in (the phases:
@@ -76,8 +77,21 @@ def runs_game_code(rows):
     return out
 
 
+def row_kind(r):
+    """The list's kind for a trace row: tex (texels read), var (a shader variant), obj (any object); None for rows the
+    list doesn't carry ("io": a read no load accounts for)."""
+    k = r["kind"]
+    if k == "tex":
+        return "tex"
+    if k == "var":
+        return "var"
+    if k in ("obj", "so"):
+        return "obj"
+    return None
+
+
 def make(traces, phases):
-    # scene -> key -> [order, root, game code, class, name]
+    # scene -> key -> [order, root, game code, class, name, in load, size]
     scenes = {}
     for ti, path in enumerate(traces):
         rows = read_trace(path)
@@ -85,11 +99,14 @@ def make(traces, phases):
         for rank, r in enumerate(rows):
             if r["phase"] not in phases or not r["scene"]:
                 continue
-            kind = "tex" if r["kind"] == "tex" else "obj"
-            key = (kind, r["file"], r["path_id"])
+            kind = row_kind(r)
+            if kind is None:
+                continue
+            # A variant is the shader object's, one per pass, stage and keywords (the size and name columns).
+            key = (kind, r["file"], r["path_id"]) + ((r["size"], r["name"]) if kind == "var" else ())
             entry = scenes.setdefault(r["scene"], {}).get(key)
             order = (r["frame"], ti, rank)
-            root = r["depth"] == 0
+            root = r["depth"] == 0 or kind == "var"
             game_code = root and code.get(r["seq"], False)
             in_load = r["phase"] == "load"
             if entry is None:
@@ -102,13 +119,13 @@ def make(traces, phases):
     out = []
     for scene in sorted(scenes):
         items = sorted(scenes[scene].items(), key=lambda kv: kv[1][0])
-        for (kind, file, path_id), (order, root, game_code, cls, name, in_load, size) in items:
+        for (kind, file, path_id, *_), (order, root, game_code, cls, name, in_load, size) in items:
             # Only a root of a class that runs no managed code is loaded ahead; any other root's bytes are read ahead.
             flags = ("L" if cls in PRELOADABLE and not game_code else "S") if root else "-"
             # First loaded during the scene's own load on every route: that load loads it itself. Such an object
             # isn't listed; such a texture is (P), its texels read ahead while the load decodes others.
             if in_load:
-                if kind != "tex":
+                if kind != "tex":  # an object or variant the load itself loads or warms
                     continue
                 flags += "P"
             out.append((scene, kind, file, path_id, flags, cls, size, name))
@@ -140,7 +157,8 @@ def cmd_make(a):
              "size\tname (the engine checks class and size; the name is for reading)",
              "# made by tools/first_use.py from: " + ", ".join("/".join(Path(t).parts[-2:]) for t in a.traces)]
     for scene, kind, file, path_id, flags, cls, size, name in rows:
-        name = name.replace("\t", " ")[:80]
+        # A variant's name is its stage and keywords, which the engine reads whole; others' are for reading.
+        name = name.replace("\t", " ") if kind == "var" else name.replace("\t", " ")[:80]
         lines.append(f"{scene}\t{kind}\t{file}\t{path_id}\t{flags}\t{cls}\t{size}\t{name}")
     Path(a.output).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     per = {}
@@ -160,6 +178,35 @@ def cmd_audit(a):
                   f"(io {r['io_ms']:7.1f}) {r['file']}:{r['path_id']} class {r['class']} {r['name'][:60]}")
 
 
+def lazy_reads(rows, after=0):
+    """The game's frames' storage reads (phase run, past frame `after`): top-level loads and texel reads that read
+    files, shader variants made (each may read its shader's program blob), and reads no load accounts for (io)."""
+    out = []
+    for r in rows:
+        if r["phase"] != "run" or r["frame"] <= after:
+            continue
+        if r["kind"] == "io" or r["kind"] == "var" or (r["depth"] == 0 and r["io_ms"] > 0):
+            out.append(r)
+    return out
+
+
+def cmd_lazy(a):
+    total = 0
+    for path in a.traces:
+        rows = read_trace(path)
+        found = [r for r in lazy_reads(rows, a.after) if not a.scene or r["scene"] == a.scene]
+        total += len(found)
+        per = {}
+        for r in found:
+            per.setdefault(r["scene"], []).append(r)
+        print(f"== {path}: {len(found)} lazy reads in the game's frames"
+              + (" (" + ", ".join(f"{s} {len(v)}" for s, v in sorted(per.items())) + ")" if per else ""))
+        for r in found:
+            print(f"{r['scene']:<22} f{r['frame']:<6} {r['kind']:<4} {r['ms']:8.2f} ms (io {r['io_ms']:7.2f}) "
+                  f"{r['file']}:{r['path_id']} {r['size']} {r['name'][:70]}")
+    return 1 if a.fail and total else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -176,8 +223,15 @@ def main():
     u.add_argument("--phases", default="load,run")
     u.add_argument("--scene")
     u.set_defaults(fn=cmd_audit)
+    z = sub.add_parser("lazy", help="the storage reads in the game's frames (phase run): loads and texel reads that "
+                                    "read files, shader variants made, and reads no load accounts for")
+    z.add_argument("traces", nargs="+")
+    z.add_argument("--after", type=int, default=0, help="only frames after this one")
+    z.add_argument("--scene")
+    z.add_argument("--fail", action="store_true", help="exit 1 when there is any")
+    z.set_defaults(fn=cmd_lazy)
     a = ap.parse_args()
-    a.fn(a)
+    return a.fn(a)
 
 
 if __name__ == "__main__":
