@@ -383,7 +383,7 @@ public:
     Quaternion local_rotation{0, 0, 0, 1};
     Vector3 local_scale{1, 1, 1};
     Transform* parent = nullptr;
-    // Direct slot index in sprite.cpp's shared TransformWorldCache (~0u when unassigned).
+    // Direct slot index in the scene pass's shared TransformWorldCache (scene_collect.cpp; ~0u when unassigned).
     mutable uint32_t render_world_slot = ~uint32_t(0);
     std::vector<Transform*> children;
     // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents.

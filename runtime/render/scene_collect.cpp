@@ -1,0 +1,952 @@
+// A camera's scene pass (render_camera_scene_components): the cull of every renderer kind it sees into one list,
+// its sort in Unity's order, the pre-draw callback, then the draw (sprite.cpp: draw_scene_list).
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+#include "assets/assets.h"
+#include "assets/settings.h"
+#include "core/log.h"
+#include "core/profile.h"
+#include "particles/particles.h"
+#include "render/line.h"
+#include "render/material.h"
+#include "render/renderer.h"
+#include "render/scene_internal.h"
+#include "render/sprite.h"
+#include "render/tilemap.h"
+#include "render/ui.h"
+#include "render/visibility.h"
+
+namespace radical::render {
+
+using namespace detail;
+
+namespace {
+
+// A camera's cull took `r` in (visibility.h): the frame stamp isVisible reads, and the visible set's bookkeeping only
+// when a game has visibility messages.
+inline void note_culled_in(Renderer* r) {
+    const detail::VisibilityState& v = detail::g_visibility;
+    if (!v.stamp || r->seen_frame == v.frame) return;
+    r->seen_frame = v.frame;
+    if (v.track && r->visible_slot < 0) [[unlikely]] detail::visibility_entered(r);
+}
+
+bool frustum_culling_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_FRUSTUM_CULL");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "camera frustum culling off (RADICAL_FRUSTUM_CULL=0)");
+    }
+    return on != 0;
+}
+
+struct Frustum {
+    struct Plane {
+        float a, b, c, d;
+        float ax, ay, az;  // |a|, |b|, |c|
+    };
+    Plane planes[6];
+    // Axis-aligned orthographic fast path (6 muls instead of 36, bit-identical for finite AABBs).
+    float sx = 0, asx = 0, d0 = 0, d1 = 0;
+    float sy = 0, asy = 0, d2 = 0, d3 = 0;
+    float sz = 0, asz = 0, d4 = 0, d5 = 0;
+    bool valid = false;
+    bool ortho_axis_aligned = false;
+
+    static Frustum from_vp(const Matrix4& vp) {
+        Frustum f;
+        auto make_plane = [](float a, float b, float c, float d) {
+            return Plane{a, b, c, d, std::fabs(a), std::fabs(b), std::fabs(c)};
+        };
+        const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
+        const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
+        const float r2[4] = {vp.at(2, 0), vp.at(2, 1), vp.at(2, 2), vp.at(2, 3)};
+        const float r3[4] = {vp.at(3, 0), vp.at(3, 1), vp.at(3, 2), vp.at(3, 3)};
+        f.planes[0] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);
+        f.planes[1] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);
+        f.planes[2] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);
+        f.planes[3] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
+        f.planes[4] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]);
+        f.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);
+        f.valid = true;
+        for (const Plane& p : f.planes) {
+            if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d) ||
+                (p.ax == 0.0f && p.ay == 0.0f && p.az == 0.0f && p.d == 0.0f)) {
+                f.valid = false;
+                break;
+            }
+        }
+        if (f.valid && r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f &&
+            r0[1] == 0.0f && r0[2] == 0.0f && r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f) {
+            f.ortho_axis_aligned = true;
+            f.sx = r0[0];
+            f.asx = std::fabs(r0[0]);
+            f.d0 = 1.0f + r0[3];
+            f.d1 = 1.0f - r0[3];
+            f.sy = r1[1];
+            f.asy = std::fabs(r1[1]);
+            f.d2 = 1.0f + r1[3];
+            f.d3 = 1.0f - r1[3];
+            f.sz = r2[2];
+            f.asz = std::fabs(r2[2]);
+            f.d4 = 1.0f + r2[3];
+            f.d5 = 1.0f - r2[3];
+        }
+        return f;
+    }
+
+    bool intersects_aabb(const Vector3& c, const Vector3& e) const {
+        if (!valid) return true;
+        if (ortho_axis_aligned) {
+            const float cx = sx * c.x, ex = asx * e.x;
+            if ((cx + d0) + ex < 0.0f || (-cx + d1) + ex < 0.0f) return false;
+            const float cy = sy * c.y, ey = asy * e.y;
+            if ((cy + d2) + ey < 0.0f || (-cy + d3) + ey < 0.0f) return false;
+            const float cz = sz * c.z, ez = asz * e.z;
+            if ((cz + d4) + ez < 0.0f || (-cz + d5) + ez < 0.0f) return false;
+            return true;
+        }
+        for (const Plane& p : planes) {
+            const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
+            const float radius = p.ax * e.x + p.ay * e.y + p.az * e.z;
+            if (dist + radius < 0.0f) return false;
+        }
+        return true;
+    }
+
+    // True only when `pt` is strictly inside all 6 clip planes (with a small margin to avoid boundary rounding
+    // differences vs intersects_aabb on full bounds). Any convex AABB containing `pt` is guaranteed visible.
+    bool contains_point_strict(const Vector3& pt) const {
+        if (!valid) return true;
+        constexpr float kEps = 1e-4f;
+        if (ortho_axis_aligned) {
+            const float cx = sx * pt.x;
+            if (cx + d0 <= kEps || -cx + d1 <= kEps) return false;
+            const float cy = sy * pt.y;
+            if (cy + d2 <= kEps || -cy + d3 <= kEps) return false;
+            const float cz = sz * pt.z;
+            if (cz + d4 <= kEps || -cz + d5 <= kEps) return false;
+            return true;
+        }
+        for (const Plane& p : planes) {
+            if (p.a * pt.x + p.b * pt.y + p.c * pt.z + p.d <= kEps) return false;
+        }
+        return true;
+    }
+};
+
+inline uint32_t float_order_key(float f) {
+    if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f == +0.0f so float == matches uint32 ==
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+    return u ^ mask;
+}
+
+inline float order_key_to_float(uint32_t dk) {
+    const uint32_t mask = (dk & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+    const uint32_t u = dk ^ mask;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline bool pack_primary_sort_key(bool transparent, int32_t sl_order, int32_t sort_order, int32_t queue,
+                                  uint64_t& out) {
+    if (queue < -(1 << 21) || queue >= (1 << 21)) return false;
+    const uint64_t q = uint64_t(int64_t(queue) + (1LL << 21));  // 22 bits
+    if (!transparent) {
+        out = q << 41;  // bit 63 = 0 (opaque < transparent), bits 62..41 = queue ASC
+        return true;
+    }
+    if (sl_order < -32768 || sl_order > 32767 || sort_order < -32768 || sort_order > 32767) return false;
+    const uint64_t sl = uint64_t(int64_t(sl_order) + 32768);    // 16 bits
+    const uint64_t so = uint64_t(int64_t(sort_order) + 32768);  // 16 bits
+    out = (uint64_t(1) << 63) | (sl << 47) | (so << 31) | (q << 9);
+    return true;
+}
+
+struct SortKey {
+    uint64_t key0 = 0;
+    uint64_t key1 = 0;
+    uint32_t idx = 0;
+};
+
+inline bool sort_key_less(const SortKey& a, const SortKey& b) {
+    if (a.key0 != b.key0) return a.key0 < b.key0;
+    if (a.key1 != b.key1) return a.key1 < b.key1;
+    return a.idx < b.idx;
+}
+
+// Produces the sorted permutation `perm` of `keys` (0..n-1) without copying `keys` on steady-order frames.
+void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& perm) {
+    const size_t n = keys.size();
+    if (n <= 1) {
+        perm.resize(n);
+        if (n == 1) perm[0] = 0;
+        return;
+    }
+    if (perm.size() == n) {
+        size_t inversions = 0;
+        bool valid_perm = true;
+        uint32_t prev_src = 0;
+        for (size_t k = 0; k < n; k++) {
+            const uint32_t src = perm[k];
+            if (src >= n) {
+                valid_perm = false;
+                break;
+            }
+            if (k > 0 && sort_key_less(keys[src], keys[prev_src])) {
+                if (++inversions > 8) {
+                    valid_perm = false;
+                    break;
+                }
+            }
+            prev_src = src;
+        }
+        if (valid_perm) {
+            if (inversions == 0) return;
+            // Nearly sorted (<= 8 inversions): O(N) insertion sort on 4-byte indices preserves unique total order.
+            for (size_t k = 1; k < n; k++) {
+                const uint32_t cur = perm[k];
+                const SortKey& cur_k = keys[cur];
+                if (sort_key_less(cur_k, keys[perm[k - 1]])) {
+                    size_t j = k;
+                    while (j > 0 && sort_key_less(cur_k, keys[perm[j - 1]])) {
+                        perm[j] = perm[j - 1];
+                        j--;
+                    }
+                    perm[j] = cur;
+                }
+            }
+            return;
+        }
+    }
+    if (!std::is_sorted(keys.begin(), keys.end(), sort_key_less)) {
+        std::sort(keys.begin(), keys.end(), sort_key_less);
+    }
+    perm.resize(n);
+    for (size_t k = 0; k < n; k++) perm[k] = keys[k].idx;
+}
+
+template <class FullT, class Cmp>
+void sort_full_incremental(std::vector<FullT>& full, std::vector<uint32_t>& perm, Cmp&& cmp) {
+    const size_t n = full.size();
+    if (n <= 1) {
+        perm.resize(n);
+        if (n == 1) perm[0] = 0;
+        return;
+    }
+    if (perm.size() == n) {
+        size_t inversions = 0;
+        bool valid_perm = true;
+        uint32_t prev_src = 0;
+        for (size_t k = 0; k < n; k++) {
+            const uint32_t src = perm[k];
+            if (src >= n) {
+                valid_perm = false;
+                break;
+            }
+            if (k > 0 && cmp(full[src], full[prev_src])) {
+                if (++inversions > 8) {
+                    valid_perm = false;
+                    break;
+                }
+            }
+            prev_src = src;
+        }
+        if (valid_perm) {
+            if (inversions == 0) return;
+            for (size_t k = 1; k < n; k++) {
+                const uint32_t cur = perm[k];
+                const FullT& cur_v = full[cur];
+                if (cmp(cur_v, full[perm[k - 1]])) {
+                    size_t j = k;
+                    while (j > 0 && cmp(cur_v, full[perm[j - 1]])) {
+                        perm[j] = perm[j - 1];
+                        j--;
+                    }
+                    perm[j] = cur;
+                }
+            }
+            return;
+        }
+    }
+    if (!std::is_sorted(full.begin(), full.end(), cmp)) {
+        std::sort(full.begin(), full.end(), cmp);
+    }
+    perm.resize(n);
+    for (size_t k = 0; k < n; k++) perm[k] = full[k].idx;
+}
+
+struct FullSortItem {
+    uint32_t idx = 0;
+    int32_t sorting_layer_order = 0;
+    int32_t sorting_order = 0;
+    int32_t queue = 3000;
+    float dist = 0.0f;
+    uint32_t tie = 0;
+    bool transparent = true;
+};
+
+// One camera's cull: every renderer kind it sees, against its frustum, into `raw_items`, each with its sort keys
+// (packed into `sort_keys` while they fit, else in `full_sort`); then their sort into `list`.
+struct SceneCull {
+    Camera* cam;
+    uint32_t mask;
+    bool use_fast;
+    bool use_shared;
+    int64_t particle_bounds_stamp;
+    Matrix4 vp_mat;
+    Frustum frustum;
+    Vector3 cam_pos, fwd;
+    bool ortho_z_fwd;
+    std::vector<Drawable>& raw_items;
+    std::vector<SortKey>& sort_keys;
+    std::vector<FullSortItem>& full_sort;
+    TransformWorldCache& tcache;
+    std::vector<Renderer*>& active_buf;
+    const uint32_t sl_gen = assets::sorting_layers_generation();
+    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t sb_epoch = g_sprite_bounds_epoch.load(std::memory_order_relaxed);
+    bool all_keys_packed = use_fast;
+    uint32_t last_sl_id = 0;
+    int32_t last_sl_order = assets::sorting_layer_order(0);
+
+    float distance_of(const Vector3& wp) const;
+    int32_t sorting_layer_order_cached(uint32_t id);
+    void unpack_keys_to_full();
+    void push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
+                       int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie);
+
+    void cull_sprites();
+    void cull_meshes();
+    void cull_shapes();
+    void cull_lines();
+    void cull_trails();
+    void cull_particles(const std::vector<particles::ParticleSystem*>& nonempty_particles);
+    void cull_canvases();
+    void cull_tilemaps();
+    // `raw_items` in draw order into `list`; `perm_out` is that order, kept between calls to sort incrementally.
+    void sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>& list);
+};
+
+float SceneCull::distance_of(const Vector3& wp) const {
+    if (ortho_z_fwd) return wp.z - cam_pos.z;
+    Vector3 d{wp.x - cam_pos.x, wp.y - cam_pos.y, wp.z - cam_pos.z};
+    return cam->orthographic ? (d.x * fwd.x + d.y * fwd.y + d.z * fwd.z)
+                             : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+}
+
+int32_t SceneCull::sorting_layer_order_cached(uint32_t id) {
+    if (id == last_sl_id) return last_sl_order;
+    last_sl_id = id;
+    last_sl_order = assets::sorting_layer_order(id);
+    return last_sl_order;
+}
+
+void SceneCull::unpack_keys_to_full() {
+    full_sort.clear();
+    full_sort.reserve(sort_keys.size() + 1);
+    for (const SortKey& sk : sort_keys) {
+        FullSortItem f;
+        f.idx = sk.idx;
+        f.transparent = (sk.key0 >> 63) != 0;
+        if (!f.transparent) {
+            f.queue = int32_t(int64_t((sk.key0 >> 41) & 0x3fffffull) - (1LL << 21));
+        } else {
+            f.sorting_layer_order = int32_t(int64_t((sk.key0 >> 47) & 0xffffull) - 32768);
+            f.sorting_order = int32_t(int64_t((sk.key0 >> 31) & 0xffffull) - 32768);
+            f.queue = int32_t(int64_t((sk.key0 >> 9) & 0x3fffffull) - (1LL << 21));
+        }
+        uint32_t dk = uint32_t(sk.key1 >> 32);
+        if (f.transparent) dk = ~dk;
+        f.dist = order_key_to_float(dk);
+        f.tie = uint32_t(sk.key1);
+        full_sort.push_back(f);
+    }
+}
+
+void SceneCull::push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
+                              int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie) {
+    if (kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
+    if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
+    const uint32_t idx = uint32_t(raw_items.size());
+    raw_items.push_back({kind, obj, world_idx, sub});
+    if (all_keys_packed) {
+        uint64_t k0 = 0;
+        if (pack_primary_sort_key(transparent, sl_order, sort_order, queue, k0)) {
+            const uint32_t dk = float_order_key(dist);
+            const uint64_t k1 = (uint64_t(transparent ? ~dk : dk) << 32) | uint64_t(tie);
+            sort_keys.push_back({k0, k1, idx});
+            return;
+        }
+        all_keys_packed = false;
+        unpack_keys_to_full();
+    }
+    full_sort.push_back({idx, sl_order, sort_order, queue, dist, tie, transparent});
+}
+
+void SceneCull::cull_sprites() {
+    g_active_sprites.collect_in_mask(mask, active_buf);
+    const size_t n_sp = active_buf.size();
+    Renderer* const* sp_data = active_buf.data();
+    // On consoles this loop is bound by memory latency: each sprite is several dependent cache misses (the renderer
+    // and its cull cache, its transform, the transform's cache entry, its material). Prefetch in stages: a renderer's
+    // lines kAheadObj sprites ahead; its transform and material, read from those lines, kAheadRef ahead; the
+    // transform's cache entry, read from the transform, one ahead. Only addresses the loop goes on to touch are
+    // loaded, and a transform is dereferenced only under the graveyard-epoch guard the loop itself uses.
+    constexpr size_t kAheadObj = 8, kAheadRef = 4;
+    const bool prefetch = use_fast && scan_prefetch_enabled();
+    auto prefetch_renderer = [](const SpriteRenderer* r) {
+        const char* b = reinterpret_cast<const char*>(r);
+        const char* e = reinterpret_cast<const char*>(&r->cull_cache.flip_bits);
+        for (const char* p = b; p <= e; p += 32) __builtin_prefetch(p, 0, 0);
+    };
+    if (prefetch)
+        for (size_t k = 0; k < std::min(n_sp, kAheadObj); ++k)
+            prefetch_renderer(static_cast<const SpriteRenderer*>(sp_data[k]));
+    for (size_t si = 0; si < n_sp; ++si) {
+        if (prefetch) {
+            if (si + kAheadObj < n_sp) prefetch_renderer(static_cast<const SpriteRenderer*>(sp_data[si + kAheadObj]));
+            if (si + kAheadRef < n_sp) {
+                const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + kAheadRef]);
+                if (const Transform* pt = r->cull_cache.transform) {  // the address only: a prefetch never faults
+                    __builtin_prefetch(pt, 0, 0);
+                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 32, 0, 0);
+                    __builtin_prefetch(reinterpret_cast<const char*>(pt) + 64, 0, 0);
+                }
+                if (const Material* pm = r->primary_shared_material_) {
+                    __builtin_prefetch(pm, 0, 0);
+                    __builtin_prefetch(&pm->render_queue, 0, 0);
+                }
+            }
+            if (si + 1 < n_sp) {
+                const auto* r = static_cast<const SpriteRenderer*>(sp_data[si + 1]);
+                const Transform* pt = r->cull_cache.transform;
+                if (pt && r->cull_cache.graveyard_epoch == gy_epoch) tcache.prefetch_entry(pt);
+            }
+        } else if (si + 2 < n_sp) {
+            __builtin_prefetch(sp_data[si + 2], 0, 0);
+        }
+        auto* sr = static_cast<SpriteRenderer*>(sp_data[si]);
+        if (!sr->enabled || sr->force_rendering_off) continue;
+        const Sprite* sp = sr->sprite;
+        if (!sp) continue;
+        GameObject* go = sr->game_object;
+        if (!go) continue;
+        SpriteRenderer::CullCache& cc = sr->cull_cache;
+        const bool fast_epoch = use_fast && cc.graveyard_epoch == gy_epoch;
+        Transform* t = nullptr;
+        if (fast_epoch && cc.transform && cc.transform->game_object == go) {
+            // ActiveRendererTable keeps sr out when sr/go is destroyed, inactive, or persistent,
+            // and Sprite::on_retire() clears sr->sprite; gy_epoch guards pointer reuse.
+            t = const_cast<Transform*>(cc.transform);
+        } else {
+            if (sr->is_destroyed() || sr->persistent_asset || sp->is_destroyed() || !go->active_in_hierarchy() ||
+                go->is_destroyed() || go->persistent_asset)
+                continue;
+            t = go->transform();
+            if (!t) continue;
+        }
+
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const uint32_t wver = tcache.world_ver_at(tslot);
+        Vector3 wc, we, pivot_wp;
+        bool has_extents = false;
+        if (use_fast) {
+            const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+            const bool sprite_unchanged =
+                (cc.sprite == sp) &&
+                ((fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
+                 (cc.sprite_creation == sp->creation && cc.sprite_bounds_ver == sp->bounds_ver));
+            if (!sr->has_custom_bounds && cc.world_ver == wver && cc.transform == t &&
+                (fast_epoch || cc.transform_creation == t->creation) && sprite_unchanged &&
+                cc.draw_mode == sr->draw_mode && cc.flip_bits == flip_bits &&
+                (sr->draw_mode == 0 || (cc.cached_size.x == sr->size.x && cc.cached_size.y == sr->size.y))) {
+                wc = cc.wc;
+                we = cc.we;
+                pivot_wp = cc.pivot_wp;
+                has_extents = cc.has_extents;
+                // Validated this pass (the slow checks above when the graveyard moved, the sprite by its creation and
+                // bounds version when the bounds epoch moved): stamp the epochs, so the next pass takes the fast path
+                // again. Without this only a bounds recompute stamped them, and once anything was destroyed (most
+                // frames of a fight) every sprite whose bounds held still re-ran the slow checks on every pass.
+                cc.graveyard_epoch = gy_epoch;
+                cc.sprite_bounds_epoch = sb_epoch;
+            } else {
+                if (sp->is_destroyed()) continue;
+                Vector3 lc, le;
+                if (sr->has_custom_bounds) {
+                    sr->get_custom_bounds(lc, le);
+                } else if (sr->draw_mode == 0) {
+                    lc = sp->bounds_center;
+                    le = sp->bounds_extents;
+                    if (sr->flip_x) lc.x = -lc.x;
+                    if (sr->flip_y) lc.y = -lc.y;
+                } else {
+                    const float w = std::max(0.0f, sr->size.x);
+                    const float h = std::max(0.0f, sr->size.y);
+                    lc = {(0.5f - sp->pivot_norm.x) * w, (0.5f - sp->pivot_norm.y) * h, 0.0f};
+                    le = {w * 0.5f, h * 0.5f, 0.1f};
+                    if (sr->flip_x) lc.x = -lc.x;
+                    if (sr->flip_y) lc.y = -lc.y;
+                }
+                if (cc.world_ver == wver && cc.transform == t && cc.transform_creation == t->creation &&
+                    cc.lc.x == lc.x && cc.lc.y == lc.y && cc.lc.z == lc.z && cc.le.x == le.x && cc.le.y == le.y &&
+                    cc.le.z == le.z) {
+                    wc = cc.wc;
+                    we = cc.we;
+                    pivot_wp = cc.pivot_wp;
+                    has_extents = cc.has_extents;
+                } else {
+                    const Matrix4& wm = tcache.world_at(tslot);
+                    transform_aabb(wm, lc, le, wc, we);
+                    pivot_wp = {wm.m[12], wm.m[13], wm.m[14]};
+                    has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                    cc.transform = t;
+                    cc.transform_creation = t->creation;
+                    cc.world_ver = wver;
+                    cc.lc = lc;
+                    cc.le = le;
+                    cc.wc = wc;
+                    cc.we = we;
+                    cc.pivot_wp = pivot_wp;
+                    cc.has_extents = has_extents;
+                }
+                cc.graveyard_epoch = gy_epoch;
+                if (!sr->has_custom_bounds) {
+                    cc.sprite = sp;
+                    cc.sprite_creation = sp->creation;
+                    cc.sprite_bounds_ver = sp->bounds_ver;
+                    cc.sprite_bounds_epoch = sb_epoch;
+                    cc.draw_mode = sr->draw_mode;
+                    cc.flip_bits = flip_bits;
+                    cc.cached_size = sr->size;
+                } else {
+                    cc.sprite = nullptr;
+                }
+            }
+        } else {
+            Vector3 lc, le;
+            sr->compute_local_bounds(lc, le);
+            const Matrix4& wm = tcache.world_at(tslot);
+            transform_aabb(wm, lc, le, wc, we);
+            pivot_wp = {wm.m[12], wm.m[13], wm.m[14]};
+            has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+        }
+        if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+        Material* mat = sr->active_material_0();
+        if (!mat) mat = default_sprite_material();
+        const int q = mat ? mat->queue() : 3000;
+        const Vector3& wp = (sr->sprite_sort_point == 0) ? wc : pivot_wp;
+        int32_t sl_order;
+        if (use_fast && cc.sl_gen == sl_gen && cc.sl_id == sr->sorting_layer_id) {
+            sl_order = cc.sl_order;
+        } else {
+            sl_order = sorting_layer_order_cached(uint32_t(sr->sorting_layer_id));
+            if (use_fast) {
+                cc.sl_id = sr->sorting_layer_id;
+                cc.sl_gen = sl_gen;
+                cc.sl_order = sl_order;
+            }
+        }
+        push_drawable(Drawable::SpriteR, sr, tslot, 0, q > 2500, sl_order, sr->sorting_order, q, distance_of(wp),
+                      sr->creation);
+    }
+}
+
+void SceneCull::cull_meshes() {
+    auto visit_mesh = [&](Component* comp) {
+        auto* mr = static_cast<MeshRenderer*>(comp);
+        if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
+        GameObject* go = mr->game_object;
+        if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const Matrix4& world = tcache.world_at(tslot);
+        Vector3 lc, le, wc, we;
+        mr->compute_local_bounds(lc, le);
+        transform_aabb(world, lc, le, wc, we);
+        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
+        Material* mat = mr->active_material_0();
+        const int q = mat ? mat->queue() : 2000;
+        push_drawable(Drawable::MeshR, mr, tslot, 0, q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),
+                      mr->sorting_order, q, distance_of(wc), mr->creation);
+    };
+    if (use_fast) {
+        g_active_meshes.collect_in_mask(mask, active_buf);
+        for (Renderer* r : active_buf) visit_mesh(r);
+    } else {
+        g_cache_meshes.for_each_in_mask(mask, visit_mesh);
+    }
+}
+
+void SceneCull::cull_shapes() {
+    auto visit_shape = [&](Component* comp) {
+        auto* ss = static_cast<SpriteShapeRenderer*>(comp);
+        if (!ss->enabled || ss->force_rendering_off || ss->segments.empty() || ss->is_destroyed()) return;
+        GameObject* go = ss->game_object;
+        if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        const uint32_t tslot = tcache.resolve_idx(t);
+        const Matrix4& world = tcache.world_at(tslot);
+        Vector3 lc, le, wc, we;
+        ss->compute_local_bounds(lc, le);
+        transform_aabb(world, lc, le, wc, we);
+        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
+        Material* mat = ss->active_material_0();
+        if (!mat) mat = default_sprite_material();
+        const int q = mat ? mat->queue() : 3000;
+        push_drawable(Drawable::ShapeR, ss, tslot, 0, q > 2500,
+                      sorting_layer_order_cached(uint32_t(ss->sorting_layer_id)), ss->sorting_order, q,
+                      distance_of(wc), ss->creation);
+    };
+    if (use_fast) {
+        g_active_shapes.collect_in_mask(mask, active_buf);
+        for (Renderer* r : active_buf) visit_shape(r);
+    } else {
+        g_cache_shapes.for_each_in_mask(mask, visit_shape);
+    }
+}
+
+void SceneCull::cull_lines() {
+    auto visit_line = [&](Component* comp) {
+        auto* lr = static_cast<LineRenderer*>(comp);
+        if (!lr->enabled || lr->force_rendering_off || lr->positions.size() < 2 || lr->is_destroyed()) return;
+        GameObject* go = lr->game_object;
+        if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (line_world_bounds(lr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
+        Material* mat = lr->active_material_0();
+        const int q = mat ? mat->queue() : 3000;
+        const Vector3 wp = line_world_center(lr);
+        push_drawable(Drawable::LineR, lr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(lr->sorting_layer_id)),
+                      lr->sorting_order, q, distance_of(wp), lr->creation);
+    };
+    if (use_fast) {
+        g_active_lines.collect_in_mask(mask, active_buf);
+        for (Renderer* r : active_buf) visit_line(r);
+    } else {
+        g_cache_lines.for_each_in_mask(mask, visit_line);
+    }
+}
+
+void SceneCull::cull_trails() {
+    auto visit_trail = [&](Component* comp) {
+        auto* tr = static_cast<TrailRenderer*>(comp);
+        if (!tr->enabled || tr->force_rendering_off || tr->points.empty() || tr->is_destroyed()) return;
+        GameObject* go = tr->game_object;
+        if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
+        Transform* t = go->transform();
+        if (!t) return;
+        if (frustum.valid) {
+            Vector3 bc, be;
+            if (trail_world_bounds(tr, bc, be) && !frustum.intersects_aabb(bc, be)) return;
+        }
+        Material* mat = tr->active_material_0();
+        const int q = mat ? mat->queue() : 3000;
+        const Vector3 wp = use_fast ? ((!t->parent && t->class_id != ClassID::RectTransform) ? t->local_position : [&]() {
+                                           const Matrix4& w = tcache.world_at(tcache.resolve_idx(t));
+                                           return Vector3{w.m[12], w.m[13], w.m[14]};
+                                       }())
+                                    : t->position();
+        push_drawable(Drawable::TrailR, tr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(tr->sorting_layer_id)),
+                      tr->sorting_order, q, distance_of(wp), tr->creation);
+    };
+    if (use_fast) {
+        g_active_trails.collect_in_mask(mask, active_buf);
+        for (Renderer* r : active_buf) visit_trail(r);
+    } else {
+        g_cache_trails.for_each_in_mask(mask, visit_trail);
+    }
+}
+
+void SceneCull::cull_particles(const std::vector<particles::ParticleSystem*>& nonempty_particles) {
+    for (particles::ParticleSystem* ps : nonempty_particles) {
+        if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
+        GameObject* go = ps->game_object;
+        if (!go || go->is_destroyed() || go->persistent_asset) continue;
+        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        if (!go->active_in_hierarchy()) continue;
+        auto* pr = particles::renderer_of(ps);
+        if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
+            pr->persistent_asset)
+            continue;
+        Material* mat = pr->active_material_0();
+        if (!mat || !material_has_drawable_pass(mat, true)) continue;
+        if (frustum.valid) {
+            bool known_visible = false;
+            if (use_fast) {
+                Vector3 samples[3];
+                int n_samples = 0;
+                if (particles::renderer_sample_world_points(pr, samples, n_samples, particle_bounds_stamp)) {
+                    for (int si = 0; si < n_samples; ++si) {
+                        if (frustum.contains_point_strict(samples[si])) {
+                            known_visible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!known_visible) {
+                Vector3 bc, be;
+                if (particles::renderer_world_bounds(pr, bc, be, particle_bounds_stamp) &&
+                    !frustum.intersects_aabb(bc, be))
+                    continue;
+            }
+        }
+        const int q = mat->queue();
+        Vector3 sort_pos{0, 0, 0};
+        if (use_fast) {
+            if (Transform* pt = go->transform()) {
+                if (!pt->parent && pt->class_id != ClassID::RectTransform) {
+                    sort_pos = pt->local_position;
+                } else {
+                    const Matrix4& pw = tcache.world_at(tcache.resolve_idx(pt));
+                    sort_pos = {pw.m[12], pw.m[13], pw.m[14]};
+                }
+            }
+        } else {
+            sort_pos = particles::renderer_sort_position(pr);
+        }
+        // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
+        push_drawable(Drawable::ParticleR, pr, 0, 0, q > 2500,
+                      sorting_layer_order_cached(uint32_t(pr->sorting_layer_id)), pr->sorting_order, q,
+                      distance_of(sort_pos) + pr->sorting_fudge, pr->creation);
+    }
+}
+
+void SceneCull::cull_canvases() {
+    static std::vector<Canvas*> scratch_canvases;
+    std::vector<Canvas*> own_canvases;
+    std::vector<Canvas*>& cam_canvases = use_shared ? scratch_canvases : own_canvases;
+    canvases_for_camera(cam, cam_canvases);
+    for (Canvas* c : cam_canvases) {
+        Vector3 wp{0, 0, 0};
+        if (c->game_object && c->game_object->transform()) wp = c->game_object->transform()->position();
+        push_drawable(Drawable::CanvasC, c, 0, 0, true,
+                      sorting_layer_order_cached(uint32_t(c->effective_sorting_layer_id())),
+                      c->effective_sorting_order(), 3000, distance_of(wp), c->creation);
+    }
+}
+
+void SceneCull::cull_tilemaps() {
+    static std::vector<TilemapItem> items;
+    items.clear();
+    if (use_fast) {
+        g_active_tilemaps.collect_in_mask(mask, active_buf);
+        if (!active_buf.empty()) collect_tilemap_items(cam, vp_mat, active_buf, items);
+    } else {
+        collect_tilemap_items(cam, items);
+    }
+    for (const TilemapItem& it : items) {
+        push_drawable(Drawable::TilemapR, it.renderer, 0, it.tile, it.queue > 2500,
+                      sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id)),
+                      it.renderer->sorting_order, it.queue, distance_of(it.world_pos), it.renderer->creation);
+    }
+}
+
+void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>& list) {
+    auto cmp_full = [](const FullSortItem& a, const FullSortItem& b) {
+        if (a.transparent != b.transparent) return !a.transparent;
+        if (!a.transparent) {
+            if (a.queue != b.queue) return a.queue < b.queue;
+            if (a.dist != b.dist) return a.dist < b.dist;
+            if (a.tie != b.tie) return a.tie < b.tie;
+            return a.idx < b.idx;
+        }
+        if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
+        if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
+        if (a.queue != b.queue) return a.queue < b.queue;
+        if (a.dist != b.dist) return a.dist > b.dist;
+        if (a.tie != b.tie) return a.tie < b.tie;
+        return a.idx < b.idx;
+    };
+
+    const size_t n = raw_items.size();
+    std::vector<uint32_t>* perm_ptr = &perm_out;
+    if (use_fast && all_keys_packed) {
+        sort_keys_incremental(sort_keys, *perm_ptr);
+    } else if (use_fast) {
+        sort_full_incremental(full_sort, *perm_ptr, cmp_full);
+    } else {
+        std::sort(full_sort.begin(), full_sort.end(), cmp_full);
+        perm_ptr->resize(n);
+        for (size_t k = 0; k < n; k++) (*perm_ptr)[k] = full_sort[k].idx;
+    }
+    list.resize(n);
+    const std::vector<uint32_t>& perm = *perm_ptr;
+    for (size_t k = 0; k < n; k++) list[k] = raw_items[perm[k]];
+}
+
+}  // namespace
+
+namespace detail {
+
+// RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
+bool scan_prefetch_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_CULL_PREFETCH");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "sprite scan prefetching off (RADICAL_CULL_PREFETCH=0)");
+    }
+    return on != 0;
+}
+
+}  // namespace detail
+
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
+                                    const std::function<bool()>* after_cull) {
+    // The caller's pre-draw work runs exactly once: after the cull below, or on the way out when there is nothing to
+    // cull (it then draws nothing more here).
+    struct AfterCull {
+        const std::function<bool()>* fn;
+        bool done = false;
+        ~AfterCull() {
+            if (!done && fn) (*fn)();
+        }
+    } after{after_cull};
+    visibility_note_render();
+    if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
+    const uint32_t mask = cam->culling_mask;
+    const bool use_fast = cull_cache_enabled();
+    const auto& nonempty_particles = particles::nonempty_systems();
+    bool have_canvases = false;
+    bool have_tilemaps = false;
+    if (use_fast) {
+        have_canvases = has_active_canvases_in_mask(mask);
+        have_tilemaps = !g_active_tilemaps.empty_in_mask(mask);
+        // O(1) lock-free early-out when nothing active matches this camera's culling mask.
+        if (g_active_sprites.empty_in_mask(mask) && g_active_meshes.empty_in_mask(mask) && !have_canvases &&
+            nonempty_particles.empty() && !have_tilemaps && g_active_shapes.empty_in_mask(mask) &&
+            g_active_lines.empty_in_mask(mask) && g_active_trails.empty_in_mask(mask))
+            return;
+    } else {
+        g_cache_meshes.refresh(ClassID::MeshRenderer);
+        const auto canvases_snap = g_cache_canvases.get();
+        have_canvases = !canvases_snap->empty();
+        const auto tilemaps_snap = g_cache_tilemaps.get();
+        have_tilemaps = !tilemaps_snap->empty();
+        g_cache_shapes.refresh(ClassID::SpriteShapeRenderer);
+        g_cache_lines.refresh(ClassID::LineRenderer);
+        g_cache_trails.refresh(ClassID::TrailRenderer);
+        if (g_active_sprites.empty() && g_cache_meshes.empty() && !have_canvases && nonempty_particles.empty() &&
+            !have_tilemaps && g_cache_shapes.empty() && g_cache_lines.empty() && g_cache_trails.empty())
+            return;
+    }
+
+    // From the camera itself, not the GL state: the cull runs before the caller binds the camera's target and matrices.
+    const Matrix4 view_mat = camera_world_to_camera(cam);
+    const Matrix4 proj_mat = camera_projection(cam);
+    const Matrix4 vp_mat = proj_mat * view_mat;
+    const Frustum frustum = frustum_culling_enabled() ? Frustum::from_vp(vp_mat) : Frustum{};
+
+    Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
+    if (Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr) {
+        cam_pos = ct->position();
+        fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
+    }
+    const bool ortho_z_fwd = cam->orthographic && fwd.x == 0.0f && fwd.y == 0.0f && fwd.z == 1.0f;
+
+    // Kept between calls (no allocation per camera once grown); a nested call gets its own.
+    static profile::Counter* const c_cull_sort = profile::counter("render: cull_and_sort");
+    std::optional<profile::Scope> sc_cull;
+    if (profile::enabled()) sc_cull.emplace(c_cull_sort);
+    static std::vector<Drawable> shared_raw_items;
+    static std::vector<Drawable> shared_list;
+    static std::vector<SortKey> shared_sort_keys;
+    static std::vector<FullSortItem> shared_full_sort;
+    static TransformWorldCache shared_tcache(true);
+    static std::unordered_map<int32_t, std::vector<uint32_t>> shared_cam_perms;
+    static bool shared_busy = false;
+    std::vector<Drawable> own_raw_items;
+    std::vector<Drawable> own_list;
+    std::vector<SortKey> own_sort_keys;
+    std::vector<FullSortItem> own_full_sort;
+    std::vector<uint32_t> own_perm;
+    TransformWorldCache own_tcache(false);
+    const bool use_shared = !shared_busy;
+    std::vector<Drawable>& raw_items = use_shared ? shared_raw_items : own_raw_items;
+    std::vector<Drawable>& list = use_shared ? shared_list : own_list;
+    std::vector<SortKey>& sort_keys = use_shared ? shared_sort_keys : own_sort_keys;
+    std::vector<FullSortItem>& full_sort = use_shared ? shared_full_sort : own_full_sort;
+    TransformWorldCache& tcache = use_shared ? shared_tcache : own_tcache;
+    struct Release {
+        bool active;
+        ~Release() {
+            if (active) shared_busy = false;
+        }
+    } release{use_shared};
+    shared_busy = true;
+    raw_items.clear();
+    list.clear();
+    sort_keys.clear();
+    full_sort.clear();
+    tcache.begin_pass(use_fast && use_shared, particle_bounds_stamp);
+
+    static std::vector<Renderer*> scratch_renderers;
+    std::vector<Renderer*> own_renderers;
+    std::vector<Renderer*>& active_buf = use_shared ? scratch_renderers : own_renderers;
+    SceneCull cull{cam,         mask,        use_fast,  use_shared, particle_bounds_stamp, vp_mat, frustum,
+                   cam_pos,     fwd,         ortho_z_fwd, raw_items, sort_keys,            full_sort, tcache,
+                   active_buf};
+
+    cull.cull_sprites();
+    cull.cull_meshes();
+    cull.cull_shapes();
+    cull.cull_lines();
+    cull.cull_trails();
+    cull.cull_particles(nonempty_particles);
+    if (have_canvases) cull.cull_canvases();
+    if (have_tilemaps) cull.cull_tilemaps();
+
+    if (raw_items.empty()) return;
+
+    std::vector<uint32_t>* perm_ptr = &own_perm;
+    if (use_fast && use_shared) {
+        if (shared_cam_perms.size() > 64) shared_cam_perms.clear();
+        perm_ptr = &shared_cam_perms[cam->instance_id];
+    }
+    cull.sort_into(*perm_ptr, list);
+    sc_cull.reset();
+
+    // The cull is over: OnBecameVisible for what it took in, then the caller's pre-draw work (OnPreRender, ...), as
+    // Unity orders them. Scripts that ran may have turned off or destroyed renderers on the list: not drawn then.
+    {
+        const uint64_t off_before = visibility_off_events();
+        visibility_after_cull();
+        after.done = true;
+        if (after_cull && !(*after_cull)()) return;
+        if (cam->is_destroyed()) return;
+        if (visibility_off_events() != off_before) {
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [](const Drawable& d) {
+                                          if (d.kind == Drawable::CanvasC) return d.obj->is_destroyed();
+                                          auto* r = static_cast<const Renderer*>(d.obj);
+                                          return r->is_destroyed() || r->destroying || !r->enabled || !r->game_object ||
+                                                 r->game_object->is_destroyed() ||
+                                                 !r->game_object->active_in_hierarchy();
+                                      }),
+                       list.end());
+            if (list.empty()) return;
+        }
+    }
+
+    draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared);
+}
+
+}  // namespace radical::render
