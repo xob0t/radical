@@ -15,6 +15,7 @@
 #include <string>
 
 #include "core/det_math.h"
+#include "core/det_math_digest.h"
 #include "test_assert.h"
 
 namespace dm = radical::detmath;
@@ -29,12 +30,6 @@ uint32_t bits(float f) {
     return u;
 }
 
-float from_bits(uint32_t u) {
-    float f;
-    std::memcpy(&f, &u, sizeof f);
-    return f;
-}
-
 bool same(float a, float b) { return bits(a) == bits(b) || (a != a && b != b); }
 
 // Distance in ulps between two finite floats of any sign.
@@ -47,17 +42,7 @@ int64_t ulps(float a, float b) {
     return d < 0 ? -d : d;
 }
 
-struct Lcg {
-    uint32_t s;
-    uint32_t next() { return s = s * 1664525u + 1013904223u; }
-    float uniform(float lo, float hi) { return lo + (hi - lo) * float(next() >> 8) / 16777216.0f; }
-    float any_finite() {  // any finite float bit pattern
-        for (;;) {
-            const float f = from_bits(next());
-            if (std::isfinite(f)) return f;
-        }
-    }
-};
+using Lcg = dm::digest::Lcg;
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
@@ -166,29 +151,6 @@ void accuracies() {
     radical::test::check(worst <= 1, "sin/cos of huge arguments within an ulp (worst %" PRId64 ")", worst);
 }
 
-// FNV-1a over every function's results on fixed inputs: must be this constant on every platform.
-constexpr uint64_t kGoldenDigest = 0x60f990f8a11247f0ull;
-
-uint64_t digest() {
-    uint64_t h = 14695981039346656037ull;
-    auto mix = [&](float f) {
-        uint32_t u = bits(f);
-        if (f != f) u = 0x7fc00000u;  // NaN payloads aren't specified
-        for (int i = 0; i < 4; ++i) h = (h ^ ((u >> (8 * i)) & 0xff)) * 1099511628211ull;
-    };
-    Lcg g{2026};
-    for (int i = 0; i < 100000; ++i) {
-        const float a = (i % 3 == 0) ? g.uniform(-8, 8) : (i % 3 == 1) ? g.uniform(-2000, 2000) : g.any_finite();
-        const float b = g.uniform(-4, 4), u = g.uniform(0, 1);
-        float s, c;
-        dm::sincos(a, s, c);
-        mix(s), mix(c), mix(dm::tan(a)), mix(dm::atan(a)), mix(dm::atan2(a, b)), mix(dm::asin(u * 2 - 1));
-        mix(dm::acos(u * 2 - 1)), mix(dm::exp(b * 25)), mix(dm::log(std::fabs(a))), mix(dm::pow(u * 8, b * 6));
-        mix(dm::pow(-u * 3, std::nearbyint(b * 5))), mix(dm::hypot(a, b));
-    }
-    return h;
-}
-
 // sin and cos take their own path to the kernel they need; they must agree with sincos bit for bit.
 void sin_cos_agree_with_sincos() {
     Lcg g{7};
@@ -203,10 +165,10 @@ void sin_cos_agree_with_sincos() {
 }
 
 void platform_independent() {
-    const uint64_t d = digest();
-    radical::test::check(d == kGoldenDigest, "digest of every function's results is 0x%016" PRIx64 " (want 0x%016" PRIx64
+    const uint64_t d = dm::digest::compute();
+    radical::test::check(d == dm::digest::kGolden, "digest of every function's results is 0x%016" PRIx64 " (want 0x%016" PRIx64
                          "): a change to det_math.cpp moved a result, or this platform computes differently",
-                         d, kGoldenDigest);
+                         d, dm::digest::kGolden);
 }
 
 }  // namespace
