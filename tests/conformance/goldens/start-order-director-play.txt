@@ -1,6 +1,7 @@
 BEGIN start-order director-play
 frame 0
 late 0
+eof 0
 fixed 0
 frame 1
 play
@@ -11,15 +12,18 @@ awake Cut f00
 enable Cut f00
 late 1
 start Cut f00
+eof 1
 fixed 1
 frame 2
 update Cut f00
 coroutine 2
 late 2
+eof 2
 fixed 2
 frame 3
 coroutine 3
 late 3
+eof 3
 frame 4
 frame 5
 END

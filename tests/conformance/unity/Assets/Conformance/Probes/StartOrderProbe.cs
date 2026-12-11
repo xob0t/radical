@@ -20,6 +20,10 @@
 //   async           LoadSceneAsync("StartOrder", Additive), logged from the first frame after its scripts woke
 //   director-play   a director played from Update: its activation track turns Dummy on in the DirectorUpdate pass,
 //                   not inside Play()
+//   anim-event      an Animator enabled from Update: its AnimationEvent turns Evented on in the Animator's update
+//                   (both cases also log "eof N" from a WaitForEndOfFrame coroutine: does the Start come before the
+//                   frame's end?)
+//   anim-event-late anim-event, with the LateUpdate of a script on Evented that has no Start
 //   ids             not a run: activate and clone-activate together, with each script's instance ID at its Awake
 using System.Collections;
 using UnityEngine;
@@ -35,6 +39,8 @@ namespace RadicalConformance
         public GameObject late1, late2;
         public Transform inst1, inst2;
         public UnityEngine.Playables.PlayableDirector director;
+        public Animator animated;
+        public static int CurrentFrame = -1;
         GameObject m_clone;
 
         int m_loadedFrame = -1;
@@ -50,6 +56,7 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            CurrentFrame = Frame;
             // An async load takes wall-clock time: its frames are logged from the first Update after its scripts woke,
             // counted from there (AsyncOperation.completed isn't used: when it fires is another behaviour).
             if (m_loadedFrame < 0 && SceneWoke) m_loadedFrame = Frame - 1;
@@ -86,6 +93,11 @@ namespace RadicalConformance
                         Conf.Line("play");
                         director.Play();
                         Conf.Line("played");
+                        break;
+                    case "anim-event":
+                    case "anim-event-late":
+                        Conf.Line("enable animator");
+                        animated.enabled = true;
                         break;
                     case "async":
                         Conf.Line("load StartOrder additive async");
@@ -150,8 +162,18 @@ namespace RadicalConformance
             }
         }
 
+        IEnumerator EndOfFrames()
+        {
+            for (;;)
+            {
+                yield return new WaitForEndOfFrame();
+                if (Frame >= 0 && Frame <= 3) Conf.Line("eof " + Frame);
+            }
+        }
+
         IEnumerator Start()
         {
+            if (Conf.Case == "director-play" || Conf.Case.StartsWith("anim-event")) StartCoroutine(EndOfFrames());
             for (;;)
             {
                 yield return null;

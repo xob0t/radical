@@ -4,7 +4,7 @@ siblings, several scripts on one GameObject, prefab instances): `initial` the fi
 activated from Update, `instantiate` a prefab instantiated twice, `clone-activate` an inactive clone activated,
 `reenable` two scripts disabled and enabled during Update (where they go in the Update list), `reenable-unstarted`
 scripts disabled (and some enabled again) before their first Start, `activate-fixed` a tree activated from FixedUpdate,
-`director-play` a director played from Update whose activation track turns an object on. Each script logs a key that
+`director-play` a director played from Update whose activation track turns an object on, `anim-event` an Animator enabled from Update whose AnimationEvent turns an object on (both also mark the end of each frame, a `WaitForEndOfFrame` coroutine), `anim-event-late` the same with the LateUpdate of a script on that object that has no Start. Each script logs a key that
 doesn't change between player builds (`f<n>`: its rank in its scene file; `h<n>`: its place in a clone's hierarchy),
 since the editor gives new objects random file IDs. Unity's rules: a scene load wakes, starts and updates its scripts in
 file order; an activation wakes them by instance ID, highest first (scene-loaded objects in reverse file order, clones

@@ -6234,6 +6234,12 @@ int run(const Options& options) {
             }
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
+            // Unity's last delayed-call pass of the frame: what was turned on after the Update pass (a director's
+            // activation track, an AnimationEvent, a LateUpdate) starts here, before the end-of-frame coroutines
+            // (tests/conformance start-order-anim-event, start-order-director-play). A game's WaitForEndOfFrame then
+            // finds it started: Mother Russia Bleeds' 6-3 tank activates the fleeing boss from its escape animation
+            // and ejects him at the end of that frame, with the gravity his Start keeps.
+            if (!g_pending_starts.empty()) run_pending_starts(where + " late");
             render::update_trails();
         }
         {
