@@ -3574,7 +3574,8 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
             case ParamKind::Event: args[0] = make_event_object(d, e, clip); break;
             case ParamKind::Unsupported: continue;
         }
-        managed::invoke(r.method, w, r.kind == ParamKind::None ? nullptr : args, "AnimationEvent");
+        // A receiver that returns IEnumerator runs as a coroutine (Unity starts it), not as a bare call.
+        player::invoke_message(mb, w, r.method, r.kind == ParamKind::None ? nullptr : args, "AnimationEvent");
     }
     if (!received && e.message_options == 0) {
         RWARN_ONCE_KEY("anim", e.function.c_str(), "'%s' AnimationEvent '%s' on clip %s has no receiver",
