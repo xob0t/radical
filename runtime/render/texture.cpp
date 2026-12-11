@@ -482,7 +482,7 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         if (!fast_memory_only && !no_reclaim) upload_failed_frame = player::state.frame_count;
         return true;  // source_loaded stays false so a later draw/frame retries without having read pixels
     }
-    // Only read the mips the device actually keeps (e.g. sceGxm clamps tex->desc.mips to 1).
+    // Only read the mips the device actually keeps (sceGxm keeps one for sides that aren't powers of two).
     const int upload_levels = std::min(d.mips, std::max(1, tex->desc.mips));
     std::vector<uint8_t> mip_buf;
     uint64_t mip_off = skip_bytes;

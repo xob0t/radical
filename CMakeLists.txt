@@ -387,6 +387,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_serialize radical_lz4 radical_native_thread)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(gxm_swizzle SOURCES tests/core/gxm_swizzle_test.cpp)
+  radical_add_test(gxm_mips SOURCES tests/core/gxm_mips_test.cpp)
   radical_add_test(gxm_surface_keep SOURCES tests/core/gxm_surface_keep_test.cpp)
   radical_add_test(gxm_uniform_cache SOURCES tests/core/gxm_uniform_cache_test.cpp)
   radical_add_test(trophy

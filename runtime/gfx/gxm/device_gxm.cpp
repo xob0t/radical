@@ -49,6 +49,7 @@
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
+#include "gfx/gxm/gxm_mips.h"
 #include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
@@ -221,6 +222,9 @@ public:
     bool is_color_target = false, is_depth_target = false;
     bool has_stencil = false;  // depth targets: the surface has 8 stencil bits (S8D24)
     bool is_pot = false;       // precomputed power-of-two dimensions (for linear wrap clamping)
+    int levels = 1;            // mip levels allocated (swizzled textures only; gxm_mips.h), of desc.mips asked for
+    uint32_t written = 0;      // the levels update_texture has written, bit per level
+    int sampled_levels = 1;    // the levels GXM samples: the written ones from 0 on, without a gap
     bool sampler_applied = false;
     uint32_t applied_sampler_key = 0;
     SurfaceKeep keep;  // depth targets
@@ -581,6 +585,7 @@ public:
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
+    void mark_written(GxmTexture* t, int mip);
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     bool update_buffer(Buffer* b, const void* data, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
@@ -1743,8 +1748,9 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             return nullptr;
         }
         t->swizzled = true;
-        t->mem = alloc_texture_memory(image_size(desc.format, std::max(w, 4), std::max(h, 4)), SCE_GXM_TEXTURE_ALIGNMENT,
-                                      desc.fast_memory_only, desc.no_reclaim);
+        t->levels = gxm::chain_levels(w, h, desc.mips);
+        t->mem = alloc_texture_memory(gxm::chain_bytes(w, h, t->levels, true, format_bytes(desc.format)),
+                                      SCE_GXM_TEXTURE_ALIGNMENT, desc.fast_memory_only, desc.no_reclaim);
         if (!t->mem) return nullptr;
         sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     } else if (t->is_pot && w >= 8 && h >= 8) {
@@ -1752,8 +1758,9 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         // dramatically better 2D SGX543 texture cache locality than linear strided rows.
         t->swizzled = true;
         t->stride = 0;
-        t->mem = alloc_texture_memory(size_t(w) * size_t(h) * format_bytes(desc.format), SCE_GXM_TEXTURE_ALIGNMENT,
-                                      desc.fast_memory_only, desc.no_reclaim);
+        t->levels = gxm::chain_levels(w, h, desc.mips);
+        t->mem = alloc_texture_memory(gxm::chain_bytes(w, h, t->levels, false, format_bytes(desc.format)),
+                                      SCE_GXM_TEXTURE_ALIGNMENT, desc.fast_memory_only, desc.no_reclaim);
         if (!t->mem) return nullptr;
         sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     } else {
@@ -1764,8 +1771,10 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         if (!t->mem) return nullptr;
         sceGxmTextureInitLinear(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     }
-    if (desc.mips > 1) {
-        RLOG_ONCE("gxm", "textures are made with mip 0 only (mip chains are not uploaded yet)");
+    // Mip chains: swizzled textures (powers of two) hold the levels the data carries, as GXM lays them out
+    // (gxm_mips.h); GXM samples them once they're written (update_texture). Linear and tiled ones hold mip 0 only.
+    if (desc.mips > 1 && !t->swizzled) {
+        RLOG_ONCE("gxm", "textures whose sides aren't powers of two are made with mip 0 only");
         t->desc.mips = 1;
     }
     if (data) update_texture(t.get(), 0, data, pitch);
@@ -1774,7 +1783,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
 
 void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t pitch) {
     auto* t = static_cast<GxmTexture*>(tex);
-    if (!t || !data || mip != 0 || !t->mem) return;
+    if (!t || !data || mip < 0 || mip >= t->levels || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     // Draws in flight may still read the old texels. An upload writes the whole of mip 0, so, as update_buffer
     // does, it can go to fresh memory, the old memory retired behind the last scene that read it: the texture's
@@ -1785,7 +1794,8 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     // block the heap already has (no new kernel block, no LPDDR, no eviction). Otherwise it waits, as before.
     constexpr size_t kRenameFrameBytes = size_t(4) << 20;
     if (t->last_use && !fence_done(t->last_use)) {
-        const bool target = t->is_color_target || t->is_depth_target || t->tiled;
+        // Fresh memory holds only the level written: a chain's other levels would be lost, so it waits.
+        const bool target = t->is_color_target || t->is_depth_target || t->tiled || t->levels > 1;
         if (gxm::may_rename_upload(target, t->mem.size, renamed_frame_bytes_, kRenameFrameBytes,
                                    heaps_[0]->can_fit_shared(t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT))) {
             Allocation fresh = alloc(0, t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT, false, AllocKind::Texture, false);
@@ -1815,13 +1825,15 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     const auto* src = static_cast<const uint8_t*>(data);
     if (t->swizzled) {
         // 4x4 BC blocks or POT pixels in GXM's Morton swizzled order, staged per 8x8 tile in L1 cache so writes
-        // to uncached CDRAM are sequential bursts instead of scattered byte/word copies.
+        // to uncached CDRAM are sequential bursts instead of scattered byte/word copies. Level `mip` of a chain
+        // follows the larger ones (gxm_mips.h).
         const size_t bb = format_bytes(t->desc.format);
         const bool blk = is_block(t->desc.format);
-        const uint32_t ew = blk ? uint32_t(std::max(1, w / 4)) : uint32_t(w);
-        const uint32_t eh = blk ? uint32_t(std::max(1, h / 4)) : uint32_t(h);
+        uint32_t ew, eh;
+        gxm::level_elements(w, h, mip, blk, ew, eh);
         const size_t row = pitch ? pitch : size_t(ew) * bb;
-        gxm::swizzle_blocks(t->mem.ptr, src, ew, eh, row, bb);
+        gxm::swizzle_blocks(t->mem.ptr + gxm::level_offset(w, h, mip, blk, bb), src, ew, eh, row, bb);
+        mark_written(t, mip);
         return;
     }
     const size_t bpp = format_bytes(t->desc.format);
@@ -1852,6 +1864,24 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     }
 }
 
+// GXM samples the levels written from 0 on, without a gap: a chain whose smaller levels were never written (a
+// texture made with mips whose data has mip 0 only) is sampled from mip 0 alone, as before chains were uploaded.
+void GxmDevice::mark_written(GxmTexture* t, int mip) {
+    t->written |= 1u << unsigned(mip);
+    int n = 0;
+    while (n < t->levels && (t->written >> unsigned(n)) & 1u) n++;
+    n = std::max(1, n);
+    if (n == t->sampled_levels) return;
+    sceGxmTextureSetMipmapCount(&t->tex, unsigned(n));
+    t->sampled_levels = n;
+    // The units it is bound to hold the old descriptor: the next draw binds it again.
+    for (int s = 0; s < 2; s++)
+        for (int u = 0; u < kSlots; u++)
+            if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+}
+
+// Mips the data doesn't carry aren't made on the Vita at run time (a chain is uploaded as the data has it, or made
+// ahead of time): the texture keeps sampling the levels written.
 void GxmDevice::generate_mips(Texture*) {}
 
 // --- buffers ---------------------------------------------------------------------------------
@@ -1973,9 +2003,11 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
         } else {
             bytes = align_up(w, align_px) * bpp * h;
         }
-    } else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
-    else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
-    else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8) bytes = w * h * format_bytes(d.format);
+    } else if (is_block(d.format)) {
+        bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), true, format_bytes(d.format));
+    } else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
+    else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8)
+        bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), false, format_bytes(d.format));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
     if (bytes >= kCdramBlock / 2) bytes = align_up(bytes, size_t(256) * 1024);
@@ -3230,6 +3262,10 @@ void GxmDevice::draw(const DrawCall& c) {
                     smp.filter == Filter::Point ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR;
                 sceGxmTextureSetMinFilter(&t->tex, f);
                 sceGxmTextureSetMagFilter(&t->tex, f);
+                // Between levels: Unity's Trilinear blends the two nearest, Point and Bilinear take the nearest one.
+                if (t->levels > 1)
+                    sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
+                                                                                        : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
                 // Linear textures of other than power-of-two sides only clamp.
                 if (sceGxmTextureSetUAddrMode(&t->tex, t->is_pot ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
                     sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);

@@ -301,6 +301,51 @@ std::unique_ptr<gfx::Texture> pattern(Device* dev, int w, int h, gfx::Format f =
     return dev->create_texture(d, px.data(), f == gfx::Format::RGBA8 ? size_t(w) * 4 : 0);
 }
 
+// The same pattern with its whole mip chain (RGBA8, box-filtered here; BC3 levels of the same noise), uploaded level by
+// level as an asset's chain is.
+std::unique_ptr<gfx::Texture> pattern_mipped(Device* dev, int w, int h, gfx::Format f = gfx::Format::RGBA8) {
+    int levels = 1;
+    while ((std::max(w, h) >> levels) > 0) levels++;
+    gfx::TextureDesc d;
+    d.width = w;
+    d.height = h;
+    d.format = f;
+    d.mips = levels;
+    auto t = dev->create_texture(d);
+    if (!t) return t;
+    std::vector<uint8_t> px(gfx::image_size(f, w, h)), next;
+    uint32_t s = 12345;
+    for (size_t i = 0; i < px.size(); i++) {
+        s = s * 1103515245u + 12345u;
+        px[i] = uint8_t(s >> 16);
+    }
+    if (f == gfx::Format::RGBA8)
+        for (size_t i = 3; i < px.size(); i += 4) px[i] = (i / 4) % 7 < 3 ? 0 : 255;
+    for (int m = 0; m < levels; m++) {
+        const int lw = std::max(1, w >> m), lh = std::max(1, h >> m);
+        dev->update_texture(t.get(), m, px.data());
+        if (m + 1 == levels) break;
+        const int nw = std::max(1, lw >> 1), nh = std::max(1, lh >> 1);
+        if (f == gfx::Format::RGBA8) {
+            next.assign(size_t(nw) * nh * 4, 0);
+            for (int y = 0; y < nh; y++)
+                for (int x = 0; x < nw; x++)
+                    for (int c = 0; c < 4; c++) {
+                        const int x0 = std::min(lw - 1, 2 * x), x1 = std::min(lw - 1, 2 * x + 1);
+                        const int y0 = std::min(lh - 1, 2 * y), y1 = std::min(lh - 1, 2 * y + 1);
+                        const int sum = px[(size_t(y0) * lw + x0) * 4 + c] + px[(size_t(y0) * lw + x1) * 4 + c] +
+                                        px[(size_t(y1) * lw + x0) * 4 + c] + px[(size_t(y1) * lw + x1) * 4 + c];
+                        next[(size_t(y) * nw + x) * 4 + c] = uint8_t((sum + 2) / 4);
+                    }
+        } else {
+            next.assign(gfx::image_size(f, nw, nh), 0);
+            for (size_t i = 0; i < next.size(); i++) next[i] = px[i % px.size()];
+        }
+        px.swap(next);
+    }
+    return t;
+}
+
 std::unique_ptr<gfx::Texture> target(Device* dev, int w, int h, gfx::Format f) {
     gfx::TextureDesc d;
     d.width = w;
@@ -501,6 +546,101 @@ void precision_probe(Bench& b, gfx::Texture* src) {
     }
 }
 
+// Mip chains: a texture whose every level is one colour, drawn into a target half (and a quarter) its size, must
+// read the level that size picks. Uncompressed and BC3 (solid blocks), and a chain only level 0 of which was written
+// (sampled as mip 0 alone).
+void mip_probe(Bench& b) {
+    Device* dev = b.dev;
+    static const uint8_t kLevel[12][3] = {{255, 0, 0},   {0, 255, 0},   {0, 0, 255},   {255, 255, 0},
+                                          {0, 255, 255}, {255, 0, 255}, {128, 128, 128}, {255, 255, 255},
+                                          {64, 0, 0},    {0, 64, 0},    {0, 0, 64},    {64, 64, 0}};
+    auto make = [&](gfx::Format f, int written) -> std::unique_ptr<gfx::Texture> {
+        gfx::TextureDesc d;
+        d.width = 1024;
+        d.height = 512;
+        d.format = f;
+        d.mips = 11;
+        auto t = dev->create_texture(d);
+        for (int m = 0; t && m < written; m++) {
+            const int w = std::max(1, d.width >> m), h = std::max(1, d.height >> m);
+            const uint8_t* c = kLevel[m];
+            std::vector<uint8_t> px;
+            if (f == gfx::Format::RGBA8) {
+                px.resize(size_t(w) * h * 4);
+                for (size_t i = 0; i < px.size(); i += 4) {
+                    px[i] = c[0];
+                    px[i + 1] = c[1];
+                    px[i + 2] = c[2];
+                    px[i + 3] = 255;
+                }
+            } else {
+                // BC3, every block one colour: alpha 255 (both endpoints), colour endpoints equal in RGB565.
+                const uint16_t c565 = uint16_t(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3));
+                const size_t blocks = size_t(std::max(1, (w + 3) / 4)) * size_t(std::max(1, (h + 3) / 4));
+                px.assign(blocks * 16, 0);
+                for (size_t k = 0; k < blocks; k++) {
+                    uint8_t* q = &px[k * 16];
+                    q[0] = q[1] = 255;
+                    q[8] = q[10] = uint8_t(c565 & 0xff);
+                    q[9] = q[11] = uint8_t(c565 >> 8);
+                }
+            }
+            dev->update_texture(t.get(), m, px.data());
+        }
+        return t;
+    };
+    struct Probe {
+        const char* name;
+        gfx::Format format;
+        int written;
+        int target_w, target_h;
+        int want;  // the level the draw must read
+    };
+    const Probe probes[] = {
+        {"RGBA8 at 1:1", gfx::Format::RGBA8, 11, 1024, 512, 0},
+        {"RGBA8 at 2:1", gfx::Format::RGBA8, 11, 512, 256, 1},
+        {"RGBA8 at 4:1", gfx::Format::RGBA8, 11, 256, 128, 2},
+        {"BC3 at 2:1", gfx::Format::BC3, 11, 512, 256, 1},
+        {"BC3 at 8:1", gfx::Format::BC3, 11, 128, 64, 3},
+        {"RGBA8 at 2:1, level 0 only", gfx::Format::RGBA8, 1, 512, 256, 0},
+    };
+    for (const Probe& p : probes) {
+        auto t = make(p.format, p.written);
+        auto rt = target(dev, p.target_w, p.target_h, gfx::Format::RGBA8);
+        gfx::Program* ps = b.fragment("tex");
+        if (!t || !rt || !ps) {
+            RERROR("bench", "mip probe %s: no texture, target or program", p.name);
+            continue;
+        }
+        dev->set_render_target(rt.get(), nullptr);
+        const float black[4] = {0, 0, 0, 1};
+        dev->clear(true, black, false, 0, false, 0);
+        gfx::Sampler s;
+        s.filter = gfx::Filter::Bilinear;
+        dev->set_texture(Stage::Fragment, 0, t.get());
+        dev->set_sampler(Stage::Fragment, 0, s);
+        gfx::PipelineState st;
+        st.ztest = 0;
+        st.zwrite = false;
+        st.cull = 0;
+        b.draw(b.full.get(), ps, st);
+        std::vector<uint8_t> px;
+        dev->read_pixels(rt.get(), 0, 0, p.target_w, p.target_h, px);
+        const uint8_t* want = kLevel[p.want];
+        size_t off = 0;
+        for (size_t i = 0; i + 3 < px.size(); i += 4)
+            if (std::abs(int(px[i]) - want[0]) > 8 || std::abs(int(px[i + 1]) - want[1]) > 8 ||
+                std::abs(int(px[i + 2]) - want[2]) > 8)
+                off++;
+        char line[200];
+        std::snprintf(line, sizeof line, "%s mip probe %-28s level %d expected: %u of %u pixels off (first %d,%d,%d)",
+                      off == 0 && !px.empty() ? "PASS" : "FAIL", p.name, p.want, unsigned(off), unsigned(px.size() / 4),
+                      px.empty() ? -1 : px[0], px.empty() ? -1 : px[1], px.empty() ? -1 : px[2]);
+        RLOG("bench", "%s", line);
+        b.results.push_back(line);
+    }
+}
+
 }  // namespace
 
 bool run_gpu_bench(Device* dev) {
@@ -551,6 +691,8 @@ bool run_gpu_bench(Device* dev) {
     auto t1k = pattern(dev, 1024, 512);
     auto t2k = pattern(dev, 2048, 1024);
     auto t2k_bc3 = pattern(dev, 2048, 1024, gfx::Format::BC3);
+    auto t2k_mips = pattern_mipped(dev, 2048, 1024);
+    auto t2k_bc3_mips = pattern_mipped(dev, 2048, 1024, gfx::Format::BC3);
     auto t_npot = pattern(dev, kW, kH);
     auto rt_src = target(dev, kW, kH, gfx::Format::RGBA8);
     auto lut = pattern(dev, 1024, 32);
@@ -585,6 +727,7 @@ bool run_gpu_bench(Device* dev) {
     }
     const double t_start = platform::now();
     precision_probe(b, t2k.get());
+    mip_probe(b);
 
     RLOG("bench", "--- scenes: what one scene costs on its own (a tiny quad per scene) ---");
     run_scene_case(b, "scene RGBA8 + D24S8 (LPDDR)", rt.get(), ds_lpddr.get(), false);
@@ -642,6 +785,11 @@ bool run_gpu_bench(Device* dev) {
     add("sprite 2048x1024 blend", "sprite", t2k.get(), true);
     add("sprite 2048x1024 point blend", "sprite", t2k.get(), true)->filter = gfx::Filter::Point;
     if (t2k_bc3) add("sprite 2048x1024 BC3 blend", "sprite", t2k_bc3.get(), true);
+    if (t2k_mips) {
+        add("sprite 2048x1024 mipped blend", "sprite", t2k_mips.get(), true);
+        add("sprite 2048x1024 mipped trilinear blend", "sprite", t2k_mips.get(), true)->filter = gfx::Filter::Trilinear;
+    }
+    if (t2k_bc3_mips) add("sprite 2048x1024 BC3 mipped blend", "sprite", t2k_bc3_mips.get(), true);
     add("sprite 960x544 linear blend", "sprite", t_npot.get(), true);
     add("sprite 960x544 render target blend", "sprite", rt_src.get(), true);
     add("two-tex 2048x1024+64 blend", "two-tex", t2k.get(), true, t64.get());
