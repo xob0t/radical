@@ -242,6 +242,7 @@ add_library(radical_runtime OBJECT
   runtime/player/player.cpp
   runtime/player/coroutines.cpp
   runtime/player/director.cpp
+  runtime/player/scene.cpp
   runtime/player/first_use.cpp
   runtime/player/player_loop.cpp
   runtime/player/runtime_init.cpp
