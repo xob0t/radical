@@ -1,0 +1,6 @@
+{
+  "probe": "animator-exit-time",
+  "case": "exit1",
+  "fps": 50,
+  "ulps": 8
+}

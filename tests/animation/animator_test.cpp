@@ -604,7 +604,8 @@ int main() {
         expect(current_state(y) == h("A"), "without the condition Entry's default transition does");
     }
 
-    // 13. A non-looping state's exit time is reached once: not again at the next "loop" (0.75 -> 1.75).
+    // 13. A non-looping state's exit time below 1 is reached at every k + e, as Unity's player does (conformance probe
+    //     animator-exit-time): a condition that turns true after 0.75 fires at 1.75, not before.
     {
         AnimationClip* once = event_clip("Once", 1.0f, false, {});
         anim::StateMachine sm;
@@ -620,8 +621,10 @@ int main() {
         step(4, 0.25f);  // past 0.75 with Go false for `late`
         expect(current_state(ready) == h("S"), "the exit time with its condition true fires at 0.75");
         anim::set_bool(late, int32_t(h("Go")), true);
-        step(4, 0.25f);  // over 1.75
-        expect(current_state(late) == h("R"), "a non-looping state's exit time isn't retried at 1.75");
+        step(2, 0.25f);  // 1.0 -> 1.5
+        expect(current_state(late) == h("R"), "a non-looping state's exit time doesn't fire between crossings");
+        step(1, 0.25f);  // over 1.75
+        expect(current_state(late) == h("S"), "a non-looping state's exit time is retried at 1.75");
     }
 
     // 14. Events at the edges of a transition.
@@ -1638,7 +1641,7 @@ int main() {
         delete c_clip;
     }
 
-    // 18. Non-looping exitTime >= 1.0 with conditions and negative-speed reverse playback (e.g. a Default -> Enable
+    // 18. Non-looping exitTime 1.0 with conditions and negative-speed reverse playback (e.g. a Default -> Enable
     //     -> Disable -> Enable toggle whose Disable state plays the same clip at speed -1 with cycleOffset 1 and both
     //     Enable <-> Disable transitions require hasExitTime = true, exitTime = 1.0).
     {
@@ -1720,9 +1723,12 @@ int main() {
         ta->enabled = true;
         anim::behaviour_enabled_changed(ta);
         anim::set_bool(ta, int32_t(h("Enable")), false);
-        step(1, 0.05f);  // Enable -> Disable fires even though prev > 1.0
+        step(1, 0.05f);  // nt 1.5 -> 1.75: an exit time of 1 is next reached at 2.0
+        expect(current_state(ta) == h("Enable"),
+               "toggle: Enable -> Disable with exitTime 1.0 waits for the next whole normalizedTime");
+        step(1, 0.05f);  // crosses 2.0
         expect(current_state(ta) == h("Disable"),
-               "toggle: Enable -> Disable with exitTime 1.0 fires when condition flips after normalizedTime > 1.0");
+               "toggle: Enable -> Disable with exitTime 1.0 fires at normalizedTime 2.0 after the condition flips");
         step(2, 0.05f);  // Disable plays backwards from cycleOffset 1.0 -> clip_nt = 0.5
         expect(near(tsr->color.a, 0.5f), "toggle: negative-speed Disable fades alpha backwards to 0.5");
         step(3, 0.05f);  // nt = 1.25 >= 1.0, clip_nt = -0.25 -> clamped to 0.0
@@ -1732,9 +1738,11 @@ int main() {
 
         // Enable flips back to true after Disable finished -> Disable -> Enable fires via exitTime 1.0.
         anim::set_bool(ta, int32_t(h("Enable")), true);
-        step(1, 0.05f);
+        step(2, 0.05f);  // nt 1.25 -> 1.75: not yet
+        expect(current_state(ta) == h("Disable"), "toggle: Disable -> Enable waits for normalizedTime 2.0");
+        step(1, 0.05f);  // crosses 2.0
         expect(current_state(ta) == h("Enable"),
-               "toggle: Disable -> Enable with exitTime 1.0 fires after negative-speed Disable settles");
+               "toggle: Disable -> Enable with exitTime 1.0 fires at the next whole normalizedTime");
         step(4, 0.05f);
         expect(near(tsr->color.a, 1.0f), "toggle: re-entering Enable fades alpha back to 1.0");
 
@@ -1783,8 +1791,9 @@ int main() {
         delete fade;
     }
 
-    // 19. Any State -> B with exitTime >= 1, a held bool, a nonzero blend and canTransitionToSelf: the already-active
-    //     Any State transition must not restart itself every frame once past the exit time.
+    // 19. Any State -> B with exitTime 1, a held bool, a nonzero blend and canTransitionToSelf: the already-active
+    //     Any State transition must not restart itself every frame once past the exit time. An exit time of 1 is
+    //     reached at every whole normalized time (2.0 for the late bool).
     for (int sub = 0; sub < 2; sub++) {
         AnimationClip* ca = event_clip("AnyA", 1.0f, false, {});
         AnimationClip* cb = event_clip("AnyB", 1.0f, false, {});
@@ -1801,7 +1810,9 @@ int main() {
         if (sub == 0) {
             step(6, 0.2f);  // A at nt = 1.2 with Go false
             anim::set_bool(x, int32_t(h("Go")), true);
-            step(1, 0.1f);  // starts blend at progress 0
+            step(1, 0.7f);  // 1.9: no crossing yet
+            expect(!anim::is_in_transition(x, 0), "any-state exitTime 1 (late bool): nothing before the next crossing");
+            step(1, 0.2f);  // crosses 2.0 -> 2.1
         } else {
             anim::set_bool(x, int32_t(h("Go")), true);
             step(4, 0.2f);  // A at 0.8
@@ -1825,8 +1836,8 @@ int main() {
         anim::behaviour_enabled_changed(x);
     }
 
-    // 20. Persistent exitTime >= 1 eligibility applies only to non-looping states; looping states keep single-crossing
-    //     semantics for e >= 1 (both e = 1.0 and e = 2.5).
+    // 20. A condition that turns true after the exit time (conformance probe animator-exit-time): an exit time of 1 is
+    //     reached again at every whole normalized time, an exit time above 1 only once; looping or not alike.
     for (int loop_clip = 0; loop_clip < 2; loop_clip++) {
         for (float exit_t : {1.0f, 2.5f}) {
             AnimationClip* clip20 = event_clip("Clip20", 1.0f, loop_clip != 0, {});
@@ -1851,15 +1862,15 @@ int main() {
                                               : "non-looping e=1.0: fires when condition holds at crossing"));
             expect(current_state(late) == h("Src"), "late animator stays in Src while condition is false");
             anim::set_bool(late, int32_t(h("Go")), true);
-            step(6, 0.2f);  // well past exit_t
-            if (loop_clip) {
+            step(6, 0.2f);  // +1.2: over the next whole normalized time
+            if (exit_t > 2.0f) {
                 expect(current_state(late) == h("Src"),
-                       exit_t > 2.0f ? "looping e=2.5: late condition after crossing does not fire"
-                                     : "looping e=1.0: late condition after crossing does not fire");
+                       loop_clip ? "looping e=2.5: late condition after the crossing does not fire"
+                                 : "non-looping e=2.5: late condition after the crossing does not fire");
             } else {
                 expect(current_state(late) == h("Dst"),
-                       exit_t > 2.0f ? "non-looping e=2.5: late condition past exit time fires"
-                                     : "non-looping e=1.0: late condition past exit time fires");
+                       loop_clip ? "looping e=1.0: late condition fires at the next whole normalized time"
+                                 : "non-looping e=1.0: late condition fires at the next whole normalized time");
             }
             late->enabled = false;
             on_time->enabled = false;
