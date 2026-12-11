@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "animation/animation.h"
@@ -295,16 +294,10 @@ bool go_has_on_animator_move(GameObject* go) {
 
 namespace {
 
-std::unordered_set<uint64_t>& unbound_logged() {
-    static std::unordered_set<uint64_t> s;
-    return s;
-}
-
 void log_unbound(const Binding& b, const char* why) {
     const uint64_t key = (uint64_t(uint32_t(b.type_id)) << 40) ^ (uint64_t(b.custom_type) << 32) ^ b.attribute;
-    if (unbound_logged().insert(key).second)
-        RLOG("anim", "binding of class %d attribute %08x (custom %u%s) not animated: %s", b.type_id, b.attribute,
-             b.custom_type, b.is_pptr ? ", object" : "", why);
+    RLOG_ONCE_KEY("anim", key, "binding of class %d attribute %08x (custom %u%s) not animated: %s", b.type_id,
+                  b.attribute, b.custom_type, b.is_pptr ? ", object" : "", why);
 }
 
 }  // namespace

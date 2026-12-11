@@ -44,9 +44,8 @@ RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, applicat
     const language::SystemLanguage plat = static_cast<language::SystemLanguage>(platform::system_language());
     bool overridden = false, invalid = false;
     const language::SystemLanguage eff = language::resolve_system_language(plat, &overridden, &invalid);
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    static LogOnceFlag logged;
+    if (log_once_claim(logged)) {
         if (overridden) {
             RLOG("app", "Application.systemLanguage = %s (RADICAL_SYSTEM_LANGUAGE override; platform=%s)",
                  language::name(eff), language::name(plat));

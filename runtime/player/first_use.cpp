@@ -649,13 +649,9 @@ void scene_load_end(int32_t handle, const std::string& scene) {
                 // The objects' reserve before each variant too: a variant's parameters, program and its shader's
                 // decompressed segment are C heap. With the heap low it is left to its first draw, as before the list.
                 if (const int64_t free_heap = platform::c_heap_free_bytes(); free_heap >= 0 && free_heap < kKeepFree) {
-                    static bool logged = false;
-                    if (!logged) {
-                        logged = true;
-                        RWARN("first-use", "'%s': shader variants left to their first draw: %.1f MiB of C heap free, "
-                              "under the %lld MiB the preload keeps (logged once)", scene.c_str(),
-                              free_heap / 1048576.0, (long long)(kKeepFree >> 20));
-                    }
+                    RWARN_ONCE("first-use", "'%s': shader variants left to their first draw: %.1f MiB of C heap free, "
+                               "under the %lld MiB the preload keeps (logged once)", scene.c_str(),
+                               free_heap / 1048576.0, (long long)(kKeepFree >> 20));
                     variants_held_back++;
                     continue;
                 }
