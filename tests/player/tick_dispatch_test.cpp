@@ -244,10 +244,13 @@ GameObject* make_go(const char* name, bool active = true) {
     return go;
 }
 
-MonoBehaviour* attach_ticker(const char* label, FakeClass& cls, bool enabled = true) {
+// `order`: the script's execution order, set before it is enabled (it joins the tick lists when enabled, as its class's
+// order is known when Unity makes it).
+MonoBehaviour* attach_ticker(const char* label, FakeClass& cls, bool enabled = true, int32_t order = 0) {
     GameObject* go = make_go(label, true);
     MonoBehaviour* mb = player::create_script(go, as_il2cpp(&cls));
     if (Il2CppObject* w = managed::wrapper_of(mb)) g_wrapper_label[w] = label;
+    mb->execution_order = order;
     mb->enabled = false;
     if (enabled) player::set_behaviour_enabled(mb, true);
     return mb;
@@ -298,14 +301,12 @@ void on_scene_loaded(int32_t) {
 
     // Scenario 5: ScriptExecutionOrder + direct_void0 + exception isolation + SetActive(false) + rebind + lazy cctor.
     g_dir_throw = attach_ticker("DirThrow", g_direct_thrower, true);
-    g_dir_after_throw = attach_ticker("DirAfterThrow", g_direct_ticker, true);
+    g_dir_after_throw = attach_ticker("DirAfterThrow", g_direct_ticker, true, 5);
     g_dir_setactive_victim = attach_ticker("DirVictim", g_direct_ticker, true);
     g_dir_rebind = attach_ticker("DirRebind", g_direct_ticker, true);
     g_dir_lazy = attach_ticker("DirLazy", g_direct_lazy_cctor, true);
     // Created AFTER DirThrow/DirAfterThrow, but negative execution_order must run it FIRST.
-    g_dir_early_seo = attach_ticker("DirSeoEarly", g_direct_ticker, true);
-    g_dir_early_seo->execution_order = -10;
-    g_dir_after_throw->execution_order = 5;
+    g_dir_early_seo = attach_ticker("DirSeoEarly", g_direct_ticker, true, -10);
 }
 
 void on_controller_fixed_update() {

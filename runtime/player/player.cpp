@@ -454,27 +454,41 @@ ActiveTickList* active_tick_list_for(const MethodInfo* Messages::*which) {
     return nullptr;
 }
 
+// A script joins the FixedUpdate, Update and LateUpdate lists when it is enabled, started or not: as in Unity, a pass
+// that reaches one whose Start hasn't run yet starts it first (send_all_impl; tests/conformance fixed-start). The
+// OnRenderObject list takes it once it has started (note_tick_started).
 void note_tick_active(MonoBehaviour* mb) {
-    if (!mb || !mb->did_start || !mb->enabled_active || !listed_alive(mb) || mb->persistent_asset ||
-        !mb->game_object || mb->game_object->persistent_asset)
+    if (!mb || !mb->enabled_active || !listed_alive(mb) || mb->persistent_asset || !mb->game_object ||
+        mb->game_object->persistent_asset)
         return;
     Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
     if (!klass) {
         g_tick_lists.fixed_update.add(mb, nullptr, nullptr);
         g_tick_lists.update.add(mb, nullptr, nullptr);
         g_tick_lists.late_update.add(mb, nullptr, nullptr);
-        g_tick_lists.on_render_object.add(mb, nullptr, nullptr);
+        if (mb->did_start) g_tick_lists.on_render_object.add(mb, nullptr, nullptr);
         return;
     }
     const Messages& m = messages_of(klass);
     if (m.fixed_update) g_tick_lists.fixed_update.add(mb, m.fixed_update, m.fixed_update_slot, m.fixed_update_prof);
     if (m.update) g_tick_lists.update.add(mb, m.update, m.update_slot, m.update_prof);
     if (m.late_update) g_tick_lists.late_update.add(mb, m.late_update, m.late_update_slot, m.late_update_prof);
-    if (m.on_render_object) g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot);
+    if (m.on_render_object && mb->did_start)
+        g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot);
+}
+
+// A script has just started: it joins the OnRenderObject list (it is in the others since it was enabled).
+void note_tick_started(MonoBehaviour* mb) {
+    if (!mb || !mb->enabled_active || !listed_alive(mb) || mb->persistent_asset || !mb->game_object ||
+        mb->game_object->persistent_asset)
+        return;
+    Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+    const MethodInfo* oro = klass ? messages_of(klass).on_render_object : nullptr;
+    if (!klass || oro) g_tick_lists.on_render_object.add(mb, oro, klass ? messages_of(klass).on_render_object_slot : nullptr);
 }
 
 void note_tick_inactive(MonoBehaviour* mb) {
-    if (!mb || !mb->did_start) return;
+    if (!mb) return;
     const uint8_t mask = mb->tick_mask;
     if (!mask) return;
     if (mask & kTickBitFixedUpdate) g_tick_lists.fixed_update.mark_dirty();
@@ -621,7 +635,7 @@ void awake_and_enable(MonoBehaviour* mb) {
         if (can_enable) {
             mb->enabled_active = true;
             mb->enable_seq = ++g_enable_seq;
-            if (mb->did_start) note_tick_active(mb);
+            note_tick_active(mb);
             enqueue_pending_start(mb);
         }
         return;
@@ -643,7 +657,7 @@ void awake_and_enable(MonoBehaviour* mb) {
         active_in_hierarchy(mb->game_object)) {
         mb->enabled_active = true;
         mb->enable_seq = ++g_enable_seq;
-        if (mb->did_start) note_tick_active(mb);
+        note_tick_active(mb);
         if (m.on_enable) {
             const char* phase_name = report::message_slot_name(m.on_enable_slot);
             icalls::set_phase(phase_name, std::strlen(phase_name));
@@ -2072,6 +2086,22 @@ void update_directors(const std::string& where) {
     }
 }
 
+// Sends a pending script its Start (from a Start pass, or from the first FixedUpdate, Update or LateUpdate pass that
+// reaches it before one: send_all_impl). The caller checked it is alive, enabled and start_pending.
+void start_script(MonoBehaviour* mb, const char* where) {
+    mb->start_pending = false;
+    mb->did_start = true;
+    note_tick_started(mb);
+    const Messages& m = messages_of(mb->managed_class);
+    if (!m.start) return;
+    char phase_buf[256];
+    const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s %s", where, report::message_slot_name(m.start_slot));
+    const size_t len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
+    icalls::PhaseScope start_phase(phase_buf, len);
+    // `IEnumerator Start` runs as a coroutine.
+    send_slot(mb, m.start, m.start_slot, nullptr, "Start", m.start_prof);
+}
+
 void run_pending_starts(const std::string& where) {
     if (g_pending_starts.empty()) return;
     // A script's Start can queue more (Instantiate, SetActive, AddComponent): they start in this pass too, after the
@@ -2108,18 +2138,7 @@ void run_pending_starts(const std::string& where) {
         for (const PendingStart& c : s_batch) {
             MonoBehaviour* mb = resolve_mb_fast(c.mb, c.id, epoch0);
             if (!mb || !listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
-            mb->start_pending = false;
-            mb->did_start = true;
-            note_tick_active(mb);
-            const Messages& m = messages_of(mb->managed_class);
-            if (!m.start) continue;
-            char phase_buf[256];
-            const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s %s", where.c_str(),
-                                        report::message_slot_name(m.start_slot));
-            const size_t len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
-            icalls::PhaseScope start_phase(phase_buf, len);
-            // `IEnumerator Start` runs as a coroutine.
-            send_slot(mb, m.start, m.start_slot, nullptr, "Start", m.start_prof);
+            start_script(mb, where.c_str());
         }
     }
     s_running = false;
@@ -2174,6 +2193,15 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
         if (from_tick) {
             if (!mb->enabled_active || mb->destroying || mb->destroyed || mb->enable_seq > pass_enable_seq)
                 [[unlikely]] continue;
+            // Enabled since the last Start pass (from a WaitForFixedUpdate coroutine, a coroutine after Update, a
+            // PlayerLoop system): Unity starts it here, just before its first message of this pass.
+            if (!mb->did_start) [[unlikely]] {
+                if (!mb->start_pending || !active_and_enabled(mb)) continue;
+                start_script(mb, where.c_str());
+                if (!mb->enabled_active || mb->destroying || mb->destroyed) continue;
+                phase_gen = icalls::set_phase(phase_buf, phase_len);
+                phase_set = true;
+            }
         } else {
             if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
         }

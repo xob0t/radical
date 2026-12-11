@@ -1,0 +1,5 @@
+{
+  "probe": "fixed-start",
+  "case": "loop-fixed",
+  "fps": 25
+}

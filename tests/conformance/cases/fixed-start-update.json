@@ -1,0 +1,5 @@
+{
+  "probe": "fixed-start",
+  "case": "update",
+  "fps": 25
+}
