@@ -3,6 +3,7 @@
 
     python -I tests/tools/gate_test.py <radical checkout>
 """
+import json
 import os
 import subprocess
 import sys
@@ -145,6 +146,97 @@ with tempfile.TemporaryDirectory() as tmp:
     res = gate.replay_result(moved, "g", "r", route, 3)
     expect(res["status"] == "DIFF" and res["first"] == 2 and any(n.startswith("run3:") for n in res["notes"])
            and "6017/6017/6461" in str(res["death"]), f"a moved run is a DIFF from its first differing frame: {res}")
+
+    # The base result cache's key: each field that decides a run's output moves it; the same inputs give the same key.
+    rroot = tmp / "routes"
+    rroot.mkdir()
+    (rroot / "in.txt").write_text("press A at 10\n")
+    (rroot / "calls.txt").write_text("# none\n")
+    pre = tmp / "prebuilt"
+    pre.mkdir()
+    (pre / "GameAssembly.dll").write_text("ga")
+    entry = {"env": {"RADICAL_FIXED_DT": "50"}, "traces": ["RUB_TRACE "], "death": "RUB_TRACE"}
+    route = {"input": "in.txt", "calls": "calls.txt", "frames": 100, "shots": [50]}
+    ga = {"dir": tmp / "ga", "key": "0123456789abcdef", "env": {"RUBINITE_FMOD_EVENTS": str(tmp / "nope")}}
+
+    def key(**kw):
+        a = dict(exe_key="exe1", ga=ga, game_build="gb1", schemas_id="s1", machine="m1", game="rubinite",
+                 entry=entry, route=route, route_root=rroot)
+        a.update(kw)
+        return gate.base_key(gate.base_key_fields(**a))
+
+    k0 = key()
+    expect(key() == k0, "the same inputs give the same base key")
+    moved = {"exe": key(exe_key="exe2"), "game build": key(game_build="gb2"), "schemas": key(schemas_id="s2"),
+             "machine": key(machine="m2"), "frames": key(route={**route, "frames": 101}),
+             "shots": key(route={**route, "shots": [51]}), "env": key(entry={**entry, "env": {"RADICAL_FIXED_DT": "1"}}),
+             "traces": key(entry={**entry, "traces": []}), "runtime": key(ga={**ga, "key": "fedcba9876543210"}),
+             "game": key(game="t2d")}
+    for what, k in moved.items():
+        expect(k != k0, f"a different {what} is a different base key")
+    (rroot / "in.txt").write_text("press A at 11\n")
+    expect(key() != k0, "an edited input file is a different base key")
+    (tmp / "nope").write_text("{}")
+    expect(gate.runtime_key(ga) != "0123456789abcdef staged ", "a staged file that appears changes the runtime key")
+    pga = {"dir": pre, "key": "prebuilt", "env": {}}
+    first = gate.runtime_key(pga)
+    os.utime(pre / "GameAssembly.dll", ns=(1, 1))
+    expect(gate.runtime_key(pga) != first, "a prebuilt GameAssembly rebuilt in place changes the runtime key")
+    expect(gate.run_code_version() == gate.run_code_version(), "the gate's run code version is stable")
+
+    # RunCache: publish keeps what compare() and the tools read; lookup and restore give it back.
+    rc = gate.RunCache(tmp / "runs", {})
+    run = tmp / "run-base"
+    (run / "work" / "run").mkdir(parents=True)
+    (run / "work" / "render").mkdir()
+    (run / "shots").mkdir()
+    (run / "work" / "run" / "radical.log").write_text("I Debug RUB_TRACE f=5 dead=True\n" * 50)
+    (run / "work" / "run" / "state.tsv").write_text("STATE f=1 h=aa\n")
+    (run / "work" / "run" / "frames.tsv").write_text("not kept\n")
+    (run / "work" / "render" / "shot-50-backbuffer.png").write_bytes(b"png")
+    (run / "shots" / "menu.png").write_bytes(b"own")
+    fresh = {"rc": 0, "log_lines": 50, "exceptions": 0, "traces": ["RUB_TRACE f=5 dead=True"], "death": 5,
+             "state": [(1, "aa")], "shots": {"shot-50-backbuffer.png": "h"}, "seconds": 3.0}
+    info = {"gate": "20261211-000000", "commit": "c" * 40, "game": "rubinite", "route": "r", "shot_dirs": ["shots"]}
+    expect(not rc.publish("rubinite", k0, {}, run, {**fresh, "rc": 3}, info), "a failed run is not cached")
+    expect(not rc.publish("rubinite", k0, {}, run, {**fresh, "rc": "timeout"}, info), "a timed-out run is not cached")
+    expect(rc.lookup("rubinite", k0) is None, "nothing cached yet")
+    expect(rc.publish("rubinite", k0, {"exe": "exe1"}, run, fresh, info), "a passing base run is published")
+    expect(not rc.publish("rubinite", k0, {}, run, {**fresh, "death": 6}, info), "a published entry is never rewritten")
+    hit = rc.lookup("rubinite", k0)
+    expect(hit is not None and hit["facts"]["death"] == 5 and hit["facts"]["state"] == [(1, "aa")]
+           and hit["meta"]["gate"] == "20261211-000000", f"lookup gives the first run's facts: {hit}")
+    expect(not any(".tmp-" in p.name for p in (tmp / "runs" / "rubinite").iterdir()), "publish leaves no private copy")
+    expect(rc.lookup("rubinite", key(exe_key="exe2")) is None, "another key misses")
+    back = tmp / "restored"
+    gate.RunCache.restore(hit, back)
+    got = sorted(p.relative_to(back).as_posix() for p in back.rglob("*") if p.is_file())
+    expect(got == ["cached.json", "shots/menu.png", "work/render/shot-50-backbuffer.png", "work/run/radical.log",
+                   "work/run/state.tsv"], f"restore writes the run's kept files: {got}")
+    expect((back / "work" / "run" / "radical.log").read_text() == (run / "work" / "run" / "radical.log").read_text(),
+           "the log comes back whole")
+    expect(gate.collect(back, {"traces": ["RUB_TRACE "], "death_prefix": "RUB_TRACE", "route": {"shot_dirs": ["shots"]}})
+           ["death"] == 5, "a restored run reads like the original")
+
+    # A mismatch retires the entry for good; publishing that key again is refused.
+    rc.mark_mismatch(hit["entry"], "differs")
+    expect(rc.lookup("rubinite", k0) is None, "an entry that disagreed with a fresh run is never read again")
+    expect(not rc.publish("rubinite", k0, {}, run, fresh, info), "a retired key is not published again")
+
+    # prune: entries past the age limit go, then the oldest past the size cap; fresh ones stay.
+    rc2 = gate.RunCache(tmp / "runs2", {})
+    for i, k in enumerate(("a" * 64, "b" * 64, "c" * 64)):
+        expect(rc2.publish("g", k, {}, run, fresh, info), f"publish {i}")
+        e = rc2.entry("g", k)
+        m = json.loads((e / "meta.json").read_text())
+        m["created"] = time.time() - (30 * 86400 if i == 0 else 100 - i)
+        (e / "meta.json").write_text(json.dumps(m))
+    expect(rc2.prune() == 1 and rc2.lookup("g", "a" * 64) is None and rc2.lookup("g", "b" * 64),
+           "an entry past max_days is pruned")
+    size = rc2.entries()[0][1]
+    rc2.max_bytes = size * 1.5
+    expect(rc2.prune() == 1 and rc2.lookup("g", "b" * 64) is None and rc2.lookup("g", "c" * 64),
+           "past the size cap, the oldest goes first")
 
 print("gate tests: " + ("ok" if not failed else f"{failed} failed"))
 sys.exit(1 if failed else 0)
