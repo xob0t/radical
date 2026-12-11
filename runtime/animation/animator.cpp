@@ -15,6 +15,7 @@
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "assets/asset_objects.h"
+#include "core/det_math.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -484,9 +485,9 @@ using unity_math::kDeg2Rad;
 
 Quaternion euler_to_quat(float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
-    const Quaternion qx{std::sin(hx), 0, 0, std::cos(hx)};
-    const Quaternion qy{0, std::sin(hy), 0, std::cos(hy)};
-    const Quaternion qz{0, 0, std::sin(hz), std::cos(hz)};
+    const Quaternion qx{detmath::sin(hx), 0, 0, detmath::cos(hx)};
+    const Quaternion qy{0, detmath::sin(hy), 0, detmath::cos(hy)};
+    const Quaternion qz{0, 0, detmath::sin(hz), detmath::cos(hz)};
     return qy * qx * qz;  // Unity's Euler order: z, then x, then y
 }
 
@@ -680,13 +681,13 @@ void blend_weights_simple_2d(const AnimatorRuntime& rt, const BlendNode& n, floa
             for (size_t i = 0; i < k; i++) w[i] = 1.0f / float(k);
         return;
     }
-    const float pa = std::atan2(py, px);
+    const float pa = detmath::atan2(py, px);
     // The children just before and just after the input's angle (counter-clockwise).
     int32_t a = -1, b = -1;
     float best_a = FLT_MAX, best_b = FLT_MAX;
     for (size_t i = 0; i < k; i++) {
         if (int32_t(i) == center) continue;
-        const float ca = std::atan2(n.positions[i].y, n.positions[i].x);
+        const float ca = detmath::atan2(n.positions[i].y, n.positions[i].x);
         float before = pa - ca;
         while (before < 0) before += 6.2831853f;
         while (before >= 6.2831853f) before -= 6.2831853f;
@@ -4598,7 +4599,7 @@ void set_float_damp(Animator* a, int32_t hash, float v, float damp_time, float d
         return;
     }
     // Critically damped towards the target, as Unity's damper does over one step.
-    const float k = 1.0f - std::exp(-delta_time / damp_time);
+    const float k = 1.0f - detmath::exp(-delta_time / damp_time);
     cur += (v - cur) * k;
 }
 

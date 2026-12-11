@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "core/det_math.h"
 #include "core/log.h"
 #include "particles/math.h"
 #include "particles/internal.h"
@@ -322,7 +323,7 @@ Vector3 random_unit(Rand& r) {
     const float z = r.value() * 2 - 1;
     const float a = r.value() * 2 * kPi;
     const float s = std::sqrt(std::max(0.0f, 1 - z * z));
-    return {s * std::cos(a), s * std::sin(a), z};
+    return {s * detmath::cos(a), s * detmath::sin(a), z};
 }
 
 // A [0, 1) fraction for an arc or radius in its mode: Random, Loop, PingPong, BurstSpread; snapped to `spread`.
@@ -352,8 +353,8 @@ Quaternion euler_deg(Vector3 e) {
     // Quaternion.Euler: z, then x, then y.
     auto axis = [](float deg, int a) {
         const float h = deg * kDeg2Rad * 0.5f;
-        Quaternion q{0, 0, 0, std::cos(h)};
-        (&q.x)[a] = std::sin(h);
+        Quaternion q{0, 0, 0, detmath::cos(h)};
+        (&q.x)[a] = detmath::sin(h);
         return q;
     };
     return axis(e.y, 1) * axis(e.x, 0) * axis(e.z, 2);
@@ -390,7 +391,7 @@ void prepare_shape(const ShapeModule& s, PreparedShape& out) {
     switch (s.type) {
         case kSphere:
         case kHemisphere:
-            if (out.thick > 0.0f && out.thick < 1.0f) out.inner_dim3 = std::pow(1.0f - out.thick, 3.0f);
+            if (out.thick > 0.0f && out.thick < 1.0f) out.inner_dim3 = detmath::pow(1.0f - out.thick, 3.0f);
             break;
         case kCone:
         case kConeShell:
@@ -398,11 +399,11 @@ void prepare_shape(const ShapeModule& s, PreparedShape& out) {
         case kConeVolumeShell:
             out.cone_angle_rad = std::clamp(s.angle, 0.0f, 90.0f) * kDeg2Rad;
             if ((s.type == kCone || s.type == kConeVolume) && out.thick > 0.0f && out.thick < 1.0f)
-                out.inner_dim2 = std::pow(1.0f - out.thick, 2.0f);
+                out.inner_dim2 = detmath::pow(1.0f - out.thick, 2.0f);
             break;
         case kCircle:
         case kDonut:
-            if (out.thick > 0.0f && out.thick < 1.0f) out.inner_dim2 = std::pow(1.0f - out.thick, 2.0f);
+            if (out.thick > 0.0f && out.thick < 1.0f) out.inner_dim2 = detmath::pow(1.0f - out.thick, 2.0f);
             break;
         case kSprite:
         case kSpriteRenderer: {
@@ -440,7 +441,7 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
         const float u = s.radius.mode == 0 ? r.value() : multi_mode(s.radius, r, ps, index, count);
         if (ps_shape.thick == 0.0f) return 1.0f;
         const float inner = (dim == 2) ? ps_shape.inner_dim2 : ps_shape.inner_dim3;
-        return std::pow(inner + (1.0f - inner) * u, 1.0f / float(dim));
+        return detmath::pow(inner + (1.0f - inner) * u, 1.0f / float(dim));
     };
     auto arc_angle = [&]() {
         const float f = multi_mode(s.arc, r, ps, index, count);
@@ -465,10 +466,10 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
             const float a = arc_angle();
             const bool shell = s.type == kConeShell || s.type == kConeVolumeShell;
             const float f = radial_fraction(2, shell);
-            const float ca = std::cos(a), sa = std::sin(a);
+            const float ca = detmath::cos(a), sa = detmath::sin(a);
             const float tilt = ps_shape.cone_angle_rad * f;
-            const float st = (tilt == 0.0f) ? 0.0f : std::sin(tilt);
-            const float ct = (tilt == 0.0f) ? 1.0f : std::cos(tilt);
+            const float st = (tilt == 0.0f) ? 0.0f : detmath::sin(tilt);
+            const float ct = (tilt == 0.0f) ? 1.0f : detmath::cos(tilt);
             dir = {ca * st, sa * st, ct};
             pos = {ca * radius * f, sa * radius * f, 0};
             if (s.type == kConeVolume || s.type == kConeVolumeShell) pos = pos + dir * (s.length * r.value());
@@ -478,7 +479,7 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
         case kCircleEdge: {
             const float a = arc_angle();
             const float f = radial_fraction(2, s.type == kCircleEdge);
-            const Vector3 d{std::cos(a), std::sin(a), 0};
+            const Vector3 d{detmath::cos(a), detmath::sin(a), 0};
             pos = d * (radius * f);
             dir = d;
             break;
@@ -491,10 +492,10 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
         }
         case kDonut: {
             const float a = arc_angle();
-            const Vector3 ring{std::cos(a), std::sin(a), 0};
+            const Vector3 ring{detmath::cos(a), detmath::sin(a), 0};
             const float b = r.value() * 2 * kPi;
             const float tube = s.donut_radius * radial_fraction(2, false);
-            const Vector3 off = ring * (std::cos(b) * tube) + Vector3{0, 0, std::sin(b) * tube};
+            const Vector3 off = ring * (detmath::cos(b) * tube) + Vector3{0, 0, detmath::sin(b) * tube};
             pos = ring * radius + off;
             const float len = length(off);
             dir = len > 1e-6f ? off * (1.0f / len) : ring;
@@ -768,7 +769,7 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     }
     if (inherit_size) p.start_size = mul(p.start_size, *inherit_size);
     p.rotation = eval_with_rng(m.start_rotation, tn, r);
-    if (sp.align_to_dir) p.rotation += std::atan2(sdir.x, sdir.y);
+    if (sp.align_to_dir) p.rotation += detmath::atan2(sdir.x, sdir.y);
     if (sp.start_color_const && inherit_color == 0xffffffffu) {
         r.next();
         p.start_color = sp.start_color_packed;
@@ -1008,16 +1009,16 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.vel_orb_y = vel.orbital_y.scalar;
             pu.vel_orb_z = vel.orbital_z.scalar;
             if (pu.vel_orb_x != 0) {
-                pu.vel_orb_cx = std::cos(pu.vel_orb_x * dt);
-                pu.vel_orb_sx = std::sin(pu.vel_orb_x * dt);
+                pu.vel_orb_cx = detmath::cos(pu.vel_orb_x * dt);
+                pu.vel_orb_sx = detmath::sin(pu.vel_orb_x * dt);
             }
             if (pu.vel_orb_y != 0) {
-                pu.vel_orb_cy = std::cos(pu.vel_orb_y * dt);
-                pu.vel_orb_sy = std::sin(pu.vel_orb_y * dt);
+                pu.vel_orb_cy = detmath::cos(pu.vel_orb_y * dt);
+                pu.vel_orb_sy = detmath::sin(pu.vel_orb_y * dt);
             }
             if (pu.vel_orb_z != 0) {
-                pu.vel_orb_cz = std::cos(pu.vel_orb_z * dt);
-                pu.vel_orb_sz = std::sin(pu.vel_orb_z * dt);
+                pu.vel_orb_cz = detmath::cos(pu.vel_orb_z * dt);
+                pu.vel_orb_sz = detmath::sin(pu.vel_orb_z * dt);
             }
         }
         pu.vel_has_rad = !is_const_zero(vel.radial);
@@ -1052,7 +1053,7 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
 
     if (pu.lim) {
         const LimitVelocityModule& lim = *pu.lim;
-        pu.limit_dampen = 1 - std::pow(1 - std::clamp(lim.dampen, 0.0f, 1.0f), dt * 30.0f);
+        pu.limit_dampen = 1 - detmath::pow(1 - std::clamp(lim.dampen, 0.0f, 1.0f), dt * 30.0f);
         pu.lim_mag_const = lim.magnitude.mode == kConstant;
         pu.lim_mag_val = pu.lim_mag_const ? lim.magnitude.scalar : 0.0f;
         pu.lim_drag_const = lim.drag.mode == kConstant;
@@ -1255,7 +1256,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                             Vector3 rel = p.position - ctr;
                             auto turn = [&](float a, int axis) {
                                 if (a == 0) return;
-                                const float ca = std::cos(a * dt), sa = std::sin(a * dt);
+                                const float ca = detmath::cos(a * dt), sa = detmath::sin(a * dt);
                                 float* q = &rel.x;
                                 const int i0 = (axis + 1) % 3, i1 = (axis + 2) % 3;
                                 const float a0 = q[i0], a1 = q[i1];

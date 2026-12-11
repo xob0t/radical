@@ -14,6 +14,7 @@
 #include "assets/assets.h"
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
+#include "core/det_math.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -301,8 +302,8 @@ Affine relative_to(const Pose& pose, const Affine& m) {
     uint32_t bits;
     std::memcpy(&bits, &pose.angle, sizeof(bits));
     if (!have || bits != last_bits) {
-        last_c = std::cos(pose.angle);
-        last_s = std::sin(pose.angle);
+        last_c = detmath::cos(pose.angle);
+        last_s = detmath::sin(pose.angle);
         last_bits = bits;
         have = true;
     }
@@ -623,7 +624,7 @@ Affine world_affine(const Transform* t) {
 Pose transform_pose(const Transform* t) {
     const Vector3 p = t->position();
     const Vector3 x = rotate(t->rotation(), {1, 0, 0});
-    return {p.x, p.y, (x.x == 0 && x.y == 0) ? 0.0f : std::atan2(x.y, x.x)};
+    return {p.x, p.y, (x.x == 0 && x.y == 0) ? 0.0f : detmath::atan2(x.y, x.x)};
 }
 
 namespace {
@@ -682,7 +683,7 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     }
     const float delta = wrap_angle(angle - now.angle);
     if (std::fabs(delta) > 1e-6f) {
-        const Quaternion q{0, 0, std::sin(delta * 0.5f), std::cos(delta * 0.5f)};
+        const Quaternion q{0, 0, detmath::sin(delta * 0.5f), detmath::cos(delta * 0.5f)};
         t->set_rotation(q * t->rotation());
     }
     const Pose next_synced{p.x, p.y, wrap_angle(angle)};
@@ -723,7 +724,7 @@ void resolve_material(Collider2D* c, Rigidbody2D* rb) {
     c->bounce_combine = m ? m->bounce_combine : Maximum;
 }
 
-float scale_of(const Affine& m, bool x) { return x ? std::hypot(m.a, m.b) : std::hypot(m.c, m.d); }
+float scale_of(const Affine& m, bool x) { return x ? detmath::hypot(m.a, m.b) : detmath::hypot(m.c, m.d); }
 
 b2Vec2 to_b2(Vector2 v) { return {v.x, v.y}; }
 
@@ -783,7 +784,7 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, 
             const Vector2 center = m.apply(c->offset);
             // The capsule's axis in body space: the collider's local Y (vertical) or X, normalized.
             Vector2 axis = vertical ? Vector2{m.c, m.d} : Vector2{m.a, m.b};
-            const float len = std::hypot(axis.x, axis.y);
+            const float len = detmath::hypot(axis.x, axis.y);
             if (len > 0) axis = {axis.x / len, axis.y / len};
             if (half <= b2_linearSlop) {
                 if (!circle(center, r)) dropped = true;
@@ -1244,7 +1245,7 @@ Vector2 body_anchor(const Transform* t, Vector2 p) {
     const Affine w = world_affine(t);
     const float angle = transform_pose(t).angle;
     const float x = w.a * p.x + w.c * p.y, y = w.b * p.x + w.d * p.y;
-    const float c = std::cos(angle), s = std::sin(angle);
+    const float c = detmath::cos(angle), s = detmath::sin(angle);
     return {c * x + s * y, -s * x + c * y};
 }
 
@@ -1639,8 +1640,8 @@ public:
             const b2Vec2 out = side == 0 ? wm.normal : -wm.normal;  // from the platform toward the other collider
             Transform* t = transform_of(plat);
             const float up_angle = (t ? transform_pose(t).angle : 0.0f) + (e->rotational_offset + 90.0f) * kDeg;
-            const b2Vec2 up{std::cos(up_angle), std::sin(up_angle)};
-            const float ang = std::acos(std::clamp(b2Dot(out, up), -1.0f, 1.0f)) / kDeg;
+            const b2Vec2 up{detmath::cos(up_angle), detmath::sin(up_angle)};
+            const float ang = detmath::acos(std::clamp(b2Dot(out, up), -1.0f, 1.0f)) / kDeg;
             if (e->use_one_way) {
                 // Decided at first touch and kept until the colliders part: a body coming up from below passes all
                 // the way through instead of being pushed out half way.
@@ -1653,8 +1654,8 @@ public:
                 }
             }
             const b2Vec2 right{up.y, -up.x};
-            const float to_side = std::min(std::acos(std::clamp(b2Dot(out, right), -1.0f, 1.0f)),
-                                           std::acos(std::clamp(-b2Dot(out, right), -1.0f, 1.0f))) / kDeg;
+            const float to_side = std::min(detmath::acos(std::clamp(b2Dot(out, right), -1.0f, 1.0f)),
+                                           detmath::acos(std::clamp(-b2Dot(out, right), -1.0f, 1.0f))) / kDeg;
             if (to_side <= e->side_arc * 0.5f) {
                 if (!e->use_side_friction) ct->SetFriction(0);
                 if (!e->use_side_bounce) ct->SetRestitution(0);
@@ -3381,7 +3382,7 @@ void set_body_angle(Rigidbody2D* rb, float radians) {
     if (!rb->body) {
         if (Transform* t = transform_of(rb)) {
             const float d = wrap_angle(radians - transform_pose(t).angle);
-            t->set_rotation(Quaternion{0, 0, std::sin(d * 0.5f), std::cos(d * 0.5f)} * t->rotation());
+            t->set_rotation(Quaternion{0, 0, detmath::sin(d * 0.5f), detmath::cos(d * 0.5f)} * t->rotation());
         }
         return;
     }

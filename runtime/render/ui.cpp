@@ -12,6 +12,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/det_math.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "render/formats.h"
@@ -3476,7 +3477,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         float frustum_h = cam->orthographic
                               ? (2.0f * cam->orthographic_size)
                               : (2.0f * c->plane_distance *
-                                 std::tan(cam->field_of_view * 0.5f * 3.14159265358979f / 180.0f));
+                                 detmath::tan(cam->field_of_view * 0.5f * 3.14159265358979f / 180.0f));
         float world_scale = h > 1e-5f ? (frustum_h / h) : 1.0f;
         Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
         Vector3 cam_pos = ct ? ct->position() : Vector3{0, 0, 0};
