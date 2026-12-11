@@ -270,7 +270,9 @@ int main() {
         const double based = player::timeline_asset_duration(0, 0.0, 2.0);
         expect(based < 2.0 && based > 2.0 - 1e-9, "BasedOnClips: the duration is one tick before the clips' end");
         expect(player::timeline_asset_duration(1, 3.0, 2.0) == 3.0, "FixedLength: the duration is the fixed one");
-        expect(player::timeline_asset_duration(0, 0.0, 1e5) < 1e5, "a tick below precision still ends earlier");
+        // Timeline's DiscreteTime arithmetic: the end rounded to 1e-12 s ticks, one tick off (a float 59/60 s clip).
+        expect(player::timeline_asset_duration(0, 0.0, double(59.0f / 60.0f)) == double(983333349227LL) * 1e-12,
+               "BasedOnClips: in Timeline's ticks (0.983333349227 for a 59/60 s clip)");
         // One director per mode, each with a clip to the end and one that ends earlier, LeaveAsIs.
         for (int mode = 0; mode < 2; mode++) {
             auto* go_to_end = new GameObject();
