@@ -31,14 +31,26 @@ struct Lcg {
     }
 };
 
-// FNV-1a over every function's results (NaN payloads, which C leaves open, count as one NaN).
-inline uint64_t compute() {
+constexpr int kParts = 12;  // one per function below, in order
+constexpr const char* kPartNames[kParts] = {"sin", "cos", "tan", "atan", "atan2", "asin", "acos", "exp", "log", "pow",
+                                            "pow(-x,n)", "hypot"};
+
+// FNV-1a over every function's results (NaN payloads, which C leaves open, count as one NaN). With `parts`, also one
+// FNV-1a per function, to say which one differs.
+inline uint64_t compute(uint64_t* parts = nullptr) {
     uint64_t h = 14695981039346656037ull;
+    uint64_t p[kParts];
+    for (uint64_t& v : p) v = 14695981039346656037ull;
+    int k = 0;
     auto mix = [&](float f) {
         uint32_t u;
         std::memcpy(&u, &f, sizeof u);
         if (f != f) u = 0x7fc00000u;
-        for (int i = 0; i < 4; ++i) h = (h ^ ((u >> (8 * i)) & 0xff)) * 1099511628211ull;
+        for (int i = 0; i < 4; ++i) {
+            h = (h ^ ((u >> (8 * i)) & 0xff)) * 1099511628211ull;
+            p[k] = (p[k] ^ ((u >> (8 * i)) & 0xff)) * 1099511628211ull;
+        }
+        k = (k + 1) % kParts;
     };
     Lcg g{2026};
     for (int i = 0; i < 100000; ++i) {
@@ -46,11 +58,21 @@ inline uint64_t compute() {
         const float b = g.uniform(-4, 4), u = g.uniform(0, 1);
         float s, c;
         detmath::sincos(a, s, c);
-        mix(s), mix(c), mix(detmath::tan(a)), mix(detmath::atan(a)), mix(detmath::atan2(a, b));
-        mix(detmath::asin(u * 2 - 1)), mix(detmath::acos(u * 2 - 1)), mix(detmath::exp(b * 25));
-        mix(detmath::log(std::fabs(a))), mix(detmath::pow(u * 8, b * 6));
-        mix(detmath::pow(-u * 3, std::nearbyint(b * 5))), mix(detmath::hypot(a, b));
+        mix(s);
+        mix(c);
+        mix(detmath::tan(a));
+        mix(detmath::atan(a));
+        mix(detmath::atan2(a, b));
+        mix(detmath::asin(u * 2 - 1));
+        mix(detmath::acos(u * 2 - 1));
+        mix(detmath::exp(b * 25));
+        mix(detmath::log(std::fabs(a)));
+        mix(detmath::pow(u * 8, b * 6));
+        mix(detmath::pow(-u * 3, std::nearbyint(b * 5)));
+        mix(detmath::hypot(a, b));
     }
+    if (parts)
+        for (int j = 0; j < kParts; ++j) parts[j] = p[j];
     return h;
 }
 

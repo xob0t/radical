@@ -165,7 +165,10 @@ void sin_cos_agree_with_sincos() {
 }
 
 void platform_independent() {
-    const uint64_t d = dm::digest::compute();
+    uint64_t parts[dm::digest::kParts];
+    const uint64_t d = dm::digest::compute(parts);
+    for (int i = 0; i < dm::digest::kParts; ++i)
+        std::printf("digest %-9s %016" PRIx64 "\n", dm::digest::kPartNames[i], parts[i]);
     radical::test::check(d == dm::digest::kGolden, "digest of every function's results is 0x%016" PRIx64 " (want 0x%016" PRIx64
                          "): a change to det_math.cpp moved a result, or this platform computes differently",
                          d, dm::digest::kGolden);
