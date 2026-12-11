@@ -4,7 +4,7 @@ What a script needs to run `radical.exe` unattended and read what happened, for 
 
 ## Running radical.exe from a script
 
-Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` or `RADICAL_AUDIO=wav:<file>`, and always `--frames N`. `RADICAL_FIXED_DT=1` makes a run deterministic: every frame advances the clock by the same step.
+Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` or `RADICAL_AUDIO=wav:<file>`, and always `--frames N`. `RADICAL_FIXED_DT=1` makes a run deterministic: every frame advances the clock by the same step. In such a run the null mixer follows the frames too, as a WAV output does (`runtime/audio/audio.h`), so a sound ends on the same frame every run and what the game does when it ends replays; `RADICAL_AUDIO_CLOCK=realtime` puts it back on the wall clock.
 
 `tools/coverage/common.py` gives scripts the same rules:
 

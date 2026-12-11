@@ -495,6 +495,14 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
   # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.
   radical_add_test(audio_mixer SOURCES tests/audio/audio_mixer_test.cpp RUNTIME BUILD_DIR)
+  # Who drives the mixer by default (RADICAL_AUDIO_CLOCK): a deterministic run's null mixer follows the frames.
+  radical_add_test(audio_clock_default SOURCES tests/audio/audio_clock_default_test.cpp RUNTIME BUILD_DIR)
+  add_test(NAME audio_clock_default_fixed_null
+           COMMAND radical_audio_clock_default_test fixed-null
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_test(NAME audio_clock_default_fixed_realtime
+           COMMAND radical_audio_clock_default_test fixed-realtime
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # CreateFsb5Clip() sync vs async policies (pre-start, post-start, startup-failure fallbacks), TRACE=1, and handle release.
   radical_add_test(fsb5_clip_policy SOURCES tests/audio/fsb5_clip_policy_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME fsb5_clip_policy_frame_driven

@@ -24,6 +24,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "player/player.h"
+#include "player/timing.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
@@ -78,6 +79,10 @@ std::string env(const char* name) {
 struct Engine {
     bool tried = false;
     bool frame_driven = false;
+    // A frame-driven null output: what a real-time run does off the main thread (the mix, opening streams, reading
+    // the clips its loader reads) is left out of the frame's work (end_frame), so a deterministic run's frame times
+    // stay those of the game's own work.
+    bool off_main_excluded = false;
     std::string mode;
     std::unique_ptr<Mixer> mixer;
     std::unique_ptr<Output> output;  // frame-driven runs; real-time outputs live on the thread
@@ -188,6 +193,16 @@ const char* load_type_name(LoadType t) {
     return "?";
 }
 
+}  // namespace
+
+bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic) {
+    if (kind == "device" || kind == "device-silent") return false;  // a device keeps its own time
+    if (!clock.empty()) return clock == "frames";
+    return kind == "wav" || (kind == "null" && deterministic);
+}
+
+namespace {
+
 struct OutputConfig {
     std::string kind;
     std::string wav_path;
@@ -219,12 +234,13 @@ OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings
         kind = "null";
     }
     const std::string clock = env("RADICAL_AUDIO_CLOCK");
-    out.frame_driven = clock == "frames" || (clock.empty() && kind == "wav");
-    if (out.frame_driven && (kind == "device" || kind == "device-silent")) {
-        if (log_warnings)
-            RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
-        out.frame_driven = false;
-    }
+    const bool deterministic = player::timing::deterministic();
+    out.frame_driven = frame_driven_clock(kind, clock, deterministic);
+    if (log_warnings && clock == "frames" && !out.frame_driven)
+        RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
+    if (log_warnings && clock.empty() && kind == "null" && deterministic)
+        RLOG("audio", "deterministic run (RADICAL_FIXED_DT): the null mixer follows the frames "
+                      "(RADICAL_AUDIO_CLOCK=realtime for the wall clock)");
     out.kind = std::move(kind);
     return out;
 }
@@ -235,10 +251,11 @@ std::atomic<bool> g_fail_output_thread_for_tests{false};
 // - Pre-start clips (before start() has confirmed a running loader) always load synchronously via
 //   ClipAudio::from_sound() so they never stay Pending if start() falls back to frame-driven or fails
 //   to start its output, streamer, or loader thread.
-// - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, or a mixer that fell back to
-//   frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load synchronously.
-// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, or RADICAL_AUDIO=null
-//   with default clock, including under RADICAL_FIXED_DT) defer only the subsound payload read to loader_.
+// - Frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, RADICAL_AUDIO=null in a deterministic
+//   run, or a mixer that fell back to frame-driven / has no loader) and RADICAL_AUDIO_ASYNC_FSB5=0 always load
+//   synchronously.
+// - Wall-clock real-time runs with a confirmed loader thread (device, device-silent, RADICAL_AUDIO=null outside a
+//   deterministic run, or with RADICAL_AUDIO_CLOCK=realtime) defer only the subsound payload read to loader_.
 bool use_async_fsb5() {
     if (!async_fsb5_enabled()) return false;
     return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
@@ -256,6 +273,7 @@ void start() {
     const std::string& kind = out_cfg.kind;
     const std::string& wav_path = out_cfg.wav_path;
     g.frame_driven = out_cfg.frame_driven;
+    g.off_main_excluded = out_cfg.frame_driven && kind == "null";
     g.mode = kind;
 
     MixerConfig cfg;
@@ -666,6 +684,9 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
         profile::Scope timed(timed_loads);
         ClipAudio::ReadTimes t;
         const bool ok = audio->read(&t);
+        // A real-time run's loader reads this one (the clip streams or loads in the background).
+        if (g.off_main_excluded && g.mixer && (load_type == LoadType::Streaming || clip->load_in_background))
+            player::timing::exclude_from_frame_work(t.seconds);
         g_frame.clip_reads++;
         g_frame.read_seconds += t.seconds;
         g_frame.file_seconds += t.file_seconds;
@@ -707,8 +728,8 @@ FrameFigures take_frame() {
         f.primes = g.mixer->take_primes();
         f.waiting = g.mixer->waiting();
         const Mixer::MainOpens o = g.mixer->take_main_opens();
-        f.opens = o.opens;
-        f.open_seconds = o.seconds;
+        f.opens += o.opens;  // with end_frame's, in a frame-driven null run
+        f.open_seconds += o.seconds;
         f.file_seconds += o.file_seconds;
         int64_t delay = 0;
         g.mixer->take_starts(f.starts, delay);
@@ -896,8 +917,8 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
     const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
     // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
-    // loader), frame-driven capture (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames), startup-failure
-    // fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
+    // loader), frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, a deterministic null),
+    // startup-failure fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
     // header, bounds, and size validation above stays synchronous in all modes; only the payload read
     // is deferred once a real-time loader is running.
     const bool async_payload = !stream && use_async_fsb5();
@@ -924,7 +945,11 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
             RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
             return nullptr;
         }
+        const double t0 = platform::now();
         audio = ClipAudio::from_sound(clip_name, s, std::move(slice), load_type, &err);
+        // A real-time run's loader reads this payload (use_async_fsb5): not the frame's work (Engine).
+        if (g.off_main_excluded && g.mixer && async_fsb5_enabled())
+            player::timing::exclude_from_frame_work(platform::now() - t0);
         if (!audio) {
             RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());
             return nullptr;
@@ -975,6 +1000,16 @@ void end_frame(double dt) {
         feed_primes();
         return;
     }
+    const double t0 = platform::now();
+    // The frame's Play calls opened their streams on the main thread (the streamer's work in a real-time run). Their
+    // figures go to this frame's record (take_frame); those the mix opens below are timed as part of the mix.
+    if (g.off_main_excluded) {
+        const Mixer::MainOpens o = g.mixer->take_main_opens();
+        g_frame.opens += o.opens;
+        g_frame.open_seconds += o.seconds;
+        g_frame.file_seconds += o.file_seconds;
+        player::timing::exclude_from_frame_work(o.seconds);
+    }
     g.frame_time += dt;
     const int64_t target = int64_t(std::llround(g.frame_time * g.mixer->rate()));
     while (g.frames_fed < target) {
@@ -984,6 +1019,7 @@ void end_frame(double dt) {
         g.frames_fed += n;
     }
     g.mixer->collect();
+    if (g.off_main_excluded) player::timing::exclude_from_frame_work(platform::now() - t0);  // the output thread's mix
 }
 
 // The run's delays from a Play (or its scheduled time) to the voice's first sample, from the mixer's start records:
