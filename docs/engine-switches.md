@@ -1,0 +1,55 @@
+# Engine A/B and cache switches
+
+Some environment variables turn off one of the engine's caches, fast paths or prewarms. The engine then takes the older path that the cache replaced. They exist for A/B runs, which measure a cache's cost or check that it changes nothing, and for bisecting a rendering or physics difference. Every one is on by default, and a normal run sets none of them. The run inputs a script sets (input scripts, screenshots, traces, state hashes) are in [run-harness.md](run-harness.md).
+
+The parsers are not uniform, so the tables give each switch's exact rule:
+
+- **`=0`**: only the exact string `0` turns it off. `false`, `off` or an empty value leave it on.
+- **`0`/`off`/`false`**: any of those three exact strings turns it off. Other values, including an empty one, leave it on.
+- **leading `0`**: any value whose first character is `0` turns it off. An empty value leaves it on.
+
+"Read" says when the engine reads the variable. **Once** means the first time the path runs; the value is then kept in a static for the rest of the process, so changing the environment later has no effect. **Each call** means every time the operation runs.
+
+Some switches also have a test hook (`set_..._for_test`) that overrides the environment in unit tests.
+
+## Rendering
+
+| Variable | Off with | Read | What turning it off does | Reader |
+|---|---|---|---|---|
+| `RADICAL_BATCHING` | `=0` | once | Draws stop being merged into batches: the frame's batching (`renderer.cpp:2725`), material batching eligibility (`:4120`, `:4135`), tilemap bucketing (`draw_batching_enabled`, `tilemap.cpp:1279`) and canvas overlay compositing (`ui.cpp:4223`). | `runtime/render/renderer.cpp:1485` |
+| `RADICAL_DRAW_PLAN` | `=0` | once | Material draws without overridden properties stop using the per-material pass draw plan (`execute_pass_draw_plan`). They bind every pass through the general path (`draw_pass_resolved`). | `runtime/render/renderer.cpp:4508` |
+| `RADICAL_FRUSTUM_CULL` | `=0` | once | Cameras stop culling renderers against their frustum (`Frustum{}`), and every renderer on a visible layer is collected. | `runtime/render/sprite.cpp:522` |
+| `RADICAL_CULL_CACHE` | `=0` | once | The scene collector and the mask pass stop using the per-layer active-renderer indices and their culling-mask early-outs (`use_fast`). They collect from the class-wide renderer lists, refreshed every frame. This also turns off the static sprite batch cache and scan prefetching, which only run on the cached path. | `runtime/render/sprite.cpp:532` |
+| `RADICAL_CULL_PREFETCH` | `=0` | once | The cull and batching scans stop prefetching the next renderers' data. | `runtime/render/sprite.cpp:3244` |
+| `RADICAL_SPRITE_BATCH_EXTENDED` | `=0` | once (test hook) | `SpriteRenderer` CPU-transform batching goes back to axis-aligned sprites with non-`_Flip` shaders only. With it on, `_Flip` shaders such as `Sprites/Default` and general affine or rotated transforms batch too. | `runtime/render/sprite.cpp:1914` |
+| `RADICAL_SPRITE_STATIC_BATCH` | `=0` | once (test hook) | Stops keeping consecutive unchanged sprite runs in GPU buffers (`StaticSpriteBatchCache`, 1 MiB budget). They're rebuilt as transient batches every frame. | `runtime/render/sprite.cpp:1927` |
+| `RADICAL_SHAPE_CACHE` | `0`/`off`/`false` | once | A `SpriteShapeRenderer` whose geometry was committed with `Prepare()` stops drawing from its cached vertex and index buffers. Its geometry is validated and staged every frame. | `runtime/render/sprite.cpp:2590` |
+| `RADICAL_TILEMAP_ANIM_CACHE` | `0`/`off`/`false` | once (test hook) | Animated tilemap chunks stop keeping per-frame geometry snapshots (6 MiB GPU budget across all tilemaps) and rebuild when the animation frame changes. | `runtime/render/tilemap.cpp:62` |
+| `RADICAL_CANVAS_CACHE` | `=0` | once | uGUI canvases stop keeping their batched geometry between frames (`CanvasDrawCache`) and rebuild it every frame. This also stops overlay canvases being composited together. | `runtime/render/ui.cpp:568` |
+| `RADICAL_SCENE_PREWARM` | `0`/`off`/`false` | each call | Scene loads (and the first-use preload) stop uploading the textures that renderers reference ahead of time (`prewarm_objects_textures`, `prewarm_scene_textures`). Textures then upload on their first draw. | `runtime/render/scene_prewarm.cpp:39` |
+| `RADICAL_SHADER_PREWARM_POSTFX` | `=0` | once | Turns off post-process shader discovery during scene loads (shaders that a `PostProcessLayer` or `PostProcessResources` names, `runtime/assets/scene.cpp:441`) and their warm-up. It also stops the pre-creation of post-effect temporary render textures and the idle byte budget of the temporary pool: an idle temporary is then released after 15 frames (`renderer.cpp:253`). On the Vita it also turns off the lazy program layout of shaders that are loaded (`shader.cpp:2317`). | `runtime/render/shader.cpp:670` |
+| `RADICAL_SHADER_CACHE=<path>` or `=none` (Vita host) | `none` | at start-up | The precompiled GXP cache to use instead of the host config's `shader_cache` or the VPK's `app0:shader-cache.bin`. With `none`, no precompiled cache is used, and programs compile at run time. | `hosts/vita/game_main.cpp:1467` |
+
+## Physics2D
+
+| Variable | Off with | Read | What it does | Reader |
+|---|---|---|---|---|
+| `RADICAL_PHYSICS2D_SUBSTEP_CACHE` | leading `0` | once (test hook) | Turning it off drops the dirty-tracking caches across frames and sub-steps: the pose sync by transform/layer/shape generation, the incremental trigger pass and the cached overlap tests. Each step then rebuilds that state from scratch. | `runtime/physics2d/world.cpp:145` |
+| `RADICAL_PHYSICS2D_EVENT_HASH=1` or `=2` | off by default; empty or leading `0` | once | Diagnostic, not a cache. Logs a hash of the active contact pairs and of the delivered events. `1` logs only steps that have events, `2` logs every step, and either logs a final summary (`physics2d-hash`, `physics2d-delivered`). | `runtime/physics2d/world.cpp:3017` |
+
+## Assets and audio
+
+| Variable | Off with | Read | What turning it off does | Reader |
+|---|---|---|---|---|
+| `RADICAL_UNLOAD_UNUSED_ASSETS` | `=0` | each call | `Resources.UnloadUnusedAssets` and the engine's own scene-transition unloads free nothing. They only run the transition GC (`gc::collect_at_transition`). | `runtime/player/player.cpp:4846` |
+| `RADICAL_AUDIO_ASYNC_FSB5` | leading `0` | each call | A non-streaming `CreateFsb5Clip` reads its subsound on the main thread instead of the mixer's loader thread. The bank-path lookup cache is skipped too. Frame-driven runs (`RADICAL_AUDIO=wav:`, a deterministic null mixer) load synchronously whatever this is set to. | `runtime/audio/audio.cpp:167`, `:260`, `:489` |
+
+## Other switches parse differently
+
+Not every `RADICAL_*` variable follows these rules. `RADICAL_ANIM_TRACE` checks only that the variable is set (`runtime/animation/animator.cpp:2241`, `:3635`), so `RADICAL_ANIM_TRACE=0` still turns tracing on. Check the reader before setting a variable to `0`.
+
+## Adding or retiring a switch
+
+- A new switch keeps the new path on by default and logs once when it is turned off, as `RADICAL_BATCHING` does. Add it to this page in the same PR.
+- To check that a cache changes nothing, run the same route with and without the switch under `RADICAL_FIXED_DT` with `RADICAL_STATE_HASH=1` and screenshots, and compare the runs with `tools/state_diff.py` ([run-harness.md](run-harness.md#state-hash)). The gate ([gate.md](gate.md)) A/Bs builds, not switches.
+- Retire a switch only after deciding that its fallback path has no use left. Remove one path per PR, with a full gate and performance evidence for the path that stays. A port or a bench may still set the variable, so search the ports' scripts and docs too.

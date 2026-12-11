@@ -13,6 +13,8 @@ How the figures are taken:
 - **Draws** are device draws per frame in a level, averaged over the windows, with the worst window's maximum in brackets.
 - **CPU profiles** come from an external stack sampler at a 1 ms period on the main thread.
 
+To measure what one engine cache or fast path saves, turn it off with its switch ([engine-switches.md](engine-switches.md)) and compare interleaved runs with and without it.
+
 ## The engine changes these figures judged
 
 - **Compact meshes** (`render/compact-meshes`). Vertex channels and submesh indices are interned, immutable blobs (only the channels set, in their own format, indices 16-bit when they fit), shared between meshes with the same bytes; device copies are made per blob on first draw in a shared geometry pool. The pool writes spans with `WRITE_NO_OVERWRITE` maps, and a span is reused only after a GPU fence says the draws that read it are done. A first version wrote spans with `UpdateSubresource` into default-usage buffers, which a driver may copy or wait on while the GPU reads the buffer.

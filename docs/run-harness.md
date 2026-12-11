@@ -43,6 +43,8 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 
 Relative paths in these are resolved against the folder radical.exe is started from (AGENTS.md).
 
+The switches that turn off an engine cache, fast path or prewarm for an A/B run (`RADICAL_BATCHING`, `RADICAL_CULL_CACHE`, `RADICAL_PHYSICS2D_SUBSTEP_CACHE` and others) are in [engine-switches.md](engine-switches.md), with their defaults, how each is parsed and when it is read.
+
 ## What a run leaves
 
 Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), `run/frames.tsv` (per-frame times), `run/state.tsv` with `RADICAL_STATE_HASH`, the sandbox the game saved into (`sandbox/`), and the screenshots.
