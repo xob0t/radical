@@ -118,7 +118,7 @@ How the gate decides:
   - screenshots, byte for byte.
 
   `--work` puts its output under a port's `work/`, and `--build` names the recovered build.
-- **Helpers.** `tools/recovered/disasm.py` (capstone) reads the user's `GameAssembly.dll` at an address. `ILDump.exe` (built with the driver) prints a method's recovered IL, or a struct's layout and marshaling (`type:<name>`), to the console.
+- **Helpers.** `tools/recovered/disasm.py` (capstone) reads the user's `GameAssembly.dll` at an address. `tools/check_icall_names.py <GameAssembly.dll> <names>` checks that Radical binds icalls by the names an IL2CPP build resolves. It compares the icall name strings in the DLL (it only reads the file, never runs it) with the names `radical --dump-icalls <names>` writes, and reports the misses both ways under `work/icall-names` (`--prefix` picks the namespace, `UnityEngine.` by default). Run it when a new Unity version or a new reference build arrives. `ILDump.exe` (built with the driver) prints a method's recovered IL, or a struct's layout and marshaling (`type:<name>`), to the console.
 - **The run harness.** `tools/coverage/common.py` gives every tool that runs `radical.exe` the same rules: output only under the work folder, delete only folders it made, a clean child environment (hidden, silent, deterministic). `tools/coverage/nrbf.py` reads .NET BinaryFormatter saves. A port's scripts use both ([run-harness.md](run-harness.md)).
 
 ## Pointer size: x86
