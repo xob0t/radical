@@ -5,7 +5,8 @@
 // - MinMaxCurve and MinMaxGradient modes, curve evaluation;
 // - shapes: circle edge, sphere, hemisphere, box, edge, cone, rectangle, arc;
 // - gravity, velocity over lifetime, limit velocity, simulation space local and world, rate over distance;
-// - death sub-emitters; Play On Awake and deactivation; deterministic seeding (auto seed and a fixed seed);
+// - death sub-emitters; Play On Awake and deactivation; deterministic seeding (auto seed and a fixed seed), the same
+//   particles whatever order systems were made in, and distinct streams for clones of one prefab;
 // - a stop action is dropped when the system plays again; world-space emission spreads along the emitter's path;
 //   birth sub-emitters emit over time along their particle; a death sub-emitter's bursts wait for their time; the
 //   start frame is a fraction of the sheet; inherited velocity over sub-stepped frames; gravity random per particle;
@@ -562,6 +563,136 @@ int main() {
         expect(positions(7, false, 0) == positions(7, false, 0), "auto random seed: same run order, same particles");
         expect(positions(7, false, 0) != positions(8, false, 0), "auto random seed: another seed, other particles");
         expect(positions(1, true, 42) == positions(2, true, 42), "a fixed random seed ignores the auto seed");
+    }
+
+    // --- Seeds from stable identities, never load order ----------------------------------------------------------------
+    {
+        auto dump = [](const ParticleSystem* ps) {
+            std::string s = std::to_string(ps->particle_count()) + ":";
+            char buf[64];
+            for (const Particle& p : ps->particles) {
+                std::snprintf(buf, sizeof buf, "%.4f,%.4f,%.4f;", p.position.x, p.position.y, p.position.z);
+                s += buf;
+            }
+            return s;
+        };
+        auto random_sphere = [](SystemConfig& c) {
+            c.main.auto_random_seed = true;
+            c.shape.enabled = true;
+            c.shape.type = kSphere;
+            c.main.start_speed.mode = kTwoConstants;
+            c.main.start_speed.min_scalar = 1;
+            c.main.start_speed.scalar = 5;
+        };
+        auto drop = [](std::initializer_list<GameObject*> gos) {
+            for (GameObject* g : gos) player::set_active(g, false);
+            for (GameObject* g : gos) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+            flush_graveyard();
+        };
+        // A door whose particles die into a death sub-emitter that emits 1/s over 0.1 s: whether a death emits one
+        // particle or none is the schedule's phase, which comes from the seed (Mother Russia Bleeds' SubExplosionDoor).
+        // A scene load makes the systems in its data's order and plays them (Play On Awake) at the next update.
+        auto door = [&](bool sub_first, bool other_first) {
+            reset_auto_seed(77);
+            GameObject* other_go = nullptr;
+            if (other_first) {  // another system loads and plays before: the old process-wide stream moved on
+                other_go = make_go("Other");
+                auto* o = new ParticleSystem();
+                other_go->add_component(o);
+                random_sphere(o->edit());
+                o->edit().emission.rate_over_time = MinMaxCurve(20.0f);
+            }
+            GameObject* door_go = make_go("Door");
+            GameObject* sub_go = make_go("SubExplosionDoor");
+            sub_go->transform()->set_parent(door_go->transform(), false);
+            ParticleSystem *door_ps = nullptr, *sub_ps = nullptr;
+            for (int k = 0; k < 2; k++) {
+                auto* ps = new ParticleSystem();
+                if ((k == 0) == sub_first) {
+                    sub_go->add_component(ps);
+                    sub_ps = ps;
+                } else {
+                    door_go->add_component(ps);
+                    door_ps = ps;
+                }
+            }
+            SystemConfig& sc = sub_ps->edit();
+            random_sphere(sc);
+            sc.main.duration = 0.1f;
+            sc.main.looping = false;
+            sc.main.start_lifetime = MinMaxCurve(5.0f);
+            sc.emission.rate_over_time = MinMaxCurve(1.0f);
+            SystemConfig& dc = door_ps->edit();
+            random_sphere(dc);
+            dc.main.start_lifetime.mode = kTwoConstants;
+            dc.main.start_lifetime.min_scalar = 0.05f;
+            dc.main.start_lifetime.scalar = 0.3f;
+            dc.emission.rate_over_time = MinMaxCurve(100.0f);
+            dc.sub_emitters.ensure().enabled = true;
+            SubEmitter se;
+            se.system_id = sub_ps->instance_id;
+            se.type = 2;  // Death
+            dc.sub_emitters.ensure().emitters.push_back(se);
+            for (int f = 0; f < 50; f++) update(0.02f, 0.02f, 0.03f);
+            const std::string out = dump(door_ps) + "|" + dump(sub_ps);
+            drop({door_go, sub_go});
+            if (other_go) drop({other_go});
+            return out;
+        };
+        const std::string base = door(false, false);
+        expect(base.find("|0:") == std::string::npos, "stable seeds: the door's death sub-emitter emits");
+        expect(door(false, false) == base, "stable seeds: the same load replays the same particles");
+        expect(door(true, false) == base, "stable seeds: a sub-system made before its parent plays the same particles");
+        expect(door(false, true) == base, "stable seeds: another system loading first doesn't move these particles");
+        expect(door(true, true) == base, "stable seeds: both orders changed at once, the same particles");
+
+        // Clones of one prefab: each Play gets its own stream (the same place in the hierarchy, counted per play), and
+        // what else plays in between, or what was made before, doesn't move them.
+        auto clones = [&](bool noise) {
+            reset_auto_seed(91);
+            std::vector<GameObject*> made;
+            if (noise) {  // unrelated systems made and played first
+                for (int i = 0; i < 3; i++) {
+                    ParticleSystem* o = make_system("Noise");
+                    random_sphere(o->edit());
+                    play(o);
+                    made.push_back(o->game_object);
+                }
+            }
+            ParticleSystem* prefab = make_system("Spark");
+            random_sphere(prefab->edit());
+            prefab->edit().emission.rate_over_time = MinMaxCurve(50.0f);
+            made.push_back(prefab->game_object);
+            std::string out;
+            for (int i = 0; i < 2; i++) {
+                // Instantiate's clone: a GameObject named after the prefab, its system sharing the prefab's config.
+                GameObject* go = make_go("Spark(Clone)");
+                auto* ps = static_cast<ParticleSystem*>(clone_component(prefab));
+                go->add_component(ps);
+                reconcile(ps);
+                made.push_back(go);
+                if (noise) {
+                    ParticleSystem* o = make_system("Between");
+                    random_sphere(o->edit());
+                    play(o);
+                    made.push_back(o->game_object);
+                }
+                play(ps);
+                run(ps, 0.3f);
+                out += dump(ps) + "|";
+            }
+            for (GameObject* g : made) drop({g});
+            return out;
+        };
+        const std::string quiet = clones(false);
+        const size_t bar = quiet.find('|');
+        expect(quiet != "no clone" && bar != std::string::npos && quiet.substr(0, bar) != quiet.substr(bar + 1),
+               "stable seeds: two clones of one prefab play different particles");
+        expect(clones(true) == quiet, "stable seeds: clones' particles don't move with what else plays");
+        expect(clones(false) == quiet, "stable seeds: clones replay the same particles");
     }
 
     // --- Review fixes ------------------------------------------------------------------------------------------------

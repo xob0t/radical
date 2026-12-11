@@ -14,9 +14,13 @@
 //   it stops and clears it. Play, Stop, Pause, Clear, IsAlive and Simulate act on the system and, with children, on
 //   every ParticleSystem below it, as Unity's do.
 // - Every random value comes from the system's xorshift128 generator, seeded at Play from main.randomSeed or, with
-//   useAutoRandomSeed, from one process-wide generator with a fixed seed: runs that call Play in the same order (a
-//   fixed RADICAL_FIXED_DT run) emit the same particles. A particle's over-lifetime randoms (random between two curves)
-//   come from its own seed, so they stay fixed for its life.
+//   useAutoRandomSeed, from a hash of a fixed run seed, the system's place in the hierarchy (GameObject names, and
+//   the rank among same-named siblings) and how many times a system in that place has played. Unity picks a fresh
+//   random seed per Play there; Radical stays reproducible instead, and nothing in the seed follows load order,
+//   instance ids or addresses, so the same data plays the same particles on every platform. A particle's
+//   over-lifetime randoms (random between two curves) come from its own seed, so they stay fixed for its life; a
+//   sub-emission's from its parent particle's seed and the entry's place in the sub-emitters list. Sub-systems step
+//   after the systems that emit into them.
 // - Particles live in a per-system pool that grows (doubling) up to main.maxParticles and is never shrunk: no heap
 //   allocation per particle. Dead particles are swap-removed, as Unity's are.
 //
@@ -467,6 +471,8 @@ public:
     Rand rng;
     uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
     bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
+    uint8_t sub_depth = 0;       // sub-emitter nesting (0: not one): update() steps parents before their sub-systems
+    uint32_t seed_identity = 0;  // its place in the hierarchy, for auto random seeds (0 until its first Play)
     bool needs_prewarm = false;  // deferred from play() to the first update() so pooled objects can move first
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
@@ -559,7 +565,8 @@ void update(float delta_time, float unscaled_delta_time, float max_step);
 // Advances one system by dt seconds (one step, no stop actions): tests, prewarm and Simulate.
 void step(ParticleSystem* ps, float dt);
 
-// The process-wide generator that seeds useAutoRandomSeed systems at Play (tests reset it).
+// The run seed useAutoRandomSeed systems' seeds are made from, and forgets how many times each has played (tests
+// reset it).
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
 
 // Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).

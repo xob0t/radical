@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string_view>
+#include <unordered_map>
 
 #include "core/log.h"
 #include "particles/math.h"
@@ -238,15 +240,63 @@ enum Salt : uint32_t {
     kSaltNoiseStrength, kSaltGravity,
 };
 
-Rand g_auto_seed;
-bool g_auto_seed_init = false;
+// --- Auto random seeds ----------------------------------------------------------------------------------------------
+//
+// Unity seeds a useAutoRandomSeed system from a fresh random at every Play. Radical keeps runs reproducible instead:
+// the seed comes from the run's base seed, the system's place in the hierarchy (seed_identity) and how many times a
+// system with that place has played. Nothing in it follows load order, instance ids or addresses, so the same data
+// plays the same particles whatever order its objects loaded in, on every platform; and another system playing (or
+// not) elsewhere doesn't move this one's particles.
 
-uint32_t next_auto_seed() {
-    if (!g_auto_seed_init) {
-        g_auto_seed.seed(0x5eed1234u);
-        g_auto_seed_init = true;
+uint32_t g_auto_base = 0x5eed1234u;
+std::unordered_map<uint32_t, uint32_t> g_identity_plays;  // plays so far per seed_identity
+
+uint32_t hash_bytes(uint32_t h, std::string_view s) {
+    for (unsigned char ch : s) h = (h ^ ch) * 16777619u;  // FNV-1a
+    return h;
+}
+
+// The system's place in the hierarchy: its GameObject's name and each ancestor's, and, below a parent, how many
+// earlier siblings have the same name (Transform children keep their serialized order; roots have none Radical
+// keeps, and same-named roots or clones are told apart by their play count instead). Computed at its first Play.
+uint32_t seed_identity(ParticleSystem* ps) {
+    if (ps->seed_identity) return ps->seed_identity;
+    uint32_t h = 2166136261u;
+    const Transform* t = ps->game_object ? ps->game_object->transform() : nullptr;
+    for (int depth = 0; t && depth < 256; t = t->parent, depth++) {
+        const std::string_view name = t->game_object ? t->game_object->name.view() : std::string_view{};
+        h = hash_bytes(h, name);
+        uint32_t rank = 0;
+        if (t->parent) {
+            for (const Transform* sib : t->parent->children) {
+                if (sib == t) break;
+                if (sib && sib->game_object && sib->game_object->name.view() == name) rank++;
+            }
+        }
+        h = mix32(h ^ (rank * 0x9e3779b9u + 0x2f)) * 16777619u;  // a level's end: "a/b" never hashes as "ab"
     }
-    return g_auto_seed.next();
+    ps->seed_identity = h ? h : 1;
+    return ps->seed_identity;
+}
+
+uint32_t next_auto_seed(ParticleSystem* ps) {
+    const uint32_t id = seed_identity(ps);
+    const uint32_t n = g_identity_plays[id]++;
+    return mix32(g_auto_base ^ mix32(id ^ mix32(n + 0x51a7u)));
+}
+
+// --- Sub-emitter order -----------------------------------------------------------------------------------------------
+//
+// A sub-system steps after the systems that emit into it (as Unity updates sub-emitters after their parents), so
+// what a parent starts in a frame runs in the same frame whatever order the systems were made in.
+uint8_t g_max_sub_depth = 0;
+constexpr uint8_t kMaxSubDepth = 7;
+
+void note_sub_depth(ParticleSystem* sub, const ParticleSystem* parent) {
+    const uint8_t d = uint8_t(std::min<int>(parent->sub_depth + 1, kMaxSubDepth));
+    if (sub->sub_depth >= d) return;
+    sub->sub_depth = d;
+    g_max_sub_depth = std::max(g_max_sub_depth, d);
 }
 
 // --- Noise --------------------------------------------------------------------------------------------------------
@@ -661,6 +711,7 @@ void run_schedule(ParticleSystem* sub, const Frame& sf, PreparedSpawn& sp, float
 struct SubTarget {
     ParticleSystem* sys;
     const SubEmitter* entry;
+    uint32_t slot;  // the entry's place in the parent's list: what tells its randoms apart from its siblings'
     Frame frame;
     PreparedSpawn spawn;
 };
@@ -669,14 +720,18 @@ int resolve_subs(ParticleSystem* parent, int32_t type, SubTarget* out, int max) 
     const SystemConfig& c = parent->cfg();
     if (!c.sub_emitters || !c.sub_emitters.raw()->enabled) return 0;
     int n = 0;
-    for (const SubEmitter& e : c.sub_emitters.raw()->emitters) {
+    const std::vector<SubEmitter>& list = c.sub_emitters.raw()->emitters;
+    for (size_t slot = 0; slot < list.size(); slot++) {
+        const SubEmitter& e = list[slot];
         if (n >= max) break;
         if (e.type != type || !e.system_id) continue;
         auto* sub = dynamic_cast<ParticleSystem*>(find_object(e.system_id));
         if (!sub || sub->is_destroyed() || sub == parent || !sub->game_object || sub->persistent_asset) continue;
         sub->sub_emitter = true;
+        note_sub_depth(sub, parent);
         out[n].sys = sub;
         out[n].entry = &e;
+        out[n].slot = uint32_t(slot);
         out[n].spawn.ready = false;
         if (!make_frame(sub, out[n].frame)) continue;
         n++;
@@ -688,8 +743,10 @@ bool chosen(const SubEmitter& e, uint32_t seed, int index) {
     return e.probability >= 1 || rand01(seed, 0x50bu + uint32_t(index)) < e.probability;
 }
 
-SubSource source_of(const Particle& p, Vector3 from, Vector3 to, float dt, const SubEmitter& e) {
-    return {from, to, dt, p.seed ^ (uint32_t(e.system_id) * 0x9e3779b9u),
+// The sub-emission's seed: the parent particle's, told apart per entry by the entry's place in the list. Never the
+// sub-system's instance id: that follows load order, so the same data would replay differently.
+SubSource source_of(const Particle& p, Vector3 from, Vector3 to, float dt, const SubEmitter& e, uint32_t slot) {
+    return {from, to, dt, mix32(p.seed ^ mix32(0x50b5e000u + slot)),
             (e.properties & 1) ? p.start_color : 0xffffffffu,
             (e.properties & 2) ? p.start_size : Vector3{-1, -1, -1}};
 }
@@ -698,9 +755,9 @@ SubSource source_of(const Particle& p, Vector3 from, Vector3 to, float dt, const
 void start_death_subs(SubTarget* subs, int n, const Particle& p, Vector3 wp) {
     constexpr float kStart = 1e-6f;
     for (int i = 0; i < n; i++) {
-        if (!chosen(*subs[i].entry, p.seed, 100 + i)) continue;
+        if (!chosen(*subs[i].entry, p.seed, 100 + int(subs[i].slot))) continue;
         ParticleSystem* sub = subs[i].sys;
-        const SubSource src = source_of(p, wp, wp, 0, *subs[i].entry);
+        const SubSource src = source_of(p, wp, wp, 0, *subs[i].entry, subs[i].slot);
         run_schedule(sub, subs[i].frame, subs[i].spawn, 0, kStart, src);
         if (sub->sub_instances.size() < kMaxSubInstances)
             sub->sub_instances.push_back({wp, kStart, src.seed, src.color, src.size});
@@ -1373,9 +1430,9 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             const Vector3 from = f.to_world(pos_before), to = f.to_world(p.position);
             const float age_now = p.start_lifetime - p.lifetime;
             for (int k = 0; k < n_birth; k++) {
-                if (!chosen(*pu.birth[k].entry, s, k)) continue;
+                if (!chosen(*pu.birth[k].entry, s, int(pu.birth[k].slot))) continue;
                 run_schedule(pu.birth[k].sys, pu.birth[k].frame, pu.birth[k].spawn, age_before, age_now,
-                             source_of(p, from, to, dt, *pu.birth[k].entry));
+                             source_of(p, from, to, dt, *pu.birth[k].entry, pu.birth[k].slot));
             }
         }
         i++;
@@ -1429,7 +1486,7 @@ void restart_cycle(ParticleSystem* ps) {
     ps->rate_accum = 0;
     ps->distance_accum = 0;
     ps->burst_cycles_done.assign(c.emission.bursts.size(), 0);
-    ps->rng.seed(c.main.auto_random_seed ? next_auto_seed() : c.main.random_seed);
+    ps->rng.seed(c.main.auto_random_seed ? next_auto_seed(ps) : c.main.random_seed);
     ps->delay_left = std::max(0.0f, c.main.start_delay.eval(0, ps->rng.value()));
     ps->emitted_total = 0;
     ps->generation++;
@@ -1633,8 +1690,8 @@ SystemConfig& ParticleSystem::edit() {
 }
 
 void reset_auto_seed(uint32_t seed) {
-    g_auto_seed.seed(seed);
-    g_auto_seed_init = true;
+    g_auto_base = seed;
+    g_identity_plays.clear();
 }
 
 // --- Playback -----------------------------------------------------------------------------------------------------
@@ -1660,20 +1717,24 @@ std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children) {
 
 namespace {
 
-// Whether a ParticleSystem above `ps` lists it among its sub-emitters (Unity never plays those on their own).
-bool listed_as_sub_emitter(const ParticleSystem* ps) {
+// How deep `ps` sits in a chain of sub-emitters listed by the ParticleSystems above it: 0 when none lists it (Unity
+// never plays a listed one on its own), 1 under a parent no one lists, and so on.
+uint8_t listed_sub_depth(const ParticleSystem* ps, int guard = 0) {
+    if (guard >= kMaxSubDepth) return kMaxSubDepth;
     const Transform* t = ps->game_object ? ps->game_object->transform() : nullptr;
     for (t = t ? t->parent : nullptr; t; t = t->parent) {
         if (!t->game_object) continue;
         for (const Component* c : t->game_object->components) {
-            if (!c || c->class_id != ClassID::ParticleSystem) continue;
-            const auto& subs = static_cast<const ParticleSystem*>(c)->cfg().sub_emitters;
+            if (!c || c->is_destroyed() || c->class_id != ClassID::ParticleSystem) continue;
+            const auto* parent = static_cast<const ParticleSystem*>(c);
+            const auto& subs = parent->cfg().sub_emitters;
             if (!subs) continue;
             for (const SubEmitter& e : subs.raw()->emitters)
-                if (e.system_id == ps->instance_id) return true;
+                if (e.system_id == ps->instance_id)
+                    return uint8_t(std::min<int>(1 + listed_sub_depth(parent, guard + 1), kMaxSubDepth));
         }
     }
-    return false;
+    return 0;
 }
 
 }  // namespace
@@ -1690,7 +1751,11 @@ void reconcile(ParticleSystem* ps) {
                 g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
             }
         }
-        ps->sub_emitter = listed_as_sub_emitter(ps);
+        if (const uint8_t depth = listed_sub_depth(ps)) {
+            ps->sub_emitter = true;
+            ps->sub_depth = std::max(ps->sub_depth, depth);
+            g_max_sub_depth = std::max(g_max_sub_depth, ps->sub_depth);
+        }
         ps->was_active = now;
         set_listed_active(ps, now);
         if (now && ps->cfg().main.play_on_awake) play(ps);
@@ -2009,7 +2074,16 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
     if (g_active.empty() && g_stop_actions.empty()) return;  // a game without live particles pays nothing more
 
     // A copy: a step can't change the list (stop actions wait), but reconcile() can drop the system it checks.
-    g_active_scratch.assign(g_active.begin(), g_active.end());
+    if (g_max_sub_depth == 0) {
+        g_active_scratch.assign(g_active.begin(), g_active.end());
+    } else {
+        // Parents before their sub-systems: by sub-emitter depth, in list order within one depth. Ordered before
+        // stepping, so a depth a parent's step raises waits for the next frame instead of stepping a system twice.
+        g_active_scratch.clear();
+        for (uint8_t d = 0; d <= g_max_sub_depth; d++)
+            for (ParticleSystem* ps : g_active)
+                if (ps->sub_depth == d) g_active_scratch.push_back(ps);
+    }
     for (ParticleSystem* ps : g_active_scratch) {
         if (ps->active_slot < 0 || !simulated(ps)) continue;
         reconcile(ps);
