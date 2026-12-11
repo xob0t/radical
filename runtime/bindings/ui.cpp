@@ -2,13 +2,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "assets/settings.h"
+#include "bindings/managed_list.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "text/layout.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -543,6 +546,97 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetSecondaryTexture_Injected(System.I
     if (size_t(index) >= sec.size()) sec.resize(size_t(index) + 1);
     sec[size_t(index)].name = managed::to_utf8(name);
     sec[size_t(index)].texture = object_cast<Texture>(tex);
+}
+
+// --- CanvasRenderer's UIVertex streams --------------------------------------------------------------------------------
+// uGUI's VertexHelper keeps a mesh as one list per channel plus indices; a mesh effect (Shadow, Outline,
+// PositionAsUV1, a game's own BaseMeshEffect) reads it as a triangle list of UIVertex (GetUIVertexStream ->
+// CreateUIVertexStream) and writes it back (AddUIVertexTriangleStream -> SplitUIVertexStreams). As Unity's: each
+// output list is replaced, sized to the vertices; a missing channel reads as zero.
+namespace {
+
+using text::UIVertex;
+struct V3 {
+    float v[3];
+};
+struct V4 {
+    float v[4];
+};
+struct C32 {
+    uint8_t c[4];
+};
+
+template <class T, class F>
+void split_channel(Il2CppObject* list, const UIVertex* verts, size_t n, F get) {
+    if (T* out = bindings::resize_list<T>(list, n, "CanvasRenderer.SplitUIVertexStreams"))
+        for (size_t i = 0; i < n; i++) std::memcpy(&out[i], get(verts[i]), sizeof(T));
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SplitUIVertexStreamsInternal(System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object)",
+              void, cr_split_ui_vertex_streams,
+              (Il2CppObject* verts, Il2CppObject* positions, Il2CppObject* colors, Il2CppObject* uv0s,
+               Il2CppObject* uv1s, Il2CppObject* uv2s, Il2CppObject* uv3s, Il2CppObject* normals,
+               Il2CppObject* tangents)) {
+    size_t n = 0;
+    const UIVertex* v = bindings::read_list<UIVertex>(verts, n, "CanvasRenderer.SplitUIVertexStreams");
+    split_channel<V3>(positions, v, n, [](const UIVertex& x) { return x.position; });
+    split_channel<C32>(colors, v, n, [](const UIVertex& x) { return x.color; });
+    split_channel<V4>(uv0s, v, n, [](const UIVertex& x) { return x.uv0; });
+    split_channel<V4>(uv1s, v, n, [](const UIVertex& x) { return x.uv1; });
+    split_channel<V4>(uv2s, v, n, [](const UIVertex& x) { return x.uv2; });
+    split_channel<V4>(uv3s, v, n, [](const UIVertex& x) { return x.uv3; });
+    split_channel<V3>(normals, v, n, [](const UIVertex& x) { return x.normal; });
+    split_channel<V4>(tangents, v, n, [](const UIVertex& x) { return x.tangent; });
+}
+
+// The triangle list's indices: one per vertex, in order.
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SplitIndicesStreamsInternal(System.Object,System.Object)", void,
+              cr_split_indices_streams, (Il2CppObject* verts, Il2CppObject* indices)) {
+    size_t n = 0;
+    bindings::read_list<UIVertex>(verts, n, "CanvasRenderer.SplitUIVertexStreams");
+    if (int32_t* out = bindings::resize_list<int32_t>(indices, n, "CanvasRenderer.SplitUIVertexStreams"))
+        for (size_t i = 0; i < n; i++) out[i] = int32_t(i);
+}
+
+// One UIVertex per index, from the channels (a channel shorter than an index reads as zero).
+RADICAL_ICALL("UnityEngine.CanvasRenderer::CreateUIVertexStreamInternal(System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object,System.Object)",
+              void, cr_create_ui_vertex_stream,
+              (Il2CppObject* verts, Il2CppObject* positions, Il2CppObject* colors, Il2CppObject* uv0s,
+               Il2CppObject* uv1s, Il2CppObject* uv2s, Il2CppObject* uv3s, Il2CppObject* normals,
+               Il2CppObject* tangents, Il2CppObject* indices)) {
+    const char* what = "CanvasRenderer.CreateUIVertexStream";
+    size_t ni = 0, np = 0, nc = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0, nn = 0, nt = 0;
+    const int32_t* idx = bindings::read_list<int32_t>(indices, ni, what);
+    const V3* pos = bindings::read_list<V3>(positions, np, what);
+    const C32* col = bindings::read_list<C32>(colors, nc, what);
+    const V4* uv0 = bindings::read_list<V4>(uv0s, n0, what);
+    const V4* uv1 = bindings::read_list<V4>(uv1s, n1, what);
+    const V4* uv2 = bindings::read_list<V4>(uv2s, n2, what);
+    const V4* uv3 = bindings::read_list<V4>(uv3s, n3, what);
+    const V3* nor = bindings::read_list<V3>(normals, nn, what);
+    const V4* tan = bindings::read_list<V4>(tangents, nt, what);
+    // Built aside: writing `verts` may allocate (a collection) while the channels are still being read. The buffer is
+    // kept between calls (main thread only), so a mesh effect rebuilt every frame doesn't allocate here.
+    static std::vector<UIVertex> out;
+    out.resize(ni);
+    for (size_t i = 0; i < ni; i++) {
+        UIVertex& o = out[i];
+        std::memset(&o, 0, sizeof o);
+        const int32_t k = idx[i];
+        if (k < 0) continue;
+        const size_t j = size_t(k);
+        if (j < np) std::memcpy(o.position, pos[j].v, sizeof o.position);
+        if (j < nc) std::memcpy(o.color, col[j].c, sizeof o.color);
+        if (j < n0) std::memcpy(o.uv0, uv0[j].v, sizeof o.uv0);
+        if (j < n1) std::memcpy(o.uv1, uv1[j].v, sizeof o.uv1);
+        if (j < n2) std::memcpy(o.uv2, uv2[j].v, sizeof o.uv2);
+        if (j < n3) std::memcpy(o.uv3, uv3[j].v, sizeof o.uv3);
+        if (j < nn) std::memcpy(o.normal, nor[j].v, sizeof o.normal);
+        if (j < nt) std::memcpy(o.tangent, tan[j].v, sizeof o.tangent);
+    }
+    bindings::fill_list(verts, out.data(), out.size(), what);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMesh_Injected(System.IntPtr,System.IntPtr)", void, cr_set_mesh,

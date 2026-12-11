@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/object.h"
@@ -234,62 +235,10 @@ struct TextGeneratorHandle {
 
 TextGeneratorHandle* handle(intptr_t p) { return reinterpret_cast<TextGeneratorHandle*>(p); }
 
-// Fills a managed List<T> of a blittable struct in place (its _items, _size and _version).
-struct ListLayout {
-    size_t items = 0, size = 0, version = 0;
-    bool has_version = false;
-    Il2CppClass* elem = nullptr;
-    int elem_size = 0;
-};
-
-const ListLayout* list_layout(Il2CppClass* k) {
-    static std::mutex mu;
-    static std::unordered_map<Il2CppClass*, ListLayout> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    if (auto it = cache.find(k); it != cache.end()) return it->second.elem ? &it->second : nullptr;
-    ListLayout l;
-    FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(k, "_items");
-    FieldInfo* size = il2cpp::il2cpp_class_get_field_from_name(k, "_size");
-    if (items && size) {
-        l.items = il2cpp::il2cpp_field_get_offset(items);
-        l.size = il2cpp::il2cpp_field_get_offset(size);
-        if (FieldInfo* v = il2cpp::il2cpp_class_get_field_from_name(k, "_version")) {
-            l.has_version = true;
-            l.version = il2cpp::il2cpp_field_get_offset(v);
-        }
-        if (Il2CppClass* arr = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items))) {
-            l.elem = il2cpp::il2cpp_class_get_element_class(arr);
-            l.elem_size = l.elem ? il2cpp::il2cpp_class_array_element_size(l.elem) : 0;
-        }
-    }
-    auto& stored = cache[k] = l;
-    return stored.elem ? &stored : nullptr;
-}
-
+// Fills a managed List<T> of a blittable struct in place.
 template <class T>
 void fill_list(Il2CppObject* list, const std::vector<T>& v) {
-    if (!list) return;
-    const ListLayout* l = list_layout(il2cpp::il2cpp_object_get_class(list));
-    if (!l || l->elem_size != int(sizeof(T))) {
-        RWARN_ONCE("text", "TextGenerator: a List<> whose element isn't the %zu-byte struct expected; left empty",
-                   sizeof(T));
-        return;
-    }
-    auto* base = reinterpret_cast<uint8_t*>(list);
-    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(base + l->items);
-    if (!v.empty() && (!arr || il2cpp::il2cpp_array_length(arr) < v.size())) {
-        arr = il2cpp::il2cpp_array_new(l->elem, std::max<size_t>(v.size(), 4));
-        managed::store_ref(list, base + l->items, reinterpret_cast<Il2CppObject*>(arr));
-    }
-    if (!v.empty()) std::memcpy(managed::array_data(arr), v.data(), v.size() * sizeof(T));
-    const int32_t n = int32_t(v.size());
-    std::memcpy(base + l->size, &n, 4);
-    if (l->has_version) {
-        int32_t ver;
-        std::memcpy(&ver, base + l->version, 4);
-        ver++;
-        std::memcpy(base + l->version, &ver, 4);
-    }
+    bindings::fill_list(list, v.data(), v.size(), "TextGenerator");
 }
 
 }  // namespace
