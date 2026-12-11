@@ -1,0 +1,6 @@
+{
+  "probe": "system-info",
+  "case": "rt-formats",
+  "fps": 50,
+  "graphics": true
+}

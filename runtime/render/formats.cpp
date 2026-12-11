@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "gfx/caps.h"
 #include "render/crunch.h"
 
 namespace radical::render::fmt {
@@ -178,6 +179,12 @@ bool three_channel(int32_t gf) {
     }
     return false;
 }
+
+// UNorm colour formats of 8 bits a channel or fewer: R8..R8G8B8A8 (sRGB and UNorm), B8G8R8(A8), the 16-bit packed
+// ones (R4G4B4A4 .. A1R5G5B5).
+bool unorm8_or_less(int32_t gf) {
+    return (gf >= R8_SRGB && gf <= R8G8B8A8_UNorm) || (gf >= B8G8R8_SRGB && gf <= B8G8R8A8_UNorm) || (gf >= 66 && gf <= 72);
+}
 }  // namespace
 
 bool supported(int32_t gf, int32_t usage) {
@@ -197,6 +204,9 @@ bool supported(int32_t gf, int32_t usage) {
     }
     if (gf > 95 && gf != D16_UNorm_S8_UInt) return false;
     if (gf >= 81 && gf <= 86) return false;  // XR formats
+    // A backend whose colour targets are 8-bit (sceGxm) draws any other colour format as RGBA8: only formats of 8 bits
+    // a channel or fewer keep their range and precision there (gfx/caps.h).
+    if ((usage & (kRender | kBlend | kMSAA)) && gfx::caps().color_targets_8bit && !unorm8_or_less(gf)) return false;
     return true;
 }
 
