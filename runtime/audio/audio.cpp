@@ -79,6 +79,10 @@ std::string env(const char* name) {
 struct Engine {
     bool tried = false;
     bool frame_driven = false;
+    // A frame-driven null output: what a real-time run does off the main thread (the mix, opening streams, reading
+    // the clips its loader reads) is left out of the frame's work (end_frame), so a deterministic run's frame times
+    // stay those of the game's own work.
+    bool off_main_excluded = false;
     std::string mode;
     std::unique_ptr<Mixer> mixer;
     std::unique_ptr<Output> output;  // frame-driven runs; real-time outputs live on the thread
@@ -269,6 +273,7 @@ void start() {
     const std::string& kind = out_cfg.kind;
     const std::string& wav_path = out_cfg.wav_path;
     g.frame_driven = out_cfg.frame_driven;
+    g.off_main_excluded = out_cfg.frame_driven && kind == "null";
     g.mode = kind;
 
     MixerConfig cfg;
@@ -679,6 +684,9 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
         profile::Scope timed(timed_loads);
         ClipAudio::ReadTimes t;
         const bool ok = audio->read(&t);
+        // A real-time run's loader reads this one (the clip streams or loads in the background).
+        if (g.off_main_excluded && g.mixer && (load_type == LoadType::Streaming || clip->load_in_background))
+            player::timing::exclude_from_frame_work(t.seconds);
         g_frame.clip_reads++;
         g_frame.read_seconds += t.seconds;
         g_frame.file_seconds += t.file_seconds;
@@ -720,8 +728,8 @@ FrameFigures take_frame() {
         f.primes = g.mixer->take_primes();
         f.waiting = g.mixer->waiting();
         const Mixer::MainOpens o = g.mixer->take_main_opens();
-        f.opens = o.opens;
-        f.open_seconds = o.seconds;
+        f.opens += o.opens;  // with end_frame's, in a frame-driven null run
+        f.open_seconds += o.seconds;
         f.file_seconds += o.file_seconds;
         int64_t delay = 0;
         g.mixer->take_starts(f.starts, delay);
@@ -988,6 +996,16 @@ void end_frame(double dt) {
         feed_primes();
         return;
     }
+    const double t0 = platform::now();
+    // The frame's Play calls opened their streams on the main thread (the streamer's work in a real-time run). Their
+    // figures go to this frame's record (take_frame); those the mix opens below are timed as part of the mix.
+    if (g.off_main_excluded) {
+        const Mixer::MainOpens o = g.mixer->take_main_opens();
+        g_frame.opens += o.opens;
+        g_frame.open_seconds += o.seconds;
+        g_frame.file_seconds += o.file_seconds;
+        player::timing::exclude_from_frame_work(o.seconds);
+    }
     g.frame_time += dt;
     const int64_t target = int64_t(std::llround(g.frame_time * g.mixer->rate()));
     while (g.frames_fed < target) {
@@ -997,6 +1015,7 @@ void end_frame(double dt) {
         g.frames_fed += n;
     }
     g.mixer->collect();
+    if (g.off_main_excluded) player::timing::exclude_from_frame_work(platform::now() - t0);  // the output thread's mix
 }
 
 // The run's delays from a Play (or its scheduled time) to the voice's first sample, from the mixer's start records:

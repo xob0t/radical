@@ -10,6 +10,10 @@
 //   RADICAL_AUDIO_CLOCK=frames|realtime   who drives the mixer (default: frames for wav, and for null in a
 //                                         deterministic run, so when a sound ends falls on the same frame every
 //                                         run; realtime otherwise). A device always runs on its own clock.
+//                                         A null output on the frames mixes, opens streams and reads the
+//                                         loader's clips on the main thread; that time is left out of the
+//                                         frame's work (frames.tsv work_ms), since a real-time run does it on
+//                                         its own threads. The au_ columns still count the reads and opens.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
