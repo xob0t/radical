@@ -23,8 +23,8 @@ each texture whose texels are read, and, from then on, one for each of these:
   hit) gets its variant on its first draw, after the scene's shader warm-up.
 - `bank`: an audio bank's first open (`audio::create_fsb5_clip`, an FMOD port's first clip from that bank): the
   bank's path under StreamingAssets as the file and its sound count as the size. The first open reads the bank's RIFF
-  chunk headers and its FSB5 header table, seven small reads with two cold seeks: about 9 ms on the Vita's card, once a
-  run. A bank isn't a Unity object, so the row names it by its path. Banks outside StreamingAssets aren't traced (their
+  chunk headers and its FSB5 header table, seven small reads with two cold seeks: 7–37 ms on the Vita's main thread, 4–12
+  ms of it reading, once a run. A bank isn't a Unity object, so the row names it by its path. Banks outside StreamingAssets aren't traced (their
   reads are `io` rows).
 - `io`: a read of the loader's files on the main thread that no traced load accounts for (the file, the offset as the
   path ID, the bytes as the size). The list can't name these; `lazy` (below) shows them.
@@ -112,7 +112,7 @@ nothing changes.
    first (`audio::preopen_fsb5_bank`): their chunk headers and FSB5 header tables are read and kept in the cache the
    game's clips use, as the game's first clip from each would have. No sound data is read; a bank the game opened
    already costs nothing, and a bank stays open for the run, as it did once the game had opened it. The header table
-   is about 100 bytes a sound (a fight's bank: a few to tens of KiB). Then the `L` roots are loaded with
+   is 100–170 bytes a sound (Rubinite's fights: 6–34 KiB). Then the `L` roots are loaded with
    `assets::load`, as the game would have loaded them. The preload takes at most as long as the scene's own load did,
    so a light load (a transition overlay's) stays light. Each stays loaded through `Resources.UnloadUnusedAssets` until
    its first use (`Object::preload_pinned`), or until its scene unloads. Fonts are left to the game. Then the

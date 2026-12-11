@@ -542,8 +542,8 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         size_t loaded = 0, ready = 0, missing = 0, held_back = 0, over_time = 0;
         constexpr int64_t kKeepFree = int64_t(32) << 20;
         // The audio banks the routes first opened on a game frame: each first open reads the bank's chunk headers
-        // and its FSB5 header table (a few small reads, two of them cold seeks). Opened first: a few milliseconds
-        // each, and a bank the game opened already costs nothing. Their sounds' data is left to the clips.
+        // and its FSB5 header table (a few small reads, two of them cold seeks; 7-37 ms each on the Vita). Opened
+        // first: a bank the game opened already costs nothing. Their sounds' data is left to the clips.
         size_t banks = 0, banks_listed = 0;
         size_t bank_bytes = 0;
         for (const Entry& e : *list) {
