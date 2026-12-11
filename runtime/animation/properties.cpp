@@ -1,6 +1,6 @@
 // The engine components' float properties an Animator can drive, by their serialized names (the bindings'
 // attributes are CRC-32s of these). Transforms, GameObject.m_IsActive, m_Enabled, sprites, materials and script
-// fields are bound in animator.cpp; other modules register theirs with anim::register_float_property.
+// fields are bound in animator_binding.cpp; other modules register theirs with anim::register_float_property.
 #include <string>
 
 #include "animation/animation.h"
@@ -33,7 +33,7 @@ using render::SpriteRenderer;
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
                             [](Component* c, float v) { set_stmt; }, true)
 // Byte offset of a float member relative to Object* (accounts for base-class subobject offsets; used for direct
-// Kind::FloatField access in animator.cpp).
+// Kind::FloatField access in animator_binding.cpp).
 #define FIELD_OFF(Type, expr)                                                                             \
     uint32_t(reinterpret_cast<const uint8_t*>(&static_cast<const Type*>(reinterpret_cast<const Object*>(  \
                                                   uintptr_t(0x10000)))                                    \

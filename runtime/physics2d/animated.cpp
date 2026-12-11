@@ -2,7 +2,7 @@
 // size and move attack hitboxes with animation curves. A write that changes the value queues the collider's rebuild
 // (collider_changed(c, false)), which the next sync, query or auto-mass read applies, waking the bodies the old and
 // new shapes touch; an unchanged value (an animator writes every frame) costs nothing. m_Enabled goes through
-// player::set_behaviour_enabled (animator.cpp). A CompositeCollider2D's own properties aren't bound: Radical doesn't
+// player::set_behaviour_enabled (animator_binding.cpp). A CompositeCollider2D's own properties aren't bound: Radical doesn't
 // build composite geometry from them, so animating them would change nothing.
 #include "animation/animation.h"
 #include "physics2d/physics2d.h"
