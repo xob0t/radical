@@ -110,6 +110,15 @@ float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
     return tex2D(_MainTex, texcoord * 0.5 + 0.25) * color;
 }
 )"},
+    {"sprite-dep", R"(
+uniform sampler2D _MainTex;
+uniform float4 _Color;
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 c = tex2D(_MainTex, texcoord * (_Color.x * (1.0 / 0.9))) * color;
+    c.rgb *= c.a;
+    return c;
+}
+)"},
     {"clip", R"(
 uniform sampler2D _MainTex;
 uniform float4 _Color;
@@ -275,12 +284,14 @@ struct Bench {
     }
 };
 
-std::unique_ptr<gfx::Buffer> quad(Device* dev, float x0, float y0, float x1, float y1) {
+// A quad whose texture coordinates run from 0 to `reps` (a source repeated `reps` times across it).
+std::unique_ptr<gfx::Buffer> quad(Device* dev, float x0, float y0, float x1, float y1, float reps = 1.0f) {
     const uint8_t c[4] = {255, 200, 160, 200};
+    const float n = reps;
     const Vertex v[6] = {
-        {x0, y0, 0.5f, c[0], c[1], c[2], c[3], 0, 1}, {x1, y0, 0.5f, c[0], c[1], c[2], c[3], 1, 1},
-        {x0, y1, 0.5f, c[0], c[1], c[2], c[3], 0, 0}, {x1, y0, 0.5f, c[0], c[1], c[2], c[3], 1, 1},
-        {x1, y1, 0.5f, c[0], c[1], c[2], c[3], 1, 0}, {x0, y1, 0.5f, c[0], c[1], c[2], c[3], 0, 0},
+        {x0, y0, 0.5f, c[0], c[1], c[2], c[3], 0, n}, {x1, y0, 0.5f, c[0], c[1], c[2], c[3], n, n},
+        {x0, y1, 0.5f, c[0], c[1], c[2], c[3], 0, 0}, {x1, y0, 0.5f, c[0], c[1], c[2], c[3], n, n},
+        {x1, y1, 0.5f, c[0], c[1], c[2], c[3], n, 0}, {x0, y1, 0.5f, c[0], c[1], c[2], c[3], 0, 0},
     };
     return dev->create_buffer(gfx::BufferKind::Vertex, sizeof v, v, gfx::BufferUsage::Static);
 }
@@ -373,6 +384,8 @@ struct Case {
     bool keep_stencil = false;  // leave the target's depth/stencil as the last scene left it (else discarded first)
     bool stencil_write = false;  // colour masked, stencil Always/Replace (Sprites/Mask's pass)
     gfx::Filter filter = gfx::Filter::Bilinear;
+    gfx::Buffer* quad = nullptr;  // null: the full-screen quad with coordinates 0..1
+    gfx::Wrap wrap = gfx::Wrap::Clamp;
 };
 
 // One scene on the case's target: a colour clear and `quads` full-screen quads; its time from a drained GPU to a
@@ -407,7 +420,7 @@ double scene_ms(Bench& b, const Case& k, int quads) {
     dev->set_constants(Stage::Fragment, 0, color, sizeof color);
     gfx::Sampler s;
     s.filter = k.filter;
-    s.wrap_u = s.wrap_v = gfx::Wrap::Clamp;
+    s.wrap_u = s.wrap_v = k.wrap;
     dev->set_texture(Stage::Fragment, 0, k.tex0);
     dev->set_sampler(Stage::Fragment, 0, s);
     dev->set_texture(Stage::Fragment, 1, k.tex1 ? k.tex1 : k.tex0);
@@ -415,7 +428,7 @@ double scene_ms(Bench& b, const Case& k, int quads) {
     dev->set_texture(Stage::Fragment, 2, k.tex2 ? k.tex2 : k.tex0);
     dev->set_sampler(Stage::Fragment, 2, s);
     gfx::Program* ps = b.fragment(k.fragment);
-    for (int i = 0; i < quads && ps; i++) b.draw(b.full.get(), ps, st);
+    for (int i = 0; i < quads && ps; i++) b.draw(k.quad ? k.quad : b.full.get(), ps, st);
     if (!gfx::gxm::finish_for_tests()) return -1;
     return (platform::now() - t0) * 1000.0;
 }
@@ -805,6 +818,66 @@ bool run_gpu_bench(Device* dev) {
         am->depth = nullptr;
     }
     for (const Case& k : cases) run_case(b, k);
+
+    // Minified sources without and with their mip chain: a 512x512 source repeated `reps` times across the target, so
+    // a target pixel covers about 512 * reps / 544 source texels vertically (0.53 * reps across). Which formats a
+    // chain pays for, and from what ratio: what a texture imported without mips costs when it is drawn small.
+    RLOG("bench", "--- minified 512x512 sources, without and with a mip chain ---");
+    {
+        std::unique_ptr<gfx::Buffer> reps_quad[4];
+        const int reps[4] = {1, 2, 4, 8};
+        for (int i = 0; i < 4; i++) reps_quad[i] = quad(dev, -1, -1, 1, 1, float(reps[i]));
+        struct Src {
+            const char* name;
+            gfx::Format format;
+        };
+        std::vector<Case> mins;
+        std::vector<std::unique_ptr<gfx::Texture>> keep;
+        for (const Src& src : {Src{"RGBA8", gfx::Format::RGBA8}, Src{"BC3", gfx::Format::BC3}, Src{"BC1", gfx::Format::BC1}}) {
+            auto flat = pattern(dev, 512, 512, src.format);
+            auto chain = pattern_mipped(dev, 512, 512, src.format);
+            if (!flat || !chain) {
+                RWARN("bench", "no %s 512x512 source: its minified cases are skipped", src.name);
+                continue;
+            }
+            for (int i = 0; i < 4; i++) {
+                char ratio[32];
+                std::snprintf(ratio, sizeof ratio, " x%d (%.1f:1)", reps[i], 512.0 * reps[i] / kH);
+                Case k;
+                k.color = c;
+                k.depth = d;
+                k.fragment = "sprite";
+                k.blend = true;
+                k.quad = reps_quad[i].get();
+                k.wrap = gfx::Wrap::Repeat;
+                k.tex0 = flat.get();
+                k.name = std::string("min ") + src.name + ratio;
+                mins.push_back(k);
+                k.tex0 = chain.get();
+                k.name = std::string("min ") + src.name + " mipped" + ratio;
+                mins.push_back(k);
+                if (reps[i] == 4) {
+                    k.filter = gfx::Filter::Trilinear;
+                    k.name = std::string("min ") + src.name + " mipped trilinear" + ratio;
+                    mins.push_back(k);
+                    k.filter = gfx::Filter::Bilinear;
+                }
+                if (reps[i] == 1 || reps[i] == 4) {
+                    // The same read made dependent (its coordinates computed in the fragment program).
+                    k.fragment = "sprite-dep";
+                    k.tex0 = flat.get();
+                    k.name = std::string("min ") + src.name + " dependent" + ratio;
+                    mins.push_back(k);
+                    k.tex0 = chain.get();
+                    k.name = std::string("min ") + src.name + " mipped dependent" + ratio;
+                    mins.push_back(k);
+                }
+            }
+            keep.push_back(std::move(flat));
+            keep.push_back(std::move(chain));
+        }
+        for (const Case& k : mins) run_case(b, k);
+    }
 
     // Scenes that load stencil a mask pass left: a noisy mask (every few pixels) and a solid one.
     RLOG("bench", "--- scenes loading the stencil a mask pass wrote ---");
