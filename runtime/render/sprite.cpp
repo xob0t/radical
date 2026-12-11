@@ -35,7 +35,7 @@ namespace {
 // when a game has visibility messages.
 inline void note_culled_in(Renderer* r) {
     const detail::VisibilityState& v = detail::g_visibility;
-    if (r->seen_frame == v.frame) return;
+    if (!v.stamp || r->seen_frame == v.frame) return;
     r->seen_frame = v.frame;
     if (v.track && r->visible_slot < 0) [[unlikely]] detail::visibility_entered(r);
 }
@@ -3249,7 +3249,18 @@ bool scan_prefetch_enabled() {
 }
 }  // namespace
 
-void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) {
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
+                                    const std::function<bool()>* after_cull) {
+    // The caller's pre-draw work runs exactly once: after the cull below, or on the way out when there is nothing to
+    // cull (it then draws nothing more here).
+    struct AfterCull {
+        const std::function<bool()>* fn;
+        bool done = false;
+        ~AfterCull() {
+            if (!done && fn) (*fn)();
+        }
+    } after{after_cull};
+    visibility_note_render();
     if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
     const uint32_t mask = cam->culling_mask;
     const bool use_fast = cull_cache_enabled();
@@ -3295,8 +3306,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
         bool transparent = true;
     };
 
-    Matrix4 view_mat, proj_mat, dummy_world;
-    get_render_matrices(view_mat, proj_mat, dummy_world);
+    // From the camera itself, not the GL state: the cull runs before the caller binds the camera's target and matrices.
+    const Matrix4 view_mat = camera_world_to_camera(cam);
+    const Matrix4 proj_mat = camera_projection(cam);
     const Matrix4 vp_mat = proj_mat * view_mat;
     const Frustum frustum = frustum_culling_enabled() ? Frustum::from_vp(vp_mat) : Frustum{};
 
@@ -3797,6 +3809,28 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp) 
     const std::vector<uint32_t>& perm = *perm_ptr;
     for (size_t k = 0; k < n; k++) list[k] = raw_items[perm[k]];
     sc_cull.reset();
+
+    // The cull is over: OnBecameVisible for what it took in, then the caller's pre-draw work (OnPreRender, ...), as
+    // Unity orders them. Scripts that ran may have turned off or destroyed renderers on the list: not drawn then.
+    {
+        const uint64_t off_before = visibility_off_events();
+        visibility_after_cull();
+        after.done = true;
+        if (after_cull && !(*after_cull)()) return;
+        if (cam->is_destroyed()) return;
+        if (visibility_off_events() != off_before) {
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [](const Drawable& d) {
+                                          if (d.kind == Drawable::CanvasC) return d.obj->is_destroyed();
+                                          auto* r = static_cast<const Renderer*>(d.obj);
+                                          return r->is_destroyed() || r->destroying || !r->enabled || !r->game_object ||
+                                                 r->game_object->is_destroyed() ||
+                                                 !r->game_object->active_in_hierarchy();
+                                      }),
+                       list.end());
+            if (list.empty()) return;
+        }
+    }
 
     // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
     // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).

@@ -139,6 +139,8 @@ const MethodInfo* find_message(Il2CppClass* klass, const char* name, uint32_t ar
     return nullptr;
 }
 
+void send_visibility_message(GameObject* go, render::VisibilityMessage which);
+
 const Messages& messages_of(Il2CppClass* klass) {
     if (!klass) {
         static const Messages empty;
@@ -167,7 +169,11 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_became_visible = find_message(klass, "OnBecameVisible", 0);
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
     // The renderers' visible set and its messages are kept only for games that have them (render/visibility.h).
-    if (m.on_became_visible || m.on_became_invisible) render::visibility_track_became_messages();
+    if (m.on_became_visible || m.on_became_invisible) {
+        // Before any render can need it: a script's Camera.Render may be the first.
+        render::set_visibility_message_hook(send_visibility_message);
+        render::visibility_track_became_messages();
+    }
     if (m.default_ctor) m.ctor_slot = report::message_slot(m.full_name + "..ctor");
     if (m.awake) m.awake_slot = report::message_slot(m.full_name + ".Awake");
     if (m.on_enable) m.on_enable_slot = report::message_slot(m.full_name + ".OnEnable");
@@ -2177,8 +2183,6 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
 }
 
 void render_cameras(const std::string& where) {
-    static const bool visibility_hook = (render::set_visibility_message_hook(send_visibility_message), true);
-    (void)visibility_hook;
     // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
     // first, then the rest, each group by depth. Per camera it calls back here for Unity's
     // messages, in Unity's order: OnPreCull, OnPreRender, (scene), OnRenderObject on every script,

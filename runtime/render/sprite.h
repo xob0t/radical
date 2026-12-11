@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -347,7 +348,11 @@ Material* default_sprite_material();
 
 // Renders all active SpriteRenderers, MeshRenderers, and ScreenSpaceCamera/WorldSpace Canvases
 // visible to `cam` in Unity sorting order (sorting layer -> sorting order -> render queue -> depth).
-void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1);
+// `after_cull`, if given, runs once the camera's cull is over and before anything is drawn (render_frame: OnPreRender,
+// the target, the clear, the queued draws); false stops the camera (it went in a script). It runs on every path,
+// whether or not the camera culls anything in.
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1,
+                                    const std::function<bool()>* after_cull = nullptr);
 
 // The mesh of a sprite drawn in Tiled mode at `target_size` (local units, around the pivot): the borders keep their
 // size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).

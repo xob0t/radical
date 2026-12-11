@@ -298,10 +298,8 @@ RADICAL_ICALL("UnityEngine.Renderer::get_enabled_Injected(System.IntPtr)", bool,
 
 RADICAL_ICALL("UnityEngine.Renderer::set_enabled_Injected(System.IntPtr,System.Boolean)", void, renderer_set_enabled,
               (intptr_t self, bool v)) {
-    if (auto* r = object_cast<Renderer>(self)) {
-        r->enabled = v;
-        if (!v) render::visibility_renderer_off(r);  // OnBecameInvisible at once, as Unity's
-    }
+    // Turning off: OnBecameInvisible at once, as Unity's (render/visibility.h).
+    if (auto* r = object_cast<Renderer>(self)) render::set_renderer_enabled(r, v);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_isVisible_Injected(System.IntPtr)", bool, renderer_get_is_visible, (intptr_t self)) {

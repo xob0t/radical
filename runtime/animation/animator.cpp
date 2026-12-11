@@ -24,6 +24,7 @@
 #include "render/properties.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "render/ui.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -1561,7 +1562,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             auto* r = static_cast<render::Renderer*>(o);
             const bool on = v[0] > 0.5f;
             if (r->enabled == on) return false;
-            r->enabled = on;
+            render::set_renderer_enabled(r, on);  // turning off: OnBecameInvisible at once (render/visibility.h)
             return true;
         }
         case Kind::FloatField: {

@@ -1,5 +1,6 @@
-"""From rubinite-radical (MIT, xob0t), tools/reference-capture/hidden_launch.py at 7573685, unchanged but for
-this note. conformance.py runs Unity's player on it for the probes that need rendering ("graphics" runs).
+"""From rubinite-radical (MIT, xob0t), tools/reference-capture/hidden_launch.py at 7573685; changed here: a failed
+start ends the suspended player and closes the handles. conformance.py runs Unity's player on it for the probes that
+need rendering ("graphics" runs).
 
 Start a Windows program where the person using the PC can't see, hear or type into it.
 
@@ -76,6 +77,7 @@ kernel32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctyp
                                     ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFOW),
                                     ctypes.POINTER(PROCESS_INFORMATION)]
 kernel32.ResumeThread.argtypes = [wt.HANDLE]
+kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
@@ -118,6 +120,17 @@ class HiddenProcess:
         self.pi = PROCESS_INFORMATION()
 
     def __enter__(self):
+        # A failure here never reaches __exit__: end what was made, the suspended player first (it isn't in the job
+        # yet when assigning it fails), then the handles.
+        try:
+            return self._start()
+        except BaseException:
+            if self.pi.hProcess:
+                kernel32.TerminateProcess(self.pi.hProcess, 1)
+            self.__exit__(None, None, None)
+            raise
+
+    def _start(self):
         self.desktop = _check(user32.CreateDesktopW(self.desktop_name, None, None, 0, GENERIC_ALL, None),
                               "CreateDesktop")
         self.job = _check(kernel32.CreateJobObjectW(None, None), "CreateJobObject")

@@ -3,8 +3,8 @@
 // renders (probes.json "graphics"): with -nographics no camera renders and nothing is ever visible.
 //
 // Every line carries the probe's frame (Frame, 0 at its first Update) and the phase it was written in: A (Awake),
-// S (Start), F (FixedUpdate), U (Update), L (LateUpdate), R:<camera> (Camera.onPreCull), P:<camera> (Camera.onPostRender),
-// E (WaitForEndOfFrame). "U"/"L" lines list each object's isVisible; "M" lines are the messages (VisibilityWatcher).
+// S (Start), F (FixedUpdate), U (Update), L (LateUpdate), R:<camera> (Camera.onPreCull), Q:<camera>
+// (Camera.onPreRender), P:<camera> (Camera.onPostRender), E (WaitForEndOfFrame). "U"/"L" lines list each object's isVisible; "M" lines are the messages (VisibilityWatcher).
 //
 // Cases (Conf.Case):
 //   default    one camera. In view and out of view from the start; one moved out (Update) and back; one moved out
@@ -16,6 +16,19 @@
 //              would see
 //   coroutine  OnBecameVisible / OnBecameInvisible returning IEnumerator (VisibilityCoroutineWatcher)
 //   willrender OnWillRenderObject with two cameras that both see the object (VisibilityRenderWatcher)
+//   mutate     two renderers moved into view together at frame 2: the first's OnBecameVisible tints itself red and
+//              disables the second (VisibilityMutator); the camera renders into a RenderTexture whose centre pixel,
+//              read after the render from frame 3, shows the tint drawn. The phase of the messages (R:, before any
+//              Q:) is what places them before OnPreRender and the draw
+//   render     a disabled camera rendered by hand (Camera.Render) from Update every frame into a RenderTexture: the
+//              only camera that sees "Manual". Logged without the phase (VisibilityQuietWatcher): Radical's
+//              Camera.Render doesn't fire Camera.onPreCull (bindings/camera.cpp)
+//   reader     isVisible read with no OnBecameVisible / OnBecameInvisible anywhere (in view, out of view, moved out and
+//              back, disabled and enabled)
+//   reenable   two cameras see "X"; in the first camera's onPostRender (frame 3) X is disabled and enabled again
+//   animation  an Animator whose clip turns the SpriteRenderer's m_Enabled off from 0.1 s to 0.2 s (a scene object:
+//              ConformanceBuild makes it, inactive, under the probe's root), held at speed 0 and played at 0.15 s
+//              (frame 3) and 0.35 s (frame 6), so the clock's start doesn't matter
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
@@ -33,6 +46,7 @@ namespace RadicalConformance
         readonly Dictionary<string, SpriteRenderer> m_byName = new Dictionary<string, SpriteRenderer>();
         Sprite m_sprite;
         Camera m_c1, m_c2, m_c3;
+        Texture2D m_readback;
 
         public override int Frames { get { return 14; } }
 
@@ -42,9 +56,14 @@ namespace RadicalConformance
             Phase = "A";
             foreach (Camera c in Camera.allCameras) c.enabled = false;  // the scene's camera
             Camera.onPreCull += OnAnyPreCull;
+            Camera.onPreRender += OnAnyPreRender;
             Camera.onPostRender += OnAnyPostRender;
 
             var tex = new Texture2D(4, 4);
+            var white = new Color[16];
+            for (int i = 0; i < white.Length; i++) white[i] = Color.white;
+            tex.SetPixels(white);
+            tex.Apply();
             m_sprite = Sprite.Create(tex, new Rect(0f, 0f, 4f, 4f), new Vector2(0.5f, 0.5f), 4f);
 
             switch (Conf.Case)
@@ -77,6 +96,47 @@ namespace RadicalConformance
                     Make("Out", 100f, 0, typeof(VisibilityRenderWatcher));
                     Make("Off", 0f, 0, typeof(VisibilityRenderWatcher)).enabled = false;
                     break;
+                case "mutate":
+                    m_c1 = MakeCamera("C1", 0f, ~0, 0f);
+                    m_c1.targetTexture = new RenderTexture(32, 32, 24);
+                    m_c1.backgroundColor = Color.black;
+                    m_readback = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+                    Make("A", 100f, 0, typeof(VisibilityMutator)).transform.localScale = new Vector3(4f, 4f, 1f);
+                    Make("B", 100f, 3f, 0, typeof(VisibilityWatcher));
+                    break;
+                case "render":
+                    m_c1 = MakeCamera("C1", 0f, ~0, 0f);
+                    m_c2 = MakeCamera("C2", 200f, ~0, 1f);
+                    m_c2.targetTexture = new RenderTexture(32, 32, 24);
+                    m_c2.enabled = false;
+                    Make("In", 0f, 0, typeof(VisibilityQuietWatcher));
+                    Make("Manual", 200f, 0, typeof(VisibilityQuietWatcher));
+                    break;
+                case "reader":
+                    m_c1 = MakeCamera("C1", 0f, ~0, 0f);
+                    Make("In", 0f, 0, null);
+                    Make("Out", 100f, 0, null);
+                    Make("Mover", 0f, 0, null);
+                    break;
+                case "reenable":
+                    m_c1 = MakeCamera("C1", 0f, ~0, 0f);
+                    m_c2 = MakeCamera("C2", 0f, ~0, 1f);
+                    Make("X", 0f, 0, typeof(VisibilityWatcher));
+                    break;
+                case "animation":
+                    m_c1 = MakeCamera("C1", 0f, ~0, 0f);
+                {
+                    // Serialized with its Animator (ConformanceBuild): turned on here.
+                    Transform anim = transform.Find("Anim");
+                    var r = anim.GetComponent<SpriteRenderer>();
+                    r.sprite = m_sprite;
+                    anim.position = Vector3.zero;
+                    m_objects.Add(r);
+                    m_byName["Anim"] = r;
+                    anim.gameObject.SetActive(true);
+                    anim.GetComponent<Animator>().speed = 0f;  // driven by Play at set frames, not by the clock
+                }
+                    break;
                 default:
                     m_c1 = MakeCamera("C1", 0f, ~0, 0f);
                     Make("In", 0f, 0, typeof(VisibilityWatcher));
@@ -95,6 +155,7 @@ namespace RadicalConformance
         void OnDestroy()
         {
             Camera.onPreCull -= OnAnyPreCull;
+            Camera.onPreRender -= OnAnyPreRender;
             Camera.onPostRender -= OnAnyPostRender;
         }
 
@@ -112,12 +173,14 @@ namespace RadicalConformance
             return c;
         }
 
-        SpriteRenderer Make(string name, float x, int layer, System.Type watcher)
+        SpriteRenderer Make(string name, float x, int layer, System.Type watcher) { return Make(name, x, 0f, layer, watcher); }
+
+        SpriteRenderer Make(string name, float x, float y, int layer, System.Type watcher)
         {
             var go = new GameObject(name);
             go.layer = layer;
             go.transform.SetParent(transform, false);
-            go.transform.position = new Vector3(x, 0f, 0f);
+            go.transform.position = new Vector3(x, y, 0f);
             SpriteRenderer r = go.AddComponent<SpriteRenderer>();
             r.sprite = m_sprite;
             if (watcher != null) go.AddComponent(watcher);
@@ -136,7 +199,37 @@ namespace RadicalConformance
 
         static string CamName(Camera c) { return c != null ? c.name : "-"; }
         static void OnAnyPreCull(Camera c) { Phase = "R:" + CamName(c); }
-        static void OnAnyPostRender(Camera c) { Phase = "P:" + CamName(c); }
+        static void OnAnyPreRender(Camera c) { Phase = "Q:" + CamName(c); }
+
+        static void OnAnyPostRender(Camera c)
+        {
+            Phase = "P:" + CamName(c);
+            if (Instance != null) Instance.PostRender(c);
+        }
+
+        void PostRender(Camera c)
+        {
+            // From frame 3: Unity's readback in onPostRender shows the target as before the frame's draw on the frame a
+            // renderer enters (black at frame 2), so the tint is checked from the next frame on.
+            if (Conf.Case == "mutate" && c == m_c1 && Frame >= 3 && Frame <= 4)
+            {
+                RenderTexture saved = RenderTexture.active;
+                RenderTexture.active = c.targetTexture;
+                m_readback.ReadPixels(new Rect(16f, 16f, 1f, 1f), 0, 0);
+                m_readback.Apply();
+                RenderTexture.active = saved;
+                Color32 p = m_readback.GetPixel(0, 0);
+                string what = p.r > 200 && p.g < 60 && p.b < 60 ? "red" : p.r > 200 && p.g > 200 && p.b > 200 ? "white"
+                    : p.r < 30 && p.g < 30 && p.b < 30 ? "black" : "other";
+                Conf.Line("PIX f=" + Frame + " " + what);
+            }
+            if (Conf.Case == "reenable" && c == m_c1 && Frame == 3)
+            {
+                Conf.Line("X off and on in " + Phase);
+                m_byName["X"].enabled = false;
+                m_byName["X"].enabled = true;
+            }
+        }
 
         IEnumerator EndOfFrame()
         {
@@ -198,6 +291,32 @@ namespace RadicalConformance
                 if (Frame == 5) m_c2.enabled = true;
                 if (Frame == 7) m_c1.cullingMask = 0;
                 if (Frame == 9) m_c1.cullingMask = 1 << 0;
+            }
+            else if (Conf.Case == "mutate")
+            {
+                if (Frame == 2)
+                {
+                    m_byName["A"].transform.position = new Vector3(0f, 0f, 0f);
+                    m_byName["B"].transform.position = new Vector3(0f, 3f, 0f);
+                }
+            }
+            else if (Conf.Case == "animation")
+            {
+                // Blink is 0.5 s: m_Enabled off from 0.1 s to 0.2 s.
+                if (Frame == 3) m_byName["Anim"].GetComponent<Animator>().Play("Blink", 0, 0.3f);
+                if (Frame == 6) m_byName["Anim"].GetComponent<Animator>().Play("Blink", 0, 0.7f);
+            }
+            else if (Conf.Case == "render")
+            {
+                m_c2.Render();
+                Conf.Line("rendered C2 f=" + Frame);
+            }
+            else if (Conf.Case == "reader")
+            {
+                if (Frame == 3) Move("Mover", 100f);
+                if (Frame == 6) Move("Mover", 0f);
+                if (Frame == 8) m_byName["In"].enabled = false;
+                if (Frame == 9) m_byName["In"].enabled = true;
             }
             else if (Conf.Case == "coroutine")
             {

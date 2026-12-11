@@ -1,0 +1,34 @@
+BEGIN visibility reader
+A f=-1 In=0 Out=0 Mover=0
+S f=-1 In=0 Out=0 Mover=0
+U f=0 In=0 Out=0 Mover=0
+L f=0 In=0 Out=0 Mover=0
+U f=1 In=1 Out=0 Mover=1
+L f=1 In=1 Out=0 Mover=1
+U f=2 In=1 Out=0 Mover=1
+L f=2 In=1 Out=0 Mover=1
+U f=3 In=1 Out=0 Mover=1
+L f=3 In=1 Out=0 Mover=1
+U f=4 In=1 Out=0 Mover=0
+L f=4 In=1 Out=0 Mover=0
+U f=5 In=1 Out=0 Mover=0
+L f=5 In=1 Out=0 Mover=0
+U f=6 In=1 Out=0 Mover=0
+L f=6 In=1 Out=0 Mover=0
+U f=7 In=1 Out=0 Mover=1
+L f=7 In=1 Out=0 Mover=1
+U f=8 In=0 Out=0 Mover=1
+L f=8 In=0 Out=0 Mover=1
+U f=9 In=0 Out=0 Mover=1
+L f=9 In=0 Out=0 Mover=1
+U f=10 In=1 Out=0 Mover=1
+L f=10 In=1 Out=0 Mover=1
+U f=11 In=1 Out=0 Mover=1
+L f=11 In=1 Out=0 Mover=1
+U f=12 In=1 Out=0 Mover=1
+L f=12 In=1 Out=0 Mover=1
+U f=13 In=1 Out=0 Mover=1
+L f=13 In=1 Out=0 Mover=1
+U f=14 In=1 Out=0 Mover=1
+L f=14 In=1 Out=0 Mover=1
+END

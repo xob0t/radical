@@ -1,0 +1,38 @@
+BEGIN visibility reenable
+A f=-1 X=0
+S f=-1 X=0
+U f=0 X=0
+L f=0 X=0
+M f=0 R:C1 X OnBecameVisible isVisible=1 enabled=1
+U f=1 X=1
+L f=1 X=1
+U f=2 X=1
+L f=2 X=1
+U f=3 X=1
+L f=3 X=1
+X off and on in P:C1
+M f=3 P:C1 X OnBecameInvisible isVisible=0 enabled=1
+M f=3 R:C2 X OnBecameVisible isVisible=1 enabled=1
+U f=4 X=1
+L f=4 X=1
+U f=5 X=1
+L f=5 X=1
+U f=6 X=1
+L f=6 X=1
+U f=7 X=1
+L f=7 X=1
+U f=8 X=1
+L f=8 X=1
+U f=9 X=1
+L f=9 X=1
+U f=10 X=1
+L f=10 X=1
+U f=11 X=1
+L f=11 X=1
+U f=12 X=1
+L f=12 X=1
+U f=13 X=1
+L f=13 X=1
+U f=14 X=1
+L f=14 X=1
+END

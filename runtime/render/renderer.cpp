@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <optional>
 #include <strings.h>
 #include <map>
 #include <unordered_map>
@@ -2852,10 +2854,6 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
-    visibility_begin_frame();
-    struct EndVisibility {
-        ~EndVisibility() { visibility_end_frame(); }
-    } end_visibility;
     if (!dev) {
         RERROR_ONCE("render", "no GPU device available; rendering skipped (on headless Linux with DXVK-native, run under xvfb-run)");
     }
@@ -2958,134 +2956,155 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             touch_gl();
             continue;
         }
-        if (hooks.pre_render) hooks.pre_render(cam);
-        if (!live_camera(cam)) {
+        // Unity's order: OnPreCull, the cull (OnBecameVisible, render/visibility.h), OnPreRender, then the draw. The cull
+        // runs in render_camera_scene_components; `prepare` is what comes between it and the draw.
+        int effects = 0;
+        RenderTexture* target = nullptr;
+        RenderTexture* scene = nullptr;
+        RenderTexture* src = nullptr;
+        bool own_src = false;
+        bool clears_color = false;
+        Rect cam_pr{};
+        bool full_screen = false;
+        bool camera_gone = false;
+        std::vector<Item> items;
+        std::optional<gfx::ScopedGpuStage> gpu_scene_stage;
+        const std::function<bool()> prepare = [&]() -> bool {
+            if (hooks.pre_render) hooks.pre_render(cam);
+            if (!live_camera(cam)) {
+                camera_gone = true;
+                return false;
+            }
+            effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
+            target = live_target(cam);
+            scene = target;
+            clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
+            cam_pr = camera_pixel_rect(cam);
+            full_screen = !target && covers_whole_screen(cam_pr);
+            const int cam_w = std::max(1, int(cam_pr.width));
+            const int cam_h = std::max(1, int(cam_pr.height));
+            if (!target) {
+                if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
+                if (clears_color && screen_accum) {
+                    if (full_screen) {
+                        release_temporary(screen_accum);
+                        screen_accum = nullptr;
+                    } else {
+                        flush_screen_accum();
+                    }
+                }
+                if (effects > 0) {
+                    if (!clears_color && screen_accum && full_screen) {
+                        src = screen_accum;
+                        screen_accum = nullptr;
+                        own_src = true;
+                    } else {
+                        src = get_temporary(cam_w, cam_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                        own_src = true;
+                        if (src && !clears_color) {
+                            if (screen_accum) {
+                                float u0 = cam_pr.x / float(screen_accum->width);
+                                float v0 = cam_pr.y / float(screen_accum->height);
+                                float u1 = (cam_pr.x + cam_pr.width) / float(screen_accum->width);
+                                float v1 = (cam_pr.y + cam_pr.height) / float(screen_accum->height);
+                                {
+                                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                                    blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                                }
+                                if (!screen_accum_consumer(ci + 1)) flush_screen_accum();
+                            } else {
+                                init_temp_from_screen(src, full_screen ? nullptr : &cam_pr);
+                            }
+                        }
+                    }
+                    scene = src;
+                } else if (screen_accum) {
+                    if (hdr_screen_through_temporary(cam) || screen_accum_consumer(ci + 1)) {
+                        scene = screen_accum;
+                    } else {
+                        flush_screen_accum();
+                    }
+                } else if (Camera* consumer = screen_accum_consumer(ci + 1)) {
+                    int w, h;
+                    camera_target_size(cam, w, h);
+                    screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    if (screen_accum && !(clears_color && full_screen)) init_temp_from_screen(screen_accum);
+                    scene = screen_accum;
+                } else if (hdr_screen_through_temporary(cam)) {
+                    int w, h;
+                    camera_target_size(cam, w, h);
+                    src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    bool copied = clears_color;
+                    if (src && !clears_color) {
+                        if (!drew_to_backbuffer) {
+                            init_temp_from_screen(src);
+                            copied = true;
+                        } else {
+                            gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                            copied = copy_screen_into(src);
+                        }
+                    }
+                    if (src && copied) {
+                        own_src = true;
+                        scene = src;
+                    } else {
+                        if (src) release_temporary(src);
+                        src = nullptr;  // straight to the screen
+                    }
+                }
+            } else if (effects > 0 || hdr_through_temporary(cam, target)) {
+                int w, h;
+                camera_target_size(cam, w, h);
+                src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                own_src = true;
+                if (!clears_color) {
+                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                    blit(target, src, nullptr, -1);
+                }
+                scene = src;
+            }
+            begin_camera_lighting();
+            items = resolve_queue(cam);
+            g_active = scene;
+            bind_device_target(scene);
+            // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
+            // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
+            set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
+            g_gl.view = camera_world_to_camera(cam);
+            g_gl.proj = camera_projection(cam);
+            g_gl.world = Matrix4::identity();
+            touch_gl();
+            if (dev) {
+                if (dev->gpu_profiling())
+                    dev->gpu_set_pass_label(cam->game_object && !cam->game_object->name.empty() ? cam->game_object->name.c_str()
+                                                                                                : "Camera");
+                gpu_scene_stage.emplace(dev, gfx::Device::GpuStage::SceneDraw);
+                const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
+                int cf = cam->clear_flags;
+                if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
+                else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
+                if (!items.empty()) {
+                    static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
+                    profile::Scope sc(c_draw_items);
+                    draw_items(cam, items);
+                }
+            }
+            return true;
+        };
+        if (dev) {
+            render_camera_scene_components(cam, particle_bounds_stamp, &prepare);
+            if (!camera_gone && !scene) drew_to_backbuffer = true;
+        } else {
+            prepare();
+        }
+        gpu_scene_stage.reset();
+        if (camera_gone) {
             g_current = nullptr;
             touch_gl();
             continue;
         }
-        int effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
-        RenderTexture* target = live_target(cam);
-        RenderTexture* scene = target;
-        RenderTexture* src = nullptr;
-        bool own_src = false;
-        const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
-        const Rect cam_pr = camera_pixel_rect(cam);
-        const bool full_screen = !target && covers_whole_screen(cam_pr);
-        const int cam_w = std::max(1, int(cam_pr.width));
-        const int cam_h = std::max(1, int(cam_pr.height));
-        if (!target) {
-            if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
-            if (clears_color && screen_accum) {
-                if (full_screen) {
-                    release_temporary(screen_accum);
-                    screen_accum = nullptr;
-                } else {
-                    flush_screen_accum();
-                }
-            }
-            if (effects > 0) {
-                if (!clears_color && screen_accum && full_screen) {
-                    src = screen_accum;
-                    screen_accum = nullptr;
-                    own_src = true;
-                } else {
-                    src = get_temporary(cam_w, cam_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                    own_src = true;
-                    if (src && !clears_color) {
-                        if (screen_accum) {
-                            float u0 = cam_pr.x / float(screen_accum->width);
-                            float v0 = cam_pr.y / float(screen_accum->height);
-                            float u1 = (cam_pr.x + cam_pr.width) / float(screen_accum->width);
-                            float v1 = (cam_pr.y + cam_pr.height) / float(screen_accum->height);
-                            {
-                                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
-                                blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
-                            }
-                            if (!screen_accum_consumer(ci + 1)) flush_screen_accum();
-                        } else {
-                            init_temp_from_screen(src, full_screen ? nullptr : &cam_pr);
-                        }
-                    }
-                }
-                scene = src;
-            } else if (screen_accum) {
-                if (hdr_screen_through_temporary(cam) || screen_accum_consumer(ci + 1)) {
-                    scene = screen_accum;
-                } else {
-                    flush_screen_accum();
-                }
-            } else if (Camera* consumer = screen_accum_consumer(ci + 1)) {
-                int w, h;
-                camera_target_size(cam, w, h);
-                screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                if (screen_accum && !(clears_color && full_screen)) init_temp_from_screen(screen_accum);
-                scene = screen_accum;
-            } else if (hdr_screen_through_temporary(cam)) {
-                int w, h;
-                camera_target_size(cam, w, h);
-                src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-                bool copied = clears_color;
-                if (src && !clears_color) {
-                    if (!drew_to_backbuffer) {
-                        init_temp_from_screen(src);
-                        copied = true;
-                    } else {
-                        gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
-                        copied = copy_screen_into(src);
-                    }
-                }
-                if (src && copied) {
-                    own_src = true;
-                    scene = src;
-                } else {
-                    if (src) release_temporary(src);
-                    src = nullptr;  // straight to the screen
-                }
-            }
-        } else if (effects > 0 || hdr_through_temporary(cam, target)) {
-            int w, h;
-            camera_target_size(cam, w, h);
-            src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
-            own_src = true;
-            if (!clears_color) {
-                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
-                blit(target, src, nullptr, -1);
-            }
-            scene = src;
-        }
-        begin_camera_lighting();
-        std::vector<Item> items = resolve_queue(cam);
-        g_active = scene;
-        bind_device_target(scene);
-        // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
-        // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
-        set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
-        g_gl.view = camera_world_to_camera(cam);
-        g_gl.proj = camera_projection(cam);
-        g_gl.world = Matrix4::identity();
-        touch_gl();
-        if (dev) {
-            if (dev->gpu_profiling())
-                dev->gpu_set_pass_label(cam->game_object && !cam->game_object->name.empty() ? cam->game_object->name.c_str()
-                                                                                            : "Camera");
-            gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
-            const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
-            int cf = cam->clear_flags;
-            if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
-            else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
-            if (!items.empty()) {
-                static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
-                profile::Scope sc(c_draw_items);
-                draw_items(cam, items);
-            }
-            render_camera_scene_components(cam, particle_bounds_stamp);
-            if (!scene) drew_to_backbuffer = true;
-        }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
-        // OnBecameVisible for what this camera drew first, still within its render as in Unity.
-        visibility_after_camera();
         if (hooks.render_object) {
             gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             hooks.render_object(cam);

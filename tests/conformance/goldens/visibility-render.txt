@@ -1,0 +1,51 @@
+BEGIN visibility render
+A f=-1 In=0 Manual=0
+S f=-1 In=0 Manual=0
+M f=0 Manual OnBecameVisible isVisible=1
+rendered C2 f=0
+U f=0 In=0 Manual=1
+L f=0 In=0 Manual=1
+M f=0 In OnBecameVisible isVisible=1
+rendered C2 f=1
+U f=1 In=1 Manual=1
+L f=1 In=1 Manual=1
+rendered C2 f=2
+U f=2 In=1 Manual=1
+L f=2 In=1 Manual=1
+rendered C2 f=3
+U f=3 In=1 Manual=1
+L f=3 In=1 Manual=1
+rendered C2 f=4
+U f=4 In=1 Manual=1
+L f=4 In=1 Manual=1
+rendered C2 f=5
+U f=5 In=1 Manual=1
+L f=5 In=1 Manual=1
+rendered C2 f=6
+U f=6 In=1 Manual=1
+L f=6 In=1 Manual=1
+rendered C2 f=7
+U f=7 In=1 Manual=1
+L f=7 In=1 Manual=1
+rendered C2 f=8
+U f=8 In=1 Manual=1
+L f=8 In=1 Manual=1
+rendered C2 f=9
+U f=9 In=1 Manual=1
+L f=9 In=1 Manual=1
+rendered C2 f=10
+U f=10 In=1 Manual=1
+L f=10 In=1 Manual=1
+rendered C2 f=11
+U f=11 In=1 Manual=1
+L f=11 In=1 Manual=1
+rendered C2 f=12
+U f=12 In=1 Manual=1
+L f=12 In=1 Manual=1
+rendered C2 f=13
+U f=13 In=1 Manual=1
+L f=13 In=1 Manual=1
+rendered C2 f=14
+U f=14 In=1 Manual=1
+L f=14 In=1 Manual=1
+END

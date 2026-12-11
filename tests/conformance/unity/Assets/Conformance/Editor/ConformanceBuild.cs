@@ -173,6 +173,27 @@ namespace RadicalConformance
             return d;
         }
 
+        // The visibility probe's "animation" case: the SpriteRenderer's m_Enabled on from 0 to 0.1 s, off to 0.2 s, then on
+        // again (constant keys), on the GameObject the Animator is on.
+        static AnimatorController BlinkController()
+        {
+            var clip = new AnimationClip { name = "Blink" };
+            var curve = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(0.1f, 0f), new Keyframe(0.2f, 1f),
+                                           new Keyframe(0.5f, 1f));
+            for (int i = 0; i < curve.length; i++)
+            {
+                AnimationUtility.SetKeyLeftTangentMode(curve, i, AnimationUtility.TangentMode.Constant);
+                AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Constant);
+            }
+            clip.SetCurve("", typeof(SpriteRenderer), "m_Enabled", curve);
+            Save(clip, "Blink.anim");
+            string path = Gen + "/Blink.controller";
+            AssetDatabase.DeleteAsset(path);
+            AnimatorController c = AnimatorController.CreateAnimatorControllerAtPath(path);
+            c.layers[0].stateMachine.AddState("Blink").motion = clip;
+            return c;
+        }
+
         static string MakeScene()
         {
             if (!AssetDatabase.IsValidFolder(Gen)) AssetDatabase.CreateFolder("Assets", "Generated");
@@ -197,7 +218,17 @@ namespace RadicalConformance
             receiver.AddComponent<CoroutineReceiver>();
             messages.AddComponent<MessageCoroutineProbe>().receiver = receiver;
             ProbeRoot(probes, "uivertex").AddComponent<UIVertexStreamProbe>();
-            ProbeRoot(probes, "visibility").AddComponent<VisibilityProbe>();
+            {
+                // The "animation" case's object, serialized (an Animator added at run time isn't what a game has):
+                // inactive until the case turns it on, its sprite set by the probe.
+                GameObject vis = ProbeRoot(probes, "visibility");
+                vis.AddComponent<VisibilityProbe>();
+                GameObject blink = Child(vis.transform, "Anim");
+                blink.SetActive(false);
+                blink.AddComponent<SpriteRenderer>();
+                blink.AddComponent<Animator>().runtimeAnimatorController = BlinkController();
+                blink.AddComponent<VisibilityWatcher>();
+            }
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;
