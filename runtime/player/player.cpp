@@ -5232,6 +5232,16 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
     g_coroutine_order.push_back(coro_id);
     owner->has_coroutines = true;
 
+    // Unity runs the first MoveNext synchronously inside StartCoroutine.
+    step_coroutine(coro_id);
+    // A coroutine that finished in that first step (no yield, or stopped or thrown) gets no Coroutine: Unity's
+    // StartCoroutine returns null then. Games test for it (`if (c == null) c = StartCoroutine(...)` restarts work only
+    // once the last run is over), so a handle here would stop such a restart for good.
+    const CoroutineState* started = find_coroutine(coro_id);
+    const bool finished = !started || started->done;
+    prune_finished_coroutines();
+    if (finished) return nullptr;
+
     Il2CppObject* coro_obj = nullptr;
     if (g_coro_cls.coroutine) {
         coro_obj = il2cpp::il2cpp_object_new(g_coro_cls.coroutine);
@@ -5242,10 +5252,6 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
             }
         }
     }
-
-    // Unity runs the first MoveNext synchronously inside StartCoroutine.
-    step_coroutine(coro_id);
-    prune_finished_coroutines();
     return coro_obj;
 }
 

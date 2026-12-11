@@ -1,0 +1,9 @@
+BEGIN coroutine default
+start ended_null=1 yielding_null=0
+frame frame=0 runs=1 handle_null=1
+frame frame=1 runs=2 handle_null=1
+resumed frame=1
+frame frame=2 runs=3 handle_null=1
+frame frame=3 runs=4 handle_null=1
+frame frame=4 runs=5 handle_null=1
+END

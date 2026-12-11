@@ -3,6 +3,7 @@
 // - synchronous first MoveNext inside StartCoroutine, yield return null (next frame), WaitForSeconds (scaled time
 //   and timeScale==0 pause), WaitForFixedUpdate (resumes inside FixedUpdate, pauses at timeScale==0),
 //   WaitForEndOfFrame (resumes same frame after LateUpdate);
+// - StartCoroutine returns null for a coroutine that ends in its first MoveNext, as Unity's does;
 // - nested IEnumerator and yield return Coroutine (waiting on a child coroutine);
 // - StopCoroutine (by handle, by IEnumerator, by method name, cross-owner isolation) and StopAllCoroutines
 //   (sibling-component isolation);
@@ -517,6 +518,26 @@ void on_scene_loaded(int32_t) {
     }));
     expect(inactive_res == nullptr && g_inactive_start_ticks == 0,
            "StartCoroutine on inactive GameObject returns null and does not run MoveNext");
+
+    // 5c'. A coroutine that ends in its synchronous first step gets no handle (Unity returns null); one that yields
+    // does. Games rely on it: `if (c == null) c = StartCoroutine(...)` restarts only once the last run is over.
+    {
+        MonoBehaviour* owner = attach_worker(make_go("NullHandleGO"), true);
+        int immediate_ticks = 0;
+        Il2CppObject* immediate = player::start_coroutine(owner, make_enumerator([&immediate_ticks](FakeEnumerator&) {
+            immediate_ticks++;
+            return false;
+        }));
+        expect(immediate == nullptr && immediate_ticks == 1,
+               "StartCoroutine returns null when the coroutine finishes in its first MoveNext");
+        Il2CppObject* yielding = player::start_coroutine(owner, make_enumerator([](FakeEnumerator& e) {
+            if (e.step++ > 0) return false;
+            e.current = nullptr;
+            return true;
+        }));
+        expect(yielding != nullptr && coroutine_handle_ptr(yielding) != 0,
+               "StartCoroutine returns a Coroutine when the first MoveNext yields");
+    }
 
     // 5d. Destroyed MonoBehaviour / Destroyed GameObject / Deferred Destroy(go)
     g_destroy_mb_go = make_go("DestroyMB");
