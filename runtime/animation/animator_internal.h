@@ -1,0 +1,501 @@
+// The Animator's runtime state and the helpers its translation units share (animator.cpp: the state machines,
+// binding, evaluation and the public API; animator_timeline.cpp: Timeline's AnimationTracks). Private to
+// runtime/animation: everything else goes through animation/animation.h.
+#pragma once
+
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "animation/animation.h"
+#include "animation/data.h"
+#include "core/math.h"
+#include "core/object.h"
+#include "core/profile.h"
+#include "player/player.h"
+#include "scripting/il2cpp_api.h"
+
+namespace radical::anim {
+
+// ---- the runtime an Animator holds ----------------------------------------------------------------------------
+
+struct Playing {
+    int32_t state = -1;
+    float time = 0;     // state normalized time, unwrapped (advances by |authored speed| * speedMultiplier / len)
+    float prev = 0;     // time before this frame's step
+    bool fresh = true;  // entered since the last evaluation: events and exit times at `prev` itself fire too
+    // Entered by a script (Play, CrossFade) since the last step: that step samples the entry time and leaves time
+    // where it is, and the state advances from the step after. Unity applies Play() and CrossFade() at the
+    // Animator's next update without moving the entered state (measured on Rubinite: a Play()-entered state reads
+    // t = 0 on its entry frame and k * dt after; a CrossFadeInFixedTime destination reads t = 0 while the blend
+    // already reads dt / duration). Not set for the other ways in, which Unity advances on their first update
+    // and Radical already matches: a default state entered when the Animator starts (reads dt), a controller
+    // transition's destination (its offset plus the part of the step after the exit time).
+    bool hold_entry = false;
+};
+
+
+struct MachineRuntime {
+    Playing cur, next;
+    bool in_transition = false;
+    float progress = 0;  // 0..1
+    float elapsed = 0;   // seconds (fixed durations)
+    float duration = 0;  // seconds when fixed, else in the source state's normalized time
+    bool fixed = false;
+    int32_t interruption = kInterruptNone;
+    bool ordered = true;
+    int32_t source_index = -1;  // the active transition's index in Any State's or the source state's list (-1: a cross-fade)
+    bool any_state = false;
+    uint32_t full_path = 0, name = 0, user_name = 0;
+    bool started = false;        // a state has been entered
+    bool entry_pending = false;  // the first step goes through Entry again, with the parameters scripts set by then
+    // States this step left (a transition completed or was interrupted): their last step's events still fire.
+    std::vector<Playing> dropped;
+};
+
+enum class Kind : uint8_t {
+    Position,
+    Rotation,  // quaternion and Euler curves both land here
+    Scale,
+    Active,
+    BehaviourEnabled,
+    RendererEnabled,
+    FloatField,  // direct float member at byte offset `offset` from Object*
+    Registered,
+    Material,
+    Sprite,
+    MaterialRef,
+    ManagedValue,
+    ManagedObject,
+    Root,  // the root position curve, when it is root motion
+};
+
+enum class VType : uint8_t { F32, F64, I32, U32, I16, U16, I8, U8, Bool };
+
+struct Property {
+    FloatGetter get = nullptr;
+    FloatSetter set = nullptr;
+    uint32_t field_offset = 0;
+    bool is_field = false;
+    bool pure = false;  // true for built-in C++ field accessors that never run scripts or retire objects
+};
+
+// Hot per-slot data read by evaluate()'s steady-state write loop (fits in ~2 cache lines on Vita).
+// Cold blending / hold / wrote state lives in a parallel SlotBlend array so unanimated WriteDefaults
+// slots never touch cold memory once settled.
+struct Slot {
+    Kind kind = Kind::Position;
+    uint8_t width = 1;
+    bool discrete = false;
+    bool wrote_is_def = false;
+    int8_t comp = -1;  // Material: 0..3, -1 a float
+    VType vtype = VType::F32;
+    int32_t target = 0;
+    uint32_t out_stamp = 0;
+    Object* target_ptr = nullptr;         // cached main-thread target validated against target_flush_epoch
+    uint64_t target_flush_epoch = 0;
+    const Property* prop = nullptr;       // Registered
+    Il2CppClass* field_class = nullptr;   // ManagedObject: the field's declared class
+    int32_t prop_id = -1;                 // Material
+    uint32_t offset = 0;                  // FloatField / ManagedValue / ManagedObject
+    uint32_t index = 0;                   // MaterialRef
+    uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
+    uint8_t key_custom_type = 0;          // SlotKey custom_type
+    float def[4] = {0, 0, 0, 0};
+    int32_t def_obj = 0;
+};
+
+struct SlotBlend {
+    // A layer's accumulation (reset per layer) and the composed result of the frame.
+    float acc[4] = {0, 0, 0, 0};
+    float w = 0;
+    float w_state[2] = {0, 0};  // the part of w from the layer's current (0) and next (1) state
+    float ref_acc[4] = {0, 0, 0, 0};  // additive layers: the clips' reference poses (their first frames), weighted
+    // What the scene holds under this Animator's layers where its base layer leaves a property alone (a state
+    // without write defaults): captured from the scene only when something else changed it since this Animator's
+    // last write (`wrote`), so upper layers never compose over their own previous result.
+    float hold[4] = {0, 0, 0, 0};
+    int32_t hold_obj = 0;
+    bool hold_valid = false;
+    float wrote[4] = {0, 0, 0, 0};
+    int32_t wrote_obj = 0;
+    bool has_wrote = false;
+    int32_t obj = 0;
+    float obj_w = -1;
+    uint32_t layer_stamp = 0;
+    float out[4] = {0, 0, 0, 0};
+    int32_t out_obj = 0;
+};
+
+struct Contribution {
+    const AnimationClip* clip;
+    const ClipData* data;
+    float weight;
+    float prev_nt, nt;  // the state's normalized times (clip time follows)
+    bool fresh;
+    bool loop;
+    float length;
+    float cycle_offset;
+    uint8_t state;     // 0 the current state, 1 the next, 2 a state left this step
+    bool events_only;  // weight 0 (a transition's first step, a state left this step): events, no pose
+};
+
+struct Leaf {
+    uint32_t clip_index;
+    float weight;
+    float cycle_offset;
+};
+
+struct LayerMotions {
+    std::vector<Contribution> list;
+    // The weights of the layer's current (0) and next (1) states, and whether each writes defaults.
+    float state_weight[2] = {1, 0};
+    bool state_wd[2] = {true, true};
+    // The part of the layer's weight whose state writes defaults: what properties no state of the layer animates
+    // get of their default.
+    float wd_weight = 1;
+};
+
+struct PendingEvent {
+    int32_t go_id;
+    std::shared_ptr<const ClipData> data;
+    size_t index;
+    int32_t clip_id;
+};
+
+struct SlotKey {
+    int32_t target = 0;
+    uint32_t attr = 0;
+    uint8_t kind = 0;
+    uint8_t custom_type = 0;
+    uint16_t pad = 0;
+
+    bool operator==(const SlotKey& o) const {
+        return target == o.target && attr == o.attr && kind == o.kind && custom_type == o.custom_type;
+    }
+};
+
+struct SlotKeyHash {
+    size_t operator()(const SlotKey& k) const {
+        const uint64_t a = (uint64_t(uint32_t(k.target)) << 32) | uint64_t(k.attr);
+        const uint64_t b = (uint64_t(k.kind) << 8) | uint64_t(k.custom_type);
+        uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ull);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 27;
+        return size_t(h);
+    }
+};
+
+// Generation-stamped open-addressed map from SlotKey -> slot index. Clearing is O(1) and retains
+// the backing array across pooled AnimatorRuntime reuse (zero heap allocations per rebind).
+struct SlotKeyTable {
+    struct Entry {
+        SlotKey key;
+        int32_t slot = -1;
+        uint32_t gen = 0;
+    };
+    std::vector<Entry> table;
+    uint32_t gen = 1;
+    size_t count = 0;
+
+    void clear() {
+        count = 0;
+        if (++gen == 0) {
+            for (Entry& e : table) e.gen = 0;
+            gen = 1;
+        }
+    }
+
+    int32_t find(const SlotKey& k) const {
+        if (table.empty()) return -1;
+        const size_t mask = table.size() - 1;
+        size_t i = SlotKeyHash{}(k) & mask;
+        while (table[i].gen == gen) {
+            if (table[i].key == k) return table[i].slot;
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    void grow() {
+        const size_t new_cap = table.empty() ? 32 : table.size() * 2;
+        std::vector<Entry> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Entry& e : table) {
+            if (e.gen != gen) continue;
+            size_t i = SlotKeyHash{}(e.key) & mask;
+            while (next[i].gen == gen) i = (i + 1) & mask;
+            next[i] = e;
+        }
+        table.swap(next);
+    }
+
+    void emplace(const SlotKey& k, int32_t slot) {
+        if (count * 2 >= table.size()) grow();
+        const size_t mask = table.size() - 1;
+        size_t i = SlotKeyHash{}(k) & mask;
+        while (table[i].gen == gen) {
+            if (table[i].key == k) return;
+            i = (i + 1) & mask;
+        }
+        table[i] = {k, slot, gen};
+        count++;
+    }
+};
+
+// Controller-wide deduplicated binding plan shared by all Animators using a RuntimeAnimatorController
+// (including AnimatorOverrideController): collapses identical (path, type, attribute, custom_type, flags,
+// script) bindings across all clips once, caches resolved clip pointers and flat clip_index -> unique maps,
+// and resolves only the Transform paths the controller actually animates.
+struct CompiledControllerBindings {
+    struct OverrideChainSig {
+        const RuntimeAnimatorController* ctrl = nullptr;
+        std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+    };
+    struct ClipSig {
+        AnimationClip* base_raw_clip = nullptr;  // pre-override slot in owner->clips
+        AnimationClip* raw_clip = nullptr;       // resolved clip pointer (post-override)
+        bool live = false;
+        int32_t instance_id = 0;
+        const ClipData* data = nullptr;
+        size_t binding_count = 0;
+    };
+    struct UniqueBinding {
+        Binding binding;
+        Il2CppClass* script_class = nullptr;
+        int32_t path_index = -1;  // -1: root (path == 0), else index into unique_paths
+    };
+
+    const ControllerData* data = nullptr;
+    const RuntimeAnimatorController* owner = nullptr;  // controller that owns `data` and `clips`
+    bool is_override = false;
+    bool has_material_bindings = false;
+    uint64_t clip_gen = 0;
+    uint64_t ctrl_retire_epoch = 0;
+    std::vector<OverrideChainSig> chain_sigs;
+    std::vector<ClipSig> clip_sigs;
+    std::vector<AnimationClip*> resolved_clips;              // indexed by clip_index (live clip or null)
+    std::vector<std::vector<int32_t>> clip_index_to_unique;  // indexed by clip_index -> unique indices
+    std::vector<UniqueBinding> unique;
+    std::vector<uint32_t> unique_paths;  // sorted ascending, non-zero path hashes
+    uint64_t path_bloom0 = 0;
+    uint64_t path_bloom1 = 0;
+    std::vector<std::pair<size_t, size_t>> unresolved_scripts;         // (clip_index, binding_index) that returned null
+    std::unordered_map<int32_t, std::vector<int32_t>> clip_to_unique;  // clip instance_id -> index into unique
+};
+
+struct AnimatorRuntimePathEntry {
+    uint32_t hash = 0;
+    int32_t transform_id = 0;
+};
+
+// Per-Animator structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles.
+// Validated in O(1) against root->subtree_structure_version, controller binding plan, and global epochs so
+// pooled GameObject reactivations refresh only bound slot defaults without re-walking the hierarchy or
+// re-hashing child paths.
+struct AnimatorBindCache {
+    struct SlotTemplate {
+        Kind kind = Kind::Position;
+        uint8_t width = 1;
+        bool discrete = false;
+        int8_t comp = -1;
+        VType vtype = VType::F32;
+        int32_t target = 0;
+        Object* target_ptr = nullptr;
+        const Property* prop = nullptr;
+        Il2CppClass* field_class = nullptr;
+        int32_t prop_id = -1;
+        uint32_t offset = 0;
+        uint32_t index = 0;
+        uint32_t key_attr = 0;
+        uint8_t key_custom_type = 0;
+    };
+    int32_t controller_id = 0;
+    std::shared_ptr<const CompiledControllerBindings> plan;
+    int32_t root_transform_id = 0;
+    uint32_t root_subtree_version = 0;
+    uint64_t id_change_epoch = 0;
+    uint64_t managed_class_ep = 0;
+    mutable uint64_t name_epoch = 0;
+    uint64_t registered_props_ver = 0;
+    bool has_empty_child_name = false;
+    bool apply_root_motion = false;
+    bool has_on_animator_move = false;
+    bool root_motion = false;
+
+    std::vector<SlotTemplate> slots;
+    std::vector<int32_t> compiled_unique_slots;
+    std::vector<int32_t> renderers;
+    std::vector<AnimatorRuntimePathEntry> path_snapshot;
+    // Retained child (GameObject*, CompactName) pairs for ABA-free pointer-equality verification if an
+    // unrelated object rename bumped the global CompactName epoch while subtree_structure_version held.
+    std::vector<std::pair<GameObject*, CompactName>> child_names;
+};
+
+struct AnimatorRuntime {
+    using PathEntry = AnimatorRuntimePathEntry;
+    std::shared_ptr<const ControllerData> data;
+    int32_t controller_id = 0;
+    std::vector<MachineRuntime> machines;
+    std::vector<float> layer_weights;
+    std::vector<float> fval;
+    std::vector<int32_t> ival;
+    std::vector<uint8_t> bval;
+    std::vector<int32_t> fired_triggers;  // consumed once every layer has been stepped
+
+    bool bound = false;
+    bool paths_full = false;
+    bool slot_keys_built = false;
+    bool evaluating = false;  // evaluate() is running: scripts it calls can't start another on the same runtime
+    bool root_motion = false;  // the root position curve moves the Animator instead of being written
+    bool has_on_animator_move = false;
+    bool was_active = false;
+    // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
+    // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
+    bool revalidate = false;
+    bool bound_apply_root_motion = false;
+    int32_t bound_root_id = 0;
+    uint32_t bound_root_version = 0;
+    std::vector<Slot> slots;
+    std::vector<SlotBlend> slot_blends;
+    std::shared_ptr<const CompiledControllerBindings> compiled_plan;
+    std::shared_ptr<const AnimatorBindCache> bind_cache_ref;         // shares renderers/path_snapshot on cache hit
+    std::vector<int32_t> compiled_unique_slots;                      // compiled_plan->unique index -> slot index (-1 none)
+    std::unordered_map<int32_t, std::vector<int32_t>> clip_slots;    // fallback/override clip id -> slot per binding
+    // Per-instance 1-entry cache for clip_to_unique / clip_slots lookup (hits ~98% of frames).
+    int32_t last_clip_id = 0;
+    const std::vector<int32_t>* last_compiled_map = nullptr;
+    const std::vector<int32_t>* last_direct_slots = nullptr;
+    // Cached live controller & clip pointers validated against graveyard_flush_epoch() (main thread only).
+    RuntimeAnimatorController* cached_controller = nullptr;
+    RuntimeAnimatorController* cached_data_owner = nullptr;
+    uint64_t cached_controller_epoch = 0;
+    struct ClipCacheEntry {
+        AnimationClip* clip = nullptr;
+        uint64_t epoch = 0;
+    };
+    std::vector<ClipCacheEntry> clip_cache;
+    // Timeline root offsets: per clip, its root position / rotation bindings and their first-frame values (sampled
+    // once), and the root Transform's position and rotation slots (-2 not looked up yet, -1 none).
+    struct RootClipInfo {
+        int32_t pos_bi = -1, rot_bi = -1;
+        Vector3 p0{0, 0, 0};
+        Quaternion q0{0, 0, 0, 1};
+    };
+    std::unordered_map<int32_t, RootClipInfo> root_clips;
+    int32_t root_pos_slot = -2, root_rot_slot = -2;
+    SlotKeyTable slot_keys;                                        // a slot's target and property -> its index
+    std::vector<PathEntry> path_snapshot;                          // bind-time DFS (hash, id) for lazy rt.paths fill
+    std::unordered_map<uint32_t, int32_t> paths;                   // path hash -> Transform instance id
+    std::vector<int32_t> renderers;                                // culling (captured at bind time)
+    std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (graveyard_flush_epoch)
+    uint64_t renderer_ptrs_epoch = 0;
+    uint32_t stamp = 0;
+
+    // Single-layer, single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
+    const AnimationClip* last_single_clip = nullptr;
+    const ClipData* last_single_data = nullptr;
+    float last_single_t = -1e30f;
+    float last_single_wd = -1.0f;
+    uint32_t last_single_out_stamp = 0;
+    uint64_t last_single_pptr_epoch = 0;
+    bool last_single_has_pptr = false;
+
+    Vector3 delta_position{0, 0, 0};
+    Vector3 velocity{0, 0, 0};
+};
+
+// Shared per-evaluation scratch buffers pooled across all Animators so each AnimatorRuntime does not retain
+// 8 scratch vectors for its lifetime. Re-entrant evaluations (a script callback stepping another Animator)
+// pop a second buffer from the pool or allocate one on demand.
+struct EvalScratch {
+    std::vector<uint8_t> stepped;
+    LayerMotions motions;
+    std::vector<Leaf> leaves;
+    std::vector<float> values;
+    std::vector<float> ref_values;
+    std::vector<PendingEvent> events;
+    std::vector<int32_t> touched;
+    std::vector<int32_t> applied_scripts;
+};
+
+constexpr size_t kMaxPooledEvalScratch = 4;
+
+std::vector<std::unique_ptr<EvalScratch>>& eval_scratch_pool();
+
+
+// What a PlayableDirector's AnimationTracks drive on an Animator: the bindings of their clips (an AnimatorRuntime
+// without a controller) and the pose the director set for this frame.
+struct TimelineRuntime {
+    AnimatorRuntime rt;
+    int32_t director_id = 0;
+    std::vector<std::vector<TimelineSample>> layers;
+    bool pending = false;
+};
+
+// ---- shared by the Animator's translation units ----------------------------------------------------------------
+
+// animator.cpp
+Quaternion euler_to_quat(float x, float y, float z);
+void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
+                        std::unordered_map<uint32_t, int32_t>& out, int depth);
+const MethodInfo* cached_on_did_apply(Il2CppClass* k);
+bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr);
+int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class);
+int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b);
+void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
+                bool discrete_obj, int32_t obj, uint8_t state);
+void normalize_quat(float* q);
+
+// animator_timeline.cpp
+void apply_timelines();
+void write_released_defaults(Animator* a);
+
+inline Object* slot_target(const Slot& s) {
+    Object* o = s.target ? find_object(s.target) : nullptr;
+    return o && !o->destroying ? o : nullptr;
+}
+
+inline bool slot_may_run_scripts(Kind kind, const Property* prop = nullptr) {
+    return kind == Kind::Active || kind == Kind::BehaviourEnabled ||
+           (kind == Kind::Registered && (!prop || !prop->pure));
+}
+
+// Marks a runtime as evaluating for the scope and borrows a shared EvalScratch from the pool.
+// Clears scratch vectors holding ClipData shared_ptrs on exit so clips are never retained past the step.
+struct EvaluatingScope {
+    AnimatorRuntime* rt;
+    std::unique_ptr<EvalScratch> scratch;
+    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) {
+        // The scratch pool is a plain global: Animators evaluate on the main thread only. A worker that
+        // evaluated them (parked #313) would need its own pool; thread_local is emulated TLS on MinGW
+        // and vitasdk, too slow here.
+        assert(!profile::detail::g_main_set.load(std::memory_order_relaxed) || profile::on_main());
+        rt->evaluating = true;
+        auto& pool = eval_scratch_pool();
+        if (!pool.empty()) {
+            scratch = std::move(pool.back());
+            pool.pop_back();
+        } else {
+            scratch = std::make_unique<EvalScratch>();
+        }
+    }
+    ~EvaluatingScope() {
+        scratch->motions.list.clear();
+        scratch->events.clear();
+        auto& pool = eval_scratch_pool();
+        if (pool.size() < kMaxPooledEvalScratch) pool.push_back(std::move(scratch));
+        rt->evaluating = false;
+    }
+};
+
+inline bool animator_runs(const Animator* a) {
+    return a && !a->destroying && !a->persistent_asset && a->enabled && a->game_object &&
+           !a->game_object->persistent_asset && !a->game_object->destroying && player::active_in_hierarchy(a->game_object);
+}
+
+}  // namespace radical::anim

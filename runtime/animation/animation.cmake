@@ -5,6 +5,7 @@
 target_sources(radical_runtime PRIVATE
   runtime/animation/load.cpp
   runtime/animation/animator.cpp
+  runtime/animation/animator_timeline.cpp
   runtime/animation/properties.cpp
   runtime/animation/timeline.cpp
   runtime/bindings/animation.cpp

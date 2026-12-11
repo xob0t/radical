@@ -696,10 +696,10 @@ public:
     // Structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles, validated against
     // root->subtree_structure_version, controller binding_plan, and global epochs.
     std::shared_ptr<anim::AnimatorBindCache> bind_cache;
-    // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator.cpp), while one does.
+    // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator_timeline.cpp), while one does.
     std::shared_ptr<anim::TimelineRuntime> timeline;
     // What they drove when the director let go of an Animator with a controller: the controller writes those
-    // properties' defaults when it next runs (animation/animator.cpp, release_timeline).
+    // properties' defaults when it next runs (animation/animator_timeline.cpp, release_timeline).
     std::shared_ptr<anim::TimelineRuntime> released_timeline;
 
     // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
