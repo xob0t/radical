@@ -22,6 +22,7 @@
 #include "physics2d/geometry.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"

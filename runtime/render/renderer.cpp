@@ -19,6 +19,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "player/timing.h"

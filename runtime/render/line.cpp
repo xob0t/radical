@@ -10,6 +10,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/unity_math.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/renderer.h"
 #include "serialize/asset_db.h"

@@ -12,6 +12,7 @@
 #include "animation/data.h"
 #include "core/log.h"
 #include "core/object.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"

@@ -7,7 +7,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "core/object.h"
+#include "core/math.h"
+#include "core/object_fwd.h"
 #include "scripting/il2cpp_api.h"
 
 namespace radical::player {
@@ -268,13 +269,7 @@ bool is_invoking(MonoBehaviour* owner, const std::string& method_name = {});
 
 std::vector<Camera*> cameras();
 
-// GameObject.activeInHierarchy (cached on GameObject and maintained eagerly on SetActive / SetParent / unlink).
-inline bool active_in_hierarchy(const GameObject* go) { return go && go->active_in_hierarchy(); }
-// GameObject.activeInHierarchy as a script reads it: never for an asset's GameObject (a prefab asset), whose own
-// activeSelf may be true (asset-object conformance probe).
-inline bool active_in_hierarchy_for_scripts(const GameObject* go) {
-    return go && !go->persistent_asset && go->active_in_hierarchy();
-}
+// active_in_hierarchy() and active_in_hierarchy_for_scripts(): player/active.h.
 // GameObject.SendMessage: calls the method `name` on every script of an active GameObject, enabled or not, with
 // `value` when the method takes one parameter it fits, or none. With SendMessageOptions.RequireReceiver (0) and no
 // receiver, logs it once per message name. Returns whether a script received it.

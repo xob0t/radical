@@ -9,6 +9,7 @@
 
 #include "core/object.h"
 #include "core/profile.h"
+#include "player/active.h"
 #include "player/player.h"
 
 using namespace radical;

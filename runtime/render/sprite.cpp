@@ -19,6 +19,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "particles/particles.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/lighting.h"
 #include "render/material.h"

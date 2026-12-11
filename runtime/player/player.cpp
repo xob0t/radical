@@ -35,6 +35,7 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#include "player/active.h"
 #include "player/first_use.h"
 #include "player/player_loop.h"
 #include "player/player_internal.h"

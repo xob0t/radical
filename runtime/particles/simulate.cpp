@@ -11,6 +11,7 @@
 #include "core/log.h"
 #include "particles/math.h"
 #include "particles/internal.h"
+#include "player/active.h"
 #include "player/player.h"
 
 namespace radical::particles {

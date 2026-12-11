@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "player/player_internal.h"
 #include "scripting/icalls.h"

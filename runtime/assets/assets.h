@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "core/object.h"
+#include "core/object_fwd.h"
 #include "serialize/asset_db.h"
 
 struct Il2CppClass;
