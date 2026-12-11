@@ -247,6 +247,10 @@ bool async_op_get_allow_activation(intptr_t op_id);
 void async_op_set_allow_activation(intptr_t op_id, bool value);
 
 // Coroutines & Invoke.
+// Calls a message the engine sends a script outside the player core's own dispatch (an AnimationEvent) on `self`,
+// mb's wrapper; when the method returns IEnumerator the enumerator it returns runs as a coroutine on mb, as Unity
+// does for an event naming a coroutine. False if it threw.
+bool invoke_message(MonoBehaviour* mb, Il2CppObject* self, const MethodInfo* method, void** args, const char* what);
 Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, const std::string& method_name = {});
 Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& method_name, Il2CppObject* arg);
 void stop_coroutine_ptr(MonoBehaviour* owner, intptr_t coroutine_ptr);

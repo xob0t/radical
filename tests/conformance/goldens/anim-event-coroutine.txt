@@ -1,0 +1,6 @@
+BEGIN anim-event-coroutine default
+named step=0 value=3
+named step=1 value=1
+beat step=0 value=3
+beat step=1 value=1
+END

@@ -120,6 +120,29 @@ namespace RadicalConformance
             return c;
         }
 
+        // The anim-event-coroutine probe's controller: one looping 1 s state whose clip sends "Beat" (a coroutine) at
+        // t = 0.25.
+        static AnimatorController BeatController()
+        {
+            AnimationClip beat = Clip("Beat", 1f, 0f, 0f);
+            AnimationClipSettings settings = AnimationUtility.GetAnimationClipSettings(beat);
+            settings.loopTime = true;
+            AnimationUtility.SetAnimationClipSettings(beat, settings);
+            AnimationUtility.SetAnimationEvents(beat, new[]
+            {
+                new AnimationEvent { time = 0.25f, functionName = "Beat", intParameter = 3 },
+            });
+            Save(beat, "Beat.anim");
+            string path = Gen + "/Beat.controller";
+            AssetDatabase.DeleteAsset(path);
+            AnimatorController c = AnimatorController.CreateAnimatorControllerAtPath(path);
+            AnimatorStateMachine sm = c.layers[0].stateMachine;
+            AnimatorState s = sm.AddState("Beat");
+            s.motion = beat;
+            sm.defaultState = s;
+            return c;
+        }
+
         static TimelineAsset Timeline(string name, AnimationClip clip)
         {
             var t = ScriptableObject.CreateInstance<TimelineAsset>();
@@ -268,6 +291,11 @@ namespace RadicalConformance
             ap.actor = actor;
             ap.body = body;
             ap.flag = flag;
+
+            GameObject animEvent = ProbeRoot(probes, "anim-event-coroutine");
+            Transform beatBody;
+            Animator beat = Actor(animEvent.transform, "Target", BeatController(), out beatBody);
+            animEvent.AddComponent<AnimEventCoroutineProbe>().target = beat.gameObject.AddComponent<AnimEventCoroutineTarget>();
 
             GameObject tl = ProbeRoot(probes, "timeline");
             TimelineProbe tp = tl.AddComponent<TimelineProbe>();

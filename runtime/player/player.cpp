@@ -5545,6 +5545,19 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
     return coro_obj;
 }
 
+bool invoke_message(MonoBehaviour* mb, Il2CppObject* self, const MethodInfo* method, void** args, const char* what) {
+    const bool as_coroutine = returns_enumerator(method);
+    const int32_t mb_id = mb ? mb->instance_id : 0;
+    Il2CppObject* ret = nullptr;
+    const bool ok = managed::invoke(method, self, args, what, as_coroutine ? &ret : nullptr);
+    if (ok && as_coroutine) {
+        const char* name = il2cpp::il2cpp_method_get_name(method);
+        RLOG_ONCE_KEY("player", name, "%s '%s' returned IEnumerator: started as a coroutine", what, name);
+        start_message_coroutine(mb_id, ret, name);
+    }
+    return ok;
+}
+
 Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& method_name, Il2CppObject* arg) {
     if (!owner || owner->destroying || method_name.empty()) return nullptr;
     Il2CppObject* self = managed::wrapper_of(owner);
