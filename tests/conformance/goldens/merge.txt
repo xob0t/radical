@@ -1,7 +1,7 @@
 BEGIN merge default
 loaded frame=5 scenes=2 active=Conformance extra_loaded=1 extra_roots=ExtraRoot probe_scene=Conformance unloaded=- ticks=0
 self-merge no-exception
-merged frame=5 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,Probes,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=0
-after frame=6 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,Probes,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=0
-after frame=30 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,Probes,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=4
+merged frame=5 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,P1,P2,Probes,R1,R2,R3,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=0
+after frame=6 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,P1,P2,Probes,R1,R2,R3,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=0
+after frame=30 scenes=1 active=ConformanceExtra extra_loaded=1 extra_roots=Camera,ExtraRoot,P1,P2,Probes,R1,R2,R3,Runner probe_scene=ConformanceExtra unloaded=Conformance; ticks=4
 END
