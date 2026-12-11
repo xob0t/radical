@@ -110,6 +110,66 @@ AttrLookup for_each_class_attribute(Il2CppClass* klass, Il2CppClass* attr_class,
     return AttrLookup::ok;
 }
 
+namespace {
+
+// AttributeHelperEngine.GetDefaultExecutionOrderFor(Type), Unity's own reader: the libil2cpp path, which has no filtered
+// attribute lookup (for_each_class_attribute returns `unsupported` there).
+AttrLookup engine_default_execution_order(Il2CppClass* klass, int32_t& order) {
+    static const MethodInfo* get_order = [] {
+        Il2CppClass* helper = find_class("UnityEngine", "AttributeHelperEngine");
+        return helper ? il2cpp::il2cpp_class_get_method_from_name(helper, "GetDefaultExecutionOrderFor", 1) : nullptr;
+    }();
+    if (!get_order) return AttrLookup::unsupported;
+    Il2CppObject* type = il2cpp::il2cpp_type_get_object(il2cpp::il2cpp_class_get_type(klass));
+    void* args[1] = {type};
+    Il2CppObject* result = nullptr;
+    if (!type || !invoke(get_order, nullptr, args, "AttributeHelperEngine.GetDefaultExecutionOrderFor", &result) ||
+        !result)
+        return AttrLookup::failed;
+    order = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(result));
+    return AttrLookup::ok;
+}
+
+}  // namespace
+
+int32_t default_execution_order(Il2CppClass* klass) {
+    if (!klass) return 0;
+    static std::mutex mu;
+    static std::unordered_map<Il2CppClass*, int32_t> cache;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(klass);
+        if (it != cache.end()) return it->second;
+    }
+    static Il2CppClass* attr = find_class("UnityEngine", "DefaultExecutionOrder");
+    static FieldInfo* order_field = attr ? il2cpp::il2cpp_class_get_field_from_name(attr, "m_Order") : nullptr;
+    int32_t order = 0;
+    AttrLookup result = AttrLookup::ok;
+    if (attr && order_field) {
+        // The class's own attribute, else the nearest base's: the first class up the chain that has one decides
+        // (the attribute is Inherited and not AllowMultiple).
+        bool found = false;
+        for (Il2CppClass* k = klass; k && !found && k != classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
+            result = for_each_class_attribute(k, attr, [&](Il2CppObject* a) {
+                if (found) return;
+                il2cpp::il2cpp_field_get_value(a, order_field, &order);
+                found = true;
+            });
+            if (result != AttrLookup::ok) break;
+        }
+        if (result == AttrLookup::unsupported) result = engine_default_execution_order(klass, order);
+        if (result == AttrLookup::failed) {
+            order = 0;
+            RWARN("managed", "can't read the [DefaultExecutionOrder] of %s; it runs at order 0",
+                  class_full_name(klass).c_str());
+        }
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    cache.emplace(klass, order);
+    if (order != 0) RLOG("managed", "%s has [DefaultExecutionOrder(%d)]", class_full_name(klass).c_str(), order);
+    return order;
+}
+
 bool init() {
     classes.object = find_class("UnityEngine", "Object");
     classes.game_object = find_class("UnityEngine", "GameObject");

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -408,6 +410,47 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     }
 }
 
+// Script execution orders (script_execution_order). Unity's player writes a MonoScript's order from the Script
+// Execution Order settings only (0 for a class that has none), and reads [DefaultExecutionOrder] from the class at
+// run time: the settings' order wins when there is one (tests/conformance exec-order).
+std::mutex g_exec_order_mutex;
+std::unordered_map<Il2CppClass*, int32_t> g_exec_orders;  // per script class, once worked out
+// The data's MonoScripts with an order of their own, by "<namespace>.<class>,<assembly without .dll>".
+std::unordered_map<std::string, int32_t> g_data_exec_orders;
+bool g_data_exec_orders_read = false;
+
+std::string script_key(std::string_view name_space, std::string_view class_name, std::string_view assembly) {
+    if (assembly.size() >= 4 && assembly.substr(assembly.size() - 4) == ".dll") assembly.remove_suffix(4);
+    std::string key;
+    key.reserve(name_space.size() + class_name.size() + assembly.size() + 2);
+    key.append(name_space).append(".").append(class_name).append(",").append(assembly);
+    return key;
+}
+
+int32_t merged_execution_order(int32_t data_order, Il2CppClass* klass) {
+    if (!klass) return data_order;
+    const int32_t order = data_order != 0 ? data_order : managed::default_execution_order(klass);
+    std::lock_guard<std::mutex> lock(g_exec_order_mutex);
+    g_exec_orders.emplace(klass, order);
+    return order;
+}
+
+// The orders the data's MonoScripts give, read once: a player build keeps every MonoScript in
+// globalgamemanagers.assets (MonoManager's list). Only the ones with an order are kept.
+void read_data_exec_orders() {
+    if (g_data_exec_orders_read) return;
+    g_data_exec_orders_read = true;
+    ser::SerializedFile* f = g_db ? g_db->file("globalgamemanagers.assets") : nullptr;
+    if (!f) return;
+    for (const ser::ObjectInfo& info : f->objects()) {
+        ser::ObjectHandle h{f, &info};
+        if (h.class_id() != ser::unity::MonoScript::kClassId) continue;
+        ser::unity::MonoScript ms;
+        if (!g_db->load(h, ms) || ms.execution_order == 0) continue;
+        g_data_exec_orders[script_key(ms.name_space, ms.class_name, ms.assembly_name)] = ms.execution_order;
+    }
+}
+
 // MonoScript: the managed class it names.
 Object* load_mono_script(ser::ObjectHandle h) {
     ser::unity::MonoScript ms;
@@ -417,7 +460,6 @@ Object* load_mono_script(ser::ObjectHandle h) {
     s->class_name = std::move(ms.class_name);
     s->name_space = std::move(ms.name_space);
     s->assembly_name = std::move(ms.assembly_name);
-    s->execution_order = ms.execution_order;
     std::string image = s->assembly_name;
     if (image.size() < 4 || image.compare(image.size() - 4, 4, ".dll") != 0) image += ".dll";
     s->script_class = managed::find_class(image.c_str(), s->name_space.c_str(), s->class_name.c_str());
@@ -426,6 +468,7 @@ Object* load_mono_script(ser::ObjectHandle h) {
     if (!s->script_class)
         RWARN("assets", "MonoScript %s: class %s.%s (%s) is not in this build", s->name.c_str(), s->name_space.c_str(),
               s->class_name.c_str(), s->assembly_name.c_str());
+    s->execution_order = merged_execution_order(ms.execution_order, s->script_class);
     return s;
 }
 
@@ -771,6 +814,23 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
         return script ? script->script_class : nullptr;
     }
     return engine_class(cid);
+}
+
+int32_t script_execution_order(Il2CppClass* klass) {
+    if (!klass) return 0;
+    int32_t data_order = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_exec_order_mutex);
+        auto it = g_exec_orders.find(klass);
+        if (it != g_exec_orders.end()) return it->second;
+        read_data_exec_orders();
+        const char* image = il2cpp::il2cpp_image_get_name ? il2cpp::il2cpp_image_get_name(il2cpp::il2cpp_class_get_image(klass))
+                                                         : nullptr;
+        auto d = g_data_exec_orders.find(script_key(il2cpp::il2cpp_class_get_namespace(klass),
+                                                    il2cpp::il2cpp_class_get_name(klass), image ? image : ""));
+        if (d != g_data_exec_orders.end()) data_order = d->second;
+    }
+    return merged_execution_order(data_order, klass);
 }
 
 TableMemoryStats table_memory_stats() {

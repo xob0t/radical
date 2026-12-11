@@ -68,6 +68,11 @@ bool takes_byref(const MethodInfo* method);
 enum class AttrLookup { ok, unsupported, failed };
 AttrLookup for_each_class_attribute(Il2CppClass* klass, Il2CppClass* attr_class,
                                     const std::function<void(Il2CppObject*)>& visit);
+// A script class's [DefaultExecutionOrder] (UnityEngine.DefaultExecutionOrder.m_Order), its own or the nearest base
+// class's (Unity reads it with GetCustomAttributes(inherit: true)); 0 without one. Unity's player uses it for a script
+// whose MonoScript has no execution order of its own (assets::script_execution_order). Read once per class, then cached;
+// thread-safe. A lookup that fails is logged once and counts as 0.
+int32_t default_execution_order(Il2CppClass* klass);
 
 // Cecil-style full names, as IL2CPP's generated code spells icall names:
 // nested types joined by '/', byref '&', pointer '*', arrays '[]'.

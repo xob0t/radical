@@ -86,6 +86,11 @@ int32_t class_id_of(const Object* o);
 // The managed class an object in the data would have, without loading it: the script class
 // for MonoBehaviours, the engine class otherwise. Null when unknown.
 Il2CppClass* managed_class_of(serialize::ObjectHandle h);
+// A script class's execution order, as Unity's player gives it: the order its MonoScript has in the data (the Script
+// Execution Order settings), else its [DefaultExecutionOrder] (managed::default_execution_order). Scene loads take it
+// from the MonoScript they load; AddComponent asks here. Worked out once per class (the data's MonoScripts are indexed
+// on the first call for a class whose MonoScript isn't loaded), then cached.
+int32_t script_execution_order(Il2CppClass* klass);
 
 struct TableMemoryStats {
     HeapBytes cache;
