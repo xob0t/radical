@@ -2141,26 +2141,23 @@ int g_imm_mode = -1;
 ImmVertex g_imm_current = {{0, 0, 0}, {0, 0, 0}, {1, 1, 1, 1}};
 std::unique_ptr<gfx::Buffer> g_imm_vb;
 
-void draw_immediate(const std::vector<ImmVertex>& tris, gfx::Topology topo, const ShaderData& sd, int pass_index,
-                    const Props& props, const std::vector<std::string>& keywords, const Matrix4& world) {
+// Draws `count` vertices of `stride` bytes laid out as `attribs` from the immediate vertex buffer.
+void draw_immediate_raw(const void* verts, uint32_t count, uint32_t stride, const gfx::VertexAttrib* attribs,
+                        int attrib_count, gfx::Topology topo, const ShaderData& sd, int pass_index, const Props& props,
+                        const std::vector<std::string>& keywords, const Matrix4& world) {
     gfx::Device* dev = device();
-    if (!dev || tris.empty()) return;
-    size_t bytes = tris.size() * sizeof(ImmVertex);
+    if (!dev || count == 0) return;
+    size_t bytes = size_t(count) * stride;
     if (!g_imm_vb || g_imm_vb->size < bytes) g_imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
     if (!g_imm_vb) return;
-    if (!dev->update_buffer(g_imm_vb.get(), tris.data(), bytes)) return;
-    static const gfx::VertexAttrib attribs[3] = {
-        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
-        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 12},
-        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 24},
-    };
+    if (!dev->update_buffer(g_imm_vb.get(), verts, bytes)) return;
     gfx::DrawCall c;
     c.attribs = attribs;
-    c.attrib_count = 3;
-    c.streams[0] = {g_imm_vb.get(), uint32_t(sizeof(ImmVertex)), 0};
+    c.attrib_count = attrib_count;
+    c.streams[0] = {g_imm_vb.get(), stride, 0};
     c.stream_count = 1;
     c.topology = topo;
-    c.index_count = uint32_t(tris.size());
+    c.index_count = count;
     const SubShader* sub = sd.active();
     if (!sub) return;
     DrawEnv env = make_env(world);
@@ -2168,6 +2165,17 @@ void draw_immediate(const std::vector<ImmVertex>& tris, gfx::Topology topo, cons
         if (pass_index >= 0 && int(i) != pass_index) continue;
         draw_pass(sd, sub->passes[i], props, keywords, env, c);
     }
+}
+
+void draw_immediate(const std::vector<ImmVertex>& tris, gfx::Topology topo, const ShaderData& sd, int pass_index,
+                    const Props& props, const std::vector<std::string>& keywords, const Matrix4& world) {
+    static const gfx::VertexAttrib attribs[3] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 12},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 24},
+    };
+    draw_immediate_raw(tris.data(), uint32_t(tris.size()), uint32_t(sizeof(ImmVertex)), attribs, 3, topo, sd,
+                       pass_index, props, keywords, world);
 }
 
 Material* blit_material() {
@@ -3345,6 +3353,72 @@ void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool f
     blit_quad_rect(src, dst, mat, pass, flip_v, 0.0f, 0.0f, 1.0f, 1.0f, nullptr);
 }
 }  // namespace
+
+// Graphics.BlitMultiTap, as Unity 6's player does it (conformance probe blitmultitap): every pass of `mat` draws a
+// full-screen quad into `dst` (left active), with the source bound as _MainTex for the draw only (the material's own
+// _MainTex is left as it was) and _BlurOffsets = (offsets[0], 0, 0) set on the material. The quad has four texture
+// coordinates: TEXCOORDi is the quad's UV plus offsets[i] in source texels, (u, v, 0, 1); one without an offset is
+// (0, 0, 0, 1), offsets after the fourth are ignored, and TEXCOORD4 to 7 read TEXCOORD3 (Unity gives a shader input
+// the vertex lacks the last texture coordinate it has).
+void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vector2* offsets, int count) {
+    if (src && src->is_destroyed()) src = nullptr;
+    if (dst && dst->is_destroyed()) dst = nullptr;
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !device())
+        return;
+    static const int32_t blur_offsets = property_id("_BlurOffsets");
+    if (count > 0) {
+        const float bo[4] = {offsets[0].x, offsets[0].y, 0.0f, 0.0f};
+        mat->props.set_vector(blur_offsets, bo);
+    }
+    PropertySheet bound;
+    bound.set_texture(builtins().main_tex, src);
+    const float du = src && src->width > 0 ? 1.0f / float(src->width) : 0.0f;
+    const float dv = src && src->height > 0 ? 1.0f / float(src->height) : 0.0f;
+
+    constexpr int kTaps = 4;
+    struct TapVertex {
+        float pos[3];
+        float color[4];
+        float uv[kTaps][4];
+    };
+    const int taps = std::min(count, kTaps);
+    auto corner = [&](float x, float y) {
+        TapVertex v{{x, y, 0.1f}, {1, 1, 1, 1}, {}};
+        for (int i = 0; i < kTaps; i++) {
+            v.uv[i][3] = 1.0f;
+            if (i < taps) {
+                v.uv[i][0] = x + offsets[i].x * du;
+                v.uv[i][1] = y + offsets[i].y * dv;
+            }
+        }
+        return v;
+    };
+    const TapVertex verts[6] = {corner(0, 0), corner(0, 1), corner(1, 1), corner(0, 0), corner(1, 1), corner(1, 0)};
+    static const gfx::VertexAttrib attribs[] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, offsetof(TapVertex, pos)},
+        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, color)},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[0])},
+        {gfx::Semantic::TexCoord, 1, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[1])},
+        {gfx::Semantic::TexCoord, 2, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[2])},
+        {gfx::Semantic::TexCoord, 3, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[3])},
+        {gfx::Semantic::TexCoord, 4, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[3])},
+        {gfx::Semantic::TexCoord, 5, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[3])},
+        {gfx::Semantic::TexCoord, 6, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[3])},
+        {gfx::Semantic::TexCoord, 7, gfx::AttribFormat::Float32, 4, 0, offsetof(TapVertex, uv[3])},
+    };
+    MatrixState saved = g_gl;
+    set_active_target(dst);
+    if (!dst && g_current) set_pixel_viewport(camera_pixel_rect(g_current));
+    g_gl.view = Matrix4::identity();
+    g_gl.world = Matrix4::identity();
+    g_gl.proj = Matrix4::ortho(0, 1, 0, 1, -1, 100);
+    touch_gl();
+    Props p{&bound, &mat->props, mat->shader->data.get()};
+    draw_immediate_raw(verts, 6, uint32_t(sizeof(TapVertex)), attribs, int(sizeof(attribs) / sizeof(attribs[0])),
+                       gfx::Topology::Triangles, *mat->shader->data, -1, p, mat->keywords, Matrix4::identity());
+    g_gl = saved;
+    touch_gl();
+}
 
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props) {

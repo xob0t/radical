@@ -54,6 +54,22 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMaterial5_Injected(System.IntP
     if (!set_rt) set_active_target(saved);
 }
 
+// Graphics.BlitMultiTap (its managed side throws on an empty offsets list). The destination's depth slice of the
+// 5-argument form is ignored, as Radical's other blits do.
+RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap4_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, graphics_blit_multi_tap4, (intptr_t source, intptr_t dest, intptr_t mat, ManagedSpanWrapper* offsets)) {
+    blit_multi_tap(object_cast<Texture>(source), object_cast<RenderTexture>(dest), object_cast<Material>(mat),
+                   offsets ? static_cast<const Vector2*>(offsets->begin) : nullptr, offsets ? offsets->length : 0);
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap5_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)",
+              void, graphics_blit_multi_tap5,
+              (intptr_t source, intptr_t dest, intptr_t mat, ManagedSpanWrapper* offsets, int32_t dest_depth_slice)) {
+    (void)dest_depth_slice;
+    blit_multi_tap(object_cast<Texture>(source), object_cast<RenderTexture>(dest), object_cast<Material>(mat),
+                   offsets ? static_cast<const Vector2*>(offsets->begin) : nullptr, offsets ? offsets->length : 0);
+}
+
 // --- the built-in render pipeline: no scriptable pipeline asset, no reflection system work ---
 
 RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_currentRenderPipeline_Injected()", intptr_t,
