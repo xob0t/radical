@@ -468,6 +468,14 @@ int main() {
             // Repeated selection hits VariantCache and returns the exact same stable ProgramVariant pointer.
             expect(select_variant(*lazy, lp.vs, {"KW_GLOBAL"}) == lvs,
                    "Shader lazy descriptors: repeated select_variant returns stable pointer");
+            // select_exact_variant (the first-use list's warm): the variant with exactly the recorded keywords, the same
+            // one a draw selects; none for a set the shader has no variant of, or a keyword it doesn't know.
+            expect(select_exact_variant(*lazy, lp.vs, {"KW_GLOBAL"}) == lvs,
+                   "Shader lazy descriptors: select_exact_variant finds the drawn variant");
+            expect(select_exact_variant(*lazy, lp.vs, {}) == nullptr && select_variant(*lazy, lp.vs, {}) != nullptr,
+                   "Shader lazy descriptors: select_exact_variant takes no closest variant for a set it lacks");
+            expect(select_exact_variant(*lazy, lp.ps, {"NOT_A_KEYWORD"}) == nullptr,
+                   "Shader lazy descriptors: select_exact_variant skips a keyword the shader doesn't have");
             // expand_lazy_variants populates StageProgram::variants identically to eager path.
             expand_lazy_variants(*lazy, lp.vs);
             expand_lazy_variants(*lazy, lp.ps);

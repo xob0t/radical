@@ -87,6 +87,10 @@ void add_this_thread_io_ns(uint64_t ns);
 // reads that no traced load accounts for.
 using ReadObserver = void (*)(const std::string& path, uint64_t offset, size_t len, uint64_t ns);
 void set_read_observer(ReadObserver observer);
+// Whether an observer is set: one relaxed load, the only cost a read pays for it when none is (the usual case). A
+// StdFileSystem read is timed only then.
+extern std::atomic<bool> g_read_observed;
+inline bool read_observed() { return g_read_observed.load(std::memory_order_relaxed); }
 void notify_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns);
 
 // The size_t value of an environment variable, or 0.

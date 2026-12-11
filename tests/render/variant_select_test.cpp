@@ -1,7 +1,7 @@
 // Shader variant selection (render::select_variant): exact matches; variants that carry a keyword no material enables,
 // the first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which must not make every variant miss and the
 // selection fall back to the first one (BlendModes' Overlay drew as Darken); local keywords only a material enables;
-// and the cache, which follows the global keywords.
+// the cache, which follows the global keywords; and select_exact_variant, which ignores them.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -67,6 +67,18 @@ int main() {
     expect(names(plain, pick(plain, p2, {"FOO"})) == "FOO", "FOO: exactly FOO");
     expect(names(plain, pick(plain, p2, {"BAR", "FOO"})) == "FOO BAR", "both: both");
     expect(names(plain, pick(plain, p2, {"OTHER"})) == "(no keywords)", "a keyword the shader doesn't have changes nothing");
+
+    // select_exact_variant (the first-use list's warm of a recorded variant): exactly that keyword set, whatever the
+    // global keywords are at the moment; nothing for a set or keyword the shader doesn't have.
+    enable_global_keyword("FOO");
+    expect(names(plain, pick(plain, p2, {})) == "FOO", "a global FOO: the material selector takes FOO");
+    expect(names(plain, select_exact_variant(plain, p2, {})) == "(no keywords)",
+           "exact: the recorded empty variant, not the global FOO's");
+    expect(names(plain, select_exact_variant(plain, p2, {"BAR"})) == "BAR", "exact: BAR, not FOO BAR");
+    expect(select_exact_variant(plain, p2, {"OTHER"}) == nullptr, "exact: a keyword the shader doesn't have: none");
+    disable_global_keyword("FOO");
+    expect(select_exact_variant(bm, ps, {"BMOverlay"}) == nullptr,
+           "exact: no variant with only BMOverlay (each has a DUMMY or PIXELSNAP_ON): none, not the closest");
 
     // A local keyword (m_KeywordFlags bit 0) is enabled by the material only, not by a global keyword of that name; and
     // the cached choice follows the global keywords as they change.

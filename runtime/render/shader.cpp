@@ -2638,11 +2638,14 @@ void ready_variant(const ShaderData& s, const ProgramVariant& v, bool only_if_pr
     if (v.materialized) traced.done();
 }
 
+// `exact` (sorted keyword indices): the variant with exactly those keywords, or none; neither the global keywords nor
+// the material choice cache take part (warm_variant).
 const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgram& p,
-                                          const std::vector<std::string>& keywords, bool only_if_precompiled) {
+                                          const std::vector<std::string>& keywords, bool only_if_precompiled,
+                                          const std::vector<uint16_t>* exact = nullptr) {
     const StageProgram::LazyTable& tbl = *p.lazy;
     if (!tbl.has_d3d11) return nullptr;
-    VariantCache* cache = p.cache.get();
+    VariantCache* cache = exact ? nullptr : p.cache.get();
     const uint64_t generation = global_keywords_generation();
     auto fetch_at = [&](int idx) -> const ProgramVariant* {
         if (idx < 0) return nullptr;
@@ -2686,12 +2689,13 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
     const std::vector<std::string>& globals = global_keywords();
     thread_local std::vector<uint8_t> enabled;
     enabled.assign(s.keyword_names.size(), 0);
-    for (size_t k = 0; k < s.keyword_names.size(); k++) {
+    for (size_t k = 0; k < s.keyword_names.size() && !exact; k++) {
         const std::string& name = s.keyword_names[k];
         const bool local = k < s.keyword_flags.size() && (s.keyword_flags[k] & 1);
         enabled[k] = std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
                      (!local && std::find(globals.begin(), globals.end(), name) != globals.end());
     }
+    thread_local std::vector<uint16_t> own;
     bool found = false;
     size_t best_on = 0, best_off = 0, best_rank = 0;
     uint32_t best_tier = 0, best_index = 0;
@@ -2712,8 +2716,10 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
                 if (!r.ok() || kws < 0) break;
                 const size_t kw_pos = r.pos();
                 size_t on = 0, off = 0, rank = 0;
+                own.clear();
                 for (int32_t k = 0; k < kws; k++) {
                     const uint16_t ki = r.u16();
+                    if (exact) own.push_back(ki);
                     if (ki < enabled.size() && enabled[ki]) {
                         on++;
                     } else {
@@ -2727,6 +2733,11 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
                 if (!r.ok()) break;
                 if (tbl.layout.gpu_type_aligned || tbl.layout.elem_aligned) r.align(4);
                 if (!is_d3d11_type(gpu_type, tbl.stage)) continue;
+                if (exact) {
+                    if (found) continue;
+                    std::sort(own.begin(), own.end());
+                    if (own != *exact) continue;
+                }
                 if (!found || on > best_on ||
                     (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
                     found = true;
@@ -2903,6 +2914,27 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
     return select_variant_impl(s, p, keywords, /*only_if_precompiled=*/false);
 }
 
+const ProgramVariant* select_exact_variant(const ShaderData& s, const StageProgram& p,
+                                          const std::vector<std::string>& keywords, bool only_if_precompiled) {
+    std::vector<uint16_t> want;
+    for (const std::string& k : keywords) {
+        auto it = std::find(s.keyword_names.begin(), s.keyword_names.end(), k);
+        if (it == s.keyword_names.end()) return nullptr;  // a keyword the shader doesn't have
+        want.push_back(uint16_t(it - s.keyword_names.begin()));
+    }
+    std::sort(want.begin(), want.end());
+    want.erase(std::unique(want.begin(), want.end()), want.end());
+    if (p.variants.empty()) return p.lazy ? select_lazy_variant(s, p, keywords, only_if_precompiled, &want) : nullptr;
+    for (const ProgramVariant& c : p.variants) {
+        std::vector<uint16_t> own(c.keywords.begin(), c.keywords.end());
+        std::sort(own.begin(), own.end());
+        if (own != want) continue;
+        ready_variant(s, c, only_if_precompiled);
+        return c.materialized ? &c : nullptr;
+    }
+    return nullptr;
+}
+
 namespace {
 std::vector<std::shared_ptr<const ShaderBlob>> g_variant_warm_blobs;  // segments warm_variant keeps for its shader
 }  // namespace
@@ -2925,7 +2957,7 @@ bool warm_variant(const ShaderData& s, int pass, gfx::Stage stage, const std::ve
     const bool only_if_precompiled = false;
 #endif
     g_warm_no_cg_too = true;
-    const ProgramVariant* v = select_variant_impl(s, prog, keywords, only_if_precompiled);
+    const ProgramVariant* v = select_exact_variant(s, prog, keywords, only_if_precompiled);
     g_warm_no_cg_too = false;
     g_warmup_keep_blob_cache = keep_was;
     g_warmup_blobs = blobs_was;
