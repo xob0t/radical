@@ -281,6 +281,7 @@ namespace RadicalConformance
             off.SetActive(false);
             fp.dup1 = Tagged(find.transform, "Dup", "dup1");
             Tagged(level.transform, "Dup", "dup2");
+            ProbeRoot(probes, "typename").AddComponent<TypeNameProbe>();
 
             GameObject anim = ProbeRoot(probes, "animator");
             Transform body;

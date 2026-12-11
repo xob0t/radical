@@ -1,0 +1,10 @@
+BEGIN typename default
+type name="UnityEngine.GameObject, UnityEngine" found=UnityEngine.GameObject,UnityEngine.CoreModule
+type name="UnityEngine.GameObject, UnityEngine.CoreModule" found=UnityEngine.GameObject,UnityEngine.CoreModule
+type name="UnityEngine.Transform, UnityEngine" found=UnityEngine.Transform,UnityEngine.CoreModule
+type name="UnityEngine.Camera, UnityEngine" found=UnityEngine.Camera,UnityEngine.CoreModule
+type name="UnityEngine.Rigidbody2D, UnityEngine" found=UnityEngine.Rigidbody2D,UnityEngine.Physics2DModule
+type name="UnityEngine.Animator, UnityEngine" found=UnityEngine.Animator,UnityEngine.AnimationModule
+type name="UnityEngine.Object, UnityEngine" found=UnityEngine.Object,UnityEngine.CoreModule
+type name="UnityEngine.NoSuchType, UnityEngine" found=null
+END
