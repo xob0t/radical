@@ -1,8 +1,7 @@
 {
   "comment": "docs/conformance.md. Each run: a probe (Probes/<probe> in the conformance scene) and its case, at a capture frame rate (Unity's Time.captureFramerate, Radical's RADICAL_FIXED_DT), against a Radical build (default, or mono: --dn2cpp-float-semantics mono). Golden: goldens/<id>.txt, or another run's (golden). ulps: float values may differ by that many units in the last place. xfail: why Radical is known to differ; the run must then differ.",
   "runs": [
-    {"id": "time-50", "probe": "time", "fps": 50,
-     "xfail": "Unity's first Update has Time.frameCount 1, deltaTime one capture step and two FixedUpdates (at 0 and one step); Radical's has frameCount 0, deltaTime 0 and one, so every later frame's frameCount, time and fixedTime are one frame behind"},
+    {"id": "time-50", "probe": "time", "fps": 50},
     {"id": "time-relative-30", "probe": "time", "case": "relative", "fps": 30},
     {"id": "time-relative-50", "probe": "time", "case": "relative", "fps": 50},
     {"id": "time-relative-60", "probe": "time", "case": "relative", "fps": 60},

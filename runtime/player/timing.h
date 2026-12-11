@@ -1,8 +1,10 @@
 // Frame time and pacing, by Unity's rules.
 //
-// Time: each frame's unscaled delta is the real time since the previous frame started (0 on
-// frame 0). deltaTime is that, capped at maximumDeltaTime, times timeScale; the fixed-step
-// catch-up loop (player.cpp) then runs FixedUpdate until fixed time reaches game time.
+// Time: each frame's unscaled delta is the real time since the previous frame started. Frame 0, as Unity's first
+// frame: time doesn't move, though deltaTime reads Unity's start-up delta (0.02 s), so one FixedUpdate runs, at 0;
+// deterministic time instead advances it by one step like every frame (two FixedUpdates). Time.frameCount is the frame
+// number + 1. deltaTime is the delta, capped at maximumDeltaTime, times timeScale; the fixed-step catch-up loop
+// (player.cpp) then runs FixedUpdate until fixed time reaches game time.
 //
 // Pacing, as Unity's standalone player:
 //   vSyncCount 1..4   the present waits for that many vertical blanks (the display paces);

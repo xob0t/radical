@@ -258,7 +258,7 @@ std::string label_of(void* self) {
 }
 
 void log_phase(std::vector<std::string> (&arr)[kFrames], void* self) {
-    const int f = player::state.frame_count;
+    const int f = player::state.frame_count - 1;  // the loop's frame: Time.frameCount - 1
     if (f >= 0 && f < kFrames) arr[f].push_back(label_of(self));
 }
 
@@ -308,7 +308,7 @@ void on_scene_loaded(int32_t) {
 }
 
 void on_controller_fixed_update() {
-    const int f = player::state.frame_count;
+    const int f = player::state.frame_count - 1;  // the loop's frame: Time.frameCount - 1
     // Frame 1: disable NoEnB, WithEnB, MutReEnable (compacted out over frames 1-2).
     if (f == 1) {
         player::set_behaviour_enabled(g_no_en_b, false);
@@ -334,7 +334,7 @@ void on_controller_fixed_update() {
 void on_ticker_update(void* self) {
     log_phase(g_update_log, self);
     // Scenario 4: on frame 4, MutDriver mutates the active Update list mid-dispatch.
-    if (player::state.frame_count == 4 && label_of(self) == "MutDriver") {
+    if ((player::state.frame_count - 1) == 4 && label_of(self) == "MutDriver") {
         player::set_behaviour_enabled(g_mut_disable, false);
         player::destroy_immediate(g_mut_destroy);
         player::set_behaviour_enabled(g_mut_reenable, true);
@@ -421,7 +421,7 @@ void install_fake_runtime() {
         log_phase(g_update_log, self);
         if (lbl == "DirRebind" || lbl == "DirRebindNew") g_rebind_seen.push_back(lbl);
         // On frame 2, DirSeoEarly deactivates DirVictim's GameObject mid-Update; DirVictim must be skipped immediately.
-        if (player::state.frame_count == 2 && lbl == "DirSeoEarly") {
+        if ((player::state.frame_count - 1) == 2 && lbl == "DirSeoEarly") {
             player::set_active(g_dir_setactive_victim->game_object, false);
         }
         return nullptr;

@@ -277,7 +277,7 @@ std::vector<StepLog> g_log;
 std::vector<std::string> g_phase_order_frame1;
 
 void record(const std::string& tag) {
-    g_log.push_back({player::state.frame_count, player::state.time, player::state.in_fixed_update, tag});
+    g_log.push_back({player::state.frame_count - 1, player::state.time, player::state.in_fixed_update, tag});
 }
 
 const StepLog* find_log(const std::string& tag) {
@@ -590,7 +590,7 @@ void on_scene_loaded(int32_t) {
 }
 
 void on_driver_fixed_update() {
-    if (player::state.frame_count == 1) g_phase_order_frame1.push_back("FixedUpdate");
+    if ((player::state.frame_count - 1) == 1) g_phase_order_frame1.push_back("FixedUpdate");
 }
 
 void on_driver_update() {
@@ -605,7 +605,7 @@ void on_driver_update() {
                 return true;
             }
             record("eof:resumed");
-            if (player::state.frame_count == 1) g_phase_order_frame1.push_back("EndOfFrame");
+            if ((player::state.frame_count - 1) == 1) g_phase_order_frame1.push_back("EndOfFrame");
             return false;
         }));
         // Start WaitForFixedUpdate in frame 1's Update: must resume in frame 2's FixedUpdate pass!
@@ -637,7 +637,7 @@ void on_driver_update() {
         g_is_invoking_oneshot_after = player::is_invoking(g_owner_a, "OneShot");
     }
 
-    // Frame 4 (t = 0.08): test StopAllCoroutines on owner_a (leaving owner_b running)
+    // Frame 4 (t = 0.10): test StopAllCoroutines on owner_a (leaving owner_b running)
     if (g_driver_frame == 4) {
         player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
             g_stop_all_a_ticks++;
@@ -647,11 +647,11 @@ void on_driver_update() {
         player::stop_all_coroutines(g_owner_a);
     }
 
-    // Frame 5 (t = 0.10): start WaitForSeconds(0.03f) & WaitForFixedUpdate on owner_b, then pause timeScale=0!
+    // Frame 5 (t = 0.12): start WaitForSeconds(0.03f) & WaitForFixedUpdate on owner_b, then pause timeScale=0!
     if (g_driver_frame == 5) {
         player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
             if (e.step == 0) {
-                e.current = make_wait_for_seconds(0.03f);  // resume_at = 0.13
+                e.current = make_wait_for_seconds(0.03f);  // resume_at = 0.15
                 e.step = 1;
                 return true;
             }
@@ -670,12 +670,12 @@ void on_driver_update() {
         player::state.time_scale = 0.0f;
     }
 
-    // Frame 6..7: timeScale == 0 (t stays 0.10); frame 8: unpause timeScale = 1
+    // Frame 6..7: timeScale == 0 (t stays 0.12); frame 8: unpause timeScale = 1
     if (g_driver_frame == 8) {
         player::state.time_scale = 1.0f;
     }
 
-    // Frame 9 (t = 0.12): Repeater should have fired at 0.02, 0.06, 0.10; cancel it before 0.14!
+    // Frame 9 (t = 0.14): Repeater (invoked at t = 0.02, every 0.04) has fired three times; cancel it before the next!
     if (g_driver_frame == 9) {
         g_is_invoking_repeater_before_cancel = player::is_invoking(g_owner_a, "Repeater");
         player::cancel_invoke(g_owner_a, "Repeater");
@@ -684,7 +684,7 @@ void on_driver_update() {
 }
 
 void on_driver_late_update() {
-    if (player::state.frame_count == 1) g_phase_order_frame1.push_back("LateUpdate");
+    if ((player::state.frame_count - 1) == 1) g_phase_order_frame1.push_back("LateUpdate");
 }
 
 void install_fake_runtime() {
@@ -953,7 +953,7 @@ int main() {
 
     player::set_scene_loaded_observer_for_test(on_scene_loaded);
     player::Options opts;
-    opts.frames = 14;  // frames 0..13 (with 3 paused frames 5..7, final scaled time = 0.20s)
+    opts.frames = 14;  // frames 0..13 (with 3 paused frames 5..7, final scaled time = 0.22s)
     opts.data_dir = tmp.string();
     opts.work_dir = tmp.string();
     opts.sandbox_dir = tmp.string();
@@ -971,13 +971,14 @@ int main() {
         const StepLog* after_wfs = find_log("basic:after_wfs");
         expect(after_null != nullptr, "yield return null resumed");
         if (after_null) {
-            expect_near(after_null->time, 0.0, 1e-6, "yield return null started before frame 0 resumes on frame 0");
+            expect_near(after_null->time, 0.02, 1e-6, "yield return null started before frame 0 resumes on frame 0 (t=0.02)");
             expect(!after_null->in_fixed, "yield return null resumes outside FixedUpdate");
         }
         expect(after_wfs != nullptr, "WaitForSeconds(0.05f) resumed");
         if (after_wfs) {
-            expect(after_wfs->time >= 0.05 - 1e-6 && after_wfs->time <= 0.06 + 1e-6,
-                   "WaitForSeconds(0.05f) resumes at first frame with time >= 0.05 (t=0.06)");
+            // Started in Start on frame 0, where time is already one step (0.02), as in Unity.
+            expect(after_wfs->time >= 0.07 - 1e-6 && after_wfs->time <= 0.08 + 1e-6,
+                   "WaitForSeconds(0.05f) resumes at first frame with time >= 0.07 (t=0.08)");
         }
     }
 
@@ -988,32 +989,32 @@ int main() {
                "frame 1 phase order: FixedUpdate -> Update -> LateUpdate -> WaitForEndOfFrame");
         const StepLog* eof = find_log("eof:resumed");
         expect(eof != nullptr && !eof->in_fixed, "WaitForEndOfFrame resumed outside FixedUpdate");
-        if (eof) expect_near(eof->time, 0.02, 1e-6, "WaitForEndOfFrame resumed on the same frame (frame 1, t=0.02)");
+        if (eof) expect_near(eof->time, 0.04, 1e-6, "WaitForEndOfFrame resumed on the same frame (frame 1, t=0.04)");
 
         const StepLog* fx = find_log("fixed:resumed");
         expect(fx != nullptr, "WaitForFixedUpdate resumed");
         if (fx) {
             expect(fx->in_fixed, "WaitForFixedUpdate resumed inside FixedUpdate pass");
-            expect_near(fx->time, 0.04, 1e-6, "WaitForFixedUpdate yielded in frame 1 Update resumes in frame 2 FixedUpdate");
+            expect_near(fx->time, 0.06, 1e-6, "WaitForFixedUpdate yielded in frame 1 Update resumes in frame 2 FixedUpdate");
         }
     }
 
     // 3. timeScale == 0 pauses both WaitForSeconds and WaitForFixedUpdate
     {
-        // Started at frame 5 (t = 0.10), timeScale = 0 for frames 5..7 (t stays 0.10), unpaused at frame 8:
-        // Frame 9 -> t = 0.12 (FixedUpdate resumes here at t=0.12), Frame 10 -> t = 0.14 (WaitForSeconds(0.03) -> 0.13 resumes here).
+        // Started at frame 5 (t = 0.12), timeScale = 0 for frames 5..7 (t stays 0.12), unpaused at frame 8:
+        // Frame 9 -> t = 0.14 (FixedUpdate resumes here at t=0.14), Frame 10 -> t = 0.16 (WaitForSeconds(0.03) -> 0.15 resumes here).
         const StepLog* ts_fixed = find_log("timescale:fixed_resumed");
         const StepLog* ts_wfs = find_log("timescale:wfs_resumed");
         expect(ts_fixed != nullptr, "WaitForFixedUpdate resumed after timeScale restored");
         if (ts_fixed) {
             expect(ts_fixed->in_fixed, "paused WaitForFixedUpdate resumed inside FixedUpdate");
-            expect(ts_fixed->time >= 0.10 - 1e-6 && ts_fixed->frame >= 9,
+            expect(ts_fixed->time >= 0.12 - 1e-6 && ts_fixed->frame >= 9,
                    "WaitForFixedUpdate stayed paused while timeScale == 0");
         }
         expect(ts_wfs != nullptr, "WaitForSeconds resumed after timeScale restored");
         if (ts_wfs) {
-            expect(ts_wfs->time >= 0.13 - 1e-6 && ts_wfs->time <= 0.14 + 1e-6,
-                   "WaitForSeconds(0.03f) stayed paused at timeScale==0 and resumed at t >= 0.13 (t=0.14)");
+            expect(ts_wfs->time >= 0.15 - 1e-6 && ts_wfs->time <= 0.16 + 1e-6,
+                   "WaitForSeconds(0.03f) stayed paused at timeScale==0 and resumed at t >= 0.15 (t=0.16)");
         }
     }
 

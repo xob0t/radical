@@ -1294,7 +1294,8 @@ void sync_joints() {
 
 // Joints whose last step's reaction force or torque exceeded their breakForce or breakTorque (Unity checks after
 // each simulation step). Ignore: nothing; CallbackOnly: OnJointBreak2D, the joint stays; Disable and Destroy: the
-// joint leaves the world now, then OnJointBreak2D, then the component is disabled or destroyed (dispatch_joint_breaks).
+// joint leaves the world now, then OnJointBreak2D, then the component is disabled or destroyed at once
+// (dispatch_joint_breaks).
 void find_joint_breaks(float dt) {
     g_broken_joints.clear();
     if (!(dt > 0)) return;
@@ -1332,7 +1333,10 @@ void dispatch_joint_breaks() {
             j->broken = false;  // disabled: enabling it again puts it back
             player::set_behaviour_enabled(j, false);
         } else {
-            player::destroy(j);
+            // Gone before the next step, as Unity's: with two FixedUpdates in a frame (Unity's first frame, a
+            // catch-up), the second already finds the joint null (tests/conformance joint-break), so not a Destroy
+            // deferred to the frame's end.
+            player::destroy_immediate(j);
         }
     }
 }
