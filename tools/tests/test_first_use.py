@@ -1,5 +1,5 @@
 """tools/first_use.py make: a list from traces that read no texels (the null renderer) is refused; shader variants and
-unaccounted reads; and lazy, the game's frames' storage reads.
+unaccounted reads; audio banks; and lazy, the game's frames' storage reads.
 
     python -I -m unittest discover -s tools/tests
 """
@@ -65,6 +65,20 @@ class FirstUseMakeTest(unittest.TestCase):
         self.assertNotIn("FINALPASS", text)
         self.assertNotIn("\tio\t", text)
         self.assertNotIn("48168960", text)
+
+    def test_banks(self):
+        run_bank = "4\t72\trun\tEyesTreeLevel\t0\tbank\tEyesTree.bank\t0\t0\t45\t9.6\t9.5\t\n"
+        again = "5\t90\trun\tEyesTreeLevel\t0\tbank\tEyesTree.bank\t0\t0\t45\t9.6\t9.5\t\n"
+        load_bank = "6\t40\tload\tEyesTreeLevel\t0\tbank\tMasterMT.bank\t0\t0\t20\t9.0\t9.0\t\n"
+        text = self.make(OBJ + TEX + run_bank + again + load_bank)
+        # One line per scene and bank, opened ahead (L); a bank the scene's own load opened isn't listed.
+        self.assertEqual(text.count("\tbank\t"), 1)
+        self.assertIn("EyesTreeLevel\tbank\tEyesTree.bank\t0\tL\t0\t45\t\n", text)
+        self.assertNotIn("MasterMT", text)
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d) / "trace.tsv"
+            trace.write_text(HEAD + run_bank, encoding="utf-8")
+            self.assertEqual([r["seq"] for r in first_use.lazy_reads(first_use.read_trace(trace))], [4])
 
     def test_lazy(self):
         run_var = "4\t600\trun\tGhostLevel\t0\tvar\tresources.assets\t717\t48\t2\t0.3\t259.0\tvs X\n"

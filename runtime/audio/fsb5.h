@@ -119,4 +119,9 @@ bool resolve_bank_path(const std::string& raw_path, const std::string& streaming
                        const std::string& data_dir, std::vector<std::string>& candidates_out,
                        std::string* error = nullptr);
 
+// A bank path's part under `root_dir` (forward slashes, no "." segments), lexically, as resolve_bank_path compares
+// them: "Ghost.bank" for "<root_dir>\\Ghost.bank". False when `raw_path` isn't an absolute path under `root_dir`.
+// The first-use trace names a bank by it, so a list made on one machine names the same bank on another.
+bool bank_path_relative(const std::string& raw_path, const std::string& root_dir, std::string& rel_out);
+
 }  // namespace radical::audio

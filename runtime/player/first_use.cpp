@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "audio/audio.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
@@ -124,6 +125,7 @@ void on_read(const std::string& path, uint64_t offset, size_t len, uint64_t ns) 
 struct Entry {
     bool tex = false;   // the texture's texels (else the object)
     bool var = false;   // a variant of the shader object (pass, stage, keywords): materialized ahead
+    bool bank = false;  // an audio bank under StreamingAssets (`file`): opened and its header table read ahead
     bool root = false;  // loaded at the top level on a route (the preload loads these; the rest come with them)
     bool in_load = false;  // P: a texture the scene's own load used on every route: read ahead, never preloaded
     std::string file;
@@ -183,13 +185,14 @@ const std::vector<Entry>* list_for(const std::string& scene) {
                 }
                 cols.emplace_back(p, size_t(tab - p));
             }
-            if (cols.size() < 5 || (cols[1] != "obj" && cols[1] != "tex" && cols[1] != "var")) {
+            if (cols.size() < 5 || (cols[1] != "obj" && cols[1] != "tex" && cols[1] != "var" && cols[1] != "bank")) {
                 bad++;
                 continue;
             }
             Entry en;
             en.tex = cols[1] == "tex";
             en.var = cols[1] == "var";
+            en.bank = cols[1] == "bank";
             en.file = cols[2];
             en.path_id = std::strtoll(cols[3].c_str(), nullptr, 10);
             en.root = cols[4].find('L') != std::string::npos;
@@ -444,7 +447,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
     items.reserve(list.size());
     std::unordered_set<long> texels;
     for (const Entry& e : list) {
-        if (e.var) continue;  // materialized at the end of the load (the shader's program blob is read then)
+        if (e.var || e.bank) continue;  // made or opened at the end of the load (their reads are then)
         Item it;
         if (e.tex) {
             uint64_t bytes = 0;
@@ -538,8 +541,28 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         std::vector<Object*> textures;
         size_t loaded = 0, ready = 0, missing = 0, held_back = 0, over_time = 0;
         constexpr int64_t kKeepFree = int64_t(32) << 20;
+        // The audio banks the routes first opened on a game frame: each first open reads the bank's chunk headers
+        // and its FSB5 header table (a few small reads, two of them cold seeks). Opened first: a few milliseconds
+        // each, and a bank the game opened already costs nothing. Their sounds' data is left to the clips.
+        size_t banks = 0, banks_listed = 0;
+        size_t bank_bytes = 0;
         for (const Entry& e : *list) {
-            if (e.var || (!e.root && !e.tex)) continue;
+            if (!e.bank || e.in_load) continue;
+            banks_listed++;
+            if (const int64_t free_heap = platform::c_heap_free_bytes(); free_heap >= 0 && free_heap < kKeepFree) {
+                held_back++;
+                continue;
+            }
+            size_t bytes = 0;
+            if (audio::preopen_fsb5_bank(e.file, &bytes)) {
+                banks++;
+                bank_bytes += bytes;
+            } else {
+                missing++;
+            }
+        }
+        for (const Entry& e : *list) {
+            if (e.var || e.bank || (!e.root && !e.tex)) continue;
             // The scene's own load uses these on every route: if this load didn't, this isn't the routes' path.
             if (e.in_load) continue;
             if (platform::now() - t0 > budget) {
@@ -646,9 +669,10 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         if (g_trace.f) g_trace.phase = was;
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "
              "for the C heap, %zu past the %.0f ms of the scene's own load); %zu of %zu listed textures uploaded; "
-             "%zu of %zu listed shader variants ready (%zu held back for the C heap); %.2f MiB read ahead; in %.1f ms",
+             "%zu of %zu listed shader variants ready (%zu held back for the C heap); %zu of %zu listed audio banks "
+             "open (%.1f KiB of header tables); %.2f MiB read ahead; in %.1f ms",
              scene.c_str(), loaded, ready, missing, held_back, over_time, budget * 1000.0, ps.textures_uploaded,
-             textures.size(), variants, variants_listed, variants_held_back,
+             textures.size(), variants, variants_listed, variants_held_back, banks, banks_listed, bank_bytes / 1024.0,
              (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0,
              (platform::now() - t0) * 1000.0);
     }
@@ -742,6 +766,25 @@ VariantScope::~VariantScope() {
     for (const std::string& k : *keywords_) name += " " + k;
     write_row(seq_, g_trace.depth, "var", shader_.file->name(), shader_.path_id, int32_t(ClassID::Shader),
               uint32_t(pass_), ms, io_ms, name);
+}
+
+BankScope::BankScope(const std::string& name) : name_(&name) {
+    if (name.empty() || !profile::on_main() || !g_trace.f || !first_use_phase(g_trace.phase)) return;
+    on_ = true;
+    seq_ = ++g_trace.seq;
+    g_trace.scopes++;
+    t0_ = platform::now();
+    io0_ = ser::this_thread_io_ns();
+}
+
+BankScope::~BankScope() {
+    if (!on_) return;
+    g_trace.scopes--;
+    if (!done_) return;
+    const double ms = (platform::now() - t0_) * 1000.0;
+    const double io_ms = double(ser::this_thread_io_ns() - io0_) / 1e6;
+    // "bank": the bank's path under StreamingAssets as the file, its sound count as the size.
+    write_row(seq_, g_trace.depth, "bank", *name_, 0, 0, sounds_, ms, io_ms, "");
 }
 
 void shutdown() {

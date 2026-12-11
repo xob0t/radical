@@ -102,6 +102,31 @@ private:
     bool done_ = false;
 };
 
+// Around an audio bank's first open (audio/audio.cpp: an FMOD bank's FSB5 header table, read once a run). `name`: the
+// bank's path under StreamingAssets ("Ghost.bank"); empty: not traced. done(): it was opened and parsed (else no row).
+// A bank isn't a Unity object, so its row ("bank") names it by that path; the list's preload opens it
+// (audio::preopen_fsb5_bank).
+class BankScope {
+public:
+    explicit BankScope(const std::string& name);
+    ~BankScope();
+    void done(uint32_t sounds) {
+        done_ = true;
+        sounds_ = sounds;
+    }
+    BankScope(const BankScope&) = delete;
+    BankScope& operator=(const BankScope&) = delete;
+
+private:
+    const std::string* name_ = nullptr;
+    uint64_t seq_ = 0;
+    double t0_ = 0;
+    uint64_t io0_ = 0;
+    uint32_t sounds_ = 0;
+    bool on_ = false;
+    bool done_ = false;
+};
+
 // assets::load found `o` loaded: its first use, if the list loaded it ahead (clears preload_pinned).
 void note_used(Object* o);
 // Whether a preload is running (its nested loads aren't uses).

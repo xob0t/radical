@@ -14,7 +14,9 @@ prefab's GameObject, a MonoBehaviour, a ScriptableObject, or one a trace saw bri
 bytes are read ahead and the game loads it at the usual moment. Objects every trace loaded during the scene's own
 load aren't listed (the load loads them itself); textures are, flagged P (their texels are read ahead while the load
 decodes others). Each line carries the class and serialized size the routes saw, which the engine checks before it
-uses the line. Scene files' own objects are never in a trace. The output is the same for the same traces. make
+uses the line. Audio banks the routes first opened on a game frame ("bank": an FMOD bank's header table, named by its
+path under StreamingAssets) are listed too, and the engine opens them during the scene's load. Scene files' own
+objects are never in a trace. The output is the same for the same traces. make
 refuses traces that load objects but read no texels (a renderer that never uploads textures, such as the null device:
 the list would have no texture lines) unless --allow-no-textures.
 
@@ -78,13 +80,11 @@ def runs_game_code(rows):
 
 
 def row_kind(r):
-    """The list's kind for a trace row: tex (texels read), var (a shader variant), obj (any object); None for rows the
-    list doesn't carry ("io": a read no load accounts for)."""
+    """The list's kind for a trace row: tex (texels read), var (a shader variant), bank (an audio bank's first open),
+    obj (any object); None for rows the list doesn't carry ("io": a read no load accounts for)."""
     k = r["kind"]
-    if k == "tex":
-        return "tex"
-    if k == "var":
-        return "var"
+    if k in ("tex", "var", "bank"):
+        return k
     if k in ("obj", "so"):
         return "obj"
     return None
@@ -106,7 +106,7 @@ def make(traces, phases):
             key = (kind, r["file"], r["path_id"]) + ((r["size"], r["name"]) if kind == "var" else ())
             entry = scenes.setdefault(r["scene"], {}).get(key)
             order = (r["frame"], ti, rank)
-            root = r["depth"] == 0 or kind == "var"
+            root = r["depth"] == 0 or kind in ("var", "bank")
             game_code = root and code.get(r["seq"], False)
             in_load = r["phase"] == "load"
             if entry is None:
@@ -121,11 +121,12 @@ def make(traces, phases):
         items = sorted(scenes[scene].items(), key=lambda kv: kv[1][0])
         for (kind, file, path_id, *_), (order, root, game_code, cls, name, in_load, size) in items:
             # Only a root of a class that runs no managed code is loaded ahead; any other root's bytes are read ahead.
-            flags = ("L" if cls in PRELOADABLE and not game_code else "S") if root else "-"
+            # A bank runs no game code when opened: always opened ahead.
+            flags = ("L" if (cls in PRELOADABLE or kind == "bank") and not game_code else "S") if root else "-"
             # First loaded during the scene's own load on every route: that load loads it itself. Such an object
             # isn't listed; such a texture is (P), its texels read ahead while the load decodes others.
             if in_load:
-                if kind != "tex":  # an object or variant the load itself loads or warms
+                if kind != "tex":  # an object, variant or bank the load itself loads, warms or opens
                     continue
                 flags += "P"
             out.append((scene, kind, file, path_id, flags, cls, size, name))
@@ -180,12 +181,13 @@ def cmd_audit(a):
 
 def lazy_reads(rows, after=0):
     """The game's frames' storage reads (phase run, past frame `after`): top-level loads and texel reads that read
-    files, shader variants made (each may read its shader's program blob), and reads no load accounts for (io)."""
+    files, shader variants made (each may read its shader's program blob), audio banks opened (their header tables),
+    and reads no load accounts for (io)."""
     out = []
     for r in rows:
         if r["phase"] != "run" or r["frame"] <= after:
             continue
-        if r["kind"] == "io" or r["kind"] == "var" or (r["depth"] == 0 and r["io_ms"] > 0):
+        if r["kind"] in ("io", "var", "bank") or (r["depth"] == 0 and r["io_ms"] > 0):
             out.append(r)
     return out
 
@@ -224,7 +226,8 @@ def main():
     u.add_argument("--scene")
     u.set_defaults(fn=cmd_audit)
     z = sub.add_parser("lazy", help="the storage reads in the game's frames (phase run): loads and texel reads that "
-                                    "read files, shader variants made, and reads no load accounts for")
+                                    "read files, shader variants made, audio banks opened, and reads no load "
+                                    "accounts for")
     z.add_argument("traces", nargs="+")
     z.add_argument("--after", type=int, default=0, help="only frames after this one")
     z.add_argument("--scene")

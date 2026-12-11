@@ -588,6 +588,17 @@ void test_bank_path_sandboxing() {
     check(!resolve_bank_path("ux0:radical-data/other/Master.bank", vita_sa, vita_data, cands, &err),
           "sandbox: Vita ux0: path outside root rejected");
 
+    // A bank's name under StreamingAssets (the first-use trace's and list's), however the path is spelled.
+    std::string rel;
+    check(bank_path_relative("C:\\Games\\Test\\Test_Data\\StreamingAssets\\Master.bank", sa, rel) && rel == "Master.bank",
+          "relative: backslashes under StreamingAssets");
+    check(bank_path_relative(sa + "/./Banks//Ghost.bank", sa + "/", rel) && rel == "Banks/Ghost.bank",
+          "relative: nested, '.' and doubled separators, root with a trailing slash");
+    check(bank_path_relative(vita_sa + "/Ghost.bank", vita_sa, rel) && rel == "Ghost.bank", "relative: Vita ux0: path");
+    check(!bank_path_relative("Master.bank", sa, rel), "relative: a relative path isn't under the root");
+    check(!bank_path_relative(data + "/Master.bank", sa, rel), "relative: outside the root");
+    check(!bank_path_relative(sa + "/../Master.bank", sa, rel), "relative: '..' rejected");
+
     // Attack / invalid paths
     check(!resolve_bank_path("", sa, data, cands, &err), "sandbox: empty path rejected");
     check(!resolve_bank_path("../secret.bank", sa, data, cands, &err), "sandbox: relative .. rejected");

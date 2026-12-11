@@ -21,6 +21,11 @@ each texture whose texels are read, and, from then on, one for each of these:
   program blob from the card: a whole compressed segment, hundreds of KiB for a shader with many variants. A
   material made or re-keyworded at run time (a hit-stop overlay's distortion, a post-process keyword turned on for a
   hit) gets its variant on its first draw, after the scene's shader warm-up.
+- `bank`: an audio bank's first open (`audio::create_fsb5_clip`, an FMOD port's first clip from that bank): the
+  bank's path under StreamingAssets as the file and its sound count as the size. The first open reads the bank's RIFF
+  chunk headers and its FSB5 header table, seven small reads with two cold seeks: about 9 ms on the Vita's card, once a
+  run. A bank isn't a Unity object, so the row names it by its path. Banks outside StreamingAssets aren't traced (their
+  reads are `io` rows).
 - `io`: a read of the loader's files on the main thread that no traced load accounts for (the file, the offset as the
   path ID, the bytes as the size). The list can't name these; `lazy` (below) shows them.
 
@@ -31,7 +36,7 @@ A line has:
   the game's frames after it;
 - the scene, which is the last scene whose load began;
 - the nesting depth (0 for a load the game or the engine asked for; more for the objects it brought with it);
-- `obj`, `so` (a ScriptableObject: a MonoBehaviour with no GameObject), `tex`, `var` or `io`, then the
+- `obj`, `so` (a ScriptableObject: a MonoBehaviour with no GameObject), `tex`, `var`, `bank` or `io`, then the
   serialized file, path ID, class and serialized size;
 - the time it took and the part of that spent reading files (`io_ms`, from the loader's reads and the substitution
   pack's), then the name.
@@ -59,10 +64,10 @@ PC and a run-phase one on the console, so the merge doesn't count it as the load
 made with a list in effect has only what that list missed; the merge is a union, so that is enough.
 
 `make` merges the traces of a port's routes. It writes one line per scene, kind, file and path ID
-(`scene \t obj|tex|var \t file \t path_id \t flags \t class \t size \t name`), in first-use order: the
+(`scene \t obj|tex|var|bank \t file \t path_id \t flags \t class \t size \t name`), in first-use order: the
 earliest frame any trace used the item in, then that trace's order. A `var` line is one per shader,
-pass, stage and keywords: the size column is the pass, the name the stage and keywords, whole. `io` rows aren't
-listed. The flags:
+pass, stage and keywords: the size column is the pass, the name the stage and keywords, whole. A `bank` line is one
+per bank (`L`, path ID and class 0). `io` rows aren't listed. The flags:
 
 - `L`: a root (an object some trace loaded at depth 0) of a class whose load runs no managed code and reaches no
   object that does: Material, Texture2D, Mesh, Shader, TextAsset, PhysicsMaterial2D, AnimationClip, Cubemap,
@@ -84,7 +89,7 @@ serialized size (a Texture2D's size isn't compared: data staged with a substitut
 always give the same list. `audit` prints the top-level first uses of at least
 `--min-ms` per scene, with their read time. On a console's trace that is the list of what the scene's first uses cost
 there. `lazy` prints every storage read in the game's frames (phase `run`, past `--after`): top-level loads and texel
-reads that read files, variants made, and `io` rows. Run with the list, it is what the list still leaves to a visible
+reads that read files, variants made, banks opened, and `io` rows. Run with the list, it is what the list still leaves to a visible
 frame; `--fail` exits 1 when there is any.
 
 The port makes the list from its own routes and ships it with its data. The engine reads `RADICAL_FIRST_USE=<file>`, or
@@ -103,7 +108,11 @@ nothing changes.
    their own (objects: half of `RADICAL_FIRST_USE_MIB`, default 8 MiB, so 4; texels: all of it), counted in what is
    allocated: an object read with the gaps it reads through, a texture's stored bytes whole. Nothing is read while the
    C heap would have under 32 MiB free, and an object or texture larger than its whole budget is left to its load.
-2. **At the end of the load** (after Awake/OnEnable and the scene's own prewarm), the `L` roots are loaded with
+2. **At the end of the load** (after Awake/OnEnable and the scene's own prewarm), the listed audio banks are opened
+   first (`audio::preopen_fsb5_bank`): their chunk headers and FSB5 header tables are read and kept in the cache the
+   game's clips use, as the game's first clip from each would have. No sound data is read; a bank the game opened
+   already costs nothing, and a bank stays open for the run, as it did once the game had opened it. The header table
+   is about 100 bytes a sound (a fight's bank: a few to tens of KiB). Then the `L` roots are loaded with
    `assets::load`, as the game would have loaded them. The preload takes at most as long as the scene's own load did,
    so a light load (a transition overlay's) stays light. Each stays loaded through `Resources.UnloadUnusedAssets` until
    its first use (`Object::preload_pinned`), or until its scene unloads. Fonts are left to the game. Then the
