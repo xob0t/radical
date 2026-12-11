@@ -40,6 +40,16 @@ struct Mat3 {
     }
 };
 
+// MurmurHash3's finalizer: every input bit moves every output bit.
+inline uint32_t mix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
+}
+
 // A random in [0, 1) fixed by a particle's seed and what it is for.
 inline float rand01(uint32_t seed, uint32_t salt) {
     uint32_t h = seed ^ (salt * 0x9e3779b9u);
