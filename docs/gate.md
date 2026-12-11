@@ -7,6 +7,7 @@ game's routes by hand:
 python -I tools/gate/gate.py                       # this checkout (uncommitted changes included) vs origin/main, fast tier
 python -I tools/gate/gate.py --tier full --post 450  # full tier, then comment the table on PR #450
 python -I tools/gate/gate.py --games rubinite --routes beast-win,ghost-win
+python -I tools/gate/gate.py --replay 3 --tier full  # does every route replay? (3 runs of the base, no A/B)
 python -I tools/gate/gate.py --list                # registered games and routes
 ```
 
@@ -29,23 +30,57 @@ why the routes moved, and whether they moved toward the real game.
    `--base` is a ref (default `origin/main`). Worktrees share `origin/main`, and any agent's fetch moves it; to gate
    exactly what a branch adds, pass its merge-base (`--base $(git merge-base HEAD origin/main)`).
 2. **radical.exe per side,** built in the gate's own Radical worktree (`<worktrees>/radical/gate-src`) at that side's
-   commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`). A
+   commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`) and
+   the toolchain. A
    side whose trees are unchanged is never rebuilt, so a change outside those trees runs the same binary on both sides.
 3. **The game's runtime per side.** A `dn2cpp` game is built by the port's own build, in the gate's worktree of the port
    at the port's commit, with `RADICAL_ROOT` pointing at that side's Radical. It is cached by the port's tree and the
    Radical trees that go into a GameAssembly (`runtime/dn2cpp`, `runtime/scripting/il2cpp_api.h`, `tools/recovered`,
-   `tools/dn2cpp-radical`, `tools/api.json`, `tools/port_locate.py`): when a change doesn't touch them, both sides run
+   `tools/dn2cpp-radical`, `tools/api.json`, `tools/port_locate.py`) and the installed game's build: when a change
+   doesn't touch them, both sides run
    the same GameAssembly. A `prebuilt` runtime (T2D's recovered IL2CPP build) is the port checkout's own.
 4. **Runs.** Each route runs on both sides, each in an emptied folder, with `RADICAL_WINDOW=hidden`,
    `RADICAL_AUDIO=null`, `--frames`, `RADICAL_STATE_HASH=1` and the game's own settings (`RADICAL_FIXED_DT`, ...), at
-   idle priority, at most `--jobs` (default 2) at a time. Longest routes go first.
+   idle priority, at most `--jobs` (default 2) at a time. Longest routes go first. A run inherits no `RADICAL_*` or
+   `<GAME>_*` variable (`RUBINITE_*`, ...) from the shell the gate starts in: one left set there would reach both
+   sides alike and move every route away from its baseline without a DIFF. The gate names the ones it drops.
 5. **Compare** (above). The state hash is `<work>/run/state.tsv` ([run-harness.md](run-harness.md), "State hash"); the
    row gives its first differing frame, and `tools/state_diff.py <base run> <candidate run>` shows what moved
    (`RADICAL_STATE_HASH_DETAIL=<frame>` dumps per-object values). It covers the engine's objects: for a game that
    keeps its state in managed code (T2D), screenshots and exceptions are what count. A route's `death` is the expected baseline death frame:
    when the base side doesn't reach it, the row says so (the baseline in the port's docs is stale, or main moved).
 
-Builds take a lock in the gate cache, so two gates on one PC build one at a time; their runs don't share anything.
+### Several gates at once
+
+Any number of agents can run `gate.py` on one PC at the same time:
+
+- **Builds queue.** Every gate builds in the same `gate-src` worktrees (one per repo, so incremental builds stay
+  fast), so a build takes the cache's `build.lock` first. A gate that has to wait says which process holds it, in
+  which checkout, what it is building and for how long, and repeats that every minute. Looking up a cached entry
+  takes no lock: a gate whose builds are all cached starts its runs at once, even while another gate is building,
+  and a waiting gate stops waiting as soon as another gate has built what it wanted.
+- **Nothing a run reads moves under it.** Runs read only cache entries, never `gate-src`. An entry is written under
+  a private name and renamed into place when complete, and a published entry is never deleted or rewritten (another
+  gate's runs may have its `GameAssembly.dll` loaded); an entry cached before its `staged` list grew only gets the
+  missing items, each renamed into place. A route's `input` and `calls` files are copied into the run folder
+  (`inputs/<game>/`) before anything runs, so both sides replay the same files even when the port checkout changes
+  during the gate. The `gate-<commit>` views of a port are made once and never reset.
+- **Keys cover what goes into a build.** radical.exe: Radical's `CMakeLists.txt`, `runtime/`, `hosts/`, the build
+  type and the compiler and CMake versions. A GameAssembly: Radical's trees that go into one (above), the dn2cpp pin
+  and patch, the port's tree, the game's runtime entry and the installed game's build (sizes and times of the files
+  the store replaces in an update). The report's last line names each game's build and its route files (a hash of
+  the copied `input` and `calls`, and the port commit), so gates on two game builds or two versions of a route are
+  never compared unknowingly. The gate also warns when the port checkout's route files differ from its `HEAD`.
+- **Run folders are private.** Each gate writes to its own `work/gate/<stamp>` (with a suffix when two start in the
+  same second in one checkout) and snapshots a `WORKTREE` candidate through an index of its own.
+- **A gate's processes die with it.** On Windows the gate runs in a job object, so a gate killed mid-build (a
+  timeout, Ctrl+C) takes its cmake, ninja, compilers, port build and radical.exe runs with it, instead of leaving them
+  writing `gate-src` after its lock is gone (which made the next gate's `git reset` and ninja fail with "unable to
+  unlink" and "Permission denied"). Moving a `gate-src` worktree retries for a minute, then names the likely cause.
+- **If a build fails with a moved worktree,** something other than a gate used `gate-src`. The gate's worktrees are
+  its own: don't build, edit or check out anything in them; make your own worktree.
+- **Runs don't queue.** `--jobs` limits one gate's radical.exe at a time, not the PC's; two gates at `--jobs 2` run
+  four. Agents sharing the PC agree on how many gates run at once.
 
 ### Colab
 
@@ -124,8 +159,15 @@ over it; no private details go in this repo):
   the run folder) and `shot_dirs` (more folders of PNGs under the run folder, for a game that writes its own shots).
 - `colab`: true when the Colab tool's `run --ab` can run the game.
 
-A route must replay: two runs of the same build must be identical. Check that by gating a no-op change
-(`--candidate origin/main`) once after adding it; every row must PASS.
+A route must replay: runs of the same build must be identical, whenever and wherever they run. Check that with
+`--replay N` once after adding it: it runs each route N times on the base side (no candidate) and compares every run
+with the first; every row must PASS. The two sides of an A/B run at the same time on the same machine, so a route
+that depends on something outside it (the wall clock, machine load, a file the game left behind) can agree with itself
+within one gate and still move between gates; `--replay 3 --jobs 1` with something else loading the PC finds that.
+
+```sh
+python -I tools/gate/gate.py --replay 3 --tier full --games rubinite
+```
 
 ## Local config
 
