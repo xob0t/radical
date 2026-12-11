@@ -1,6 +1,7 @@
-// The Animator's runtime state and the helpers its translation units share (animator.cpp: the state machines,
-// evaluation and the public API; animator_binding.cpp: binding to the scene; animator_timeline.cpp: Timeline's
-// AnimationTracks). Private to runtime/animation: everything else goes through animation/animation.h.
+// The Animator's runtime state and the helpers its translation units share (animator.cpp: the runtime's lifetime,
+// evaluation, events, the update and the public API; animator_state_machine.cpp: parameters, motions and the state
+// machines; animator_binding.cpp: binding to the scene; animator_timeline.cpp: Timeline's AnimationTracks). Private
+// to runtime/animation: everything else goes through animation/animation.h.
 #pragma once
 
 #include <cassert>
@@ -459,9 +460,80 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t 
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
 
+// animator_state_machine.cpp
+const StateMachine* machine_of(const AnimatorRuntime& rt, int32_t layer);
+MachineRuntime* machine_rt(AnimatorRuntime& rt, int32_t layer);
+void collect_leaves(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t node, float weight, int depth,
+                    std::vector<Leaf>& out);
+AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, AnimatorRuntime* rt, uint32_t clip_index,
+                                 uint64_t flush_epoch);
+float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st, uint32_t motion_set,
+                   bool* loop = nullptr, uint64_t flush_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr,
+                   AnimatorRuntime* rt_mut = nullptr);
+int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume);
+void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t flush_epoch = 0,
+                  std::vector<Leaf>* leaves_scratch = nullptr);
+
 // animator_timeline.cpp
 void apply_timelines();
 void write_released_defaults(Animator* a);
+
+// ---- parameters and states (animator_state_machine.cpp has the rest) ----
+
+inline Playing make_playing(int32_t state, float nt) { return {state, nt, nt, true, false}; }
+inline Playing make_script_entry(int32_t state, float nt) { return {state, nt, nt, true, true}; }
+
+inline int32_t resolve_param_index(const ControllerData& data, uint32_t hash, int32_t& cached_idx) {
+    if (cached_idx == -2) cached_idx = data.parameter_index(hash);
+    return cached_idx;
+}
+
+inline bool param_bool_at(const AnimatorRuntime& rt, int32_t i) {
+    if (i < 0) return false;
+    switch (rt.data->parameters[size_t(i)].type) {
+        case kParamFloat: return rt.fval[size_t(i)] != 0.0f;
+        case kParamInt: return rt.ival[size_t(i)] != 0;
+        default: return rt.bval[size_t(i)] != 0;
+    }
+}
+
+inline float param_float_at(const AnimatorRuntime& rt, int32_t i) {
+    if (i < 0) return 0.0f;
+    switch (rt.data->parameters[size_t(i)].type) {
+        case kParamFloat: return rt.fval[size_t(i)];
+        case kParamInt: return float(rt.ival[size_t(i)]);
+        default: return rt.bval[size_t(i)] ? 1.0f : 0.0f;
+    }
+}
+
+inline bool param_bool(const AnimatorRuntime& rt, uint32_t hash, bool* found = nullptr) {
+    const int32_t i = rt.data->parameter_index(hash);
+    if (found) *found = i >= 0;
+    return param_bool_at(rt, i);
+}
+
+inline float param_float(const AnimatorRuntime& rt, uint32_t hash) {
+    return param_float_at(rt, rt.data->parameter_index(hash));
+}
+
+inline void flush_triggers(AnimatorRuntime& rt) {
+    for (int32_t i : rt.fired_triggers) rt.bval[size_t(i)] = 0;
+    rt.fired_triggers.clear();
+}
+
+inline const State* state_at(const StateMachine& sm, int32_t i) {
+    return i >= 0 && size_t(i) < sm.states.size() ? &sm.states[size_t(i)] : nullptr;
+}
+
+inline float state_speed_multiplier(const AnimatorRuntime& rt, const State& st) {
+    if (st.speed_param != 0xffffffffu && st.speed_param != 0)
+        return param_float_at(rt, resolve_param_index(*rt.data, st.speed_param, st.speed_param_index));
+    return 1.0f;
+}
+
+// Direction a state maps its normalized time into clip space: a state authored with negative speed plays its clip
+// backwards from cycleOffset while its own normalizedTime advances positively (signed by speedMultiplier).
+inline float state_clip_dir(const State& st) { return st.speed < 0.0f ? -1.0f : 1.0f; }
 
 inline bool controller_live(const Animator* a) {
     return a->controller && object_from_ptr(reinterpret_cast<intptr_t>(a->controller));
