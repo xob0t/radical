@@ -1,4 +1,5 @@
 #include "render/shader.h"
+#include "core/env_switch.h"
 #include "core/sha256.h"
 #include "render/dxbc_scan.h"
 
@@ -659,10 +660,7 @@ bool pass_warmed_up(const ShaderPass& p) {
 }  // namespace
 
 bool shader_prewarm_postfx_enabled() {
-    static const bool on = []() {
-        const char* e = std::getenv("RADICAL_SHADER_PREWARM_POSTFX");
-        return !e || std::strcmp(e, "0") != 0;
-    }();
+    static const bool on = env_switch("RADICAL_SHADER_PREWARM_POSTFX", true);
     return on;
 }
 

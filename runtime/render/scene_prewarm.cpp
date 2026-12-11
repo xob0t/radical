@@ -11,6 +11,7 @@
 #include "animation/data.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
@@ -36,10 +37,7 @@ int64_t (*g_c_heap_probe)() = nullptr;
 bool g_prewarm_reclaim_installed = false;
 
 bool prewarm_enabled() {
-    if (const char* e = std::getenv("RADICAL_SCENE_PREWARM"); e && *e) {
-        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return false;
-    }
-    return true;
+    return env_switch("RADICAL_SCENE_PREWARM", true);
 }
 
 bool is_renderer_class(ClassID id) {

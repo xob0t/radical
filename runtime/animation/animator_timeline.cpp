@@ -10,6 +10,7 @@
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "scripting/il2cpp_api.h"
@@ -68,7 +69,7 @@ void apply_timeline(Animator* a) {
                 per.reserve(clip->data->bindings.size());
                 for (size_t bi = 0; bi < clip->data->bindings.size(); bi++)
                     per.push_back(bind_one(a, rt, *clip->data, bi, clip->data->bindings[bi]));
-                static const bool trace = std::getenv("RADICAL_ANIM_TRACE") != nullptr;
+                static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
                 if (trace) {
                     size_t bound = 0;
                     for (int32_t si : per) bound += si >= 0;

@@ -427,6 +427,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   endfunction()
 
   radical_add_test(language SOURCES tests/core/language_test.cpp runtime/core/language.cpp)
+  radical_add_test(env_switch SOURCES tests/core/env_switch_test.cpp)
   radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
   radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
   radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
