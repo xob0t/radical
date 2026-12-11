@@ -483,4 +483,16 @@ bool resolve_bank_path(const std::string& raw_path, const std::string& streaming
     return !candidates_out.empty();
 }
 
+bool bank_path_relative(const std::string& raw_path, const std::string& root_dir, std::string& rel_out) {
+    rel_out.clear();
+    ParsedPath path, root;
+    if (!parse_path(raw_path, false, path, nullptr) || !parse_path(root_dir, true, root, nullptr)) return false;
+    if (!path_within_root(path, root)) return false;
+    for (size_t i = root.segments.size(); i < path.segments.size(); i++) {
+        if (!rel_out.empty()) rel_out += '/';
+        rel_out += path.segments[i];
+    }
+    return !rel_out.empty();
+}
+
 }  // namespace radical::audio

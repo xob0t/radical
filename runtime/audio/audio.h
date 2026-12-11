@@ -110,6 +110,11 @@ size_t primes_waiting();
 // RADICAL_AUDIO=wav:...), and startup-failure fallbacks always read synchronously via from_sound().
 // Main thread only. Returns null on invalid path, parse error, or out-of-range index.
 AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream);
+// Opens the bank `name` under StreamingAssets ("Ghost.bank") and parses its FSB5 header table into the cache
+// create_fsb5_clip uses, as its first clip would; no sound data is read. The first-use list's preload calls it
+// during a scene's load for the banks its routes first opened on a game frame. header_bytes: what the bank's
+// header table holds in memory. False if the bank can't be opened or parsed (logged). Main thread.
+bool preopen_fsb5_bank(const std::string& name, size_t* header_bytes = nullptr);
 // Releases a runtime AudioClip created by create_fsb5_clip(), clearing its managed wrapper and
 // dropping its ClipAudio reference. Safe to call with null or already-released pointers. Main thread.
 void release_fsb5_clip(AudioClip* clip);

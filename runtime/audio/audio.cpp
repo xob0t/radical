@@ -23,6 +23,7 @@
 #include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "player/first_use.h"
 #include "player/player.h"
 #include "player/timing.h"
 #include "serialize/io.h"
@@ -106,7 +107,7 @@ struct CachedFsb5Bank {
 };
 
 struct Fsb5BankPathKey {
-    std::string raw_path;
+    std::string raw_path;  // the paths resolve_bank_path tries, in order: one key for one bank however it's spelled
     std::string streaming_dir;
     std::string data_dir;
     bool operator==(const Fsb5BankPathKey& o) const {
@@ -478,7 +479,13 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
                                                             const std::string& streaming_dir,
                                                             const std::string& data_dir, std::string& matched_path,
                                                             std::string* error) {
-    const Fsb5BankPathKey path_key{raw_path, streaming_dir, data_dir};
+    // The key is the lexical resolution (separators, "." segments), so a game's "<StreamingAssets>\\Ghost.bank" finds
+    // the bank the first-use preload opened as "<StreamingAssets>/Ghost.bank".
+    std::vector<std::string> candidates;
+    if (!resolve_bank_path(raw_path, streaming_dir, data_dir, candidates, error)) return nullptr;
+    std::string resolved;
+    for (const std::string& c : candidates) resolved += c + '\n';
+    const Fsb5BankPathKey path_key{std::move(resolved), streaming_dir, data_dir};
     const bool cache_path = async_fsb5_enabled();
     if (cache_path) {
         std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
@@ -492,6 +499,10 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     // Resolve and verify containment on the opened OS handle in strict precedence order
     // (StreamingAssets before data_dir) so an earlier absolute-path hit in data_dir can never
     // shadow a StreamingAssets bank and symlinks/junctions outside the roots are always blocked.
+    // A bank's first open on a game frame is a first-use trace row of its own ("bank"; its reads are its).
+    std::string traced_name;
+    if (first_use::tracing_variants() && !bank_path_relative(raw_path, streaming_dir, traced_name)) traced_name.clear();
+    first_use::BankScope traced(traced_name);
     SandboxedBankFile opened;
     if (!open_sandboxed_bank(raw_path, streaming_dir, data_dir, opened, error)) return nullptr;
     matched_path = opened.canonical_path;
@@ -509,11 +520,19 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     cached->file = std::move(opened.file);
     FileBytes whole(cached->file, 0, cached->file->size());
     if (!parse_fsb5_bank(whole, cached->bank, error, &cached->location)) return nullptr;
+    traced.done(uint32_t(cached->bank.sounds.size()));
 
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
     auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
     if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
     return it->second;
+}
+
+// What a bank's parsed header table holds in memory: its sounds and their Vorbis seek tables.
+size_t bank_header_bytes(const CachedFsb5Bank& b) {
+    size_t n = sizeof(CachedFsb5Bank) + b.bank.sounds.capacity() * sizeof(Fsb5Sound);
+    for (const Fsb5Sound& s : b.bank.sounds) n += s.vorbis_seek.capacity() * sizeof(VorbisSeekEntry);
+    return n;
 }
 
 std::string bank_basename(const std::string& path) {
@@ -979,6 +998,28 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
         g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
     }
     return clip;
+}
+
+bool preopen_fsb5_bank(const std::string& name, size_t* header_bytes) {
+    if (header_bytes) *header_bytes = 0;
+    const std::string& streaming_dir = player::state.streaming_assets_path;
+    if (streaming_dir.empty() || name.empty()) return false;
+    const std::string data_dir = !player::state.data_path.empty() ? player::state.data_path
+                                                                  : (assets::is_open() ? assets::db().data_dir() : "");
+    std::string raw = streaming_dir;
+    if (raw.back() != '/' && raw.back() != '\\') raw += '/';
+    raw += name;
+    // Only a name under StreamingAssets ("Ghost.bank", "Banks/Ghost.bank"): no "..", no absolute path.
+    std::string rel;
+    if (!bank_path_relative(raw, streaming_dir, rel)) return false;
+    std::string err, matched;
+    std::shared_ptr<const CachedFsb5Bank> bank = open_fsb5_bank_cached(raw, streaming_dir, data_dir, matched, &err);
+    if (!bank) {
+        RWARN("audio", "preopening bank '%s': %s", name.c_str(), err.c_str());
+        return false;
+    }
+    if (header_bytes) *header_bytes = bank_header_bytes(*bank);
+    return true;
 }
 
 void release_fsb5_clip(AudioClip* clip) {
