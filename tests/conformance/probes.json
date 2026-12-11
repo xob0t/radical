@@ -51,6 +51,7 @@
     {"id": "start-order-instantiate", "probe": "start-order", "case": "instantiate", "fps": 50},
     {"id": "start-order-clone-activate", "probe": "start-order", "case": "clone-activate", "fps": 50},
     {"id": "start-order-reenable", "probe": "start-order", "case": "reenable", "fps": 50},
+    {"id": "start-order-reenable-unstarted", "probe": "start-order", "case": "reenable-unstarted", "fps": 50},
     {"id": "start-order-activate-fixed", "probe": "start-order", "case": "activate-fixed", "fps": 25},
     {"id": "start-order-async", "probe": "start-order", "case": "async", "fps": 50},
     {"id": "start-order-director-play", "probe": "start-order", "case": "director-play", "fps": 50},

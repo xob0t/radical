@@ -14,6 +14,8 @@
 //   random-seed     not a run: logs Random.value before any InitState (it differs per launch in Unity)
 //   reenable        Late1 activated; the next frame scripts f05 and f00 disabled and enabled again, in that order
 //                   (the Update order after: does a re-enabled script move to the end, and skip this frame's Update?)
+//   reenable-unstarted  Late1 activated, then before any Start: f20 and f05 disabled and enabled again, f10
+//                   disabled (where a re-enabled script's Start goes, and that a disabled one doesn't start)
 //   activate-fixed  Late2 activated from FixedUpdate (the frame 1's first step; "fixed N" lines mark each step)
 //   async           LoadSceneAsync("StartOrder", Additive), logged from the first frame after its scripts woke
 //   director-play   a director played from Update: its activation track turns Dummy on in the DirectorUpdate pass,
@@ -96,6 +98,14 @@ namespace RadicalConformance
                     case "reenable":
                         late1.SetActive(true);
                         break;
+                    case "reenable-unstarted":
+                        // Before any of Late1's scripts has started: f20 disabled and enabled again, f10 disabled,
+                        // f05 disabled and enabled again.
+                        late1.SetActive(true);
+                        Toggle("f20", true);
+                        Toggle("f10", false);
+                        Toggle("f05", true);
+                        break;
                     case "clone-activate":
                         Conf.Line("instantiate Late1 in I1");
                         m_clone = Instantiate(late1, inst1);
@@ -146,6 +156,19 @@ namespace RadicalConformance
                 yield return null;
                 if (Frame >= 0 && Frame <= 3 && Conf.Case != "async") Conf.Line("coroutine " + Frame);
             }
+        }
+
+        void Toggle(string key, bool again)
+        {
+            foreach (StartOrderLog log in late1.GetComponentsInChildren<StartOrderLog>())
+                if (log.key == key)
+                {
+                    Conf.Line("disable " + key);
+                    log.enabled = false;
+                    if (!again) continue;
+                    Conf.Line("enable " + key + " again");
+                    log.enabled = true;
+                }
         }
 
         // Whether a Start comes before or after the frame's LateUpdate pass.

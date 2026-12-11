@@ -1434,7 +1434,8 @@ void test_set_active_director_and_sub_emitter_edge_cases() {
     }
 
     // 4. Director reconciliation order: inactive earlier sibling must be cleared BEFORE a later active sibling's
-    //    Play On Awake Timeline activates it (so the earlier sibling restarts from initial_time, matching main).
+    //    Play On Awake Timeline activates it (so the earlier sibling restarts from initial_time, matching main). The
+    //    played Timeline applies in its first directors' pass, which director_evaluate stands for here.
     {
         GameObject* root = make_go("TimelineOrderRoot", nullptr, false);
         GameObject* first_child = make_go("InactiveFirst", root->transform(), false);
@@ -1458,6 +1459,7 @@ void test_set_active_director_and_sub_emitter_edge_cases() {
         track.clips.push_back({0.0, 5.0});
 
         player::set_active(root, true);
+        player::director_evaluate(second);
         expect(first_child->active_in_hierarchy(), "later sibling Play On Awake Timeline activates earlier sibling");
         expect_near(float(first->time), 1.0f, 1e-4f,
                     "earlier inactive sibling director cleared before later sibling activates it (restarts at initial_time)");

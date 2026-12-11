@@ -1994,40 +1994,44 @@ void update_directors(const std::string& where) {
 
 void run_pending_starts(const std::string& where) {
     if (g_pending_starts.empty()) return;
-    // Starting a script can add more scripts; their Start also runs in this pass, like Unity's
-    // delayed-start pass picks up behaviours added during it.
-    std::vector<MonoBehaviour*> candidates;
-    std::vector<int32_t> live_ids;
-    for (bool again = true; again;) {
-        again = false;
-        candidates.clear();
-        live_ids.clear();
-        candidates.reserve(g_pending_starts.size());
-        live_ids.reserve(g_pending_starts.size());
-        for (int32_t id : g_pending_starts) {
+    // A script's Start can queue more (Instantiate, SetActive, AddComponent): they start in this pass too, after the
+    // ones already queued, as Unity's delayed calls run what is added during the pass. Each segment of the queue is
+    // sorted on its own (execution order, then queue order), so a burst of spawns costs one sort per segment rather
+    // than a rescan of the whole queue per Start.
+    struct PendingStart {
+        MonoBehaviour* mb;
+        size_t index;  // in g_pending_starts
+        int32_t id;
+    };
+    static std::vector<PendingStart> s_batch;  // scratch, reused between passes
+    static bool s_running = false;
+    if (s_running) return;  // a Start doesn't run the delayed-call pass itself
+    s_running = true;
+    size_t next = 0;
+    while (next < g_pending_starts.size()) {
+        s_batch.clear();
+        for (size_t i = next; i < g_pending_starts.size(); ++i) {
+            const int32_t id = g_pending_starts[i];
             MonoBehaviour* mb = live_mono_behaviour(id);
             if (!mb || !listed_alive(mb) || !mb->start_pending) continue;
-            live_ids.push_back(id);
-            candidates.push_back(mb);
+            s_batch.push_back({mb, i, id});
         }
-        g_pending_starts.swap(live_ids);
-        if (candidates.empty()) return;
-        if (candidates.size() > 1) {
-            // Execution order, then the order they were queued in (when they were enabled), as Unity's delayed
-            // Start calls run.
-            std::stable_sort(candidates.begin(), candidates.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
-                return a->execution_order < b->execution_order;
-            });
-        }
-        const size_t seen_pending = g_pending_starts.size();
-        for (size_t pos = 0; pos < candidates.size(); ++pos) {
-            MonoBehaviour* mb = candidates[pos];
-            if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
+        next = g_pending_starts.size();
+        // Unity queues a script's Start when it is first enabled. One disabled and enabled again before its Start
+        // keeps that place (tests/conformance start-order-reenable-unstarted), though its Update moves to the end:
+        // queue order, and a script queued twice (enqueue_pending_start after a disable) runs once, at its first place.
+        std::sort(s_batch.begin(), s_batch.end(), [](const PendingStart& a, const PendingStart& b) {
+            if (a.mb->execution_order != b.mb->execution_order) return a.mb->execution_order < b.mb->execution_order;
+            return a.index < b.index;
+        });
+        const uint64_t epoch0 = graveyard_flush_epoch();
+        for (const PendingStart& c : s_batch) {
+            MonoBehaviour* mb = resolve_mb_fast(c.mb, c.id, epoch0);
+            if (!mb || !listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
             note_tick_active(mb);
             const Messages& m = messages_of(mb->managed_class);
-            // No Start: no game code runs, so nothing before this script can have changed; go on from here.
             if (!m.start) continue;
             char phase_buf[256];
             const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s %s", where.c_str(),
@@ -2036,14 +2040,11 @@ void run_pending_starts(const std::string& where) {
             icalls::PhaseScope start_phase(phase_buf, len);
             // `IEnumerator Start` runs as a coroutine.
             send_slot(mb, m.start, m.start_slot, nullptr, "Start", m.start_prof);
-            // Re-collect and re-sort only if Start() enqueued new pending scripts.
-            if (g_pending_starts.size() != seen_pending) {
-                again = true;
-                break;
-            }
         }
     }
-    // Drop entries whose start_pending was cleared in the final non-restarting iteration.
+    s_running = false;
+    // Keep only what is still waiting (a script queued while inactive in hierarchy keeps start_pending: none today,
+    // since disabling clears it, but the queue must not lose one).
     g_pending_starts.erase(
         std::remove_if(g_pending_starts.begin(), g_pending_starts.end(), [](int32_t id) {
             MonoBehaviour* mb = live_mono_behaviour(id);

@@ -291,6 +291,7 @@ int main() {
             early.clips = {{0.5, 1.5}};
             pd->activation_tracks = {to_end, early};
             player::director_play(pd);
+            player::director_evaluate(pd);  // Play() applies nothing itself (its first directors' pass would)
             const bool clips = mode == 0;
             expect(!go_to_end->active_self() && !go_early->active_self(), "before their clips, both are inactive");
             pd->time = 1.25;

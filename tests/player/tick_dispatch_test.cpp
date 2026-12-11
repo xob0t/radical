@@ -1,9 +1,10 @@
 // Headless tests of the active-started tick dispatch lists (FixedUpdate, Update, LateUpdate) in player.cpp:
-// 1. Disable -> compact out -> re-enable preserves creation order for both OnEnable and no-OnEnable (fast-path) scripts;
-// 2. Out-of-order activation (lower instance_id enabled after higher instance_id) sorts into instance_id order;
+// 1. Disable -> compact out -> re-enable moves the script to the end, as Unity's lists keep the order scripts were
+//    enabled in (tests/conformance start-order-reenable), for both OnEnable and no-OnEnable (fast-path) scripts;
+// 2. A script made earlier but enabled later runs after the ones enabled before it (enable order, not creation);
 // 3. Deferred Destroy + DestroyImmediate followed by end-of-frame flush prunes dead entries with no dangling pointers;
 // 4. Mutating the tick list during a running Update dispatch (disable, destroy_immediate, out-of-order re-enable,
-//    and new script activation) stays safe and converges to sorted order on the next frame.
+//    and new script activation) stays safe and converges to enable order on the next frame.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -619,40 +620,40 @@ int main() {
     player::set_scene_loaded_observer_for_test(nullptr);
     expect_eq(rc, 0, "player::run completed 8 deterministic frames");
 
-    // 1. Disable -> compact -> re-enable keeping order (both no-OnEnable fast path and with-OnEnable slow path).
+    // 1. Disable -> compact -> re-enable: the script goes to the end (both no-OnEnable fast path and with-OnEnable).
     expect_eq(join(filter_prefix(g_update_log[0], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
               "frame 0 no-OnEnable Update order");
     expect_eq(join(filter_prefix(g_update_log[1], "NoEn")), std::string("NoEnA,NoEnC"),
               "frame 1 disabled no-OnEnable skipped");
     expect_eq(join(filter_prefix(g_update_log[2], "NoEn")), std::string("NoEnA,NoEnC"),
               "frame 2 disabled no-OnEnable stays compacted out");
-    expect_eq(join(filter_prefix(g_update_log[3], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
-              "frame 3 re-enabled no-OnEnable (fast path) resumes Update in original order");
-    expect_eq(join(filter_prefix(g_fixed_log[4], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
-              "frame 4 re-enabled no-OnEnable resumes FixedUpdate in original order");
-    expect_eq(join(filter_prefix(g_late_log[3], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),
-              "frame 3 re-enabled no-OnEnable resumes LateUpdate in original order");
+    expect_eq(join(filter_prefix(g_update_log[3], "NoEn")), std::string("NoEnA,NoEnC,NoEnB"),
+              "frame 3 re-enabled no-OnEnable (fast path) resumes Update at the end");
+    expect_eq(join(filter_prefix(g_fixed_log[4], "NoEn")), std::string("NoEnA,NoEnC,NoEnB"),
+              "frame 4 re-enabled no-OnEnable resumes FixedUpdate at the end");
+    expect_eq(join(filter_prefix(g_late_log[3], "NoEn")), std::string("NoEnA,NoEnC,NoEnB"),
+              "frame 3 re-enabled no-OnEnable resumes LateUpdate at the end");
 
     expect_eq(join(filter_prefix(g_update_log[0], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
               "frame 0 with-OnEnable Update order");
     expect_eq(join(filter_prefix(g_update_log[2], "WithEn")), std::string("WithEnA,WithEnC"),
               "frame 2 disabled with-OnEnable compacted out");
-    expect_eq(join(filter_prefix(g_update_log[3], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
-              "frame 3 re-enabled with-OnEnable resumes Update in original order");
-    expect_eq(join(filter_prefix(g_late_log[3], "WithEn")), std::string("WithEnA,WithEnB,WithEnC"),
-              "frame 3 re-enabled with-OnEnable resumes LateUpdate in original order");
+    expect_eq(join(filter_prefix(g_update_log[3], "WithEn")), std::string("WithEnA,WithEnC,WithEnB"),
+              "frame 3 re-enabled with-OnEnable resumes Update at the end");
+    expect_eq(join(filter_prefix(g_late_log[3], "WithEn")), std::string("WithEnA,WithEnC,WithEnB"),
+              "frame 3 re-enabled with-OnEnable resumes LateUpdate at the end");
     expect_eq(g_on_enable_calls, 4, "OnEnable fired 3 times at boot + 1 time on re-enable");
 
-    // 2. Out-of-order add getting sorted (OooEarly has lower instance_id than OooLate, enabled on frame 1).
+    // 2. Made first, enabled later (OooEarly has the lower instance_id; enabled on frame 1): it runs after OooLate.
     expect_eq(join(filter_prefix(g_update_log[0], "Ooo")), std::string("OooLate"),
               "frame 0 only OooLate runs before OooEarly is enabled");
-    // OooEarly is enabled in frame 1 FixedUpdate -> starts on frame 2 (after pending starts) -> sorted before OooLate!
-    expect_eq(join(filter_prefix(g_update_log[2], "Ooo")), std::string("OooEarly,OooLate"),
-              "frame 2 out-of-order add OooEarly sorts before OooLate in Update");
-    expect_eq(join(filter_prefix(g_fixed_log[2], "Ooo")), std::string("OooEarly,OooLate"),
-              "frame 2 out-of-order add OooEarly sorts before OooLate in FixedUpdate");
-    expect_eq(join(filter_prefix(g_late_log[2], "Ooo")), std::string("OooEarly,OooLate"),
-              "frame 2 out-of-order add OooEarly sorts before OooLate in LateUpdate");
+    // OooEarly is enabled in frame 1's FixedUpdate and starts after that step: from frame 2 it runs after OooLate.
+    expect_eq(join(filter_prefix(g_update_log[2], "Ooo")), std::string("OooLate,OooEarly"),
+              "frame 2 out-of-order add OooEarly runs after OooLate in Update");
+    expect_eq(join(filter_prefix(g_fixed_log[2], "Ooo")), std::string("OooLate,OooEarly"),
+              "frame 2 out-of-order add OooEarly runs after OooLate in FixedUpdate");
+    expect_eq(join(filter_prefix(g_late_log[2], "Ooo")), std::string("OooLate,OooEarly"),
+              "frame 2 out-of-order add OooEarly runs after OooLate in LateUpdate");
 
     // 3. Destroy (deferred + immediate) then flush pruning with no dangling pointers across subsequent frames.
     expect_eq(join(filter_prefix(g_update_log[0], "Dest")), std::string("DestLive,DestDeferred,DestImmediate"),
@@ -669,13 +670,13 @@ int main() {
     // MutDisable and MutDestroy must NOT run on frame 4; MutSurvivor must still run on frame 4!
     expect_eq(join(filter_prefix(g_update_log[4], "Mut")), std::string("MutDriver,MutSurvivor"),
               "frame 4 mid-Update disable/destroy skips targets while remaining live script still ticks");
-    // On frame 5: MutReEnable (lower id) + MutDriver + MutSurvivor + MutSpawned (higher id) tick in sorted order!
-    expect_eq(join(filter_prefix(g_update_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
-              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in Update");
-    expect_eq(join(filter_prefix(g_fixed_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
-              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in FixedUpdate");
-    expect_eq(join(filter_prefix(g_late_log[5], "Mut")), std::string("MutReEnable,MutDriver,MutSurvivor,MutSpawned"),
-              "frame 5 mid-dispatch re-enable and spawn converge to sorted order in LateUpdate");
+    // On frame 5: MutDriver, MutSurvivor, then MutReEnable and MutSpawned in the order frame 4 enabled them.
+    expect_eq(join(filter_prefix(g_update_log[5], "Mut")), std::string("MutDriver,MutSurvivor,MutReEnable,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to enable order in Update");
+    expect_eq(join(filter_prefix(g_fixed_log[5], "Mut")), std::string("MutDriver,MutSurvivor,MutReEnable,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to enable order in FixedUpdate");
+    expect_eq(join(filter_prefix(g_late_log[5], "Mut")), std::string("MutDriver,MutSurvivor,MutReEnable,MutSpawned"),
+              "frame 5 mid-dispatch re-enable and spawn converge to enable order in LateUpdate");
 
     // 5. Direct void0 dispatch, ScriptExecutionOrder, exception isolation, SetActive(false) mid-Update,
     // lazy cctor promotion, and wrapper rebind invalidation.

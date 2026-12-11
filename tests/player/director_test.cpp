@@ -125,6 +125,7 @@ int main() {
         pd->activation_tracks = {track(to_active, 0, 0.0, 1.0), track(to_inactive, 1, 0.0, 1.0),
                                  track(to_revert, 2, 0.0, 1.0), track(leave, 3, 0.0, 1.0)};
         player::director_play(pd);
+        player::director_evaluate(pd);  // Play() applies nothing itself (its first directors' pass would)
         const bool all_on = to_active->active_self() && to_inactive->active_self() && to_revert->active_self() && leave->active_self();
         if (how == 0) player::director_stop(pd);
         else if (how == 1) player::director_rebuild_graph(pd);
