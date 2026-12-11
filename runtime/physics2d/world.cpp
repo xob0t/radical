@@ -107,7 +107,10 @@ struct StepCol {
     float aa_min_x = 0, aa_min_y = 0, aa_max_x = 0, aa_max_y = 0;
     float aa_radius = 0;
     uint8_t layer = 0;
+    // The physics messages its GameObject (and its Rigidbody2D's) can receive (player::physics_message_mask), read
+    // when make_events first needs it (step_msg_mask): nothing between the snapshot and make_events runs scripts.
     uint8_t msg_mask = 0;
+    bool msg_ready = false;
     bool own_body = false;
     bool moving = false;
     bool is_trigger = false;
@@ -289,9 +292,21 @@ bool affine_differs(const Affine& p, const Affine& q) {
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
-// inverse(pose) * m: m expressed in the pose's frame.
+// inverse(pose) * m: m expressed in the pose's frame. The last angle's cosine and sine are kept (by its bits): the
+// colliders of one body, and bodies that don't turn, ask for the same angle again.
 Affine relative_to(const Pose& pose, const Affine& m) {
-    const float c = std::cos(pose.angle), s = std::sin(pose.angle);
+    static bool have = false;
+    static uint32_t last_bits = 0;
+    static float last_c = 1, last_s = 0;
+    uint32_t bits;
+    std::memcpy(&bits, &pose.angle, sizeof(bits));
+    if (!have || bits != last_bits) {
+        last_c = std::cos(pose.angle);
+        last_s = std::sin(pose.angle);
+        last_bits = bits;
+        have = true;
+    }
+    const float c = last_c, s = last_s;
     Affine r;
     // R^T * (linear), R^T * (t - p)
     r.a = c * m.a + s * m.b;
@@ -807,6 +822,9 @@ void destroy_fixtures(Collider2D* c) {
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
     g_pose_sync_dirty = true;
+    c->multi_fixture = false;
+    c->reach = -1.0f;
+    c->all_polygons = false;
     if (!c->host) {
         c->fixtures.clear();
         return;
@@ -822,6 +840,25 @@ void destroy_fixtures(Collider2D* c) {
     } else if (Rigidbody2D* rb = rigidbody_of(c); rb && rb->body == host) {
         apply_mass(rb);
     }
+}
+
+// How far a collider's shapes reach from its body's origin (-1 when one isn't a circle or polygon).
+float collider_reach(const Collider2D* c) {
+    float reach = 0.0f;
+    for (const b2Fixture* f : c->fixtures) {
+        const b2Shape* s = f->GetShape();
+        float r = 0.0f;
+        if (s->GetType() == b2Shape::e_circle) {
+            r = static_cast<const b2CircleShape*>(s)->m_p.Length();
+        } else if (s->GetType() == b2Shape::e_polygon) {
+            const auto* poly = static_cast<const b2PolygonShape*>(s);
+            for (int32 i = 0; i < poly->m_count; i++) r = std::max(r, poly->m_vertices[i].Length());
+        } else {
+            return -1.0f;
+        }
+        reach = std::max(reach, r + s->m_radius);
+    }
+    return reach;
 }
 
 void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
@@ -881,6 +918,12 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb) {
         fd.userData.pointer = reinterpret_cast<uintptr_t>(c);
         c->fixtures.push_back(c->host->CreateFixture(&fd));
     }
+    c->multi_fixture =
+        c->fixtures.size() > 1 || (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
+    c->reach = collider_reach(c);
+    c->all_polygons = !c->fixtures.empty();
+    for (const b2Fixture* f : c->fixtures)
+        if (f->GetShape()->GetType() != b2Shape::e_polygon) c->all_polygons = false;
     if (dynamic && rb) apply_mass(rb);
 }
 
@@ -1641,7 +1684,6 @@ void build_step_cols() {
         c->step_idx = idx;
         Rigidbody2D* rb = !c->own_body ? rigidbody_of(c) : nullptr;
         GameObject* go = c->game_object;
-        GameObject* rb_go = (rb && rb->game_object != go) ? rb->game_object : nullptr;
         const uint32_t inc = c->include_layers | (rb ? rb->include_layers : 0u);
         const uint32_t exc = c->exclude_layers | (rb ? rb->exclude_layers : 0u);
         const b2BodyType bt = c->host->GetType();
@@ -1656,16 +1698,16 @@ void build_step_cols() {
         sc.exclude_layers = exc;
         sc.priority = c->layer_override_priority;
         sc.layer = uint8_t((go ? go->layer : 0) & 31);
-        sc.msg_mask = check_msgs
-                          ? uint8_t(player::physics_message_mask(go) | (rb_go ? player::physics_message_mask(rb_go) : 0u))
-                          : 0xffu;
+        if (!check_msgs) {
+            sc.msg_mask = 0xffu;
+            sc.msg_ready = true;
+        }
         sc.own_body = c->own_body;
         sc.moving = !c->own_body && bt != b2_staticBody;
         sc.is_trigger = c->is_trigger;
         sc.has_override = (inc | exc) != 0;
         sc.asleep = !c->host->IsAwake() || bt == b2_staticBody;
-        sc.multi_fixture = c->fixtures.size() > 1 ||
-                           (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
+        sc.multi_fixture = c->multi_fixture;
         const b2Transform& xf = sc.host->GetTransform();
         Collider2D::TriggerCache& tc = c->trigger_cache;
         const bool unchanged =
@@ -1952,6 +1994,189 @@ inline bool colliders_overlap_fast(const StepCol& sa, const b2Transform& xfA,
     return false;
 }
 
+// --- Overlap certificates ---------------------------------------------------------------------------------------
+//
+// A trigger pair tested again after its colliders moved only a little keeps its last verdict when that test left a
+// certificate the motion can't undo. For colliders that overlapped: one of their sub-shape pairs overlapped by more
+// than any point of either collider has moved since. For colliders apart: every sub-shape pair was further apart than
+// that. Moving every point of two convex shapes by at most m changes their distance, and the depth of the origin in
+// their Minkowski difference, by at most m; so they are still apart (or overlapping) by more than the rounding margin,
+// where Box2D's GJK and the fixtures' AABB prefilter give the verdict they gave before. A FixedUpdate catch-up (a
+// hit-stop's tiny steps) moves a collider a fraction of a millimetre per step, and a trigger deep inside a large area
+// or clear of a wall keeps its verdict for many steps instead of testing every sub-shape again.
+
+// How far into each other (depth) or apart (clearance) two sub-shapes are, at the given transforms: both 0 when this
+// can't bound them. Shapes are Box2D's rounded convex shapes (cores with skins, m_radius).
+struct ShapeBound {
+    float depth = 0;
+    float clear = 0;
+};
+
+// The largest separation of `b`'s vertices from one of `a`'s faces, in `a`'s frame (`xf`: b's frame in a's). For
+// convex polygons, the largest over both polygons' faces is their cores' distance's lower bound when positive, and
+// minus their cores' penetration depth when not.
+float polygon_face_separation(const b2PolygonShape& a, const b2PolygonShape& b, const b2Transform& xf) {
+    b2Vec2 v[b2_maxPolygonVertices];
+    for (int32 j = 0; j < b.m_count; j++) v[j] = b2Mul(xf, b.m_vertices[j]);
+    float best = -std::numeric_limits<float>::max();
+    for (int32 i = 0; i < a.m_count; i++) {
+        float lo = std::numeric_limits<float>::max();
+        for (int32 j = 0; j < b.m_count; j++) lo = std::min(lo, b2Dot(a.m_normals[i], v[j] - a.m_vertices[i]));
+        best = std::max(best, lo);
+    }
+    return best;
+}
+
+// A point's distance to a convex polygon's core (`c` in the polygon's frame): minus the depth when inside.
+float point_polygon_distance(const b2PolygonShape& poly, b2Vec2 c) {
+    float sep = -std::numeric_limits<float>::max();
+    for (int32 i = 0; i < poly.m_count; i++) sep = std::max(sep, b2Dot(poly.m_normals[i], c - poly.m_vertices[i]));
+    if (sep <= 0.0f) return sep;
+    float d2 = std::numeric_limits<float>::max();
+    for (int32 i = 0; i < poly.m_count; i++) {
+        const b2Vec2 v1 = poly.m_vertices[i];
+        const b2Vec2 e = poly.m_vertices[i + 1 < poly.m_count ? i + 1 : 0] - v1;
+        const float ee = b2Dot(e, e);
+        const float t = ee > 0.0f ? std::clamp(b2Dot(c - v1, e) / ee, 0.0f, 1.0f) : 0.0f;
+        d2 = std::min(d2, b2DistanceSquared(c, v1 + t * e));
+    }
+    return std::sqrt(d2);
+}
+
+ShapeBound shape_bound(const b2Shape* sA, const b2Transform& xfA, const b2Shape* sB, const b2Transform& xfB) {
+    ShapeBound r;
+    const b2Shape::Type ta = sA->GetType(), tb = sB->GetType();
+    const float rsum = sA->m_radius + sB->m_radius;
+    float signed_gap = 0;  // the rounded shapes' distance, or minus their depth
+    if (ta == b2Shape::e_circle && tb == b2Shape::e_circle) {
+        const b2Vec2 pA = b2Mul(xfA, static_cast<const b2CircleShape*>(sA)->m_p);
+        const b2Vec2 pB = b2Mul(xfB, static_cast<const b2CircleShape*>(sB)->m_p);
+        signed_gap = b2Distance(pA, pB) - rsum;
+    } else if (ta == b2Shape::e_circle || tb == b2Shape::e_circle) {
+        if ((ta == b2Shape::e_circle ? tb : ta) != b2Shape::e_polygon) return r;
+        const bool a_cir = ta == b2Shape::e_circle;
+        const auto* cir = static_cast<const b2CircleShape*>(a_cir ? sA : sB);
+        const auto* poly = static_cast<const b2PolygonShape*>(a_cir ? sB : sA);
+        const b2Vec2 cW = b2Mul(a_cir ? xfA : xfB, cir->m_p);
+        signed_gap = point_polygon_distance(*poly, b2MulT(a_cir ? xfB : xfA, cW)) - rsum;
+    } else if (ta == b2Shape::e_polygon && tb == b2Shape::e_polygon) {
+        const auto& pa = *static_cast<const b2PolygonShape*>(sA);
+        const auto& pb = *static_cast<const b2PolygonShape*>(sB);
+        const float sep = std::max(polygon_face_separation(pa, pb, b2MulT(xfA, xfB)),
+                                   polygon_face_separation(pb, pa, b2MulT(xfB, xfA)));
+        // Cores apart but closer than their skins: the face separation doesn't bound the rounded shapes' depth.
+        if (sep > 0.0f && sep <= rsum) return r;
+        signed_gap = sep - rsum;
+    } else {
+        return r;  // edges and chains: no certificate
+    }
+    if (signed_gap > 0.0f) r.clear = signed_gap;
+    else r.depth = -signed_gap;
+    return r;
+}
+
+// How far any point of a collider reaching `reach` from its body's origin moved between two of the body's transforms.
+float collider_motion(const b2Transform& from, const b2Transform& to, float reach) {
+    if (from.p.x == to.p.x && from.p.y == to.p.y && from.q.c == to.q.c && from.q.s == to.q.s) return 0.0f;
+    const float chord = std::sqrt((to.q.c - from.q.c) * (to.q.c - from.q.c) + (to.q.s - from.q.s) * (to.q.s - from.q.s));
+    return b2Distance(from.p, to.p) + chord * reach;
+}
+
+// Rounding allowance for a certificate of colliders reaching ra and rb at these places: as shapes_overlap_fast's.
+float certificate_margin(const b2Transform& xfA, float ra, const b2Transform& xfB, float rb) {
+    return 1e-4f * (1.0f + ra + rb + std::fabs(xfA.p.x - xfB.p.x) + std::fabs(xfA.p.y - xfB.p.y)) +
+           world_coord_margin(xfA.p.x, xfA.p.y, xfB.p.x, xfB.p.y) + 32.0f * b2_epsilon * (ra + rb);
+}
+
+struct OverlapCert {
+    uint32_t creation_lo = 0, creation_hi = 0;  // the colliders (Object::creation: ids can be reused)
+    uint32_t seq_lo = 0, seq_hi = 0;            // and their fixtures (build_seq)
+    b2Transform xf_lo, xf_hi;                   // their bodies' transforms at the test
+    float reach_lo = 0, reach_hi = 0;
+    float value = 0;   // the depth (verdict true) or clearance (false); 0: no certificate
+    float margin = 0;  // rounding allowance at the test
+    uint32_t used = 0;  // g_prep_serial when last used
+    bool verdict = false;
+};
+// Pair keys hold two ids: std::hash keeps only the low 32 bits on a 32-bit size_t (the Vita), so every pair of one
+// collider would share a bucket.
+struct PairKeyHash {
+    size_t operator()(uint64_t k) const {
+        const uint64_t x = k * 0x9E3779B97F4A7C15ull;
+        return size_t(x >> 32) ^ size_t(x);
+    }
+};
+std::unordered_map<uint64_t, OverlapCert, PairKeyHash> g_certs;
+uint32_t g_certs_pruned_at = 0;
+
+// colliders_overlap_fast's verdict, from the pair's certificate when it still holds.
+bool certified_overlap(const StepCol& sa, const b2Transform& xfA, const StepCol& sb, const b2Transform& xfB, bool ab_ok,
+                       bool ba_ok) {
+    // Pairs with a circle and no other shapes have their own quick tests (shapes_overlap_fast).
+    const bool worth = sa.col->reach >= 0.0f && sb.col->reach >= 0.0f &&
+                       (sa.multi_fixture || sb.multi_fixture || (sa.col->all_polygons && sb.col->all_polygons));
+    if (!worth || !substep_cache_enabled()) return colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
+    const bool a_lo = sa.id < sb.id;
+    const StepCol& lo = a_lo ? sa : sb;
+    const StepCol& hi = a_lo ? sb : sa;
+    const b2Transform& xf_lo = a_lo ? xfA : xfB;
+    const b2Transform& xf_hi = a_lo ? xfB : xfA;
+    OverlapCert& cert = g_certs[pair_key(sa.id, sb.id)];
+    cert.used = g_prep_serial;
+    if (cert.value > 0.0f && cert.creation_lo == lo.col->creation && cert.creation_hi == hi.col->creation &&
+        cert.seq_lo == lo.col->build_seq && cert.seq_hi == hi.col->build_seq) {
+        const float moved = collider_motion(cert.xf_lo, xf_lo, cert.reach_lo) +
+                            collider_motion(cert.xf_hi, xf_hi, cert.reach_hi);
+        const float allowance = cert.margin + certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
+        if (cert.value - moved * (1.0f + 1e-4f) > allowance) return cert.verdict;
+    }
+    const bool verdict = colliders_overlap_fast(sa, xfA, sb, xfB, ab_ok, ba_ok);
+    // A new certificate from this test: the deepest overlapping sub-shape pair, or the closest pair's clearance.
+    cert.creation_lo = lo.col->creation;
+    cert.creation_hi = hi.col->creation;
+    cert.seq_lo = lo.col->build_seq;
+    cert.seq_hi = hi.col->build_seq;
+    cert.xf_lo = xf_lo;
+    cert.xf_hi = xf_hi;
+    cert.verdict = verdict;
+    cert.value = 0.0f;
+    cert.reach_lo = lo.col->reach;
+    cert.reach_hi = hi.col->reach;
+    cert.margin = certificate_margin(xf_lo, cert.reach_lo, xf_hi, cert.reach_hi);
+    // Sub-shapes whose fixtures' AABBs are apart: the AABBs' gap (they hold the shapes where they are now). Others:
+    // their shapes' depth or clearance.
+    float depth = 0.0f, clear = std::numeric_limits<float>::max();
+    for (const b2Fixture* fl : lo.col->fixtures) {
+        const b2AABB& al = fl->GetAABB(0);
+        for (const b2Fixture* fh : hi.col->fixtures) {
+            const b2AABB& ah = fh->GetAABB(0);
+            const float gap = std::max(std::max(al.lowerBound.x - ah.upperBound.x, ah.lowerBound.x - al.upperBound.x),
+                                       std::max(al.lowerBound.y - ah.upperBound.y, ah.lowerBound.y - al.upperBound.y));
+            if (gap > 0.0f) {
+                clear = std::min(clear, gap);
+                continue;
+            }
+            const ShapeBound b = shape_bound(fl->GetShape(), xf_lo, fh->GetShape(), xf_hi);
+            depth = std::max(depth, b.depth);
+            clear = std::min(clear, b.clear);
+        }
+    }
+    // Only a certificate that agrees with the test is kept (a pair within the margin has neither).
+    if (verdict && depth > cert.margin) cert.value = depth;
+    else if (!verdict && clear > cert.margin && clear < std::numeric_limits<float>::max()) cert.value = clear;
+    return verdict;
+}
+
+// Certificates of pairs no longer tested are dropped now and then.
+void prune_certificates() {
+    if (g_prep_serial - g_certs_pruned_at < 1024) return;
+    g_certs_pruned_at = g_prep_serial;
+    for (auto it = g_certs.begin(); it != g_certs.end();) {
+        if (g_prep_serial - it->second.used > 1024) it = g_certs.erase(it);
+        else ++it;
+    }
+}
+
 inline void push_trigger_pair(std::vector<Pair>& out, const StepCol& sa, int32_t idx_a,
                               const StepCol& sb, int32_t idx_b) {
     const bool a_first = sa.id < sb.id;
@@ -1980,7 +2205,7 @@ inline void test_dirty_trig_candidate(const StepCol& self_s, int32_t self_idx, c
     const bool ab_ok = may_contact_step(self_s, os);
     const bool ba_ok = os.is_trigger ? (symmetric ? ab_ok : may_contact_step(os, self_s)) : false;
     if (!ab_ok && !ba_ok) return;
-    if (colliders_overlap_fast(self_s, self_xf, os, os.host->GetTransform(), ab_ok, ba_ok)) {
+    if (certified_overlap(self_s, self_xf, os, os.host->GetTransform(), ab_ok, ba_ok)) {
         push_trigger_pair(out, self_s, self_idx, os, o_idx);
     }
 }
@@ -1990,7 +2215,7 @@ inline void test_dirty_solid_candidate(const StepCol& self_s, int32_t self_idx, 
     if (!self_s.own_body && self_s.host == os.host) return;
     if (!self_s.moving && !os.moving) return;
     if (!may_contact_step(os, self_s)) return;
-    if (colliders_overlap_fast(os, os.host->GetTransform(), self_s, self_xf, true, false)) {
+    if (certified_overlap(os, os.host->GetTransform(), self_s, self_xf, true, false)) {
         push_trigger_pair(out, self_s, self_idx, os, o_idx);
     }
 }
@@ -2091,6 +2316,7 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     const bool symmetric = g_layer_matrix_symmetric;
     const bool incremental = substep_cache_enabled() && !g_trigger_cache_dirty;
     g_trigger_cache_dirty = false;
+    prune_certificates();
     g_trigger_used_tree_query = false;
 
     if (!incremental) {
@@ -2461,7 +2687,35 @@ bool same_contact(const Pair& before, const Pair& now) {
     return before.trigger == now.trigger && before.epoch_a == now.epoch_a && before.epoch_b == now.epoch_b;
 }
 
+// A snapshot entry's physics messages (StepCol::msg_mask), read on first use: what build_step_cols read for every
+// collider, only for the colliders of the pairs make_events asks about.
+uint8_t step_msg_mask(StepCol& sc) {
+    if (!sc.msg_ready) {
+        GameObject* go = sc.col->game_object;
+        GameObject* rb_go = (sc.rb && sc.rb->game_object != go) ? sc.rb->game_object : nullptr;
+        sc.msg_mask = uint8_t(player::physics_message_mask(go) | (rb_go ? player::physics_message_mask(rb_go) : 0u));
+        sc.msg_ready = true;
+    }
+    return sc.msg_mask;
+}
+
 bool asleep(const Collider2D* c) { return !c || !c->host || !c->host->IsAwake() || c->host->GetType() == b2_staticBody; }
+
+// `now` by key. The pairs found this step come mostly in order already (the carried ones in last step's order, then
+// the new trigger pairs, then the collision pairs by key), and a Pair is large (its Event's contacts): the keys are
+// sorted with their places, and the pairs moved once. Pairs with one key are identical (one pair reached through two
+// of a collider's fixtures), so their order among themselves doesn't matter.
+std::vector<std::pair<uint64_t, uint32_t>> g_sort_keys;
+std::vector<Pair> g_pairs_sorted;
+void sort_pairs(std::vector<Pair>& now) {
+    if (std::is_sorted(now.begin(), now.end(), [](const Pair& x, const Pair& y) { return x.key < y.key; })) return;
+    g_sort_keys.clear();
+    for (size_t i = 0; i < now.size(); i++) g_sort_keys.emplace_back(now[i].key, uint32_t(i));
+    std::sort(g_sort_keys.begin(), g_sort_keys.end());
+    g_pairs_sorted.clear();
+    for (const auto& k : g_sort_keys) g_pairs_sorted.push_back(std::move(now[k.second]));
+    now.swap(g_pairs_sorted);
+}
 
 // Exits, then Enters, then Stays; triggers before collisions in each. A pair whose kind or epochs changed is an Exit
 // of the old contact and an Enter of the new one. Sorts `now` by key in place so g_pairs stays sorted after swap.
@@ -2469,7 +2723,7 @@ void make_events(std::vector<Pair>& now) {
     static profile::Counter* p_ev = nullptr;
     profile::Scope timed(physics_counter(p_ev, "physics2d: make_events"));
     g_events.clear();
-    std::sort(now.begin(), now.end(), [](const Pair& x, const Pair& y) { return x.key < y.key; });
+    sort_pairs(now);
     if (g_trigger_used_tree_query && now.size() > 1) {
         size_t w = 1;
         for (size_t r = 1; r < now.size(); r++) {
@@ -2500,7 +2754,7 @@ void make_events(std::vector<Pair>& now) {
         }
     }
 
-    auto step_col = [](int32_t idx) -> const StepCol* {
+    auto step_col = [](int32_t idx) -> StepCol* {
         return (idx >= 0 && size_t(idx) < g_step_cols.size()) ? &g_step_cols[size_t(idx)] : nullptr;
     };
     const bool use_default_only = !g_sink && g_default_sink != nullptr;
@@ -2546,10 +2800,10 @@ void make_events(std::vector<Pair>& now) {
         for (size_t i = 0; i < now.size(); i++) {
             const Pair& p = now[i];
             if (p.trigger != triggers || g_now_continued[i]) continue;
-            const StepCol* sa = step_col(p.step_idx_a);
-            const StepCol* sb = step_col(p.step_idx_b);
+            StepCol* sa = step_col(p.step_idx_a);
+            StepCol* sb = step_col(p.step_idx_b);
             if (use_default_only && !any_early_callback) {
-                const uint8_t mask = (!sa || !sb) ? 0xffu : uint8_t(sa->msg_mask | sb->msg_mask);
+                const uint8_t mask = (!sa || !sb) ? 0xffu : uint8_t(step_msg_mask(*sa) | step_msg_mask(*sb));
                 if (mask & enter_bit) any_early_callback = true;
             }
             Event e = p.info;
@@ -2569,11 +2823,11 @@ void make_events(std::vector<Pair>& now) {
         for (size_t i = 0; i < now.size(); i++) {
             const Pair& p = now[i];
             if (p.trigger != triggers || !g_now_continued[i]) continue;
-            const StepCol* sa = step_col(p.step_idx_a);
-            const StepCol* sb = step_col(p.step_idx_b);
+            StepCol* sa = step_col(p.step_idx_a);
+            StepCol* sb = step_col(p.step_idx_b);
             if (triggers) {
                 const bool has_stay =
-                    !sa || !sb || (((sa->msg_mask | sb->msg_mask) & player::kPhysicsTriggerStay2D) != 0);
+                    !sa || !sb || (((step_msg_mask(*sa) | step_msg_mask(*sb)) & player::kPhysicsTriggerStay2D) != 0);
                 if (!has_stay) {
                     if (may_skip_trigger_stay && !any_prior_callback) continue;
                 } else {
@@ -3179,6 +3433,7 @@ void log_event_hash_summary() {
 
 void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
+    g_certs.clear();
     g_pose_sync_dirty = true;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
@@ -3194,6 +3449,8 @@ void reset_for_test() {
     g_cum_delivered_hash = 14695981039346656037ULL;
     g_total_delivered_callbacks = 0;
     g_substep_cache_override = -1;
+    g_certs.clear();
+    g_certs_pruned_at = 0;
     g_last_pose_transform_gen = 0;
     g_last_pose_layer_gen = 0;
     g_last_pose_shape_gen = 0;
@@ -3218,6 +3475,9 @@ void reset_for_test() {
     g_pairs_retire_gen = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
+        c->multi_fixture = false;
+        c->reach = -1.0f;
+        c->all_polygons = false;
         c->host = nullptr;
         c->own_body = false;
         c->step_idx = -1;

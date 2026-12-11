@@ -158,6 +158,13 @@ public:
     bool own_body = false;           // host is a static body of its own (no Rigidbody2D)
     int32_t attached_id = 0;         // its Rigidbody2D, by instance id (0: none)
     std::vector<b2Fixture*> fixtures;
+    // More than one fixture, or one whose shape has several children (an edge chain): set with the fixtures, so the
+    // step's snapshot doesn't read every fixture's shape.
+    bool multi_fixture = false;
+    // How far its shapes reach from its body's origin, when they are all circles and polygons (-1 otherwise), and
+    // whether they are all polygons: set with the fixtures, for world.cpp's overlap certificates.
+    float reach = -1.0f;
+    bool all_polygons = false;
     Affine built_relative;           // collider space to host body space when the fixtures were made
     uint32_t built_version = 0;      // shape_version when the fixtures were made
     uint32_t shape_version = 1;      // bumped by every shape or material change

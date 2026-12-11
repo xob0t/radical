@@ -2756,6 +2756,24 @@ const PhysicsMessage& physics_message(Il2CppClass* klass, const char* message) {
     }
     return it->second;
 }
+
+// A class's physics message mask (class_physics2d_messages, which never changes once made) through a small
+// direct-mapped table on the main thread: Physics2D reads it for colliders' GameObjects on every step and every
+// message, and the map lookup per MonoBehaviour was most of the cost.
+uint8_t class_physics2d_mask(Il2CppClass* klass) {
+    struct Slot {
+        Il2CppClass* klass = nullptr;
+        uint8_t mask = 0;
+    };
+    static Slot slots[256];
+    const uintptr_t k = reinterpret_cast<uintptr_t>(klass);
+    Slot& s = slots[((k >> 4) ^ (k >> 12)) & 255u];
+    if (s.klass != klass) {
+        s.mask = class_physics2d_messages(klass).mask;
+        s.klass = klass;
+    }
+    return s.mask;
+}
 }  // namespace
 
 uint8_t physics_message_mask(const GameObject* go) {
@@ -2763,8 +2781,7 @@ uint8_t physics_message_mask(const GameObject* go) {
     uint8_t mask = 0;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
-        if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire))
-            mask |= class_physics2d_messages(klass).mask;
+        if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire)) mask |= class_physics2d_mask(klass);
     }
     return mask;
 }

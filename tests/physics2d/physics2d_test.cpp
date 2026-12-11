@@ -1985,6 +1985,86 @@ int main() {
         destroy(box);
     }
 
+    // 22. Overlap certificates: triggers moved in tiny steps (a FixedUpdate catch-up) and large ones, turning, deep
+    //     inside a large area trigger, grazing and crossing the parts of a concave wall, give the same events as the
+    //     uncached full scan, step for step.
+    {
+        struct StepRecord {
+            int step;
+            EventKind kind;
+            int32_t a, b;
+        };
+        auto run = [&](bool cache_enabled) -> std::vector<StepRecord> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            // A concave solid wall (a U: several convex fixtures) and a large quad area trigger, both static.
+            GameObject* wall_go = make_go("wall", {0.0f, 0.0f, 0.0f}, 0);
+            auto* wall = new Collider2D(ClassID::PolygonCollider2D);
+            wall->paths = {{{-6, -1}, {6, -1}, {6, 4}, {5, 4}, {5, 0}, {-5, 0}, {-5, 4}, {-6, 4}}};
+            wall_go->add_component(wall);
+            GameObject* area_go = make_go("area", {0.0f, 2.0f, 0.0f}, 0);
+            auto* area = new Collider2D(ClassID::PolygonCollider2D);
+            area->paths = {{{-8, -4}, {8, -4}, {8, 4}, {-8, 4}}};
+            area->is_trigger = true;
+            area_go->add_component(area);
+            mark_dirty();
+            // Kinematic box triggers: one sliding into the wall's side, one turning near the U's floor, one crossing
+            // the area's edge.
+            GameObject* slide_go = make_go("slide", {3.0f, 2.0f, 0.0f}, 0);
+            Collider2D* slide = add_box(slide_go, {0.5f, 0.5f}, true);
+            Rigidbody2D* slide_rb = add_body(slide_go, 1);
+            GameObject* turn_go = make_go("turn", {0.0f, 0.6f, 0.0f}, 0);
+            Collider2D* turn = add_box(turn_go, {1.2f, 0.4f}, true);
+            Rigidbody2D* turn_rb = add_body(turn_go, 1);
+            GameObject* edge_go = make_go("edge", {-7.0f, 2.0f, 0.0f}, 0);
+            Collider2D* edge = add_box(edge_go, {0.6f, 0.6f}, true);
+            Rigidbody2D* edge_rb = add_body(edge_go, 1);
+            set_instance_id(wall, 2100001);
+            set_instance_id(area, 2100002);
+            set_instance_id(slide, 2100003);
+            set_instance_id(turn, 2100004);
+            set_instance_id(edge, 2100005);
+            set_body_velocity(slide_rb, {2.0f, 0.0f});
+            set_body_angular_velocity(turn_rb, 90.0f);
+            set_body_velocity(edge_rb, {-1.5f, 0.0f});
+            std::vector<StepRecord> log;
+            int s = 0;
+            auto step = [&](float dt) {
+                g_seen.clear();
+                fixed_update(dt);
+                s++;
+                for (const Event& e : g_seen) log.push_back({s, e.kind, e.collider_a, e.collider_b});
+            };
+            for (int i = 0; i < 40; i++) step(0.02f);
+            for (int i = 0; i < 300; i++) step(0.02f * 0.03f);  // a hit-stop's catch-up
+            set_body_velocity(slide_rb, {-2.0f, 0.3f});
+            set_body_velocity(edge_rb, {1.5f, 0.0f});
+            for (int i = 0; i < 60; i++) step(0.02f);
+            slide_go->transform()->set_position({5.5f, 2.0f, 0.0f});  // teleported into the wall
+            for (int i = 0; i < 5; i++) step(0.02f * 0.03f);
+            destroy(edge_go);
+            destroy(turn_go);
+            destroy(slide_go);
+            destroy(area_go);
+            destroy(wall_go);
+            return log;
+        };
+        const std::vector<StepRecord> ref = run(false);
+        const std::vector<StepRecord> opt = run(true);
+        bool identical = ref.size() == opt.size();
+        for (size_t i = 0; identical && i < ref.size(); i++)
+            identical = ref[i].step == opt[i].step && ref[i].kind == opt[i].kind && ref[i].a == opt[i].a &&
+                        ref[i].b == opt[i].b;
+        int enters = 0, exits = 0;
+        for (const StepRecord& r : ref) {
+            if (r.kind == EventKind::TriggerEnter) enters++;
+            if (r.kind == EventKind::TriggerExit) exits++;
+        }
+        expect(enters >= 3 && exits >= 2 && identical,
+               "overlap certificates: tiny and large steps, turning, a concave wall and an area match the full scan");
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
