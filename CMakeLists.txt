@@ -563,6 +563,7 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   if(RADICAL_TEST_PYTHON)
     add_test(NAME state_diff COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/player/state_diff_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
+    add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)

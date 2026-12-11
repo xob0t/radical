@@ -2,6 +2,7 @@
 
     python -I tools/gate/gate.py [--candidate WORKTREE|<ref>|<path>] [--base origin/main] [--tier fast|full]
                                  [--games rubinite,t2d,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
+    python -I tools/gate/gate.py --replay N [--tier ...] [--games ...]   # does every route replay? (no A/B)
     python -I tools/gate/gate.py --list
 
 Each side (base, candidate) gets its own radical.exe, built in the gate's own Radical worktree and cached by the
@@ -17,6 +18,9 @@ the route's frames byte for byte, and the boss's death frame. The report (report
 gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed). Exit 0 only when
 every route passes.
 
+Several gates may run on one PC at once: builds queue on the cache's build lock (the gate's gate-src worktrees are
+shared), cache entries are published by rename and never rewritten, and a gate's child processes die with it.
+
 The registry is tools/gate/games.json, plus the local config's gate.games (private ports, per-machine entries); the
 port checkouts are the local config's gate.ports.<game>, else <folder>/<port> beside Radical's main checkout. See
 docs/gate.md. Standard library only.
@@ -24,6 +28,7 @@ docs/gate.md. Standard library only.
 
 import argparse
 import concurrent.futures as cf
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -113,16 +118,68 @@ def expand_vars(value, ctx):
 
 # ---------------------------------------------------------------- locking
 
-class FileLock:
-    """An exclusive lock on a file, released when the process dies (msvcrt / fcntl)."""
+def pid_alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+    k32.CloseHandle(ctypes.c_void_p(h))
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
 
-    def __init__(self, path):
+
+class FileLock:
+    """An exclusive lock on a file, released when the process dies (msvcrt / fcntl). Reentrant within a process. The
+    holder writes who it is and what it is doing to <lock>.owner (note()), which a waiting gate prints (at once, then
+    every minute) so a queued agent knows what it waits for and for how long."""
+
+    def __init__(self, path, what):
         self.path = Path(path)
+        self.owner = self.path.with_name(self.path.name + ".owner")
+        self.what = what
+        self.depth = 0
+        self.f = None
+        self.since = None
+        self.doing = ""
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def __enter__(self):
+    def holder(self):
+        try:
+            o = json.loads(self.owner.read_text(encoding="utf-8"))
+            held = (time.time() - o["since"]) / 60
+            if o.get("checkout") and pid_alive(o["pid"]):
+                return f"pid {o['pid']} in {o['checkout']}, {o.get('doing') or 'building'}, held {held:.0f} min"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return "a gate.py too old to say who it is"
+
+    def note(self, doing):
+        """What the holder is doing now, for the gates waiting on it."""
+        self.doing = doing
+        if self.depth:
+            try:
+                self.owner.write_text(json.dumps({"pid": os.getpid(), "since": self.since, "checkout": REPO.name,
+                                                  "doing": doing}) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    def acquire(self, done=None):
+        """Takes the lock (True), or returns False as soon as done() is true while waiting: another gate built what
+        this one wanted, so it needn't queue behind the other gates' unrelated builds."""
+        if self.depth:
+            self.depth += 1
+            return True
         self.f = open(self.path, "a+b")
-        waited = False
+        t0 = last = None
         while True:
             try:
                 if os.name == "nt":
@@ -132,14 +189,52 @@ class FileLock:
                 else:
                     import fcntl
                     fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
+                break
             except OSError:
-                if not waited:
-                    log(f"waiting for {self.path.name} (another gate is building)")
-                    waited = True
+                if done is not None and done():
+                    self.f.close()
+                    self.f = None
+                    return False
+                now = time.time()
+                if t0 is None or now - last >= 60:
+                    t0 = t0 or now
+                    last = now
+                    log(f"waiting for {self.path} ({self.what}): held by {self.holder()}; waited "
+                        f"{(now - t0) / 60:.0f} min. It is released when that gate's builds finish or it dies.")
                 time.sleep(2)
+        if t0 is not None:
+            log(f"got {self.path.name} after {(time.time() - t0) / 60:.1f} min")
+        self.depth = 1
+        self.since = time.time()
+        self.note(self.doing)
+        return True
+
+    @contextlib.contextmanager
+    def unless(self, done):
+        """`with lock.unless(done) as held:` holds the lock for the block, or, when done() came true while waiting,
+        runs the block with held False and without the lock."""
+        held = self.acquire(done)
+        try:
+            yield held
+        finally:
+            if held:
+                self.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
 
     def __exit__(self, *exc):
+        self.release()
+
+    def release(self):
+        self.depth -= 1
+        if self.depth:
+            return
+        try:
+            self.owner.unlink(missing_ok=True)  # before the release: a waiter never reads a stale holder
+        except OSError:
+            pass
         try:
             if os.name == "nt":
                 import msvcrt
@@ -147,6 +242,118 @@ class FileLock:
                 msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             self.f.close()
+            self.f = None
+
+
+def tie_children_to_this_process():
+    """On Windows, puts the gate in a job object that kills every process it started (cmake, ninja, the compilers,
+    the port's build, radical.exe) when the gate exits or is killed. Without it, a gate killed mid-build (a timeout,
+    Ctrl+C) releases the build lock while its ninja and compilers keep writing gate-src, and the next gate's
+    `git reset` and ninja then fail on files they hold open ("Permission denied", "unable to unlink")."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("Io", IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    job = k32.CreateJobObjectW(None, None)
+    info = Extended()
+    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = job and k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) \
+        and k32.AssignProcessToJobObject(job, k32.GetCurrentProcess())  # 9: JobObjectExtendedLimitInformation
+    if not ok:
+        log(f"warning: no job object (error {ctypes.get_last_error()}); a killed gate may leave its builds running")
+    tie_children_to_this_process.job = job  # the handle stays open for the gate's life; the OS closes it at exit
+
+
+# ---------------------------------------------------------------- the cache
+# Entries (radical.exe, a GameAssembly with its staged files, a dn2cpp checkout) are written under a private name and
+# renamed into place when complete, so a reader sees a whole entry or none. A published entry is never deleted or
+# rewritten: another gate's runs may be using it (Windows keeps a loaded DLL's folder from being deleted, and a run
+# reads its staged files while it plays). An entry cached before its `staged` list grew only gets the missing items
+# added, each one renamed into place.
+
+def private_name(path):
+    return path.with_name(f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+
+
+def publish(tmp, out):
+    """Renames a finished tmp entry to `out`. When `out` already exists (an older entry, or another gate won the race),
+    only the items `out` lacks are moved in, so nothing a running gate uses is touched."""
+    try:
+        os.rename(tmp, out)
+        return
+    except OSError:
+        if not out.exists():
+            raise
+
+    def merge(src_dir, dst_dir):
+        for src in src_dir.iterdir():
+            to = dst_dir / src.name
+            if not to.exists():
+                os.rename(src, to)
+            elif src.is_dir() and to.is_dir():
+                merge(src, to)
+    merge(tmp, out)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def copy_item(src, to):
+    """Copies a file or folder to `to` through a private name, so `to` appears complete or not at all."""
+    to.parent.mkdir(parents=True, exist_ok=True)
+    tmp = private_name(to)
+    shutil.rmtree(tmp, ignore_errors=True)
+    (shutil.copytree if src.is_dir() else shutil.copy2)(src, tmp)
+    try:
+        os.rename(tmp, to)
+    except OSError:
+        if not to.exists():
+            raise
+        shutil.rmtree(tmp, ignore_errors=True) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+
+
+def game_build_id(install):
+    """A fingerprint of the installed game's build: the size and modification time of the binaries at its root and the
+    files in its <name>_Data folder, Managed/ and il2cpp_data/Metadata/ (what a store update replaces). A game update
+    makes it a different GameAssembly key, and the report names it, so runs of two game builds are never compared
+    unknowingly."""
+    install = Path(install)
+    h = hashlib.sha256()
+    dirs = [install] + sorted(install.glob("*_Data"))
+    dirs += [d / sub for d in dirs[1:] for sub in ("Managed", "il2cpp_data/Metadata")]
+    n = 0
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.iterdir()):
+            # Logs and settings the game, a mod or a tool writes at the root change between runs of the same build.
+            if f.is_file() and f.suffix.lower() not in (".log", ".txt", ".ini", ".cmd") \
+                    and (d != install or f.suffix.lower() in (".dll", ".exe")):
+                st = f.stat()
+                h.update(f"{f.relative_to(install).as_posix()}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+                n += 1
+    if not n:
+        raise SystemExit(f"no game files at {install}")
+    return h.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- sides
@@ -157,7 +364,8 @@ def side_commit(spec, repo):
     path = Path(spec) if spec not in ("WORKTREE", "HEAD") else (REPO if spec == "WORKTREE" else None)
     if path is not None and path.is_dir():
         head = git(path, "rev-parse", "HEAD")
-        idx = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir")) / "gate-index"
+        # A private index (two gates may snapshot one checkout at once); the checkout's own index is not touched.
+        idx = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir")) / f"gate-index-{os.getpid()}"
         env = dict(os.environ, GIT_INDEX_FILE=str(idx))
         try:
             git(path, "read-tree", "HEAD", env=env)
@@ -183,16 +391,42 @@ def subtree_key(repo, commit, paths, *extra):
     return h.hexdigest()
 
 
+def dn2cpp_pin(commit):
+    """The dn2cpp commit Radical pins at `commit` (tools/recovered/vita.py's DN2CPP_BASE)."""
+    return re.search(r'DN2CPP_BASE = "([0-9a-f]{40})"', git(REPO, "show", f"{commit}:tools/recovered/vita.py"))[1]
+
+
 def ensure_worktree(owner, where, commit):
-    """A detached worktree of `owner` at `where`, checked out at `commit` (made when missing)."""
+    """A detached worktree of `owner` at `where`, checked out at `commit` (made when missing). Callers hold the build
+    lock: every gate resets gate-src to its own commits, and two gates may make the same gate-<commit> view."""
     if not (where / ".git").exists():
         where.parent.mkdir(parents=True, exist_ok=True)
         log(f"making the gate's worktree {where}")
+        git(owner, "worktree", "prune")  # a folder deleted by hand leaves its registration behind
         git(owner, "worktree", "add", "--detach", str(where), commit)
-    else:
-        git(where, "reset", "-q", "--hard")
-        git(where, "checkout", "-q", "--detach", commit)
+    elif git(where, "rev-parse", "HEAD") != commit or git(where, "status", "--porcelain", "--untracked-files=no"):
+        for attempt in range(7):
+            r = [subprocess.run(["git", *args], cwd=where, capture_output=True, text=True)
+                 for args in (("reset", "-q", "--hard"), ("checkout", "-q", "--detach", commit))]
+            if not any(x.returncode for x in r):
+                break
+            err = " ".join(x.stderr.strip() for x in r if x.returncode)
+            if attempt == 6:
+                raise SystemExit(f"can't move {where} to {commit[:10]}: {err}. A process still holds files in it: "
+                                 f"a build left running by a gate killed before gates killed their children "
+                                 f"(ninja, g++, dotnet), or something outside the gate. End it and retry.")
+            log(f"{where}: {err.splitlines()[0] if err else 'git failed'}; retrying in 10 s (a process holds a file)")
+            time.sleep(10)
     return where
+
+
+def check_still_at(where, commit, what):
+    """Fails when a gate worktree moved during a build: something outside the gate's locks used it."""
+    head = git(where, "rev-parse", "HEAD")
+    if head != commit:
+        raise SystemExit(f"{where} moved from {commit[:10]} to {head[:10]} while building {what}: something other "
+                         f"than a gate (which takes the build lock) used it. The gate's worktrees are its own; "
+                         f"build or run from a worktree of your own (docs/gate.md, \"Several gates at once\").")
 
 
 def run_logged(cmd, cwd, logfile, env=None):
@@ -204,64 +438,94 @@ def run_logged(cmd, cwd, logfile, env=None):
 
 
 class Builder:
+    """Builds and caches each side's radical.exe and GameAssemblies. Lookups take no lock; a build takes the cache's
+    build lock (one build at a time on a PC: every gate builds in the same gate-src worktrees, at its own commits),
+    then looks again, since the gate it waited for may have built the same entry."""
+
     def __init__(self, cfg, args, registry, radical_main):
         self.cfg, self.args, self.reg, self.radical_main = cfg, args, registry, radical_main
         self.cache = cache_dir(cfg)
         self.wt_root = worktree_root(cfg, radical_main)
         self.src = self.wt_root / "radical" / "gate-src"
         self.build_log = None
+        self.lock = FileLock(self.cache / "build.lock", "builds in the gate's gate-src worktrees and its cache")
+        self._toolchain = None
+
+    def toolchain(self):
+        """The compiler and CMake a radical.exe is built with: a toolchain update is a different binary."""
+        if self._toolchain is None:
+            ids = []
+            for cmd in (["c++", "--version"], ["cmake", "--version"]):
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True)
+                    ids.append((r.stdout.splitlines() or ["?"])[0].strip())
+                except OSError:
+                    ids.append(f"no {cmd[0]}")
+            self._toolchain = " | ".join(ids)
+        return self._toolchain
 
     def exe(self, commit):
-        key = subtree_key(REPO, commit, EXE_INPUTS, "exe", self.args.build_type)
+        key = subtree_key(REPO, commit, EXE_INPUTS, "exe", self.args.build_type, self.toolchain())
         out = self.cache / "radical" / key[:16]
         if (out / EXE).is_file():
             log(f"radical.exe {commit[:10]}: cached ({key[:12]})")
             return out / EXE
-        ensure_worktree(REPO, self.src, commit)
-        bdir = self.src / "build"
-        log(f"building radical.exe at {commit[:10]} in {self.src} (log {self.build_log})")
-        if not (bdir / "build.ninja").is_file():
-            if run_logged(["cmake", "-G", "Ninja", "-B", "build", f"-DCMAKE_BUILD_TYPE={self.args.build_type}"],
+        self.lock.note(f"building radical.exe at {commit[:10]}")
+        with self.lock.unless(lambda: (out / EXE).is_file()):
+            if (out / EXE).is_file():
+                log(f"radical.exe {commit[:10]}: built by another gate meanwhile ({key[:12]})")
+                return out / EXE
+            ensure_worktree(REPO, self.src, commit)
+            bdir = self.src / "build"
+            log(f"building radical.exe at {commit[:10]} in {self.src} (log {self.build_log})")
+            if not (bdir / "build.ninja").is_file():
+                if run_logged(["cmake", "-G", "Ninja", "-B", "build", f"-DCMAKE_BUILD_TYPE={self.args.build_type}"],
+                              self.src, self.build_log):
+                    raise SystemExit(f"cmake configure failed; see {self.build_log}")
+            if run_logged(["cmake", "--build", "build", "--target", "radical", "-j", str(self.args.build_jobs)],
                           self.src, self.build_log):
-                raise SystemExit(f"cmake configure failed; see {self.build_log}")
-        if run_logged(["cmake", "--build", "build", "--target", "radical", "-j", str(self.args.build_jobs)],
-                      self.src, self.build_log):
-            raise SystemExit(f"radical.exe build at {commit[:10]} failed; see {self.build_log}")
-        tmp = out.with_name(out.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        shutil.copy2(bdir / EXE, tmp / EXE)
-        (tmp / "key.json").write_text(json.dumps({"commit": commit, "key": key}) + "\n", encoding="utf-8")
-        shutil.rmtree(out, ignore_errors=True)
-        tmp.rename(out)
+                raise SystemExit(f"radical.exe build at {commit[:10]} failed; see {self.build_log}")
+            check_still_at(self.src, commit, "radical.exe")
+            tmp = private_name(out)
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            shutil.copy2(bdir / EXE, tmp / EXE)
+            (tmp / "key.json").write_text(json.dumps({"commit": commit, "key": key, "build_type": self.args.build_type,
+                                                      "toolchain": self.toolchain()}) + "\n", encoding="utf-8")
+            publish(tmp, out)
         return out / EXE
 
     def dn2cpp(self, commit):
         """A dn2cpp checkout pinned for `commit`: the pinned base with that commit's dn2cpp-radical.patch applied, one
-        per patch, in the gate cache (never another checkout's work/dn2cpp, which may be at another patch)."""
+        per patch, in the gate cache (never another checkout's work/dn2cpp, which may be at another patch). Made under
+        the build lock; a ready one is never changed."""
         patch = subprocess.run(["git", "show", f"{commit}:tools/dn2cpp-radical/dn2cpp-radical.patch"], cwd=REPO,
                                capture_output=True, check=True).stdout
-        base = re.search(r'DN2CPP_BASE = "([0-9a-f]{40})"', git(REPO, "show", f"{commit}:tools/recovered/vita.py"))[1]
+        base = dn2cpp_pin(commit)
         key = hashlib.sha256(base.encode() + b"\n" + patch).hexdigest()[:16]
         where = self.cache / "dn2cpp" / key
         ready = where.with_name(key + ".ready")  # outside the checkout: the pin check reads untracked files
         if ready.is_file():
             return where
-        shutil.rmtree(where, ignore_errors=True)
-        src = self.radical_main / "work" / "dn2cpp"
-        origin = str(src) if (src / ".git").exists() else "https://github.com/takuma-komatsu/dn2cpp"
-        log(f"making a dn2cpp checkout at {base[:10]} + the patch of {commit[:10]} in {where}")
-        where.parent.mkdir(parents=True, exist_ok=True)
-        git(where.parent, "clone", "-q", "-c", "core.autocrlf=false", "--no-checkout", origin, str(where))
-        git(where, "checkout", "-q", "--detach", base)
-        pfile = where.parent / f"{key}.patch"
-        pfile.write_bytes(patch)
-        git(where, "apply", "--whitespace=nowarn", str(pfile))
-        pfile.unlink()
-        ready.write_text(commit + "\n", encoding="utf-8")
+        self.lock.note(f"making a dn2cpp checkout at {base[:10]}")
+        with self.lock:
+            if ready.is_file():
+                return where
+            shutil.rmtree(where, ignore_errors=True)
+            src = self.radical_main / "work" / "dn2cpp"
+            origin = str(src) if (src / ".git").exists() else "https://github.com/takuma-komatsu/dn2cpp"
+            log(f"making a dn2cpp checkout at {base[:10]} + the patch of {commit[:10]} in {where}")
+            where.parent.mkdir(parents=True, exist_ok=True)
+            git(where.parent, "clone", "-q", "-c", "core.autocrlf=false", "--no-checkout", origin, str(where))
+            git(where, "checkout", "-q", "--detach", base)
+            pfile = where.parent / f"{key}.patch"
+            pfile.write_bytes(patch)
+            git(where, "apply", "--whitespace=nowarn", str(pfile))
+            pfile.unlink()
+            ready.write_text(commit + "\n", encoding="utf-8")
         return where
 
-    def game_assembly(self, game, entry, port, port_commit, commit):
+    def game_assembly(self, game, entry, port, port_commit, commit, install):
         rt = entry["runtime"]
         if rt["kind"] == "prebuilt":
             ga = port / rt["game_assembly"]
@@ -274,46 +538,73 @@ class Builder:
         # `keep`: other build outputs kept with it, under <entry>/port/<the same path>: the linked assemblies the
         # Colab tool builds its own GameAssembly from, so a Colab run never reads the gate's port worktree, which
         # another gate may be rebuilding.
+        # The key: Radical's trees that go into a GameAssembly (the pipeline, runtime/dn2cpp, the dn2cpp pin in
+        # tools/recovered/vita.py and its patch), the port's tree, the runtime entry, and the installed game's build
+        # (a store update changes the assemblies the port's build reads).
         key = subtree_key(REPO, commit, GA_INPUTS, game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
-                          json.dumps({k: v for k, v in rt.items() if k not in ("staged", "keep")}, sort_keys=True))
+                          json.dumps({k: v for k, v in rt.items() if k not in ("staged", "keep")}, sort_keys=True),
+                          f"dn2cpp {dn2cpp_pin(commit)}", f"game {game_build_id(install)}")
         out = self.cache / "ga" / game / key[:16]
         staged = rt.get("staged", []) + [{"env": None, "path": k} for k in rt.get("keep", [])]
         ga = {"dir": out, "il2cpp_data": None, "key": key[:16],
               "env": {s["env"]: str(out / "staged" / s["env"]) for s in staged if s["env"]},
               "kept": out / "port"}
         pwt = self.wt_root / entry["port"] / "gate-src"
-        if (out / "GameAssembly.dll").is_file():
-            missing = [s for s in staged if not self.staged_path(out, s).exists()]
+
+        def complete():
+            if not (out / "GameAssembly.dll").is_file():
+                return False
+            missing = [s for s in staged if not s.get("optional") and not self.staged_path(out, s).exists()]
             if missing and (pwt / ".git").exists() and git(pwt, "rev-parse", "HEAD") == port_commit \
                     and all((pwt / s["path"]).exists() for s in missing):
                 self.stage(missing, pwt, out)  # an entry cached before `staged`/`keep` listed them
                 missing = []
-            if not missing:
+            return not missing
+
+        def cached():
+            return (out / "GameAssembly.dll").is_file() and all(
+                s.get("optional") or self.staged_path(out, s).exists() for s in staged)
+
+        if cached():
+            log(f"{game} GameAssembly for {commit[:10]}: cached ({key[:12]})")
+            return ga
+        self.lock.note(f"building {game}'s GameAssembly (Radical {commit[:10]}, port {port_commit[:10]})")
+        with self.lock.unless(cached) as held:
+            if not held:
+                log(f"{game} GameAssembly for {commit[:10]}: built by another gate meanwhile ({key[:12]})")
+                return ga
+            if complete():
                 log(f"{game} GameAssembly for {commit[:10]}: cached ({key[:12]})")
                 return ga
-        ensure_worktree(REPO, self.src, commit)
-        pwt = ensure_worktree(port, pwt, port_commit)
-        env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)))
-        env.pop("RADICAL", None)
-        ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
-        env.update({k: expand_vars(v, ctx) for k, v in rt.get("build_env", {}).items()})
-        cmd = [expand_vars(c, ctx) for c in rt["build"]]
-        log(f"building {game}'s GameAssembly (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
-            f"(log {self.build_log})")
-        t0 = time.time()
-        if run_logged(cmd, pwt, self.build_log, env=env):
-            raise SystemExit(f"{game}: GameAssembly build failed; see {self.build_log}")
-        log(f"{game} GameAssembly built in {time.time() - t0:.0f} s")
-        src = pwt / rt["game_assembly"]
-        tmp = out.with_name(out.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for f in src.iterdir():
-            if f.is_file():
-                shutil.copy2(f, tmp / f.name)
-        self.stage(staged, pwt, tmp)
-        shutil.rmtree(out, ignore_errors=True)
-        tmp.rename(out)
+            ensure_worktree(REPO, self.src, commit)
+            pwt = ensure_worktree(port, pwt, port_commit)
+            env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)),
+                       # No build servers left behind holding files in the gate's worktrees open.
+                       MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0", UseSharedCompilation="false")
+            env.pop("RADICAL", None)
+            ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
+            env.update({k: expand_vars(v, ctx) for k, v in rt.get("build_env", {}).items()})
+            cmd = [expand_vars(c, ctx) for c in rt["build"]]
+            log(f"building {game}'s GameAssembly (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
+                f"(log {self.build_log})")
+            t0 = time.time()
+            if run_logged(cmd, pwt, self.build_log, env=env):
+                raise SystemExit(f"{game}: GameAssembly build failed; see {self.build_log}")
+            log(f"{game} GameAssembly built in {time.time() - t0:.0f} s")
+            check_still_at(self.src, commit, f"{game}'s GameAssembly")
+            check_still_at(pwt, port_commit, f"{game}'s GameAssembly")
+            src = pwt / rt["game_assembly"]
+            tmp = private_name(out)
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            for f in src.iterdir():
+                if f.is_file():
+                    shutil.copy2(f, tmp / f.name)
+            self.stage(staged, pwt, tmp)
+            (tmp / "gate-key.json").write_text(json.dumps({"commit": commit, "port_commit": port_commit, "key": key,
+                                                           "game_build": game_build_id(install)}) + "\n",
+                                               encoding="utf-8")
+            publish(tmp, out)
         return ga
 
     @staticmethod
@@ -328,9 +619,8 @@ class Builder:
                 if s.get("optional"):
                     continue
                 raise SystemExit(f"the port's build wrote no {src}; the routes need it ({s['env'] or 'keep'})")
-            to.parent.mkdir(parents=True, exist_ok=True)
-            shutil.rmtree(to, ignore_errors=True) if to.is_dir() else to.unlink(missing_ok=True)
-            (shutil.copytree if src.is_dir() else shutil.copy2)(src, to)
+            if not to.exists():
+                copy_item(src, to)
 
 
 # ---------------------------------------------------------------- runs
@@ -348,6 +638,14 @@ def calls_allow(calls):
     return m.group(1) if m else None
 
 
+def run_base_env(prefixes):
+    """The environment a run starts from: this one without any variable that steers Radical or a game (RADICAL_*,
+    and each registered game's <GAME>_* such as RUBINITE_*). A variable left in an agent's shell would otherwise reach
+    both sides of every route, so the pair would agree with itself and still differ from the baseline and from
+    another agent's gate. Runs get only what the registry and the route set."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith(prefixes)}
+
+
 def run_route(job):
     """Runs one route on one side into job['out'] (emptied first). Returns the run's facts."""
     out = Path(job["out"])
@@ -355,17 +653,15 @@ def run_route(job):
     work = out / "work"
     work.mkdir(parents=True)
     ctx = {"out": str(out), "work": str(work), "port": str(job["port"])}
-    env = dict(os.environ)
-    for k in ("RADICAL_INPUT_SCRIPT", "RADICAL_TEST_CALLS", "RADICAL_TEST_CALLS_ALLOW", "RADICAL_RENDER_SHOT"):
-        env.pop(k, None)
+    env = run_base_env(job["env_prefixes"])
     env.update(RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_STATE_HASH="1")
     env.update({k: v for k, v in job["ga"].get("env", {}).items() if Path(v).exists()})
     env.update({k: expand_vars(str(v), ctx) for k, v in job["env"].items()})
     r = job["route"]
     if r.get("input"):
-        env["RADICAL_INPUT_SCRIPT"] = str(job["port"] / r["input"])
+        env["RADICAL_INPUT_SCRIPT"] = str(job["route_root"] / r["input"])
     if r.get("calls"):
-        calls = job["port"] / r["calls"]
+        calls = job["route_root"] / r["calls"]
         env["RADICAL_TEST_CALLS"] = str(calls)
         allow = r.get("calls_allow") or calls_allow(calls)
         if allow:
@@ -500,6 +796,27 @@ def compare(base, cand, route):
             "death": (base["death"], cand["death"]), "expect_death": expect}
 
 
+def replay_result(facts, game, name, route, n):
+    """--replay: every run against the first. PASS when all are identical; else the worst result, the earliest first
+    differing frame, and which runs differ."""
+    first = facts[(game, name, "run1")]
+    status, firsts, notes, deaths = "PASS", [], [], [first["death"]]
+    for i in range(2, n + 1):
+        c = compare(first, facts[(game, name, f"run{i}")], route)
+        deaths.append(c["death"][1])
+        if c["status"] != "PASS":
+            status = "FAIL" if "FAIL" in (status, c["status"]) else "DIFF"
+            notes.append(f"run{i}: " + "; ".join(n_ for n_ in c["notes"] if not n_.startswith("base death")))
+            if c["first"] is not None:
+                firsts.append(c["first"])
+    expect = route.get("death")
+    if expect and any(d != expect for d in deaths):
+        notes.append("deaths " + ", ".join(str(d) for d in deaths) + f" (baseline {expect})")
+    return {"status": status, "first": min(firsts) if firsts else None, "notes": notes,
+            "death": (first["death"], first["death"] if len(set(deaths)) == 1 else "/".join(map(str, deaths))),
+            "expect_death": expect}
+
+
 # ---------------------------------------------------------------- colab
 
 def colab_route(job):
@@ -568,8 +885,11 @@ def colab_route(job):
 # ---------------------------------------------------------------- report
 
 def report_md(rows, meta):
-    out = [f"### Engine gate: {meta['candidate']} vs {meta['base']} ({meta['tier']} tier)", "",
-           "| Game | Route | Frames | Result | First diff | Death (base → cand) | Notes |",
+    title = (f"{meta['base']}, {meta['replay']} runs of each route" if meta.get("replay")
+             else f"{meta['candidate']} vs {meta['base']}")
+    out = [f"### Engine gate: {title} ({meta['tier']} tier)", "",
+           "| Game | Route | Frames | Result | First diff | " + ("Death (each run)" if meta.get("replay")
+                                                                  else "Death (base → cand)") + " | Notes |",
            "|---|---|---:|---|---:|---|---|"]
     for r in rows:
         d = r["death"]
@@ -600,6 +920,8 @@ def main(argv=None):
     ap.add_argument("--colab", action="store_true", help="A/B the games that support it on Colab "
                     "(colab_build.py run --ab); the rest run here")
     ap.add_argument("--post", metavar="PR", help="comment the report on this PR (gh pr comment)")
+    ap.add_argument("--replay", type=int, metavar="N", help="no A/B: run each route N times on the base side and "
+                    "compare every run with the first (a route must replay; docs/gate.md)")
     ap.add_argument("--list", action="store_true", help="print the registered games and routes and exit")
     a = ap.parse_args(argv)
     t_start = time.time()
@@ -609,6 +931,8 @@ def main(argv=None):
 
     cfg = local_config.load()
     reg = load_registry(cfg)
+    if not a.list:
+        tie_children_to_this_process()
     if a.list:
         for g, e in reg.items():
             for rn, r in e.get("routes", {}).items():
@@ -626,13 +950,25 @@ def main(argv=None):
     schemas = a.schemas or radical_main / "work" / "typetrees"
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = (a.out or REPO / "work" / "gate" / stamp).resolve()
+    if not a.out:  # two gates started in one checkout in the same second get folders of their own
+        for i in range(2, 100):
+            try:
+                out.mkdir(parents=True)
+                break
+            except FileExistsError:
+                out = out.with_name(f"{stamp}-{i}")
     out.mkdir(parents=True, exist_ok=True)
     schemas = schemas.resolve()
     b = Builder(cfg, a, reg, radical_main)
     b.build_log = out / "build.log"
 
     base_commit, base_label = side_commit(a.base, REPO)
-    cand_commit, cand_label = side_commit(a.candidate, REPO)
+    if a.replay:
+        if a.replay < 2 or a.colab:
+            raise SystemExit("--replay needs N >= 2 and runs here only (no --colab)")
+        cand_commit, cand_label = base_commit, f"{a.replay} replays of the base"
+    else:
+        cand_commit, cand_label = side_commit(a.candidate, REPO)
     log(f"base {base_label}, candidate {cand_label}, tier {a.tier}, games {', '.join(games)}; out {out}")
 
     # Routes and ports.
@@ -650,49 +986,77 @@ def main(argv=None):
         raise SystemExit("no routes selected")
 
     colab_games = {g for g, e, *_ in plan if a.colab and e.get("colab")}
+
+    def port_view(e, port, pc):
+        """A worktree of the port at `pc` that nothing resets or rebuilds (made once, under the build lock)."""
+        view = b.wt_root / e["port"] / f"gate-{pc[:12]}"
+        if not (view / ".git").exists():
+            b.lock.note(f"making {view.name} of {e['port']}")
+            with b.lock:
+                if not (view / ".git").exists():
+                    ensure_worktree(port, view, pc)
+        return view
+
     # A route's files (input, calls) come from the port checkout as it is (uncommitted edits included), or, when a
     # port ref is given, from a worktree of the port at that commit: the checkout's own files may not have them yet.
-    route_roots = {}
-    for g, e, port, pc, _, pref in plan:
+    # They are copied into the run folder before anything runs, so both sides replay the same files even when the
+    # checkout changes (a pull, another agent's edit) during the gate.
+    route_roots, installs, route_ids = {}, {}, {}
+    for g, e, port, pc, routes, pref in plan:
+        src = port if pref == "HEAD" else port_view(e, port, pc)
+        snap = out / "inputs" / g
+        for r in routes.values():
+            for k in ("input", "calls"):
+                if r.get(k):
+                    to = snap / r[k]
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src / r[k], to)
+        route_roots[g] = snap
+        installs[g] = game_install(e, port)
+        h = hashlib.sha256()
+        for f in sorted(p for p in snap.rglob("*") if p.is_file()):
+            h.update(f.relative_to(snap).as_posix().encode() + b"\0" + f.read_bytes())
+        route_ids[g] = h.hexdigest()[:12]
         if pref == "HEAD":
-            route_roots[g] = port
-        else:
-            view = b.wt_root / e["port"] / f"gate-{pc[:12]}"
-            if not (view / ".git").exists():
-                ensure_worktree(port, view, pc)
-            route_roots[g] = view
+            dirty = git(port, "status", "--porcelain", "--", *sorted({r[k] for r in routes.values()
+                                                                         for k in ("input", "calls") if r.get(k)}))
+            if dirty:
+                log(f"{g}: the port checkout's route files differ from its HEAD; the gate runs them as they are:\n"
+                    + dirty)
     plan = [p[:5] for p in plan]
     sides = {"base": base_commit, "candidate": cand_commit}
     built = {}
-    with FileLock(b.cache / "build.lock"):
-        for side, commit in sides.items():
-            local_games = [p for p in plan if p[0] not in colab_games]
-            if not local_games:
-                break
-            exe = b.exe(commit)
-            gas = {g: b.game_assembly(g, e, port, pc, commit) for g, e, port, pc, _ in local_games}
-            built[side] = (exe, gas)
-        colab_info = {}
-        for g, e, port, pc, _ in plan:
-            if g not in colab_games:
-                continue
-            # The Colab tool builds its own GameAssembly from the linked assemblies kept with the base side's cached
-            # one (built here once), and reads the pack and routes from a worktree of the port at that commit that
-            # nothing rebuilds: the gate's gate-src worktree may be reset or rebuilt by another gate meanwhile.
-            ga = b.game_assembly(g, e, port, pc, base_commit)
-            rt = e.get("runtime", {})
-            linked = ga["kept"] / rt["colab_linked"] if rt.get("colab_linked") else None
-            if linked is not None and not linked.is_dir():
-                raise SystemExit(f"{g}: no {linked}; the port's build didn't write {rt['colab_linked']}")
-            view = b.wt_root / e["port"] / f"gate-{pc[:12]}"
-            if not (view / ".git").exists():
-                ensure_worktree(port, view, pc)
-            colab_info[g] = {"port_wt": view, "linked": linked,
-                             "staged": {k: v for k, v in ga["env"].items() if Path(v).exists()}}
+    for side, commit in sides.items():
+        local_games = [p for p in plan if p[0] not in colab_games]
+        if not local_games:
+            break
+        exe = b.exe(commit)
+        gas = {g: b.game_assembly(g, e, port, pc, commit, installs[g]) for g, e, port, pc, _ in local_games}
+        built[side] = (exe, gas)
+    colab_info = {}
+    for g, e, port, pc, _ in plan:
+        if g not in colab_games:
+            continue
+        # The Colab tool builds its own GameAssembly from the linked assemblies kept with the base side's cached
+        # one (built here once), and reads the pack and routes from a worktree of the port at that commit that
+        # nothing rebuilds: the gate's gate-src worktree may be reset or rebuilt by another gate meanwhile.
+        ga = b.game_assembly(g, e, port, pc, base_commit, installs[g])
+        rt = e.get("runtime", {})
+        linked = ga["kept"] / rt["colab_linked"] if rt.get("colab_linked") else None
+        if linked is not None and not linked.is_dir():
+            raise SystemExit(f"{g}: no {linked}; the port's build didn't write {rt['colab_linked']}")
+        colab_info[g] = {"port_wt": port_view(e, port, pc), "linked": linked,
+                         "staged": {k: v for k, v in ga["env"].items() if Path(v).exists()}}
     runtime = ", ".join(f"{g} GA {built['base'][1][g]['key']}" + (
         "" if built['base'][1][g]['key'] == built['candidate'][1][g]['key'] else f"→{built['candidate'][1][g]['key']}")
         for g, *_ in plan if g not in colab_games) or "colab"
+    runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
+    runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
 
+    env_prefixes = tuple(sorted({"RADICAL_"} | {g.upper() + "_" for g in reg}))
+    dropped = sorted(k for k in os.environ if k.upper().startswith(env_prefixes))
+    if dropped:
+        log(f"runs don't inherit {', '.join(dropped)} from this shell (only the registry's settings reach a run)")
     jobs, colab_jobs = [], []
     for g, e, port, pc, routes in plan:
         for rn, r in routes.items():
@@ -706,12 +1070,14 @@ def main(argv=None):
                                    else cand_commit,
                                    "out": out / g / rn / "colab"})
                 continue
-            install = game_install(e, port)
-            for side in sides:
-                exe, gas = built[side]
+            install = installs[g]
+            for side in ([f"run{i + 1}" for i in range(a.replay)] if a.replay else sides):
+                exe, gas = built["base" if a.replay else side]
                 jobs.append({"game": g, "name": rn, "side": side, "route": r, "exe": exe, "ga": gas[g],
-                             "install": install, "port": route_roots[g], "schemas": schemas, "env": e.get("env", {}),
+                             "install": install, "port": port, "route_root": route_roots[g], "schemas": schemas,
+                             "env": e.get("env", {}),
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
+                             "env_prefixes": env_prefixes,
                              "out": out / g / rn / side})
     # Longest routes first, so the two sides of a route run side by side and the tail is short.
     jobs.sort(key=lambda j: (-j["route"]["frames"], j["game"], j["name"], j["side"]))
@@ -736,12 +1102,15 @@ def main(argv=None):
     rows = []
     for g, e, port, pc, routes in plan:
         for rn, r in routes.items():
-            if (g, rn) not in results:
+            if (g, rn) not in results and a.replay:
+                results[(g, rn)] = replay_result(facts, g, rn, r, a.replay)
+            elif (g, rn) not in results:
                 results[(g, rn)] = compare(facts[(g, rn, "base")], facts[(g, rn, "candidate")], r)
             res = results[(g, rn)]
             rows.append({"game": g, "route": rn, "frames": r["frames"], **res})
     elapsed = f"{(time.time() - t_start) / 60:.1f} min"
-    meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed}
+    meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed,
+            "replay": a.replay}
     md = report_md(rows, meta)
     (out / "report.md").write_text(md, encoding="utf-8")
     (out / "report.json").write_text(json.dumps({"meta": meta, "rows": rows}, indent=1, default=str) + "\n",
