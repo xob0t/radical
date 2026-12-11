@@ -77,6 +77,8 @@ std::vector<Event> g_events;
 // g_deferred_exits until the messages of the current kind are out, as Unity queues them.
 bool g_dispatching = false;
 size_t g_dispatch_pos = 0;
+// A handler of the current dispatch ended contacts (end_contacts): an Enter or Stay still to come must find its pair.
+bool g_dispatch_pairs_ended = false;
 std::vector<Event> g_deferred_exits;
 std::unordered_set<uint64_t> g_ignored;  // IgnoreCollision pairs, by instance ids
 
@@ -3101,6 +3103,13 @@ void finish_delivered_hash(int mode) {
     }
 }
 
+// Whether the last step's pairs (sorted by key) still hold `key`.
+bool has_pair(uint64_t key) {
+    auto it = std::lower_bound(g_pairs.begin(), g_pairs.end(), key,
+                               [](const Pair& p, uint64_t k) { return p.key < k; });
+    return it != g_pairs.end() && it->key == key;
+}
+
 // An Exit of a contact a collider ended between steps, to whatever handles events, while both colliders exist.
 void deliver_exit(const Event& e) {
     EventSink sink = g_sink ? g_sink : g_default_sink;
@@ -3131,6 +3140,7 @@ void dispatch() {
     if (sink && !g_events.empty()) {
         g_dispatch_events = g_events;  // a handler may query, or try to step (refused)
         g_dispatching = true;
+        g_dispatch_pairs_ended = false;
         for (size_t i = 0; i < g_dispatch_events.size(); i++) {
             const Event& e = g_dispatch_events[i];
             // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
@@ -3143,10 +3153,15 @@ void dispatch() {
             if (!a || !b) continue;
             const bool exit = e.kind == EventKind::TriggerExit || e.kind == EventKind::CollisionExit;
             if (!exit && (!detail::in_world(a) || !detail::in_world(b))) continue;
+            // A collider that left and came back within this dispatch (a pooled object deactivated and re-spawned
+            // by a handler, then put back by a query's sync) is in the world again, but its old contacts ended:
+            // their Enter and Stay are no longer due. A pair the next step finds is a new contact.
+            if (!exit && g_dispatch_pairs_ended && !has_pair(pair_key(e.collider_a, e.collider_b))) continue;
             sink(e);
         }
         if (!g_deferred_exits.empty()) deliver_deferred_exits();
         g_dispatching = false;
+        g_dispatch_pairs_ended = false;
     }
     if (hash_mode) finish_delivered_hash(hash_mode);
     dispatch_joint_breaks();
@@ -3406,13 +3421,15 @@ void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
             exits.push_back(std::move(e));
         }
     }
+    if (w != g_pairs.size() && g_dispatching) g_dispatch_pairs_ended = true;
     g_pairs.resize(w);
 }
 
 }  // namespace
 
 void colliders_leaving(Object* o, bool destroyed) {
-    if (!o || !alive(o)) return;
+    // No Collider2D anywhere (registered ones include inactive and pooled): nothing to walk for.
+    if (!o || g_colliders.empty() || !alive(o)) return;
     std::vector<Collider2D*> cols;
     if (o->class_id == ClassID::GameObject) {
         auto* go = static_cast<GameObject*>(o);
@@ -3679,6 +3696,10 @@ void reset_for_test() {
     g_trigger_used_tree_query = false;
     g_collider_retire_gen++;
     g_pairs_retire_gen = 0;
+    g_deferred_exits.clear();
+    g_dispatching = false;
+    g_dispatch_pairs_ended = false;
+    g_dispatch_pos = 0;
     for (Collider2D* c : g_colliders) {
         c->fixtures.clear();
         c->multi_fixture = false;

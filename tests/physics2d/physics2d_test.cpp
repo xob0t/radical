@@ -657,6 +657,52 @@ int main() {
         destroy(body);
     }
 
+    // 11b. A pooled object deactivated and re-spawned inside a handler of its first Enter, and put back in the world by
+    // a query: its other Enter of that step is from a contact that ended, and isn't delivered (a new one comes at the
+    // next step, once).
+    {
+        begin();
+        settings().gravity = {0, 0};
+        static GameObject* pooled;
+        static int32_t first_zone, second_zone;
+        static int handled;
+        pooled = make_go("pooled", {0, 0, 0});
+        Collider2D* pc = add_box(pooled, {1, 1});
+        add_body(pooled, 1);
+        GameObject* z1 = make_go("zone1", {0, 0, 0});
+        Collider2D* t1 = add_box(z1, {4, 4}, true);
+        GameObject* z2 = make_go("zone2", {0, 0, 0});
+        Collider2D* t2 = add_box(z2, {4, 4}, true);
+        first_zone = second_zone = 0;
+        handled = 0;
+        g_seen.clear();
+        set_event_sink([](const Event& e) {
+            sink(e);
+            if (e.kind != EventKind::TriggerEnter || handled++ != 0) return;
+            for (Component* c : pooled->components)
+                if (c && is_collider(c->class_id)) {
+                    const int32_t cid = c->instance_id;
+                    first_zone = e.collider_a == cid ? e.collider_b : e.collider_a;
+                }
+            player::set_active(pooled, false);
+            player::set_active(pooled, true);
+            prepare_query();
+        });
+        steps(1);
+        set_event_sink(sink);
+        second_zone = first_zone == t1->instance_id ? t2->instance_id : t1->instance_id;
+        expect(count(EventKind::TriggerEnter, second_zone, pc->instance_id) == 0,
+               "re-spawned in a handler: the other zone's Enter of that step (an ended contact) isn't delivered");
+        steps(1);
+        expect(count(EventKind::TriggerEnter, second_zone, pc->instance_id) == 1,
+               "re-spawned in a handler: the other zone's contact enters once, at the next step");
+        expect(count(EventKind::TriggerEnter, first_zone, pc->instance_id) == 2,
+               "re-spawned in a handler: its first zone's Exit, then a new Enter at the next step");
+        destroy(pooled);
+        destroy(z1);
+        destroy(z2);
+    }
+
     // 12. Collision2D.relativeVelocity is the impact's; no collision Stay while both bodies sleep.
     {
         begin();
