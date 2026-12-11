@@ -238,6 +238,20 @@ class MergeToolTest(unittest.TestCase):
         self.assertTrue(parsed["open_prs"][1]["stacked"])
         self.assertTrue(parsed["open_prs"][1]["draft"])
 
+    def test_blocked_batch_stops_merges_except_pinned_fix(self):
+        sha = self._make_branch_pr(42, "feat/fix", "main", {"fix.txt": "ok"}, title="Fix")
+        path = self.checkout / "work" / "gate-batch" / "state.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"blocked": self.base_sha}), encoding="utf-8")
+        for fix in (None, sha):
+            with self.assertRaisesRegex(merge.OrchError, "Integration batch blocked"):
+                merge.land_pr("owner/repo", 42, sha, checkout=self.checkout, batch_fix=fix,
+                              gh=self.gh_repo.client())
+        self.assertEqual(self.gh_repo.merge_calls, [])
+        merge.land_pr("owner/repo", 42, sha, checkout=self.checkout, batch_fix=self.base_sha,
+                      gh=self.gh_repo.client())
+        self.assertEqual(len(self.gh_repo.merge_calls), 1)
+
     def test_land_happy_path_test_cmd_and_fast_forward(self):
         sha = self._make_branch_pr(42, "feat/clean", "main", {"hello.txt": "world\n"}, title="Add hello")
         out = io.StringIO()

@@ -29,7 +29,7 @@
       "routes": {
         "beast-3200": {"tier": "fast", "input": "tools/reference-capture/routes/beast-win.txt",
                        "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 3200, "shots": [1000, 3199]},
-        "eyes-tree-1500": {"tier": "fast", "input": "tools/reference-capture/routes/eyes-tree-win.txt",
+        "eyes-tree-1500": {"tier": "smoke fast", "input": "tools/reference-capture/routes/eyes-tree-win.txt",
                            "calls": "tools/reference-capture/routes/eyes-tree-win-calls.txt", "frames": 1500, "shots": [1000, 1499]},
         "beast-win": {"tier": "full", "input": "tools/reference-capture/routes/beast-win.txt",
                       "calls": "tools/reference-capture/routes/beast-win-calls.txt", "frames": 16025, "death": 2766, "shots": [1500, 2900]},
@@ -73,7 +73,7 @@
       "traces": [],
       "colab": false,
       "routes": {
-        "level1": {"tier": "fast full", "input": "scripts/input/t2d-level1-pause.txt", "frames": 3100,
+        "level1": {"tier": "smoke fast full", "input": "scripts/input/t2d-level1-pause.txt", "frames": 3100,
                    "shots": [300, 950, 1950, 2600, 2880, 3050]}
       }
     }

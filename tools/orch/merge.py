@@ -290,6 +290,23 @@ def _conflict_files(runner: Runner, worktree: Path) -> list[str]:
     return sorted(set(files))
 
 
+def _check_batch(runner: Runner, checkout: Path, base: str, fix: str | None = None) -> None:
+    """Only repositories with an initialized local main batch participate."""
+    if base != "main":
+        return
+    common = _git(runner, checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    path = Path(common.stdout.strip()).parent / "work" / "gate-batch" / "state.json"
+    try:
+        blocked = json.loads(path.read_text(encoding="utf-8")).get("blocked")
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, AttributeError) as exc:
+        raise OrchError(f"Cannot read integration checkpoint {path}: {exc}") from exc
+    if blocked and fix != blocked:
+        raise OrchError(f"Integration batch blocked on {blocked}. Review {path} before landing more PRs. "
+                        "For a corrective PR use land --batch-fix <blocked SHA>, then run batch.py --retry.")
+
+
 def _check_remote_base_unchanged(
     runner: Runner,
     checkout: Path,
@@ -434,6 +451,7 @@ def land_pr(
     expected_sha: str,
     *,
     checkout: str | Path | None = None,
+    batch_fix: str | None = None,
     test_cmds: Sequence[str] = (),
     test_timeout_s: float | None = None,
     remote: str = "origin",
@@ -546,6 +564,7 @@ def land_pr(
         _cleanup_worktree(runner, checkout_path, scratch, temp_refs)
 
     _check_remote_base_unchanged(runner, checkout_path, remote, base, tested_base_sha)
+    _check_batch(runner, checkout_path, base, batch_fix)
     gh.pr_merge(repo, pr, method="squash", expected_sha=expected_sha, delete_branch=delete_branch)
     print(f"squash-merged PR #{pr} ({expected_sha[:12]}) into {repo}:{base}", file=out)
     ff_ok, ff_msg = _fast_forward_checkout(runner, checkout_path, remote, base, out)
@@ -962,6 +981,7 @@ def land_stack(
             child_sha = live_sha_of[child]
             target_parent = parent_of[child]
             old_parent_sha = live_sha_of[target_parent]
+            _check_batch(runner, checkout_path, base)
             gh.pr_merge(repo, child, method="merge", expected_sha=child_sha, delete_branch=delete_branch)
             merged_children.append({"pr": child, "parent": target_parent, "head_sha": child_sha})
             print(f"merge-committed child PR #{child} ({child_sha[:12]}) into #{target_parent}", file=out)
@@ -992,6 +1012,7 @@ def land_stack(
 
         # Verify base did not move before squashing the root parent PR into base.
         _check_remote_base_unchanged(runner, checkout_path, remote, base, tested_base_sha)
+        _check_batch(runner, checkout_path, base)
         parent_new_sha = live_sha_of[parent_pr]
         gh.pr_merge(repo, parent_pr, method="squash", expected_sha=parent_new_sha, delete_branch=delete_branch)
         print(f"squash-merged parent PR #{parent_pr} ({parent_new_sha[:12]}) into {repo}:{base}", file=out)
@@ -1199,6 +1220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_land.add_argument("--idle", action="store_true", help="Run --test-cmd at idle CPU priority")
     p_land.add_argument("--allow-draft", action="store_true", help="Allow landing a draft PR")
     p_land.add_argument("--delete-branch", action="store_true", help="Pass --delete-branch to gh pr merge")
+    p_land.add_argument("--batch-fix", metavar="BLOCKED_SHA", help="Land a fix for this blocked integration batch")
     p_land.add_argument("--dry-run", action="store_true", help="Verify PR SHA and print steps without mutating")
 
     p_stack = sub.add_parser(
@@ -1254,6 +1276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.repo,
                 args.pr,
                 args.expected_head_sha,
+                batch_fix=args.batch_fix,
                 checkout=args.checkout,
                 test_cmds=args.test_cmd,
                 test_timeout_s=args.test_timeout,

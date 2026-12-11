@@ -1,6 +1,6 @@
 """A/B an engine change against a base on every registered game's routes, and say PASS, DIFF or FAIL for each.
 
-    python -I tools/gate/gate.py [--candidate WORKTREE|<ref>|<path>] [--base origin/main] [--tier fast|full]
+    python -I tools/gate/gate.py [--candidate WORKTREE|<ref>|<path>] [--base origin/main] [--tier smoke|fast|full]
                                  [--games rubinite,t2d,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
     python -I tools/gate/gate.py --replay N [--tier ...] [--games ...]   # does every route replay? (no A/B)
     python -I tools/gate/gate.py --list
@@ -11,8 +11,7 @@ gets its GameAssembly built from the port's commit with that side's Radical, cac
 Radical trees that go into it (runtime/dn2cpp, the pipeline, the dn2cpp patch): when the change doesn't touch them,
 both sides run the same GameAssembly. Every route then runs on both sides, hidden, silent, with --frames and the
 game's deterministic settings (RADICAL_FIXED_DT, ...), at most --jobs radical.exe at a time, each in an empty folder.
-A base run that an earlier gate on this PC made with the same inputs comes from the cache (RunCache); the candidate side
-always runs.
+Either side can seed a later baseline. Candidates run fresh unless another concurrent gate just ran the same key.
 
 The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
 RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
@@ -116,6 +115,14 @@ def load_registry(cfg):
     extra = local_config.get("gate.games", {}, config=cfg) or {}
     for name, entry in extra.items():
         reg[name] = {**reg.get(name, {}), **entry}
+    for game, entry in reg.items():
+        routes = {n: dict(r) for n, r in entry.get("routes", {}).items()}
+        reg[game] = {**entry, "routes": routes}
+        if routes and not any("smoke" in r["tier"].split() for r in routes.values()):
+            # Older local registries still get one representative route, without truncating their scripts.
+            fast = [r for r in routes.values() if "fast" in r["tier"].split()]
+            shortest = min(fast or routes.values(), key=lambda r: r["frames"])
+            shortest["tier"] += " smoke"
     return reg
 
 
@@ -188,7 +195,7 @@ class FileLock:
             except OSError:
                 pass
 
-    def acquire(self, done=None):
+    def acquire(self, done=None, *, blocking=True):
         """Takes the lock (True), or returns False as soon as done() is true while waiting: another gate built what
         this one wanted, so it needn't queue behind the other gates' unrelated builds."""
         if self.depth:
@@ -207,18 +214,22 @@ class FileLock:
                     fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if done is not None and done():
+                if not blocking or (done is not None and done()):
                     self.f.close()
                     self.f = None
                     return False
                 now = time.time()
+                if self.what == "route" and (t0 is None or now - t0 < 5):
+                    t0, last = t0 or now, 0
+                    time.sleep(.1)
+                    continue
                 if t0 is None or now - last >= 60:
                     t0 = t0 or now
                     last = now
                     log(f"waiting for {self.path} ({self.what}): held by {self.holder()}; waited "
-                        f"{(now - t0) / 60:.0f} min. It is released when that gate's builds finish or it dies.")
+                        f"{(now - t0) / 60:.0f} min. It is released when that job finishes or the gate dies.")
                 time.sleep(2)
-        if t0 is not None:
+        if t0 is not None and last:
             log(f"got {self.path.name} after {(time.time() - t0) / 60:.1f} min")
         self.depth = 1
         self.since = time.time()
@@ -1211,6 +1222,78 @@ class RunCache:
         return gone
 
 
+@contextlib.contextmanager
+def run_slot(root, count, label):
+    """Process-owned locks also release slots when a gate is killed. Never hold a slot waiting for another key."""
+    start = time.monotonic()
+    while True:
+        for i in range(count):
+            slot = FileLock(root / f"slot-{i}.lock", "game run")
+            slot.note(label)
+            if slot.acquire(blocking=False):
+                try:
+                    yield
+                finally:
+                    slot.release()
+                return
+        if time.monotonic() - start > 30:
+            log(f"{label}: waiting for one of {count} shared game slots")
+            start = time.monotonic()
+        time.sleep(0.1)
+
+
+def publish_run(cache, job, facts, stamp, commit):
+    if missing_evidence(facts, job["route"]):
+        return False
+    info = {"gate": stamp, "commit": commit, "game": job["game"], "route": job["name"],
+            "side": job["side"], "shot_dirs": job["route"].get("shot_dirs", [])}
+    return cache.publish(job["game"], job["cache_key"], job["cache_fields"], job["out"], facts, info)
+
+
+def queued_run(job, cache, slots, started, stamp, commit, *, force=False):
+    """Coalesce concurrent misses. The key lock spans lookup through publication, outside the slot pool."""
+    root = cache.root.parent / "queue"
+    side, key = job["side"], job.get("cache_key")
+    label = f"{job['game']}/{job['name']} {side}"
+
+    def fresh():
+        with run_slot(root, slots, label):
+            return run_route(job)
+
+    if side == "candidate" and job["same_key"]:
+        # Never let the base restore its own candidate, even if the candidate wins the race.
+        return fresh()
+    if side.startswith("run"):  # replays publish only after all agree
+        if key:
+            job["cached"] = cache.lookup(job["game"], key)
+        return fresh()
+
+    # Bound the number of lock files. A collision can only make unrelated jobs wait.
+    lock = FileLock(root / f"route-{key[:3]}.lock", "route")
+    lock.note(label)
+    with lock:
+        hit = cache.lookup(job["game"], key)
+        if hit:
+            if side == "base":
+                reuse = not force and random.random() >= cache.verify
+            else:
+                reuse = not force and hit["meta"]["created"] >= started
+            if reuse:
+                try:
+                    cache.restore(hit, job["out"])
+                except (OSError, EOFError) as ex:
+                    log(f"{label}: cached entry unreadable ({ex}), running it")
+                else:
+                    job["restored"] = hit["meta"]
+                    log(f"{label}: cached ({hit['entry'].name[:12]})")
+                    return hit["facts"]
+            job["cached"] = hit
+        facts = fresh()
+        if not hit:
+            job["published"] = publish_run(cache, job, facts, stamp, commit)
+        return facts
+
+
 # ---------------------------------------------------------------- colab
 
 def colab_tool():
@@ -1271,9 +1354,11 @@ def main(argv=None):
     ap.add_argument("--candidate", default="WORKTREE", help="WORKTREE (this checkout, uncommitted included), a ref, "
                     "or a path to another Radical checkout")
     ap.add_argument("--base", default="origin/main", help="a ref (default origin/main)")
-    ap.add_argument("--tier", choices=("fast", "full"), default="fast")
+    ap.add_argument("--tier", choices=("smoke", "fast", "full"), default="fast")
     ap.add_argument("--games", help="comma-separated (default: every registered game)")
-    ap.add_argument("--routes", help="comma-separated route names (default: the tier's)")
+    select = ap.add_mutually_exclusive_group()
+    select.add_argument("--routes", help="only these comma-separated route names")
+    select.add_argument("--also-routes", help="add comma-separated routes to the tier")
     ap.add_argument("--jobs", type=int, default=2, help="radical.exe runs at a time (default 2)")
     ap.add_argument("--build-jobs", type=int, default=8)
     ap.add_argument("--build-type", default="RelWithDebInfo")
@@ -1312,7 +1397,7 @@ def main(argv=None):
     for g in games:
         if g not in reg:
             raise SystemExit(f"unknown game {g}; registered: {', '.join(reg)}")
-    want_routes = set(a.routes.split(",")) if a.routes else None
+    want_routes = set((a.routes or a.also_routes or "").split(",")) - {""}
     port_refs = dict(x.split("=", 1) for x in a.port_ref)
 
     radical_main = main_checkout(REPO)
@@ -1353,9 +1438,12 @@ def main(argv=None):
         pref = port_refs.get(g) or e.get("port_ref") or "HEAD"
         pcommit = git(port, "rev-parse", f"{pref}^{{commit}}")
         routes = {n: r for n, r in e.get("routes", {}).items()
-                  if (n in want_routes if want_routes else a.tier in r.get("tier", "").split())}
+                  if n in want_routes or (not a.routes and a.tier in r.get("tier", "").split())}
         if routes:
             plan.append((g, e, port, pcommit, routes, pref))
+    unknown = want_routes - {n for _, _, _, _, routes, _ in plan for n in routes}
+    if unknown:
+        raise SystemExit("unknown routes: " + ", ".join(sorted(unknown)))
     if not plan:
         raise SystemExit("no routes selected")
 
@@ -1430,13 +1518,15 @@ def main(argv=None):
     runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
     runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
 
-    # The base side's cache keys (RunCache): every local route's base run, or with --replay its first run.
+    # Each side uses its own build identity. Replays always execute independently.
     rcache = RunCache(b.cache / "runs", cfg)
     if not a.no_base_cache and not a.replay:
         rcache.verify = 1.0 if a.verify_base_cache else rcache.verify
     machine, schemas_id = machine_id(), content_fingerprint(schemas)
     game_builds = {g: game_build_id(installs[g]) for g, *_ in plan}
-    exe_key = b.exe_keys[str(built["base"][0])] if "base" in built else None
+    slots = int(local_config.get("gate.run_slots", 2, config=cfg))
+    if slots < 1:
+        raise SystemExit("gate.run_slots must be positive")
 
     env_prefixes = tuple(sorted({"RADICAL_"} | {g.upper() + "_" for g in reg}))
     dropped = sorted(k for k in os.environ if k.upper().startswith(env_prefixes))
@@ -1464,47 +1554,34 @@ def main(argv=None):
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
                              "env_prefixes": env_prefixes,
                              "out": out / g / rn / side})
-                if side in ("base", "run1"):
+                if side in ("base", "candidate", "run1"):
+                    exe_key = b.exe_keys[str(exe)]
                     jobs[-1]["cache_fields"] = base_key_fields(exe_key, gas[g], game_builds[g], schemas_id, machine,
                                                                g, e, r, route_roots[g])
                     jobs[-1]["cache_key"] = base_key(jobs[-1]["cache_fields"])
+                    if side == "candidate":
+                        # Identical keys still need two independent samples.
+                        jobs[-1]["same_key"] = jobs[-1]["cache_key"] == jobs[-2]["cache_key"]
     facts = {}
     results = {}
-    cache_notes, mismatches, cache_stats = {}, [], {"cached": 0, "fresh": 0, "checked": 0, "published": 0}
-    for j in [j for j in jobs if j.get("cache_key")]:
-        hit = rcache.lookup(j["game"], j["cache_key"])
-        if hit is None:
-            continue
-        j["cached"] = hit
-        if a.replay or a.no_base_cache or random.random() < rcache.verify:
-            continue  # runs fresh, and is checked against the cached result
-        try:
-            RunCache.restore(hit, j["out"])
-        except OSError as ex:  # pruned by another gate meanwhile
-            log(f"{j['game']}/{j['name']} base: cached entry unreadable ({ex}); running it")
-            del j["cached"]
-            continue
-        m = hit["meta"]
-        facts[(j["game"], j["name"], "base")] = hit["facts"]
-        cache_notes[(j["game"], j["name"])] = f"base: cached ({m.get('when')}, gate {m.get('gate')})"
-        cache_stats["cached"] += 1
-        j["skip"] = True
-        log(f"{j['game']}/{j['name']} base: cached ({m.get('when')}, gate {m.get('gate')}, {hit['entry'].name[:12]})")
-    jobs = [j for j in jobs if not j.get("skip")]
+    cache_notes, shared_notes, mismatches = {}, {}, []
+    cache_stats = {"cached": 0, "fresh": 0, "checked": 0, "published": 0, "seeded": 0, "shared": 0}
 
     def checked_against_cache(j, res):
-        """A fresh base run whose key has a cached result: they must match (a route must replay)."""
+        """A fresh run must match any earlier observation of its key."""
         hit = j["cached"]
-        cache_stats["checked"] += 1
+        if j["side"] != "candidate":
+            cache_stats["checked"] += 1
         if res.get("rc") != 0 or missing_evidence(res, j["route"]):  # its row FAILs; the entry may still be right
             return
         c = compare(hit["facts"], res, j["route"])
         key = (j["game"], j["name"])
         if c["status"] == "PASS":
-            cache_notes[key] = f"base: fresh, matches its cached run ({hit['meta'].get('when')})"
+            if j["side"] != "candidate":
+                cache_notes[key] = f"base: fresh, matches its cached run ({hit['meta'].get('when')})"
             return
         what = "; ".join(n for n in c["notes"] if not n.startswith("base death")) or "differs"
-        text = (f"BASE CACHE MISMATCH: {j['game']}/{j['name']}: a fresh base run differs from the cached one of the "
+        text = (f"BASE CACHE MISMATCH: {j['game']}/{j['name']}: a fresh {j['side']} run differs from the cached one of the "
                 f"same key ({hit['meta'].get('when')}, gate {hit['meta'].get('gate')}): {what}"
                 + f". The route doesn't replay (a determinism bug); the fresh run is used and the entry is retired "
                   f"({hit['entry']}).")
@@ -1513,18 +1590,15 @@ def main(argv=None):
         mismatches.append(text)
         cache_notes[key] = "**base cache mismatch** (see above)"
 
-    def published(j, res):
-        if missing_evidence(res, j["route"]):  # a later gate would only FAIL on it
-            return
-        info = {"gate": out.name, "commit": base_commit, "game": j["game"], "route": j["name"],
-                "shot_dirs": j["route"].get("shot_dirs", [])}
-        if rcache.publish(j["game"], j["cache_key"], j["cache_fields"], j["out"], res, info):
-            cache_stats["published"] += 1
+    def execute(j):
+        return queued_run(j, rcache, slots, t_start, out.name,
+                          cand_commit if j["side"] == "candidate" else base_commit,
+                          force=a.no_base_cache or a.verify_base_cache or bool(a.replay))
 
     # Longest routes first, so the two sides of a route run side by side and the tail is short.
     jobs.sort(key=lambda j: (-j["route"]["frames"], j["game"], j["name"], j["side"]))
     with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
-        futs = {pool.submit(run_route, j): j for j in jobs}
+        futs = {pool.submit(execute, j): j for j in jobs}
         cfuts = {pool.submit(colab_route, j): j for j in colab_jobs} if colab_jobs else {}
         for fut in cf.as_completed(list(futs) + list(cfuts)):
             j = futs.get(fut) or cfuts[fut]
@@ -1537,12 +1611,21 @@ def main(argv=None):
                     "coverage": COLAB_COVERAGE}
             if fut in futs:
                 facts[(j["game"], j["name"], j["side"])] = res
-                if j.get("cache_key") and j["side"] == "base":
-                    cache_stats["fresh"] += 1
+                if j["side"] in ("base", "candidate"):
+                    if j.get("restored"):
+                        m = j["restored"]
+                        cache_stats["cached" if j["side"] == "base" else "shared"] += 1
+                        note = f"{j['side']}: cached ({m.get('when')}, gate {m.get('gate')})"
+                        if j["side"] == "base":
+                            cache_notes[(j["game"], j["name"])] = note
+                        else:
+                            shared_notes[(j["game"], j["name"])] = note
+                    elif j["side"] == "base":
+                        cache_stats["fresh"] += 1
+                    if j.get("published"):
+                        cache_stats["published" if j["side"] == "base" else "seeded"] += 1
                     if j.get("cached"):
                         checked_against_cache(j, res)
-                    else:
-                        published(j, res)
             else:
                 results[(j["game"], j["name"])] = res
 
@@ -1557,17 +1640,18 @@ def main(argv=None):
                 if j1 and j1.get("cached"):
                     checked_against_cache(j1, facts[(g, rn, "run1")])
                 elif j1 and results[(g, rn)]["status"] == "PASS":
-                    published(j1, facts[(g, rn, "run1")])
+                    cache_stats["published"] += int(publish_run(rcache, j1, facts[(g, rn, "run1")], out.name, base_commit))
             elif (g, rn) not in results:
                 results[(g, rn)] = compare(facts[(g, rn, "base")], facts[(g, rn, "candidate")], r)
             res = results[(g, rn)]
-            if (g, rn) in cache_notes:
-                res = {**res, "notes": res["notes"] + [cache_notes[(g, rn)]]}
+            notes = [d[(g, rn)] for d in (cache_notes, shared_notes) if (g, rn) in d]
+            res = {**res, "notes": res["notes"] + notes}
             rows.append({"game": g, "route": rn, "frames": r["frames"], **res})
     elapsed = f"{(time.time() - t_start) / 60:.1f} min"
     pruned = rcache.prune()
     meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed,
             "replay": a.replay, "mismatches": mismatches, "colab_tool": colab_id,
+            "candidate_cache": f"{cache_stats['seeded']} published, {cache_stats['shared']} shared",
             "base_cache": (f"{cache_stats['cached']} cached, {cache_stats['fresh']} run"
                            + (f" ({cache_stats['checked']} checked against the cache)" if cache_stats["checked"] else "")
                            + f", {cache_stats['published']} published" + (f", {pruned} pruned" if pruned else ""))}
@@ -1581,8 +1665,6 @@ def main(argv=None):
         r = subprocess.run(["gh", "pr", "comment", a.post, "--body-file", str(out / "report.md")], cwd=REPO)
         if r.returncode:
             log("gh pr comment failed")
-    # TODO(nightly/bisect): a mode that gates main's last N merges nightly and bisects a DIFF to the first commit that
-    # moves a route (reusing the cached radical.exe per commit), writing the report to a dashboard issue.
     return 0 if all(r["status"] == "PASS" for r in rows) and not mismatches else 1
 
 

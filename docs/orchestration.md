@@ -8,6 +8,11 @@ Inspect open PRs and safely land single PRs or PR stacks via `gh` and a scratch 
 
 ### Commands
 
+On a checkout with [integration batches](gate.md#integration-batches), both landing commands check the shared
+checkpoint before each merge into the stack or main. A blocked batch stops normal landings. For a reviewed
+corrective PR, use `land --batch-fix <exact-blocked-sha>` alongside the usual PR head pin. Fetch main and run
+`python -I tools/gate/batch.py --retry` afterwards. This exception is limited to single PRs.
+
 - **Inspect open PRs:**
   ```
   python -I tools/orch/merge.py status <owner/repo> [--base main] [--json]

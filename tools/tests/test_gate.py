@@ -213,7 +213,7 @@ class RegistryTest(unittest.TestCase):
             self.assertIn(e["runtime"]["kind"], ("dn2cpp", "prebuilt"), g)
             for name, r in e["routes"].items():
                 self.assertGreater(r["frames"], 0, name)
-                self.assertTrue(set(r["tier"].split()) <= {"fast", "full"}, name)
+                self.assertTrue(set(r["tier"].split()) <= {"smoke", "fast", "full"}, name)
                 self.assertTrue(r["tier"].split(), name)
 
     def test_local_entries_merge_over_the_tracked_ones(self):
