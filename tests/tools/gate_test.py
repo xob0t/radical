@@ -147,6 +147,29 @@ with tempfile.TemporaryDirectory() as tmp:
     expect(res["status"] == "DIFF" and res["first"] == 2 and any(n.startswith("run3:") for n in res["notes"])
            and "6017/6017/6461" in str(res["death"]), f"a moved run is a DIFF from its first differing frame: {res}")
 
+    # A route's expect: a run whose traces lack an expected line fails, even when both sides are identical.
+    def play(*lines):
+        return {"rc": 0, "log_lines": 10, "exceptions": 0, "traces": list(lines), "death": None, "state": [],
+                "shots": {}}
+    done = play("MRB_PLAY end Level 4-2 forced", "MRB_PLAY done levels=34 frame=33847")
+    stuck = play("MRB_PLAY end Level 4-1 forced")
+    route = {"expect": ["MRB_PLAY done levels=34"]}
+    res = gate.compare(done, done, route)
+    expect(res["status"] == "PASS", f"both sides reaching the expected line pass: {res}")
+    res = gate.compare(stuck, stuck, route)
+    expect(res["status"] == "FAIL" and any("base lacks expected" in n for n in res["notes"])
+           and any("candidate lacks expected" in n for n in res["notes"]),
+           f"two identical runs that miss the expected line fail: {res}")
+    res = gate.compare(done, stuck, route)
+    expect(res["status"] == "FAIL" and not any(n.startswith("base lacks") for n in res["notes"]),
+           f"a candidate that stops early fails: {res}")
+    res = gate.replay_result({("g", "r", f"run{i}"): stuck for i in (1, 2, 3)}, "g", "r", route, 3)
+    expect(res["status"] == "FAIL" and any(n.startswith("run1 lacks expected") for n in res["notes"]),
+           f"--replay fails runs that agree but miss the expected line: {res}")
+    res = gate.replay_result({("g", "r", "run1"): done, ("g", "r", "run2"): stuck}, "g", "r", route, 2)
+    expect(res["status"] == "FAIL" and any(n.startswith("run2:") and "run2 lacks expected" in n for n in res["notes"]),
+           f"--replay names the run that misses the expected line: {res}")
+
     # The base result cache's key: each field that decides a run's output moves it; the same inputs give the same key.
     rroot = tmp / "routes"
     rroot.mkdir()

@@ -826,8 +826,9 @@ def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, r
             files[k] = hashlib.sha256((Path(route_root) / route[k]).read_bytes()).hexdigest()[:16]
     return {"gate": run_code_version(), "exe": exe_key, "runtime": runtime_key(ga), "game_build": game_build,
             "schemas": schemas_id, "machine": machine, "game": game,
-            # tier and death (the expected baseline) don't change what a run does; compare() reads them afresh.
-            "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death")}, sort_keys=True),
+            # tier, death (the expected baseline) and expect don't change what a run does; compare() reads them afresh.
+            "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death", "expect")},
+                                sort_keys=True),
             "route_files": files,
             "env": json.dumps(entry.get("env", {}), sort_keys=True),
             "traces": entry.get("traces", []), "death_prefix": entry.get("death")}
@@ -997,17 +998,27 @@ def shot_frame(name):
     return int(m.group(1)) if m else None
 
 
-def compare(base, cand, route):
+def missing_expected(f, route):
+    """The route's `expect` lines that a run's traces lack: each entry must be a substring of one trace line (the
+    lines the game's `traces` prefixes pick). A route that two broken sides play alike still fails on them."""
+    return [e for e in route.get("expect") or [] if not any(e in t for t in f["traces"])]
+
+
+def compare(base, cand, route, sides=("base", "candidate")):
     """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs."""
     notes, firsts = [], []
     status = "PASS"
-    for side, f in (("base", base), ("candidate", cand)):
+    for side, f in zip(sides, (base, cand)):
         if f["rc"] != 0:
             status = "FAIL"
             notes.append(f"{side} exit {f['rc']}")
         if not f["log_lines"]:
             status = "FAIL"
             notes.append(f"{side} wrote no radical.log")
+        missing = missing_expected(f, route)
+        if missing:
+            status = "FAIL"
+            notes.append(f"{side} lacks expected " + ", ".join(f"'{e}'" for e in missing))
     if base["exceptions"] != cand["exceptions"]:
         notes.append(f"exceptions {base['exceptions']}→{cand['exceptions']}")
     tb, tc = base["traces"], cand["traces"]
@@ -1066,12 +1077,17 @@ def replay_result(facts, game, name, route, n):
     differing frame, and which runs differ."""
     first = facts[(game, name, "run1")]
     status, firsts, notes, deaths = "PASS", [], [], [first["death"]]
+    missing = missing_expected(first, route)
+    if missing:
+        status = "FAIL"
+        notes.append("run1 lacks expected " + ", ".join(f"'{e}'" for e in missing))
     for i in range(2, n + 1):
-        c = compare(first, facts[(game, name, f"run{i}")], route)
+        c = compare(first, facts[(game, name, f"run{i}")], route, sides=("run1", f"run{i}"))
         deaths.append(c["death"][1])
         if c["status"] != "PASS":
             status = "FAIL" if "FAIL" in (status, c["status"]) else "DIFF"
-            notes.append(f"run{i}: " + "; ".join(n_ for n_ in c["notes"] if not n_.startswith("base death")))
+            notes.append(f"run{i}: " + "; ".join(n_ for n_ in c["notes"]
+                                                 if not n_.startswith(("base death", "run1 "))))
             if c["first"] is not None:
                 firsts.append(c["first"])
     expect = route.get("death")
@@ -1141,6 +1157,8 @@ def colab_route(job):
     if r.get("death") and death[0] != r["death"]:
         notes.append(f"base death {death[0]} ≠ baseline {r['death']}")
     notes.append("colab (Linux, null renderer)")
+    if r.get("expect"):
+        notes.append("expect not checked on Colab")
     if status == "PASS" and (bad or not rep.get("traces_identical", True) or death[0] != death[1]):
         status = "DIFF"
     return {"status": status, "first": min(firsts) if firsts else None, "notes": notes, "death": death,
