@@ -2628,6 +2628,9 @@ void log_no_receiver(const std::string& name) {
 
 bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options) {
     if (name.empty()) return false;
+    // A prefab asset (a scene script's reference to it) is in no hierarchy: its scripts never woke, and Unity sends them
+    // nothing, without RequireReceiver's error (asset-object conformance probe).
+    if (go && go->persistent_asset) return false;
     bool received = false;
     if (go && !go->destroying && active_in_hierarchy(go)) {
         std::vector<int32_t> scripts;
