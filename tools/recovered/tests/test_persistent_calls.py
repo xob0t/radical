@@ -1,6 +1,7 @@
 """persistent_calls.py: a UnityEvent's persistent calls found in a serialized file's bytes, each kept on its target
-object's own type (a MonoBehaviour's MonoScript class, across files too), a targetless call on the type it names, and
-bytes shaped like a call without a type name ignored."""
+object's own type (a MonoBehaviour's MonoScript class, across files too), a targetless call on the type it names, a
+call without a type name (data upgraded from an older Unity) on its target's type, and bytes shaped like a call with
+neither a type name nor an object at its target ignored."""
 import struct
 import sys
 import tempfile
@@ -88,23 +89,35 @@ class PersistentCalls(unittest.TestCase):
             # An Object-mode call whose argument type lives in another module.
             event += call((0, 20), "Door, Assembly-CSharp", "SetAsset", mode=2,
                           arg_type="UnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule")
-            decoy = call((0, 7), "", "LooksLikeACall")  # no type name: another structure
+            # Data upgraded from a Unity older than m_TargetAssemblyTypeName (2020.2): no type name, a real target.
+            event2 = struct.pack("<i", 2)
+            event2 += call((0, 20), "", "Close")
+            event2 += call((1, 12), "", "SetSelected", mode=2, arg_type="UnityEngine.GameObject, UnityEngine")
+            decoy = call((0, 7), "", "LooksLikeACall")  # no type name, and no object at its target: another structure
+            decoy += call((0, 0), "", "NoTargetEither")
+            decoy += call((0, 22), "", "AnAssetName", mode=0)  # EventDefined on an engine object: another structure
+            decoy += struct.pack("<i", 3) + call((0, 20), "", "NotAWholeArray")  # a count of 3, one call
             (d / "level0").write_bytes(serialized_file([
                 (20, pc.MONO_BEHAVIOUR, monobehaviour((1, 11))),
-                (21, pc.MONO_BEHAVIOUR, monobehaviour((1, 11), event + decoy)),
+                (21, pc.MONO_BEHAVIOUR, monobehaviour((1, 11), event + decoy + event2)),
+                (22, 150, b"\0" * 16),  # PreloadData
             ], externals=["sharedassets0.assets"]))
             (d / "level0.resS").write_bytes(call((0, 0), "Never, Read", "Streams"))
 
             targets, unresolved = pc.scan(d)
             self.assertEqual(unresolved, [])
             self.assertEqual(sorted(targets), [
+                ("Assembly-CSharp", "Door", "Close"),
                 ("Assembly-CSharp", "Door", "Open"),
                 ("Assembly-CSharp", "Door", "SetAsset"),
                 ("Assembly-CSharp", "Door", "SetValue"),
                 ("Assembly-CSharp", "Game.Hooks", "Fire"),
                 ("Assembly-CSharp", "Game.UI.MenuButton", "Select"),
+                ("Assembly-CSharp", "Game.UI.MenuButton", "SetSelected"),
                 ("UnityEngine.UI", "UnityEngine.UI.Selectable", "Select"),
             ])
+            self.assertEqual(targets[("Assembly-CSharp", "Game.UI.MenuButton", "SetSelected")]["arg_types"],
+                             {"UnityEngine.GameObject, UnityEngine"})
             self.assertEqual(targets[("Assembly-CSharp", "Door", "Open")]["modes"], {"Bool"})
             self.assertEqual(targets[("Assembly-CSharp", "Door", "Open")]["arg_types"], set())
             self.assertEqual(targets[("Assembly-CSharp", "Door", "SetAsset")]["arg_types"],
@@ -117,7 +130,7 @@ class PersistentCalls(unittest.TestCase):
             self.assertIn(["Assembly-CSharp", "Game.UI.MenuButton", "Select", "Void", ""], rows)
             self.assertIn(["Assembly-CSharp", "Door", "SetAsset", "Object",
                            "UnityEngine.Playables.PlayableAsset, UnityEngine.CoreModule"], rows)
-            self.assertEqual(len(rows), 6)
+            self.assertEqual(len(rows), 8)
             self.assertIsNone(pc.uses_ui_toolkit(d))
 
     def test_uses_ui_toolkit_detects_monoscript(self):
