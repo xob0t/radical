@@ -13,12 +13,15 @@
 #include <mutex>
 
 #include "assets/settings.h"
+#include "core/animation_curve.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/object.h"
+#include "core/rect_offset.h"
 #include "core/unity_math.h"
 #include "core/profile.h"
 #include "player/active.h"
+#include "player/director.h"
 #include "player/player.h"
 #include "render/matrix.h"
 #include "render/renderer.h"

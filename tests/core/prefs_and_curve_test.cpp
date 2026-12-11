@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "bindings/marshal.h"
+#include "core/animation_curve.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/objects.h"

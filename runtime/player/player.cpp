@@ -17,6 +17,7 @@
 #include <tuple>
 #include <unordered_set>
 
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "animation/animation.h"
 #include "animation/data.h"
@@ -26,6 +27,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "audio/audio.h"
+#include "core/class_cache.h"
 #include "core/env_switch.h"
 #include "core/frame_counts.h"
 #include "core/log.h"
@@ -46,6 +48,7 @@
 #include "player/stats.h"
 #include "player/state_hash.h"
 #include "player/test_calls.h"
+#include "render/camera.h"
 #include "text/font.h"
 #include "player/timing.h"
 #include "render/line.h"

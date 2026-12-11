@@ -15,6 +15,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "particles/particles.h"
+#include "render/camera.h"
 #include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"

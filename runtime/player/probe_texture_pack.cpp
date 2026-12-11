@@ -96,6 +96,7 @@
 #ifdef __vita__
 #include "gfx/gxm/gxm.h"
 #endif
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/material.h"

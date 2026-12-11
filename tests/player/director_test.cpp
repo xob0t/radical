@@ -12,6 +12,7 @@
 #include <cstdio>
 
 #include "core/object.h"
+#include "player/director.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 

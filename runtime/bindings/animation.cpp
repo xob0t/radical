@@ -10,6 +10,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "player/active.h"

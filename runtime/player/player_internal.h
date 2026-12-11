@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "player/director.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 

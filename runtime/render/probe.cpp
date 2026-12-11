@@ -30,6 +30,7 @@
 #include "core/profile.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "render/camera.h"
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"

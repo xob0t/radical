@@ -23,6 +23,7 @@
 #include "core/object.h"
 #include "gfx/device.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/objects.h"

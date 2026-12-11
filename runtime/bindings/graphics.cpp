@@ -1,5 +1,6 @@
 // Icalls of Graphics (DrawMesh, DrawMeshNow, Blit) and the built-in pipeline's settings.
 #include "core/log.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"

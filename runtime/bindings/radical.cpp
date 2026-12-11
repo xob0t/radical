@@ -11,6 +11,7 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/trophy.h"
+#include "render/camera.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"

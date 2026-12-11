@@ -6,9 +6,12 @@
 #include <vector>
 
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
+#include "player/director.h"
+#include "render/camera.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/properties.h"

@@ -23,6 +23,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"

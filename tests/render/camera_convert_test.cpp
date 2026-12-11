@@ -11,6 +11,7 @@
 #include <cstdlib>
 
 #include "core/object.h"
+#include "render/camera.h"
 #include "test_env.h"
 #include "player/player.h"
 #include "render/objects.h"

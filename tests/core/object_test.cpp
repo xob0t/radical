@@ -16,12 +16,18 @@
 #include <thread>
 #include <type_traits>
 
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "animation/data.h"
+#include "core/animation_curve.h"
+#include "core/class_cache.h"
 #include "core/object.h"
 #include "core/profile.h"
 #include "core/property_name.h"
 #include "core/profile.h"
+#include "core/rect_offset.h"
+#include "player/director.h"
+#include "render/camera.h"
 
 namespace {
 

@@ -1,0 +1,119 @@
+// The animation system's native objects: AnimationClip, RuntimeAnimatorController (and AnimatorOverrideController) and
+// Animator. Their data and playing state are animation/data.h's and animation/animator.cpp's.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "core/object.h"
+
+namespace radical {
+
+namespace anim {
+struct ClipData;
+struct ControllerData;
+struct CompiledControllerBindings;
+struct AnimatorBindCache;
+struct AnimatorRuntime;
+struct TimelineRuntime;
+}  // namespace anim
+
+class AnimationClip final : public Object {
+public:
+    AnimationClip() : Object(ClassID::AnimationClip, DeferRegister{}) { register_object(); }
+    ~AnimationClip() override;
+    void on_retire() override;
+    float length = 0.0f;
+    float sample_rate = 60.0f;
+    bool legacy = false;
+    bool loop_time = false;
+    // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
+    std::shared_ptr<const anim::ClipData> data;
+};
+
+class RuntimeAnimatorController final : public Object {
+public:
+    explicit RuntimeAnimatorController(ClassID id = ClassID::AnimatorController) : Object(id, DeferRegister{}) {
+        register_object();
+    }
+    ~RuntimeAnimatorController() override;
+    void on_retire() override;
+
+    // Layers, state machines and parameters (animation/data.h); null for an override controller.
+    std::shared_ptr<const anim::ControllerData> data;
+    std::vector<AnimationClip*> clips;
+    // Cached deduplicated binding plan built on demand by animation/animator_binding.cpp; cleared on retire.
+    mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
+
+    // For AnimatorOverrideController (ClassID 221):
+    RuntimeAnimatorController* base_controller = nullptr;
+    std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+
+    // The state machines this controller plays: its own, or its base controller's (override controllers). Null when
+    // there are none.
+    const anim::ControllerData* effective_data() const;
+    // The clip a state's blend tree leaf plays: m_AnimationClips[clip_index] of the controller that owns the state
+    // machine, through every override on the way. Null when absent or destroyed.
+    AnimationClip* resolve_clip(uint32_t clip_index) const;
+    // Every clip the controller can play, overrides applied (AnimatorController.animationClips).
+    std::vector<AnimationClip*> all_clips() const;
+};
+
+class Animator final : public Behaviour {
+public:
+    Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
+    ~Animator() override;
+    void on_retire() override;
+    RuntimeAnimatorController* controller = nullptr;
+    // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
+    // reads as null instead of dangling.
+    int32_t avatar_id = 0;
+    Object* avatar() const;
+    void set_avatar(Object* o);
+    int32_t culling_mode = 0;  // AnimatorCullingMode: 0 AlwaysAnimate, 1 CullUpdateTransforms, 2 CullCompletely
+    int32_t update_mode = 0;   // AnimatorUpdateMode: 0 Normal, 1 Fixed (AnimatePhysics), 2 UnscaledTime
+    float speed = 1.0f;
+    bool apply_root_motion = false;
+    bool keep_state_on_disable = false;
+    bool write_defaults_on_disable = false;
+    bool fire_events = true;
+    bool log_warnings = true;
+
+    // The playing state: parameters, layer states, bindings to the scene (animation/animator.cpp). Made on first
+    // use and dropped when the controller changes or is destroyed.
+    std::shared_ptr<anim::AnimatorRuntime> runtime;
+    // Structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles, validated against
+    // root->subtree_structure_version, controller binding_plan, and global epochs.
+    std::shared_ptr<anim::AnimatorBindCache> bind_cache;
+    // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator_timeline.cpp), while one does.
+    std::shared_ptr<anim::TimelineRuntime> timeline;
+    // What they drove when the director let go of an Animator with a controller: the controller writes those
+    // properties' defaults when it next runs (animation/animator_timeline.cpp, release_timeline).
+    std::shared_ptr<anim::TimelineRuntime> released_timeline;
+
+    // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
+    void ensure_initialized();
+    // Slot inside animation/animator.cpp's active-animator index (-1 when absent).
+    int32_t active_slot = -1;
+    // Whether this Animator is currently counted toward the active-animator index's AnimatePhysics count.
+    bool active_is_fixed = false;
+};
+
+RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);
+template <>
+struct ObjectCastTraits<RuntimeAnimatorController> {
+    static bool matches(const Object* o) {
+        return o->class_id == ClassID::AnimatorController || o->class_id == ClassID::AnimatorOverrideController;
+    }
+    static RuntimeAnimatorController* cast(Object* o) {
+        return matches(o) ? static_cast<RuntimeAnimatorController*>(o) : nullptr;
+    }
+    static const RuntimeAnimatorController* cast(const Object* o) {
+        return matches(o) ? static_cast<const RuntimeAnimatorController*>(o) : nullptr;
+    }
+};
+RADICAL_OBJECT_CAST_CLASS_ID(Animator, ClassID::Animator);
+
+}  // namespace radical

@@ -17,6 +17,7 @@
 
 #include "assets/assets.h"
 #include "core/object.h"
+#include "render/camera.h"
 #include "test_env.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"

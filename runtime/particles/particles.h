@@ -44,6 +44,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/animation_curve.h"
 #include "core/math.h"
 #include "core/object.h"
 #include "render/sprite.h"

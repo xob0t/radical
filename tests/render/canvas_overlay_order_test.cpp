@@ -8,6 +8,7 @@
 
 #include "core/object.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/ui.h"
 
 namespace {

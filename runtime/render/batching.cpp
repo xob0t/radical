@@ -11,6 +11,7 @@
 
 #include "core/env_switch.h"
 #include "core/log.h"
+#include "render/camera.h"
 #include "render/lighting.h"
 #include "render/renderer.h"
 #include "render/renderer_internal.h"

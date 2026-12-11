@@ -27,6 +27,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "core/object.h"

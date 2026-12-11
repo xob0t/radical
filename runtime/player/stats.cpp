@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "animation/data.h"
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "audio/audio.h"
@@ -26,7 +27,9 @@
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#include "player/director.h"
 #include "player/frame_record.h"
+#include "render/camera.h"
 #include "render/geometry_pool.h"
 #include "render/line.h"
 #include "render/objects.h"

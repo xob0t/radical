@@ -63,6 +63,7 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
+#include "render/camera.h"
 #include "render/dxbc_scan.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"

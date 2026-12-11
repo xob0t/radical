@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/material.h"
 #include "render/properties.h"

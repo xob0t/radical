@@ -5,6 +5,9 @@
 // Everything else goes through icalls, so the layout is otherwise ours.
 //
 // A header that only names objects (pointers, class ids, find_object) includes core/object_fwd.h instead.
+// Subsystem objects live beside their subsystem: Camera in render/camera.h, PlayableDirector in player/director.h,
+// AnimationClip/RuntimeAnimatorController/Animator in animation/objects.h, ClassCache in core/class_cache.h, and the
+// managed AnimationCurve's and RectOffset's native sides in core/animation_curve.h and core/rect_offset.h.
 #pragma once
 
 #include <algorithm>
@@ -402,29 +405,6 @@ protected:
     Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
 };
 
-class Camera final : public Behaviour {
-public:
-    Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
-    ~Camera() override { begin_destroy(); }
-    float depth = 0;
-    float field_of_view = 60.0f;
-    float orthographic_size = 5;
-    bool orthographic = true;
-    float near_clip = 0.3f;
-    float far_clip = 1000;
-    int32_t clear_flags = 1;
-    uint32_t culling_mask = 0xffffffffu;
-    Color background{0, 0, 0, 0};
-    Rect rect{0, 0, 1, 1};
-    Object* target_texture = nullptr;
-    float aspect = 0;  // Camera.aspect a script set; 0 = implicit (the pixel rect's), as after ResetAspect
-    // Camera.allowHDR: with image effects, the camera draws into a half-float target where the device has them
-    // (render::camera_effect_format).
-    bool allow_hdr = true;
-    bool use_physical_properties = false;
-    Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
-};
-
 class MonoBehaviour final : public Behaviour {
 public:
     MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
@@ -453,186 +433,6 @@ public:
     // getter may run on another thread; only the main thread raises.
     std::atomic<bool> cancellation_token_created{false};
     std::atomic<bool> cancellation_raised{false};
-};
-
-struct NativeAnimationCurve;
-
-class PlayableDirector final : public Behaviour {
-public:
-    PlayableDirector() : Behaviour(ClassID::PlayableDirector, DeferRegister{}) { register_object(); }
-    ~PlayableDirector() override { begin_destroy(); }
-    int32_t playable_asset_id = 0;
-    int32_t initial_state = 1;  // 0 Paused, 1 Playing (playOnAwake)
-    int32_t wrap_mode = 2;      // 0 Hold, 1 Loop, 2 None
-    int32_t update_mode = 1;    // 0 DSPClock, 1 GameTime, 2 UnscaledGameTime, 3 Manual
-    double initial_time = 0.0;
-    double time = 0.0;
-    double duration = 0.0;
-    int32_t play_state = 0;     // 0 Paused, 1 Playing
-    bool graph_active = false;  // true from Play() until Stop(), including while Paused
-    // The PlayableGraph scripts reach through playableGraph: a new version each time a graph is made, so a handle to
-    // a destroyed graph stops being valid, and its root playable's speed (time moves by dt * speed; 0 holds it).
-    uint32_t graph_version = 0;
-    double root_speed = 1.0;
-    bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
-    bool started_initial = false;
-    bool tracks_parsed = false;
-    // The directors' pass (player.cpp's update_directors) it holds its start time on after Play(): Unity's director
-    // doesn't advance on its first update after Play, so time is 0 at LateUpdate on the frame it is played from
-    // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
-    // event.
-    int64_t hold_pass = -1;
-    // Play() made or restarted the graph and it hasn't been evaluated yet: Unity evaluates a played graph (its activation
-    // and animation tracks) in its first directors' pass (hold_pass), not inside Play().
-    bool eval_pending = false;
-
-    Object* playable_asset() const;
-    void set_playable_asset(Object* o);
-
-    // Keyed by instance_id so bindings never dangle across graveyard flushes or Transform->RectTransform upgrades.
-    struct SceneBinding {
-        int32_t key_id = 0;
-        int32_t value_id = 0;
-    };
-    std::vector<SceneBinding> scene_bindings;
-    // The exposed-reference table (ExposedReference.Resolve, GetReferenceValue): PropertyName id -> instance id.
-    struct ExposedReference {
-        int32_t name_id = 0;
-        int32_t value_id = 0;
-    };
-    std::vector<ExposedReference> exposed_references;
-
-    struct ActivationTrackState {
-        int32_t target_id = 0;
-        int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
-        bool initial_active = false;
-        bool captured_initial = false;
-        struct Clip {
-            double start = 0.0;
-            double end = 0.0;
-        };
-        std::vector<Clip> clips;
-    };
-    std::vector<ActivationTrackState> activation_tracks;
-    bool has_activation_track = false;  // any unmuted ActivationTrack, bound or not (director_advance)
-
-    // An AnimationTrack (TimelineClips of AnimationPlayableAssets, or its recorded infinite clip) and its override
-    // tracks, driving the Animator it is bound to.
-    struct AnimationClipState {
-        double start = 0.0, end = 0.0;  // timeline seconds
-        double clip_in = 0.0, time_scale = 1.0;
-        int32_t pre_mode = 0, post_mode = 0;  // TimelineClip.ClipExtrapolation: 0 None, 1 Hold, 2 Loop, 3 PingPong, 4 Continue
-        double pre_time = 0.0, post_time = 0.0;
-        double mix_in = 0.0, mix_out = 0.0;  // blend (or ease) durations
-        // The clip's authored mix curves (TimelineClip.mixInCurve / mixOutCurve); null: Timeline's defaults.
-        std::shared_ptr<NativeAnimationCurve> mix_in_curve, mix_out_curve;
-        int32_t clip_id = 0;                 // the AnimationClip
-        int32_t loop = 0;                    // AnimationPlayableAsset.LoopMode: 0 UseSourceAsset, 1 On, 2 Off
-        // Root transform offsets (the track's composed with the clip's, see anim::TimelineSample), when the track
-        // applies transform offsets; remove_start: AnimationPlayableAsset.removeStartOffset.
-        bool root_offset = false, remove_start = false;
-        Vector3 offset_pos{0, 0, 0};
-        Quaternion offset_rot{0, 0, 0, 1};
-        // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
-        bool infinite = false;
-        double reach() const { return start - pre_time; }  // the earliest time it contributes
-    };
-    struct AnimationTrackState {
-        int32_t animator_id = 0;
-        // [0] the track, then its override tracks in order; each layer's clips by reach().
-        std::vector<std::vector<AnimationClipState>> layers;
-    };
-    std::vector<AnimationTrackState> animation_tracks;
-};
-
-namespace anim {
-struct ClipData;
-struct ControllerData;
-struct CompiledControllerBindings;
-struct AnimatorBindCache;
-struct AnimatorRuntime;
-struct TimelineRuntime;
-}  // namespace anim
-
-class AnimationClip final : public Object {
-public:
-    AnimationClip() : Object(ClassID::AnimationClip, DeferRegister{}) { register_object(); }
-    ~AnimationClip() override;
-    void on_retire() override;
-    float length = 0.0f;
-    float sample_rate = 60.0f;
-    bool legacy = false;
-    bool loop_time = false;
-    // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
-    std::shared_ptr<const anim::ClipData> data;
-};
-
-class RuntimeAnimatorController final : public Object {
-public:
-    explicit RuntimeAnimatorController(ClassID id = ClassID::AnimatorController) : Object(id, DeferRegister{}) {
-        register_object();
-    }
-    ~RuntimeAnimatorController() override;
-    void on_retire() override;
-
-    // Layers, state machines and parameters (animation/data.h); null for an override controller.
-    std::shared_ptr<const anim::ControllerData> data;
-    std::vector<AnimationClip*> clips;
-    // Cached deduplicated binding plan built on demand by animation/animator_binding.cpp; cleared on retire.
-    mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
-
-    // For AnimatorOverrideController (ClassID 221):
-    RuntimeAnimatorController* base_controller = nullptr;
-    std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
-
-    // The state machines this controller plays: its own, or its base controller's (override controllers). Null when
-    // there are none.
-    const anim::ControllerData* effective_data() const;
-    // The clip a state's blend tree leaf plays: m_AnimationClips[clip_index] of the controller that owns the state
-    // machine, through every override on the way. Null when absent or destroyed.
-    AnimationClip* resolve_clip(uint32_t clip_index) const;
-    // Every clip the controller can play, overrides applied (AnimatorController.animationClips).
-    std::vector<AnimationClip*> all_clips() const;
-};
-
-class Animator final : public Behaviour {
-public:
-    Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
-    ~Animator() override;
-    void on_retire() override;
-    RuntimeAnimatorController* controller = nullptr;
-    // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
-    // reads as null instead of dangling.
-    int32_t avatar_id = 0;
-    Object* avatar() const;
-    void set_avatar(Object* o);
-    int32_t culling_mode = 0;  // AnimatorCullingMode: 0 AlwaysAnimate, 1 CullUpdateTransforms, 2 CullCompletely
-    int32_t update_mode = 0;   // AnimatorUpdateMode: 0 Normal, 1 Fixed (AnimatePhysics), 2 UnscaledTime
-    float speed = 1.0f;
-    bool apply_root_motion = false;
-    bool keep_state_on_disable = false;
-    bool write_defaults_on_disable = false;
-    bool fire_events = true;
-    bool log_warnings = true;
-
-    // The playing state: parameters, layer states, bindings to the scene (animation/animator.cpp). Made on first
-    // use and dropped when the controller changes or is destroyed.
-    std::shared_ptr<anim::AnimatorRuntime> runtime;
-    // Structural bind cache preserved across pooled SetActive(false)/SetActive(true) cycles, validated against
-    // root->subtree_structure_version, controller binding_plan, and global epochs.
-    std::shared_ptr<anim::AnimatorBindCache> bind_cache;
-    // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator_timeline.cpp), while one does.
-    std::shared_ptr<anim::TimelineRuntime> timeline;
-    // What they drove when the director let go of an Animator with a controller: the controller writes those
-    // properties' defaults when it next runs (animation/animator_timeline.cpp, release_timeline).
-    std::shared_ptr<anim::TimelineRuntime> released_timeline;
-
-    // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
-    void ensure_initialized();
-    // Slot inside animation/animator.cpp's active-animator index (-1 when absent).
-    int32_t active_slot = -1;
-    // Whether this Animator is currently counted toward the active-animator index's AnimatePhysics count.
-    bool active_is_fixed = false;
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
@@ -853,70 +653,6 @@ std::vector<T*> objects_of_class(ClassID id) {
     return out;
 }
 
-// Generation-keyed cache over objects_of_class<T>(id), returning an immutable shared_ptr snapshot.
-// Rebuilds only when class_generation(id) changes (an object of that class is made, destroyed, or retired).
-// Callers keep the returned shared_ptr alive across their loop so re-entrant creation/destruction cannot
-// invalidate the vector being iterated.
-template <class T>
-class ClassCache {
-public:
-    using Snapshot = std::shared_ptr<const std::vector<T*>>;
-
-    explicit ClassCache(ClassID id) : id_(id) {}
-
-    Snapshot get(bool* rebuilt = nullptr) { return get_impl(nullptr, nullptr, rebuilt); }
-
-    template <class Compare>
-    Snapshot get(Compare&& less, bool* rebuilt = nullptr) {
-        return get_impl(nullptr, &less, rebuilt);
-    }
-
-    // Zero-refcount read-only view for tight main-thread queries that neither invoke managed callbacks nor
-    // create/destroy objects while iterating.
-    const std::vector<T*>& view(bool* rebuilt = nullptr) { return *view_impl(nullptr, nullptr, rebuilt); }
-
-    template <class Compare>
-    const std::vector<T*>& view(Compare&& less, bool* rebuilt = nullptr) {
-        return *view_impl(nullptr, &less, rebuilt);
-    }
-
-    template <class Keep, class Compare>
-    Snapshot get_filtered(Keep&& keep, Compare&& less, bool* rebuilt = nullptr) {
-        return get_impl(&keep, &less, rebuilt);
-    }
-
-    uint64_t generation() const { return generation_; }
-
-private:
-    template <class KeepPtr, class ComparePtr>
-    const Snapshot& view_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
-        const uint64_t gen = class_generation(id_);
-        if (list_ && gen == generation_) {
-            if (rebuilt) *rebuilt = false;
-            return list_;
-        }
-        std::vector<T*> out = objects_of_class<T>(id_);
-        if constexpr (!std::is_same_v<KeepPtr, std::nullptr_t>) {
-            out.erase(std::remove_if(out.begin(), out.end(), [&](const T* o) { return !(*keep)(o); }), out.end());
-        }
-        if constexpr (!std::is_same_v<ComparePtr, std::nullptr_t>) {
-            std::sort(out.begin(), out.end(), *less);
-        }
-        generation_ = gen;
-        list_ = std::make_shared<const std::vector<T*>>(std::move(out));
-        if (rebuilt) *rebuilt = true;
-        return list_;
-    }
-
-    template <class KeepPtr, class ComparePtr>
-    Snapshot get_impl(KeepPtr keep, ComparePtr less, bool* rebuilt) {
-        return view_impl(keep, less, rebuilt);
-    }
-
-    ClassID id_;
-    uint64_t generation_ = ~uint64_t(0);
-    Snapshot list_;
-};
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
 struct ObjectTableMemory {
     HeapBytes slots;
@@ -1038,23 +774,7 @@ RADICAL_OBJECT_CAST_PRED(Component, class_is_component_base);
 RADICAL_OBJECT_CAST_PRED(Transform, class_is_transform_base);
 RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
 RADICAL_OBJECT_CAST_PRED(Behaviour, class_is_behaviour_base);
-RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
 RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
-RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
-RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);
-template <>
-struct ObjectCastTraits<RuntimeAnimatorController> {
-    static bool matches(const Object* o) {
-        return o->class_id == ClassID::AnimatorController || o->class_id == ClassID::AnimatorOverrideController;
-    }
-    static RuntimeAnimatorController* cast(Object* o) {
-        return matches(o) ? static_cast<RuntimeAnimatorController*>(o) : nullptr;
-    }
-    static const RuntimeAnimatorController* cast(const Object* o) {
-        return matches(o) ? static_cast<const RuntimeAnimatorController*>(o) : nullptr;
-    }
-};
-RADICAL_OBJECT_CAST_CLASS_ID(Animator, ClassID::Animator);
 RADICAL_OBJECT_CAST_CLASS_ID(GameObject, ClassID::GameObject);
 
 template <class T>
@@ -1077,105 +797,6 @@ template <class T>
 T* object_cast(intptr_t ptr) {
     return fast_object_cast<T>(object_from_ptr(ptr));
 }
-
-// Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).
-struct NativeRectOffset {
-    int32_t left = 0;
-    int32_t right = 0;
-    int32_t top = 0;
-    int32_t bottom = 0;
-};
-NativeRectOffset* create_rect_offset(int32_t left = 0, int32_t right = 0, int32_t top = 0, int32_t bottom = 0);
-NativeRectOffset* rect_offset_from_ptr(intptr_t ptr);
-void destroy_rect_offset(intptr_t ptr);
-
-// Native backing for UnityEngine.AnimationCurve (referenced via managed m_Ptr).
-struct NativeKeyframe {
-    float time = 0.0f;
-    float value = 0.0f;
-    float in_tangent = 0.0f;
-    float out_tangent = 0.0f;
-    int32_t weighted_mode = 0;
-    float in_weight = 0.0f;
-    float out_weight = 0.0f;
-};
-static_assert(sizeof(NativeKeyframe) == 28, "UnityEngine.Keyframe layout");
-
-// Lightweight reader-writer lock satisfying Lockable + SharedLockable.
-// Used by NativeAnimationCurve so uncontended Evaluate() calls take a single atomic fetch_add/fetch_sub
-// instead of a pthread/Vita lwmutex lock, while rare writers stay strictly exclusive.
-// Under contention, spins a bounded number of iterations and then blocks on a striped wait table
-// (untimed condition variable wait — safe under PS Vita's strict priority scheduler and avoids
-// Vita's pthread_cond_timedwait clock mismatch).
-struct SpinRwMutex {
-    static constexpr uint32_t kWriter = 1u;
-    static constexpr uint32_t kWaiters = 2u;
-    static constexpr uint32_t kReaderUnit = 4u;
-
-    std::atomic<uint32_t> state{0};  // bit 0: writer active; bit 1: waiters parked; bits 2..31: active reader count
-
-    void lock() {
-        uint32_t expected = 0;
-        if (state.compare_exchange_strong(expected, kWriter, std::memory_order_acquire, std::memory_order_relaxed))
-            return;
-        lock_slow();
-    }
-    bool try_lock() {
-        uint32_t expected = state.load(std::memory_order_relaxed);
-        while ((expected & ~kWaiters) == 0u) {
-            if (state.compare_exchange_weak(expected, expected | kWriter, std::memory_order_acquire,
-                                            std::memory_order_relaxed))
-                return true;
-        }
-        return false;
-    }
-    void unlock() {
-        const uint32_t prev = state.fetch_sub(kWriter, std::memory_order_release);
-        if ((prev & kWaiters) != 0u) wake_waiters();
-    }
-
-    void lock_shared() {
-        const uint32_t prev = state.fetch_add(kReaderUnit, std::memory_order_acquire);
-        if ((prev & kWriter) == 0u) return;
-        lock_shared_slow();
-    }
-    void unlock_shared() {
-        const uint32_t prev = state.fetch_sub(kReaderUnit, std::memory_order_release);
-        if ((prev & ~kWriter) == (kReaderUnit | kWaiters)) wake_waiters();
-    }
-
-private:
-    void lock_slow() noexcept;
-    void lock_shared_slow() noexcept;
-    void wake_waiters() noexcept;
-};
-
-struct NativeAnimationCurve {
-    using Mutex = SpinRwMutex;
-    // Unity marks AnimationCurve bindings thread-safe; guard writes with `mutex` (exclusive) and
-    // reads with `mutex.lock_shared()` or exclusive `mutex`.
-    mutable Mutex mutex;
-    std::vector<NativeKeyframe> keys;
-    int32_t pre_wrap_mode = 8;   // UnityEngine.WrapMode.ClampForever
-    int32_t post_wrap_mode = 8;  // UnityEngine.WrapMode.ClampForever
-    int32_t rotation_order = 4;
-    std::atomic<bool> alive{true};
-
-    NativeAnimationCurve() = default;
-    NativeAnimationCurve(const NativeAnimationCurve&) = delete;
-    NativeAnimationCurve& operator=(const NativeAnimationCurve&) = delete;
-
-    float evaluate(float time) const;
-    float evaluate_unlocked(float time) const;
-    int32_t add_key(const NativeKeyframe& key);
-    int32_t add_key_locked(const NativeKeyframe& key);
-};
-NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
-                                             int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
-std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr);
-float evaluate_animation_curve(intptr_t ptr, float time);
-NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
-void destroy_animation_curve(intptr_t ptr);
 
 // TEST-ONLY (tests/core/object_test.cpp): suppresses the debug assert for destroying an Object while holding
 // an ObjectSnapshot so the AB-BA deadlock-avoidance test can run in Debug builds.

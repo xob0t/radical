@@ -7,12 +7,15 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "player/director.h"
 #include "player/report.h"
+#include "render/camera.h"
 #include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"

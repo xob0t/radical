@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "assets/assets.h"
+#include "core/class_cache.h"
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "player/active.h"

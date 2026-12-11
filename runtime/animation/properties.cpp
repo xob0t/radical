@@ -4,6 +4,7 @@
 #include <string>
 
 #include "animation/animation.h"
+#include "render/camera.h"
 #include "render/line.h"
 #include "render/objects.h"
 #include "render/sprite.h"

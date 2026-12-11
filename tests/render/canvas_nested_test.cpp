@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "core/object.h"
+#include "render/camera.h"
 #include "render/ui.h"
 
 namespace {

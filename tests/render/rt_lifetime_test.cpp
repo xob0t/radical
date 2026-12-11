@@ -12,6 +12,7 @@
 
 #include "assets/settings.h"
 #include "gfx/device.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
