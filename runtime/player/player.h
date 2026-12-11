@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "core/math.h"
 #include "core/object_fwd.h"
 #include "scripting/il2cpp_api.h"
@@ -339,6 +340,13 @@ void reload_player_prefs();
 
 // The swap interval for presents (timing.h): vSyncCount, or 0 when the frame loop paces itself.
 int present_interval();
+
+// Tables the player keeps for its scripts, for the stats log's breakdown: GameObject.Find's name index, and the script
+// lists (the execution-order list and its per-message lists, the tick lists, the pending Starts and Destroys).
+struct TableMemory {
+    HeapBytes find_index, script_lists;
+};
+TableMemory table_memory();
 
 // Runs the game: the first scene from the data, Awake/OnEnable/Start, then `frames` frames. Without open game
 // data it fails (exit 1) before any script runs.

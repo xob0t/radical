@@ -28,6 +28,8 @@
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/director.h"
+#include "player/first_use.h"
+#include "player/player.h"
 #include "player/frame_record.h"
 #include "render/camera.h"
 #include "render/geometry_pool.h"
@@ -733,7 +735,15 @@ void log_memory(const char* when) {
     const audio::MemoryStats aum = audio::memory_stats();
     const managed::WrapperCounts wc = managed::wrapper_counts();
     const double wrapper_bytes = double(wc.slots) * sizeof(void*) + double(wc.handles) * sizeof(void*);
-    const double audio_bytes = double(aum.in_memory_bytes + aum.read_ahead_bytes);
+    const double audio_bytes =
+        double(aum.in_memory_bytes + aum.read_ahead_bytes + aum.fsb5_bank_bytes + aum.reverb_bytes);
+    // Tables the engine keeps for the run, beside the objects (each a few hundred KiB at most on a big scene).
+    const player::TableMemory ptm = player::table_memory();
+    const HeapBytes first_use_list = first_use::list_memory();
+    const HeapBytes physics_steps = physics2d::step_cache_memory();
+    const HeapBytes particle_plays = particles::identity_plays_memory();
+    const size_t tables_cost =
+        ptm.find_index.cost + ptm.script_lists.cost + first_use_list.cost + physics_steps.cost + particle_plays.cost;
     const double db_cache_structs_mib = mib(double(dbm.cached_structs.cost));
     const double db_cache_raw_mib = mib(double(dbm.cached_raw_blobs.cost));
     const double asset_tables_mib = mib(double(atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.exec_order.cost));
@@ -744,7 +754,7 @@ void log_memory(const char* when) {
         mib(double(dbm.file_index.cost + dbm.file_types.cost + dbm.file_read_caches.cost + dbm.schemas.cost +
                    dbm.programs.cost + dbm.cached_structs.cost + dbm.cached_raw_blobs.cost + dbm.resource_index.cost +
                    dbm.scratch.cost + atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.field_results.cost +
-                   atm.exec_order.cost + ot_total.cost + objects_total.cost + blobs.heap.cost)) +
+                   atm.exec_order.cost + ot_total.cost + objects_total.cost + blobs.heap.cost + tables_cost)) +
         mib(audio_bytes + wrapper_bytes) + (gc_heap > 0 ? mib(double(gc_heap)) : 0.0);
     const double private_mib = pm.private_bytes >= 0 ? mib(double(pm.private_bytes)) : -1.0;
     const double avg_obj = live_objs.empty() ? 0.0 : double(objects_total.cost) / double(live_objs.size());
@@ -767,6 +777,13 @@ void log_memory(const char* when) {
          mib(double(aum.read_ahead_bytes)), mib(wrapper_bytes), wc.kept, wc.slots, wc.handles,
          gc_heap > 0 ? mib(double(gc_heap)) : 0.0, gc_used > 0 ? mib(double(gc_used)) : 0.0, accounted_mib,
          private_mib, private_mib >= 0 ? private_mib - accounted_mib : 0.0);
+
+    RLOG("mem",
+         "%s tables: first_use_list %.2f MiB, find_index %.2f MiB, script_lists %.2f MiB, physics_step_caches %.2f MiB, "
+         "particle_seed_plays %.2f MiB, audio bank headers %.2f MiB (%zu banks), reverb delays %.2f MiB",
+         when, mib(double(first_use_list.cost)), mib(double(ptm.find_index.cost)), mib(double(ptm.script_lists.cost)),
+         mib(double(physics_steps.cost)), mib(double(particle_plays.cost)), mib(double(aum.fsb5_bank_bytes)),
+         aum.fsb5_banks, mib(double(aum.reverb_bytes)));
 
     std::vector<std::pair<ClassID, HeapBytes>> ranked(class_bytes.begin(), class_bytes.end());
     std::sort(ranked.begin(), ranked.end(),

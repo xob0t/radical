@@ -286,9 +286,12 @@ inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed 
 
 // The order of the per-frame lists (FixedUpdate, Update, LateUpdate, OnRenderObject): execution order, then the order
 // the scripts were enabled (Unity appends a script to its list when it is enabled; MonoBehaviour::enable_seq).
+// Serial-number order of two enable_seq values (they wrap at 2^32).
+inline bool enable_seq_before(uint32_t a, uint32_t b) { return int32_t(a - b) < 0; }
+
 inline bool script_order_less(const MonoBehaviour* a, const MonoBehaviour* b) {
     if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
-    if (a->enable_seq != b->enable_seq) return a->enable_seq < b->enable_seq;
+    if (a->enable_seq != b->enable_seq) return enable_seq_before(a->enable_seq, b->enable_seq);
     return a->creation < b->creation;
 }
 
@@ -302,7 +305,7 @@ inline bool activation_order_less(const MonoBehaviour* a, const MonoBehaviour* b
 }
 
 // MonoBehaviour::enable_seq's source. A tick pass calls only the scripts enabled before it started.
-uint64_t g_enable_seq = 0;
+uint32_t g_enable_seq = 0;
 
 constexpr uint8_t kTickBitFixedUpdate = 1u << 0;
 constexpr uint8_t kTickBitUpdate = 1u << 1;
@@ -920,12 +923,12 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
     const bool from_tick = (tick != nullptr);
     // A script enabled again during this pass (disabled and enabled, or its GameObject deactivated and activated)
     // waits for the next one, as in Unity: it left the list and joins it at the end.
-    const uint64_t pass_enable_seq = g_enable_seq;
+    const uint32_t pass_enable_seq = g_enable_seq;
 
     for (const DispatchEntry& e : *list) {
         MonoBehaviour* mb = e.mb;
         if (from_tick) {
-            if (!mb->enabled_active || mb->destroying || mb->destroyed || mb->enable_seq > pass_enable_seq)
+            if (!mb->enabled_active || mb->destroying || mb->destroyed || enable_seq_before(pass_enable_seq, mb->enable_seq))
                 [[unlikely]] continue;
             // Enabled since the last Start pass (from a WaitForFixedUpdate coroutine, a coroutine after Update, a
             // PlayerLoop system): Unity starts it here, just before its first message of this pass.
@@ -4180,6 +4183,25 @@ int run(const Options& options) {
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;
+}
+
+TableMemory table_memory() {
+    TableMemory m;
+    m.find_index.add(vector_heap_bytes(g_find.named));
+    m.find_index.add(vector_heap_bytes(g_find.unnamed));
+    HeapBytes& sc = m.script_lists;
+    if (g_script_order.all) sc.add(vector_heap_bytes(*g_script_order.all));
+    sc.add(vector_heap_bytes(g_script_order.by_message));
+    for (const auto& [message, list] : g_script_order.by_message)
+        if (list) sc.add(vector_heap_bytes(*list));
+    for (const ActiveTickList* t : {&g_tick_lists.fixed_update, &g_tick_lists.update, &g_tick_lists.late_update,
+                                    &g_tick_lists.on_render_object}) {
+        sc.add(vector_heap_bytes(t->entries));
+        if (t->snapshot) sc.add(vector_heap_bytes(*t->snapshot));
+    }
+    sc.add(vector_heap_bytes(g_pending_starts));
+    sc.add(vector_heap_bytes(g_pending_destroys));
+    return m;
 }
 
 }  // namespace radical::player

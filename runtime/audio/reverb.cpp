@@ -2,6 +2,7 @@
 #include "audio/reverb.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -25,6 +26,8 @@ constexpr float kLateLevel = 0.55f;
 // The early reflections' level against the late reverb's.
 constexpr float kEarlyLevel = 0.6f;
 constexpr float kSilent = 1e-5f;  // -100 dB
+
+std::atomic<size_t> g_live_bytes{0};  // Reverb::live_bytes
 
 float clampf(float v, float lo, float hi, float fallback) { return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback; }
 
@@ -87,9 +90,14 @@ Reverb::Reverb(int rate, const ReverbParams& p, bool off) : off_(off), rate_(rat
         d += ap_[i].len;
     }
     configure(p);
+    g_live_bytes.fetch_add(delay_bytes(), std::memory_order_relaxed);
 }
 
-Reverb::~Reverb() = default;
+Reverb::~Reverb() {
+    if (!off_) g_live_bytes.fetch_sub(delay_bytes(), std::memory_order_relaxed);
+}
+
+size_t Reverb::live_bytes() { return g_live_bytes.load(std::memory_order_relaxed); }
 
 size_t Reverb::delay_bytes() const {
     size_t n = size_t(pre_len_);

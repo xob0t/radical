@@ -550,7 +550,7 @@ bool load_scene(int index, LoadedScene& out) {
                 if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
                     if (auto* mb = fast_object_cast<MonoBehaviour>(obj)) {
                         // Unity's instance IDs of loaded objects rise in file order (MonoBehaviour::load_order).
-                        static uint64_t next_load_order = 0;
+                        static uint32_t next_load_order = 0;
                         mb->load_order = ++next_load_order;
                         out.scripts.push_back(mb);
                     }

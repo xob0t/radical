@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "core/animation_curve.h"
+#include "core/heap_bytes.h"
 #include "core/math.h"
 #include "core/object.h"
 #include "render/sprite.h"
@@ -569,6 +570,8 @@ void step(ParticleSystem* ps, float dt);
 // The run seed useAutoRandomSeed systems' seeds are made from, and forgets how many times each has played (tests
 // reset it).
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
+// The plays counted per hierarchy place for the auto seeds (for the stats log's breakdown).
+HeapBytes identity_plays_memory();
 
 // Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).
 const std::vector<ParticleSystem*>& nonempty_systems();

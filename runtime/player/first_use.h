@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "serialize/object_handle.h"
 
 namespace radical {
@@ -79,6 +80,9 @@ private:
 
 // Whether a trace is being written (RADICAL_FIRST_USE_TRACE): hot paths check this before they call in.
 bool tracing_variants();
+
+// The first-use list as held in memory (for the stats log's breakdown).
+HeapBytes list_memory();
 
 // Around a shader variant's first materialization (render/shader.cpp): the shader object, the pass of its active
 // subshader, the stage (gfx::Stage) and the variant's keywords. done(): it was made (else no row).

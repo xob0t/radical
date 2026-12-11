@@ -57,6 +57,8 @@ public:
     static int pre_capacity_for(int rate, const ReverbParams& p, bool off = false);
     // Bytes its delays hold.
     size_t bytes() const { return off_ ? 0 : delay_bytes(); }
+    // Bytes the delays of every Reverb alive hold (any thread).
+    static size_t live_bytes();
 
 private:
     struct OnePole {
