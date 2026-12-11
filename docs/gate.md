@@ -220,9 +220,12 @@ reach a boss either), both from the base side's cached GameAssembly (`keep` and 
 (`<worktrees>/<port>/gate-<commit>`) that nothing rebuilds. So a Colab run never reads the gate's `gate-src`
 worktrees, which another gate may be resetting or rebuilding. The base side's GameAssembly is built here once when it
 isn't cached. Rubinite's full tier on Colab: about 22 minutes with 2 jobs, most of it waiting for a VM; each route is
-2 to 8 minutes, and the base side comes from the Colab tool's baseline cache when it has run before. The Colab tool reuses a port's `work/recovered/*/linked` only when its
-`link-provenance.json` names the current game pack; a `linked/` made before a game update is rebuilt, or refused when
-given with `--linked`.
+2 to 8 minutes, and the base side comes from the Colab tool's baseline cache when it has run before. The Colab tool reuses a port's `work/recovered/*/linked` only when Radical's own pipeline would
+accept it: it runs `tools/recovered/build.py`'s record checks on that folder (the recover → repair → link chain, the
+game pack digest, which covers the port's compat sources, rules and passes, and the SHA-256 of every linked DLL). A
+stale `linked/` (a game update, or a change to the port's own code) is relinked from the first stale stage, or refused
+with the reason when given with `--linked`. The gate's own kept copy has only its `link-provenance.json`, so it gets
+that record's checks.
 
 ## Tiers
 
