@@ -1,0 +1,5 @@
+{
+  "probe": "particle-mesh",
+  "case": "mesh",
+  "fps": 50
+}

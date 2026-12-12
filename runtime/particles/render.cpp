@@ -1,7 +1,8 @@
 // Drawing a ParticleSystemRenderer: one quad per particle, built on the CPU in world space and sent as one transient
 // draw (render/renderer.h), the path SpriteRenderer uses. Billboard (view, world, local and facing alignment),
-// stretched, horizontal and vertical billboards; sort modes; texture sheet animation (grid and sprites); size, colour
-// and rotation over lifetime and by speed; renderer flip, pivot and min/max particle size.
+// stretched, horizontal and vertical billboards, and meshes (the renderer's mesh per particle); sort modes; texture
+// sheet animation (grid and sprites); size, colour and rotation over lifetime and by speed; renderer flip, pivot and
+// min/max particle size.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -208,6 +209,81 @@ std::vector<uint16_t> g_indices;
 ScratchBuf<SortKey> g_keys;  // (sort key, particle index): sorted in place, no zero-init
 ScratchBuf<ParticleVert> g_verts;
 ScratchBuf<ParticleVert24> g_verts24;
+
+// Mesh render mode: the renderer's mesh, read once per mesh state (instance id and revision). Each particle draws
+// its triangles (submesh 0) in the particle's billboard basis, as Unity does: a vertex at (x, y, z) sits at the
+// particle centre + x * size.x along the basis' right, y * size.y along its up and z * size.z towards the camera, so
+// a mesh whose vertices span -0.5..0.5 covers what a billboard of that size covers. Its UV0 is mapped into the
+// particle's texture sheet frame. Mesh vertex colours are not applied (the particle's colour is).
+struct MeshTemplate {
+    int32_t mesh_id = 0;
+    uint64_t revision = 0;
+    bool ok = false;
+    bool has_z = false;
+    std::vector<Vector3> pos;
+    std::vector<Vector2> uv;
+    std::vector<uint16_t> indices;
+    size_t nv() const { return pos.size(); }
+};
+// The last few meshes drawn (a scene rarely has more than a handful of particle meshes), least recently used out.
+constexpr size_t kMeshTemplates = 8;
+MeshTemplate g_mesh_templates[kMeshTemplates];
+uint64_t g_mesh_template_use[kMeshTemplates] = {};
+uint64_t g_mesh_template_clock = 0;
+ScratchBuf<uint16_t> g_mesh_indices;
+
+const MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
+    render::Mesh* m = r->mesh_id ? fast_object_cast<render::Mesh>(find_object(r->mesh_id)) : nullptr;
+    if (!m || m->is_destroyed()) return nullptr;
+    size_t slot = 0;
+    for (size_t i = 0; i < kMeshTemplates; i++) {
+        const MeshTemplate& c = g_mesh_templates[i];
+        if (c.mesh_id == m->instance_id && c.revision == m->revision()) {
+            g_mesh_template_use[i] = ++g_mesh_template_clock;
+            return c.ok ? &c : nullptr;
+        }
+        if (g_mesh_template_use[i] < g_mesh_template_use[slot]) slot = i;
+    }
+    g_mesh_template_use[slot] = ++g_mesh_template_clock;
+    MeshTemplate& t = g_mesh_templates[slot];
+    t = MeshTemplate{};
+    t.mesh_id = m->instance_id;
+    t.revision = m->revision();
+    std::vector<uint8_t> pos_bytes, uv_bytes;
+    std::vector<uint32_t> idx;
+    const int nv = m->vertex_count();
+    const int topo = m->topology(0);
+    if (nv <= 0 || nv > 65535 || !m->has_cpu_data() || (topo != 0 && topo != 2) ||
+        !m->read_channel(0, gfx::AttribFormat::Float32, 3, pos_bytes) ||
+        !m->read_indices(0, true, idx) || pos_bytes.size() != size_t(nv) * sizeof(Vector3)) {
+        RWARN_ONCE("particles", "ParticleSystemRenderer mesh '%s' can't be drawn as particles (%d vertices, topology %d, "
+                   "CPU data %d); the particles draw nothing",
+                   m->name.c_str(), nv, topo, int(m->has_cpu_data()));
+        return nullptr;
+    }
+    t.pos.resize(size_t(nv));
+    std::memcpy(t.pos.data(), pos_bytes.data(), pos_bytes.size());
+    t.uv.assign(size_t(nv), Vector2{0, 0});
+    if (m->has_channel(4) && m->read_channel(4, gfx::AttribFormat::Float32, 2, uv_bytes) &&
+        uv_bytes.size() == size_t(nv) * sizeof(Vector2))
+        std::memcpy(t.uv.data(), uv_bytes.data(), uv_bytes.size());
+    for (const Vector3& p : t.pos)
+        if (p.z != 0.0f) t.has_z = true;
+    if (topo == 2) {  // quads: two triangles each
+        for (size_t q = 0; q + 3 < idx.size(); q += 4) {
+            const uint32_t a = idx[q], b = idx[q + 1], c2 = idx[q + 2], d = idx[q + 3];
+            for (uint32_t v : {a, b, c2, a, c2, d}) t.indices.push_back(uint16_t(v));
+        }
+    } else {
+        t.indices.reserve(idx.size() - idx.size() % 3);
+        for (size_t i = 0; i + 2 < idx.size(); i += 3)
+            for (int k = 0; k < 3; k++) t.indices.push_back(uint16_t(idx[i + size_t(k)]));
+    }
+    for (uint16_t v : t.indices)
+        if (v >= nv) return nullptr;
+    t.ok = !t.indices.empty();
+    return t.ok ? &t : nullptr;
+}
 
 // Shared static quad index buffer (0,1,2, 0,2,3, ...), allocated once in render::geometry pool.
 struct QuadIndexCache {
@@ -630,11 +706,13 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
 
 namespace {
 
-// Appends one quad per particle (4 interleaved vertices) in world space to `out_verts`, facing `cam`.
-// Returns the first sprite of a Sprites-mode texture sheet (its texture draws), or null.
+// Appends one quad per particle (4 interleaved vertices) in world space to `out_verts`, facing `cam`; with `mt`
+// (Mesh render mode), the mesh's vertices per particle instead (MeshTemplate). Returns the first sprite of a
+// Sprites-mode texture sheet (its texture draws), or null.
 template <typename VertT>
 const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
-                                        const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts) {
+                                        const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts,
+                                        const MeshTemplate* mt = nullptr) {
     constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
     const SystemConfig& c = ps->cfg();
     const size_t n = std::min<size_t>(ps->particles.size(), max_count);
@@ -723,7 +801,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         (size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()))) ||
         (sheet && frames > 1 && ts.time_mode != 1 && ts.time_mode != 2);
 
-    const bool has_minmax = (r->max_particle_size > 0.0f || r->min_particle_size > 0.0f);
+    // Min and max particle size apply to billboards only (Unity: not in Mesh mode).
+    const bool has_minmax = !mt && (r->max_particle_size > 0.0f || r->min_particle_size > 0.0f);
     const float ortho_vh = cam.ortho ? 2.0f * cam.ortho_size : 0.0f;
     const float ortho_hi = r->max_particle_size * ortho_vh;
     const float ortho_lo = r->min_particle_size * ortho_vh;
@@ -766,12 +845,13 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 break;
         }
     }
-    const bool xy_billboard = !stretched && !per_particle_facing &&
+    const bool xy_billboard = !mt && !stretched && !per_particle_facing &&
                               base_right.x == 1.0f && base_right.y == 0.0f && base_right.z == 0.0f &&
                               base_up.x == 0.0f && base_up.y == 1.0f && base_up.z == 0.0f;
 
     const size_t base_verts = out_verts.size();
-    out_verts.set_size_uninit(base_verts + n * 4);
+    const size_t verts_per = mt ? mt->nv() : 4;
+    out_verts.set_size_uninit(base_verts + n * verts_per);
     VertT* dst = out_verts.data() + base_verts;
 
     const Particle* const particles = ps->particles.data();
@@ -1019,6 +1099,28 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             if (ox != 0.0f) center = center + rr * (sx * ox);
             if (oy != 0.0f) center = center + uu * (sy * oy);
         }
+        if (mt) {
+            // ax and ay are half the particle's size along the basis: a mesh vertex x of 0.5 lands where the
+            // billboard's right edge would.
+            const float du = u1 - u0, dv = v1 - v0;
+            Vector3 az{0, 0, 0};
+            if (mt->has_z) {
+                const float sz = c.main.size3d ? p.start_size.z * std::fabs(f.scale.z) : sx;
+                const Vector3 n3 = cross(ax, ay);
+                const float nl = length(n3);
+                if (nl > 0.0f) az = n3 * (sz / nl);
+            }
+            const Vector3* mp = mt->pos.data();
+            const Vector2* muv = mt->uv.data();
+            for (size_t v = 0; v < verts_per; v++) {
+                const Vector3 q = mp[v];
+                Vector3 pos = center + ax * (2.0f * q.x) + ay * (2.0f * q.y);
+                if (q.z != 0.0f) pos = pos + az * q.z;
+                dst[v] = {pos, out_col, {u0 + muv[v].x * du, v0 + muv[v].y * dv}};
+            }
+            dst += verts_per;
+            continue;
+        }
         const Vector3 c_m_ax = center - ax;
         const Vector3 c_p_ax = center + ax;
         dst[0] = {c_m_ax - ay, out_col, {u0, v0}};
@@ -1031,16 +1133,29 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     return first_sprite;
 }
 
+// Submits particle vertices (one stream, ParticleVert or ParticleVert24) with 16-bit indices: the shared quad index
+// buffer for `quads` quads, or `mesh_indices` (Mesh render mode) when given.
 void submit_particle_verts(render::Material* mat, render::Texture* override_tex, const render::PropertySheet* pb,
-                           const void* verts_data, size_t vert_stride, bool packed_color, size_t quads) {
-    if (quads == 0 || !mat) return;
+                           const void* verts_data, size_t vert_stride, bool packed_color, size_t quads,
+                           size_t mesh_verts = 0, const uint16_t* mesh_indices = nullptr, size_t mesh_index_count = 0) {
+    if (!mat) return;
+    if (mesh_indices ? (mesh_verts == 0 || mesh_index_count == 0) : quads == 0) return;
     gfx::Buffer* vb = nullptr;
     uint32_t vb_off = 0;
     gfx::Buffer* ib = nullptr;
     uint32_t first_index = 0;
-    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, verts_data, quads * 4 * vert_stride, vb, vb_off) ||
-        !get_quad_index_buffer(quads, ib, first_index))
+    const size_t verts = mesh_indices ? mesh_verts : quads * 4;
+    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, verts_data, verts * vert_stride, vb, vb_off))
         return;
+    if (mesh_indices) {
+        uint32_t ib_off = 0;
+        if (!render::upload_transient_bytes(gfx::BufferKind::Index, mesh_indices, mesh_index_count * sizeof(uint16_t),
+                                            ib, ib_off))
+            return;
+        first_index = ib_off / 2;
+    } else if (!get_quad_index_buffer(quads, ib, first_index)) {
+        return;
+    }
 
     static const gfx::VertexAttrib kParticleAttribsF32[3] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
@@ -1060,7 +1175,7 @@ void submit_particle_verts(render::Material* mat, render::Texture* override_tex,
     call.index_buffer = ib;
     call.index32 = false;
     call.first_index = first_index;
-    call.index_count = uint32_t(quads * 6);
+    call.index_count = uint32_t(mesh_indices ? mesh_index_count : quads * 6);
     call.topology = gfx::Topology::Triangles;
 
     const bool has_pb = pb && !pb->all().empty();
@@ -1078,6 +1193,41 @@ void submit_particle_verts(render::Material* mat, render::Texture* override_tex,
     if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
     if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
     render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
+}
+
+// Mesh render mode: the renderer's mesh per particle, as many particles as 16-bit indices reach in one draw (the
+// first ones in draw order; a mesh of 4 vertices reaches 16,383, as quads do).
+template <typename VertT>
+void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
+                              const Frame& f, const CameraBasis& cam, const MeshTemplate& mt, ScratchBuf<VertT>& verts) {
+    const size_t nv = mt.nv();
+    const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
+    if (max_particles == 0) return;
+    verts.clear();
+    const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, max_particles, verts, &mt);
+    const size_t drawn = verts.size() / nv;
+    if (drawn == 0) return;
+    const size_t ni = mt.indices.size();
+    g_mesh_indices.set_size_uninit(drawn * ni);
+    uint16_t* ix = g_mesh_indices.data();
+    for (size_t k = 0; k < drawn; k++) {
+        const uint16_t base = uint16_t(k * nv);
+        for (size_t i = 0; i < ni; i++) *ix++ = uint16_t(base + mt.indices[i]);
+    }
+    render::Texture* override_tex =
+        (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
+                                                                                         : nullptr;
+    submit_particle_verts(mat, override_tex, r->property_block_if_any(), verts.data(), sizeof(VertT),
+                          std::is_same_v<VertT, ParticleVert24>, 0, verts.size(), g_mesh_indices.data(),
+                          g_mesh_indices.size());
+}
+
+void draw_mesh_particles(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
+                         const Frame& f, const CameraBasis& cam, bool use_u8) {
+    const MeshTemplate* mt = mesh_template(r);
+    if (!mt) return;  // no mesh, or one that can't be drawn (logged once): Unity draws nothing without a mesh
+    if (use_u8) draw_mesh_particles_impl(r, ps, mat, f, cam, *mt, g_verts24);
+    else draw_mesh_particles_impl(r, ps, mat, f, cam, *mt, g_verts);
 }
 
 }  // namespace
@@ -1113,16 +1263,15 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     ParticleSystem* ps = system_of(r);
     render::Material* mat = r->active_material(0);
     if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
-    if (r->render_mode == 4) {  // Mesh: not drawn
-        RWARN_ONCE("particles", "ParticleSystemRenderer mesh render mode is not drawn ('%s')",
-                   r->game_object->name.c_str());
-        return;
-    }
     if (!render::material_has_drawable_pass(mat, true)) return;
     Frame f;
     if (!make_render_frame(ps, r->render_alignment, f)) return;
     const CameraBasis cam = camera_basis(render::current_camera());
     const bool use_u8 = system_uses_unorm8_color(ps->cfg());
+    if (r->render_mode == 4) {
+        draw_mesh_particles(r, ps, mat, f, cam, use_u8);
+        return;
+    }
     const render::Sprite* first_sprite = nullptr;
     size_t quads = 0;
     if (use_u8) {
@@ -1215,15 +1364,18 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
     out->clear(false);
     // Unlike drawing, baking ignores whether the renderer is enabled (UI particle components turn the renderers off
     // and bake them themselves).
-    if (!r || r->is_destroyed() || r->render_mode == 4 || r->render_mode == 5) return true;
+    if (!r || r->is_destroyed() || r->render_mode == 5) return true;
     ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return true;
     const Transform* t = r->game_object ? r->game_object->transform() : nullptr;
     if (!t) return true;
+    const MeshTemplate* mt = r->render_mode == 4 ? mesh_template(r) : nullptr;
+    if (r->render_mode == 4 && !mt) return true;
     Frame f;
     if (!make_render_frame(ps, r->render_alignment, f)) return true;
     g_verts.clear();
-    append_quads_impl(r, ps, f, camera_basis(camera), kMaxBatchQuads, g_verts);
+    append_quads_impl(r, ps, f, camera_basis(camera), mt ? kMaxBatchQuads * 4 / mt->nv() : kMaxBatchQuads, g_verts,
+                      mt);
     const size_t nv = g_verts.size();
     if (nv == 0) return true;
     static std::vector<Vector3> pos;
@@ -1252,8 +1404,15 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
         for (int k = 0; k < 4; k++) colors[i * 4 + k] = uint8_t(std::lround(std::clamp(ch[k], 0.0f, 1.0f) * 255.0f));
     }
     static std::vector<uint32_t> indices;
-    indices.resize(nv / 4 * 6);
-    for (size_t q = 0; q < nv / 4; q++) {
+    if (mt) {
+        const size_t per = mt->nv(), ni = mt->indices.size();
+        indices.resize(nv / per * ni);
+        for (size_t k = 0; k < nv / per; k++)
+            for (size_t i = 0; i < ni; i++) indices[k * ni + i] = uint32_t(k * per + mt->indices[i]);
+    } else {
+        indices.resize(nv / 4 * 6);
+    }
+    for (size_t q = 0; !mt && q < nv / 4; q++) {
         const uint32_t b = uint32_t(q * 4);
         uint32_t* ix = &indices[q * 6];
         ix[0] = b; ix[1] = b + 1; ix[2] = b + 2;
