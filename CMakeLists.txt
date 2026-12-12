@@ -233,6 +233,7 @@ add_library(radical_runtime OBJECT
   runtime/core/sha256.cpp
   runtime/core/data_pack_check.cpp
   runtime/core/profile.cpp
+  runtime/core/job_system.cpp
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
@@ -542,6 +543,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
   radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
+  radical_add_test(job_system SOURCES tests/core/job_system_test.cpp RUNTIME)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)

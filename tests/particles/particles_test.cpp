@@ -12,6 +12,7 @@
 //   start frame is a fraction of the sheet; inherited velocity over sub-stepped frames; gravity random per particle;
 //   update() looks only at systems on active GameObjects;
 // - BakeMesh: a disabled renderer's quads, in world or local space as the options say.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "core/job_system.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/internal.h"
@@ -89,6 +91,108 @@ Curve linear01() {
     return c;
 }
 
+
+// A scene of particle systems of many kinds (looping and finite, local and world space, bursts, gravity, noise-free
+// curves, sub-emitters, a stop action, moving emitters), stepped by update() for `frames` frames. Returns one digest
+// a frame of every system's particles and the order of the systems with particles (by name), so two runs can be
+// compared frame by frame.
+std::vector<uint64_t> job_scene_digests(int frames) {
+    reset_auto_seed();
+    std::vector<ParticleSystem*> systems;
+    std::vector<GameObject*> gos;
+    for (int i = 0; i < 40; i++) {
+        char name[32];
+        std::snprintf(name, sizeof name, "job-%02d", i);
+        ParticleSystem* ps = make_system(name, {float(i % 7), float(i / 7), 0});
+        SystemConfig& c = ps->edit();
+        c.main.start_lifetime = MinMaxCurve(0.3f + 0.05f * float(i % 9));
+        c.main.start_speed = MinMaxCurve(1.0f + float(i % 3));
+        c.main.max_particles = 20 + (i % 5) * 30;
+        c.main.simulation_space = (i % 4 == 1) ? 1 : 0;
+        c.main.looping = (i % 6) != 5;
+        c.main.duration = 0.5f + 0.25f * float(i % 4);
+        c.main.gravity_modifier = MinMaxCurve((i % 3 == 0) ? 0.5f : 0.0f);
+        if (!c.main.looping) c.main.stop_action = 1;  // Disable: the stop-action list, in order
+        c.emission.rate_over_time = MinMaxCurve(float(5 + (i * 7) % 40));
+        if (i % 5 == 2) {
+            Burst b;
+            b.count = MinMaxCurve(float(3 + i % 4));
+            b.cycles = 0;
+            b.interval = 0.3f;
+            c.emission.bursts.push_back(b);
+        }
+        if (i % 2 == 0) {
+            c.shape.enabled = true;
+            c.shape.type = (i % 4 == 0) ? kCone : kSphere;
+        }
+        systems.push_back(ps);
+        gos.push_back(ps->game_object);
+    }
+    // Two parent/child pairs with death sub-emitters (stepped on the main thread).
+    for (int k = 0; k < 2; k++) {
+        ParticleSystem* parent = systems[size_t(10 + k)];
+        char name[32];
+        std::snprintf(name, sizeof name, "job-sub-%d", k);
+        ParticleSystem* child = make_system(name);
+        child->game_object->transform()->set_parent(parent->game_object->transform(), false);
+        Burst cb;
+        cb.count = MinMaxCurve(2.0f);
+        child->edit().emission.bursts.push_back(cb);
+        child->edit().main.start_lifetime = MinMaxCurve(0.2f);
+        SystemConfig& pc = parent->edit();
+        pc.sub_emitters.ensure().enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 2;
+        pc.sub_emitters.ensure().emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        systems.push_back(child);
+        gos.push_back(child->game_object);
+    }
+    for (ParticleSystem* ps : systems)
+        if (!ps->sub_emitter) play(ps);
+
+    std::vector<uint64_t> out;
+    for (int f = 0; f < frames; f++) {
+        for (size_t i = 0; i < 6; i++) {  // a few emitters move
+            Transform* t = systems[i * 5]->game_object->transform();
+            t->local_position = {t->local_position.x + 0.03f * float(i + 1), t->local_position.y, 0};
+            t->mark_transform_changed();
+        }
+        update(0.02f, 0.02f, 0.02f);
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](const void* p, size_t n) {
+            const unsigned char* b = static_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+        };
+        for (const ParticleSystem* ps : nonempty_systems()) {
+            // Earlier tests' systems are on the list too: only this scene's count.
+            if (std::find(systems.begin(), systems.end(), ps) == systems.end()) continue;
+            mix(ps->game_object->name.view().data(), ps->game_object->name.view().size());
+            for (const Particle& q : ps->particles) {
+                mix(&q.position, sizeof q.position);
+                mix(&q.velocity, sizeof q.velocity);
+                mix(&q.lifetime, sizeof q.lifetime);
+                mix(&q.seed, sizeof q.seed);
+            }
+        }
+        for (const ParticleSystem* ps : systems) {
+            mix(&ps->playing, sizeof ps->playing);
+            mix(&ps->time, sizeof ps->time);
+            const bool active = player::active_in_hierarchy(ps->game_object);
+            mix(&active, sizeof active);
+        }
+        out.push_back(h);
+    }
+    for (size_t i = gos.size(); i-- > 0;) {  // the sub-emitters (children) first
+        GameObject* g = gos[i];
+        for (Component* c : g->components) retire_object(c);
+        retire_object(g);
+    }
+    flush_graveyard();
+    return out;
+}
 }  // namespace
 
 int main() {
@@ -2407,6 +2511,28 @@ int main() {
         retire_object(sp_wide);
         retire_object(tex);
         flush_graveyard();
+    }
+
+    // --- Worker jobs (core/job_system.h): the same particles and lists with any worker count --------------------------
+    {
+        // The earlier tests' systems leave the lists, so each run of the scene starts from the same lists.
+        for (Object* o : objects_of_class_raw(ClassID::ParticleSystem)) {
+            auto* ps = static_cast<ParticleSystem*>(o);
+            if (ps && !ps->is_destroyed() && ps->game_object && !ps->game_object->is_destroyed())
+                player::set_active(ps->game_object, false);
+        }
+        update(0.02f, 0.02f, 0.02f);
+        jobs::set_worker_count_for_tests(0);
+        const std::vector<uint64_t> one = job_scene_digests(300);
+        expect(job_scene_digests(300) == one, "the worker-jobs scene replays (0 workers twice)");
+        bool same = true;
+        for (int workers : {1, 3}) {
+            jobs::set_worker_count_for_tests(workers);
+            for (int rep = 0; rep < 3; rep++) same = same && job_scene_digests(300) == one;
+        }
+        jobs::set_worker_count_for_tests(0);
+        expect(same && one.size() == 300, "update() with 1 or 3 workers gives the particles and lists 0 workers give");
+        expect(jobs::stats().worker_chunks > 0, "workers stepped some of the systems");
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

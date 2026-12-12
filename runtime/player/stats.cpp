@@ -18,6 +18,7 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/frame_counts.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
@@ -1257,6 +1258,7 @@ void run_end() {
         RLOG("stats", "run (frames %d on, %zu frames): work p50 %.2f p90 %.2f p99 %.2f max %.2f ms", kSkipFrames,
              w.size(), p50, p90, p99, mx);
     }
+    jobs::log_stats("run");
     // Where the CPU went over the run, by thread (the PS Vita only): with each one's priority and cores.
     const std::string threads = platform::thread_report(16);
     if (!threads.empty()) RLOG("stats", "run: %s", threads.c_str());

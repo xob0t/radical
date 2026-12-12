@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "core/det_math.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "particles/math.h"
 #include "particles/internal.h"
@@ -18,6 +19,7 @@ namespace radical::particles {
 
 namespace {
 void set_listed_nonempty(ParticleSystem* ps, bool on);
+bool listed_nonempty(const ParticleSystem* ps);
 }  // namespace
 
 // --- The emitter's frame (internal.h) ----------------------------------------------------------------------------
@@ -875,7 +877,7 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     }
     grow_pool(ps, m.max_particles);
     ps->particles.push_back(p);
-    if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
+    if (!listed_nonempty(ps)) set_listed_nonempty(ps, true);
     ps->emitted_total++;
 }
 
@@ -1453,10 +1455,51 @@ struct StopAction {
 };
 std::vector<StopAction> g_stop_actions, g_stop_scratch;
 
+// --- Deferred list changes (worker jobs) ----------------------------------------------------------------------------
+//
+// update() steps independent systems on the job pool (core/job_system.h). A step's only effects outside its own
+// system are on three shared lists: the active systems (next frame's order), the systems with particles (the order
+// the renderer collects them in) and the stop actions. Their order is what single-threaded stepping gives, so while
+// update() runs with workers each system's changes to them are queued in its own log, in the order it made them,
+// and applied after the jobs, system by system in the frame's order: the same calls in the same order as without
+// workers. A system reads its own place in a list through listed_active / listed_nonempty, which see its queued
+// changes (deferred_active / deferred_nonempty); no step reads another system's.
+struct ListChange {
+    enum Kind : uint8_t { kActive, kNonempty, kStop } kind;
+    bool on;
+    ParticleSystem* ps;
+    StopAction stop;
+};
+using ChangeLog = std::vector<ListChange>;
+thread_local ChangeLog* t_changes = nullptr;
+
+void set_listed_active(ParticleSystem* ps, bool on);
+
 void queue_stop_action(ParticleSystem* ps) {
     if (ps->sub_emitter) return;
     const int32_t action = ps->cfg().main.stop_action;
-    if (action != 0) g_stop_actions.push_back({ps->instance_id, action, ps->generation});
+    if (action == 0) return;
+    const StopAction a{ps->instance_id, action, ps->generation};
+    if (t_changes) t_changes->push_back({ListChange::kStop, false, ps, a});
+    else g_stop_actions.push_back(a);
+}
+
+// Makes a log's changes, in order. Main thread.
+void apply_changes(ChangeLog& log) {
+    for (const ListChange& c : log) {
+        switch (c.kind) {
+            case ListChange::kActive:
+                c.ps->deferred_active = -1;
+                set_listed_active(c.ps, c.on);
+                break;
+            case ListChange::kNonempty:
+                c.ps->deferred_nonempty = -1;
+                set_listed_nonempty(c.ps, c.on);
+                break;
+            case ListChange::kStop: g_stop_actions.push_back(c.stop); break;
+        }
+    }
+    log.clear();
 }
 
 // The system finished: no particles and nothing more to emit.
@@ -1547,8 +1590,23 @@ std::vector<ParticleSystem*> g_pending, g_pending_scratch;
 std::mutex g_pending_mutex;  // systems may be made by a loading thread
 std::atomic<size_t> g_pending_unreconciled{0};
 
+bool listed_nonempty(const ParticleSystem* ps) {
+    return ps->deferred_nonempty >= 0 ? ps->deferred_nonempty != 0 : ps->nonempty_slot >= 0;
+}
+
+bool listed_active(const ParticleSystem* ps) {
+    return ps->deferred_active >= 0 ? ps->deferred_active != 0 : ps->active_slot >= 0;
+}
+
 void set_listed_nonempty(ParticleSystem* ps, bool on) {
-    if (!ps || on == (ps->nonempty_slot >= 0)) return;
+    if (!ps) return;
+    if (t_changes) {
+        if (on == listed_nonempty(ps)) return;
+        ps->deferred_nonempty = int8_t(on);
+        t_changes->push_back({ListChange::kNonempty, on, ps, {}});
+        return;
+    }
+    if (on == (ps->nonempty_slot >= 0)) return;
     if (on) {
         ps->nonempty_slot = int32_t(g_nonempty.size());
         g_nonempty.push_back(ps);
@@ -1563,6 +1621,12 @@ void set_listed_nonempty(ParticleSystem* ps, bool on) {
 }
 
 void set_listed_active(ParticleSystem* ps, bool on) {
+    if (t_changes) {
+        if (on == listed_active(ps)) return;
+        ps->deferred_active = int8_t(on);
+        t_changes->push_back({ListChange::kActive, on, ps, {}});
+        return;
+    }
     if (on == (ps->active_slot >= 0)) return;
     if (on) {
         ps->active_slot = int32_t(g_active.size());
@@ -2045,6 +2109,124 @@ void sync_nonempty(ParticleSystem* ps) {
     set_listed_nonempty(ps, !ps->is_destroyed() && !ps->particles.empty());
 }
 
+namespace {
+
+// What update() steps a system by this frame: `n` sub-steps of `sub_dt`, the emitter moving from start_pos to pos.
+struct StepPlan {
+    Vector3 start_pos, pos, velocity;
+    float sub_dt = 0;
+    int n = 0;
+};
+
+// The frame's work on a system before its steps (main thread): activity, Play On Awake, prewarm, and the emitter's
+// motion over the frame. False if it doesn't step this frame.
+bool plan_step(ParticleSystem* ps, float delta_time, float unscaled_delta_time, float max_step, StepPlan& plan) {
+    if (!listed_active(ps) || !simulated(ps)) return false;
+    reconcile(ps);
+    if (!ps->was_active || ps->paused) return false;
+    if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
+        ps->has_frame_last_pos = false;
+        ps->has_last_pos = false;
+        return false;
+    }
+    const MainModule& m = ps->cfg().main;
+    const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
+    if (!(d > 0)) return false;
+    if (ps->needs_prewarm) {
+        ps->needs_prewarm = false;
+        if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
+    }
+    // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
+    // position stepped linearly from last frame's position to this frame's across the sub-steps.
+    const Transform* t = ps->game_object->transform();
+    plan.pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
+    plan.start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : plan.pos;
+    plan.velocity = ps->has_frame_last_pos ? (plan.pos - plan.start_pos) * (1.0f / d) : Vector3{0, 0, 0};
+    ps->frame_last_pos = plan.pos;
+    ps->has_frame_last_pos = true;
+    int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
+    plan.n = std::clamp(n, 1, 8);
+    plan.sub_dt = d / float(plan.n);
+    return true;
+}
+
+void run_steps(ParticleSystem* ps, const StepPlan& plan) {
+    for (int i = 0; i < plan.n; i++) {
+        const float u = float(i + 1) / float(plan.n);
+        // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
+        const Vector3 sub_pos = i + 1 == plan.n ? plan.pos : plan.start_pos + (plan.pos - plan.start_pos) * u;
+        step_impl(ps, plan.sub_dt, &plan.velocity, &sub_pos);
+    }
+}
+
+// --- Stepping on the job pool ------------------------------------------------------------------------------------
+//
+// With workers (core/job_system.h), update() runs in three passes:
+// 1. Main thread, in the frame's order: every system's plan_step; and the steps of the systems that aren't
+//    independent (below), in that same place.
+// 2. The pool: the independent systems' steps (run_steps), any thread, any order.
+// 3. Main thread: every system's queued list changes ("Deferred list changes" above), in the frame's order.
+// A system is independent when its step reads and writes only its own state (and the scene's Transforms, which
+// nothing here writes): no sub-emitter module, not a sub-emitter, no sub-emitter instances, and not named in the
+// sub-emitter module of any system this frame (a pre-pass marks those, since a parent can name a system that isn't
+// marked a sub-emitter yet). Steps don't call managed code, don't make or destroy objects, and draw random numbers
+// from their own system's generator only. So each step computes what it computes single-threaded, and pass 3 makes
+// the shared lists' changes in the single-threaded order: the results are the same with any number of workers.
+
+// Below this many systems on the list, one thread does it all (a batch's hand-out costs more than it saves).
+constexpr size_t kMinSystemsForJobs = 4;
+
+struct StepJob {
+    ParticleSystem* ps;
+    StepPlan plan;
+    uint32_t log;  // index in g_change_logs
+};
+std::vector<StepJob> g_step_jobs;
+std::vector<ChangeLog> g_change_logs;  // one per system on the frame's list, reused
+uint32_t g_update_serial = 0;
+
+bool independent(const ParticleSystem* ps) {
+    const SystemConfig& c = ps->cfg();
+    return !ps->sub_emitter && ps->sub_depth == 0 && ps->sub_instances.empty() &&
+           !(c.sub_emitters && c.sub_emitters.raw()->enabled) && ps->named_sub_update != g_update_serial;
+}
+
+void update_with_jobs(float delta_time, float unscaled_delta_time, float max_step) {
+    if (++g_update_serial == 0) g_update_serial = 1;
+    for (ParticleSystem* ps : g_active_scratch) {
+        const auto& subs = ps->cfg().sub_emitters;
+        if (!subs) continue;
+        for (const SubEmitter& e : subs.raw()->emitters)
+            if (auto* sub = fast_object_cast<ParticleSystem>(find_object(e.system_id))) sub->named_sub_update = g_update_serial;
+    }
+    const size_t n = g_active_scratch.size();
+    if (g_change_logs.size() < n) g_change_logs.resize(n);
+    g_step_jobs.clear();
+    for (size_t i = 0; i < n; i++) {
+        ParticleSystem* ps = g_active_scratch[i];
+        t_changes = &g_change_logs[i];
+        StepPlan plan;
+        if (plan_step(ps, delta_time, unscaled_delta_time, max_step, plan)) {
+            if (independent(ps)) g_step_jobs.push_back({ps, plan, uint32_t(i)});
+            else run_steps(ps, plan);
+        }
+        t_changes = nullptr;
+    }
+    const uint32_t njobs = uint32_t(g_step_jobs.size());
+    jobs::parallel_for(njobs, 1, [](uint32_t begin, uint32_t end, uint32_t) {
+        for (uint32_t k = begin; k < end; k++) {
+            const StepJob& job = g_step_jobs[k];
+            t_changes = &g_change_logs[job.log];
+            run_steps(job.ps, job.plan);
+            t_changes = nullptr;
+        }
+    });
+    for (size_t i = 0; i < n; i++)
+        if (!g_change_logs[i].empty()) apply_changes(g_change_logs[i]);
+}
+
+}  // namespace
+
 void update(float delta_time, float unscaled_delta_time, float max_step) {
     // Systems made since the last frame: Play On Awake for the active ones.
     {
@@ -2092,39 +2274,13 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
             for (ParticleSystem* ps : g_active)
                 if (ps->sub_depth == d) g_active_scratch.push_back(ps);
     }
-    for (ParticleSystem* ps : g_active_scratch) {
-        if (ps->active_slot < 0 || !simulated(ps)) continue;
-        reconcile(ps);
-        if (!ps->was_active || ps->paused) continue;
-        if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
-            ps->has_frame_last_pos = false;
-            ps->has_last_pos = false;
-            continue;
+    if (jobs::worker_count() == 0 || g_active_scratch.size() < kMinSystemsForJobs) {
+        for (ParticleSystem* ps : g_active_scratch) {
+            StepPlan plan;
+            if (plan_step(ps, delta_time, unscaled_delta_time, max_step, plan)) run_steps(ps, plan);
         }
-        const MainModule& m = ps->cfg().main;
-        const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
-        if (!(d > 0)) continue;
-        if (ps->needs_prewarm) {
-            ps->needs_prewarm = false;
-            if (ps->playing && ps->emitting && m.prewarm && m.looping && !ps->sub_emitter) prewarm(ps);
-        }
-        // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
-        // position stepped linearly from last frame's position to this frame's across the sub-steps.
-        const Transform* t = ps->game_object->transform();
-        const Vector3 pos = t ? fast_transform_pos(t) : Vector3{0, 0, 0};
-        const Vector3 start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : pos;
-        const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / d) : Vector3{0, 0, 0};
-        ps->frame_last_pos = pos;
-        ps->has_frame_last_pos = true;
-        int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
-        n = std::clamp(n, 1, 8);
-        const float sub_dt = d / float(n);
-        for (int i = 0; i < n; i++) {
-            const float u = float(i + 1) / float(n);
-            // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
-            const Vector3 sub_pos = i + 1 == n ? pos : start_pos + (pos - start_pos) * u;
-            step_impl(ps, sub_dt, &velocity, &sub_pos);
-        }
+    } else {
+        update_with_jobs(delta_time, unscaled_delta_time, max_step);
     }
     g_active_scratch.clear();
     run_stop_actions();

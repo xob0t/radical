@@ -482,6 +482,11 @@ public:
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
+    // While update() defers list changes (worker jobs, simulate.cpp): whether the system is in each list once the
+    // changes queued so far are made (-1: no change queued).
+    int8_t deferred_active = -1, deferred_nonempty = -1;
+    // The update() whose pre-pass found the system named as another system's sub-emitter (it steps on the main thread).
+    uint32_t named_sub_update = 0;
     bool pending = false;        // made but not yet reconciled (in the pending list)
     bool pending_unreconciled = false;  // still counted in g_pending_unreconciled (guarded by g_pending_mutex)
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
