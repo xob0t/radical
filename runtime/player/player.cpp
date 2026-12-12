@@ -3311,6 +3311,15 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     } guard;
 
     const double t0 = platform::now();
+    // Where the time goes, for the log line: classify (snapshot + roots), mark (native + serialized reachability),
+    // probe (the GC weak-handle probe, its collections included), retire (the dead objects and the graveyard).
+    double t_classify = 0, t_mark = 0, t_probe = 0, t_retire = 0;
+    double t_stage = t0;
+    auto stage_done = [&t_stage](double& into) {
+        const double now = platform::now();
+        into += (now - t_stage) * 1000.0;
+        t_stage = now;
+    };
 
     // Collect standalone object ids still owned by currently loaded scenes so they stay rooted until their scene unloads.
     std::unordered_set<int32_t> loaded_scene_standalones;
@@ -3330,22 +3339,49 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     }
 
     constexpr uint16_t kDontUnloadUnusedAsset = 32u;  // UnityEngine.HideFlags.DontUnloadUnusedAsset
-    std::unordered_set<Object*> live_set;
-    live_set.reserve(all.size());
-    for (Object* o : all) live_set.insert(o);
+    // The snapshot's objects by their registry slot (each registered object has its own, core/object.cpp), and a mark
+    // per slot: a lookup is an index, not a hash, for the hundred thousand objects and references a scene change
+    // visits. An object outside the snapshot (made since, or not registered) isn't at its slot here, so it is never
+    // marked or unloaded, as before. RADICAL_UNLOAD_SLOT_MARKS=0 uses hash sets instead, for A/B runs.
+    static const bool slot_marks = env_switch("RADICAL_UNLOAD_SLOT_MARKS", true);
+    uint32_t slot_end = 0;
+    std::vector<Object*> by_slot;
+    std::vector<uint8_t> alive_mark;
+    std::unordered_set<const Object*> live_set, alive_set;
+    if (slot_marks) {
+        for (Object* o : all) slot_end = std::max(slot_end, o->slot + 1);
+        by_slot.assign(slot_end, nullptr);
+        for (Object* o : all) by_slot[o->slot] = o;
+        alive_mark.assign(slot_end, 0);
+    } else {
+        live_set.reserve(all.size());
+        alive_set.reserve(all.size());
+        for (Object* o : all) live_set.insert(o);
+    }
+    auto in_snapshot = [&](const Object* target) {
+        return slot_marks ? target->slot < slot_end && by_slot[target->slot] == target : live_set.count(target) != 0;
+    };
+    auto is_alive = [&](const Object* o) {
+        return slot_marks ? in_snapshot(o) && alive_mark[o->slot] != 0 : alive_set.count(o) != 0;
+    };
+    // Marks `target` alive; false when it was already (or isn't in the snapshot).
+    auto set_alive = [&](const Object* target) {
+        if (!slot_marks) return alive_set.insert(target).second;
+        uint8_t& m = alive_mark[target->slot];
+        if (m) return false;
+        m = 1;
+        return true;
+    };
 
-    std::unordered_set<Object*> candidates_set;
     std::vector<Object*> candidates;
-    std::unordered_set<Object*> alive;
     std::vector<Object*> work;
     candidates.reserve(all.size());
-    alive.reserve(all.size());
     work.reserve(all.size());
 
     auto mark_alive = [&](Object* target) {
         if (!target || target->destroying || target->destroyed) return;
-        if (!live_set.count(target)) return;
-        if (alive.insert(target).second) work.push_back(target);
+        if (!in_snapshot(target)) return;
+        if (set_alive(target)) work.push_back(target);
     };
 
     render::RenderTexture* active_rt = render::active_target();
@@ -3382,7 +3418,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         if (is_root) {
             mark_alive(o);
         } else {
-            candidates_set.insert(o);
             candidates.push_back(o);
         }
     }
@@ -3391,6 +3426,8 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
         return stats;
     }
+
+    stage_done(t_classify);
 
     // Engine global native roots (global shader textures, MaterialPropertyBlocks, queued draws).
     for (const auto& [id, v] : render::global_properties().all())
@@ -3449,7 +3486,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         };
         std::unordered_map<GameObject*, PrefabWrapInfo> prefab_wraps;
         for (Object* o : candidates) {
-            if (alive.count(o) || !managed::has_wrapper(o)) continue;
+            if (is_alive(o) || !managed::has_wrapper(o)) continue;
             GameObject* go = nullptr;
             if (o->class_id == ClassID::GameObject && o->persistent_asset) {
                 go = static_cast<GameObject*>(o);
@@ -3476,10 +3513,12 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         if (kept_any_prefab) drain_work();
     }
 
+    stage_done(t_mark);
+
     // Pass 2: GC weak-handle liveness probe for remaining wrapped candidates.
     std::vector<Object*> wrapped_candidates;
     for (Object* o : candidates) {
-        if (alive.count(o)) continue;
+        if (is_alive(o)) continue;
         if (managed::has_wrapper(o)) {
             wrapped_candidates.push_back(o);
         }
@@ -3491,6 +3530,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         if (managed::probe_wrappers_for_unload(wrapped_candidates, survived)) {
             ran_gc = true;
             stats.gc_probed = true;
+            stage_done(t_probe);
             for (Object* s : survived) mark_alive(s);
             // Pass 3: transitive native + managed closure from every GC survivor.
             drain_work();
@@ -3502,11 +3542,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         }
     }
 
+    stage_done(t_mark);
+
     // Pass 4: collect unreachable candidates, retire holders before leaf assets, and flush graveyard when safe.
     std::vector<Object*> dead;
     dead.reserve(candidates.size());
     for (Object* o : candidates) {
-        if (!alive.count(o)) {
+        if (!is_alive(o)) {
             dead.push_back(o);
         } else {
             stats.kept++;
@@ -3555,15 +3597,17 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
 
+    stage_done(t_retire);
     if (!ran_gc) gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
+    stage_done(t_probe);
 
     const double ms = (platform::now() - t0) * 1000.0;
     RLOG("assets",
          "UnloadUnusedAssets(%s): unloaded %zu assets (%zu tex, %zu sprite, %zu mat, %zu mesh, %zu anim, %zu audio, "
-         "%zu prefab, %zu other), kept %zu in %.2f ms%s",
+         "%zu prefab, %zu other), kept %zu in %.2f ms%s (%zu objects; classify %.1f, mark %.1f, gc %.1f, retire %.1f ms)",
          where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
          stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
-         stats.gc_probed ? " [gc]" : "");
+         stats.gc_probed ? " [gc]" : "", all.size(), t_classify, t_mark, t_probe, t_retire);
     return stats;
 }
 
