@@ -231,6 +231,10 @@ public:
     bool sampler_applied = false;
     uint32_t applied_sampler_key = 0;
     SurfaceKeep keep;  // depth targets
+    // Colour targets: the last thing that wrote it was a clear of the whole target to clear_rgba (nothing has drawn
+    // into, copied into or uploaded to it since), so a clear to the same colour changes nothing.
+    bool clear_known = false;
+    float clear_rgba[4] = {};
     uint64_t last_use = 0;  // the scene number of the last draw that read or wrote it
     bool ever_used = false;
 };
@@ -820,6 +824,30 @@ private:
     // logged, and the surface keeps both from its next scene on.
     void check_lost(bool tests_depth, bool tests_stencil);
     size_t stencil_state_calls_ = 0, kept_scenes_ = 0, loaded_scenes_ = 0, dropped_scenes_ = 0, lost_tests_ = 0;
+    // Clears without a triangle (RADICAL_GXM_LAZY_CLEARS=1; off by default until the console probes have run it): a
+    // depth/stencil clear to the background
+    // waits for the first draw that tests or writes it (gxm_surface_keep.h, defer_background_clear), and a full-target
+    // colour clear of a target that already holds that colour, with nothing drawn into it since, is skipped. With no
+    // draw, a pass that only clears makes no scene at all.
+    bool lazy_clears_ = false;
+    // The internal clear triangle over the viewport (fp: clear_fp_color_ or clear_fp_depth_), with depth z and stencil s
+    // written where asked. False when it wasn't submitted.
+    bool clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, float z, uint8_t s,
+                    const float rgba[4]);
+    // clear_quad over the whole of the open scene's target, whatever the viewport and scissor (restored after).
+    bool scene_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, const float rgba[4]);
+    // Draws the scene surface's pending background clear (gxm_surface_keep.h) before a draw that needs it.
+    void draw_pending_clear();
+    // A full-target colour clear of the open scene's target not drawn yet (lazy clears): a later full clear replaces
+    // it, and the scene's first draw, a partial colour clear or the scene's end draws it first.
+    bool color_pending_ = false;
+    float pending_rgba_[4] = {};
+    void draw_pending_color();
+    size_t scene_draws_ = 0, scene_clears_ = 0;  // the open scene's draws and clear triangles
+    // Ended scenes that held clears and no draw; depth/stencil clears deferred, of those drawn later; colour clears
+    // skipped because the target already held that colour.
+    size_t clear_only_scenes_ = 0, deferred_clears_ = 0, deferred_drawn_ = 0, repeat_clears_skipped_ = 0;
+    size_t replaced_clears_ = 0;  // full colour clears that a later full clear replaced before anything drew
     // The context may hold stencil state other than "always pass, keep" or two-sided mode: draws without stencil set
     // it back first. While no draw uses stencil it stays false, and those draws make no stencil calls at all.
     bool stencil_dirty_ = false;
@@ -1303,6 +1331,10 @@ bool GxmDevice::init() {
             RLOG("gxm", "GXM hardware GPU scene profiling on (RADICAL_GPU_PROFILE=%s, window=%d-%d, dump_frame=%d)",
                  gp, gpu_win_lo_, gpu_win_hi_, gpu_dump_frame_);
         }
+    }
+    if (const char* lc = std::getenv("RADICAL_GXM_LAZY_CLEARS"); lc && std::strcmp(lc, "1") == 0) {
+        lazy_clears_ = true;
+        RLOG("gxm", "lazy clears on (RADICAL_GXM_LAZY_CLEARS=1): clears nothing observes draw no triangle");
     }
     if (const char* sc = std::getenv("RADICAL_VITA_SCREEN"); sc && *sc) {
         if (std::strcmp(sc, "off") == 0) {
@@ -2074,6 +2106,7 @@ bool GxmDevice::upload_device_image(Texture* tex, const DeviceImage& img) {
 // GXM samples the levels written from 0 on, without a gap: a chain whose smaller levels were never written (a
 // texture made with mips whose data has mip 0 only) is sampled from mip 0 alone, as before chains were uploaded.
 void GxmDevice::mark_written(GxmTexture* t, int mip) {
+    t->clear_known = false;
     t->written |= 1u << unsigned(mip);
     int n = 0;
     while (n < t->levels && (t->written >> unsigned(n)) & 1u) n++;
@@ -2757,6 +2790,7 @@ void GxmDevice::begin_scene(bool readback_sync) {
     }
     if (stores) kept_scenes_++;
     if (loads) loaded_scenes_++;
+    scene_draws_ = scene_clears_ = 0;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (scene_color_) scene_color_->last_use = scene_number_;
     if (scene_depth_) scene_depth_->last_use = scene_number_;
@@ -2766,6 +2800,11 @@ void GxmDevice::begin_scene(bool readback_sync) {
 
 bool GxmDevice::end_scene() {
     if (!in_scene_) return !lost_;
+    // A storing scene stores the chip's depth and stencil together, and a later scene loads both while either is live:
+    // a pending clear of one is drawn here when the other is live, so that load doesn't bring back what it cleared.
+    if (gxm::pending_clear_at_end(scene_keep_, scene_stores_)) draw_pending_clear();
+    // A pending colour clear is drawn: the scene stores its colour.
+    if (color_pending_) draw_pending_color();
     SceGxmNotification n;
     n.address = fence_word_;
     n.value = uint32_t(scene_number_);
@@ -2785,6 +2824,10 @@ bool GxmDevice::end_scene() {
     in_scene_ = false;
     scene_color_ = nullptr;
     scene_depth_ = nullptr;
+    if (scene_clears_ && !scene_draws_) clear_only_scenes_++;
+    // A background clear still pending is dropped: nothing in the scene used what it clears, and the next scene starts
+    // from the background.
+    gxm::end_scene_pending(scene_keep_);
     // A scene that didn't store leaves nothing for the next one to load: what it held that differed from the
     // background is lost, and the next scene starts from the background.
     if (gxm::end_scene_keep(scene_keep_, scene_stores_)) dropped_scenes_++;
@@ -3021,6 +3064,104 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
     stencil_dirty_ = true;
 }
 
+bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, float z, uint8_t s,
+                           const float rgba[4]) {
+    // Each stage's default uniform buffer is reserved and checked on its own; a failed reservation abandons this clear
+    // before anything is drawn. True when the triangle was submitted.
+    StencilState replace;  // the stencil clear: every pixel the quad covers gets s
+    replace.enabled = true;
+    replace.ref = s;
+    replace.front.pass = replace.back.pass = 2;  // Replace
+    sceGxmSetVertexProgram(ctx_, clear_vp_);
+    sceGxmSetFragmentProgram(ctx_, fp);
+    sceGxmSetCullMode(ctx_, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontPolygonMode(ctx_, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetFrontDepthFunc(ctx_, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx_, write_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetFrontDepthBias(ctx_, 0, 0);
+    state_cache_.stencil_active_set = false;
+    set_stencil(write_stencil ? &replace : nullptr, false, SCE_GXM_DEPTH_FUNC_ALWAYS, write_depth, 0, 0,
+                SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    void* vub = nullptr;
+    void* fub = nullptr;
+    int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &vub);
+    if (r < 0 || !vub) {
+        RERROR("gxm", "clear: reserving the vertex uniforms failed: 0x%08x", unsigned(r));
+        return false;
+    }
+    float d = z;
+    sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
+    r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
+    if (r < 0 || !fub) {
+        RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
+        return false;
+    }
+    static const float kZero[4] = {0, 0, 0, 0};
+    sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba ? rgba : kZero);
+    sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
+    r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
+    if (r < 0) {
+        RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
+        return false;
+    }
+    scene_clears_++;
+    if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
+    if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
+    if (scene_prof_active_) {
+        scene_prof_clears_++;
+        if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
+            scene_prof_passes_.push_back(gpu_pass_label_);
+        if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "CLEAR(%s%s%s) pass=%s vp=%d,%d %dx%d", fp == clear_fp_color_ ? "C" : "",
+                          write_depth ? "D" : "", write_stencil ? "S" : "", gpu_pass_label_.c_str(), viewport_.x,
+                          viewport_.y, viewport_.width, viewport_.height);
+            scene_prof_dump_.emplace_back(buf);
+        }
+    }
+    return true;
+}
+
+bool GxmDevice::scene_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, const float rgba[4]) {
+    // The scene's own size: end_scene() may run from bind(), after the bound targets changed.
+    const int saved_w = target_w_, saved_h = target_h_;
+    target_w_ = scene_color_ ? scene_color_->desc.width : scene_depth_ ? scene_depth_->desc.width : kDisplayWidth;
+    target_h_ = scene_color_ ? scene_color_->desc.height : scene_depth_ ? scene_depth_->desc.height : kDisplayHeight;
+    const Viewport saved = viewport_;
+    const bool saved_scissor = scissor_on_;
+    scissor_on_ = false;
+    viewport_ = {0, 0, target_w_, target_h_};
+    apply_viewport();
+    const bool ok = clear_quad(fp, write_depth, write_stencil, 0.0f, 0, rgba);
+    reset_scene_state_cache();
+    viewport_ = saved;
+    scissor_on_ = saved_scissor;
+    target_w_ = saved_w;
+    target_h_ = saved_h;
+    apply_viewport();
+    return ok;
+}
+
+void GxmDevice::draw_pending_clear() {
+    SurfaceKeep* k = scene_keep_;
+    if (!k || (!k->depth_pending && !k->stencil_pending)) return;
+    const bool d = k->depth_pending && (scene_depth_ || !scene_color_);
+    const bool st = k->stencil_pending && scene_stencil_;
+    k->depth_pending = k->stencil_pending = false;
+    if (!d && !st) return;
+    if (scene_quad(clear_fp_depth_, d, st, nullptr)) deferred_drawn_++;
+}
+
+void GxmDevice::draw_pending_color() {
+    if (!color_pending_) return;
+    color_pending_ = false;
+    if (!in_scene_) return;
+    if (scene_quad(clear_fp_color_, false, false, pending_rgba_) && scene_color_) {
+        scene_color_->clear_known = true;
+        std::memcpy(scene_color_->clear_rgba, pending_rgba_, sizeof pending_rgba_);
+    }
+}
+
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
     // Depth and stencil clears run only when they change something: the surface may hold values other than GXM's
     // hardware background (depth 0.0f, stencil 0), or the clear value differs from it. Cameras ask for depth 0 and
@@ -3033,6 +3174,45 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     depth = gxm::clear_depth_needed(keep, has_bound_depth, depth, z);
     stencil = gxm::clear_stencil_needed(keep, has_stencil, stencil, s);
     if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
+    const bool full_viewport =
+        viewport_.x == 0 && viewport_.y == 0 && viewport_.width == target_w_ && viewport_.height == target_h_;
+    if (lazy_clears_) {
+        // A render target that holds this colour already, from a full clear with nothing written into it since,
+        // stays as it is.
+        if (color && color_ && color_->clear_known && std::memcmp(color_->clear_rgba, rgba, sizeof color_->clear_rgba) == 0) {
+            color = false;
+            repeat_clears_skipped_++;
+        }
+        // Depth and stencil to the background need no triangle of their own unless they ride on a full colour clear:
+        // the next scene starts from the background, or the open one draws the clear before the first draw that uses
+        // them (draw_pending_clear).
+        if ((depth || stencil) && !(color && full_viewport)) {
+            const gxm::DeferredClear dc = gxm::defer_background_clear(keep, in_scene_, depth, z, stencil, s);
+            if (dc.depth || dc.stencil) deferred_clears_++;
+            if (dc.depth) depth = false;
+            if (dc.stencil) stencil = false;
+        }
+        if (!color && !depth && !stencil) return;
+        if (color && full_viewport && !depth && !stencil) {
+            // Colour alone over the whole target: pending until something needs it (draw_pending_color). A pending
+            // one before it is replaced.
+            begin_scene();
+            if (!in_scene_) return;
+            if (color_pending_) replaced_clears_++;
+            color_pending_ = true;
+            std::memcpy(pending_rgba_, rgba, sizeof pending_rgba_);
+            if (scene_color_) scene_color_->clear_known = false;
+            return;
+        }
+        if (color_pending_) {
+            if (color && full_viewport) {
+                color_pending_ = false;  // the full clear below (with depth or stencil on it) replaces it
+                replaced_clears_++;
+            } else if (color) {
+                draw_pending_color();  // a partial clear goes over it, in order
+            }
+        }
+    }
     if (stencil && s != 0) keep_stencil();
     // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace. A scene
     // that doesn't begin leaves the surface as it was, so its tracking is put back.
@@ -3053,85 +3233,46 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     Viewport saved = viewport_;
     bool saved_scissor = scissor_on_;
     scissor_on_ = false;
-    StencilState replace;  // the stencil clear: every pixel the quad covers gets s
-    replace.enabled = true;
-    replace.ref = s;
-    replace.front.pass = replace.back.pass = 2;  // Replace
-    auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil) -> bool {
-        // Each stage's default uniform buffer is reserved and checked on its own; a failed
-        // reservation abandons this clear before anything is drawn. True when the triangle was submitted.
-        sceGxmSetVertexProgram(ctx_, clear_vp_);
-        sceGxmSetFragmentProgram(ctx_, fp);
-        sceGxmSetCullMode(ctx_, SCE_GXM_CULL_NONE);
-        sceGxmSetFrontPolygonMode(ctx_, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
-        sceGxmSetFrontDepthFunc(ctx_, SCE_GXM_DEPTH_FUNC_ALWAYS);
-        sceGxmSetFrontDepthWriteEnable(ctx_, write_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
-        sceGxmSetFrontDepthBias(ctx_, 0, 0);
-        state_cache_.stencil_active_set = false;
-        set_stencil(write_stencil ? &replace : nullptr, false, SCE_GXM_DEPTH_FUNC_ALWAYS, write_depth, 0, 0,
-                    SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
-        void* vub = nullptr;
-        void* fub = nullptr;
-        int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &vub);
-        if (r < 0 || !vub) {
-            RERROR("gxm", "clear: reserving the vertex uniforms failed: 0x%08x", unsigned(r));
-            return false;
-        }
-        float d = z;
-        sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
-        r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
-        if (r < 0 || !fub) {
-            RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
-            return false;
-        }
-        sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba);
-        sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
-        r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
-        if (r < 0) {
-            RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
-            return false;
-        }
-        if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
-        if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
-        if (scene_prof_active_) {
-            scene_prof_clears_++;
-            if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
-                scene_prof_passes_.push_back(gpu_pass_label_);
-            if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
-                char buf[160];
-                std::snprintf(buf, sizeof buf, "CLEAR(%s%s%s) pass=%s vp=%d,%d %dx%d",
-                              fp == clear_fp_color_ ? "C" : "", write_depth ? "D" : "", write_stencil ? "S" : "",
-                              gpu_pass_label_.c_str(), viewport_.x, viewport_.y, viewport_.width, viewport_.height);
-                scene_prof_dump_.emplace_back(buf);
-            }
-        }
-        return true;
-    };
     // The depth and stencil tracking follows the clear only once its triangle is submitted.
     bool depth_stencil_cleared = false;
+    bool color_cleared = false;
     if (clear_depth || clear_stencil) {
         viewport_ = {0, 0, target_w_, target_h_};
         apply_viewport();
-        if (color && saved.x == 0 && saved.y == 0 && saved.width == target_w_ && saved.height == target_h_) {
-            depth_stencil_cleared = draw_quad(clear_fp_color_, clear_depth, clear_stencil);
+        if (color && full_viewport) {
+            depth_stencil_cleared = clear_quad(clear_fp_color_, clear_depth, clear_stencil, z, s, rgba);
+            color_cleared = depth_stencil_cleared;
             color = false;
         } else {
-            depth_stencil_cleared = draw_quad(clear_fp_depth_, clear_depth, clear_stencil);
+            depth_stencil_cleared = clear_quad(clear_fp_depth_, clear_depth, clear_stencil, z, s, rgba);
         }
     }
     if (color) {
         viewport_ = saved;
         apply_viewport();
-        draw_quad(clear_fp_color_, false, false);
+        color_cleared = clear_quad(clear_fp_color_, false, false, z, s, rgba);
     }
     reset_scene_state_cache();
     if (depth_stencil_cleared && clear_depth && scene_keep_) {
         scene_keep_->depth_live = z != 0.0f;
         scene_keep_->depth_lost = false;
+        scene_keep_->depth_pending = false;
     }
     if (depth_stencil_cleared && clear_stencil && scene_keep_) {
         scene_keep_->stencil_live = s != 0;
         scene_keep_->stencil_lost = false;
+        scene_keep_->stencil_pending = false;
+    }
+    if (color_cleared && scene_color_) {
+        // What the target holds is known only after a clear of all of it (a partial one of the same colour keeps it).
+        GxmTexture* t = scene_color_;
+        const bool same = t->clear_known && std::memcmp(t->clear_rgba, rgba, sizeof t->clear_rgba) == 0;
+        if (full_viewport) {
+            t->clear_known = true;
+            std::memcpy(t->clear_rgba, rgba, sizeof t->clear_rgba);
+        } else if (!same) {
+            t->clear_known = false;
+        }
     }
     viewport_ = saved;
     scissor_on_ = saved_scissor;
@@ -3209,6 +3350,17 @@ void GxmDevice::draw(const DrawCall& c) {
     if (c.state.stencil.enabled) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
+    if (color_pending_) draw_pending_color();
+    if (scene_keep_ && (scene_keep_->depth_pending || scene_keep_->stencil_pending)) {
+        // A deferred background clear is drawn before the first draw whose result depends on it or that writes what
+        // it clears: a depth test other than Always, a depth write, or any stencil use.
+        const bool has_depth = scene_depth_ || !scene_color_;
+        const bool uses_depth = has_depth && ((c.state.ztest != 0 && c.state.ztest != 8) || c.state.zwrite);
+        const bool uses_stencil = scene_stencil_ && c.state.stencil.enabled;
+        if (gxm::pending_clear_needed(scene_keep_, uses_depth, uses_stencil)) draw_pending_clear();
+    }
+    if (scene_color_) scene_color_->clear_known = false;
+    scene_draws_++;
     const bool prof = gxm_profile_window();
     const double t0 = prof ? platform::now() : 0.0;
     uint8_t fallback_stream_of[17];
@@ -3550,6 +3702,11 @@ void GxmDevice::draw(const DrawCall& c) {
         gxm_profile_draws_++;
     }
     if (scene_prof_active_) {
+        if (scene_prof_draws_ == 0 && scene_prof_clears_ > 0) {
+            // The scene's first draw: the clears before it were made for this pass (gpu_set_pass_label).
+            scene_prof_passes_.clear();
+            scene_prof_stage_ = gpu_stage_depth_ > 0 ? gpu_open_stage_ : GpuStage::Frame;
+        }
         if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
             scene_prof_passes_.push_back(gpu_pass_label_);
         scene_prof_draws_++;
@@ -3811,6 +3968,7 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     if (!src || !dst || !src->mem || !dst->mem) return;
     src->ever_used = true;
     dst->ever_used = true;
+    dst->clear_known = false;
     counters().copies++;
     if (!finish()) return;  // the GPU may still use them
     if (src->swizzled == dst->swizzled && src->tiled == dst->tiled &&
@@ -3860,8 +4018,14 @@ void GxmDevice::gpu_frame_begin(int frame) {
 void GxmDevice::gpu_set_pass_label(const char* label) {
     if (!gpu_profile_enabled_) return;
     const char* s = label ? label : "";
-    if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
-        (scene_prof_draws_ + scene_prof_clears_ > 0) && gpu_pass_label_ != s) {
+    // gpu-split gives each pass its own scene. A scene that has only cleared so far goes on with the next pass instead:
+    // a clear is made just before the pass that draws on the target (a camera's buffer cleared before the camera's
+    // label is set), and ending it there would profile a scene of its own, with the whole target's load and store,
+    // that a run without the profile doesn't make. The scene is that pass's.
+    // The scene's first draw then names it after its own pass and stage (draw()); a scene that ends with only clears
+    // keeps the label it cleared under.
+    if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ && scene_prof_draws_ > 0 &&
+        gpu_pass_label_ != s) {
         end_scene();
     }
     gpu_pass_label_ = s;
@@ -3871,8 +4035,8 @@ void GxmDevice::gpu_stage_begin(GpuStage stage) {
     if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
     if (gpu_stage_depth_ == 0) {
         if (gpu_profile_split_ && gpu_sync_window_active() && in_scene_ && scene_prof_active_ &&
-            (scene_prof_draws_ + scene_prof_clears_ > 0) && scene_prof_stage_ != stage) {
-            end_scene();
+            scene_prof_draws_ > 0 && scene_prof_stage_ != stage) {
+            end_scene();  // as for labels, a scene with only clears so far goes on with the stage that draws next
         }
         gpu_open_stage_ = stage;
         gpu_stage_start_ = platform::now();
@@ -4012,6 +4176,11 @@ gxm::MemoryStats GxmDevice::stats() const {
     s.loaded_scenes = loaded_scenes_;
     s.dropped_scenes = dropped_scenes_;
     s.lost_tests = lost_tests_;
+    s.clear_only_scenes = clear_only_scenes_;
+    s.deferred_clears = deferred_clears_;
+    s.deferred_drawn = deferred_drawn_;
+    s.repeat_clears_skipped = repeat_clears_skipped_;
+    s.replaced_clears = replaced_clears_;
     return s;
 }
 

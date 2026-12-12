@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
@@ -779,6 +780,60 @@ void probe_stencil(gfx::Device* dev) {
     draw_quad(-1, -1, 1, 1, magenta, state(Equal, Keep, 249, 255, 0));
     expect(rt.get(), "stencil clear to 5, IncrWrap, Invert", {grey, cyan, yellow, magenta});
 
+    // Lazy clears (RADICAL_GXM_LAZY_CLEARS=1, docs/vita-engine.md; the same results with them off): a stencil clear to 0 waits for a draw that uses
+    // stencil, a draw without stencil leaves it waiting, and one with stencil gets it first.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, false, 0, false, 0);
+    draw_quad(-1, -1, 1, 1, white, state(Always, Replace, 5, 255, 255, false));  // stencil 5 everywhere
+    dev->clear(false, clear_black, false, 0, true, 0);
+    {
+        gfx::PipelineState plain = state(Always, Keep, 0, 255, 0);
+        plain.stencil.enabled = false;
+        draw_quad(-1, 0, 0, 1, blue, plain);  // the top-left quadrant, no stencil
+    }
+    draw_quad(0, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));  // the right half where stencil is 0
+    expect(rt.get(), "lazy stencil clear, drawn before the first stencil draw", {blue, green, black, green});
+
+    // ... and across a scene split: the cleared stencil reads 0 in the next scene, also while depth stays live there.
+    for (int depth_live = 0; depth_live < 2; depth_live++) {
+        dev->set_render_target(rt.get(), ds.get());
+        dev->clear(true, clear_black, true, 0, false, 0);
+        gfx::PipelineState mark = state(Always, Replace, 5, 255, 255, false);
+        if (depth_live) {
+            mark.ztest = 8;
+            mark.zwrite = true;
+        }
+        draw_quad(-1, -1, 1, 1, white, mark, 0.25f);
+        dev->clear(false, clear_black, false, 0, true, 0);
+        dev->set_render_target(bare.get(), nullptr);  // the scene ends with the clear still waiting
+        dev->clear(true, clear_black, false, 0, false, 0);
+        dev->set_render_target(rt.get(), ds.get());
+        draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+        expect(rt.get(), std::string("lazy stencil clear across a split") + (depth_live ? ", depth live" : ""),
+               {green, green, green, green});
+    }
+
+    // Colour: a full clear replaced by another before any draw, a repeated clear of a target that holds that colour,
+    // and the same clear after a draw went into it.
+    {
+        const float red_f[4] = {1, 0, 0, 1}, blue_f[4] = {0, 0, 1, 1};
+        dev->set_render_target(bare.get(), nullptr);
+        dev->clear(true, red_f, false, 0, false, 0);
+        dev->clear(true, blue_f, false, 0, false, 0);
+        expect(bare.get(), "a full colour clear replaced by a later one", {blue, blue, blue, blue});
+        dev->set_render_target(bare.get(), nullptr);
+        dev->clear(true, blue_f, false, 0, false, 0);
+        expect(bare.get(), "a repeated colour clear", {blue, blue, blue, blue});
+        dev->set_render_target(bare.get(), nullptr);
+        gfx::PipelineState plain = state(Always, Keep, 0, 255, 0);
+        plain.stencil.enabled = false;
+        draw_quad(-1, 0, 0, 1, green, plain);
+        expect(bare.get(), "a draw over the cleared colour", {green, blue, blue, blue});
+        dev->set_render_target(bare.get(), nullptr);
+        dev->clear(true, blue_f, false, 0, false, 0);
+        expect(bare.get(), "the same colour cleared after a draw", {blue, blue, blue, blue});
+    }
+
     // Which face each state reaches. The left triangle is clockwise on the target (y down), the right one
     // counter-clockwise. D3D's front faces are the clockwise ones unless front_ccw, which the renderer sets while
     // drawing into a texture (Unity's projection flip there turns the winding). Each case runs on the render target
@@ -1297,6 +1352,9 @@ int main() {
     player::state.screen_width = 960;
     player::state.screen_height = 544;
     player::state.vsync_count = 1;
+    // The probes run the device with lazy clears (RADICAL_GXM_LAZY_CLEARS, off by default in games): every probe's
+    // expected pixels are those of the device drawing each clear, so they check that the lazy path keeps them.
+    setenv("RADICAL_GXM_LAZY_CLEARS", "1", 1);
     double t0 = platform::now();
     gfx::Device* dev = device();
     check(dev != nullptr, "GXM device");

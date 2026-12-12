@@ -53,10 +53,17 @@ struct SimSurface {
 
     void end() {
         if (!in_scene) return;
+        if (pending_clear_at_end(&keep, scene_stores)) {
+            if (keep.depth_pending) on_chip_depth = 0.0f;
+            if (keep.stencil_pending) on_chip_stencil = 0;
+            keep.depth_pending = keep.stencil_pending = false;
+            pending_quads++;
+        }
         if (scene_stores) {
             stored_depth = on_chip_depth;
             stored_stencil = on_chip_stencil;
         }
+        end_scene_pending(&keep);
         end_scene_keep(&keep, scene_stores);
         in_scene = false;
         scene_stores = false;
@@ -104,6 +111,28 @@ struct SimSurface {
             on_chip_stencil = s;
             keep.stencil_live = (s != 0);
             keep.stencil_lost = false;
+        }
+    }
+
+    // GxmDevice::clear with lazy clears, for a depth/stencil-only clear (no colour triangle to ride on).
+    int pending_quads = 0;
+    void lazy_clear(bool req_depth, float z, bool req_stencil, uint8_t s) {
+        bool do_d = clear_depth_needed(&keep, true, req_depth, z);
+        bool do_s = clear_stencil_needed(&keep, has_stencil, req_stencil, s);
+        const DeferredClear dc = defer_background_clear(&keep, in_scene, do_d, z, do_s, s);
+        if (dc.depth) do_d = false;
+        if (dc.stencil) do_s = false;
+        if (do_d || do_s) clear(do_d, z, do_s, s);
+    }
+
+    // GxmDevice::draw's check before a draw that uses depth or stencil.
+    void use(bool depth, bool stencil) {
+        begin();
+        if (pending_clear_needed(&keep, depth, stencil)) {
+            if (keep.depth_pending) on_chip_depth = 0.0f;
+            if (keep.stencil_pending) on_chip_stencil = 0;
+            keep.depth_pending = keep.stencil_pending = false;
+            pending_quads++;
         }
     }
 
@@ -183,9 +212,80 @@ void test_live_and_nonzero_clears_never_skipped() {
     expect(s.clear_depth_quads == 2, "second clear to 0.0f when !depth_live is skipped");
 }
 
+// A camera clears stencil to 0 in the scene where masks wrote it, then draws nothing that uses it: no triangle, and
+// the next scene on the surface starts from 0 without loading.
+void test_lazy_stencil_clear_dropped_at_scene_end() {
+    SimSurface s;
+    s.stencil_push(3);
+    s.lazy_clear(false, 0.0f, true, 0);
+    expect(s.keep.stencil_pending && !s.keep.stencil_live, "in-scene background stencil clear is pending");
+    expect(s.clear_depth_quads == 0, "deferred clear draws no triangle");
+    s.end();
+    expect(!s.keep.stencil_pending && !s.keep.stencil_lost, "scene end drops the pending clear, nothing lost");
+    s.masked_draw(0);
+    expect(s.load_count == 0, "next scene starts from the background instead of loading");
+    expect(s.pending_quads == 0 && s.lost_tests == 0, "no clear triangle and no lost test");
+}
+
+// The same clear followed in the scene by a draw that uses stencil: the clear is drawn first.
+void test_lazy_stencil_clear_drawn_before_use() {
+    SimSurface s;
+    s.stencil_push(3);
+    s.lazy_clear(false, 0.0f, true, 0);
+    s.use(false, false);
+    expect(s.keep.stencil_pending && s.pending_quads == 0, "a draw without stencil leaves the clear pending");
+    s.use(false, true);
+    expect(s.pending_quads == 1 && s.on_chip_stencil == 0, "a stencil draw gets the clear first");
+    s.masked_draw(0);
+    expect(s.lost_tests == 0, "nothing lost");
+}
+
+// Outside a scene a kept surface's stored stencil is replaced by the background: the next scene doesn't load it.
+void test_lazy_clear_outside_scene() {
+    SimSurface s;
+    s.stencil_push(5);
+    s.end();
+    expect(s.keep.stencil_live && s.stored_stencil == 5, "stencil stored");
+    s.lazy_clear(false, 0.0f, true, 0);
+    expect(!s.keep.stencil_pending && !s.keep.stencil_live, "outside a scene nothing is pending");
+    s.masked_draw(0);
+    expect(s.load_count == 0, "next scene starts from 0");
+}
+
+// Stencil cleared alone while depth stays live on a kept surface: the next scene loads both, so the pending stencil
+// clear is drawn before the scene stores.
+void test_lazy_clear_drawn_when_other_part_loads() {
+    SimSurface s;
+    s.stencil_push(3);
+    s.draw_depth(0.5f);
+    s.lazy_clear(false, 0.0f, true, 0);
+    expect(s.keep.stencil_pending, "stencil clear pending, depth live");
+    s.end();
+    expect(s.pending_quads == 1 && s.stored_stencil == 0, "the stored stencil is the cleared one");
+    s.masked_draw(0);
+    expect(s.load_count == 1 && s.on_chip_depth == 0.5f, "the next scene loads depth and the cleared stencil");
+}
+
+// Values other than the background are always drawn.
+void test_lazy_clear_nonzero_drawn() {
+    SimSurface s;
+    s.draw_depth(0.5f);
+    s.lazy_clear(true, 1.0f, false, 0);
+    expect(s.clear_depth_quads == 1 && s.on_chip_depth == 1.0f, "a clear to 1.0f draws its triangle");
+    s.lazy_clear(true, 0.0f, false, 0);
+    expect(s.clear_depth_quads == 1 && s.keep.depth_pending, "a clear back to 0.0f is deferred");
+    s.use(true, false);
+    expect(s.pending_quads == 1 && s.on_chip_depth == 0.0f, "a depth test gets the clear first");
+}
+
 }  // namespace
 
 int main() {
+    test_lazy_stencil_clear_dropped_at_scene_end();
+    test_lazy_stencil_clear_drawn_before_use();
+    test_lazy_clear_outside_scene();
+    test_lazy_clear_drawn_when_other_part_loads();
+    test_lazy_clear_nonzero_drawn();
     test_stencil_push_forced_split_masked_draw();
     test_discard_while_active_then_reuse_and_clear_zero();
     test_cross_frame_discard_avoids_force_load();
