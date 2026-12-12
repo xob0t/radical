@@ -2814,5 +2814,300 @@ class ConsoleSaveSafety(Quick):
         self.assertEqual(ab_seen[1].count("RADICAL_SYSTEM_LANGUAGE="), 1)
 
 
+APP0_CFG = (
+    "data app0:/data",
+    "schemas app0:/typetrees",
+    "shader_cache app0:/shader-cache.bin",
+)
+
+
+def make_app0_vpk(path, title_id="SELF00001", data=None, cfg_lines=APP0_CFG, subst=True, extra=None):
+    """A self-contained VPK (the web builders' layout): the game data at app0:/data, schemas at app0:/typetrees, and a
+    texture substitution pack that radical-textures.required binds."""
+    manifest = b"SUBST-MANIFEST"
+    files = {
+        "data/globalgamemanagers": b"ggm-app0",
+        "data/level0": b"L" * 9000,             # over STAGE_HASH_SMALL_BYTES: size-checked only
+        "data/small.txt": b"tiny",
+        "typetrees/6000.3.23f1.bin": b"schema",
+    }
+    if subst:
+        files["data/radical-textures/manifest.bin"] = manifest
+        files["data/radical-textures.required"] = (hashlib.sha256(manifest).hexdigest() + "\n").encode()
+    files.update(data or {})
+    files.update(extra or {})
+    make_full_vpk(path, title_id=title_id, eboot=b"EBOOT-SELF", shader_cache=b"GXP-SELF", cfg_lines=cfg_lines,
+                  extra=files)
+
+
+def fake_df(c, free):
+    c.df_calls = []
+
+    def df(device_name="ux0:"):
+        c.df_calls.append(device_name)
+        return 4 << 30, free, "sceAppMgrGetDevInfo"
+    c.df = df
+
+
+class SelfContained(Quick):
+    """A VPK whose radical-game.txt points its data at app0: (the browser builders' VPKs) runs with nothing staged in
+    ux0:radical-data: run.py checks the VPK and the installed app tree instead, keeps the save backup and sandbox,
+    and checks for room on ux0: before a big full install."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="radical-app0-"))
+        self.out = self.dir / "out"
+        self.out.mkdir()
+
+    def _args(self, vpk, **kw):
+        a = argparse.Namespace(
+            vpk=str(vpk), out=str(self.out), frames=10, seconds=60, env=[], input=None,
+            clear_saves=False, keep_cache=False, no_install=False, deploy="auto",
+        )
+        for k, v in kw.items():
+            setattr(a, k, v)
+        return a
+
+    def _launch(self, c, seen):
+        def fake_launch(con, title, log_path, marker_re, seconds, perf_log, abort_path=None):
+            out_dir = f"ux0:data/radical-game/{title}"
+            rtxt = con.files[f"{out_dir}/run.txt"].decode("utf-8")
+            seen.append(rtxt)
+            rid = re.search(r"env RADICAL_RUN_ID=(\S+)", rtxt).group(1)
+            root = re.search(r"save_root (\S+)", rtxt).group(1)
+            log = (f"I host     env RADICAL_RUN_ID={rid}\n"
+                   f"I host     persistentDataPath {root}/Rubinite (there); temporaryCachePath "
+                   f"{root}/Rubinite/temp (there); dataPath app0:/data\n"
+                   "I host     RESULT exit 0\n").encode()
+            con.files[f"{out_dir}/radical.log"] = log
+            con.files[f"{out_dir}/icall-report.txt"] = b"Frames completed: 10\n"
+            return log, 5.0, "ended"
+        return fake_launch
+
+    def test_game_runs_with_nothing_staged_and_keeps_saves_safe(self):
+        vpk = self.dir / "self.vpk"
+        make_app0_vpk(vpk)
+        c = SizedFakeConsole()
+        real_save = "ux0:data/radical/Rubinite/save0.dat"
+        c.mkdirs("ux0:data/radical/Rubinite")
+        c.files[real_save] = b"PLAYER-SAVE"
+        seen = []
+        backups = self.dir / "backups"
+        with mock.patch.object(run, "launch_and_wait", side_effect=self._launch(c, seen)), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = run.run_game(c, self._args(vpk, save_backup_dir=str(backups)))
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(len(c.installed), 1)
+        self.assertFalse([k for k in c.files if k.startswith("ux0:radical-data")])
+        self.assertIn("save_root ux0:data/radical-test/SELF00001", seen[0])
+        self.assertEqual(c.files[real_save], b"PLAYER-SAVE")
+        manifests = list(backups.rglob(run.BACKUP_MANIFEST))
+        self.assertEqual(len(manifests), 1)
+        self.assertIn("Rubinite/save0.dat", manifests[0].read_text(encoding="utf-8"))
+        timings = json.loads(next(self.out.glob("*-console/timings.json")).read_text(encoding="utf-8"))
+        meta = run.inspect_vpk(vpk)
+        self.assertEqual(timings["integrity"]["stage_digest"], run.vpk_data_digest(meta, "data"))
+        self.assertEqual(timings["integrity"]["data_dir"], "app0:/data")
+
+    def test_vpk_without_its_data_refused_before_install(self):
+        vpk = self.dir / "nodata.vpk"
+        make_full_vpk(vpk, cfg_lines=APP0_CFG, extra={"typetrees/x.bin": b"s"})
+        c = SizedFakeConsole()
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c, self._args(vpk))
+        self.assertIn("globalgamemanagers", str(e.exception))
+        self.assertEqual(c.installed, [])
+
+        vpk2 = self.dir / "noschema.vpk"
+        make_full_vpk(vpk2, cfg_lines=APP0_CFG, extra={"data/globalgamemanagers": b"g"})
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c, self._args(vpk2))
+        self.assertIn("schemas app0:/typetrees", str(e.exception))
+        self.assertEqual(c.installed, [])
+
+        for bad in ("data app0:/../x", "data app0:/"):
+            vpk3 = self.dir / "bad.vpk"
+            make_full_vpk(vpk3, cfg_lines=(bad,), extra={"data/globalgamemanagers": b"g"})
+            with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                run.run_game(c, self._args(vpk3))
+        self.assertEqual(c.installed, [])
+
+    def test_installed_tree_checked(self):
+        vpk = self.dir / "self.vpk"
+        make_app0_vpk(vpk)
+        meta = run.inspect_vpk(vpk)
+        inputs = run._resolve_state_inputs(meta, [])
+        self.assertTrue(inputs["self_contained"])
+        c = SizedFakeConsole()
+        app = "ux0:app/SELF00001"
+
+        def verify(**kw):
+            return run.verify_integrity(
+                c, meta, inputs["data_dir"], inputs["texture_pack"], texture_subst=inputs["texture_subst"],
+                shader_cache=inputs["shader_cache"], schemas=inputs["schemas"], cg_programs=inputs["cg_programs"], **kw)
+
+        with self.assertRaises(device.Failed):
+            verify()  # nothing installed
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.deploy_vpk(c, vpk, meta, mode="full")
+        rep = verify()
+        self.assertEqual(rep["stage_digest"], run.vpk_data_digest(meta, "data"))
+        self.assertEqual(rep["texture_subst_sha256"], hashlib.sha256(b"SUBST-MANIFEST").hexdigest())
+        self.assertEqual(rep["shader_cache_sha256"], meta.shader_cache_sha256)
+        self.assertTrue(verify(verify_app_tree=True, verify_eboot_hash=True)["stage_digest"])
+        self.assertTrue(verify(expect_data_sha=rep["stage_digest"][:12])["stage_digest"])
+        with self.assertRaises(device.Failed):
+            verify(expect_data_sha="00ff00ff")
+
+        def broken(change, want):
+            saved = dict(c.files)
+            change()
+            try:
+                with self.assertRaises(device.Failed) as e:
+                    verify()
+                self.assertIn(want, str(e.exception))
+            finally:
+                c.files = saved
+
+        broken(lambda: c.files.pop(f"{app}/data/level0"), "lacks 1 file")
+        broken(lambda: c.files.__setitem__(f"{app}/data/stray.bin", b"x"), "has 1 file(s) the VPK doesn't")
+        broken(lambda: c.files.__setitem__(f"{app}/data/level0", b"L" * 8999), "bytes, the VPK's")
+        broken(lambda: c.files.__setitem__(f"{app}/data/small.txt", b"TINY"), "differs from the VPK")
+        broken(lambda: c.files.__setitem__(f"{app}/data/globalgamemanagers", b"ggm-APP0"), "differs from the VPK")
+        broken(lambda: c.files.__setitem__(f"{app}/data/radical-textures/manifest.bin", b"SUBST-MANIFESt"),
+               "differs from the VPK")
+        # A same-size change to a big data file is caught only by the full check (--no-install, or deploy auto).
+        c.files[f"{app}/data/level0"] = b"M" * 9000
+        verify()
+        with self.assertRaises(device.Failed):
+            verify(verify_app_tree=True, verify_eboot_hash=True)
+
+    def test_inconsistent_texture_pack_in_the_vpk_refused(self):
+        vpk = self.dir / "badsubst.vpk"
+        make_app0_vpk(vpk, data={"data/radical-textures.required": b"00" * 32 + b"\n"})
+        meta = run.inspect_vpk(vpk)
+        c = SizedFakeConsole()
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.deploy_vpk(c, vpk, meta, mode="full")
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, "app0:/data", "", shader_cache="app0:/shader-cache.bin")
+        self.assertIn("radical-textures.required expects", str(e.exception))
+        with self.assertRaises(device.Failed) as e:
+            run.verify_integrity(c, meta, "app0:/data", "", texture_subst="none")
+        self.assertIn("'none'", str(e.exception))
+
+        vpk2 = self.dir / "pack.vpk"
+        make_app0_vpk(vpk2, title_id="SELF00002", subst=False,
+                      cfg_lines=APP0_CFG + ("texture_pack app0:/texture-pack-f8/manifest.bin",),
+                      extra={"texture-pack-f8/manifest.bin": b"PACK"})
+        meta2 = run.inspect_vpk(vpk2)
+        inputs, pack_digest = run._validate_game_prereqs(c, meta2, [])
+        self.assertEqual(pack_digest, hashlib.sha256(b"PACK").hexdigest())  # pinned from the VPK, nothing staged
+        with self.assertRaises(SystemExit):
+            run._validate_game_prereqs(c, meta2, ["RADICAL_TEXTURE_PACK_SHA256=" + "ab" * 32])
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.deploy_vpk(c, vpk2, meta2, mode="full")
+        rep = run.verify_integrity(c, meta2, "app0:/data", inputs["texture_pack"])
+        self.assertEqual(rep["texture_pack_sha256"], pack_digest)
+
+    def test_room_checked_before_a_big_full_install(self):
+        vpk = self.dir / "self.vpk"
+        make_app0_vpk(vpk)
+        meta = run.inspect_vpk(vpk)
+        need = run.install_room_needed(vpk, meta)
+        cd = sys.modules["console_deploy"]
+        c = SizedFakeConsole()
+        fake_df(c, need - 1)
+        with mock.patch.object(cd, "INSTALL_ROOM_CHECK_BYTES", 1), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e:
+                run.deploy_vpk(c, vpk, meta, mode="full")
+            self.assertIn("nothing was installed", str(e.exception))
+            self.assertEqual(c.installed, [])
+            with self.assertRaises(device.Failed):
+                run.deploy_vpk(c, vpk, meta, mode="auto")  # the fallback to a full install checks too
+            self.assertEqual(c.installed, [])
+            fake_df(c, need)
+            res = run.deploy_vpk(c, vpk, meta, mode="auto")
+        self.assertEqual(res["method"], "full")
+        self.assertEqual(res["room"], {"free": need, "needed": need})
+        self.assertEqual(c.df_calls, ["ux0:"])
+        # An eboot-only or up-to-date deploy installs nothing, so it doesn't ask.
+        with mock.patch.object(cd, "INSTALL_ROOM_CHECK_BYTES", 1), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.deploy_vpk(c, vpk, meta, mode="auto")["method"], "up-to-date")
+        self.assertEqual(c.df_calls, ["ux0:"])
+        # Below the threshold (the default 128 MiB), no agent launch at all.
+        c2 = SizedFakeConsole()
+        fake_df(c2, 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.deploy_vpk(c2, vpk, meta, mode="full")
+        self.assertEqual(c2.df_calls, [])
+
+    def test_install_prints_progress_and_waits_by_size(self):
+        self.assertEqual(device.install_answer_seconds(0), 1800)
+        self.assertEqual(device.install_answer_seconds(600 << 20), 2400)
+        vpk = self.dir / "big.bin"
+        vpk.write_bytes(b"\0" * (3 << 20))
+        sent, timeouts = [], []
+
+        class Sock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def sendall(self, data):
+                sent.append(len(data))
+
+            def settimeout(self, t):
+                timeouts.append(t)
+
+            def recv(self, n):
+                return b"Installed\n"
+
+        con = device.Console.__new__(device.Console)
+        con.host = HOST
+        con.check_lock = lambda: None
+        with mock.patch.object(device.socket, "create_connection", return_value=Sock()), \
+                mock.patch.object(device, "INSTALL_PROGRESS_BYTES", 1 << 20), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(con.install(str(vpk)), "Installed")
+        self.assertEqual(sum(sent[1:]), 3 << 20)
+        self.assertEqual(timeouts, [300, device.install_answer_seconds(3 << 20)])
+        self.assertIn("install: sent 3 of 3 MiB", out.getvalue())
+
+    def test_ab_on_a_self_contained_vpk(self):
+        vpk = self.dir / "self.vpk"
+        make_app0_vpk(vpk)
+        meta = run.inspect_vpk(vpk)
+        c = SizedFakeConsole()
+        seen = []
+        args = argparse.Namespace(
+            vpk=str(vpk), frames=10, seconds=60, env=[], env_a=["RADICAL_X=0"], env_b=["RADICAL_X=1"],
+            label_a="off", label_b="on", input=None, clear_saves=False, keep_cache=False,
+            no_install=False, deploy="auto", window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+            stall_ms=50.0, expect_build_id=None, expect_data_sha=run.vpk_data_digest(meta, "data")[:12],
+            expect_shader_sha=None, save_backup_dir=str(self.dir / "backups"),
+        )
+        with mock.patch.object(run, "launch_and_wait", side_effect=self._launch(c, seen)), \
+                mock.patch.object(run.time, "sleep"), \
+                mock.patch.object(run, "parse_run_metrics", return_value={
+                    "phases": {}, "window_complete": True, "window_error": None}), \
+                mock.patch.object(run, "format_phases_line", return_value=""), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = run._run_ab_on_console(c, meta, args, ["A", "B"], self.dir / "ab")
+        self.assertEqual(len(c.installed), 1)
+        self.assertEqual(res["integrity"]["stage_digest"], run.vpk_data_digest(meta, "data"))
+        self.assertEqual([r["rc"] for r in res["runs"]], [0, 0])
+        self.assertTrue(all("save_root ux0:data/radical-test/SELF00001" in t for t in seen))
+        # Two consoles with the same self-contained VPK agree; a different data set doesn't.
+        other = dict(res["integrity"], host="192.0.2.11")
+        run.check_cross_console_integrity([res["integrity"], other])
+        with self.assertRaises(device.Failed):
+            run.check_cross_console_integrity([res["integrity"], dict(other, stage_digest="f" * 64)])
+
+
 if __name__ == "__main__":
     unittest.main()

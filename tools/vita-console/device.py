@@ -603,6 +603,15 @@ def refuse_shell_screenshot(chain):
                          "RADICAL_RENDER_SHOT for screenshots (docs/vita-console.md, \"The screen\")")
 
 
+INSTALL_PROGRESS_BYTES = 64 << 20
+
+
+def install_answer_seconds(size):
+    """How long install() waits for the installer's answer after the last byte: 30 minutes, plus a second per MiB
+    (promoting a VPK that carries its game data takes minutes after the transfer)."""
+    return 1800 + size // (1 << 20)
+
+
 class Console:
     def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None, screen="off"):
         if screen not in ("on", "off"):
@@ -667,14 +676,28 @@ class Console:
             pass
 
     def install(self, vpk):
+        """Streams the VPK to vitacompanion's installer ("install - <size>", then the bytes; the console unpacks it
+        as it arrives and promotes it after the last byte). A big VPK (one carrying its game data) prints its
+        progress, and the wait for the answer grows with its size."""
         self.check_lock()
         size = os.path.getsize(vpk)
         with socket.create_connection((self.host, 1338), timeout=30) as s, open(vpk, "rb") as f:
             s.sendall(f"install - {size}\n".encode())
-            s.settimeout(300)
+            s.settimeout(300)  # the console stops reading while it writes out a large file
+            sent, shown, t0 = 0, 0, time.monotonic()
             while chunk := f.read(1 << 20):
                 s.sendall(chunk)
-            s.settimeout(1800)
+                sent += len(chunk)
+                if size >= INSTALL_PROGRESS_BYTES and (sent - shown >= INSTALL_PROGRESS_BYTES or sent == size):
+                    shown = sent
+                    secs = max(time.monotonic() - t0, 0.001)
+                    print(f"install: sent {sent >> 20} of {size >> 20} MiB ({sent / 2**20 / secs:.1f} MiB/s)",
+                          flush=True)
+            wait = install_answer_seconds(size)
+            if size >= INSTALL_PROGRESS_BYTES:
+                print(f"install: all sent in {time.monotonic() - t0:.0f} s; waiting up to {wait} s for the console "
+                      "to finish", flush=True)
+            s.settimeout(wait)
             reply = b""
             while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
                 reply += chunk
