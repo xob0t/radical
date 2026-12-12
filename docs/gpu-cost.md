@@ -12,9 +12,12 @@ frame rate: check what it flags on a console.
 
 ## Turning it on
 
-`RADICAL_GPU_COST=1` (off by default). With it, the D3D11 device puts a pipeline-statistics query around every draw
-and reads the pixel-shader invocations back a few frames later, so the run doesn't wait on the GPU. Nothing else in the
-run changes: the state hash and the screenshots are the same with it on or off. The fourteen Rubinite win routes ran 5%
+`RADICAL_GPU_COST=1` (off by default). With it, the D3D11 device puts an occlusion query around every draw and reads
+the samples that passed back a few frames later, without flushing, so the run doesn't wait on the GPU: the pixels each
+draw wrote (a pixel a fragment program discards, or the stencil test rejects, isn't counted). Nothing else in the run
+changes: the state hash and the screenshots are the same with it on or off, and its routes replay (gate `--replay`).
+Pipeline-statistics queries (pixel-shader invocations) were tried first and made one screenshot of
+`witch-first-run-win` differ in a few pixels by a level now and then; reading queries with a flush did too. The fourteen Rubinite win routes ran 5%
 slower in all with it (352 s of runs without, 371 s with, in one full gate).
 
 | Variable | What it does |
@@ -74,10 +77,10 @@ Per frame, the estimate against the console's hardware GPU time (`gpu_cost_fit.p
 
 | Route (frames) | Console mean ms | Estimate mean ms | Mean \|error\| ms | p90 \|error\| ms | Median relative error |
 |---|---:|---:|---:|---:|---:|
-| `witch-first-run-win` (5000) | 28.5 | 29.7 | 11.1 | 41.0 | 14% |
+| `witch-first-run-win` (5000) | 28.5 | 29.7 | 11.1 | 41.0 | 15% |
 | `dark-ruby-win` (4400) | 15.0 | 15.3 | 3.7 | 5.2 | 23% |
-| `plague-root-win` (4800) | 12.6 | 15.1 | 3.3 | 5.2 | 25% |
-| `eyes-tree-win` (2300) | 11.1 | 11.7 | 1.3 | 2.4 | 10% |
+| `plague-root-win` (4800) | 12.6 | 14.9 | 3.0 | 4.9 | 23% |
+| `eyes-tree-win` (2300) | 11.1 | 11.5 | 1.3 | 2.4 | 10% |
 
 Over 30-frame means of all four, R² is 0.88. The Witch's fire phase is the worst stretch on both: on the console
 every frame from f4723 to f5284 took over 50 ms (497 ms at f5246); the estimate is over 50 ms from f4741 and peaks at
@@ -90,9 +93,9 @@ fire. Frames over 14 ms, console against estimate:
 | `witch-first-run-win` | 575 | 1057 | 574 |
 | `dark-ruby-win` | 1756 | 3596 | 1552 |
 | `plague-root-win` | 846 | 3831 | 846 |
-| `eyes-tree-win` | 90 | 112 | 10 |
+| `eyes-tree-win` | 90 | 103 | 10 |
 
-It misses few slow frames and flags more than there are: `plague-root-win` reads 2.5 ms high, most likely because
+It misses few slow frames and flags more than there are: `plague-root-win` reads 2.3 ms high, most likely because
 the PC draws the water and platform sprites with AllIn1's distortion, which the port's Vita build strips (its Low
 preset's `distort` part), and `dark-ruby-win` sits just over the line on both. Read a flagged segment's peak and its
 contributors, not the count of frames over.
@@ -169,6 +172,6 @@ What to take from it (suspects for a console, not findings):
 - **`master-win` f6376-6487** and **`witch-win` f4955-5795**: `Hovl/Particles/Blend_CenterGlow` over 1-2 screens,
   18 and 9 ms of the frame.
 - **`dark-ruby-win` and `plague-root-win`**, the whole fight, 16-25 ms: DarkRuby is GPU-bound on the console too
-  (15 ms mean in the calibration run); PlagueRoot reads 2.5 ms high (above).
+  (15 ms mean in the calibration run); PlagueRoot reads 2.3 ms high (above).
 - **`eyes-tree-win` f4458-4616**: AllIn1 into `MaskCamera` at 2 screens of pixels.
 - Short segments in `plague-win` (`Distortion` and big sprites, 15-20 ms) and `guardian-win` (`Distortion`, 17-18 ms).

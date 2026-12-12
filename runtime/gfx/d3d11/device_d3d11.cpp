@@ -587,8 +587,10 @@ private:
     uint64_t gpu_ring_skipped_ = 0;
     GpuFrameSlot gpu_ring_[kGpuRingSize];
 
-    // RADICAL_GPU_COST=1 (gfx/gpu_cost.h): a pipeline-statistics query around every draw, its pixel-shader
-    // invocations read back once the frame is done; clears and copies are counted by their area.
+    // RADICAL_GPU_COST=1 (gfx/gpu_cost.h): an occlusion query around every draw, its samples passed read back once
+    // the frame is done; clears and copies are counted by their area. (Pipeline-statistics queries, which count
+    // pixel-shader invocations, made one shot in witch-first-run-win differ by a level in a few pixels now and then;
+    // occlusion queries replay.)
     struct CostFrame {
         int frame = -1;
         std::vector<gpu_cost::Op> ops;
@@ -1626,7 +1628,7 @@ void D3D11Device::draw(const DrawCall& c) {
             cost_q = cost_free_.back();
             cost_free_.pop_back();
         } else {
-            D3D11_QUERY_DESC qd = {D3D11_QUERY_PIPELINE_STATISTICS, 0};
+            D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
             if (FAILED(dev_->CreateQuery(&qd, &cost_q))) cost_q = nullptr;
         }
         if (cost_q) ctx_->Begin(cost_q);
@@ -1687,16 +1689,16 @@ void D3D11Device::cost_poll(bool wait) {
         for (size_t i = 0; i < f.queries.size(); i++) {
             ID3D11Query* q = f.queries[i];
             if (!q) continue;
-            D3D11_QUERY_DATA_PIPELINE_STATISTICS st = {};
+            UINT64 samples = 0;
             HRESULT hr;
             const auto t0 = std::chrono::steady_clock::now();
             const UINT flags = must ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH;
-            while ((hr = ctx_->GetData(q, &st, sizeof st, flags)) == S_FALSE && must) {
+            while ((hr = ctx_->GetData(q, &samples, sizeof samples, flags)) == S_FALSE && must) {
                 if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) break;
             }
             if (hr != S_OK) {
                 if (must) {
-                    RWARN("d3d11", "RADICAL_GPU_COST: a draw's statistics query never finished; counted as 0 pixels");
+                    RWARN("d3d11", "RADICAL_GPU_COST: a draw's occlusion query never finished; counted as 0 pixels");
                     f.ops[i].pixels = 0;
                     cost_free_.push_back(q);
                     f.queries[i] = nullptr;
@@ -1705,7 +1707,7 @@ void D3D11Device::cost_poll(bool wait) {
                 ready = false;
                 break;
             }
-            f.ops[i].pixels = st.PSInvocations;
+            f.ops[i].pixels = samples;
             cost_free_.push_back(q);
             f.queries[i] = nullptr;
         }

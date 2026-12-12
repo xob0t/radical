@@ -1,7 +1,7 @@
 // The PS Vita GPU time of each frame, estimated from a PC run (RADICAL_GPU_COST=1; docs/gpu-cost.md).
 //
-// A device that can count what each draw shades (D3D11: a pipeline-statistics query around every draw, read back a few
-// frames later) hands each finished frame's draws here. This module scales the pixels to the Vita's screen, weighs them
+// A device that can count what each draw covers (D3D11: an occlusion query around every draw, read back a few frames
+// later) hands each finished frame's draws here. This module scales the pixels to the Vita's screen, weighs them
 // by what the Vita's own fragment program for the draw costs (its GXP from a pre-compiled shader cache: instructions
 // and texture reads), applies the fitted model and writes one row a frame to gpu-cost.tsv beside frames.tsv, with the
 // frame's largest contributors. Off unless RADICAL_GPU_COST=1; then nothing in a run changes but what is written.
