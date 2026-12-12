@@ -1098,6 +1098,7 @@ bool open_texture_pack() {
     if (automatic) {
         options.slow_memory_bytes = size_t(slow_mib << 20);
         options.slow_memory_allows = [](size_t bytes) {
+            gfx::gxm::collect_retired_memory();  // what the GPU is done with counts as free
             return tb::slow_allows(gfx::gxm::free_memory().kernel_user, bytes);
         };
     }

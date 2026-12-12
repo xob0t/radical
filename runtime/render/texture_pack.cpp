@@ -405,6 +405,13 @@ bool make_room(size_t need, bool all = false) {
     }
 }
 
+// Memory came back, or a scene is starting: what had none is tried again at its next draw rather than after its
+// backoff (up to kMaxRetryFrames).
+void reset_retries() {
+    for (Page& p : g.pages) p.no_memory.succeeded();
+    for (Source& s : g.sources) s.fallback_retry.succeeded();
+}
+
 // The pack as gfx's reclaim handler (gfx/device.h): another texture or render target needs `bytes`
 // of device memory. Pages that may go go, least recently drawn first, until what they and the frees
 // already in flight give back covers it; then the device is waited for where it can finish without
@@ -442,6 +449,7 @@ size_t reclaim(size_t bytes) {
     g.stats.reclaims++;
     g.stats.reclaim_evictions += evicted;
     g.stats.reclaimed += got;
+    if (got > 0) reset_retries();
     if (g.stats.reclaims <= 8)
         RLOG("texture-pack", "another allocation needs %s: %llu pages evicted, %s came back (%s resident, %s in flight)%s",
              size_str(double(bytes)).c_str(), (unsigned long long)evicted, size_str(double(got)).c_str(),
@@ -459,7 +467,9 @@ std::unique_ptr<gfx::Texture> create_own(gfx::Device* dev, const gfx::TextureDes
 }
 
 // Makes `need` more bytes fit OpenOptions::slow_memory_bytes: pages in slower memory that may go go, least recently
-// drawn first, and what can finish of their frees is waited for. False if they still don't fit.
+// drawn first, and what can finish of their frees is waited for. A page drawn in this frame or the one before stays:
+// a scene whose pages there don't fit the cap together would otherwise load one in place of another at every frame
+// (a second each), so the page asked for fails into its retry schedule instead. False if they still don't fit.
 bool make_slow_room(size_t need) {
     if (need > g.slow_cap) return false;
     gfx::Device* dev = gfx::existing_device();
@@ -468,7 +478,7 @@ bool make_slow_room(size_t need) {
         int victim = -1;
         for (size_t i = 0; i < g.pages.size(); i++) {
             const Page& p = g.pages[i];
-            if (!p.slow || !evictable(p, dev)) continue;
+            if (!p.slow || !evictable(p, dev) || p.drawn_epoch + 1 >= g.epoch) continue;
             if (victim < 0 || p.lru < g.pages[size_t(victim)].lru) victim = int(i);
         }
         if (victim >= 0) {
@@ -492,8 +502,9 @@ std::unique_ptr<gfx::Texture> create_slow(gfx::Device* dev, const gfx::TextureDe
                   g.stats.slow_refused == 4 ? " (said for the first 4)" : "");
         return nullptr;
     };
-    if (!make_slow_room(need)) return refused("the pages there are in use");
+    // The CPU heaps first, so a refusal evicts nothing there for nothing.
     if (g.slow_allows && !g.slow_allows(need)) return refused("the CPU's heaps need it");
+    if (!make_slow_room(need)) return refused("the pages there were drawn in this frame or the one before");
     gfx::TextureDesc d = fast;
     d.fast_memory_only = false;
     d.no_reclaim = true;  // the pack made its own room: nothing else is evicted for it
@@ -1582,6 +1593,9 @@ namespace {
 // preload_group for the group at `index` (its name for the trace).
 int apply_group(uint32_t index, PreloadPriority priority, const std::string& name) {
     g.stats.hints++;
+    // A scene is starting now: pages and fallbacks that had no memory in the last one are tried again at their next
+    // draw. Not for a group named for later: a guess, which may come at every frame.
+    if (priority == PreloadPriority::kNow) reset_retries();
     if (!g.preloader) return 0;
     const Group& gr = g.groups[index];
     const bool now = priority == PreloadPriority::kNow;
@@ -1819,19 +1833,24 @@ gfx::Texture* acquire(int i, Acquire* result) {
     }
     // The device texture first: if there is no memory for it, nothing is read.
     p.tex = create_own(dev, d);
-    if (!p.tex) {
-        // Everything that may go goes, and it is tried once more.
+    if (!p.tex && p.no_memory.streak == 0) {
+        // Everything that may go goes, and it is tried once more. Only at the first failure of a run of them: its
+        // retries don't evict every page again (a hitch at each).
         make_room(0, true);
         p.tex = create_own(dev, d);
     }
     // Still none: slower memory, where it stays (OpenOptions::slow_memory_bytes), rather than no memory at every
     // frame, each one evicting what may go and decoding the source for the draws.
-    if (!p.tex) p.tex = create_slow(dev, d, i, need);
+    bool made_slow = false;
+    if (!p.tex) made_slow = (p.tex = create_slow(dev, d, i, need)) != nullptr;
     if (!p.tex) {
         preload_pressure();
         return no_memory("device", "the device couldn't make the texture");
     }
-    p.slow = !dev->texture_in_fast_memory(p.tex.get());
+    // Only a page made there by create_slow is the slower memory's. A page the device put in slower memory itself (a
+    // numeric budget, whose pages aren't fast_memory_only: GXM spills them to LPDDR) stays the budget's, counted and
+    // evicted by its rules.
+    p.slow = made_slow && !dev->texture_in_fast_memory(p.tex.get());
     // A read on this thread, charged to the loader's cap while its buffers live (declared
     // before them, so it ends after they are freed on every path).
     struct MainRead {
@@ -2010,16 +2029,27 @@ void trim() {
     if (!g.active) return;
     apply_requests();  // names given after the frame's last draw
     // A fallback stays while each frame draws from it (its page still has no memory): decoding a big source again at
-    // every frame took a second a frame. One not drawn from in the frame that ends goes.
-    for (Source& s : g.sources)
-        if (s.fallback_used != g.epoch) free_fallback(s);
+    // every frame took a second a frame. One not drawn from in the frame that ends goes, and so does one whose memory
+    // the host's headroom for slower memory no longer holds (OpenOptions::slow_memory_allows: room for as much again),
+    // so a kept fallback can't be what keeps its page out of that memory.
+    gfx::Device* dev = gfx::existing_device();
+    for (Source& s : g.sources) {
+        if (!s.fallback) continue;
+        const bool drawn = s.fallback_used == g.epoch;
+        const bool room = !g.slow_allows || !dev || g.slow_allows(dev->texture_memory(s.fallback.get()));
+        if (!drawn || !room) free_fallback(s);
+    }
     // Pages in slower memory that no frame drew from for a while go: that memory is the CPU heaps' too.
     if (g.slow_cap) {
-        gfx::Device* dev = gfx::existing_device();
+        bool freed = false;
         for (size_t i = 0; i < g.pages.size(); i++) {
             const Page& p = g.pages[i];
-            if (p.slow && g.epoch >= p.drawn_epoch + kSlowIdleFrames && evictable(p, dev)) evict(int(i));
+            if (p.slow && g.epoch >= p.drawn_epoch + kSlowIdleFrames && evictable(p, dev)) {
+                evict(int(i));
+                freed = true;
+            }
         }
+        if (freed) reset_retries();
     }
     g.epoch++;
     if (g.preloader) g.preloader->tick(g.epoch, kPreloadStaleFrames, kPreloadPoolFrames);

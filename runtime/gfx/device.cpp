@@ -90,6 +90,12 @@ bool take_injected_texture_failure() {
     return true;
 }
 
+namespace {
+bool g_fast_memory_full = false;
+}
+void simulate_fast_memory_full(bool full) { g_fast_memory_full = full; }
+bool fast_memory_full_simulated() { return g_fast_memory_full; }
+
 void inject_buffer_update_failures(int n) { g_injected_buffer_update_failures = n > 0 ? n : 0; }
 
 bool take_injected_buffer_update_failure() {

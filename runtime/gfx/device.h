@@ -499,6 +499,11 @@ Device* existing_device();
 // (every backend checks take_injected_texture_failure() first). 0 turns it off.
 void inject_texture_failures(int n);
 bool take_injected_texture_failure();
+// For the probes, on a backend whose memory can't be filled on purpose (D3D11): while on, create_texture fails for a
+// fast_memory_only texture as if the fast memory were full, and a texture made without it counts as in the slower
+// memory (texture_in_fast_memory false), as sceGxm's LPDDR spill does.
+void simulate_fast_memory_full(bool full);
+bool fast_memory_full_simulated();
 // For the probes: the next n update_buffer calls fail (as if mapping or replacement allocation
 // failed). 0 turns it off.
 void inject_buffer_update_failures(int n);
