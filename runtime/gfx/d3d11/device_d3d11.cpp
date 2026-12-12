@@ -136,6 +136,23 @@ void release(T*& p) {
     p = nullptr;
 }
 
+// D3D11CreateDevice's flags. A deterministic run (RADICAL_FIXED_DT, player/timing.h) also keeps the driver from
+// working on threads of its own. With them, the same frame, from the same draws with byte-identical inputs (buffers,
+// constants, textures, the target's contents), came out one or two levels different in a few pixels depending on how
+// the CPU and the GPU were paced: Rubinite's witch-first-run-win frame 4500, 8 pixels of the post-processing Uber
+// pass, on an NVIDIA driver, whenever RADICAL_GPU_COST's queries or another GameAssembly build changed the pacing
+// (most likely the driver swapping in a shader build it made in the background, which rounds differently). Without
+// them it drew the same pixels under every pacing tried. Other runs keep the driver's default.
+UINT device_flags() {
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    const char* e = std::getenv("RADICAL_FIXED_DT");
+    if (e && *e && std::strcmp(e, "0") != 0) {
+        flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        RLOG("d3d11", "deterministic run (RADICAL_FIXED_DT): the driver makes no threads of its own");
+    }
+    return flags;
+}
+
 DXGI_FORMAT dxgi_format(Format f) {
     switch (f) {
         case Format::RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -671,7 +688,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
 
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL got;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    const UINT flags = device_flags();
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 3, D3D11_SDK_VERSION, &dev_,
                                    &got, &ctx_);
     if (FAILED(hr)) {
@@ -761,7 +778,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
     }
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    const UINT flags = device_flags();
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 3, D3D11_SDK_VERSION, &dev_,
                                    &got, &ctx_);
     if (FAILED(hr)) {
