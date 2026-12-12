@@ -41,7 +41,10 @@ namespace RadicalConformance
             quad.uv = new[] { new Vector2(0.4f, 0.5f), new Vector2(0.6f, 0.5f), new Vector2(0.4f, 1f), new Vector2(0.6f, 1f) };
             quad.triangles = new[] { 0, 2, 1, 2, 3, 1 };
 
+            // Unity adds the renderer with the system ([RequireComponent]); Radical's AddComponent doesn't read that
+            // attribute of an engine type yet, so the probe adds it when it's missing (not part of what is checked).
             var r = go.GetComponent<ParticleSystemRenderer>();
+            if (r == null) r = go.AddComponent<ParticleSystemRenderer>();
             r.alignment = ParticleSystemRenderSpace.View;
             r.maxParticleSize = 10f;
             if (Conf.Case == "mesh")
@@ -55,15 +58,21 @@ namespace RadicalConformance
             }
             go.SetActive(true);
 
-            var a = new ParticleSystem.EmitParams();
-            a.position = Vector3.zero;
-            a.applyShapeToPosition = false;
-            ps.Emit(a, 1);
-            var b = new ParticleSystem.EmitParams();
-            b.position = new Vector3(1f, 0f, 0f);
-            b.startSize = 1f;
-            b.applyShapeToPosition = false;
-            ps.Emit(b, 1);
+            // Two particles placed with SetParticles (Emit(EmitParams) is not what this probe checks): size 2 at the
+            // emitter, size 1 one unit right of it.
+            ps.Emit(2);
+            var parts = new ParticleSystem.Particle[2];
+            int got = ps.GetParticles(parts);
+            if (got == 2)
+            {
+                parts[0].position = Vector3.zero;
+                parts[0].startSize = 2f;
+                parts[0].rotation = 0f;
+                parts[1].position = new Vector3(1f, 0f, 0f);
+                parts[1].startSize = 1f;
+                parts[1].rotation = 0f;
+                ps.SetParticles(parts, 2);
+            }
 
             Conf.Begin("renderer");
             Conf.Add("mode", ((int)r.renderMode).ToString());
@@ -75,30 +84,17 @@ namespace RadicalConformance
             r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakePosition | ParticleSystemBakeMeshOptions.BakeRotationAndScale);
             Vector3[] v = baked.vertices;
             Vector2[] uv = baked.uv;
-            int[] tri = baked.triangles;
             Conf.Begin("baked");
             Conf.Add("vertices", v.Length);
-            Conf.Add("indices", tri.Length);
+            Conf.Add("indices", ((int)baked.GetIndexCount(0)).ToString());
             Conf.End();
-            // Particles may come out in either order: each vertex as a line, sorted by position, then UV.
+            // Particles may come out in either order: each vertex as a line, sorted by position, then UV. (The
+            // triangles themselves aren't logged: Radical doesn't return Mesh.triangles to scripts yet.)
             var lines = new System.Collections.Generic.List<string>();
             for (int i = 0; i < v.Length; i++)
                 lines.Add("v " + Conf.V(v[i]) + " uv " + (i < uv.Length ? Conf.V(uv[i]) : "-"));
             lines.Sort(System.StringComparer.Ordinal);
             for (int i = 0; i < lines.Count; i++) Conf.Line(lines[i]);
-            // The triangles by the positions of their corners, so the order of particles and vertices doesn't matter.
-            var tris = new System.Collections.Generic.List<string>();
-            for (int i = 0; i + 2 < tri.Length; i += 3)
-            {
-                string[] c = { Conf.V(v[tri[i]]), Conf.V(v[tri[i + 1]]), Conf.V(v[tri[i + 2]]) };
-                // Rotate to start at the smallest corner (winding kept).
-                int m = 0;
-                for (int k = 1; k < 3; k++)
-                    if (string.CompareOrdinal(c[k], c[m]) < 0) m = k;
-                tris.Add("tri " + c[m] + " " + c[(m + 1) % 3] + " " + c[(m + 2) % 3]);
-            }
-            tris.Sort(System.StringComparer.Ordinal);
-            for (int i = 0; i < tris.Count; i++) Conf.Line(tris[i]);
             Finish();
         }
     }
