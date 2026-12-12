@@ -19,6 +19,10 @@ GetTileAnimationDataNoRef and SetTilemapInstance are not [RequiredByNativeCode];
 ITilemap.CreateInstance and the class-level attributes are. A pipeline that only roots annotated members therefore
 fails here as it would on Unity's real assemblies.
 
+Refs.il also holds a shape of recovered IL that csc can't write: a castclass to an internal CoreLib type
+(System.OrdinalCaseSensitiveComparer) through an unsigned mscorlib reference, as Rewind writes them. The transpile must
+check it against that type: dn2cpp refuses a cast whose target it can't resolve, which stopped T2D's Vita build.
+
 It also pins what is *not* kept, so builds don't grow: a [RequiredByNativeCode] method of an engine class no game class
 extends (Camera.FireOnPreCull here) stays unrooted, and a member only a preserve list names is kept only with the list.
 
@@ -186,6 +190,13 @@ REFS_IL = r"""
 .class public abstract sealed auto ansi beforefieldinit Game.Refs extends [mscorlib]System.Object {
   .method public hidebysig static int32& Pick(int32& v) cil managed { .maxstack 1 ldarg.0 ret }
   .method public hidebysig static int32 Plain(int32& v) cil managed { .maxstack 1 ldarg.0 ldind.i4 ret }
+  // Recovered IL (Rewind, from an IL2CPP game) names mscorlib's internal types: Unity's mscorlib is the corlib.
+  .method public hidebysig static object Comparer() cil managed {
+    .maxstack 1
+    call class [mscorlib]System.StringComparer [mscorlib]System.StringComparer::get_Ordinal()
+    castclass [mscorlib]System.OrdinalCaseSensitiveComparer
+    ret
+  }
 }
 """
 
@@ -465,6 +476,10 @@ def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
             ok = has_definition(gen + "\n" + header, r"\bGrassTile_" + method + r"_m\d+")
             print(f"{'PASS' if ok else 'FAIL'}: [{mode}] Game.GrassTile.{method} is defined")
             failures += 0 if ok else 1
+        # A castclass to a CoreLib type the mscorlib facade doesn't forward (internal) checks against that type.
+        ok = bool(re.search(r"dn2cpp_castclass\([^;]*&ti_System_OrdinalCaseSensitiveComparer\)", gen + "\n" + header))
+        print(f"{'PASS' if ok else 'FAIL'}: [{mode}] castclass [mscorlib]System.OrdinalCaseSensitiveComparer has its type")
+        failures += 0 if ok else 1
         # Zero-arg void instance methods on reference types store their body pointer directly (direct_void0=1)
         # rather than emitting a _rad_inv_ thunk.
         for ti, method in (("ti_UnityEngine_MonoBehaviour", "RaiseCancellation"), ("ti_UnityEngine_AsyncOperation", "InvokeCompletionEvent")):
