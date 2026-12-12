@@ -705,6 +705,12 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
         rb->synced_pose_seq++;
         g_pose_sync_dirty = true;
     }
+    // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'): while its world
+    // version stays this one, the next pose_sync has nothing to compare (pose_sync).
+    uint64_t v = 0;
+    for (const Transform* cur = t; cur; cur = cur->parent)
+        if (cur->transform_version > v) v = cur->transform_version;
+    rb->written_version = v;
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -1045,6 +1051,8 @@ void create_body(Rigidbody2D* rb) {
     rb->has_synced = true;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
+    rb->written_version = 0;
+    rb->collider_pose_seq++;
     g_pose_sync_dirty = true;
     rb->interp_valid = false;
     apply_mass(rb);
@@ -1072,6 +1080,8 @@ void destroy_body(Rigidbody2D* rb) {
     rb->has_synced = false;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
+    rb->written_version = 0;
+    rb->collider_pose_seq++;
     g_pose_sync_dirty = true;
 }
 
@@ -1469,7 +1479,15 @@ void pose_sync() {
         Transform* t = transform_of(rb);
         if (!t) continue;
         const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
+        if (cache_on) rb->collider_version_epoch = epoch;
         if (cache_on && rb->has_synced && rb->synced_transform_version == wv) continue;
+        // Moved only by the body's own write since (write_pose): the Transform shows the synced pose, so there is
+        // nothing to set. Its colliders keep comparing the version from before the write (collider_version) and
+        // collider_pose_seq: the body and its Transforms moved together, so where they sit on the body is the same.
+        if (cache_on && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
+            rb->synced_transform_version = wv;
+            continue;
+        }
         const Pose p = transform_pose(t);
         if (!rb->has_synced || pose_differs(p, rb->synced)) {
             rb->body->SetTransform({p.x, p.y}, p.angle);
@@ -1478,7 +1496,11 @@ void pose_sync() {
             rb->has_synced = true;
             rb->synced_pose_seq++;
         }
-        if (cache_on) rb->synced_transform_version = wv;
+        rb->collider_pose_seq++;
+        if (cache_on) {
+            rb->synced_transform_version = wv;
+            rb->collider_version = wv;
+        }
     }
     for (Collider2D* c : g_live_colliders) {
         if (!c->host) continue;
@@ -1494,10 +1516,14 @@ void pose_sync() {
         const Transform* body_t = rb ? transform_of(rb) : nullptr;
         uint64_t below_version = 0;
         const bool below = cache_on && below_body_version(t, body_t, below_version);
-        const uint64_t wv = !cache_on ? 0
-                            : below   ? std::max(below_version, effective_world_version(body_t, epoch))
-                                      : effective_world_version(t, epoch);
-        const uint32_t host_seq = rb ? rb->synced_pose_seq : 0;
+        // The body's version as its colliders see it: its own writes left out, when the loop above saw it this pass.
+        const bool body_seen = cache_on && rb && rb->collider_version_epoch == epoch;
+        const uint64_t wv = !cache_on                   ? 0
+                            : below && body_seen        ? std::max(below_version, rb->collider_version)
+                            : below                     ? std::max(below_version, effective_world_version(body_t, epoch))
+                            : body_seen && t == body_t ? rb->collider_version
+                                                        : effective_world_version(t, epoch);
+        const uint32_t host_seq = rb ? rb->collider_pose_seq : 0;
         if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
             c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
             continue;
@@ -3717,6 +3743,10 @@ void reset_for_test() {
         rb->has_synced = false;
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;
+        rb->written_version = 0;
+        rb->collider_version = 0;
+        rb->collider_version_epoch = 0;
+        rb->collider_pose_seq = 0;
     }
     for (Joint2D* j : g_joints) {
         j->joint = nullptr;
