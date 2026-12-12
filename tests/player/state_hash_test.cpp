@@ -121,6 +121,35 @@ int main() {
     }
     expect(hash_entries({}) == hash_entries({}), "the empty state hashes the same twice");
 
+    // KeyBy::Path: the ids don't count, the paths do; entries sharing a path are told apart by their values, so the
+    // hash doesn't depend on which of them was collected first.
+    {
+        auto keyed = [](std::vector<Entry> v, int32_t id_shift) {
+            for (Entry& e : v) {
+                if (e.kind == Kind::Globals) continue;
+                e.path = uint32_t(e.id % 7) * 2654435761u;  // several entries share each path
+                e.id += id_shift;
+            }
+            return v;
+        };
+        std::vector<Entry> a = keyed(sample(), 0), b = keyed(sample(), -100000);
+        std::mt19937 r2(99);
+        std::shuffle(b.begin(), b.end(), r2);
+        sort_entries(a, KeyBy::Path);
+        sort_entries(b, KeyBy::Path);
+        const uint64_t ha = hash_entries(a, KeyBy::Path);
+        expect(hash_entries(b, KeyBy::Path) == ha, "path keying: other ids and collection order give the same hash");
+        expect(hash_entries(a, KeyBy::Id) != hash_entries(b, KeyBy::Id), "id keying sees the other ids");
+        std::vector<Entry> c = a;
+        c[12].path ^= 1u;
+        sort_entries(c, KeyBy::Path);
+        expect(hash_entries(c, KeyBy::Path) != ha, "path keying: a path changes the hash");
+        std::vector<Entry> d = a;
+        d[12].words[0] ^= 1u;
+        sort_entries(d, KeyBy::Path);
+        expect(hash_entries(d, KeyBy::Path) != ha, "path keying: a value changes the hash");
+    }
+
     // Line formats.
     expect(state_line(7, -1, 0x0123456789abcdefull, 12) == "STATE f=7 h=0123456789abcdef n=12", "STATE line");
     expect(state_line(7, 2, 0xffull, 3) == "FIXED f=7 s=2 h=00000000000000ff n=3", "FIXED line");

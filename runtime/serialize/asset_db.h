@@ -43,6 +43,11 @@ public:
     void release_object_table(SerializedFile* f);
     const std::vector<SerializedFile*>& files() const { return order_; }
     const std::string& data_dir() const { return data_dir_; }
+    // A folder whose files stand in for the data folder's files of the same name (a port's build output, such as
+    // level files without their dead subtrees, docs/scene-cuts.md): file() opens <overlay>/<name> when it exists.
+    // Set before the first file() call. Empty: none.
+    void set_overlay_dir(std::string dir) { overlay_dir_ = std::move(dir); }
+    const std::string& overlay_dir() const { return overlay_dir_; }
     IFileSystem& file_system() { return fs_; }
     SchemaSet& schemas() { return schemas_; }
 
@@ -213,6 +218,7 @@ private:
 
     IFileSystem& fs_;
     std::string data_dir_;
+    std::string overlay_dir_;
     SchemaSet schemas_;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
     std::unordered_map<std::string, bool> missing_;

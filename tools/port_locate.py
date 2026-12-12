@@ -71,7 +71,7 @@ RADICAL_MARKER = "tools/recovered/build.py"
 RADICAL_ENV = "RADICAL_ROOT"
 RADICAL_ALIASES = ("RADICAL",)
 # Which API a tools/<subdir> folder is covered by (Radical's tools/api.json); any other folder is "pipeline".
-TOOL_APIS = {"coverage": "run_harness", "recovered": "pipeline"}
+TOOL_APIS = {"coverage": "run_harness", "recovered": "pipeline", "scene-cuts": "scene_cuts"}
 
 
 class LocateError(SystemExit):

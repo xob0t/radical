@@ -70,7 +70,17 @@ void Entry::add_double(double d) {
     add(uint32_t(w >> 32));
 }
 
-void sort_entries(std::vector<Entry>& entries) {
+void sort_entries(std::vector<Entry>& entries, KeyBy key) {
+    if (key == KeyBy::Path) {
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            if (a.kind != b.kind) return a.kind < b.kind;
+            if (a.path != b.path) return a.path < b.path;
+            if (a.sub != b.sub) return a.sub < b.sub;
+            if (a.count != b.count) return a.count < b.count;
+            return std::lexicographical_compare(a.words, a.words + a.count, b.words, b.words + b.count);
+        });
+        return;
+    }
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         if (a.kind != b.kind) return a.kind < b.kind;
         if (a.id != b.id) return a.id < b.id;
@@ -78,10 +88,11 @@ void sort_entries(std::vector<Entry>& entries) {
     });
 }
 
-uint64_t hash_entries(const std::vector<Entry>& entries) {
+uint64_t hash_entries(const std::vector<Entry>& entries, KeyBy key) {
     uint64_t h = 0x52414449434c5354ull;
     for (const Entry& e : entries) {
-        h = mix(h, (uint64_t(uint8_t(e.kind)) << 56) ^ (uint64_t(e.count) << 48) ^ uint64_t(uint32_t(e.id)));
+        const uint32_t ident = key == KeyBy::Path ? e.path : uint32_t(e.id);
+        h = mix(h, (uint64_t(uint8_t(e.kind)) << 56) ^ (uint64_t(e.count) << 48) ^ uint64_t(ident));
         h = mix(h, uint64_t(uint32_t(e.sub)));
         for (uint8_t i = 0; i < e.count; i++) h = mix(h, e.words[i]);
     }

@@ -23,6 +23,7 @@ const char* kind_name(Kind k);
 struct Entry {
     static constexpr size_t kMaxWords = 10;
     int32_t id = 0;   // the object's instance id (Globals: 0)
+    uint32_t path = 0;  // a hash of its GameObject's path from the root (KeyBy::Path; Globals: 0)
     Kind kind = Kind::Globals;
     uint8_t count = 0;
     int32_t sub = 0;  // tells entries of one object apart (an Animator's layer)
@@ -35,12 +36,18 @@ struct Entry {
     void add_double(double d);  // two words, low then high
 };
 
-// Sorts the entries by (kind, id, sub): the hash never depends on the order they were collected in (a class table's
-// slot order, pointers), only on their identities and values.
-void sort_entries(std::vector<Entry>& entries);
-// 64-bit hash of sorted entries: identity and every word, so two runs differ exactly when a value or the set of
-// objects does.
-uint64_t hash_entries(const std::vector<Entry>& entries);
+// What identifies an entry. Id: the object's instance id. Path: its GameObject's path from the root
+// (RADICAL_STATE_HASH_KEY=path), so two runs whose objects were created in another order, or that loaded objects
+// that never become active in one of them, hash the same when the same objects sit in the same places with the
+// same values; entries with the same path are told apart by their values.
+enum class KeyBy : uint8_t { Id, Path };
+
+// Sorts the entries by (kind, id, sub), or with KeyBy::Path by (kind, path, sub, values): the hash never depends on
+// the order they were collected in (a class table's slot order, pointers), only on their identities and values.
+void sort_entries(std::vector<Entry>& entries, KeyBy key = KeyBy::Id);
+// 64-bit hash of sorted entries: identity (the id, or with KeyBy::Path the path hash) and every word, so two runs
+// differ exactly when a value or the set of objects does.
+uint64_t hash_entries(const std::vector<Entry>& entries, KeyBy key = KeyBy::Id);
 
 // `STATE f=<frame> h=<16 hex digits> n=<entries>`, or, after a FixedUpdate step,
 // `FIXED f=<frame> s=<step> h=<16 hex digits> n=<entries>` (step from 0 within the frame). No newline.

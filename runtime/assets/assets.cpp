@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -487,6 +488,12 @@ void register_factory(ClassID id, Factory f) {
 bool open(const std::string& data_dir, const std::string& schema_dir) {
     if (g_open) return true;
     g_db = std::make_unique<ser::AssetDatabase>(ser::default_file_system(), data_dir, schema_dir);
+    // RADICAL_DATA_OVERLAY: files that stand in for the data's own (AssetDatabase::set_overlay_dir), so a PC run can
+    // load a port's processed copies of a few files (level files without dead subtrees) beside the installed game.
+    if (const char* overlay = std::getenv("RADICAL_DATA_OVERLAY"); overlay && *overlay) {
+        g_db->set_overlay_dir(overlay);
+        RLOG("assets", "data overlay %s", overlay);
+    }
     ser::SerializedFile* ggm = g_db->file("globalgamemanagers");
     g_open = ggm != nullptr;
     if (!g_open) {

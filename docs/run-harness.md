@@ -36,6 +36,8 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | `RADICAL_GPU_COST=1` | estimates every frame's PS Vita GPU time from what it draws and writes `gpu-cost.tsv` beside `frames.tsv` (D3D11); `RADICAL_CG_PROGRAMS`, `RADICAL_GPU_COST_SHADERS`, `RADICAL_GPU_COST_TARGET_SCALE` and `RADICAL_GPU_COST_DUMP` refine it ([gpu-cost.md](gpu-cost.md)). Changes nothing else in the run | `runtime/gfx/gpu_cost.h`, `runtime/gfx/d3d11/device_d3d11.cpp` |
 | `RADICAL_STATE_HASH=1` or `=fixed` | a checksum of the simulated state after every frame (`=fixed`: after every FixedUpdate step too) in `run/state.tsv` ("State hash" below); off by default | `runtime/player/state_hash.h` |
 | `RADICAL_DRAW_LOG=1` or `=<file>` | what the run drew: one row per renderer and material a camera drew, with the frames it was drawn in, in `run/draw-log.tsv` (or that file), written at the end of the run ("Draw log" below); off by default | `runtime/render/draw_log.h` |
+| `RADICAL_DATA_OVERLAY=<dir>` | files in `<dir>` stand in for the data folder's files of the same name (a port's scene cuts, [scene-cuts.md](scene-cuts.md)); the log names each one | `runtime/serialize/asset_db.h` |
+| `RADICAL_STATE_HASH_KEY=path` | the state hash keyed by GameObject path instead of instance id ("State hash" below) | `runtime/player/state_hash.h` |
 | `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` | on those frames, every value the hash covers, by object, in `state.tsv` too | `runtime/player/state_hash.h` |
 | `RADICAL_PHYSICS2D_LOG=1` | every Physics2D trigger and collision event (Stay too) in the log; without it, the first 64 Enter/Exit events | `runtime/physics2d/world.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | wraps implemented icalls in counting thunks for `icall-report.txt` (default `1` on PC; default `0` on PS Vita where implemented icalls are bound directly; `RADICAL_ICALL_TRACE` forces counting on; stubbed icalls are always counted) | `runtime/scripting/icalls.cpp` |
@@ -84,13 +86,20 @@ FIXED f=<frame> s=<step> h=<hash> n=<entries>
 The hash covers, sorted by kind and then instance id (never by pointer or table slot, so the same run gives the same order), with every value as its exact float bits:
 
 - the globals: `Time.frameCount`, `time`, `fixedTime`, and `UnityEngine.Random`'s state;
-- every active GameObject: its world position, rotation and scale (composed from the local values root first; the scale is the product of the local scales);
+- every active GameObject of a scene or made at run time (not a prefab's objects loaded as an asset): its world position, rotation and scale (composed from the local values root first; the scale is the product of the local scales);
 - every simulated Rigidbody2D on an active GameObject: position, angle, velocity and angular velocity, as the physics world has them;
 - every enabled Animator on an active GameObject: per layer, the current state's full path hash and normalized time.
 
 Compare hashes made on one platform with one renderer: the D3D11 path makes runtime objects the null renderer doesn't, so instance ids (and the hash) differ between a Windows run and a Colab run of the same route even when they play the same ([gate.md](gate.md), "Why Linux and Windows play the same"); compare their traces instead.
 
 Reading this state changes nothing a game can see: no managed code runs, and no Animator or physics state is made or advanced. A game that keeps its state in its own managed objects (a GameMaker-style runner drawing from scripts, say) shows little of it here; such a port still needs its own trace.
+
+`RADICAL_STATE_HASH_KEY=path` identifies each entry by a hash of its GameObject's path from the root (names joined
+by `/`) instead of its instance id, and orders entries with the same path by their values. Two runs whose objects were
+created in another order, or one of which never loaded objects that stay inactive, then hash the same when the same
+objects are in the same places with the same values: a run on a port's scene cuts against one on the game's own level
+files ([scene-cuts.md](scene-cuts.md)). It can't tell two same-named siblings that swap their values apart. `=id`
+(the default) is the instance-id keying above.
 
 `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` adds, on those frames, one line per entry after its record's `STATE` or `FIXED` line, with the values that went into the hash; the GameObject's path (names from the root, joined by `/`) goes last, since names may hold spaces:
 
