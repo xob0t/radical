@@ -1668,6 +1668,8 @@ SceGxmRenderTarget* GxmDevice::render_target(int w, int h) {
 }
 
 std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    static profile::Counter* const c_scope = profile::counter("gxm: create texture");
+    profile::Scope scope_(c_scope);
     // An injected failure is no memory: what the reclaim handler gives back is tried (gfx/device.h).
     while (take_injected_texture_failure())
         if (desc.no_reclaim || !reclaim_memory(texture_memory_for(desc))) return nullptr;
@@ -1803,6 +1805,8 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
 }
 
 void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t pitch) {
+    static profile::Counter* const c_scope = profile::counter("gxm: update texture");
+    profile::Scope scope_(c_scope);
     auto* t = static_cast<GxmTexture*>(tex);
     if (!t || !data || mip < 0 || mip >= t->levels || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
@@ -2062,6 +2066,8 @@ uint64_t GxmDevice::release_fence(Texture* t) {
 // --- programs --------------------------------------------------------------------------------
 
 std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) {
+    static profile::Counter* const c_scope = profile::counter("gxm: create program");
+    profile::Scope scope_(c_scope);
     if (!blob || !patcher_) return nullptr;
     // sceGxmProgramCheck only looks at the magic (on Vita3K at least), and the patcher walks the
     // header's offsets unchecked, so the whole layout is checked first.
@@ -2311,6 +2317,8 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
     if (it != vertex_programs_.end()) {
         vp = it->second;
     } else {
+        static profile::Counter* const c_vp = profile::counter("gxm: patcher vertex program");
+        profile::Scope sc_vp(c_vp);
         int r = sceGxmShaderPatcherCreateVertexProgram(patcher_, vs->id, key.attrs, na, key.streams, ns, &vp);
         if (r < 0) {
             RERROR("gxm", "sceGxmShaderPatcherCreateVertexProgram failed: 0x%08x", unsigned(r));
@@ -2399,6 +2407,8 @@ SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProg
         bi.alphaSrc = key.alpha_src;
         bi.alphaDst = key.alpha_dst;
         const bool plain = !blend && bi.colorMask == SCE_GXM_COLOR_MASK_ALL;
+        static profile::Counter* const c_fp = profile::counter("gxm: patcher fragment program");
+        profile::Scope sc_fp(c_fp);
         int r = sceGxmShaderPatcherCreateFragmentProgram(patcher_, ps->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                          SCE_GXM_MULTISAMPLE_NONE, plain ? nullptr : &bi, vs->gxp, &fp);
         if (r < 0) {
