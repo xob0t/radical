@@ -106,9 +106,11 @@ public:
     bool has_synced = false;
     uint64_t synced_transform_version = 0;
     uint32_t synced_pose_seq = 0;
-    // The body's own writes (write_pose) as pose_sync sees them: the world version of its Transform right after the
-    // last write (0: none since the last sync), and what its colliders compare instead of synced_pose_seq and the
-    // Transform's world version, which those writes leave alone (pose_sync).
+    // The body's own writes (write_pose) as pose_sync sees them: the world version of its Transform chain that
+    // pose_sync accounted for, moved on by each own write (0: not known); the version right after the last own write
+    // (0: none, or a write that found an edit pose_sync hadn't seen); and what its colliders compare instead of
+    // synced_pose_seq and the Transform's world version, which own writes leave alone (pose_sync).
+    uint64_t accounted_version = 0;
     uint64_t written_version = 0;
     uint64_t collider_version = 0;
     uint64_t collider_version_epoch = 0;

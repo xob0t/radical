@@ -2130,10 +2130,15 @@ int main() {
     //     it, scaled and turned), whose locals change now and then, which are reparented under the body and out from
     //     under it. The uncached walk checks every collider on every step, so it also rebuilds fixtures for the lag
     //     between a body and its Transform that the step's own write leaves (write_pose's tolerance); the cached sync
-    //     skips what only the body's own writes changed. So the cached run rebuilds exactly on the steps where
-    //     something below the body changed, and on no other step.
+    //     skips what only the body's own writes changed. So, collider by collider, the cached run rebuilds only on
+    //     steps where something below the body changed, rebuilds the colliders those changes moved, and keeps each
+    //     collider-to-body affine within the lag of the uncached walk's.
     {
-        auto run = [&](bool cache_enabled, std::vector<int>* changed_steps) -> std::vector<uint32_t> {
+        struct ColStep {
+            uint32_t seq;
+            Affine rel;
+        };
+        auto run = [&](bool cache_enabled, std::vector<int>* changed_steps) -> std::vector<std::vector<ColStep>> {
             begin();
             set_substep_cache_enabled_for_test(cache_enabled);
             settings().gravity = {0, 0};
@@ -2161,12 +2166,10 @@ int main() {
             set_body_velocity(rb, {1.3f, -0.4f});
             set_body_angular_velocity(rb, 75.0f);
             const Collider2D* cols[] = {on_body, on_mid, on_leaf, on_side};
-            std::vector<uint32_t> log;  // per step: the sum of the colliders' build_seq
+            std::vector<std::vector<ColStep>> log(4);
             auto step = [&](float dt) {
                 fixed_update(dt);
-                uint32_t seqs = 0;
-                for (const Collider2D* c : cols) seqs += c->build_seq;
-                log.push_back(seqs);
+                for (size_t k = 0; k < 4; k++) log[k].push_back({cols[k]->build_seq, cols[k]->built_relative});
             };
             for (int i = 0; i < 20; i++) step(0.02f);
             for (int i = 0; i < 200; i++) {
@@ -2188,7 +2191,7 @@ int main() {
                     side->transform()->set_parent(root->transform(), true);  // out from under it
                     changed = true;
                 }
-                if (changed && changed_steps) changed_steps->push_back(int(log.size()));
+                if (changed && changed_steps) changed_steps->push_back(int(log[0].size()));
                 step(0.02f * 0.03f);  // a hit-stop's catch-up
             }
             for (int i = 0; i < 20; i++) step(0.02f);
@@ -2200,22 +2203,39 @@ int main() {
             return log;
         };
         std::vector<int> changed_steps;
-        const std::vector<uint32_t> ref = run(false, nullptr);
-        const std::vector<uint32_t> opt = run(true, &changed_steps);
-        bool exact = !opt.empty() && !changed_steps.empty();
+        const auto ref = run(false, nullptr);
+        const auto opt = run(true, &changed_steps);
+        auto is_changed = [&](size_t i) {
+            return std::find(changed_steps.begin(), changed_steps.end(), int(i)) != changed_steps.end();
+        };
+        auto near = [](const Affine& x, const Affine& y, float tol) {
+            return std::fabs(x.a - y.a) <= tol && std::fabs(x.b - y.b) <= tol && std::fabs(x.c - y.c) <= tol &&
+                   std::fabs(x.d - y.d) <= tol && std::fabs(x.tx - y.tx) <= tol && std::fabs(x.ty - y.ty) <= tol;
+        };
+        bool only_on_change = true, close = true;
         size_t rebuilt_on_change = 0, ref_extra = 0;
-        for (size_t i = 20; exact && i < opt.size(); i++) {
-            const bool changed = std::find(changed_steps.begin(), changed_steps.end(), int(i)) != changed_steps.end();
-            const bool rebuilt = opt[i] != opt[i - 1];
-            if (rebuilt && !changed) exact = false;  // a rebuild with nothing below the body changed
-            if (rebuilt && changed) rebuilt_on_change++;
-            if (i < ref.size() && ref[i] != ref[i - 1] && !changed) ref_extra++;
+        for (size_t k = 0; k < 4; k++) {
+            for (size_t i = 1; i < opt[k].size(); i++) {
+                const bool rebuilt = opt[k][i].seq != opt[k][i - 1].seq;
+                // From the step `side` leaves the body (20 + 160), its collider and leaf's no longer ride the body and
+                // are checked as it moves, as the full walk does (`close` below covers them).
+                const bool rides = k < 2 || i < 20 + 160;
+                if (i >= 20 && rides && rebuilt && !is_changed(i)) only_on_change = false;
+                if (i >= 20 && ref[k][i].seq != ref[k][i - 1].seq && !is_changed(i)) ref_extra++;
+                if (!near(opt[k][i].rel, ref[k][i].rel, 1e-3f)) close = false;
+            }
         }
-        // Every change but the last (`side` leaving the body, which takes its collider off the body rather than moving
-        // it on the body) moves a collider on the body: each of those steps rebuilds.
-        expect(exact && rebuilt_on_change + 1 >= changed_steps.size(),
-               "pose sync's kept walk below a body: rebuilds on every step that changed something below the body, and "
-               "on no other");
+        for (int ci : changed_steps) {
+            if (ci == 20 + 160) continue;  // side leaving the body moves nothing on it
+            bool any = false;
+            for (size_t k = 0; k < 4; k++) any = any || opt[k][size_t(ci)].seq != opt[k][size_t(ci) - 1].seq;
+            if (any) rebuilt_on_change++;
+        }
+        // mid's scale moves on_mid and on_leaf; leaf's moves and reparent move on_leaf: each of those steps rebuilds.
+        expect(only_on_change && rebuilt_on_change + 1 == changed_steps.size(),
+               "pose sync's kept walk below a body: each collider rebuilt only on steps that moved something below the "
+               "body");
+        expect(close, "pose sync's kept walk below a body: each collider-to-body affine matches the full walk's");
         expect(ref_extra > 0, "pose sync, uncached: the full walk still rebuilds for the write lag (the case above skips)");
     }
 
@@ -2245,6 +2265,92 @@ int main() {
                "pose sync: a collider moved on its body is rebuilt, and only that one");
         destroy(child);
         destroy(body_go);
+    }
+
+    // 25. The body's own writes don't hide edits pose_sync hasn't seen. An interpolated kinematic body steps; its scale
+    //     (or its parent's) is set; the frame's interpolation writes its pose; then the transforms are synced. Its
+    //     colliders, on it and below it, are rebuilt at the new scale, as the uncached sync rebuilds them.
+    for (int variant = 0; variant < 2; variant++) {
+        auto run = [&](bool cache_enabled) -> std::vector<Affine> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            GameObject* parent = make_go("parent", {1.0f, 2.0f, 0.0f}, 0);
+            GameObject* body_go = make_go("interp body", {0.0f, 0.0f, 0.0f}, 0);
+            body_go->transform()->set_parent(parent->transform(), false);
+            Rigidbody2D* rb = add_body(body_go, 1);
+            rb->interpolation = 1;
+            GameObject* child = make_go("interp child", {0.0f, 0.0f, 0.0f}, 0);
+            child->transform()->set_parent(body_go->transform(), false);
+            child->transform()->set_local_position({0.5f, 0.0f, 0.0f});
+            Collider2D* on_body = add_box(body_go, {1.0f, 1.0f});
+            Collider2D* on_child = add_box(child, {1.0f, 1.0f});
+            set_body_velocity(rb, {variant ? 0.0f : 1.0f, 0.0f});  // variant 1: the body doesn't move
+            fixed_update(0.02f, 0.02);
+            set_scale(variant ? parent : body_go, {2.0f, 2.0f, 1.0f});
+            frame_update(0.016f, 0.03);
+            sync_transforms();
+            std::vector<Affine> out{on_body->built_relative, on_child->built_relative};
+            destroy(child);
+            destroy(body_go);
+            destroy(parent);
+            return out;
+        };
+        const auto ref = run(false);
+        const auto opt = run(true);
+        const bool scaled = std::fabs(opt[0].a - 2.0f) < 1e-4f && std::fabs(opt[0].d - 2.0f) < 1e-4f &&
+                            std::fabs(opt[1].a - 2.0f) < 1e-4f && std::fabs(opt[1].d - 2.0f) < 1e-4f &&
+                            std::fabs(opt[1].tx - 1.0f) < 1e-4f;
+        bool same = true;
+        for (size_t k = 0; k < 2; k++)
+            same = same && std::fabs(opt[k].a - ref[k].a) < 1e-5f && std::fabs(opt[k].d - ref[k].d) < 1e-5f &&
+                   std::fabs(opt[k].tx - ref[k].tx) < 1e-5f && std::fabs(opt[k].ty - ref[k].ty) < 1e-5f;
+        expect(scaled && same, variant ? "pose sync: a parent's scale set before the interpolation's write rebuilds "
+                                         "the body's colliders"
+                                       : "pose sync: a body's scale set before the interpolation's write rebuilds its "
+                                         "colliders");
+    }
+
+    // 26. A body turned by the simulation under a non-uniformly scaled parent: where its colliders sit on it changes
+    //     as it turns (the parent's scale shears them), so the shortcut is off there. The cached sync gives the
+    //     uncached sync's fixtures, bit for bit, step for step.
+    {
+        auto run = [&](bool cache_enabled) -> std::vector<uint32_t> {
+            begin();
+            set_substep_cache_enabled_for_test(cache_enabled);
+            settings().gravity = {0, 0};
+            GameObject* parent = make_go("stretched", {0.0f, 0.0f, 0.0f}, 0);
+            set_scale(parent, {2.0f, 1.0f, 1.0f});
+            GameObject* body_go = make_go("turning body", {0.0f, 0.0f, 0.0f}, 0);
+            body_go->transform()->set_parent(parent->transform(), false);
+            Rigidbody2D* rb = add_body(body_go, 1);
+            GameObject* child = make_go("turning child", {0.0f, 0.0f, 0.0f}, 0);
+            child->transform()->set_parent(body_go->transform(), false);
+            child->transform()->set_local_position({0.5f, 0.0f, 0.0f});
+            Collider2D* on_body = add_box(body_go, {1.0f, 1.0f});
+            Collider2D* on_child = add_box(child, {1.0f, 1.0f});
+            set_body_angular_velocity(rb, 45.0f / 0.4f);  // 45 degrees over 20 steps
+            std::vector<uint32_t> log;
+            for (int i = 0; i < 20; i++) {
+                fixed_update(0.02f);
+                for (const Collider2D* c : {on_body, on_child}) {
+                    uint32_t bits[6];
+                    std::memcpy(bits, &c->built_relative, sizeof bits);
+                    log.push_back(c->build_seq);
+                    log.insert(log.end(), bits, bits + 6);
+                }
+            }
+            const Affine r = on_body->built_relative;
+            log.push_back(std::fabs(r.a - 2.0f) > 0.1f || std::fabs(r.b) > 0.1f ? 1u : 0u);  // it did change
+            destroy(child);
+            destroy(body_go);
+            destroy(parent);
+            return log;
+        };
+        const auto ref = run(false);
+        const auto opt = run(true);
+        expect(!opt.empty() && opt == ref && opt.back() == 1u,
+               "pose sync: a body turning under a non-uniform scale gets the uncached sync's fixtures");
     }
 
     if (g_failures) {

@@ -684,6 +684,18 @@ Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform*
 void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     Transform* t = transform_of(rb);
     if (!t) return;
+    // Whether this write may count as the body's own (pose_sync): nothing else changed its Transform chain since
+    // pose_sync accounted for it (or since the body's last own write), and a turn of the body keeps where its colliders
+    // sit on it (no non-uniform scale or tilt above it, no tilt of its own).
+    uint64_t before = 0;
+    bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (cur->transform_version > before) before = cur->transform_version;
+        if (cur != t && (std::fabs(cur->local_scale.x) != std::fabs(cur->local_scale.y) ||
+                         cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f))
+            rigid = false;
+    }
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
     const Pose now = transform_pose(t);
     if (std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y))) {
         const float z = t->position().z;
@@ -705,12 +717,13 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
         rb->synced_pose_seq++;
         g_pose_sync_dirty = true;
     }
-    // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'): while its world
-    // version stays this one, the next pose_sync has nothing to compare (pose_sync).
-    uint64_t v = 0;
-    for (const Transform* cur = t; cur; cur = cur->parent)
-        if (cur->transform_version > v) v = cur->transform_version;
-    rb->written_version = v;
+    // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'). If nothing but
+    // this write changed its chain since pose_sync looked, the chain's version after it is the body's own: while it
+    // stays, the next pose_sync has nothing to compare. Otherwise an edit pose_sync hasn't seen (a scale set between a
+    // step and the interpolation's write, say) would pass as the body's own, so the next pose_sync checks it all.
+    const uint64_t after = std::max(before, t->transform_version);
+    rb->written_version = own ? after : 0;
+    rb->accounted_version = own ? after : 0;
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -1052,6 +1065,7 @@ void create_body(Rigidbody2D* rb) {
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
+    rb->accounted_version = 0;
     rb->collider_pose_seq++;
     g_pose_sync_dirty = true;
     rb->interp_valid = false;
@@ -1081,6 +1095,7 @@ void destroy_body(Rigidbody2D* rb) {
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
+    rb->accounted_version = 0;
     rb->collider_pose_seq++;
     g_pose_sync_dirty = true;
 }
@@ -1480,9 +1495,12 @@ void pose_sync() {
         if (!t) continue;
         const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
         if (cache_on) rb->collider_version_epoch = epoch;
-        if (cache_on && rb->has_synced && rb->synced_transform_version == wv) continue;
-        // Moved only by the body's own write since (write_pose): the Transform shows the synced pose, so there is
-        // nothing to set. Its colliders keep comparing the version from before the write (collider_version) and
+        if (cache_on && rb->has_synced && rb->synced_transform_version == wv) {
+            rb->accounted_version = wv;
+            continue;
+        }
+        // Moved only by the body's own writes since (write_pose): the Transform shows the synced pose, so there is
+        // nothing to set. Its colliders keep comparing the version from before the writes (collider_version) and
         // collider_pose_seq: the body and its Transforms moved together, so where they sit on the body is the same.
         if (cache_on && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
             rb->synced_transform_version = wv;
@@ -1499,6 +1517,7 @@ void pose_sync() {
         rb->collider_pose_seq++;
         if (cache_on) {
             rb->synced_transform_version = wv;
+            rb->accounted_version = wv;
             rb->collider_version = wv;
         }
     }
@@ -1523,7 +1542,10 @@ void pose_sync() {
                             : below                     ? std::max(below_version, effective_world_version(body_t, epoch))
                             : body_seen && t == body_t ? rb->collider_version
                                                         : effective_world_version(t, epoch);
-        const uint32_t host_seq = rb ? rb->collider_pose_seq : 0;
+        // Only a collider on the body (its Transform or one below it) moves with the body's own writes: one whose body
+        // is no longer above it (until the structural pass moves it) is checked whenever the body moves.
+        const bool rides_body = body_seen && (below || t == body_t);
+        const uint32_t host_seq = !rb ? 0 : rides_body ? rb->collider_pose_seq : rb->synced_pose_seq;
         if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
             c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
             continue;
@@ -3744,6 +3766,7 @@ void reset_for_test() {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;
         rb->written_version = 0;
+        rb->accounted_version = 0;
         rb->collider_version = 0;
         rb->collider_version_epoch = 0;
         rb->collider_pose_seq = 0;
