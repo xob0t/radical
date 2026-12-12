@@ -207,8 +207,46 @@ What follows:
   The CPU profile shows the time moving, not going away. In `EyesTreeLevel`, the zones that make draws lost 0.98 ms a frame (`scene_sprites` 2.69 → 1.95, `overlay_canvases` 0.93 → 0.69), and the zones where the replay ran gained 1.05 ms (`player: render` 0.80 → 1.54, `present` 0.72 → 1.02). The replayed draw cost 16.8 µs in the profile, against 18.6 µs for one made at once, so replaying draws back to back barely warmed anything. A game's draw is slow because each one touches different programs, textures and uniform layouts, not because the renderer's work between draws evicts GXM's.
 
 What's left:
-- Fewer scenes (each costs ~150 µs of CPU), and fewer draws: batching, which is the renderer's work.
+- Fewer scenes (each costs ~150 µs of CPU), and fewer draws: batching, which is the renderer's work ("Which draws could still merge", below: they would save little).
 - The device's own share of a draw, about half of it: its per-program and per-texture data, whatever order the draws come in.
+
+## Which draws could still merge
+
+Counted on PC on 2026-12-12 (base `9b36923`) with a temporary draw trace that wasn't kept. For every device draw, the trace logged:
+- its camera and the renderer it was for;
+- its programs, state, textures and samplers;
+- every item of the camera's sorted scene list, with its material, texture, mask interaction, property block and vertex count.
+
+The runs used Rubinite's `RubFightBench` with `RADICAL_FIXED_DT=50`, 8 frames inside each fight's bench window. A temporary build reported the Vita as the target, so the port's Vita cuts and quality ran on PC. Its draw counts are within ~10% of bench #6's console counts for `EyesTreeLevel`, `NestlingLevel` and `GhostLevel`.
+
+| Fight | Draws / frame | SpriteMask draws | Device-identical to the draw before | Unity-mergeable sprite runs drawn as several draws |
+|---|---:|---:|---:|---:|
+| `EyesTreeLevel` | 86 | 8.9 | 13 | 11.5: 6 of sprites over 256 vertices, 2.5 of 79-vertex sprites, 3 of sliced sprites whose shader can't be moved to the CPU |
+| `NestlingLevel` | 54 | 20 | 20 (19 of them masks) | 0 |
+| `GuardianLevel2` | 64 | 0.8 | 5 | 2 (sprites over 256 vertices) |
+| `PlagueRootLevel` | 66 | 2 | 3.5 | 3.5 (sprites over 256 vertices) |
+| `GhostLevel` | 57 | 2 | 5 | 0 |
+
+- **Sprites already batch.** Consecutive SpriteRenderers with the same material and texture are already merged up to 64 vertices each, so few same-material runs are left.
+- **The large runs that are left are one sprite.** `2048light_fade_circle` is a 1,023-vertex tight mesh used by the beams' light sprites, in the main camera and the LightMask target. Merging them would move ~1,000 vertices per sprite through the CPU, which costs more than the draw it saves. Their draws already share everything but their constants, so merging them would save little CPU anyway (the mask test below). A full-rect mesh for that sprite in the port would cut the GPU's vertex work (3,063 indices per light).
+- **SpriteMasks didn't batch at all.** Each mask is its own draw before the scene, though all of a camera's masks write only their stencil bit. `NestlingLevel`'s 20 a frame are a third of its draws.
+- **The LightMask target's draws aren't dearer.** Its ~42 µs "a draw" on its frames (port `docs/vita.md`) is the camera pass divided by its draws: its own cull of the scene (~0.5 ms, "Where a sprite's CPU time goes"), a scene begin and end (~0.15 ms), and ~40 draws at the usual ~20 µs. The device patches a fragment program per program and blend state, not per target format, so a render target adds nothing per draw.
+
+### Tried, measured, not kept: batching SpriteMasks
+
+A mask draw is stencil Always/Replace with its bit as reference and write mask, and no colour, so two mask draws give the same stencil in either order unless one writes depth. The experiment drew the masks that share a material, texture, alpha texture, cutoff and bit as one draw. Their vertices were moved to world space on the CPU, as the sprite batcher does. When no mask on the camera wrote depth, a mask joined the first earlier batch it matched. Masks over 128 vertices kept a draw of their own. The code is on the branch `render/sprite-mask-batch-experiment` (`RADICAL_SPRITE_MASK_BATCH`); `main` reads no such variable.
+
+- **PC.** The full gate was 15/15 identical. The `nestling-win` route with the port's Vita settings kept its screenshots and state hash byte-identical, at 43 → 27 draws a frame.
+- **Console.** One VPK (radical `86e6b6a`, port `22af3c9`, `--precompile-shaders`) on the second console, `RubFightBench` `NestlingLevel`, `RADICAL_FIXED_DT=50`, unprofiled, `RADICAL_SPRITE_MASK_BATCH=0` (A) against `=1` (B), A B B A. The fight's masks are drawn only in its first ~550 frames, so the table splits the run there. CPU is `work_ms` − `gpu_wait_ms`; each cell gives A's two runs, then B's.
+
+  | Frames | Draws a frame, A → B | CPU ms a frame, mean, A | B | CPU p90, A | B |
+  |---|---|---|---|---|---|
+  | 120–530 (masks drawn) | 52.0 → 32.8–33.2 | 12.06, 12.11 | 11.86, 12.15 | 14.36, 14.63 | 14.21, 16.40 |
+  | 600–1200 | 46.2–49.2 either way | 12.94, 13.26 | 13.28, 14.81 | 16.84, 16.80 | 16.72, 19.35 |
+
+  Over the bench's window (`RUB_PERF_SEG`, f331–1221): A 59.34 and 59.27 fps, 36 and 40 dropped a minute; B 59.48 and 58.54 fps, 28 and 84 dropped a minute. The second B run is slower all through the masks' absence, so it is run-to-run spread.
+
+Taking 19 draws a frame out moved the CPU by 0.08 ms at most, about 4 µs a draw, inside the spread. The masks' draws change nothing but their constants from one to the next, and the device skips the rest (#402), so a draw like that costs the console little. The ~10–13 µs of a game's draw ("What a draw submission costs") comes from what changes: programs, textures, streams and uniform layouts. So merging pays only for draws that would change state between them. Every run the trace found still unmerged shares its material and texture, so its draws already change only their constants, and merging them won't buy a fight its frame time. The draws that do change state are neighbours in sorting order with different materials or textures, which Unity's batching keeps apart too.
 
 ## Trigger pairs in a FixedUpdate catch-up
 
