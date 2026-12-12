@@ -1677,11 +1677,12 @@ void D3D11Device::cost_poll(bool wait) {
         cost_pending_.push_back(std::move(cost_cur_));
         cost_cur_ = CostFrame{};
     }
-    // Oldest first; a frame waits until every query of it is in. More than 8 frames behind, or at the end: wait.
+    // Oldest first; a frame waits until every query of it is in. The queries are read without flushing, so reading
+    // them changes nothing in how the frames are submitted; only at the end, or 64 frames behind, does it wait.
     size_t done = 0;
     for (; done < cost_pending_.size(); done++) {
         CostFrame& f = cost_pending_[done];
-        const bool must = wait || cost_pending_.size() - done > 8;
+        const bool must = wait || cost_pending_.size() - done > 64;
         bool ready = true;
         for (size_t i = 0; i < f.queries.size(); i++) {
             ID3D11Query* q = f.queries[i];
