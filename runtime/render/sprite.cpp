@@ -102,6 +102,42 @@ struct SpriteBatchVert {
 };
 static_assert(sizeof(SpriteBatchVert) == 36, "SpriteBatchVert must be tightly packed");
 
+// A batch's vertices in world space, as the GPU computes mul(unity_ObjectToWorld, float4(p, 1)) for a single draw
+// (batching.cpp, "batching"): p * s + t for an axis-aligned matrix, otherwise each row's products summed in the
+// vertex program's order (`order`, from the program's DXBC). Flips negate x or y first, as the single draw's
+// UnityFlipSprite does. `write_extra` fills the rest of each vertex (its colour).
+template <typename VertT, typename WriteFn>
+void transform_batch_vertices(const Vector3* src_pos, const Vector2* src_uv, size_t vcount, bool fx, bool fy,
+                              const Matrix4& world, const uint8_t order[3], VertT* dst, WriteFn&& write_extra) {
+    if (is_cpu_exact_matrix(world)) {
+        const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
+        const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
+        const float esx = fx ? -sx : sx;
+        const float esy = fy ? -sy : sy;
+        for (size_t k = 0; k < vcount; ++k) {
+            dst[k].pos = {src_pos[k].x * esx + tx, src_pos[k].y * esy + ty, src_pos[k].z * sz + tz};
+            dst[k].uv = src_uv[k];
+            write_extra(dst[k]);
+        }
+        return;
+    }
+    const int i0 = order[0], i1 = order[1], i2 = order[2];
+    const float m00 = world.at(0, i0), m01 = world.at(0, i1), m02 = world.at(0, i2), tx = world.at(0, 3);
+    const float m10 = world.at(1, i0), m11 = world.at(1, i1), m12 = world.at(1, i2), ty = world.at(1, 3);
+    const float m20 = world.at(2, i0), m21 = world.at(2, i1), m22 = world.at(2, i2), tz = world.at(2, 3);
+    for (size_t k = 0; k < vcount; ++k) {
+        const float p[3] = {fx ? -src_pos[k].x : src_pos[k].x, fy ? -src_pos[k].y : src_pos[k].y, src_pos[k].z};
+        const float c0 = p[i0], c1 = p[i1], c2 = p[i2];
+        dst[k].pos = {
+            ((m00 * c0 + m01 * c1) + m02 * c2) + tx,
+            ((m10 * c0 + m11 * c1) + m12 * c2) + ty,
+            ((m20 * c0 + m21 * c1) + m22 * c2) + tz,
+        };
+        dst[k].uv = src_uv[k];
+        write_extra(dst[k]);
+    }
+}
+
 }  // namespace
 
 // --- Sprite ---------------------------------------------------------------------------------
@@ -1031,6 +1067,175 @@ void clear_sprite_mask_bits(Camera* cam) {
     submit_with(draw, mat, clear);
 }
 
+inline bool sprite_positions_finite(const Sprite* sp);
+
+// ---- SpriteMask batching ----
+//
+// A mask draw sets its range's bit where the sprite's alpha passes the cutoff: stencil Always/Replace, reference and
+// write mask the bit, no colour. So two mask draws give the same stencil in either order, as long as neither writes
+// depth (or stencil of its own). Masks that share a material, texture, cutoff and bit are drawn as one batch, their
+// vertices moved to world space on the CPU exactly as the GPU would (transform_batch_vertices), in their own order;
+// when every mask on the camera leaves depth alone, a mask joins the first earlier batch it matches, otherwise only
+// the batch right before it. RADICAL_SPRITE_MASK_BATCH=0 draws every mask on its own, as before.
+struct MaskDraw {
+    const SpriteMask* mask;
+    const Sprite* sprite;
+    const Matrix4* world;
+    uint8_t bit;
+};
+
+// A mask's vertices are transformed on the CPU only up to this many: above it, its cached GPU geometry and a draw
+// of its own cost less than the transform and the upload.
+constexpr size_t kMaxMaskBatchVertices = 128;
+
+bool sprite_mask_batch_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_SPRITE_MASK_BATCH", true);
+        if (!on) RLOG("render", "SpriteMask batching off (RADICAL_SPRITE_MASK_BATCH=0)");
+    }
+    return on != 0;
+}
+
+struct MaskBatchKey {
+    Material* mat = nullptr;
+    Texture* tex = nullptr;
+    Texture* alpha_tex = nullptr;
+    uint32_t cutoff_bits = 0;
+    uint8_t bit = 0;
+    uint8_t order[3] = {1, 0, 2};
+    bool ok = false;  // may join a batch
+    bool depth_free = false;
+    bool same(const MaskBatchKey& o) const {
+        return ok && o.ok && mat == o.mat && tex == o.tex && alpha_tex == o.alpha_tex && cutoff_bits == o.cutoff_bits &&
+               bit == o.bit && std::memcmp(order, o.order, 3) == 0;
+    }
+};
+
+MaskBatchKey mask_batch_key(const MaskDraw& d) {
+    MaskBatchKey k;
+    Material* mat = d.mask->active_material(0);
+    if (!mat || mat->is_destroyed()) mat = default_sprite_material();
+    if (!mat) return k;
+    k.mat = mat;
+    k.depth_free = !material_writes_depth_or_stencil(mat, true);
+    const Sprite* sp = d.sprite;
+    k.tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
+                                                         : static_cast<Texture*>(white_texture());
+    k.alpha_tex = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
+    std::memcpy(&k.cutoff_bits, &d.mask->alpha_cutoff, sizeof k.cutoff_bits);
+    k.bit = d.bit;
+    // The mask's own material only (the fallback to the default sprite material is the single draw's business),
+    // without _Flip (a mask's draw doesn't bind it).
+    const bool own = d.mask->active_material(0) == mat;
+    if (!own || !k.depth_free || sp->positions.size() > kMaxMaskBatchVertices || sp->uvs.size() < sp->positions.size())
+        return k;
+    const bool mat_ok = sprite_extended_batch_enabled() ? is_cpu_affine_matrix(*d.world) : is_cpu_exact_matrix(*d.world);
+    if (!mat_ok || !sprite_positions_finite(sp)) return k;
+    k.ok = material_allows_cpu_transform_batching(mat, true, false, k.order);
+    return k;
+}
+
+// Draws masks [members] as one draw; false when nothing was drawn (the caller draws them one by one).
+bool draw_sprite_mask_batch(const MaskBatchKey& k, const MaskDraw* const* members, size_t count) {
+    static std::vector<SpritePosUv> verts;
+    static std::vector<uint16_t> idx;
+    verts.clear();
+    idx.clear();
+    for (size_t i = 0; i < count; ++i) {
+        const Sprite* sp = members[i]->sprite;
+        const size_t vcount = sp->positions.size(), icount = sp->indices.size();
+        const uint32_t base = uint32_t(verts.size());
+        verts.resize(base + vcount);
+        transform_batch_vertices(sp->positions.data(), sp->uvs.data(), vcount, false, false, *members[i]->world, k.order,
+                                 verts.data() + base, [](SpritePosUv&) {});
+        const size_t ib = idx.size();
+        idx.resize(ib + icount);
+        for (size_t j = 0; j < icount; ++j) idx[ib + j] = uint16_t(base + sp->indices[j]);
+    }
+    gfx::Buffer* vb = nullptr;
+    gfx::Buffer* ib = nullptr;
+    uint32_t vb_off = 0, ib_off = 0;
+    if (idx.empty() ||
+        !upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpritePosUv), vb, vb_off) ||
+        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off))
+        return false;
+    static PropertySheet props;
+    props.clear();
+    props.set_texture(prop_main_tex(), k.tex);
+    if (k.alpha_tex) props.set_texture(prop_alpha_tex(), k.alpha_tex);
+    props.set_float(prop_enable_ext_alpha(), k.alpha_tex ? 1.0f : 0.0f);
+    static const int32_t cutoff = property_id("_Cutoff");
+    float cut;
+    std::memcpy(&cut, &k.cutoff_bits, sizeof cut);
+    props.set_float(cutoff, cut);
+    StencilOverride write;
+    write.stencil.enabled = true;
+    write.stencil.ref = k.bit;
+    write.stencil.read_mask = 0xff;
+    write.stencil.write_mask = k.bit;
+    write.stencil.front = {8, 2, 0, 0};  // Always; Replace on pass
+    write.stencil.back = write.stencil.front;
+    write.color_off = true;
+    static const gfx::VertexAttrib kMaskAttribs[2] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+    };
+    gfx::DrawCall call;
+    call.streams[0] = {vb, sizeof(SpritePosUv), vb_off};
+    call.stream_count = 1;
+    call.attribs = kMaskAttribs;
+    call.attrib_count = 2;
+    call.index_buffer = ib;
+    call.index32 = false;
+    call.first_index = ib_off / 2;
+    call.index_count = uint32_t(idx.size());
+    call.topology = gfx::Topology::Triangles;
+    set_stencil_override(&write);
+    const bool drew = submit_draw_call(k.mat, &props, nullptr, Matrix4::identity(), true, call);
+    set_stencil_override(nullptr);
+    return drew;
+}
+
+void draw_sprite_mask_list(const std::vector<MaskDraw>& draws) {
+    if (draws.size() < 2 || !sprite_mask_batch_enabled()) {
+        for (const MaskDraw& d : draws) draw_sprite_mask(d.mask, d.sprite, *d.world, d.bit);
+        return;
+    }
+    static std::vector<MaskBatchKey> keys;
+    static std::vector<uint8_t> done;
+    static std::vector<const MaskDraw*> members;
+    keys.clear();
+    bool commute = true;
+    for (const MaskDraw& d : draws) {
+        keys.push_back(mask_batch_key(d));
+        commute = commute && keys.back().depth_free;
+    }
+    done.assign(draws.size(), 0);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        if (done[i]) continue;
+        members.clear();
+        members.push_back(&draws[i]);
+        size_t verts = draws[i].sprite->positions.size();
+        if (keys[i].ok) {
+            for (size_t j = i + 1; j < draws.size(); ++j) {
+                if (done[j]) continue;
+                if (!keys[j].same(keys[i])) {
+                    if (!commute) break;
+                    continue;
+                }
+                const size_t v = draws[j].sprite->positions.size();
+                if (verts + v > 65535u) break;
+                verts += v;
+                members.push_back(&draws[j]);
+                done[j] = 1;
+            }
+        }
+        if (members.size() > 1 && draw_sprite_mask_batch(keys[i], members.data(), members.size())) continue;
+        for (const MaskDraw* d : members) draw_sprite_mask(d->mask, d->sprite, *d->world, d->bit);
+    }
+}
+
 // The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
 void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
     g_mask_ranges.clear();
@@ -1084,6 +1289,8 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
     // A camera that cleared its stencil starts at zero; one that didn't (Don't Clear) gets SpriteMask's bits cleared.
     if (cam->clear_flags == 4) clear_sprite_mask_bits(cam);
     bool dropped = false;
+    static std::vector<MaskDraw> draws;
+    draws.clear();
     for (const Seen& m : seen) {
         int64_t back = INT64_MIN, front = INT64_MAX;
         if (m.mask->is_custom_range_active) {
@@ -1096,8 +1303,9 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
             dropped = true;
             continue;
         }
-        draw_sprite_mask(m.mask, m.sprite, m.world, bit);
+        draws.push_back({m.mask, m.sprite, &m.world, bit});
     }
+    draw_sprite_mask_list(draws);
     if (dropped) {
         RWARN_ONCE("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
     }
@@ -1627,34 +1835,9 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, const Matrix4&
     const uint32_t base = uint32_t(out_verts.size());
     const bool fx = sr->flip_x, fy = sr->flip_y;
     out_verts.resize(base + vcount);
-    VertT* dst = out_verts.data() + base;
-    if (is_cpu_exact_matrix(world)) {
-        const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
-        const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
-        const float esx = fx ? -sx : sx;
-        const float esy = fy ? -sy : sy;
-        for (size_t k = 0; k < vcount; ++k) {
-            dst[k].pos = {src_pos[k].x * esx + tx, src_pos[k].y * esy + ty, src_pos[k].z * sz + tz};
-            dst[k].uv = src_uv[k];
-            write_col(dst[k], sr->color);
-        }
-    } else {
-        const int i0 = order[0], i1 = order[1], i2 = order[2];
-        const float m00 = world.at(0, i0), m01 = world.at(0, i1), m02 = world.at(0, i2), tx = world.at(0, 3);
-        const float m10 = world.at(1, i0), m11 = world.at(1, i1), m12 = world.at(1, i2), ty = world.at(1, 3);
-        const float m20 = world.at(2, i0), m21 = world.at(2, i1), m22 = world.at(2, i2), tz = world.at(2, 3);
-        for (size_t k = 0; k < vcount; ++k) {
-            const float p[3] = {fx ? -src_pos[k].x : src_pos[k].x, fy ? -src_pos[k].y : src_pos[k].y, src_pos[k].z};
-            const float c0 = p[i0], c1 = p[i1], c2 = p[i2];
-            dst[k].pos = {
-                ((m00 * c0 + m01 * c1) + m02 * c2) + tx,
-                ((m10 * c0 + m11 * c1) + m12 * c2) + ty,
-                ((m20 * c0 + m21 * c1) + m22 * c2) + tz,
-            };
-            dst[k].uv = src_uv[k];
-            write_col(dst[k], sr->color);
-        }
-    }
+    const Color col = sr->color;
+    transform_batch_vertices(src_pos, src_uv, vcount, fx, fy, world, order, out_verts.data() + base,
+                             [&](VertT& v) { write_col(v, col); });
     const size_t idx_base = out_idx.size();
     out_idx.resize(idx_base + icount);
     uint16_t* idst = out_idx.data() + idx_base;
