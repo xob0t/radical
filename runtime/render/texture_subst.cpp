@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/sha256.h"
+#include "gfx/device.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack_file.h"
@@ -38,14 +40,42 @@ struct State {
     uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0, approved = 0;
     uint64_t stored_bytes = 0, texel_bytes = 0;
     double read_ms = 0, hash_ms = 0, decode_ms = 0, check_ms = 0;
-    // Stored bytes read (and checked against their SHA-256) ahead of load() on another thread (prefetch_stored), by
-    // manifest index; load() takes them.
+    // What was read (and checked against its SHA-256) ahead of load() on another thread (prefetch_stored), by
+    // manifest index; load() takes it. Stored: the stored bytes. Staged (stage_stored): the texels decoded, or the
+    // device's memory image of them (gfx::Device::DeviceImageFn). Busy: being staged on the reading thread, which
+    // puts the result back unless the entry went meanwhile.
+    enum class Kind : uint8_t { Stored, Texels, Image, Busy };
+    struct Ahead {
+        std::vector<uint8_t> bytes;               // Stored, Texels
+        std::unique_ptr<gfx::DeviceImage> image;  // Image
+        Kind kind = Kind::Stored;
+        size_t size() const { return image ? image->size() : bytes.size(); }
+    };
     std::mutex ahead_mu;
-    std::unordered_map<long, std::vector<uint8_t>> ahead;
+    std::unordered_map<long, Ahead> ahead;
     uint64_t ahead_used = 0;
+    uint64_t staged = 0, staged_used = 0, staged_dropped = 0;  // staged entries made, taken by load(), dropped
+    double stage_ms = 0;                                       // the reading thread's decode and layout time
 };
 std::unique_ptr<State> g;
-std::atomic<size_t> g_ahead_bytes{0};  // State::ahead's bytes
+std::atomic<size_t> g_ahead_bytes{0};   // State::ahead's stored bytes
+std::atomic<size_t> g_staged_bytes{0};  // State::ahead's staged bytes, and what is being staged
+std::atomic<gfx::Device::DeviceImageFn> g_image_fn{nullptr};
+
+// Staging (texture_subst.h, stage_held): textures of at least kStageMinBytes of texels, up to the budget in all, while
+// the C heap keeps kStageHeapReserve free besides the texture's decode.
+constexpr uint64_t kStageMinBytes = 256 * 1024;
+constexpr int64_t kStageHeapReserve = int64_t(32) << 20;
+size_t stage_budget() {
+    static const size_t bytes = [] {
+        const char* on = std::getenv("RADICAL_TEXTURE_STAGE");
+        if (on && std::strcmp(on, "0") == 0) return size_t(0);
+        const char* mib = std::getenv("RADICAL_TEXTURE_STAGE_MIB");
+        const long v = mib && *mib ? std::strtol(mib, nullptr, 10) : 24;
+        return v > 0 && v < 1024 ? size_t(v) << 20 : size_t(0);
+    }();
+    return bytes;
+}
 
 constexpr size_t kManifestLimit = size_t(256) << 20;
 
@@ -275,17 +305,54 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     }
     const double t0 = platform::now();
     std::vector<uint8_t> stored;
+    std::unique_ptr<gfx::DeviceImage> image;
     bool checked = false;  // read ahead: prefetch_stored checked their SHA-256
-    {
-        std::lock_guard<std::mutex> lk(g->ahead_mu);
+    State::Kind kind = State::Kind::Stored;
+    for (int waits = 0;; waits++) {
+        std::unique_lock<std::mutex> lk(g->ahead_mu);
         auto it = g->ahead.find(i);
-        if (it != g->ahead.end()) {
-            stored = std::move(it->second);
-            g->ahead.erase(it);
-            g_ahead_bytes -= stored.size();
-            g->ahead_used++;
-            checked = true;
+        if (it == g->ahead.end()) break;
+        if (it->second.kind == State::Kind::Busy) {
+            // Being staged on the reading thread: its result is what this would make, sooner. (At most one at a time,
+            // tens of milliseconds; after 250 ms it is read here.)
+            lk.unlock();
+            if (waits >= 250) break;
+            platform::sleep_until(platform::now() + 0.001);
+            continue;
         }
+        kind = it->second.kind;
+        const size_t n = it->second.size();
+        stored = std::move(it->second.bytes);
+        image = std::move(it->second.image);
+        g->ahead.erase(it);
+        if (kind == State::Kind::Stored) {
+            g_ahead_bytes -= n;
+        } else {
+            g_staged_bytes -= n;
+            g->staged_used++;
+        }
+        g->ahead_used++;
+        checked = true;
+        break;
+    }
+    if (kind == State::Kind::Image) {
+        // The device's memory image (stage_stored): uploaded as it is (Texture2D::upload_stored).
+        g->loaded++;
+        if (t.flags & kApprovedReadable) g->approved++;
+        g->stored_bytes += t.stored_size;
+        g->texel_bytes += t.texel_bytes;
+        std::vector<uint8_t>().swap(tex.pixels);
+        tex.staged_image = std::move(image);
+        tex.pixel_format = device_format(t.format);
+        tex.pixels_have_mips = true;
+        tex.pixels_level = 0;
+        tex.stored_width = t.stored_width;
+        tex.stored_height = t.stored_height;
+        tex.stored_mips = t.mips;
+        tex.dirty = true;
+        bump_texture_state_generation();
+        tex.readable = false;
+        return Load::Loaded;
     }
     std::string why;
     if (!checked &&
@@ -305,7 +372,9 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         return Load::Failed;
     }
     std::vector<uint8_t> texels;
-    if (t.codec == kCodecLz4) {
+    if (kind == State::Kind::Texels) {
+        texels = std::move(stored);  // decoded ahead (stage_stored)
+    } else if (t.codec == kCodecLz4) {
         texels.resize(size_t(t.texel_bytes));
         const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(texels.data()),
                                           int(stored.size()), int(texels.size()));
@@ -353,6 +422,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     tex.stored_width = t.stored_width;
     tex.stored_height = t.stored_height;
     tex.stored_mips = t.mips;
+    tex.staged_image.reset();
     tex.dirty = true;
     bump_texture_state_generation();
     // Stored texels aren't the asset's pixels: a readable asset the pack approved becomes not readable now, and not
@@ -367,7 +437,56 @@ long find_listed(const std::string& file, int64_t path_id, uint64_t* stored_byte
     return i;
 }
 
-bool prefetch_stored(long index, uint64_t gen) {
+namespace {
+// Decodes stored bytes (checked) to the texels, then to the device's memory image when the device has one: what
+// load() would do on its frame, done here on the reading thread. False if they don't decode (load() reads them
+// again and says why).
+bool stage_stored(const Texture& t, std::vector<uint8_t>& stored, State::Ahead& out) {
+    const double t0 = platform::now();
+    std::vector<uint8_t> texels;
+    if (t.codec == kCodecLz4) {
+        texels.resize(size_t(t.texel_bytes));
+        const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(texels.data()),
+                                          int(stored.size()), int(texels.size()));
+        if (n < 0 || uint64_t(n) != t.texel_bytes) return false;
+        std::vector<uint8_t>().swap(stored);
+    } else {
+        texels = std::move(stored);
+    }
+    out.kind = State::Kind::Texels;
+    if (gfx::Device::DeviceImageFn fn = g_image_fn.load()) {
+        gfx::TextureDesc d;
+        d.width = t.stored_width;
+        d.height = t.stored_height;
+        d.format = device_format(t.format);
+        d.mips = std::max(1, int(t.mips));
+        if (std::unique_ptr<gfx::DeviceImage> image = fn(d, texels.data(), texels.size())) {
+            std::vector<uint8_t>().swap(texels);
+            out.image = std::move(image);
+            out.kind = State::Kind::Image;
+        }
+    }
+    out.bytes = std::move(texels);
+    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    g->stage_ms += (platform::now() - t0) * 1000.0;
+    return true;
+}
+
+// Whether a texture of `bytes` texels is staged now: big enough to be worth it, within the budget with what is staged
+// and being staged, and with the C heap's reserve left besides its decode (the texels; a device image is in memory of
+// the device's, gfx::DeviceImage).
+enum class Room { Yes, NotNow, Never };
+Room stage_room(uint64_t bytes) {
+    const size_t budget = stage_budget();
+    if (!budget || bytes < kStageMinBytes || bytes > budget) return Room::Never;
+    if (g_staged_bytes.load() + bytes > budget) return Room::NotNow;
+    const int64_t free_heap = platform::c_heap_free_bytes();
+    if (free_heap >= 0 && free_heap < kStageHeapReserve + int64_t(bytes)) return Room::NotNow;
+    return Room::Yes;
+}
+}  // namespace
+
+bool prefetch_stored(long index, uint64_t gen, bool* stage_open) {
     if (!g || index < 0 || size_t(index) >= g->manifest.textures.size()) return false;
     {
         std::lock_guard<std::mutex> lk(g->ahead_mu);
@@ -381,35 +500,109 @@ bool prefetch_stored(long index, uint64_t gen) {
     uint8_t digest[32];
     sha256(stored.data(), stored.size(), digest);
     if (std::memcmp(digest, t.sha256, 32) != 0) return false;  // load() reads them again and says why
+    State::Ahead entry;
+    // Staged in list order (first use order): once one has no room, the ones after it wait for stage_held.
+    const Room room = stage_open && *stage_open ? stage_room(t.texel_bytes) : Room::Never;
+    if (room == Room::NotNow) *stage_open = false;
+    if (room == Room::Yes) {
+        g_staged_bytes += t.texel_bytes;  // reserved while it is made
+        State::Ahead staged;
+        const bool ok = stage_stored(t, stored, staged);
+        g_staged_bytes -= t.texel_bytes;
+        if (!ok) return false;
+        entry = std::move(staged);
+    } else {
+        entry.bytes = std::move(stored);
+    }
     std::lock_guard<std::mutex> lk(g->ahead_mu);
     if (serialize::prefetch::generation().load() != gen) return false;  // cancelled: drop_prefetched may have run
-    const size_t n = stored.size();
-    if (g->ahead.emplace(index, std::move(stored)).second) g_ahead_bytes += n;
+    const size_t n = entry.size();
+    const bool staged = entry.kind != State::Kind::Stored;
+    if (g->ahead.emplace(index, std::move(entry)).second) {
+        if (staged) {
+            g_staged_bytes += n;
+            g->staged++;
+        } else {
+            g_ahead_bytes += n;
+        }
+    }
     return true;
 }
 
-size_t prefetched_bytes() { return g_ahead_bytes.load(); }
+Stage stage_held(long index, uint64_t gen) {
+    if (!g || index < 0 || size_t(index) >= g->manifest.textures.size()) return Stage::Skip;
+    const Texture& t = g->manifest.textures[size_t(index)];
+    std::vector<uint8_t> stored;
+    {
+        std::lock_guard<std::mutex> lk(g->ahead_mu);
+        auto it = g->ahead.find(index);
+        if (it == g->ahead.end() || it->second.kind != State::Kind::Stored) return Stage::Skip;
+        const Room room = stage_room(t.texel_bytes);
+        if (room != Room::Yes) return room == Room::Never ? Stage::Skip : Stage::NoRoom;
+        if (serialize::prefetch::generation().load() != gen) return Stage::Skip;
+        stored = std::move(it->second.bytes);
+        it->second.kind = State::Kind::Busy;
+        g_ahead_bytes -= stored.size();
+        g_staged_bytes += t.texel_bytes;
+    }
+    State::Ahead staged;
+    const bool ok = stage_stored(t, stored, staged);
+    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    g_staged_bytes -= t.texel_bytes;
+    auto it = g->ahead.find(index);
+    if (it == g->ahead.end() || it->second.kind != State::Kind::Busy) return Stage::Done;  // dropped meanwhile
+    if (!ok) {
+        g->ahead.erase(it);
+        return Stage::Done;
+    }
+    g_staged_bytes += staged.size();
+    g->staged++;
+    it->second = std::move(staged);
+    return Stage::Done;
+}
 
-size_t drop_prefetched(const std::unordered_set<long>* keep) {
+void use_device(gfx::Device* dev) { g_image_fn.store(dev ? dev->device_image_fn() : nullptr); }
+
+size_t prefetched_bytes() { return g_ahead_bytes.load(); }
+size_t staged_bytes() { return g_staged_bytes.load(); }
+
+namespace {
+size_t drop_where(const std::unordered_set<long>* keep, bool staged_only) {
     if (!g) return 0;
     std::lock_guard<std::mutex> lk(g->ahead_mu);
     size_t n = 0;
     for (auto it = g->ahead.begin(); it != g->ahead.end();) {
-        if (keep && keep->count(it->first)) {
+        const State::Kind k = it->second.kind;
+        if ((keep && keep->count(it->first)) || (staged_only && k == State::Kind::Stored)) {
             ++it;
             continue;
         }
-        n += it->second.size();
+        const size_t b = it->second.size();
+        n += b;
+        if (k == State::Kind::Stored) {
+            g_ahead_bytes -= b;
+        } else if (k != State::Kind::Busy) {
+            g_staged_bytes -= b;
+            g->staged_dropped++;
+        }
         it = g->ahead.erase(it);
     }
-    g_ahead_bytes -= n;
     return n;
 }
+}  // namespace
+
+size_t drop_prefetched(const std::unordered_set<long>* keep) { return drop_where(keep, false); }
+size_t drop_staged() { return drop_where(nullptr, true); }
 
 void log_run_end() {
     if (!g) return;
     if (g->ahead_used) RLOG("texture-subst", "run: %llu textures' stored bytes were read ahead (first-use list)",
                             (unsigned long long)g->ahead_used);
+    if (g->staged)
+        RLOG("texture-subst", "run: %llu textures staged ahead (decoded%s on the reading thread in %.0f ms), %llu of "
+             "them used, %llu dropped unused", (unsigned long long)g->staged,
+             g_image_fn.load() ? " and laid out for the device" : "", g->stage_ms, (unsigned long long)g->staged_used,
+             (unsigned long long)g->staged_dropped);
     RLOG("texture-subst", "run: %llu textures from the pack (%llu of them readable assets the port approved; %.1f MiB "
          "read, %.1f MiB of texels; %.0f ms reading, %.0f ms SHA-256, %.0f ms decoding), %llu failed (%llu not the "
          "pack's asset), %llu loads of textures it doesn't list; %s, %llu own texels checked in %.0f ms",

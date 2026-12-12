@@ -14,6 +14,7 @@
 #include "serialize/classes.h"
 
 namespace radical::gfx {
+class Device;
 enum class Format : uint8_t;
 }
 namespace radical::render {
@@ -82,9 +83,26 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
 // serialize::prefetch::generation() has moved on from `gen` by then.
 // drop_prefetched: frees what nothing took (but the indices in `keep`); returns the bytes.
 long find_listed(const std::string& file, int64_t path_id, uint64_t* stored_bytes);
-bool prefetch_stored(long index, uint64_t gen);
+bool prefetch_stored(long index, uint64_t gen, bool* stage_open = nullptr);
 size_t drop_prefetched(const std::unordered_set<long>* keep = nullptr);
 size_t prefetched_bytes();
+
+// Staging (RADICAL_TEXTURE_STAGE=0 turns it off; RADICAL_TEXTURE_STAGE_MIB, default 24): the read-ahead also does a
+// big texture's decode, and lays its texels out as the device's memory holds them (gfx::Device::DeviceImageFn, in
+// memory of the device's: on the Vita an uncached block outside the C heap), so its first use only copies them into
+// device memory. Textures of at least 256 KiB of texels, up to the budget in all, while the C heap keeps 32 MiB free
+// besides the decode (a device without an image keeps the decoded texels, in the C heap). prefetch_stored stages what it reads while there is room;
+// stage_held stages an entry read earlier (Skip: not held as stored bytes, too small or over the whole budget;
+// NoRoom: not now), so a reader can stage the list in order as first uses free room. Order is first use order: a reader
+// passes prefetch_stored the same `stage_open` for a job's reads, which it clears at the first texture with no room, so
+// none after that one is staged before it. staged_bytes() counts them
+// (prefetched_bytes() doesn't); drop_prefetched drops them too, drop_staged only them.
+// use_device: the device whose memory layout staging makes (main thread; null: decode only).
+enum class Stage { Done, NoRoom, Skip };
+Stage stage_held(long index, uint64_t gen);
+size_t staged_bytes();
+size_t drop_staged();
+void use_device(gfx::Device* dev);
 
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();

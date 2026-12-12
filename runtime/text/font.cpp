@@ -157,7 +157,7 @@ void Font::sync_texture(bool resized) {
         t->pixel_format = gfx::Format::A8;
         t->pixels_have_mips = false;
         t->pixels_level = 0;
-        t->stored_width = t->stored_height = t->stored_mips = 0;
+        t->clear_stored();
         t->readable = true;
         t->tex.reset();
         t->upload_failed_frame = INT64_MIN;

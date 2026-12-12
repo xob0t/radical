@@ -3,10 +3,13 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <unordered_set>
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/platform.h"
+#include "core/profile.h"
 #include "core/sha256.h"
 #include "player/first_use.h"
 #include "player/player.h"
@@ -167,7 +170,7 @@ Texture2D::~Texture2D() {
 void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     if (pack_source >= 0) texture_pack::stand_in_gone(this);
     pack_source = -1;
-    stored_width = stored_height = stored_mips = 0;
+    clear_stored();
     revoke_prewarm_eviction();  // clears source & marks source_loaded=true so lazy load never restores old asset pixels
     width = std::max(1, w);
     height = std::max(1, h);
@@ -204,7 +207,7 @@ void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
     pixel_format = gfx::Format::RGBA8;
     pixels_have_mips = false;
     pixels_level = 0;
-    stored_width = stored_height = stored_mips = 0;
+    clear_stored();
     revoke_prewarm_eviction();  // as reinitialize()
     texture_format = fmt::tex::RGBA32;
     graphics_format = fmt::R8G8B8A8_UNorm;
@@ -562,7 +565,7 @@ bool Texture2D::cpu_rgba8() {
     revoke_prewarm_eviction();
     const size_t want = size_t(width) * size_t(height) * 4;
     if (!stored_width && pixels.size() == want && pixel_format == gfx::Format::RGBA8) return false;
-    stored_width = stored_height = stored_mips = 0;
+    clear_stored();
     pixels.assign(want, 0);
     pixel_format = gfx::Format::RGBA8;
     pixels_level = 0;
@@ -604,7 +607,7 @@ bool Texture2D::unload_asset_data() {
     tex.reset();
     std::vector<uint8_t>().swap(pixels);
     source_loaded = false;
-    stored_width = stored_height = stored_mips = 0;
+    clear_stored();
     pixels_level = 0;
     pixels_have_mips = false;
     dirty = true;
@@ -620,8 +623,33 @@ gfx::Texture* Texture2D::gpu() { return gpu_upload(false, false); }
 
 gfx::Texture* Texture2D::prewarm_gpu() { return gpu_upload(true, true); }
 
+namespace {
+// A texture's first upload (its source read, substituted, decoded and put on the device) is lazy work that lands in
+// whichever frame first draws it: timed on its own, and named in the log when it is slow, so a hitch says which
+// texture it was.
+struct FirstUploadTimer {
+    FirstUploadTimer(const Texture2D& tex, bool prewarm) : t(tex), optional(prewarm) {}
+    const Texture2D& t;
+    const bool optional;
+    const double t0 = platform::now();
+    profile::Scope scope{counter()};
+    static profile::Counter* counter() {
+        static profile::Counter* const c = profile::counter("render: texture first upload");
+        return c;
+    }
+    ~FirstUploadTimer() {
+        const double ms = (platform::now() - t0) * 1000;
+        if (ms >= 4)
+            RLOG("texture", "frame %d: '%s' (%dx%d) first upload%s took %.1f ms", int(player::state.frame_count),
+                 t.name.c_str(), t.width, t.height, optional ? " (prewarm)" : "", ms);
+    }
+};
+}  // namespace
+
 gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     const bool optional_prewarm = fast_memory_only || no_reclaim;
+    std::optional<FirstUploadTimer> first_upload;
+    if (pack_source >= 0 || (source && !source_loaded) || dirty) first_upload.emplace(*this, optional_prewarm);
     if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) {
         if (gfx::Device* dev = device(); dev && !readable) {
@@ -636,6 +664,7 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     // texture now, a use in a later frame tries again.
     gfx::Device* dev = device();
     if (!dev || (!optional_prewarm && upload_failed_frame == player::state.frame_count)) return tex.get();
+    if (staged_image) return upload_stored(dev, fast_memory_only, no_reclaim);
     if (pixels.empty()) {
         dirty = false;  // nothing to upload
         return tex.get();
@@ -714,7 +743,7 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
             // Optional prewarm failed: don't hold decoded texels in C-heap RAM.
             std::vector<uint8_t>().swap(pixels);
             source_loaded = false;
-            stored_width = stored_height = stored_mips = 0;
+            clear_stored();
             pixels_level = 0;
             pixels_have_mips = false;
             dirty = true;
@@ -744,6 +773,43 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     // with their own mip chain, uploaded as they are. A device whose largest side is smaller starts at the first mip
     // that fits, if the chain has it.
     auto side = [](int s, int l) { return std::max(1, s >> l); };
+    if (staged_image) {
+        // The device's memory image, staged ahead (texture_subst.h): the texture as it was made for, copied in whole.
+        gfx::TextureDesc d;
+        d.width = stored_width;
+        d.height = stored_height;
+        d.format = pixel_format;
+        d.mips = std::max(1, stored_mips);
+        d.fast_memory_only = fast_memory_only;
+        d.no_reclaim = no_reclaim;
+        if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
+            tex->desc.mips != d.mips)
+            tex = dev->create_texture(d, nullptr);
+        if (!tex) {
+            if (!fast_memory_only && !no_reclaim) {
+                upload_failed_frame = player::state.frame_count;  // tried again from the next frame, image kept
+            } else {
+                // Optional prewarm: the image goes; a use reads the texels again.
+                clear_stored();
+                source_loaded = false;
+                dirty = true;
+            }
+            return nullptr;
+        }
+        if (dev->upload_device_image(tex.get(), *staged_image)) {
+            dirty = false;
+            staged_image.reset();  // the stored size stays: sampled_size
+            log_if_spilled("Texture2D(subst)", name, dev, tex.get(), true, readable, upload_origin);
+            return tex.get();
+        }
+        // Not an image this texture takes (never expected: the device made it for this description): read again.
+        RERROR("texture", "%s: the device didn't take its staged memory image; its texels are read again", name.c_str());
+        clear_stored();
+        source_loaded = false;
+        dirty = true;
+        tex.reset();
+        return gpu_upload(fast_memory_only, no_reclaim);
+    }
     const int level = std::min(fmt::fit_level(stored_width, stored_height, std::max(1, dev->max_texture_side())),
                                std::max(0, stored_mips - 1));
     size_t pos = 0;
@@ -786,7 +852,7 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
             // Optional prewarm failed: drop the staged substitution texels so C-heap stays free.
             std::vector<uint8_t>().swap(pixels);
             source_loaded = false;
-            stored_width = stored_height = stored_mips = 0;
+            clear_stored();
             pixels_level = 0;
             pixels_have_mips = false;
             dirty = true;
