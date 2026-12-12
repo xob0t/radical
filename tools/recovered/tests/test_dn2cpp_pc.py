@@ -34,6 +34,24 @@ def sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+# A RadicalMethodDesc row: { name, &return type, param types, invoker, param_count, flags, iflags, is_instance,
+# direct_void0 } (runtime/dn2cpp/dn2cpp_radical.h).
+_METHOD_ROW = re.compile(r'\{ "(?:[^"\\]|\\.)*", &\w+, \w+, (nullptr|reinterpret_cast<void\*>\(&(\w+)\)), '
+                         r'\d+u, \d+u, \d+u, ([01])u, ([01])u \}')
+
+
+def row_invoker(line):
+    """What a RadicalMethodDesc row's invoker points at: a `_rad_inv_` thunk, or, for a zero-arg void instance method
+    on a reference type (direct_void0), the method's own body. None when the line is no such row or has no invoker."""
+    m = _METHOD_ROW.search(line)
+    if not m or m.group(1) == "nullptr":
+        return None
+    sym, direct = m.group(2), m.group(4) == "1"
+    if direct == sym.startswith("_rad_inv_"):
+        raise AssertionError(f"direct_void0 {int(direct)} with invoker {sym}: {line.strip()}")
+    return sym
+
+
 class PcDn2CppPackageAndLink(unittest.TestCase):
     """PC --arch x64 --backend dn2cpp packaging, manifest, CLI guards, and Mono link without --unity."""
 
@@ -803,8 +821,8 @@ namespace Shared {
         ):
             with self.subTest(method=must_emit):
                 self.assertIn(must_emit, gen_text)
-                # Verify the method row has an actual invoker thunk (not nullptr, nullptr)
-                matched_lines = [ln for ln in gen_text.splitlines() if must_emit in ln and "_rad_inv_" in ln]
+                # Verify the method row has an invoker (a thunk, or the body itself for direct_void0), not nullptr
+                matched_lines = [ln for ln in gen_text.splitlines() if must_emit in ln and row_invoker(ln)]
                 self.assertTrue(matched_lines, f"{must_emit} had no emitted body/invoker in generated C++")
 
         # Engine objects' interface slots: CanvasGroup is never constructed in IL (the player makes it), yet
@@ -824,7 +842,7 @@ namespace Shared {
                          "a non-UnityEngine.Object parameter got a CachedInvokableCall")
 
         # Verify UnpreservedDead was NOT given an invoker when --no-root-all is active.
-        dead_inv = [ln for ln in gen_text.splitlines() if '"UnpreservedDead"' in ln and "_rad_inv_" in ln]
+        dead_inv = [ln for ln in gen_text.splitlines() if '"UnpreservedDead"' in ln and row_invoker(ln)]
         self.assertEqual(dead_inv, [], "UnpreservedDead should remain unrooted under --no-root-all")
 
         # Now run with --root-assembly SecondaryGame (rootAll=true default): UnpreservedDead MUST be rooted!
@@ -854,7 +872,7 @@ namespace Shared {
         r_run2 = subprocess.run(cmd2, env=clean_env, capture_output=True, text=True, timeout=180)
         self.assertEqual(r_run2.returncode, 0, r_run2.stdout + r_run2.stderr)
         gen_text2 = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir2.glob("generated*.cpp")))
-        dead_inv2 = [ln for ln in gen_text2.splitlines() if '"UnpreservedDead"' in ln and "_rad_inv_" in ln]
+        dead_inv2 = [ln for ln in gen_text2.splitlines() if '"UnpreservedDead"' in ln and row_invoker(ln)]
         self.assertTrue(dead_inv2, "UnpreservedDead should be rooted when --root-assembly SecondaryGame is passed")
 
         # --persistent-calls under --trim-reflection: each target type keeps its reflection metadata (SecondaryGame
@@ -875,7 +893,8 @@ namespace Shared {
             with self.subTest(kept=kept):
                 self.assertFalse(stripped(kept), f"{kept} lost its reflection metadata under --trim-reflection")
         self.assertTrue(stripped("SecondGame_PlainListenerArg"), "a class no call targets kept its reflection metadata")
-        self.assertEqual(len(set(re.findall(r"(?<![A-Za-z0-9_])Selectable_Select_m[0-9]+\(", gen_text2))), 2,
+        # Bodies are inline in generated.h; the method table names each kept overload's body or its invoker's.
+        self.assertEqual(len(set(re.findall(r"(?<![A-Za-z0-9_])Selectable_Select_m[0-9]+\b", gen_text2))), 2,
                          "Selectable.Select (both overloads) was not kept")
         self.assertRegex(gen_text2, r"(?<![A-Za-z0-9_])StaticCallTarget_Fire_m[0-9]+\(", "the static target was not kept")
 
@@ -957,7 +976,7 @@ namespace Game {
                     m_cls = re.search(rf"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{{\s*&ti_Game_Box_{arg},", gen)
                     m_tbl = re.search(rf"static const RadicalMethodDesc _rad_methods_{m_cls.group(1)}\[\] = \{{(.*?)\n\}};", gen, re.S) if m_cls else None
                     rows = [ln for ln in m_tbl.group(1).splitlines() if '{ ".ctor",' in ln] if m_tbl else []
-                    invokable = any("_rad_inv_" in ln for ln in rows)
+                    invokable = any(row_invoker(ln) for ln in rows)
                     self.assertEqual(invokable, want, f"Box<{arg}>..ctor row has an invoker: {invokable}")
 
     def test_trim_unused_engine_roots_and_state_machines(self):
@@ -1322,17 +1341,18 @@ namespace AppMain {
         self.assertNotIn("itfmethods_", gen)
 
         # 5. Contiguous static array tail marker: dn2cpp_type_registry_array_start partitions non-array and array rows.
-        cnt_m = re.search(r"const int32_t dn2cpp_type_registry_count = (\d+);", gen)
-        arr_m = re.search(r"const int32_t dn2cpp_type_registry_array_start = (\d+);", gen)
-        self.assertIsNotNone(cnt_m, "dn2cpp_type_registry_count not found")
-        self.assertIsNotNone(arr_m, "dn2cpp_type_registry_array_start not found")
-        reg_count = int(cnt_m.group(1))
-        arr_start = int(arr_m.group(1))
+        # Dn2CppTypeRegistryInfo { count, forwarderCount, forwarders, namePool, literalNames, arrayStart }, the last
+        # added by the patch; each registry row is { nameRef, fold, &type }.
+        info_m = re.search(r"const Dn2CppTypeRegistryInfo dn2cpp_type_registry_info = \{ (\d+), \d+, [^,]+, [^,]+, [^,]+, "
+                           r"(\d+) \};", gen)
+        self.assertIsNotNone(info_m, "dn2cpp_type_registry_info with arrayStart not found")
+        reg_count = int(info_m.group(1))
+        arr_start = int(info_m.group(2))
         self.assertGreater(arr_start, 0)
         self.assertLess(arr_start, reg_count)
         reg_m = re.search(r"const Dn2CppTypeRegEntry dn2cpp_type_registry\[\] = \{ (.*?) \};", gen)
         self.assertIsNotNone(reg_m, "dn2cpp_type_registry[] not found")
-        handles = re.findall(r'\{ "(?:[^"\\]|\\.)*", (&[A-Za-z0-9_]+),', reg_m.group(1))
+        handles = re.findall(r"\{ [^{},]+, \d+u, (&[A-Za-z0-9_]+) \}", reg_m.group(1))
         self.assertEqual(len(handles), reg_count)
         for idx, h in enumerate(handles):
             is_arr = h.startswith("&ti_arr_") or h.startswith("&ti_md_")
