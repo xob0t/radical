@@ -38,6 +38,11 @@ struct MemoryStats {
     size_t loaded_scenes = 0;   // of those, scenes that loaded them first
     size_t dropped_scenes = 0;  // scenes that ended without storing depth or stencil that differed from the background
     size_t lost_tests = 0;      // draws that tested depth or stencil such a scene dropped (0: nothing visible lost)
+    size_t clear_only_scenes = 0;      // scenes that cleared and drew nothing
+    size_t deferred_clears = 0;        // depth/stencil background clears made without a triangle (lazy clears)
+    size_t deferred_drawn = 0;         // ... of them drawn later, before a draw that used what they clear
+    size_t repeat_clears_skipped = 0;  // colour clears of a target that held that colour already
+    size_t replaced_clears = 0;        // full colour clears replaced by a later full clear before anything drew
 };
 MemoryStats memory_stats();
 // Logs each GXM CDRAM and LPDDR kernel block's size, shared/own kind, used/free bytes, and largest

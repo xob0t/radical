@@ -1692,6 +1692,9 @@ int run_game() {
          g.vertex_programs,
          g.fragment_programs, g.scenes, g.draws, g.stencil_state_calls, g.kept_scenes, g.loaded_scenes,
          g.dropped_scenes, g.lost_tests);
+    RLOG("gxm", "clears: %zu scenes only cleared; %zu depth/stencil clears deferred (%zu drawn later), %zu colour clears "
+         "of a target already that colour skipped, %zu replaced by a later clear before a draw", g.clear_only_scenes,
+         g.deferred_clears, g.deferred_drawn, g.repeat_clears_skipped, g.replaced_clears);
     struct mallinfo mi = mallinfo();
     log_gc();
     log_gc_profile();

@@ -14,6 +14,12 @@ struct SurfaceKeep {
     bool depth_lost = false;    // a scene ended with live depth and didn't store it: surface holds 0.0f
     bool stencil_lost = false;  // the same for stencil
     bool reported = false;      // a draw that tested what a split dropped was logged
+    // A clear to the background (depth 0.0f, stencil 0) deferred in the open scene: the surface reads as the background
+    // (depth_live/stencil_live are false), but the chip may still hold the values from before the clear. The first draw
+    // that tests or writes them draws the clear first; a scene that ends with it pending needs nothing more, since the
+    // next scene doesn't load what isn't live and starts from the background.
+    bool depth_pending = false;
+    bool stencil_pending = false;
 };
 
 struct SceneKeepModes {
@@ -57,6 +63,8 @@ inline bool discard_needs_end_scene(bool active_in_scene) { return active_in_sce
 
 inline void reset_discarded_keep(SurfaceKeep* k) {
     if (!k) return;
+    k->depth_pending = false;
+    k->stencil_pending = false;
     k->depth_live = false;
     k->stencil_live = false;
     k->depth_lost = false;
@@ -82,6 +90,53 @@ inline bool clear_stencil_needed(SurfaceKeep* k, bool has_stencil, bool req_sten
         return false;
     }
     return true;
+}
+
+// A depth/stencil clear to the background (0.0f, 0), already found needed by clear_*_needed, that doesn't ride on a
+// full-target colour clear's triangle, needs no triangle of its own (RADICAL_GXM_LAZY_CLEARS):
+// - outside a scene, the next scene on the surface starts from the background, because it doesn't load what isn't live;
+// - inside one, the clear is pending until a draw tests or writes what it clears (pending_clear_needed), and dropped
+//   if the scene ends first (end_scene_pending).
+// Marks what it took (live and lost reset, pending inside a scene) and returns it; a non-background value is never
+// taken.
+struct DeferredClear {
+    bool depth = false;
+    bool stencil = false;
+};
+
+inline DeferredClear defer_background_clear(SurfaceKeep* k, bool in_scene, bool depth, float z, bool stencil,
+                                            uint8_t s) {
+    DeferredClear d;
+    if (!k) return d;
+    if (depth && z == 0.0f) {
+        k->depth_live = k->depth_lost = false;
+        if (in_scene) k->depth_pending = true;
+        d.depth = true;
+    }
+    if (stencil && s == 0) {
+        k->stencil_live = k->stencil_lost = false;
+        if (in_scene) k->stencil_pending = true;
+        d.stencil = true;
+    }
+    return d;
+}
+
+// Whether a draw that tests or writes depth (`uses_depth`) or uses stencil must have the pending clear drawn first.
+inline bool pending_clear_needed(const SurfaceKeep* k, bool uses_depth, bool uses_stencil) {
+    return k && ((k->depth_pending && uses_depth) || (k->stencil_pending && uses_stencil));
+}
+
+// Whether a scene ending on `k` must draw its pending clear first: it stores, and the part not pending is live, so a
+// later scene loads both (begin_scene_modes) and would get back the values the pending clear replaced.
+inline bool pending_clear_at_end(const SurfaceKeep* k, bool scene_stores) {
+    return k && scene_stores && (k->depth_pending || k->stencil_pending) && (k->depth_live || k->stencil_live);
+}
+
+// The scene on `k` ends: a clear still pending has happened, as far as anything after can see.
+inline void end_scene_pending(SurfaceKeep* k) {
+    if (!k) return;
+    k->depth_pending = false;
+    k->stencil_pending = false;
 }
 
 struct LostCheck {
