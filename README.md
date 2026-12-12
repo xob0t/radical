@@ -13,6 +13,7 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 - **Unity can't build for the Vita any more.** The last version that can is Unity 2018.2. Games made with newer Unity, such as Unity 6, can't be exported to the Vita at all. Porting one the usual way means downgrading the whole project to 2018 and rebuilding it with Unity's closed Vita engine and Sony's SDK.
 - **Radical runs the game as it shipped.** No downgrade, no Unity project and no Unity Vita module: it reads the game's own Unity 6 files directly and builds with the open-source Vita toolchain.
 - **The engine is open, so it can be fixed for the Vita.** When a game is slow or broken on the Vita's small CPU and memory, we change the engine itself: shaders compiled ahead of time, textures packed for the Vita, loading work kept out of gameplay frames.
+- **It's faster than Unity's own Vita player.** On a real PS Vita, Rubinite's boss fights run at 53–60 fps on Radical against 16–38 fps on Unity 2018.2's Vita port, and it boots to the title in 45 s against 77 s (same console, same day; [details](https://github.com/xob0t/rubinite-radical/blob/main/docs/vs-unity.md)).
 - **One fix helps every game.** Engine improvements carry over to every game ported with Radical; game-specific changes stay in each game's port.
 
 ## What runs
