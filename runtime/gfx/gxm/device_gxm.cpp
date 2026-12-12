@@ -2002,7 +2002,13 @@ public:
         const size_t bytes = align_up(std::max<size_t>(size, 1), 4096);
         // The kernel's user memory keeps kStagingKernelFloor free: the GC heap and LPDDR blocks grow into it.
         constexpr size_t kStagingKernelFloor = size_t(48) << 20;
-        if (gxm::free_memory().kernel_user < bytes + kStagingKernelFloor) return nullptr;
+        // Ask the kernel only: this runs on the read-ahead worker, and gxm::free_memory() also reads the device's
+        // stats, which the main thread changes while it draws.
+        SceKernelFreeMemorySizeInfo fm;
+        std::memset(&fm, 0, sizeof fm);
+        fm.size = sizeof fm;
+        if (sceKernelGetFreeMemorySize(&fm) < 0) return nullptr;
+        if (gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user)) < bytes + kStagingKernelFloor) return nullptr;
         const SceUID uid = sceKernelAllocMemBlock("radical_tex_stage", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
                                                   SceSize(bytes), nullptr);
         if (uid < 0) return nullptr;
