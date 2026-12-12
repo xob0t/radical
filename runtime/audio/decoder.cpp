@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <thread>
@@ -323,6 +324,73 @@ private:
 
 // FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
 // a size of 0 (padding) ends the stream. The three header packets are not stored.
+// A setup header's decoding state, shared by every decoder of a sound encoded with it: the vorbis_info with its
+// codebooks unpacked and their decode tables built. libvorbis builds those tables on a vorbis_info's first
+// vorbis_synthesis_init and keeps them in it; decoding only reads them (the dsp state and block are per decoder).
+// Building them is most of what opening a Vorbis stream costs (about 0.5 ms of 0.75 on a PC; on the PS Vita 9-12 ms
+// a decoder, 1.4-2.6 ms shared), and every Play opens a stream, while a game's banks use a few setups.
+// RADICAL_AUDIO_VORBIS_SHARED=0 builds them per decoder again.
+struct VorbisSharedInfo {
+    vorbis_info vi{};
+    vorbis_comment vc{};
+    bool ok = false;
+
+    explicit VorbisSharedInfo(const VorbisHeaders& h) {
+        vorbis_info_init(&vi);
+        vorbis_comment_init(&vc);
+        if (!headerin(&vi, &vc, h)) return;
+        vorbis_dsp_state vd{};
+        if (vorbis_synthesis_init(&vd, &vi) != 0) return;  // builds the codebooks' decode tables into vi
+        vorbis_dsp_clear(&vd);                              // leaves them there
+        ok = true;
+    }
+    ~VorbisSharedInfo() {
+        vorbis_comment_clear(&vc);
+        vorbis_info_clear(&vi);
+    }
+    VorbisSharedInfo(const VorbisSharedInfo&) = delete;
+    VorbisSharedInfo& operator=(const VorbisSharedInfo&) = delete;
+
+    static bool headerin(vorbis_info* vi, vorbis_comment* vc, const VorbisHeaders& h) {
+        ogg_packet op{};
+        const std::vector<uint8_t>* packets[3] = {&h.ident, &h.comment, &h.setup};
+        for (int i = 0; i < 3; i++) {
+            op.packet = const_cast<unsigned char*>(packets[i]->data());
+            op.bytes = long(packets[i]->size());
+            op.b_o_s = i == 0;
+            op.packetno = i;
+            op.granulepos = -1;
+            if (vorbis_synthesis_headerin(vi, vc, &op) != 0) return false;
+        }
+        return true;
+    }
+};
+
+bool vorbis_shared_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_VORBIS_SHARED");
+        return !(v && v[0] == '0' && v[1] == 0);
+    }();
+    return on;
+}
+
+// The shared state for a setup's headers (vorbis_headers keeps those for the process, so the pointer names the
+// setup). Null when it can't be built: the decoder then builds its own, as it would without sharing.
+std::shared_ptr<const VorbisSharedInfo> vorbis_shared_info(const std::shared_ptr<const VorbisHeaders>& headers) {
+    static std::mutex* mutex = new std::mutex();
+    // Never destroyed: worker threads may still open streams while statics are torn down at exit.
+    static auto* cache = new std::map<const VorbisHeaders*, std::shared_ptr<const VorbisSharedInfo>>();
+    std::lock_guard<std::mutex> lock(*mutex);
+    auto it = cache->find(headers.get());
+    if (it != cache->end()) return it->second;
+    auto info = std::make_shared<const VorbisSharedInfo>(*headers);
+    if (!info->ok) info.reset();
+    (*cache)[headers.get()] = info;
+    return info;
+}
+
+// FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
+// a size of 0 (padding) ends the stream. The three header packets are not stored.
 class VorbisDecoder : public Decoder {
 public:
     VorbisDecoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data, std::shared_ptr<const VorbisHeaders> headers)
@@ -332,20 +400,17 @@ public:
         length_ = s.samples;
         vorbis_info_init(&vi_);
         vorbis_comment_init(&vc_);
-        ogg_packet op{};
-        const std::vector<uint8_t>* packets[3] = {&headers_->ident, &headers_->comment, &headers_->setup};
-        for (int i = 0; i < 3; i++) {
-            op.packet = const_cast<unsigned char*>(packets[i]->data());
-            op.bytes = long(packets[i]->size());
-            op.b_o_s = i == 0;
-            op.packetno = i;
-            op.granulepos = -1;
-            if (vorbis_synthesis_headerin(&vi_, &vc_, &op) != 0) {
+        if (vorbis_shared_enabled()) shared_ = vorbis_shared_info(headers_);
+        if (shared_) {
+            info_ = const_cast<vorbis_info*>(&shared_->vi);  // libvorbis takes it non-const; decoding only reads it
+        } else {
+            if (!VorbisSharedInfo::headerin(&vi_, &vc_, *headers_)) {
                 failed_ = true;
                 return;
             }
+            info_ = &vi_;
         }
-        if (vi_.channels != channels_ || vi_.rate != rate_ || vorbis_synthesis_init(&vd_, &vi_) != 0) {
+        if (info_->channels != channels_ || info_->rate != rate_ || vorbis_synthesis_init(&vd_, info_) != 0) {
             failed_ = true;
             return;
         }
@@ -484,6 +549,8 @@ private:
     std::shared_ptr<Bytes> data_;
     std::vector<VorbisSeekEntry> seek_;
     std::shared_ptr<const VorbisHeaders> headers_;
+    std::shared_ptr<const VorbisSharedInfo> shared_;  // when set, info_ is its vorbis_info, and vi_ stays empty
+    vorbis_info* info_ = nullptr;
     vorbis_info vi_{};
     vorbis_comment vc_{};
     vorbis_dsp_state vd_{};
