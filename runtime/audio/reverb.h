@@ -4,8 +4,9 @@
 //
 // It is not FMOD's algorithm, whose code isn't public: it follows the parameters' documented meaning (decay time to
 // -60 dB, the high-frequency decay ratio at the HF reference, early/late delays and mix, diffusion and density, wet
-// and dry levels), and its overall wet level was matched against FMOD's own output (rubinite-radical's reference
-// captures of the same hits in the same room).
+// and dry levels). Its levels, mix law, wet filters and late delay were matched against FMOD's SFX Reverb DSP on its
+// own (the same noise burst through both, reverb.cpp) on a stereo bus; FMOD's on a 5.1 bus gives about 3 dB less once
+// downmixed to stereo, which a port with 5.1 buses accounts for in the wet level.
 //
 // Memory is allocated when a Reverb is made (the main thread); configure, clear and process allocate nothing and run
 // on the mixer thread. Portable C++.
@@ -96,9 +97,19 @@ private:
     Allpass ap_[4];
     OnePole damp_[kLines];
     float fb_[kLines] = {};
-    OnePole high_cut_[2], shelf_;
+    struct Biquad {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f, z1 = 0.0f, z2 = 0.0f;  // transposed direct form II
+        float run(float x) {
+            const float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+    };
+    OnePole high_cut_;
+    Biquad shelf_;  // second-order low shelf (RBJ, slope 1)
     bool high_cut_on_ = false;
-    float shelf_gain_ = 1.0f;  // linear, minus 1 is what the low band adds
+    bool shelf_on_ = false;
     float ap_g_ = 0.5f;
     int early_at_ = 0, late_at_ = 0;  // frames back into the pre-delay
     static constexpr int kTaps = 6;

@@ -20,11 +20,12 @@ constexpr float kTapL[6] = {0.62f, 0.0f, 0.42f, 0.30f, 0.0f, 0.22f};
 constexpr float kTapR[6] = {0.0f, 0.50f, 0.36f, 0.0f, 0.28f, 0.20f};
 // Each line's sign when the input is written into it and when it is read out to the left and right.
 constexpr float kInSign[Reverb::kLines] = {1, -1, 1, -1, 1, 1, -1, -1};
-// Late reverb level: the FDN's output scale, matched to FMOD's SFX Reverb (the late tail's level after a hit with the
-// same parameters, in rubinite-radical's reference captures).
-constexpr float kLateLevel = 0.55f;
-// The early reflections' level against the late reverb's.
-constexpr float kEarlyLevel = 0.6f;
+// The late reverb's and the early reflections' levels: the FDN's and the taps' output scales, matched to FMOD's SFX
+// Reverb DSP on its own (the game's fmodstudio.dll, the same noise burst through both, early/late mix at 0 and 100%):
+// the late tail within about 1 dB from 0.3 s on for decays of 1.5-4.5 s and densities of 50-100%, the early
+// reflections within about 1 dB per octave.
+constexpr float kLateLevel = 1.1f;
+constexpr float kEarlyLevel = 1.6f;
 constexpr float kSilent = 1e-5f;  // -100 dB
 
 std::atomic<size_t> g_live_bytes{0};  // Reverb::live_bytes
@@ -130,12 +131,34 @@ void Reverb::configure(const ReverbParams& p) {
 
     const float high_cut = clampf(p.high_cut_hz, 20.0f, 20000.0f, 20000.0f);
     high_cut_on_ = high_cut < 0.45f * float(rate_) && high_cut < 19999.0f;
-    high_cut_[0].a = high_cut_[1].a = high_cut_on_ ? lowpass_pole(high_cut, rate_) : 0.0f;
-    shelf_.a = lowpass_pole(clampf(p.low_shelf_hz, 20.0f, 1000.0f, 250.0f), rate_);
-    shelf_gain_ = std::pow(10.0f, clampf(p.low_shelf_gain_db, -36.0f, 12.0f, 0.0f) / 20.0f);
+    // One pole, as FMOD's (6 dB an octave: its early reflections match per octave up to 16 kHz).
+    high_cut_.a = high_cut_on_ ? lowpass_pole(high_cut, rate_) : 0.0f;
+    // A second-order low shelf, as FMOD's: the full gain an octave below the corner (a first-order one reached only
+    // about -8 dB of a -19 dB shelf there, where FMOD's has nearly all of it). Fitted per octave against FMOD's: a
+    // boost's half-gain point is at the set frequency, a cut's an octave above it (Rubinite's -19 dB at 250 Hz and
+    // +8.5 dB at 250 Hz, within 2 dB from 60 Hz to 16 kHz).
+    const float shelf_db = clampf(p.low_shelf_gain_db, -36.0f, 12.0f, 0.0f);
+    const float shelf_k = shelf_db < 0.0f ? 2.0f : 1.0f;
+    shelf_on_ = std::fabs(shelf_db) > 0.01f;
+    if (shelf_on_) {
+        const float A = std::pow(10.0f, shelf_db / 40.0f);
+        const float hz = shelf_k * clampf(p.low_shelf_hz, 20.0f, 1000.0f, 250.0f);
+        const float w0 = 2.0f * kPi * std::min(hz, 0.45f * float(rate_)) / float(rate_);
+        const float c = std::cos(w0), sa = std::sqrt(A) * std::sin(w0) * 0.70710678f * 2.0f;  // 2 sqrt(A) alpha, S = 1
+        const float a0 = (A + 1) + (A - 1) * c + sa;
+        shelf_.b0 = A * ((A + 1) - (A - 1) * c + sa) / a0;
+        shelf_.b1 = 2 * A * ((A - 1) - (A + 1) * c) / a0;
+        shelf_.b2 = A * ((A + 1) - (A - 1) * c - sa) / a0;
+        shelf_.a1 = -2 * ((A - 1) + (A + 1) * c) / a0;
+        shelf_.a2 = ((A + 1) + (A - 1) * c - sa) / a0;
+    }
 
     const int early = frames_of(clampf(p.early_delay_ms, 0.0f, 300.0f, 20.0f), rate_) - 1;
-    const int late = early + frames_of(clampf(p.late_delay_ms, 0.0f, 100.0f, 40.0f), rate_) - 1;
+    // The late delay is to the late reverb's first output, as in FMOD: the FDN's shortest line delays it already.
+    int shortest = line_len_[0];
+    for (int i = 1; i < kLines; i++) shortest = std::min(shortest, line_len_[i]);
+    const int late_ms = frames_of(clampf(p.late_delay_ms, 0.0f, 100.0f, 40.0f), rate_) - 1;
+    const int late = std::max(early, early + late_ms - shortest);
     early_at_ = std::clamp(early, 0, pre_len_ - 1);
     late_at_ = std::clamp(late, 0, pre_len_ - 1);
     for (int k = 0; k < kTaps; k++) {
@@ -143,9 +166,11 @@ void Reverb::configure(const ReverbParams& p) {
         tap_l_[k] = kTapL[k];
         tap_r_[k] = kTapR[k];
     }
+    // FMOD's early/late mix keeps each part at full level until the other has three quarters of the mix, then fades
+    // it linearly (measured: at 50% each is 2-3 dB down, at 25% the smaller one is about 9 dB down).
     const float mix = clampf(p.early_late_mix, 0.0f, 100.0f, 50.0f) * 0.01f;
-    early_gain_ = (1.0f - mix) * kEarlyLevel;
-    late_gain_ = mix * kLateLevel;
+    early_gain_ = std::min(1.0f, (1.0f - mix) * (4.0f / 3.0f)) * kEarlyLevel;
+    late_gain_ = std::min(1.0f, mix * (4.0f / 3.0f)) * kLateLevel;
 }
 
 void Reverb::clear() {
@@ -160,7 +185,7 @@ void Reverb::clear() {
         std::memset(a.buf, 0, size_t(a.len) * sizeof(float));
         a.pos = 0;
     }
-    high_cut_[0].z = high_cut_[1].z = shelf_.z = 0.0f;
+    high_cut_.z = shelf_.z1 = shelf_.z2 = 0.0f;
     pre_pos_ = 0;
     out_peak_ = 0.0f;
     quiet_frames_ = INT64_MAX / 2;
@@ -176,8 +201,8 @@ bool Reverb::ringing() const {
 void Reverb::step(float x, float& wl, float& wr) {
     const float inv_sqrt8 = 0.35355339f;
     // The wet path's filters, on its input (one channel).
-    if (high_cut_on_) x = high_cut_[1].run(high_cut_[0].run(x));
-    if (shelf_gain_ != 1.0f) x += (shelf_gain_ - 1.0f) * shelf_.run(x);
+    if (high_cut_on_) x = high_cut_.run(x);
+    if (shelf_on_) x = shelf_.run(x);
     pre_[pre_pos_] = x;
     auto back = [&](int k) {
         int at = pre_pos_ - k;
@@ -254,9 +279,9 @@ void Reverb::process(float* stereo, int n) {
         if (std::fabs(f.z) < 1e-20f) f.z = 0.0f;
     };
     for (OnePole& f : damp_) flush(f);
-    flush(high_cut_[0]);
-    flush(high_cut_[1]);
-    flush(shelf_);
+    flush(high_cut_);
+    if (std::fabs(shelf_.z1) < 1e-20f) shelf_.z1 = 0.0f;
+    if (std::fabs(shelf_.z2) < 1e-20f) shelf_.z2 = 0.0f;
 }
 
 }  // namespace radical::audio

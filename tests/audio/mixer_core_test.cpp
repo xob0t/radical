@@ -1,6 +1,7 @@
 // Core audio mixer, playback, scheduling, FSB5 validation, Vorbis setup, and output recovery tests.
 #include "mixer_test_common.h"
 #include "audio/fp_flush.h"
+#include "audio/reverb.h"
 
 namespace {
 
@@ -1155,6 +1156,61 @@ void test_bus_reverb_and_sends() {
               double(decay_ms), a, slope, want);
         check(rms_db(rig, kRate * 3 - 4800, kRate * 3) < a - 30.0, "reverb %.0f ms: the tail dies away",
               double(decay_ms));
+    }
+
+    // 3b. Levels against FMOD's SFX Reverb DSP on its own (the game's fmodstudio.dll, 2.03, offline): the same 100 ms
+    //     burst of white noise (mono, uniform +-0.25) through each, wet only; the tail's RMS 0.3-1.0 s and 1.0-2.0 s
+    //     after the first output. Rubinite's church hall (Space_Sanctuary) and a critical-strike return (VitalStrike
+    //     Audio4: 1.7 s, wet +11.5 dB). And the late reverb's first output where FMOD's is, at early + late delay.
+    {
+        struct Case {
+            const char* name;
+            radical::audio::ReverbParams p;
+            double fmod_a, fmod_b;  // dB
+        };
+        const Case cases[] = {
+            {"hall 4.3 s", {4300, 20, 40, 5000, 50, 100, 100, 250, 0, 5000, 50, 0, -80}, -36.2, -48.8},
+            {"crit 1.7 s +11.5 dB", {1700, 12.5f, 32, 5000, 50, 100, 100, 250, 0, 5000, 50, 11.5f, -80}, -32.3, -61.3},
+        };
+        for (const Case& c : cases) {
+            std::vector<float> buf(size_t(kRate) * 3 * 2, 0.0f);
+            uint32_t seed = 12345;
+            for (int i = 0; i < kRate / 10; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                const float v = (float(seed >> 8) / float(1u << 24) - 0.5f) * 0.5f;
+                buf[2 * i] = buf[2 * i + 1] = v;
+            }
+            radical::audio::Reverb rev(kRate, c.p);
+            for (int i = 0; i < kRate * 3; i += 1024)
+                rev.process(&buf[2 * size_t(i)], std::min(1024, kRate * 3 - i));
+            int on = 0;
+            auto quiet = [&](int i) {
+                return std::fabs(buf[2 * size_t(i)]) < 1e-3f && std::fabs(buf[2 * size_t(i) + 1]) < 1e-3f;
+            };
+            while (on < kRate * 3 && quiet(on)) on++;
+            auto win = [&](double a, double b) {
+                double e = 0;
+                const int i0 = on + int(a * kRate), i1 = std::min(kRate * 3, on + int(b * kRate));
+                for (int i = i0; i < i1; i++)
+                    e += double(buf[2 * i]) * buf[2 * i] + double(buf[2 * i + 1]) * buf[2 * i + 1];
+                return 10.0 * std::log10(std::max(e / (2.0 * (i1 - i0)), 1e-20));
+            };
+            const double a = win(0.3, 1.0), b = win(1.0, 2.0);
+            check(std::fabs(a - c.fmod_a) < 1.5 && std::fabs(b - c.fmod_b) < 1.5,
+                  "reverb %s against FMOD's: tail %.1f / %.1f dB (FMOD %.1f / %.1f)", c.name, a, b, c.fmod_a, c.fmod_b);
+        }
+        // The late reverb alone (mix 100%): its first output 60 ms after an impulse (early 20 + late 40 ms), as FMOD's.
+        radical::audio::ReverbParams p{1500, 20, 40, 5000, 50, 100, 100, 250, 0, 20000, 100, 0, -80};
+        std::vector<float> buf(size_t(kRate) / 5 * 2, 0.0f);
+        buf[0] = buf[1] = 1.0f;
+        radical::audio::Reverb rev(kRate, p);
+        rev.process(buf.data(), kRate / 5);
+        int first = 0;
+        while (first < kRate / 5 && std::fabs(buf[2 * size_t(first)]) < 1e-6f &&
+               std::fabs(buf[2 * size_t(first) + 1]) < 1e-6f)
+            first++;
+        check(std::abs(first - kRate * 60 / 1000) <= kRate * 2 / 1000, "late reverb's first output at %.1f ms (want 60)",
+              first * 1000.0 / kRate);
     }
 
     // 4. A reverb re-added after a clear that keeps state (a snapshot lowering its wet level by 6 dB): the tail goes on
