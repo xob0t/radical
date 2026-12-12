@@ -4203,18 +4203,10 @@ index c5e8663..00f5e3a 100644
      /// of emission; Header and Data are the driver's to write.</summary>
      public void SealChunks()
 diff --git a/src/Dn2Cpp.Transpiler/CppTypes.cs b/src/Dn2Cpp.Transpiler/CppTypes.cs
-index fc9798b..0881a71 100644
+index fc9798b..200b385 100644
 --- a/src/Dn2Cpp.Transpiler/CppTypes.cs
 +++ b/src/Dn2Cpp.Transpiler/CppTypes.cs
-@@ -106,6 +106,7 @@ internal static class CppTypes
-         // mapping is scoped to the unresolved-TypeRef form.
-         "System.Object" => "Dn2CppObject*",
-         "System.Type" => "Dn2CppType*",
-+        "System.OrdinalCaseSensitiveComparer" => "Dn2CppObject*",
-         // The runtime-raised exception types referenced without the CoreLib
-         // IL (typed catch locals, throw temps): the same managed object
-         // reference — their shared runtime handles carry the type identity.
-@@ -870,6 +871,7 @@ internal static class CppTypes
+@@ -870,6 +870,7 @@ internal static class CppTypes
          // the two Of arms agree, whereas the stack kind is arm-divergent (a loaded
          // Class-kind RuntimeTypeHandle is IsValueType -> Struct above).
          TypeKind.External when t.ExternalName == "System.RuntimeTypeHandle" => StackKind.Ptr,
@@ -5233,6 +5225,48 @@ index cc6bff3..ab5038e 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+diff --git a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs b/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs
+index 7c1de4a..fba7a4c 100644
+--- a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs
++++ b/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs
+@@ -9,6 +9,7 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
+     private readonly Dictionary<TModule, (string Name, MetadataReader Reader)> _modules = new();
+     private readonly Dictionary<(string Assembly, string Namespace, string Name), (MetadataReader Reader, AssemblyReferenceHandle Scope)> _typeForwarders = new();
+     private readonly Dictionary<string, string> _loadedAssemblyNames = new(StringComparer.OrdinalIgnoreCase);
++    private readonly HashSet<string> _coreLibFacades = new(StringComparer.OrdinalIgnoreCase);
+ 
+     public RawAssemblyTypeResolver(IEnumerable<(TModule Module, string Name, MetadataReader Reader)> modules)
+     {
+@@ -22,6 +23,9 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
+                 if (type.Implementation.Kind != HandleKind.AssemblyReference) continue;
+                 _typeForwarders.TryAdd((name, reader.GetString(type.Namespace), reader.GetString(type.Name)),
+                     (reader, (AssemblyReferenceHandle)type.Implementation));
++                if (reader.TypeDefinitions.Count <= 1 && reader.StringComparer.Equals(
++                    reader.GetAssemblyReference((AssemblyReferenceHandle)type.Implementation).Name, "System.Private.CoreLib"))
++                    _coreLibFacades.Add(name);
+             }
+         }
+     }
+@@ -194,6 +198,19 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
+                         return (module, handle);
+                 }
+             }
++            // Where mscorlib is the corlib (Unity's Mono and IL2CPP), its references include
++            // CoreLib's internal types, which the loaded mscorlib facade does not forward.
++            if (!scope.IsNil && loaded && assembly.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
++                && _coreLibFacades.Contains(assembly))
++            {
++                if (checkReferences && !MatchesReference("System.Private.CoreLib", scopeReader, scope)) return null;
++                foreach (var (module, handle) in candidates)
++                {
++                    var info = _modules[module];
++                    if (info.Name == "System.Private.CoreLib" && info.Reader.GetTypeDefinition(handle).GetDeclaringType().IsNil)
++                        return (module, handle);
++                }
++            }
+             return null;
+         }
+         return null;
 diff --git a/src/Dn2Cpp.Transpiler/TranspileOptions.cs b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
 index 5c9970a..f722aab 100644
 --- a/src/Dn2Cpp.Transpiler/TranspileOptions.cs
