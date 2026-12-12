@@ -132,3 +132,9 @@ Rubinite (2026-12-12, Steam build 27284952, its rules in the port's `tools/scene
 objects in 48 level files; `PlagueRootLevel` 115,945 to 42,033, the hub (`NamelessChurch`) 64,153 to 47,501,
 `MirrorRoom` 53,332 to 33,283. On PC the whole `plague-root-win` route (8,000 frames) plays the same on both: the trace
 lines, every screenshot byte for byte, and the path-keyed state hash on every frame.
+
+On the PS Vita (one console, the same VPK, only the staged level files changed, two runs each, `RubFightBench` warp,
+real time): `PlagueRootLevel` loads in 13.96 / 13.75 s instead of 44.27 / 44.58 s (Unity 2018.2's own Vita port of the
+game: 28.8 s), its C heap peaks at 80.0 / 75.6 MiB instead of 90.0 / 89.8, and its fight runs at 57.9 / 57.9 fps
+(p99 23.1 ms) instead of 57.5 / 57.7 (p99 34.8 / 34.3). `WitchLevel` loads in 15.2 / 15.4 s instead of 16.3 / 16.3;
+`BeastLevel`, with 485 objects cut, is unchanged (11.1 / 11.0 s against 11.3 / 10.9).
