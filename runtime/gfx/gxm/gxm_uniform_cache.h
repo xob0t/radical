@@ -294,13 +294,19 @@ inline std::vector<PackOp> build_pack_recipe(size_t ub_bytes, const std::vector<
 }
 
 // Writes a buffer by its recipe. src[slot] is the slot's bytes; the caller has checked each holds need[slot].
-// The bytes are the general pack's: zeros in the gaps, F32 copied, F16 converted by f32_to_f16.
-inline void pack_by_recipe(uint8_t* dst, const PackOp* ops, size_t n, const uint8_t* const* src) {
+// The bytes are the general pack's: zeros in the gaps, F32 copied, F16 converted by f32_to_f16. `uncached`: dst is
+// the GPU's uncached memory, where one memcpy per step (its burst stores) beats 16-byte pieces; into cached memory
+// the pieces save a call per step.
+inline void pack_by_recipe(uint8_t* dst, const PackOp* ops, size_t n, const uint8_t* const* src, bool uncached = false) {
     for (size_t i = 0; i < n; ++i) {
         const PackOp& o = ops[i];
         uint8_t* d = dst + o.dst_off;
         if (o.kind == PackOp::F32) {
             const uint8_t* s = src[o.slot] + o.src_off;
+            if (uncached) {
+                std::memcpy(d, s, o.count);
+                continue;
+            }
             size_t k = 0;
             for (; k + 16 <= o.count; k += 16) std::memcpy(d + k, s + k, 16);
             for (; k < o.count; k += 4) std::memcpy(d + k, s + k, 4);

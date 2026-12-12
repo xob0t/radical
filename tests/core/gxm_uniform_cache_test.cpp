@@ -204,6 +204,9 @@ void test_pack_recipe() {
     const uint8_t* src[16] = {slots[0].data(), slots[1].data(), slots[2].data()};
     pack_by_recipe(got, ops.data(), ops.size(), src);
     CHECK(std::memcmp(want, got, ub) == 0);
+    std::memset(got, 0xCD, sizeof got);
+    pack_by_recipe(got, ops.data(), ops.size(), src, true);
+    CHECK(std::memcmp(want, got, ub) == 0);
 
     // Not tiling the buffer (an overlap, or a write past its end): no recipe.
     std::vector<DirectUniform> overlap = {{0, 0, 32, 0, 0}, {16, 32, 32, 0, 0}};

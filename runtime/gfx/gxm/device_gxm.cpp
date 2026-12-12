@@ -3226,7 +3226,7 @@ void GxmDevice::draw(const DrawCall& c) {
             if (fit) {
                 alignas(16) uint8_t stack_buf[2048];
                 if (p->ub_direct_uncached_ok || ub_bytes > sizeof(stack_buf)) {
-                    gxm::pack_by_recipe(static_cast<uint8_t*>(gpu_dst), p->pack_ops, nops, src);
+                    gxm::pack_by_recipe(static_cast<uint8_t*>(gpu_dst), p->pack_ops, nops, src, true);
                 } else {
                     gxm::pack_by_recipe(stack_buf, p->pack_ops, nops, src);
                     std::memcpy(gpu_dst, stack_buf, ub_bytes);
