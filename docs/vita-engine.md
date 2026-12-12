@@ -160,7 +160,7 @@ What follows from these:
 
 Measured 2026-12-11 on a real console (444/222/166 MHz), base `86c9a74`. Two tools:
 
-- **The submission benchmark** (`hosts/vita/submit_bench.cpp`; `tools/vita-engine/build.sh --submit-bench`, then `tools/vita-console/run.py probes`). It times 400 draws of 4×4-pixel quads in a scene and takes the median of 9 repeats. The cases: the device's `draw()` with one thing changing between draws, raw `sceGxm` calls, and GXM's precomputed states. The "mixed" cases change the vertex layout, blend, texture and transform on every draw, as a game's single sprite draws do. Each runs twice, once with the caches warm and once with 32 KiB of other data read between draws ("thrashed", that read's own time subtracted).
+- **The submission benchmark** (`hosts/vita/submit_bench.cpp`; `tools/vita-engine/build.sh --submit-bench`, then `tools/vita-console/run.py probes`). It times 400 draws of 4×4-pixel quads in a scene and takes the median of 9 repeats. The cases: the device's `draw()` with one thing changing between draws, raw `sceGxm` calls, and GXM's precomputed states. The "mixed" cases change the vertex layout, blend, texture and transform on every draw, as a game's single sprite draws do. The "game-like" cases cycle through eight program pairs, textures and vertex buffers, with the vertex uniforms from three constant slots and a half-precision fragment uniform. Each runs twice, once with the caches warm and once with 32 KiB of other data read between draws ("thrashed", that read's own time subtracted).
 - **The profile**: `RADICAL_GPU_PROFILE=1` with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` (a fight's `RUB_PERF_SEG` window) logs the per-draw stage times, what each draw changes, a histogram of draw times, and `sceGxmBeginScene`/`sceGxmEndScene` per scene. Each stage timer costs 0.84 µs (`platform::now()`, a syscall).
 
 What the calls cost the CPU, warm caches (µs a draw):
@@ -206,10 +206,42 @@ What follows:
   | `PlagueRootLevel` | 56.08 → 56.19 | 16.73 → 16.73 | 19.95 → 19.66 | 242 → 236 |
 
   The CPU profile shows the time moving, not going away. In `EyesTreeLevel`, the zones that make draws lost 0.98 ms a frame (`scene_sprites` 2.69 → 1.95, `overlay_canvases` 0.93 → 0.69), and the zones where the replay ran gained 1.05 ms (`player: render` 0.80 → 1.54, `present` 0.72 → 1.02). The replayed draw cost 16.8 µs in the profile, against 18.6 µs for one made at once, so replaying draws back to back barely warmed anything. A game's draw is slow because each one touches different programs, textures and uniform layouts, not because the renderer's work between draws evicts GXM's.
+- **The device's per-draw data in fewer cache lines** (2026-12-12, base `034fb1d`; the code is on the branch `gxm/draw-data-layout-experiment`, never merged). The A9's L1 lines are 32 bytes, and a draw's device data was spread over many of them:
+  - each constant slot's size and content key sat behind its 1 KiB of bytes, one line per slot;
+  - a program's draw fields were spread across the object and four heap vectors;
+  - a texture's draw fields were split between its first and its sixth line;
+  - the scene state cache, and the four counters every draw updates, each spanned several lines.
+
+  The experiment changed only how that data is laid out and read:
+  - it put each of those groups in one or two lines;
+  - it gave each program a pack recipe, one pass front to back over its uniform buffer with no per-uniform bounds checks;
+  - it skipped the guarded static the texture loop read on every draw.
+
+  The GXM calls and their arguments were unchanged. The console's engine probes passed (8/8), and the PC gate was 18/18 identical. The submission benchmark gained a game-like case: eight program pairs, eight textures and eight vertex buffers, a draw using the next of each. Its vertex uniforms come from three slots, as Unity's cbuffers give them, with the transform changing every draw, and it has a half-precision fragment tint. µs a draw on the second console, A B B A, two runs each:
+
+  | Case | Base | Experiment |
+  |---|---|---|
+  | Game-like | 8.62, 8.63 | 7.63, 7.58 |
+  | Game-like, 32 KiB read between draws (less the read's 6.9) | 20.5, 20.7 | 18.6, 18.6 |
+  | Mixed (one program, layout and blend change) | 5.47, 5.43 | 5.68, 5.68 |
+  | Device, nothing changes | 1.31, 1.30 | 1.39, 1.40 |
+  | Vertex constants change (versioned) | 2.96, 2.99 | 3.08, 3.04 |
+
+  So a game-like draw got about 1 µs cheaper (2 µs with the caches cold). The single-program cases got 0.1–0.2 µs dearer; moving the recipe back inline in `draw()` didn't change that. In the fights, the base and experiment VPKs differed only in `eboot.bin`, run A B B A (B is the experiment) with `RADICAL_FIXED_DT=50` and unprofiled bench windows. CPU is `work_ms` − `gpu_wait_ms`, in ms a frame, mean and p90. EyesTree, Nestling and GuardianLevel2 had two rounds, eight runs per state in all; PlagueRoot and Ghost one round, two runs per state, because the console went offline. The first round's B had the recipe out of line, the second's inline (`7429a65` on the branch):
+
+  | Fight | A: mean, each run | B: mean, each run | A, B: p90 range | A, B: dropped a minute |
+  |---|---|---|---|---|
+  | `EyesTreeLevel` | 14.83, 15.84, 14.66, 14.52 | 15.15, 15.18, 15.13, 14.68 | 17.6–19.7, 17.8–18.8 | 36–116, 44–68 |
+  | `NestlingLevel` | 13.34, 14.24, 13.29, 14.33 | 12.99, 13.21, 13.03, 14.22 | 17.4–19.1, 17.3–18.6 | 32–76, 32–48 |
+  | `GuardianLevel2` | 13.48, 13.04, 13.09, 13.18 | 12.58, 13.36, 13.74, 13.74 | 18.3–19.7, 18.3–19.6 | 52–96, 48–92 |
+  | `PlagueRootLevel` | 16.19, 16.19 | 16.17, 16.10 | 19.2–19.3, 19.2–19.2 | 164–168, 160–164 |
+  | `GhostLevel` | 9.46, 9.42 | 9.41, 9.54 | 11.6–11.8, 11.5–12.3 | 0, 0 |
+
+  Every difference is inside the spread between two runs of the same state. PlagueRoot, the steadiest, moved 0.05 ms. At 50–100 draws a frame, 1 µs a draw is 0.05–0.1 ms, too little to see. So the device's bookkeeping is not where a fight's frame goes either: making it about 10% cheaper bought nothing a fight shows.
 
 What's left:
 - Fewer scenes (each costs ~150 µs of CPU), and fewer draws: batching, which is the renderer's work ("Which draws could still merge", below: they would save little).
-- The device's own share of a draw, about half of it: its per-program and per-texture data, whatever order the draws come in.
+- The device's own share of a draw: about 1 µs of it can come out (the layout experiment above), but that is under 0.1 ms a frame. The rest is GXM's work for what each draw changes.
 
 ## Which draws could still merge
 
