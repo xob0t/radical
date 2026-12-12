@@ -384,6 +384,12 @@ void forget_texture_in_sprites(const Texture* t);
 void forget_material_in_sprites(const Material* m);
 void forget_mesh_in_sprites(const Mesh* m);
 void forget_sprite_in_renderers(const Sprite* s);
+// While a batch is open, a retired sprite is only noted; when the last batch closes, every renderer, mask, sprite
+// shape, tilemap and static batch is swept once for all of them, instead of once per sprite. UnloadUnusedAssets
+// retires thousands of sprites at once (Rubinite's scene changes: ~2,000, each sweep over every SpriteRenderer).
+// Close it before the graveyard is flushed: until then the renderers may still point at the retired sprites.
+void begin_sprite_forget_batch();
+void end_sprite_forget_batch();
 
 }  // namespace radical::render
 

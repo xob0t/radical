@@ -1916,13 +1916,15 @@ struct StaticSpriteBatchCache {
         }
     }
 
-    void evict_matching_sprite(const Sprite* s) {
-        if (!s || entries.empty()) return;
+    // Every entry with a member whose sprite `gone` says is retired.
+    template <typename Gone>
+    void evict_matching_sprites(const Gone& gone) {
+        if (entries.empty()) return;
         bool removed = false;
         for (size_t i = 0; i < entries.size();) {
             bool hit = false;
             for (const Member& m : entries[i].members) {
-                if (m.sp == s) {
+                if (gone(m.sp)) {
                     hit = true;
                     break;
                 }
@@ -3387,21 +3389,50 @@ void forget_mesh_in_sprites(const Mesh* m) {
     }
 }
 
-void forget_sprite_in_renderers(const Sprite* s) {
-    if (!s) return;
-    g_static_sprite_batches.evict_matching_sprite(s);
+namespace {
+
+int g_sprite_forget_batch = 0;               // open batches (main thread)
+std::vector<const Sprite*> g_sprites_to_forget;  // retired while one was open
+
+// Every reference to the sprites in `sorted` (ascending pointers) dropped, in one sweep.
+void forget_sprites(const std::vector<const Sprite*>& sorted) {
+    if (sorted.empty()) return;
+    auto gone = [&sorted](const Sprite* sp) { return sp && std::binary_search(sorted.begin(), sorted.end(), sp); };
+    g_static_sprite_batches.evict_matching_sprites(gone);
     for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
         auto* sr = static_cast<SpriteRenderer*>(o);
-        if (sr->sprite == s) sr->sprite = nullptr;
+        if (gone(sr->sprite)) sr->sprite = nullptr;
     }
     for (Object* o : objects_of_class_raw(ClassID::SpriteMask)) {
         auto* sm = static_cast<SpriteMask*>(o);
-        if (sm->sprite == s) sm->sprite = nullptr;
+        if (gone(sm->sprite)) sm->sprite = nullptr;
     }
     for (Object* o : objects_of_class_raw(ClassID::SpriteShapeRenderer))
         for (Sprite*& slot : static_cast<SpriteShapeRenderer*>(o)->sprites)
-            if (slot == s) slot = nullptr;
-    forget_sprite_in_tilemaps(s);
+            if (gone(slot)) slot = nullptr;
+    forget_sprites_in_tilemaps(sorted);
+}
+
+}  // namespace
+
+void forget_sprite_in_renderers(const Sprite* s) {
+    if (!s) return;
+    if (g_sprite_forget_batch > 0) {
+        g_sprites_to_forget.push_back(s);
+        return;
+    }
+    forget_sprites({s});
+}
+
+void begin_sprite_forget_batch() { g_sprite_forget_batch++; }
+
+void end_sprite_forget_batch() {
+    if (g_sprite_forget_batch <= 0 || --g_sprite_forget_batch > 0) return;
+    std::vector<const Sprite*> sorted;
+    sorted.swap(g_sprites_to_forget);
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    forget_sprites(sorted);
 }
 
 // --- serialized factories & component makers ------------------------------------------------

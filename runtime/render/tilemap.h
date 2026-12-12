@@ -318,6 +318,8 @@ void collect_tilemap_items(Camera* cam, const Matrix4& vp_mat, const std::vector
 void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t tile_count);
 
 void forget_sprite_in_tilemaps(const Sprite* s);
+// The same for several sprites at once (`sorted`: ascending pointers), with one sweep of the tilemaps.
+void forget_sprites_in_tilemaps(const std::vector<const Sprite*>& sorted);
 // Drops every renderer's cached geometry (a texture or sprite it may point at is going away).
 void invalidate_tilemap_geometry();
 
