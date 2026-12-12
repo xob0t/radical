@@ -83,6 +83,8 @@ struct FreeMemory {
 };
 // Zeros for the heaps when the device isn't up; the kernel's figures either way.
 FreeMemory free_memory();
+// Frees the memory the GPU is done with (retired allocations whose scene finished) now, so free_memory() counts it.
+void collect_retired_memory();
 // sceKernelGetFreeMemorySize can report a small negative free size (e.g. -1 MiB, or 0xFFF00000
 // when stored in an unsigned 32-bit SceSize) once a partition is exhausted; clamping via signed
 // 32-bit prevents ~4095 MiB wrap-around in logs and frames.tsv.

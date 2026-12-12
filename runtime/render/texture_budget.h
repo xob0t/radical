@@ -37,4 +37,15 @@ struct Automatic {
 };
 Automatic automatic(uint64_t free_bytes, uint64_t reserve_mib, bool reserve_given);
 
+// With the automatic budget, pages that find no CDRAM may go to main memory (LPDDR) instead, up to kDefaultSlowMiB
+// (texture_slow): as Unity's Vita player keeps the texture pages that don't fit in video memory in main memory, rather
+// than a page that is tried in CDRAM and decoded from its source at every frame. Main memory is also the CPU heaps'
+// (the GC heap and GXM's LPDDR blocks grow into the kernel's free user memory), so a page goes there only while
+// kSlowKeepUserFree of it stays free after it (slow_allows).
+constexpr uint64_t kDefaultSlowMiB = 64;
+constexpr uint64_t kSlowKeepUserFree = uint64_t(48) << 20;
+inline bool slow_allows(uint64_t kernel_user_free, uint64_t bytes, uint64_t keep = kSlowKeepUserFree) {
+    return kernel_user_free >= keep && kernel_user_free - keep >= bytes;
+}
+
 }  // namespace radical::render::texture_budget

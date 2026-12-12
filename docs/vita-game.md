@@ -123,9 +123,10 @@ When `radical-game.txt` (or `run.txt` / env) names a texture pack, the host open
 | `texture_budget <MiB>` | `RADICAL_TEXTURE_BUDGET` | Device memory budget in MiB (`0..4095`), or `auto` (default); `0` evicts immediately after use |
 | `texture_reserve <MiB>` | `RADICAL_TEXTURE_RESERVE` | CDRAM left for game render targets/textures under `auto` (`0..4095`, default 16) |
 | `texture_preload <MiB>` | `RADICAL_TEXTURE_PRELOAD` | C-heap cap for background group preloading (`0..4095`, default 32; `0` disables) |
+| `texture_slow <MiB>` | `RADICAL_TEXTURE_SLOW` | Under `auto`: LPDDR the pages that find no CDRAM may take, where they stay while drawn (`0..4095`, default 64; `0`: none) |
 
 Key invariants:
-- **Auto budget & CDRAM priority:** Queries `gfx::gxm::free_memory()` in whole 16 MiB CDRAM blocks minus the reserve (with a 4 MiB floor when using the default reserve), allocates pages `fast_memory_only` so they never steal LPDDR from the C/GC heaps, and installs `gfx::set_reclaim_handler` so game render targets evict idle pages before spilling to LPDDR.
+- **Auto budget & CDRAM priority:** Queries `gfx::gxm::free_memory()` in whole 16 MiB CDRAM blocks minus the reserve (with a 4 MiB floor when using the default reserve), allocates pages `fast_memory_only`, so a page goes to LPDDR only when CDRAM has none for it, up to `texture_slow` and while 48 MiB of the kernel's user memory stays free for the C/GC heaps, and installs `gfx::set_reclaim_handler` so game render targets evict idle pages before spilling to LPDDR.
 - **Fail-closed & versioned:** A named pack that is missing, corrupt, unsupported, or fails its SHA-256 check exits 1 rather than silently drawing untextured. Ports stage each manifest format in its own folder (`ux0:radical-data/<port>/texture-pack-f<N>/manifest.bin`). Format 7+ packs keep pages in a single container read via `sceIoPread`, and the loader thread yields while foreground reads are active (`core/foreground_io.h`).
 
 ### The GC
