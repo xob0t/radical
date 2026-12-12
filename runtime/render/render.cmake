@@ -125,6 +125,8 @@ elseif(VITA)
     runtime/gfx/gxm/device_gxm.cpp
     runtime/gfx/gxm/shader_compiler.cpp
   )
+  # sceDmacMemcpy (device_gxm.cpp: RADICAL_GXM_IMAGE_COPY=dmac, the copy bench).
+  target_link_libraries(radical_runtime PUBLIC SceKernelDmacMgr_stub)
   set(RADICAL_HAS_GPU TRUE)
 elseif(RADICAL_LINUX_X64)
   set(RADICAL_DXVK_NATIVE_DIR "" CACHE PATH "Prefix containing DXVK-native headers (include/native/...) and libdxvk_d3d11/libdxvk_dxgi")

@@ -95,6 +95,19 @@ public:
     TextureDesc desc;
 };
 
+// A texture's memory image made ahead of its upload (Device::DeviceImageFn): its bytes, in memory the device chose
+// and frees when the image goes.
+class DeviceImage {
+public:
+    virtual ~DeviceImage() = default;
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+
+protected:
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
 enum class BufferKind : uint8_t { Vertex, Index };
 
 // How the CPU writes a buffer.
@@ -261,6 +274,22 @@ public:
     virtual std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data = nullptr, size_t pitch = 0) = 0;
     virtual void update_texture(Texture* t, int mip, const void* data, size_t pitch = 0) = 0;
     virtual void generate_mips(Texture* t) = 0;
+    // A texture's whole mip chain as the device's memory holds it, made ahead of its upload (sceGxm: the swizzled
+    // levels, laid out as create_texture lays them out), so the upload is a plain copy. A device whose layout is the
+    // data's own, or that has no such layout for this description, has no function or returns null.
+    //   DeviceImageFn: `chain` is mip 0 onward, each level tightly packed (gfx::image_size), `chain_bytes` long, for
+    //   a texture of description `d` (not a render target). The image is in memory the device picks for the copy
+    //   (sceGxm: a main-memory block of its own, outside the C heap). Called on any thread, with no device state.
+    //   upload_device_image: what the function made for `t`'s description, copied into `t` whole; every level it
+    //   holds is sampled from then on. False, with nothing written, if `image` isn't that.
+    using DeviceImageFn = std::unique_ptr<DeviceImage> (*)(const TextureDesc& d, const uint8_t* chain,
+                                                            size_t chain_bytes);
+    virtual DeviceImageFn device_image_fn() const { return nullptr; }
+    virtual bool upload_device_image(Texture* t, const DeviceImage& image) {
+        (void)t;
+        (void)image;
+        return false;
+    }
     // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
     virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;

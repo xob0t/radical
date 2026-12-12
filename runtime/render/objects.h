@@ -87,6 +87,13 @@ public:
     // pixel_format, uploaded as they are. 0: none (the asset's own data, or run-time pixels). width and height stay
     // the asset's logical size.
     int stored_width = 0, stored_height = 0, stored_mips = 0;
+    // The device's memory image of the stored texels, staged ahead of the upload (texture_subst.h): `pixels` are then
+    // empty, and upload_stored copies it in whole (gfx::Device::upload_device_image).
+    std::unique_ptr<gfx::DeviceImage> staged_image;
+    void clear_stored() {
+        stored_width = stored_height = stored_mips = 0;
+        staged_image.reset();
+    }
     enum class UploadOrigin : uint8_t { Game = 0, ScenePrewarm = 1, TilemapPrewarm = 2 };
     UploadOrigin upload_origin = UploadOrigin::Game;
     bool prewarm_from_inactive = false;

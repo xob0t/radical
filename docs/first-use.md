@@ -127,7 +127,10 @@ nothing changes.
 3. **After the preload** the worker reads only what is still to load: the `S` roots and what they load, objects the
    time or the C heap held back, and textures the budget didn't upload. Objects and texels already read for those
    stay; other texels are freed. Their first use then only deserializes, or decodes (LZ4) and uploads, without touching
-   the card.
+   the card. Textures of 256 KiB of texels or more are also decoded and laid out for the device on the worker, up to a
+   budget of their own ([texture-subst.md](texture-subst.md), "Staging ahead of first use"): their first use only
+   copies them into device memory. When the reads are done, the worker stages the ones the budget left as stored bytes,
+   in list order, as first uses free room.
 
 Every scene load stops the last job: a listed scene's starts its own and frees what the last one read ahead, an
 unlisted scene's only stops the reads. A read is published under its cache's lock and only while the job's

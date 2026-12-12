@@ -22,6 +22,7 @@
 #include "core/profile.h"
 #include "player/player.h"
 #include "render/objects.h"
+#include "render/renderer.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "render/texture_subst.h"
@@ -397,6 +398,7 @@ void worker_main(Worker* w) {
         std::vector<const Item*> objects, texels;
         for (const Item& it : items) (it.file ? objects : texels).push_back(&it);
         size_t oi = 0, ti = 0;
+        bool stage_open = true;  // texture_subst staging, in list order
         const double t0 = platform::now();
         size_t skipped = 0;
         while (oi < objects.size() || ti < texels.size()) {
@@ -456,7 +458,8 @@ void worker_main(Worker* w) {
                 oi = j;
             }
             if (texels_go && ser::prefetch::generation().load() == gen) {
-                if (render::texture_subst::prefetch_stored(texels[ti]->tex_index, gen)) w->read_bytes += texel_bytes;
+                if (render::texture_subst::prefetch_stored(texels[ti]->tex_index, gen, &stage_open))
+                    w->read_bytes += texel_bytes;
                 w->read_items++;
                 ti++;
             }
@@ -464,6 +467,16 @@ void worker_main(Worker* w) {
         if (ser::prefetch::generation().load() == gen && !w->stop.load())
             RLOG("first-use", "read ahead %zu objects and %zu textures in %.0f ms (%zu over the budget left to their "
                  "loads)", objects.size(), texels.size(), (platform::now() - t0) * 1000.0, skipped);
+        // Then the textures read ahead but not staged for lack of room are staged in list order as first uses take
+        // staged ones (render/texture_subst.h), until the next job.
+        for (size_t k = 0; k < texels.size();) {
+            if (w->stop.load() || ser::prefetch::generation().load() != gen) break;
+            if (render::texture_subst::stage_held(texels[k]->tex_index, gen) == render::texture_subst::Stage::NoRoom) {
+                w->wake.wait_for(0.1);
+                continue;
+            }
+            k++;
+        }
     }
 }
 
@@ -493,6 +506,7 @@ void drop_read_ahead(Worker* w, const std::unordered_set<long>* keep_texels, boo
 // worker's).
 void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, bool complement) {
     Worker* w = worker();
+    render::texture_subst::use_device(render::device());
     std::vector<Item> items;
     items.reserve(list.size());
     std::unordered_set<long> texels;
@@ -563,11 +577,14 @@ void scene_load_begin(const std::string& scene) {
     if (const std::vector<Entry>* list = list_for(scene)) {
         start_read_ahead(scene, *list, false);
     } else if (g_worker) {
-        // A scene without a list: the last scene's reads stop (what they read stays for its first uses).
+        // A scene without a list: the last scene's reads stop (what they read stays for its first uses, but for the
+        // decoded textures staged from it, which take far more memory).
         std::lock_guard<std::mutex> lk(g_worker->m);
         ser::prefetch::generation()++;
         g_worker->job.clear();
         g_worker->has_job = false;
+        if (const size_t staged = render::texture_subst::drop_staged())
+            RLOG("first-use", "freed %.2f MiB of textures staged for the last list", staged / 1048576.0);
     }
 }
 
@@ -726,7 +743,8 @@ void scene_load_end(int32_t handle, const std::string& scene) {
              "MiB, %.1f / %.1f before the variants, %.1f / %.1f after",
              scene.c_str(), loaded, ready, missing, held_back, over_time, budget * 1000.0, ps.textures_uploaded,
              textures.size(), variants, variants_listed, variants_held_back, banks, banks_listed, bank_bytes / 1024.0,
-             (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes()) / 1048576.0,
+             (ser::prefetch::held_bytes().load() + render::texture_subst::prefetched_bytes() +
+              render::texture_subst::staged_bytes()) / 1048576.0,
              (platform::now() - t0) * 1000.0, mem0.private_bytes / 1048576.0, mem0.working_set / 1048576.0,
              mem1.private_bytes / 1048576.0, mem1.working_set / 1048576.0, mem2.private_bytes / 1048576.0,
              mem2.working_set / 1048576.0);

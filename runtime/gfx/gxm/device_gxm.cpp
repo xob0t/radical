@@ -27,6 +27,8 @@
 #include <psp2/common_dialog.h>
 #include <psp2/display.h>
 #include <psp2/gxm.h>
+#include <psp2/kernel/clib.h>
+#include <psp2/kernel/dmac.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/system_param.h>
@@ -48,6 +50,7 @@
 #include "core/trophy.h"
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
+#include "gfx/gxm/gxm_image.h"
 #include "gfx/gxm/gxm_memory.h"
 #include "gfx/gxm/gxm_mips.h"
 #include "gfx/gxm/gxm_surface_keep.h"
@@ -448,6 +451,34 @@ SceGxmTextureAddrMode addr_mode(Wrap w) {
 
 bool is_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
 
+// How a texture's memory image goes into device memory (upload_device_image): the DMA engine (sceDmacMemcpy; memcpy
+// if it refuses), or RADICAL_GXM_IMAGE_COPY=memcpy or clib (sceClibMemcpy). Copy rates on a console
+// (RADICAL_GXM_COPY_BENCH=1) are in docs/vita-engine.md.
+enum class CopyMethod { Memcpy, Clib, Dmac };
+CopyMethod copy_method() {
+    static const CopyMethod m = [] {
+        const char* v = std::getenv("RADICAL_GXM_IMAGE_COPY");
+        if (v && std::strcmp(v, "clib") == 0) return CopyMethod::Clib;
+        if (v && std::strcmp(v, "memcpy") == 0) return CopyMethod::Memcpy;
+        return CopyMethod::Dmac;
+    }();
+    return m;
+}
+
+void copy_to_device(uint8_t* dst, const uint8_t* src, size_t n) {
+    switch (copy_method()) {
+        case CopyMethod::Clib:
+            sceClibMemcpy(dst, src, SceSize(n));
+            return;
+        case CopyMethod::Dmac:
+            if (n >= 8192 && sceDmacMemcpy(dst, src, SceSize(n)) >= 0) return;
+            break;
+        case CopyMethod::Memcpy:
+            break;
+    }
+    std::memcpy(dst, src, n);
+}
+
 // Clear shaders live in shader_cache.cpp (gxm::kClearVertexCg / kClearFragmentCg) so build-time AOT
 // pre-compilation exports the exact same source and cache key.
 
@@ -585,6 +616,10 @@ public:
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
+    DeviceImageFn device_image_fn() const override { return &device_image; }
+    bool upload_device_image(Texture* t, const DeviceImage& image) override;
+    static std::unique_ptr<DeviceImage> device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes);
+    void copy_bench();  // RADICAL_GXM_COPY_BENCH=1: CPU and DMA copy rates into device memory, logged at init
     void mark_written(GxmTexture* t, int mip);
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     bool update_buffer(Buffer* b, const void* data, size_t size) override;
@@ -1285,6 +1320,7 @@ bool GxmDevice::init() {
             RWARN("gxm", "RADICAL_VITA_SCREEN=%s: not on or off; the screen stays on", sc);
         }
     }
+    if (const char* cb = std::getenv("RADICAL_GXM_COPY_BENCH"); cb && std::strcmp(cb, "1") == 0) copy_bench();
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
          kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_loaded() ? "loaded" : "deferred");
@@ -1887,6 +1923,146 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     } else {
         for (int y = 0; y < h; y++) std::memcpy(t->mem.ptr + size_t(y) * t->stride, src + size_t(y) * in_pitch, row);
     }
+}
+
+void GxmDevice::copy_bench() {
+    const size_t n = size_t(4) << 20;
+    Allocation cd = alloc(0, n, SCE_GXM_TEXTURE_ALIGNMENT, false, AllocKind::Texture, false);
+    Allocation lp = alloc(1, n, 4096, false, AllocKind::Buffer);
+    if (!cd || !lp) {
+        RWARN("gxm", "copy bench: no device memory");
+        free_now(cd);
+        free_now(lp);
+        return;
+    }
+    std::vector<uint8_t> a(n), b(n);
+    auto fill = [&](uint8_t* p, uint32_t seed) {
+        for (size_t i = 0; i < n; i += 4) {
+            const uint32_t v = uint32_t(i) * 2654435761u + seed;
+            std::memcpy(p + i, &v, 4);
+        }
+    };
+    auto run = [&](const char* what, auto&& fn) {
+        for (int pass = 0; pass < 2; pass++) {
+            const double t0 = platform::now();
+            fn();
+            const double ms = (platform::now() - t0) * 1000.0;
+            RLOG("gxm", "copy bench: %-44s pass %d %7.2f ms (%5.0f MB/s)", what, pass, ms, double(n) / 1e3 / ms);
+        }
+    };
+    fill(a.data(), 1);
+    run("memcpy heap -> heap", [&] { std::memcpy(b.data(), a.data(), n); });
+    run("memcpy heap -> CDRAM", [&] { std::memcpy(cd.ptr, a.data(), n); });
+    run("sceClibMemcpy heap -> CDRAM", [&] { sceClibMemcpy(cd.ptr, a.data(), SceSize(n)); });
+    run("memcpy heap -> LPDDR uncached", [&] { std::memcpy(lp.ptr, a.data(), n); });
+    run("memcpy LPDDR uncached -> CDRAM", [&] { std::memcpy(cd.ptr, lp.ptr, n); });
+    run("memcpy CDRAM -> heap", [&] { std::memcpy(b.data(), cd.ptr, n); });
+    run("swizzle DXT1 4096x2048 heap -> CDRAM", [&] { gxm::swizzle_blocks(cd.ptr, a.data(), 1024, 512, 1024 * 8, 8); });
+    run("swizzle DXT1 4096x2048 heap -> heap", [&] { gxm::swizzle_blocks(b.data(), a.data(), 1024, 512, 1024 * 8, 8); });
+    run("swizzle DXT5 2048x2048 heap -> CDRAM", [&] { gxm::swizzle_blocks(cd.ptr, a.data(), 512, 512, 512 * 16, 16); });
+    // DMA: from the cached heap just written (its lines may still be dirty in the caches), and from uncached LPDDR.
+    for (int k = 0; k < 2; k++) {
+        fill(a.data(), 7 + uint32_t(k));
+        std::memset(cd.ptr, 0, n);
+        const double t0 = platform::now();
+        const int r = sceDmacMemcpy(cd.ptr, a.data(), SceSize(n));
+        const double ms = (platform::now() - t0) * 1000.0;
+        const bool same = std::memcmp(cd.ptr, a.data(), n) == 0;
+        RLOG("gxm", "copy bench: sceDmacMemcpy heap -> CDRAM (fresh write) %7.2f ms (%5.0f MB/s) r=0x%08x %s", ms,
+             double(n) / 1e3 / ms, unsigned(r), same ? "same bytes" : "DIFFERENT bytes");
+    }
+    {
+        std::memcpy(lp.ptr, a.data(), n);
+        std::memset(cd.ptr, 0, n);
+        const double t0 = platform::now();
+        const int r = sceDmacMemcpy(cd.ptr, lp.ptr, SceSize(n));
+        const double ms = (platform::now() - t0) * 1000.0;
+        const bool same = std::memcmp(cd.ptr, a.data(), n) == 0;
+        RLOG("gxm", "copy bench: sceDmacMemcpy LPDDR -> CDRAM %7.2f ms (%5.0f MB/s) r=0x%08x %s", ms,
+             double(n) / 1e3 / ms, unsigned(r), same ? "same bytes" : "DIFFERENT bytes");
+    }
+    {
+        const double t0 = platform::now();
+        const int r = sceDmacMemcpy(cd.ptr, a.data(), SceSize(1) << 20);
+        const double ms = (platform::now() - t0) * 1000.0;
+        RLOG("gxm", "copy bench: sceDmacMemcpy heap -> CDRAM 1 MiB %7.2f ms r=0x%08x", ms, unsigned(r));
+    }
+    RLOG("gxm", "copy bench: heap buffer at %p, CDRAM at %p, LPDDR at %p", static_cast<void*>(a.data()),
+         static_cast<void*>(cd.ptr), static_cast<void*>(lp.ptr));
+    free_now(cd);
+    free_now(lp);
+}
+
+// A staged texture image's memory: a main-memory block of its own, uncached, so nothing of it waits in the CPU's
+// caches and the DMA engine copies it into CDRAM at about 700 MB/s (sceDmacMemcpy from the cached C heap runs at
+// about 320 MB/s, memcpy at about 240). It comes from the kernel's free user memory, not the C heap.
+class GxmStagedImage final : public DeviceImage {
+public:
+    static std::unique_ptr<GxmStagedImage> make(size_t size) {
+        const size_t bytes = align_up(std::max<size_t>(size, 1), 4096);
+        // The kernel's user memory keeps kStagingKernelFloor free: the GC heap and LPDDR blocks grow into it.
+        constexpr size_t kStagingKernelFloor = size_t(48) << 20;
+        if (gxm::free_memory().kernel_user < bytes + kStagingKernelFloor) return nullptr;
+        const SceUID uid = sceKernelAllocMemBlock("radical_tex_stage", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
+                                                  SceSize(bytes), nullptr);
+        if (uid < 0) return nullptr;
+        void* base = nullptr;
+        if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+            sceKernelFreeMemBlock(uid);
+            return nullptr;
+        }
+        auto img = std::unique_ptr<GxmStagedImage>(new GxmStagedImage());
+        img->uid_ = uid;
+        img->data_ = static_cast<uint8_t*>(base);
+        img->size_ = size;
+        return img;
+    }
+    ~GxmStagedImage() override {
+        if (uid_ >= 0) sceKernelFreeMemBlock(uid_);
+    }
+    uint8_t* bytes() { return data_; }
+
+private:
+    GxmStagedImage() = default;
+    SceUID uid_ = -1;
+};
+
+// A swizzled texture's levels as create_texture lays them out (gxm_image.h). Linear ones are copied row by row into
+// their padded stride as they are (update_texture), which is already a plain copy: they have no image.
+std::unique_ptr<DeviceImage> GxmDevice::device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes) {
+    if (d.render_target || is_depth(d.format) || d.width > kMaxSide || d.height > kMaxSide) return nullptr;
+    SceGxmTextureFormat tf;
+    if (!texture_format(d.format, tf)) return nullptr;
+    const int w = std::max(1, d.width), h = std::max(1, d.height), mips = std::max(1, d.mips);
+    const bool blk = is_block(d.format);
+    const size_t bytes = gxm::swizzled_image_bytes(w, h, mips, blk, format_bytes(d.format));
+    if (!bytes || chain_bytes < bytes) return nullptr;
+    std::unique_ptr<GxmStagedImage> img = GxmStagedImage::make(bytes);
+    if (!img || !gxm::write_swizzled_image(img->bytes(), bytes, w, h, mips, blk, format_bytes(d.format), chain,
+                                           chain_bytes))
+        return nullptr;
+    return img;
+}
+
+bool GxmDevice::upload_device_image(Texture* tex, const DeviceImage& img) {
+    const uint8_t* image = img.data();
+    const size_t size = img.size();
+    static profile::Counter* const c_scope = profile::counter("gxm: upload texture image");
+    profile::Scope scope_(c_scope);
+    auto* t = static_cast<GxmTexture*>(tex);
+    if (!t || !image || !t->mem || !t->swizzled || t->is_color_target || t->is_depth_target) return false;
+    const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
+    const bool blk = is_block(t->desc.format);
+    if (size != gxm::chain_bytes(w, h, t->levels, blk, format_bytes(t->desc.format)) || size > t->mem.size) return false;
+    // A texture made just now has no draws; one a draw in flight still reads is waited for, as update_texture does
+    // when it can't rename.
+    if (t->last_use && !fence_done(t->last_use) && (!finish() || !fence_done(t->last_use))) {
+        RERROR("gxm", "texture image upload dropped: the GPU may still read the texture");
+        return false;
+    }
+    copy_to_device(t->mem.ptr, image, size);
+    for (int l = 0; l < t->levels; l++) mark_written(t, l);
+    return true;
 }
 
 // GXM samples the levels written from 0 on, without a gap: a chain whose smaller levels were never written (a

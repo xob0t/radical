@@ -640,7 +640,7 @@ size_t reclaim_unused_prewarmed_textures(size_t bytes_needed) {
         t->prewarm_scene_handle = 0;
         if (t->pixels.empty() && t->source) {
             t->source_loaded = false;
-            t->stored_width = t->stored_height = t->stored_mips = 0;
+            t->clear_stored();
             t->pixels_level = 0;
             t->pixels_have_mips = false;
         }
