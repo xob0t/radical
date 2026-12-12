@@ -54,7 +54,7 @@ import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
-FORMAT = 1
+FORMAT = 2  # scene-cuts.json
 GAME_OBJECT, TRANSFORM, RECT_TRANSFORM, MONO_BEHAVIOUR, MONO_SCRIPT = 1, 4, 224, 114, 115
 ANIMATION_CLIP, ANIMATOR, ANIMATION, DIRECTOR = 74, 95, 111, 320
 CONTROLLER, OVERRIDE_CONTROLLER = 91, 221
@@ -74,9 +74,10 @@ CLASS_NAMES = {1: "GameObject", 4: "Transform", 224: "RectTransform", 114: "Mono
                222: "CanvasRenderer", 223: "Canvas", 198: "ParticleSystem", 199: "ParticleSystemRenderer",
                95: "Animator", 58: "CircleCollider2D", 61: "BoxCollider2D", 60: "PolygonCollider2D",
                50: "Rigidbody2D", 82: "AudioSource", 96: "TrailRenderer", 120: "LineRenderer", 331: "SpriteMask"}
+RULES_FORMAT = 2
 RULE_KEYS = {"format", "comment", "adds_animators", "animator_swappers", "self_walkers", "ref_walkers",
              "sibling_index", "keep_classes", "keep_paths", "reviewed"}
-SCAN_KINDS = ("walk", "sibling", "global", "animation", "load")
+SCAN_KINDS = ("walk", "sibling", "global", "animation", "binding", "load")
 
 
 class CutError(Exception):
@@ -365,19 +366,26 @@ class Level:
 
 
 def load_rules(path):
-    """The port's rules, a JSON object (docs/scene-cuts.md): format 1; adds_animators (bool, default true);
-    animator_swappers, self_walkers, sibling_index, keep_classes: lists of classes; ref_walkers: {class: depth};
-    keep_paths: ["<level file>:<path from the root>"]; reviewed: {"<kind> <class>": why}. Classes are full names
-    ("Namespace.Class", or "Class" with no namespace)."""
+    """The port's rules, a JSON object (docs/scene-cuts.md): format 2; adds_animators (bool, default true);
+    animator_swappers: {class: "own" | "scene"}; self_walkers, sibling_index, keep_classes: lists of classes;
+    ref_walkers: {class: depth}; keep_paths: ["<level file>:<path from the root>"]; reviewed: {"<kind> <class>": why}.
+    Classes are full names ("Namespace.Class", or "Class" with no namespace); a rule for a class covers every class
+    deriving from it. In self_walkers, ref_walkers and reviewed, "via <Helper>" stands for every MonoBehaviour the IL
+    scan finds calling that helper's sites."""
     rules = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(rules, dict) or rules.get("format") != FORMAT or set(rules) - RULE_KEYS:
-        raise CutError(f"{path}: not a format {FORMAT} rules file (unknown keys {sorted(set(rules) - RULE_KEYS)})")
+    if not isinstance(rules, dict) or rules.get("format") != RULES_FORMAT or set(rules) - RULE_KEYS:
+        raise CutError(f"{path}: not a format {RULES_FORMAT} rules file "
+                       f"(unknown keys {sorted(set(rules) - RULE_KEYS) if isinstance(rules, dict) else '?'})")
     out = {"adds_animators": bool(rules.get("adds_animators", True))}
-    for k in ("animator_swappers", "self_walkers", "sibling_index", "keep_classes", "keep_paths"):
+    for k in ("self_walkers", "sibling_index", "keep_classes", "keep_paths"):
         v = rules.get(k, [])
-        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
             raise CutError(f"{path}: {k} is not a list of names")
         out[k] = set(v)
+    sw = rules.get("animator_swappers", {})
+    if not isinstance(sw, dict) or not all(v in ("own", "scene") for v in sw.values()):
+        raise CutError(f"{path}: animator_swappers is not {{class: \"own\" | \"scene\"}}")
+    out["animator_swappers"] = dict(sw)
     rw = rules.get("ref_walkers", {})
     if not isinstance(rw, dict) or not all(isinstance(v, int) and v >= 1 for v in rw.values()):
         raise CutError(f"{path}: ref_walkers is not {{class: depth >= 1}}")
@@ -392,35 +400,100 @@ def load_rules(path):
     return out
 
 
-def check(rules, walkers_tsv):
-    """The sites the IL scan found that the rules don't cover: [(kind, class, line)]."""
-    covered = {
-        "walk": rules["self_walkers"] | set(rules["ref_walkers"]),
-        "sibling": rules["sibling_index"],
-        "global": set(),
-        "animation": rules["animator_swappers"],
-        "load": rules["keep_classes"],
-    }
+class Scan:
+    """The IL scan (walkers.tsv): its sites, each MonoBehaviour's base classes, and which MonoBehaviours call each
+    helper."""
+
+    def __init__(self, path):
+        self.sites = []  # (kind, assembly, class, method, api, on)
+        self.bases = {}  # MonoBehaviour class -> its base classes
+        self.owners = defaultdict(set)  # helper -> MonoBehaviours whose code calls its sites
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 6 or parts[0] not in SCAN_KINDS + ("type",):
+                raise CutError(f"{path}: bad line {line!r}")
+            if parts[0] == "type":
+                self.bases[parts[2]] = [b for b in parts[4].split(";") if b]
+                continue
+            self.sites.append(tuple(parts))
+            if parts[4].startswith("via "):
+                self.owners[helper_of(parts[4])].add(parts[2])
+
+    def lineage(self, cls):
+        return [cls] + self.bases.get(cls, [])
+
+    def expand(self, names):
+        """The classes a rule's names cover: each name, every class deriving from one, and for "via <Helper>" every
+        MonoBehaviour calling that helper (and those deriving from them)."""
+        direct = set()
+        for n in names:
+            if n.startswith("via "):
+                direct |= self.owners.get(n[4:], set())
+            else:
+                direct.add(n)
+        out = set(direct)
+        for cls, bases in self.bases.items():
+            if direct & set(bases):
+                out.add(cls)
+        return out
+
+
+def helper_of(api):
+    return api[4:].split(":", 1)[0]
+
+
+OWN_RECEIVERS = re.compile(r"^(self|sfield:\S+|getcomp:(self|sfield:\S+))( type=\S+)?$")
+
+
+def check(rules, scan):
+    """The sites of the IL scan the rules don't cover: [(kind, class, why, line)]."""
+    walk = scan.expand(rules["self_walkers"] | set(rules["ref_walkers"]))
+    covered = {"walk": walk, "sibling": scan.expand(rules["sibling_index"]), "global": set(), "binding": set(),
+               "animation": scan.expand(set(rules["animator_swappers"])), "load": scan.expand(rules["keep_classes"])}
+    reviewed = rules["reviewed"]
     missing = []
-    for line in Path(walkers_tsv).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    for kind, asm, cls, method, api, on in scan.sites:
+        line = "\t".join((kind, asm, cls, method, api, on))
+        keys = [f"{kind} {c}" for c in scan.lineage(cls)]
+        if api.startswith("via "):
+            keys.append(f"{kind} via {helper_of(api)}")
+        if any(k in reviewed for k in keys):
             continue
-        parts = line.split("\t")
-        if len(parts) != 6 or parts[0] not in SCAN_KINDS:
-            raise CutError(f"{walkers_tsv}: bad line {line!r}")
-        kind, _, cls = parts[0], parts[1], parts[2]
-        if cls in covered[kind] or f"{kind} {cls}" in rules["reviewed"]:
+        if on.endswith("|unowned"):
+            missing.append((kind, cls, "a helper's site no MonoBehaviour calls: review it", line))
             continue
-        missing.append((kind, cls, line))
+        if cls not in covered[kind]:
+            missing.append((kind, cls, "not covered", line))
+            continue
+        if kind == "animation":
+            scope = next((rules["animator_swappers"][c] for c in scan.lineage(cls) if c in rules["animator_swappers"]),
+                         None)
+            if scope is None:  # covered through a "via" rule: the helper's reach isn't known
+                scope = "scene"
+            if scope == "own" and not OWN_RECEIVERS.match(on):
+                missing.append((kind, cls, f"\"own\" swapper acting on {on!r}, not its own objects: make it \"scene\"",
+                                line))
     return missing
 
 
-def clip_sets(level, files, rules):
-    """GameObject -> the m_IsActive path hashes its Animator, legacy Animation or the timelines bound to them can
-    play, from the GameObject."""
+def unused(rules, scan):
+    """The reviewed entries no site of the scan uses (stale after a game update): [key]."""
+    used = set()
+    for kind, _, cls, _, api, _ in scan.sites:
+        used.update(f"{kind} {c}" for c in scan.lineage(cls))
+        if api.startswith("via "):
+            used.add(f"{kind} via {helper_of(api)}")
+    return sorted(k for k in rules["reviewed"] if k not in used)
+
+
+def clip_sets(level, files, rules, scan):
+    """GameObject -> the m_IsActive path hashes clips can set from it: its Animator's and legacy Animation's clips,
+    the timelines bound to them, and every clip of the game for an Animator an "own" swapper can reach (its own
+    hierarchy, and the objects it references and theirs)."""
     out = defaultdict(set)
     name = level.file.name
-    everything = None
     for pid, c in level.cls.items():
         if c in (ANIMATOR, ANIMATION) and pid in level.owner:
             out[level.owner[pid]] |= files.clip_closure(name, level.raw[pid], 12)
@@ -432,36 +505,57 @@ def clip_sets(level, files, rules):
             go = level.go_of_object(t)
             if go is not None and any(level.cls.get(x) in (ANIMATOR, ANIMATION) for x in level.components.get(go, ())):
                 out[go] |= hashes
+    own = scan.expand({c for c, v in rules["animator_swappers"].items() if v == "own"})
+    everything = None
     for pid, cls in level.script.items():
-        if cls in rules["animator_swappers"]:
-            for t in level.refs.get(pid, ()) | {pid}:
-                go = level.go_of_object(t)
-                if go is not None and any(level.cls.get(x) == ANIMATOR for x in level.components.get(go, ())):
-                    everything = everything or files.all_active_hashes()
-                    out[go] |= everything
+        if cls not in own or pid not in level.owner:
+            continue
+        reach = set()
+        for start in [level.owner[pid]] + [level.go_of_object(t) for t in level.refs.get(pid, ())]:
+            if start is not None:
+                reach.update(level.subtree(start))
+                reach.update(level.ancestors(start))
+        for go in reach:
+            if any(level.cls.get(x) in (ANIMATOR, ANIMATION) for x in level.components.get(go, ())):
+                everything = everything or files.all_active_hashes()
+                out[go] |= everything
     return out
 
 
-def removable(level, files, rules, blockers=None):
+def removable(level, files, rules, scan, blockers=None):
     """The tops of the inactive subtrees nothing can activate or read, and a Counter of why the other inactive ones
     stay (blockers, if given, gets (GameObject, reason, what) for each)."""
-    if rules["adds_animators"]:
+    scene_swappers = scan.expand({c for c, v in rules["animator_swappers"].items() if v == "scene"})
+    # An animation site reached through a helper ("via") acts on what the helper is given: unknown, so every clip.
+    via_animation = {s[2] for s in scan.sites if s[0] == "animation" and s[4].startswith("via ")}
+    if rules["adds_animators"] or scene_swappers or via_animation - scan.expand(set(rules["animator_swappers"])):
         every = files.all_active_hashes()
         animates = defaultdict(lambda: every)
+        any_ancestor = True
     else:
-        animates = clip_sets(level, files, rules)
+        animates = clip_sets(level, files, rules, scan)
+        any_ancestor = False
+    self_walkers = scan.expand(rules["self_walkers"])
+    ref_depth = {}
+    for name, depth in rules["ref_walkers"].items():
+        for cls in scan.expand({name}):
+            ref_depth[cls] = max(ref_depth.get(cls, 0), depth)
+    sibling = scan.expand(rules["sibling_index"])
+    keep_classes = scan.expand(rules["keep_classes"])
     walkers = defaultdict(set)  # GameObject -> walker behaviours that can reach below it
     numbered = set()  # parents whose children a sibling-index user numbers
     keep_class_gos = set()
     for pid, cls in level.script.items():
         go = level.owner.get(pid)
-        if go is None or cls is None:
+        if go is None:
             continue
-        if cls in rules["self_walkers"] or cls in rules["ref_walkers"]:
+        if cls is None:  # a script the data names but no MonoScript resolves: nothing is known about it
+            keep_class_gos.add(go)
+            continue
+        if cls in self_walkers or cls in ref_depth:
             walkers[go].add(pid)
-        depth = rules["ref_walkers"].get(cls, 0)
         frontier, seen = {pid}, {pid}
-        for _ in range(depth):
+        for _ in range(ref_depth.get(cls, 0)):
             nxt = set()
             for o in frontier:
                 for t in level.refs.get(o, ()):
@@ -473,9 +567,9 @@ def removable(level, files, rules, blockers=None):
                             seen.add(x)
                             nxt.add(x)
             frontier = nxt
-        if cls in rules["sibling_index"]:
+        if cls in sibling:
             numbered.add(level.parent_go(go))
-        if cls in rules["keep_classes"]:
+        if cls in keep_classes:
             keep_class_gos.add(go)
     # A PlayableDirector's control tracks reach below their source objects, its exposed references (Timeline's
     # ControlPlayableAsset takes their children's particle systems and directors, inactive ones too). Its track
@@ -499,7 +593,7 @@ def removable(level, files, rules, blockers=None):
             return "same name", parent
         rel = [name]
         for a in level.ancestors(go):
-            hashes = animates.get(a) if not rules["adds_animators"] else animates[a]
+            hashes = animates[a] if any_ancestor else animates.get(a)
             if hashes and zlib.crc32("/".join(reversed(rel)).encode("utf-8")) in hashes:
                 return "clip", a
             rel.append(level.name.get(a, ""))
@@ -515,7 +609,7 @@ def removable(level, files, rules, blockers=None):
         if hit:
             return "keep class", next(iter(hit))
         p = level.path(go)
-        if any(p == k or p.startswith(k + "/") for k in keep_paths):
+        if any(p == k or k.startswith(p + "/") or p.startswith(k + "/") for k in keep_paths):
             return "keep path", go
         for o in level.objects_of(gos):
             for src in level.incoming.get(o, ()):
@@ -622,7 +716,25 @@ def verify(level, cut_bytes, drop):
     for go, comps in new.components.items():
         if set(comps) & drop:
             raise CutError(f"{level.file} {go}: a component was cut from a kept GameObject")
+    # Every byte of every kept object, the hierarchy's own included, searched for the cut objects' path ids: Level's
+    # references only see ids that are still there.
+    hit = dangling(new.raw, drop)
+    if hit:
+        pid, target = hit[0]
+        raise CutError(f"{level.file} {pid}: still names cut object {target} ({len(hit)} such references)")
     return new
+
+
+def dangling(raw_by_pid, drop):
+    """[(object, cut path id)] for every 4-aligned local PPtr to a cut object in the objects' bytes."""
+    import numpy as np
+
+    ids = np.array(sorted(drop), dtype=np.int64)
+    out = []
+    for pid, raw in raw_by_pid.items():
+        for _, target in sorted(pptrs(raw, 0, {0: ids})):
+            out.append((pid, target))
+    return out
 
 
 def level_files(data_dir, scenes):
@@ -637,7 +749,7 @@ def level_files(data_dir, scenes):
     return [Path(data_dir) / n for n in names]
 
 
-def analyse(data_dir, rules, scenes=None, verbose=0, write_to=None):
+def analyse(data_dir, rules, scan, scenes=None, verbose=0, write_to=None):
     files = DataFiles(data_dir)
     summary = []
     for path in level_files(data_dir, scenes):
@@ -647,7 +759,7 @@ def analyse(data_dir, rules, scenes=None, verbose=0, write_to=None):
             continue
         level.name_scripts(files)
         blockers = [] if verbose else None
-        tops, kept = removable(level, files, rules, blockers)
+        tops, kept = removable(level, files, rules, scan, blockers)
         size = {go: len(level.objects_of(level.subtree(go))) for go in tops}
         n = sum(size.values())
         print(f"{path.name}: {len(level.cls)} objects, {n} cut in {len(tops)} subtrees; inactive kept: {dict(kept)}",
@@ -670,6 +782,65 @@ def analyse(data_dir, rules, scenes=None, verbose=0, write_to=None):
                          cut_size=len(data), cut_sha256=hashlib.sha256(data).hexdigest())
         summary.append(entry)
     return summary
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def input_digests(data_dir, rules_path, walkers_path, extra=None):
+    """What a cut is proven from, by SHA-256: this tool, the rules, the IL scan, every serialized file of the game's
+    data (the levels, and the assets whose clips, controllers, timelines and scripts the proof reads), and any extra
+    inputs the caller names (the assemblies the scan read)."""
+    here = Path(__file__).resolve().parent
+    out = {"tool/scene_cuts.py": file_sha256(here / "scene_cuts.py"), "tool/Walkers.cs": file_sha256(here / "Walkers.cs"),
+           "rules": file_sha256(rules_path), "walkers": file_sha256(walkers_path)}
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = serialized_files(data_dir)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for p, d in zip(paths, pool.map(file_sha256, paths)):
+            out["data/" + p.relative_to(data_dir).as_posix()] = d
+    out.update(extra or {})
+    return out
+
+
+def stale_inputs(doc, current):
+    """The proof inputs that differ between a scene-cuts.json and now: [name]."""
+    recorded = doc.get("inputs") or {}
+    return sorted(k for k in set(recorded) | set(current) if recorded.get(k) != current.get(k))
+
+
+def write(data_dir, rules_path, walkers_path, out, scenes=None, extra_inputs=None, verbose=0):
+    """Writes <out>/files/ and <out>/scene-cuts.json afresh: whatever an earlier write left there goes first, so
+    the folder holds exactly the files the manifest lists. Refuses when the rules don't cover the scan."""
+    rules = load_rules(rules_path)
+    scan_ = Scan(walkers_path)
+    missing = check(rules, scan_)
+    if missing:
+        raise CutError(f"{len(missing)} sites of the IL scan aren't covered by {rules_path}:\n  "
+                       + "\n  ".join(f"{why}: {line}" for _, _, why, line in missing[:40]))
+    out = Path(out)
+    reset_output(out)
+    summary = analyse(data_dir, rules, scan_, scenes, verbose, write_to=out)
+    doc = {"format": FORMAT, "inputs": input_digests(data_dir, rules_path, walkers_path, extra_inputs),
+           "files": [e for e in summary if e["cut"]]}
+    (out / "scene-cuts.json").write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    return doc
+
+
+def reset_output(out):
+    import shutil
+
+    out = Path(out)
+    (out / "scene-cuts.json").unlink(missing_ok=True)
+    shutil.rmtree(out / "files", ignore_errors=True)
+    if (out / "files").exists():
+        raise CutError(f"{out / 'files'}: can't remove the earlier cut files")
 
 
 def scan(csc, cecil, dlls, out_tsv, build_dir):
@@ -706,6 +877,7 @@ def main(argv=None):
         r = sub.add_parser(name)
         r.add_argument("data", type=Path, help="the game's <Game>_Data folder")
         r.add_argument("--rules", required=True, type=Path)
+        r.add_argument("--walkers", required=True, type=Path, help="the IL scan (scan's output)")
         r.add_argument("--scenes", help="comma-separated level files (default: every one)")
         r.add_argument("-v", "--verbose", type=int, default=0, metavar="N", help="list the N biggest cut and kept")
         if name == "write":
@@ -714,24 +886,29 @@ def main(argv=None):
     try:
         if a.cmd == "scan":
             n = scan(a.csc, a.cecil, a.dlls, a.out, a.build or a.out.parent / "scene-walkers")
-            print(f"{n} sites in {len(a.dlls)} assemblies: {a.out}")
+            print(f"{n} lines from {len(a.dlls)} assemblies: {a.out}")
             return 0
         if a.cmd == "check":
-            missing = check(load_rules(a.rules), a.walkers)
-            for kind, cls, line in missing:
-                print(f"not covered: {kind} {cls}: {line}")
+            missing = check(load_rules(a.rules), Scan(a.walkers))
+            for kind, cls, why, line in missing:
+                print(f"{why}: {line}")
             print(f"{len(missing)} sites not covered by {a.rules}")
+            for k in unused(load_rules(a.rules), Scan(a.walkers)):
+                print(f"warning: reviewed {k!r} matches no site of the scan")
             return 1 if missing else 0
-        rules = load_rules(a.rules)
         scenes = a.scenes.split(",") if a.scenes else None
-        summary = analyse(a.data, rules, scenes, a.verbose, a.out if a.cmd == "write" else None)
+        if a.cmd == "write":
+            doc = write(a.data, a.rules, a.walkers, a.out, scenes, verbose=a.verbose)
+            summary = doc["files"]
+        else:
+            rules, scan_ = load_rules(a.rules), Scan(a.walkers)
+            missing = check(rules, scan_)
+            if missing:
+                print(f"warning: {len(missing)} sites of the scan aren't covered (check lists them); report only")
+            summary = analyse(a.data, rules, scan_, scenes, a.verbose)
         total = sum(e["objects"] for e in summary)
         gone = sum(e["cut"] for e in summary)
         print(f"{gone} of {total} objects cut in {sum(1 for e in summary if e['cut'])} scenes")
-        if a.cmd == "write":
-            doc = {"format": FORMAT, "rules_sha256": hashlib.sha256(a.rules.read_bytes()).hexdigest(),
-                   "files": [e for e in summary if e["cut"]]}
-            (a.out / "scene-cuts.json").write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
         return 0
     except CutError as e:
         print(f"scene_cuts: {e}", file=sys.stderr)
