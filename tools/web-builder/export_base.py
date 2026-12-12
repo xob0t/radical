@@ -50,6 +50,8 @@ AOT_BACKENDS = frozenset(('il2cpp', 'dn2cpp'))
 REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
 SCHEMA_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 SFO_MAGIC = b'\x00PSF'
+# The pre-compiled GXP shader cache a vpk stage packs (tools/recovered/vita.py): one file, or a folder of .gxp files.
+SHADER_CACHES = ('shader-cache.bin', 'shader-cache')
 
 
 class ExportError(Exception):
@@ -180,13 +182,15 @@ def read_sfo_title_id(sfo_bytes):
     raise ExportError('param.sfo: missing TITLE_ID entry')
 
 
-def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
+def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None, shader_cache=None):
     """Generates `radical-game.txt` for a self-contained VPK (`layout="app0"`).
 
     `texture_pack_rel`, if given, must be a plain relative POSIX path inside the VPK (e.g.
     `"texture-pack-f8/manifest.bin"`), which becomes `texture_pack app0:/<texture_pack_rel>`.
     A pack that names Cg programs (`vita.cg_programs`) gets `cg_programs app0:/cg/cg-programs.txt`: the VPK's own
     copy, which the package stage put there (docs/vita-shaders.md).
+    `shader_cache`, if given, is the VPK's pre-compiled GXP cache (`shader-cache.bin`, or the `shader-cache` folder),
+    which becomes `shader_cache app0:/<shader_cache>`, as the vpk stage's own configuration names it.
     """
     if layout != 'app0':
         raise ExportError(f'unsupported packaged layout {layout!r} (expected "app0")')
@@ -218,6 +222,10 @@ def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
         lines.append(f'texture_pack app0:/{texture_pack_rel}')
     if getattr(v, 'cg_programs', None):
         lines.append(f'cg_programs app0:/cg/{pack_mod.CG_MANIFEST}')
+    if shader_cache:
+        if shader_cache not in SHADER_CACHES:
+            raise ExportError(f'invalid shader_cache {shader_cache!r}')
+        lines.append(f'shader_cache app0:/{shader_cache}')
     if getattr(v, 'env', None):
         try:
             lines.extend(pack_mod.vita_env_lines(v.env))
@@ -432,6 +440,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
       param.sfo
       il2cpp_data/...
       cg/... (the game's Cg programs, when the VPK has them)
+      shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it)
       typetrees/<ver>.bin (for each ver in schema_versions)
       radical-game.txt (self-contained app0:/ config)
       version.txt
@@ -447,7 +456,12 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
     vpk_bytes, prov = verify_vpk_provenance(
         vpk_path, game_pack, build_name, radical_root=radical_root, require_current_radical=require_current_radical
     )
-    cfg_bytes = make_packaged_game_txt(game_pack, layout=layout, texture_pack_rel=texture_pack_rel)
+    with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
+        names = set(zf.namelist())
+    shader_cache = ('shader-cache.bin' if 'shader-cache.bin' in names
+                    else 'shader-cache' if any(n.startswith('shader-cache/') for n in names) else None)
+    cfg_bytes = make_packaged_game_txt(game_pack, layout=layout, texture_pack_rel=texture_pack_rel,
+                                       shader_cache=shader_cache)
 
     schemas_root = Path(schemas_dir)
     schema_blobs = []
@@ -472,7 +486,8 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             write_entry('eboot.bin', zf.read('eboot.bin'))
             write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                if info.is_dir() or not info.filename.startswith(('il2cpp_data/', 'cg/')):
+                if info.is_dir() or not (info.filename.startswith(('il2cpp_data/', 'cg/', 'shader-cache/'))
+                                         or info.filename == 'shader-cache.bin'):
                     continue
                 if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
                     raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')

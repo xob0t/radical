@@ -182,12 +182,12 @@ Real PS Vita storage (`ux0:`) has multi-millisecond read latency, and `sceKernel
 - Do not call `sceNpInit`: `SceNpTrophy` does not require it, and initializing the NP manager stalls a core on real hardware.
 - `RADICAL_TROPHY_SETUP_TIMEOUT` (default 15 s; `0` waits indefinitely) aborts a stuck setup dialog and continues without trophies.
 
-## Browser VPK builder base (`tools/web-builder`, API `web_builder: 4`)
+## Browser VPK builder base (`tools/web-builder`, API `web_builder: 5`)
 
 *(Frozen to bug fixes only; see `AGENTS.md`.)*
 
 Generic building blocks under `tools/web-builder/` let game ports package self-contained PS Vita VPKs locally in Chromium:
-- `export_base.py`: verifies the `vpk` stage provenance chain, extracts `eboot.bin`, `param.sfo` and `cg/`, copies requested type-tree schemas, generates a self-contained `app0:/` `radical-game.txt`, and writes `base-manifest.json`.
+- `export_base.py`: verifies the `vpk` stage provenance chain, extracts `eboot.bin`, `param.sfo`, `cg/` and the pre-compiled GXP shader cache (`shader-cache.bin`, named in the base's `radical-game.txt`), copies requested type-tree schemas, generates a self-contained `app0:/` `radical-game.txt`, and writes `base-manifest.json`.
 - `zip_stream.js` & `worker_helpers.js`: streaming 32-bit `ZIP_STORED` writer and Pyodide Web Worker helpers.
 - `trp.py` & `livearea.py`: `TROPHY.TRP` v2 packager and `style="a1"` LiveArea XML/indexed-PNG helpers.
 
