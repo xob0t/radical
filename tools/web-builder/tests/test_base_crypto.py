@@ -15,6 +15,13 @@ sys.path.insert(0, str(REPO / 'tools' / 'web-builder'))
 
 import base_crypto as bc  # noqa: E402
 
+try:  # AES-GCM comes from the optional "cryptography" package; key derivation is standard library only.
+    import cryptography.hazmat.primitives.ciphers.aead  # noqa: F401
+    HAVE_AESGCM = True
+except ImportError:  # a port's CI that doesn't encrypt its base (T2D's) needn't install it
+    HAVE_AESGCM = False
+needs_aesgcm = unittest.skipUnless(HAVE_AESGCM, 'the Python package "cryptography" is not installed')
+
 KEY_FILES = ['Game_Data/Managed/Assembly-CSharp.dll', 'Game_Data/Managed/Other.dll']
 
 
@@ -46,6 +53,7 @@ class BaseCryptoTests(unittest.TestCase):
         published = [(rel, hashlib.sha256((self.game / rel).read_bytes()).digest()) for rel in KEY_FILES]
         self.assertNotEqual(bc.derive_key(published)[0], self.master)
 
+    @needs_aesgcm
     def test_round_trip_at_chunk_boundaries(self):
         chunk = 64
         for size in (0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 3 * chunk + 5):
@@ -55,11 +63,13 @@ class BaseCryptoTests(unittest.TestCase):
             self.assertEqual(len(blob), bc.HEADER.size + size + count * bc.TAG)
             self.assertEqual(bc.decrypt_bytes(self.master, 'eboot.bin', blob), data, size)
 
+    @needs_aesgcm
     def test_random_salt_per_encryption(self):
         a = bc.encrypt_bytes(self.master, 'x', b'same')
         b = bc.encrypt_bytes(self.master, 'x', b'same')
         self.assertNotEqual(a, b)
 
+    @needs_aesgcm
     def test_wrong_key(self):
         (self.game / KEY_FILES[1]).write_bytes(b'another build')
         master, check = bc.derive_key_from_files(self.game, KEY_FILES)
@@ -72,6 +82,7 @@ class BaseCryptoTests(unittest.TestCase):
         self.assertEqual(cm.exception.kind, 'damaged')
         bc.check_key(self.check, self.check.hex())
 
+    @needs_aesgcm
     def test_key_file_order_and_names_matter(self):
         self.assertNotEqual(bc.derive_key_from_files(self.game, list(reversed(KEY_FILES)))[0], self.master)
 
@@ -98,6 +109,7 @@ class BaseCryptoTests(unittest.TestCase):
         out['chunks_swapped'] = blob[:h] + c1 + c0 + blob[h + 2 * (chunk + bc.TAG):]
         return data, blob, out
 
+    @needs_aesgcm
     def test_tampering(self):
         data, blob, cases = self.tampered()
         self.assertEqual(bc.decrypt_bytes(self.master, 'plan.json', blob), data)
@@ -122,6 +134,7 @@ class BaseCryptoTests(unittest.TestCase):
         (base / 'base-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         return base, files, manifest
 
+    @needs_aesgcm
     def test_encrypt_base(self):
         base, files, manifest = self.make_base()
         self.assertEqual(manifest['format'], 2)
@@ -136,6 +149,7 @@ class BaseCryptoTests(unittest.TestCase):
         self.assertEqual(e['sha256'], _sha(files['eboot.bin']))
         self.assertEqual(e['encrypted']['path'], 'eboot.bin.enc')
 
+    @needs_aesgcm
     @unittest.skipUnless(shutil.which('node'), 'Node.js is not installed')
     def test_node_decrypts_what_python_encrypts(self):
         base, files, manifest = self.make_base()
