@@ -404,6 +404,66 @@ Console, on the first version (before those two conditions; the PC sync zone is 
 | PlagueRoot CPU a frame, mean (ms) | 16.47, 16.47, 16.63 | 16.27, 16.26, 16.21 |
 | GuardianLevel2 fps (control, A B B A) | 58.82, 58.68 | 59.14, 58.05 |
 
+## What PlagueRoot's worms cost
+
+Rubinite's phase-complete bench (bench #7, the port's `docs/vita.md`) drives `PlagueRootLevel` through its three worm stages. Each stage adds worms, and the console's frame rate falls with them: one worm 57.7 fps, two 51.7, three 44.3 (940 dropped frames a minute), CPU-bound. Measured 2026-12-12 on the second console with bench #7's VPK (radical `e552b2f` + #573, `--precompile-shaders`), `RADICAL_FIXED_DT=50`, `RADICAL_GAME_BENCH_PHASES=30:5`.
+
+None of the three phase windows has a FixedUpdate catch-up: every frame runs one step, so "Trigger pairs in a FixedUpdate catch-up" above isn't what grows here. The main thread's own work (`work_ms` − `gpu_wait_ms`, mean) goes from 15.2 ms (one worm) to 18.6 (two) and 22.1 (three).
+
+### On the main thread
+
+`RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0`, windows f800–2200 (one worm) and f4300–5700 (three worms), 1,401 frames each: 17.95 → 23.95 ms of work a frame. Counts of what was drawn are from a PC run of the same bench with `RADICAL_DRAW_LOG=1`.
+
+| Counter | One worm (ms a frame) | Three worms | What grows |
+|---|---:|---:|---|
+| `render: scene_sprites` | 1.38 | 2.14 | sprites drawn 52 → 83 a frame |
+| `render: overlay_canvases` | 0.83 | 1.39 | overlay canvases 1 → 3 (a boss bar per worm), replayed from the canvas cache |
+| `render: scene_particles` + `particles: update` | 2.00 | 2.67 | particle systems drawn 12.5 → 36; quads 376 → 1,101; single particle draws 7 → 21 |
+| `player: Update dispatch` (self) | 0.54 | 1.07 | `Update` calls 208 → 398 a frame (mostly the profiler's own per-call timers) |
+| `anim: animators` | 0.67 | 1.00 | |
+| `render: cull_and_sort` | 0.84 | 1.09 | |
+| FMOD: `RuntimeManager.Update`, `Fmod_DistancePanObjects.Update`, `FmodHost.LateUpdate` (the port's shim) | 0.34 | 1.01 | event instances and their distance pans |
+| `BezierPoint.Update` (game) | 0.11 | 0.47 | 59 → 205 calls a frame |
+| The worms' other scripts (`ColliderTrigger`, `ProjectileCore`, `FocusItem`, `PlagueRootBodyManager`, `HighSpeedTrigger`, `PoisonWaterLifecycle`) | 0.66 | 1.80 | |
+| `physics2d`: step prep/post, pose sync, its rebuilds, `trigger_pairs` | 0.73 | 1.24 | |
+
+The growth is spread over about 25 counters, none above 0.8 ms. Counters that do the same work in every phase still grow 5–10% (`InControlManager.Update` 0.375 → 0.403 ms, `player: PlayerLoop systems` 0.27 → 0.29).
+
+### Off the main thread: decoding Vorbis
+
+Every FMOD sound in Rubinite is Vorbis kept compressed in memory, and each voice decodes its clip as it plays, on `radical_audio_mem`. The three-worm stage plays 20 to 30 voices at once, and 721 plays of 54 clips in its 30 s. Most of those plays are short sounds played again and again (`PlagueSource.bank#30`, 0.5 s, 124 times).
+
+- **The decoder's thread takes most of a core.** Its CPU time over frames 2324–4074 was 34.2 s of 37.2 s of wall time (92%), against 64% over the frames before them (the load and the one-worm stage); `radical_audio_out` took 27% and the main thread 96%. The thread reports come from the slow frames' lines in `radical.log`. Vitacompanion's load per core over the fight read 57%, 96% and 84%.
+- **The mixer's time grows too:** `au_mix_ms` 2.3 → 5.2 → 6.7 ms a frame.
+- **What decoding costs the main thread is small.** The main thread ran 96% of the wall time, about its share of work, so the audio threads, though at a higher priority (143 and 151 against the main thread's 159), don't take its core. A diagnostic build whose Vorbis decoders returned silence without decoding (`RADICAL_AUDIO_DIAG_NO_DECODE=1`, on the branch below) shows what is left, the shared caches and memory: in the three-worm stage, main-thread work 21.9–22.2 → 20.8–21.0 ms a frame and 44.0–44.6 → 46.3–46.8 fps. That is the most audio could give this stage, before anything else is done.
+
+### Tried, measured, not kept: decoding a short clip once
+
+A compressed in-memory clip up to 1.5 s was decoded in full on the mixer's loader thread at its second play, into float samples kept with the clip. The budget was 4 MiB over all clips (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`), and nothing was evicted. Later plays of the clip read those samples through a PCM decoder, which the mixer fills itself, as it does for Decompress On Load clips.
+- **Checks.** A unit test showed the same floats as the Vorbis decoder's, from any start. On PC, a WAV of the whole bench matched the uncached run up to the point where two uncached runs also part.
+- **The code** is on the branch `audio/decode-once-experiment`; `main` reads neither variable.
+- **On PC** it held the first 25–28 clips played twice in 3.2–4.0 MiB, among them the most-replayed, and cut the frame-driven mix of the three-worm stage from 1.10 to 0.89 ms.
+
+**Console.** One VPK (radical `571e2b1`, port `93801f4`, bench #7's GXP cache, 1,116 of 1,116), A = `RADICAL_AUDIO_DECODE_CACHE=0`, B = the default, D = A with `RADICAL_AUDIO_DIAG_NO_DECODE=1`; A B B A D D, unprofiled. The three-worm stage:
+
+| | A | B | D (diagnostic) |
+|---|---|---|---|
+| fps | 44.59, 44.02 | 43.90, — | 46.84, 46.29 |
+| Dropped a minute | 919, 954 | 961, — | 783, 817 |
+| Main-thread work a frame, mean (ms) | 21.90, 22.17 | 22.25, — | 20.78, 20.98 |
+| `au_mix_ms` a frame | 6.39, 6.72 | 7.83, — | 7.00, 6.72 |
+
+**Why it isn't kept.**
+- **The main thread gained nothing.** Fewer voices decode on the worker, but the cached ones are filled on the output thread, whose mix time grew.
+- **The first B run crashed.** About 70 frames after its first decodes it ended in `std::terminate` with an uncaught `std::system_error`, on a thread other than the main one. It didn't happen on PC (three real-time runs) or in the other B run, and the backtrace stops in `__terminate`.
+
+### What's left
+
+- **No single per-worm cost is big enough.** Three worms add about 6 ms to the main thread, over two dozen counters. The largest ones (sprite and particle draws, the boss bars, the animators) are the work Unity does too, and "Where a sprite's CPU time goes" and "What a draw submission costs" above found little left in a single draw.
+- **Moving work off the main thread** (the multicore plan: a render thread, then particle and animation jobs) is what the three-worm stage needs.
+- **The port's FMOD shim:** about 0.7 ms a frame of its growth is on the main thread.
+- **Audio decoding:** a cheaper decoder could take some of the 1.1 ms bound above, at most.
+
 ## Known GXM & Vita engine gaps
 
 - **Vita3K's two-sided stencil is the console's mirror.** Vita3K gives GXM's front stencil state to the counter-clockwise triangles, the console to the clockwise ones (2026-12-11, the stencil probe's back-buffer two-sided cases: they pass on Vita3K with the faces swapped and fail with them right, and the reverse on a console). The device follows the console, so those cases fail on Vita3K. Trust a console for two-sided stencil.
