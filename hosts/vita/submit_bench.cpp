@@ -73,6 +73,31 @@ half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
 }
 )";
 
+// A game's sprite programs: Sprites/Default's vertex uniforms from three constant slots (the object's transform, the
+// camera's, and the material's colours and flip, as Unity's cbuffers lay them out), and a half-precision tint.
+const char* const kVertexGame = R"(
+uniform float4 unity_ObjectToWorld[4];
+uniform float4 unity_MatrixVP[4];
+uniform float4 _Color;
+uniform float4 _RendererColor;
+uniform float2 _Flip;
+void main(float3 position : POSITION, float4 color : COLOR, float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION, out float4 o_color : COLOR0, out float2 o_texcoord : TEXCOORD0) {
+    float3 p = float3(position.xy * _Flip, position.z);
+    float4 w = unity_ObjectToWorld[0] * p.x;
+    w = unity_ObjectToWorld[1] * p.y + w;
+    w = unity_ObjectToWorld[2] * p.z + w;
+    w = w + unity_ObjectToWorld[3];
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+    o_position = c;
+    o_color = color * _Color * _RendererColor;
+    o_texcoord = texcoord;
+}
+)";
+
 struct Vertex {
     float x, y, z;
     uint8_t r, g, b, a;
@@ -609,6 +634,79 @@ bool run_submit_bench(Device* dev) {
                           }
                       });
             gfx::gxm::finish_for_tests();
+        }
+    }
+
+    // --- game-like: what a fight's single sprite draws look like to the device. Eight program pairs (each its own
+    // device program, so its own patched programs and per-program data), eight textures and eight vertex buffers, a
+    // draw using the next of each; the vertex uniforms from three slots (as Unity's cbuffers give them), the
+    // object's transform changing every draw, and a half-precision fragment tint per material. Through the device
+    // only, warm and with 32 KiB read between draws. ---
+    {
+        constexpr int kSets = 8;
+        gfx::ProgramLayout vl, fl;
+        vl.constants.push_back({"unity_ObjectToWorld", 0, 0, 64});
+        vl.constants.push_back({"unity_MatrixVP", 1, 0, 64});
+        vl.constants.push_back({"_Color", 2, 16, 16});
+        vl.constants.push_back({"_Flip", 2, 32, 8});
+        vl.constants.push_back({"_RendererColor", 2, 48, 16});
+        fl.textures.push_back({"_MainTex", 0, -1});
+        fl.constants.push_back({"_Tint", 0, 0, 16});
+        gfx::gxm::CompileResult gv, gf;
+        std::vector<std::unique_ptr<gfx::Program>> gvs, gps;
+        std::vector<std::unique_ptr<gfx::Buffer>> gvb;
+        std::vector<std::unique_ptr<gfx::Texture>> gtex;
+        if (gfx::gxm::compile_for_tests(Stage::Vertex, kVertexGame, {}, 0, 0, gv) &&
+            gfx::gxm::compile_for_tests(Stage::Fragment, kFragmentTint, {}, 0, 0, gf)) {
+            for (int k = 0; k < kSets; k++) {
+                gvs.push_back(dev->create_program(Stage::Vertex, gv.gxp.data(), gv.gxp.size(), &vl));
+                gps.push_back(dev->create_program(Stage::Fragment, gf.gxp.data(), gf.gxp.size(), &fl));
+                gvb.push_back(quad(dev, -0.5f + 0.1f * k, -0.5f));
+                gtex.push_back(solid(dev, uint8_t(30 * k), 128, uint8_t(255 - 30 * k)));
+            }
+        } else {
+            RERROR("bench", "game-like programs: %s %s", gv.log.c_str(), gf.log.c_str());
+        }
+        bool ok = gvs.size() == size_t(kSets);
+        for (int k = 0; ok && k < kSets; k++) ok = gvs[size_t(k)] && gps[size_t(k)] && gvb[size_t(k)] && gtex[size_t(k)];
+        if (ok) {
+            float camera[16] = {}, material[16] = {};
+            for (int k = 0; k < 4; k++) camera[k * 4 + k] = 1.0f;
+            for (int k = 0; k < 4; k++) material[4 + k] = material[12 + k] = 1.0f;  // _Color, _RendererColor white
+            material[8] = material[9] = 1.0f;                                         // _Flip
+            float tints[kSets][4];
+            uint64_t tint_versions[kSets] = {};
+            for (int k = 0; k < kSets; k++) {
+                tints[k][0] = 1.0f;
+                tints[k][1] = tints[k][2] = 1.0f - 0.05f * k;
+                tints[k][3] = 1.0f;
+                tint_versions[k] = ++b.version;
+            }
+            const uint64_t camera_version = ++b.version, material_version = ++b.version;
+            std::vector<uint8_t> junk(32 * 1024, 1);
+            volatile uint32_t sink = 0;
+            for (int cold = 0; cold < 2; cold++) {
+                char name[100];
+                std::snprintf(name, sizeof name, "game-like: device, 8 program pairs and textures%s",
+                              cold ? ", L1 thrashed" : "");
+                b.measure(name, nullptr, [&](int i) {
+                    if (cold) {
+                        uint32_t s = 0;
+                        for (size_t k = 0; k < junk.size(); k += 32) s += junk[k];
+                        sink = sink + s;
+                    }
+                    const int k = i % kSets;
+                    b.vs_consts[12] = float(i & 7) * 1e-3f;
+                    dev->set_constants_versioned(Stage::Vertex, 0, b.vs_consts, 64, ++b.version);
+                    dev->set_constants_versioned(Stage::Vertex, 1, camera, sizeof camera, camera_version);
+                    dev->set_constants_versioned(Stage::Vertex, 2, material, sizeof material, material_version);
+                    dev->set_constants_versioned(Stage::Fragment, 0, tints[k], 16, tint_versions[k]);
+                    dev->set_texture(Stage::Fragment, 0, gtex[size_t(k)].get());
+                    gfx::DrawCall c = b.call(gps[size_t(k)].get(), gvb[size_t(k)].get());
+                    c.vs = gvs[size_t(k)].get();
+                    dev->draw(c);
+                });
+            }
         }
     }
 
