@@ -530,6 +530,47 @@ Again with B's worker at the Vorbis decoder's priority (`RADICAL_WORKER_PRIORITY
 
 **Where it could pay.** A free core: a game whose audio doesn't decode on the CPU, or a decoder that takes less of a core ("Off the main thread: decoding Vorbis" above). Larger independent work: `render: scene_particles`, building the particles' vertices, is 1.71 ms a frame in the three-worm stage against 0.96 for stepping them, but it runs inside the camera's draw order and would move with the render thread's work.
 
+## `Resources.UnloadUnusedAssets` at a scene change
+
+Rubinite's `LevelLoader` calls `Resources.UnloadUnusedAssets` at every level change. On the Vita that one call took
+2.0–2.3 s at each level's load, and 2.8 s at the scene change after a boss's execution: most of the single 3.2–3.7 s
+frame bench #8 measured when `MasterLevel` and `Witch_FirstRunLevel` leave for the next scene (the rest is the scene
+change itself, behind the transition mask). The log line gives where the time goes: `UnloadUnusedAssets(...): ...
+(<n> objects; classify, mark, gc, retire ms)`.
+
+- **classify / mark:** reachability over ~80,000 live objects with `unordered_set`s of pointers. The marks are now an
+  array indexed by the objects' registry slots (`RADICAL_UNLOAD_SLOT_MARKS=0` puts the sets back).
+- **gc:** the wrapper probe ran two full stop-the-world collections. The first only finished the incremental cycle in
+  progress, which the second does itself: Boehm's `GC_gcollect` (`GC_try_to_collect_inner`) finishes a cycle in
+  progress, then clears every mark and marks the heap again before it clears weak links. One collection now
+  (`RADICAL_UNLOAD_SINGLE_GC=0` brings the first back).
+- **retire:** each retired sprite swept every SpriteRenderer, SpriteMask, SpriteShapeRenderer, tilemap and static batch.
+  They are swept once for all of them now (`render::begin_sprite_forget_batch`, `RADICAL_UNLOAD_BATCH_FORGET=0`).
+
+Measured 2026-12-12 on a console, Rubinite's phase bench with the death segment (`RADICAL_FIXED_DT=50`, VPK with
+`--precompile-shaders`, A B B A, one VPK, the switches as the A side; ms, A / B):
+
+| | Old | New |
+|---|---:|---:|
+| `MasterLevel`'s load: the call | 2169 / 1938 | 1120 / 1123 |
+| ... classify, mark, gc, retire | 316, 904, 873, 76 | 147, 596, 319, 58 |
+| After the execution: the call | 2779 / 2776 | 1902 / 1895 |
+| ... classify, mark, gc, retire | 353, 974, 715, 737 | 164, 649, 369, 720 |
+| ... the scene-change frame | 3515 / 3487 | 2470 / 2464 |
+| `Witch_FirstRunLevel` after the execution: the scene-change frame (one run each) | 3018 | 1980 |
+
+The sprite sweep alone (`RADICAL_UNLOAD_BATCH_FORGET`, A B B A on `MasterLevel`, after the execution): retire 763 /
+808 → 651 / 660 ms, the scene-change frame 2537 / 2551 → 2405 / 2420 ms. The fight's phases didn't change (own work
+p50 11.3–12.8 ms in p1, 15.2–15.5 in p2, in all four runs of the first A/B).
+
+### What's left
+
+- **retire, ~650 ms:** the other ~1,700 assets the call unloads at that scene change (242 textures, 318 clips, 1,097
+  others); not broken down yet.
+- **mark, ~600 ms:** mostly the walk of serialized managed fields of every wrapped MonoBehaviour
+  (`assets::for_each_managed_object_ref`).
+- **gc, ~320–550 ms:** one full collection of a 40 MiB heap.
+
 ## Known GXM & Vita engine gaps
 
 - **Vita3K's two-sided stencil is the console's mirror.** Vita3K gives GXM's front stencil state to the counter-clockwise triangles, the console to the clockwise ones (2026-12-11, the stencil probe's back-buffer two-sided cases: they pass on Vita3K with the faces swapped and fail with them right, and the reverse on a console). The device follows the console, so those cases fail on Vita3K. Trust a console for two-sided stencil.
