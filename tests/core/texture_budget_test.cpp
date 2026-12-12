@@ -64,6 +64,13 @@ int main() {
     a = automatic(100 * MiB, 0, true);
     expect(a.bytes == 100 * MiB && !a.zero, "texture_reserve 0: everything free");
 
+    // Pages in main memory when CDRAM is full: only while kSlowKeepUserFree stays free after the page.
+    expect(slow_allows(108 * MiB, 32 * MiB), "slow: 108 MiB free takes a 32 MiB page (76 left)");
+    expect(slow_allows(80 * MiB, 32 * MiB), "slow: 80 MiB free takes a 32 MiB page (48 left, the keep)");
+    expect(!slow_allows(79 * MiB, 32 * MiB), "slow: 79 MiB free refuses a 32 MiB page (47 left)");
+    expect(!slow_allows(40 * MiB, 1), "slow: less than the keep free refuses anything");
+    expect(!slow_allows(0, 0) && slow_allows(kSlowKeepUserFree, 0), "slow: the keep itself, no wrap below it");
+
     std::printf("texture budget: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

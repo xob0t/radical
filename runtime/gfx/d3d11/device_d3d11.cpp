@@ -372,6 +372,7 @@ public:
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
     bool ever_used = false;
+    bool slow_for_tests = false;  // made while simulate_fast_memory_full was on, without fast_memory_only
 };
 
 class D3DBuffer : public Buffer {
@@ -417,6 +418,9 @@ public:
     uint64_t release_fence(Texture* t) override;
     bool texture_ever_used(const Texture* t) const override {
         return t && static_cast<const D3DTexture*>(t)->ever_used;
+    }
+    bool texture_in_fast_memory(const Texture* t) const override {
+        return !t || !static_cast<const D3DTexture*>(t)->slow_for_tests;
     }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
@@ -949,9 +953,15 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
     // An injected failure is no memory: what the reclaim handler gives back is tried (gfx/device.h).
     while (take_injected_texture_failure())
         if (desc.no_reclaim || !reclaim_memory(texture_memory_for(desc))) return nullptr;
+    // The probes' full fast memory (gfx/device.h): what the reclaim handler gives back doesn't help.
+    if (fast_memory_full_simulated() && desc.fast_memory_only) {
+        if (!desc.no_reclaim) reclaim_memory(texture_memory_for(desc));
+        return nullptr;
+    }
     auto t = std::make_unique<D3DTexture>();
     t->owner = this;
     t->desc = desc;
+    t->slow_for_tests = fast_memory_full_simulated() && !desc.fast_memory_only;
     DXGI_FORMAT fmt = dxgi_format(desc.format);
     if (fmt == DXGI_FORMAT_UNKNOWN || desc.width <= 0 || desc.height <= 0) return nullptr;
     bool depth = is_depth(desc.format);

@@ -1203,6 +1203,39 @@ void case_nomemory(const std::string& dir) {
     own.objects.clear();
     if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     {
+        // A page with no memory in two frames in a row isn't tried at every frame: the third frame draws from the
+        // fallback kept since the first (not decoded again), and the fourth tries the page again and gets it.
+        Owned ob;
+        Texture2D *sb = stand_in(ob, 0, 0), *rb = decoded(ob, 0, 0);
+        Material* msb = material(ob, sb);
+        Mesh* qb = frame_quad(ob, 0, 3, 3);
+        const auto wantb = draw_now({{qb, material(ob, rb)}});
+        const tp::Snapshot b0 = tp::snapshot();
+        for (int frame = 0; frame < 2; frame++) {
+            gfx::inject_texture_failures(2);  // the page's allocation and its retry
+            draw_now({{qb, msb}});
+            gfx::inject_texture_failures(0);
+            tp::trim();
+        }
+        const tp::Snapshot b1 = tp::snapshot();
+        const uint64_t redb = redirected();
+        const auto third = draw_now({{qb, msb}});
+        const tp::Snapshot b2 = tp::snapshot();
+        tp::trim();
+        const auto fourth = draw_now({{qb, msb}});
+        expect_same("nomemory: after two frames in a row with no memory, the third frame's draw", third, wantb);
+        expect_same("nomemory: ... the fourth frame's draw", fourth, wantb);
+        auto z = [](uint64_t v) { return std::to_string(v); };
+        check(b1.failed_allocations == b0.failed_allocations + 2 && b2.failed_allocations == b1.failed_allocations &&
+                  b1.fallbacks == b0.fallbacks + 1 && b2.fallbacks == b1.fallbacks && redirected() == redb + 1,
+              "nomemory: ... the third frame didn't try the page (" + z(b2.failed_allocations - b0.failed_allocations) +
+                  " failures in all) and drew from the fallback kept since the first (" + z(b2.fallbacks - b0.fallbacks) +
+                  " made); the fourth went to the page");
+        tp::trim();
+    }
+    tp::close();
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
+    {
         // The page and then the fallback's texture fail: this draw can't show the source, but nothing
         // is given up for later draws.
         Owned o2;
@@ -1355,6 +1388,189 @@ void case_reclaim(const std::string& dir) {
     gfx::gxm::limit_cdram_for_tests(0);
 #endif
     tp::trim();
+}
+
+// The device's fast memory full, for the slower-memory cases: GXM's CDRAM limited to nothing, or on D3D11 the
+// simulated full fast memory (gfx::simulate_fast_memory_full), which fails fast_memory_only textures and counts the
+// others as in slower memory, as GXM's LPDDR spill does.
+void fast_memory_full(bool full) {
+#ifdef __vita__
+    gfx::gxm::limit_cdram_for_tests(full ? 1 : 0);
+#else
+    gfx::simulate_fast_memory_full(full);
+#endif
+}
+
+// Pages that find no fast memory go to slower memory when the pack allows it (OpenOptions::slow_memory_bytes), once,
+// and stay while they are drawn: the next frame loads none of them again and none fails. With a cap smaller than a
+// page, a page finds no room there either and its draws come from the fallback, as before. Then the rules that keep
+// that memory from thrashing or growing: a numeric budget's pages that the device put in slower memory stay the
+// budget's; a page there drawn in the last frame isn't evicted for another; a refusal by the host evicts nothing; a
+// fallback outlives its frame only while the host's headroom holds; a scene named for now retries what had no memory.
+void case_slow(const std::string& dir) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    auto draws = [&](Owned& own, std::vector<Draw>& pack, std::vector<Draw>& ref, const std::vector<int>& sources) {
+        for (int k : sources) {
+            Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+            Mesh* m = frame_quad(own, 0, float(2 + 15 * k), 2);
+            pack.push_back({m, material(own, s)});
+            ref.push_back({m, material(own, r)});
+        }
+    };
+    for (const bool room : {true, false}) {
+        tp::OpenOptions options;
+        options.pages_fast_memory_only = true;
+        options.slow_memory_bytes = room ? size_t(64) << 20 : 1024;
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget, options)) {
+            check(false, "slow: the pack opens");
+            return;
+        }
+        Owned own;
+        std::vector<Draw> pack, ref;
+        draws(own, pack, ref, {0, 1, 2, 3});
+        const auto want = draw_now(ref);
+        tp::trim();
+        fast_memory_full(true);
+        const tp::Snapshot s0 = tp::snapshot();
+        const auto first = draw_now(pack);
+        tp::trim();
+        const tp::Snapshot s1 = tp::snapshot();
+        const auto second = draw_now(pack);
+        tp::trim();
+        const tp::Snapshot s2 = tp::snapshot();
+        fast_memory_full(false);
+        const std::string tag = room ? "slow: with fast memory full and room in slower memory"
+                                     : "slow: with fast memory full and no room in slower memory";
+        expect_same(tag + ", every page drawn", first, want);
+        expect_same(tag + ", ... and in the next frame", second, want);
+        size_t slow_pages = 0;
+        for (int k = 0; k < kSources; k++) slow_pages += tp::page_state(k * kPagesPerSource).slow;
+        const std::string figures = z(s1.slow_loads - s0.slow_loads) + " pages loaded there, " + z(slow_pages) +
+                                    " there now; " + z(s1.failed_allocations - s0.failed_allocations) + " + " +
+                                    z(s2.failed_allocations - s1.failed_allocations) + " failed allocations, " +
+                                    z(s2.loads - s1.loads) + " loads in the next frame, " +
+                                    z(s2.slow_refused - s0.slow_refused) + " refused there; " + z(s2.slow_resident) +
+                                    " bytes there";
+        if (room)
+            check(s1.slow_loads - s0.slow_loads == uint64_t(kSources) && slow_pages == size_t(kSources) &&
+                      s2.failed_allocations == s0.failed_allocations && s2.loads == s1.loads && s2.slow_resident > 0,
+                  tag + ": the pages went there once and stayed: " + figures);
+        else
+            check(s2.slow_loads == s0.slow_loads && slow_pages == 0 && s1.failed_allocations > s0.failed_allocations &&
+                      s2.slow_refused > s0.slow_refused,
+                  tag + ": no page went there, their draws came from the fallback: " + figures);
+        tp::close();
+    }
+
+    // A numeric budget (pages not fast_memory_only): the device puts pages in slower memory itself once the fast
+    // memory is full. They stay the budget's: counted as resident, evicted back within it, never the slower memory's.
+    {
+        size_t page = 0;
+        if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+            Owned own;
+            std::vector<Draw> pack, ref;
+            draws(own, pack, ref, {0});
+            draw_now(pack);
+            page = tp::page_state(0).device_bytes;
+            tp::close();
+        }
+        tp::OpenOptions options;
+        options.slow_memory_bytes = size_t(64) << 20;  // ignored without pages_fast_memory_only
+        if (page == 0 || !tp::open(dir + "/manifest.bin", 2 * page, options)) {
+            check(false, "slow: numeric budget: the pack opens");
+            return;
+        }
+        Owned own;
+        std::vector<Draw> pack, ref;
+        draws(own, pack, ref, {0, 1, 2, 3});
+        const auto want = draw_now(ref);
+        tp::trim();
+        fast_memory_full(true);
+        const auto got = draw_now(pack);
+        tp::trim();
+        fast_memory_full(false);
+        const tp::Snapshot sn = tp::snapshot();
+        size_t slow_pages = 0;
+        for (int k = 0; k < kSources; k++) slow_pages += tp::page_state(k * kPagesPerSource).slow;
+        expect_same("slow: numeric budget with fast memory full, every page drawn", got, want);
+        check(slow_pages == 0 && sn.slow_resident == 0 && sn.slow_loads == 0 && sn.resident <= 2 * page &&
+                  sn.evictions >= 2,
+              "slow: numeric budget: pages the device put in slower memory stay the budget's: " + z(slow_pages) +
+                  " marked slow, " + z(sn.slow_resident) + " bytes counted there; resident " + z(sn.resident) +
+                  " of a " + z(2 * page) + "-byte budget after " + z(sn.evictions) + " evictions");
+        tp::close();
+    }
+
+    // A cap of one page; pages 0 and 1 drawn in every frame. Page 0 goes there; page 1 doesn't evict it (it was drawn
+    // in the last frame) but fails into its retry schedule, so the next frame loads nothing.
+    {
+        size_t page = 0;
+        bool allow = true;
+        tp::OpenOptions options;
+        options.pages_fast_memory_only = true;
+        options.slow_memory_allows = [&](size_t) { return allow; };
+        if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+            Owned own;
+            std::vector<Draw> pack, ref;
+            draws(own, pack, ref, {0});
+            draw_now(pack);
+            page = tp::page_state(0).device_bytes;
+            tp::close();
+        }
+        options.slow_memory_bytes = page;
+        if (page == 0 || !tp::open(dir + "/manifest.bin", tp::kNoBudget, options)) {
+            check(false, "slow: one-page cap: the pack opens");
+            return;
+        }
+        Owned own;
+        std::vector<Draw> pack, ref, pack0, ref0, pack1, ref1;
+        draws(own, pack, ref, {0, 1});
+        pack0 = {pack[0]}, pack1 = {pack[1]}, ref0 = {ref[0]}, ref1 = {ref[1]};
+        const auto want = draw_now(ref);
+        tp::trim();
+        fast_memory_full(true);
+        draw_now(pack);
+        tp::trim();
+        const tp::Snapshot a = tp::snapshot();
+        const auto again = draw_now(pack);
+        tp::trim();
+        const tp::Snapshot b = tp::snapshot();
+        expect_same("slow: one-page cap, two pages drawn, the next frame", again, want);
+        check(tp::page_state(0).slow && !tp::page_state(kPagesPerSource).resident && b.loads == a.loads &&
+                  b.slow_evictions == 0,
+              "slow: one-page cap: page 0 stayed there, page 1 didn't evict it and wasn't tried again in the next frame (" +
+                  z(b.loads - a.loads) + " loads, " + z(b.slow_evictions) + " evictions there)");
+        // Page 0 idle for two frames; then the host refuses page 1: page 0 is not evicted for a load that fails anyway.
+        for (int f = 0; f < 3; f++) tp::trim();
+        allow = false;
+        const tp::Snapshot c = tp::snapshot();
+        for (int f = 0; f < 200 && tp::snapshot().slow_refused == c.slow_refused; f++) {
+            draw_now(pack1);
+            tp::trim();
+        }
+        const tp::Snapshot d = tp::snapshot();
+        check(d.slow_refused > c.slow_refused && tp::page_state(0).slow && d.slow_evictions == c.slow_evictions,
+              "slow: the host refused page 1 (" + z(d.slow_refused - c.slow_refused) + " refusals) and page 0 stayed there (" +
+                  z(d.slow_evictions - c.slow_evictions) + " evictions)");
+        // With no headroom, page 1's fallback goes at each frame's end (made again for the next): it can't be what keeps
+        // its page out. With headroom it stays while drawn.
+        auto fallbacks_over = [&](int frames) {
+            const uint64_t f0 = tp::snapshot().fallbacks;
+            for (int f = 0; f < frames; f++) {
+                draw_now(pack1);
+                tp::trim();
+            }
+            return tp::snapshot().fallbacks - f0;
+        };
+        const uint64_t refused_made = fallbacks_over(3);
+        allow = true;
+        const uint64_t allowed_made = fallbacks_over(3);
+        check(refused_made == 3 && allowed_made <= 1,
+              "slow: page 1's fallback, with no headroom, was made at each of 3 frames (" + z(refused_made) +
+                  "); with headroom, at most once in 3 (" + z(allowed_made) + ")");
+        fast_memory_full(false);
+        tp::close();
+    }
 }
 
 // Finding 3 of radical#26: a budget of 0 is a cache of no capacity, not no budget.
@@ -2052,6 +2268,35 @@ void case_named(const std::string& root) {
         }
     }
     tp::close();
+    // A scene named for now retries what had no memory at once, rather than after its backoff: a page that failed in
+    // two frames in a row (not tried again in the next) goes to its page in that frame once a scene is named now. One
+    // named for later changes nothing.
+    if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+        Mesh* q = frame_quad(own, 0, 3, 3);
+        const auto want = draw_now({{q, material(own, r)}});
+        for (int f = 0; f < 2; f++) {
+            gfx::inject_texture_failures(2);
+            draw_now({{q, material(own, s)}});
+            gfx::inject_texture_failures(0);
+            tp::trim();
+        }
+        uint64_t red = redirected();
+        tp::preload_group("scene:0", tp::PreloadPriority::kLater);
+        draw_now({{q, material(own, s)}});
+        const bool later_waited = redirected() == red;
+        red = redirected();
+        tp::preload_group("scene:0", tp::PreloadPriority::kNow);
+        const auto got = draw_now({{q, material(own, s)}});
+        expect_same("named: after a scene named now, the draw of a page that had no memory", got, want);
+        check(later_waited && redirected() == red + 1,
+              std::string("named: a scene named for later left the failed page waiting (") +
+                  (later_waited ? "yes" : "no") + "); one named now had it tried again at once");
+        tp::close();
+    } else {
+        check(false, "named: the pack opens for the retry check");
+    }
 }
 
 void case_lz4(const std::string& root) {
@@ -2687,6 +2932,10 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     if (want("hint")) case_hint(dir_in);
     if (want("reclaim")) {
         case_reclaim(dir);
+        tp::log_run_end();
+    }
+    if (want("slow")) {
+        case_slow(dir);
         tp::log_run_end();
     }
     if (want("check")) case_check(dir);

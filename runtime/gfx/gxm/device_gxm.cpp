@@ -705,6 +705,7 @@ public:
     int depth_heap_ = 1;  // where depth/stencil targets go: 0 CDRAM, 1 LPDDR (gxm::set_depth_memory_for_tests)
     size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
     size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
+    void collect_retired_now() { collect_retired(); }
     static constexpr size_t kCdramGranule = 256 * 1024;
     // Usable shared CDRAM floors reserved for live gameplay textures, render targets, and fonts.
     // On Vita, ~90 MiB of CDRAM remains after GXM init + 3 display buffers; because shared blocks
@@ -4312,6 +4313,10 @@ FreeMemory free_memory() {
 
 size_t prewarm_cdram(size_t target_bytes) { return g_device ? g_device->prewarm_cdram(target_bytes) : 0; }
 size_t prewarm_lpddr(size_t target_bytes) { return g_device ? g_device->prewarm_lpddr(target_bytes) : 0; }
+
+void collect_retired_memory() {
+    if (g_device) g_device->collect_retired_now();
+}
 
 FrameFigures take_frame_figures() {
     FrameFigures f;
