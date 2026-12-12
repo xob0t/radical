@@ -460,9 +460,69 @@ A compressed in-memory clip up to 1.5 s was decoded in full on the mixer's loade
 ### What's left
 
 - **No single per-worm cost is big enough.** Three worms add about 6 ms to the main thread, over two dozen counters. The largest ones (sprite and particle draws, the boss bars, the animators) are the work Unity does too, and "Where a sprite's CPU time goes" and "What a draw submission costs" above found little left in a single draw.
-- **Moving work off the main thread** (the multicore plan: a render thread, then particle and animation jobs) is what the three-worm stage needs.
+- **Moving work off the main thread** (the multicore plan: a render thread, then particle and animation jobs) is what the three-worm stage needs. Particle jobs were tried on a worker next to the main thread and gave nothing on the console: "Tried, measured, not kept: particle and Animator jobs" below.
 - **The port's FMOD shim:** about 0.7 ms a frame of its growth is on the main thread.
 - **Audio decoding:** a cheaper decoder could take some of the 1.1 ms bound above, at most.
+
+### Tried, measured, not kept: particle and Animator jobs
+
+A fork-join worker pool (draft #313's idea, written again on 2026-12-12's main) stepped particle systems on worker threads. The code is on the branch `core/worker-jobs-experiment`; `main` has none of it.
+
+**The pool.** `platform::NativeThread` workers (outside the collector, never running managed code) wait on `WakeSignal` (a kernel semaphore on the Vita, never `condition_variable::wait_for`). The main thread hands out a batch of independent items, takes part in it, and returns when every item is done. Items are claimed one chunk at a time with a compare-exchange on one word (batch generation, next chunk, chunk count), so the main thread only ever waits for a chunk a worker has already started. `RADICAL_WORKER_THREADS=<n>` (default 0) and `RADICAL_WORKER_PRIORITY=low|normal|high|realtime`.
+
+**Particles on it.** `particles::update` ran in three passes:
+1. Main thread, in the frame's order: every system's work before its steps (activity, Play On Awake, prewarm, the emitter's path); and the whole step of each system tied to sub-emitters (it has a sub-emitter module, is one, has sub-emitter instances, or is named in a sub-emitter module of any system that frame).
+2. The pool: the other systems' steps, in any order on any thread. Such a step reads and writes only its own system and reads Transforms nothing writes in that pass.
+3. Main thread: the changes the steps made to the three shared lists (active systems, systems with particles, stop actions), system by system in the frame's order.
+
+While the passes run, each system's list changes go to its own log, and a system reads its own place in a list through the log. So pass 3 makes the same calls in the same order as single-threaded stepping, and the results don't depend on the worker count. The checks:
+- the gate's `plague-root-win`, `ghost-win` and `guardian2-win` with 2 workers against `main` without them: PASS (state hash and screenshots byte for byte);
+- a unit test of 42 systems (looping and finite, local and world space, bursts, a stop action, two death sub-emitters, moving emitters) over 300 frames: the same particles and list order with 0, 1 and 3 workers. Applying the logs in reverse order fails it.
+
+**PC.** `PlagueRootLevel`'s phase bench with 1 worker: `particles: update` 97.7 → 42.7 µs a frame over the run, the worker taking 46% of the chunks.
+
+**Console.** One VPK (radical `9087a6d6`, port `41a216f`, `--precompile-shaders`, 1,116 of 1,116), `RADICAL_FIXED_DT=50`, `RADICAL_GAME_BENCH_PHASES=30:5`, unprofiled, sandboxed saves cleared; A = `RADICAL_WORKER_THREADS=0`, B = `1`; A B B A, one process a run. Each cell lists the runs in the order they ran (A1, A2 or B1, B2). Own work is `work_ms − gpu_wait_ms`, p50.
+
+`PlagueRootLevel`, the worker at the main thread's priority:
+
+| Phase | A fps | B fps | A dropped / min | B dropped / min | A own work (ms) | B own work (ms) | A `frame_ms` p99 | B `frame_ms` p99 |
+|---|---|---|---|---|---|---|---|---|
+| p1, one worm | 56.53, 57.62 | 57.49, 57.54 | 206, 141 | 150, 145 | 15.85, 14.83 | 14.94, 14.84 | 28.7, 29.0 | 28.7, 28.4 |
+| p2, two worms | 50.22, 50.66 | 50.53, 49.99 | 581, 553 | 562, 594 | 18.79, 18.83 | 18.83, 18.98 | 33.1, 32.3 | 31.9, 31.9 |
+| p3, three worms | 44.19, 43.13 | 43.07, 43.46 | 942, 1005 | 1012, 987 | 22.03, 22.01 | 22.23, 21.88 | 35.5, 34.8 | 36.0, 36.7 |
+
+Again with B's worker at the Vorbis decoder's priority (`RADICAL_WORKER_PRIORITY=high`):
+
+| Phase | A fps | B fps | A own work (ms) | B own work (ms) |
+|---|---|---|---|---|
+| p1 | 57.61, 56.58 | 56.17, 56.23 | 14.79, 16.00 | 16.13, 16.11 |
+| p2 | 51.14, 49.97 | 49.42, 50.16 | 18.55, 19.29 | 19.30, 18.69 |
+| p3 | 43.35, 44.42 | 43.49, 44.12 | 22.02, 21.51 | 21.92, 21.95 |
+
+`GhostLevel` and `GuardianLevel2`, the worker at the main thread's priority:
+
+| Phase | A fps | B fps | A own work (ms) | B own work (ms) | A `gpu_wait` p50 (ms) | B `gpu_wait` p50 (ms) |
+|---|---|---|---|---|---|---|
+| Ghost p1 (First) | 59.85, 59.73 | 59.78, 59.77 | 9.25, 9.27 | 9.35, 9.30 | 7.11, 7.08 | 7.04, 7.09 |
+| Ghost p2 (Final, GPU-bound) | 25.11, 22.33 | 29.61, 28.21 | 16.89, 17.23 | 15.66, 17.54 | 18.54, 19.98 | 11.61, 11.61 |
+| Guardian2 p2 (StageTwo 230–150) | 49.79, 57.79 | 50.71, 50.06 | 16.71, 11.87 | 16.25, 16.91 | 0.05, 4.41 | 0.06, 0.04 |
+| Guardian2 p3 (StageTwo 150–0) | 50.98, 50.69 | 53.82, 52.82 | 16.06, 15.45 | 14.90, 13.21 | 0.06, 0.10 | 0.10, 2.20 |
+
+**What the worker did.**
+
+| | PlagueRoot | PlagueRoot, `high` | Ghost | Guardian2 |
+|---|---|---|---|---|
+| Chunks the worker ran | 10.6%, 10.1% | 24.5%, 23.3% | 6.2%, 4.8% | 5.2%, 4.6% |
+| Main thread waiting for it, whole run (ms) | 195, 166 | 370, 354 | 2, 2 | 26, 17 |
+
+**Why it isn't kept.**
+- **PlagueRoot, where particles cost the most, gained nothing.** In 8 runs the three-worm stage's frame rate and main-thread work are the same with and without the worker, at either priority. The most it could have given is part of the 0.96 ms a frame of `particles: update` (above); the worker took a tenth of it.
+- **The worker gets no core.** The Vita runs the game on 3 cores. In the fights the main thread takes one and the Vorbis decoder (`radical_audio_mem`, priority 151) most of another: 32.9–33.5 s of CPU over the 35 s of frames 2323–4074 in every run, A or B. The output thread (`radical_audio_out`, 143) takes 9.7–10.0 s more. Both outrank the worker (159). At their priority the worker ran more chunks, the main thread waited longer for them, and the frame rate didn't move. The audio threads' time was the same in every run, so the worker took nothing from them.
+- **The differences in Ghost and Guardian2 aren't the worker's.** The worker ran 5–6% of their particle chunks, at most a few hundredths of a millisecond a frame, while B's Ghost p2 waited 7–8 ms less for the GPU and B's Guardian2 p3 did 1–3 ms less main-thread work. In this A B B A order the B runs were always second and third. A B A A B batch to check that, and the control fight (`BeastLevel`), didn't run: the console's installer dropped the connection on every install of this VPK after another session had installed its own.
+
+**Animators weren't moved.** `PlagueRootLevel`'s three-worm window on PC (1,501 frames, 28 Animators evaluated a frame) split `anim: animators` into the writes to the scene 46%, sampling and blending the clips 17%, the state machines and culling 14%, the loop around them 16% and binding 6%. Only the sampling and blending is free of scene writes, managed calls and Unity's ordering: about 0.17 ms a frame of the console's 1.00. Moving it would take #313's speculate-and-roll-back machinery for that.
+
+**Where it could pay.** A free core: a game whose audio doesn't decode on the CPU, or a decoder that takes less of a core ("Off the main thread: decoding Vorbis" above). Larger independent work: `render: scene_particles`, building the particles' vertices, is 1.71 ms a frame in the three-worm stage against 0.96 for stepping them, but it runs inside the camera's draw order and would move with the render thread's work.
 
 ## Known GXM & Vita engine gaps
 
