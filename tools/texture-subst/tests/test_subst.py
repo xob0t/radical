@@ -152,6 +152,29 @@ class EncodeTest(unittest.TestCase):
         diff = np.abs(out[..., :3].astype(int) - a[..., :3].astype(int))[opaque]
         self.assertLess(diff.mean(), 128)
 
+    def test_bc1a_same_with_32_bit_default_int(self):
+        """numpy's default integer is 32 bits on wasm32 (Pyodide: a port's browser builder runs this encoder there):
+        the endpoints search must not depend on it."""
+        a = rgba(64, 64, 3, binary=True)
+        want = subst.encode(a, subst.DXT1A)
+
+        class Np32:
+            def __getattr__(self, name):
+                return getattr(np, name)
+
+            def array(self, obj, dtype=None, *args, **kwargs):
+                if dtype is None and isinstance(obj, list) and all(isinstance(x, int) for x in obj):
+                    dtype = np.int32
+                return np.array(obj, dtype, *args, **kwargs)
+
+        real = subst._np
+        subst._np = lambda: Np32()
+        try:
+            got = subst.encode(a, subst.DXT1A)
+        finally:
+            subst._np = real
+        self.assertEqual(got, want)
+
     def test_dxt1_is_opaque(self):
         out = subst.bc1_decode(subst.encode(rgba(16, 16, 4, binary=True), subst.DXT1), 16, 16)
         self.assertTrue((out[..., 3] == 255).all())

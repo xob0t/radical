@@ -443,7 +443,7 @@ def bc1a_encode(rgba, encode_dxt1):
         return four.tobytes()
     sel, clear = blocks[mixed], transparent[mixed]
     rgb = sel[..., :3].astype(np.int32)
-    lum = rgb @ np.array([77, 150, 29])
+    lum = rgb @ np.array([77, 150, 29], dtype=np.int64)  # int64 whatever the platform's default int (wasm32: 32 bits)
     big = np.iinfo(np.int64).max
     lo = np.take_along_axis(rgb, np.where(clear, big, lum).argmin(axis=1)[:, None, None], axis=1)[:, 0]
     hi = np.take_along_axis(rgb, np.where(clear, -1, lum).argmax(axis=1)[:, None, None], axis=1)[:, 0]
