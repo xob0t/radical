@@ -11,7 +11,8 @@
 //   birth sub-emitters emit over time along their particle; a death sub-emitter's bursts wait for their time; the
 //   start frame is a fraction of the sheet; inherited velocity over sub-stepped frames; gravity random per particle;
 //   update() looks only at systems on active GameObjects;
-// - BakeMesh: a disabled renderer's quads, in world or local space as the options say.
+// - BakeMesh: a disabled renderer's quads, in world or local space as the options say; Mesh render mode's mesh per
+//   particle.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1066,6 +1067,42 @@ int main() {
         ps->particles[0].position = {0, 0, 0};
         ps->game_object->transform()->local_scale = {1, 1, 1};
         r->max_particle_size = max_size;
+        // Mesh render mode: the renderer's mesh per particle in the billboard's basis, a vertex at x = 0.5 where the
+        // billboard's right edge is (here 2 units, so 1 unit right of the particle), its UVs as they are (no sheet).
+        // A quad cropped to u 0.4..0.6, v 0.5..1, as Rubinite's Switch build gives its flames.
+        {
+            auto* quad = new render::Mesh();
+            const Vector3 qp[4] = {{-0.1f, 0, 0}, {0.1f, 0, 0}, {-0.1f, 0.5f, 0}, {0.1f, 0.5f, 0}};
+            const Vector2 quv[4] = {{0.4f, 0.5f}, {0.6f, 0.5f}, {0.4f, 1}, {0.6f, 1}};
+            const uint32_t qi[6] = {0, 2, 1, 2, 3, 1};
+            quad->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(qp), 4, true);
+            quad->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(quv), 4);
+            quad->set_indices(-1, 0, qi, 6, true, 0);
+            r->render_mode = 4;
+            r->mesh_id = 0;
+            bake_mesh(r, nullptr, 3, mesh);
+            expect(mesh->vertex_count() == 0, "BakeMesh in Mesh mode without a mesh: an empty mesh");
+            r->mesh_id = quad->instance_id;
+            emit(ps, 1);
+            ps->particles[1].position = {1, 0, 0};
+            bake_mesh(r, nullptr, 3, mesh);
+            v = positions();
+            std::vector<uint8_t> raw_uv;
+            mesh->get_channel(4, gfx::AttribFormat::Float32, 2, raw_uv);
+            std::vector<Vector2> uvs(raw_uv.size() / sizeof(Vector2));
+            if (!uvs.empty()) std::memcpy(uvs.data(), raw_uv.data(), raw_uv.size());
+            mesh->get_indices(0, false, idx);
+            expect(v.size() == 8 && idx.size() == 12 && idx[6] == 4 && idx[7] == 6 && idx[11] == 5,
+                   "BakeMesh in Mesh mode: the mesh's vertices and triangles once per particle");
+            expect(v.size() == 8 && near(v[0].x, 9.8f) && near(v[0].y, 0) && near(v[3].x, 10.2f) && near(v[3].y, 1) &&
+                       near(v[4].x, 10.8f) && near(v[7].x, 11.2f),
+                   "BakeMesh in Mesh mode: vertex x 0.1 lands 0.2 units out for a 2-unit particle, y 0.5 one unit up");
+            expect(uvs.size() == 8 && near(uvs[0].x, 0.4f) && near(uvs[0].y, 0.5f) && near(uvs[3].x, 0.6f) &&
+                       near(uvs[3].y, 1.0f),
+                   "BakeMesh in Mesh mode: the mesh's UVs");
+            ps->particles.resize(1);
+            r->mesh_id = 0;
+        }
         r->render_mode = 5;
         bake_mesh(r, nullptr, 3, mesh);
         expect(mesh->vertex_count() == 0, "BakeMesh with render mode None: an empty mesh");

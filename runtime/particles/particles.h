@@ -508,7 +508,8 @@ public:
     void unlink_cached_system();
 
     int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
-                                   // 3 VerticalBillboard, 4 Mesh (not drawn), 5 None
+                                   // 3 VerticalBillboard, 4 Mesh (submesh 0's triangles per
+                                   // particle, ParticleSystemRenderer.mesh), 5 None
     int32_t sort_mode = 0;         // ParticleSystemSortMode: 0 None, 1 Distance, 2 OldestInFront, 3 YoungestInFront,
                                    // 4 Depth
     int32_t render_alignment = 0;  // ParticleSystemRenderSpace: 0 View, 1 World, 2 Local, 3 Facing, 4 Velocity

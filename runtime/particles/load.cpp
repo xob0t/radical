@@ -658,6 +658,7 @@ struct ParticleRendererData {
     bool rotate_with_stretch_direction = true;
     bool enable_gpu_instancing = true;
     bool apply_active_color_space = true;
+    u::PPtr mesh;
 };
 const ser::Field kParticleRendererFields[] = {
     SER_STRUCT(ParticleRendererData, "m_GameObject", game_object, &u::PPtr::kFields),
@@ -688,6 +689,7 @@ const ser::Field kParticleRendererFields[] = {
     SER_FLD(ParticleRendererData, "m_RotateWithStretchDirection", Bool, rotate_with_stretch_direction),
     SER_FLD(ParticleRendererData, "m_EnableGPUInstancing", Bool, enable_gpu_instancing),
     SER_FLD(ParticleRendererData, "m_ApplyActiveColorSpace", Bool, apply_active_color_space),
+    SER_STRUCT(ParticleRendererData, "m_Mesh", mesh, &u::PPtr::kFields),
 };
 SER_TABLE(kParticleRendererTable, "ParticleSystemRenderer", kParticleRendererFields);
 
@@ -1061,6 +1063,9 @@ Object* load_renderer(ser::ObjectHandle h) {
     pr->rotate_with_stretch_direction = d.rotate_with_stretch_direction;
     pr->enable_gpu_instancing = d.enable_gpu_instancing;
     pr->apply_active_color_space = d.apply_active_color_space;
+    // The mesh is loaded for Mesh mode only: billboard renderers often keep a mesh reference they never draw (the
+    // editor's default), and loading it would cost memory for nothing. A script that switches the mode sets the mesh.
+    if (d.render_mode == 4) pr->mesh_id = load_object_id(h, d.mesh);
     return pr;
 }
 
