@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <thread>
@@ -365,6 +366,14 @@ public:
     bool ok() const { return ready_ && !failed_; }
 
     int64_t read(float* out, int64_t frames) override {
+        static const bool diag_no_decode = [] { const char* v = std::getenv("RADICAL_AUDIO_DIAG_NO_DECODE"); return v && v[0] == '1'; }();  // DIAG ONLY
+        if (diag_no_decode) {
+            frames = std::min(frames, length_ - position_);
+            if (frames <= 0) return 0;
+            std::memset(out, 0, size_t(frames) * size_t(channels_) * sizeof(float));
+            position_ += frames;
+            return frames;
+        }
         if (!ready_) return 0;
         int64_t done = 0;
         while (done < frames && position_ < length_) {

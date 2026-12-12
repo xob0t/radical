@@ -581,6 +581,7 @@ private:
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
+    std::vector<std::shared_ptr<const ClipAudio>> decode_queue_;   // Play-requested decodes (ClipAudio::decode_once)
     std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first

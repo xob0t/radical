@@ -1416,6 +1416,85 @@ void test_ima_adpcm() {
     check(!make_decoder(six, data, &err) && !err.empty(), "IMA ADPCM with 6 channels is refused");
 }
 
+// A short compressed clip decoded once (ClipAudio::decode_once): its later opens read the decoder's own samples
+// (the same floats, at any start), are mixer-decodable, and the budget is charged while the clip lives.
+void test_decode_once() {
+    std::vector<uint8_t> payload;
+    uint32_t crc = 0;
+    constexpr int64_t kFrames = 9000;
+    check(encode_fsb5_vorbis(2, 48000, kFrames, 0.30f, payload, crc), "decode once: encode synthetic Vorbis stream");
+    SoundSpec spec;
+    spec.samples = uint64_t(kFrames);
+    spec.payload = payload;
+    ExtraChunkSpec vc{11, {}};
+    put32(vc.body, crc);
+    spec.chunks.push_back(vc);
+    const std::vector<uint8_t> fsb = build_fsb5(Codec::Vorbis, {spec}, 1, 32);
+    auto load = [&]() {
+        std::string err;
+        return ClipAudio::load("decode-once", std::make_shared<MemoryBytes>(fsb), LoadType::CompressedInMemory, &err);
+    };
+    auto read_all = [](Decoder& d) {
+        std::vector<float> out;
+        std::vector<float> buf(1000 * 2);
+        for (int64_t n; (n = d.read(buf.data(), 1000)) > 0;) out.insert(out.end(), buf.begin(), buf.begin() + n * 2);
+        return out;
+    };
+
+    auto clip = load();
+    check(clip && clip->ready() && clip->in_memory(), "decode once: clip loads in memory");
+    if (!clip) return;
+    std::vector<float> ref;
+    if (auto d = clip->open(0)) ref = read_all(*d);
+    check(int64_t(ref.size()) == kFrames * 2, "decode once: reference decode gives every frame");
+
+    ClipAudio::set_decode_cache(0, 3.0);
+    clip->count_play();
+    check(!clip->wants_decode(), "decode once: off with no budget");
+
+    ClipAudio::set_decode_cache(1024 * 1024, 3.0);
+    auto fresh = load();
+    check(fresh && !fresh->wants_decode(), "decode once: not at a clip's first play");
+    check(clip->wants_decode() && !clip->decoded() && !clip->mixer_decodable(), "decode once: asked at a later play");
+    check(clip->claim_decode() && !clip->claim_decode(), "decode once: claimed once");
+    const uint64_t before = ClipAudio::decode_cache_figures().used_bytes;
+    check(clip->decode_once() && clip->decoded() && clip->mixer_decodable(), "decode once: decoded");
+    check(ClipAudio::decode_cache_figures().used_bytes == before + uint64_t(kFrames) * 2 * sizeof(float),
+          "decode once: the budget holds its samples");
+    check(!clip->wants_decode(), "decode once: not asked again");
+
+    bool mixer_dec = false;
+    auto d = clip->open(0, &mixer_dec);
+    check(d && mixer_dec, "decode once: opens are mixer-decodable");
+    if (d) {
+        const std::vector<float> got = read_all(*d);
+        check(got.size() == ref.size() && std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
+              "decode once: the same samples as the decoder's");
+    }
+    auto mid = clip->open(1234);
+    if (mid) {
+        const std::vector<float> got = read_all(*mid);
+        check(got.size() == ref.size() - 1234 * 2 &&
+                  std::memcmp(got.data(), ref.data() + 1234 * 2, got.size() * sizeof(float)) == 0,
+              "decode once: an open past the start reads the same samples from there");
+    } else {
+        check(false, "decode once: an open past the start");
+    }
+    d.reset();
+    mid.reset();
+    clip.reset();
+    check(ClipAudio::decode_cache_figures().used_bytes == before, "decode once: freeing the clip gives the budget back");
+
+    // Too long, and no room: left as it was.
+    ClipAudio::set_decode_cache(1024 * 1024, 0.1);  // 9000 frames at 48 kHz is 0.19 s
+    fresh->count_play();
+    check(!fresh->wants_decode(), "decode once: a clip over the longest isn't asked");
+    ClipAudio::set_decode_cache(1000, 3.0);
+    check(!fresh->wants_decode(), "decode once: a clip over the budget isn't asked");
+    check(fresh->claim_decode() && !fresh->decode_once() && !fresh->decoded(), "decode once: no room leaves it as is");
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -1425,6 +1504,7 @@ int main() {
     test_prime_heap_reserve();
     test_deferred_in_memory_sound();
     test_preload_priority_and_play_promotion();
+    test_decode_once();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

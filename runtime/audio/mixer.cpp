@@ -609,6 +609,7 @@ void Mixer::stop_workers() {
         std::lock_guard<std::mutex> lock(load_mutex_);
         for (const auto& clip : upgrade_queue_) clip->release_upgrade_claim();
         upgrade_queue_.clear();
+        decode_queue_.clear();
     }
 }
 
@@ -886,10 +887,19 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         if (loader_running_) {
             if (clip->state() == ClipAudio::State::Pending) load_clip(clip);
             else if (clip->needs_play_upgrade()) upgrade_clip(clip);
+            else if (clip->wants_decode() && clip->claim_decode()) {
+                // This voice decodes as before; the clip's next ones read what the loader decodes.
+                {
+                    std::lock_guard<std::mutex> lock(load_mutex_);
+                    decode_queue_.push_back(clip);
+                }
+                load_wake_.notify();
+            }
         }
         return s;
     }
     if (!clip->read() || bad_channels()) return nullptr;
+    if (clip->wants_decode() && clip->claim_decode()) clip->decode_once();
     frame = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
     const double t0 = now_seconds();
     bool mixer_dec = false;
@@ -2656,7 +2666,8 @@ void Mixer::loader_main() {
     // A play's read, full-cache upgrade, or creation-time preload (or the end) is waiting: it goes before
     // any streaming prime, and wakes the loader.
     const auto urgent = [this] {
-        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !preload_queue_.empty();
+        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !decode_queue_.empty() ||
+               !preload_queue_.empty();
     };
     // What a prime gives way to: a stream that plays below half, a read the frame waits for in progress or ended in
     // the last kPrimeQuietMs.
@@ -2667,6 +2678,7 @@ void Mixer::loader_main() {
         std::shared_ptr<const ClipAudio> clip;
         bool prime = false;
         bool upgrade = false;
+        bool decode = false;
         {
             std::unique_lock<std::mutex> lock(load_mutex_);
             // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
@@ -2686,8 +2698,8 @@ void Mixer::loader_main() {
                 }
                 return true;
             };
-            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && preload_queue_.empty() &&
-                   prime_queue_.empty())
+            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && decode_queue_.empty() &&
+                   preload_queue_.empty() && prime_queue_.empty())
                 wait_for_wake(-1);
             if (quit_.load()) return;
             if (!load_queue_.empty()) {
@@ -2698,6 +2710,10 @@ void Mixer::loader_main() {
                 clip = std::move(upgrade_queue_.front());
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
+            } else if (!decode_queue_.empty()) {
+                clip = std::move(decode_queue_.front());
+                decode_queue_.erase(decode_queue_.begin());
+                decode = true;
             } else if (!preload_queue_.empty()) {
                 clip = preload_queue_.front().lock();
                 preload_queue_.erase(preload_queue_.begin());
@@ -2725,6 +2741,10 @@ void Mixer::loader_main() {
         if (upgrade) {
             give_way();
             clip->upgrade_read_ahead(give_way);
+            continue;
+        }
+        if (decode) {
+            clip->decode_once();  // from memory: no read of the card to give way to
             continue;
         }
         if (!prime) give_way();

@@ -95,6 +95,29 @@ public:
     // Clears any upgrade claim on failure (and applies a short backoff after an I/O failure) so later plays retry.
     bool upgrade_read_ahead(const Yield& between_reads = nullptr) const;
 
+    // Decoded once (set_decode_cache): a short compressed clip whose bytes are all in memory is decoded in full the
+    // second time it is played, and later opens read those samples instead of running its decoder again. The
+    // samples are the decoder's own floats, so a voice of it sounds the same. True when a play should ask for it
+    // now: the clip is read and fully in memory, compressed, short enough, played before, not decoded or claimed,
+    // and the budget has room for it.
+    bool wants_decode() const;
+    bool claim_decode() const { return !decode_claimed_.exchange(true, std::memory_order_acq_rel); }
+    // Decodes it in full (any thread but the mixer's): true if its opens now read the decoded samples. On failure,
+    // or without room in the budget, the clip stays as it was and isn't tried again; when the C heap is short
+    // (set_c_heap_probe's reserve), a play a second later asks again.
+    bool decode_once() const;
+    bool decoded() const { return decoded_ready_.load(std::memory_order_acquire); }
+    // Bytes of decoded samples over all clips (at most `budget_bytes`), and clips decoded or left out for the budget.
+    // A clip longer than `max_seconds` isn't decoded. A budget of 0 turns it off. Nothing is evicted: a clip's
+    // samples are given back when the clip is freed.
+    static void set_decode_cache(uint64_t budget_bytes, double max_seconds);
+    struct DecodeCacheFigures {
+        uint64_t used_bytes = 0, budget_bytes = 0;
+        uint32_t clips = 0, no_room = 0, failed = 0;
+        double seconds = 0;  // the decodes' time
+    };
+    static DecodeCacheFigures decode_cache_figures();
+
     // A decoder positioned at `frame`. Null on an error (logged once per clip), or before the data is read.
     // When `mixer_decodable_out` is non-null, receives whether the exact byte snapshot bound to the returned
     // decoder is fully resident PCM (safe to decode on the real-time mixer thread).
@@ -116,8 +139,8 @@ public:
     // whose whole sound fits in HeadBytes read straight from view()). CompressedInMemory or cached Vorbis
     // decodes on the in-memory worker thread instead.
     bool mixer_decodable() const {
-        return fully_cached() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
-                                  sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+        return decoded() || (fully_cached() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                                                sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat));
     }
     uint64_t memory_bytes() const { return in_memory() ? data_->size() : 0; }
     // The sound's bytes when they are in memory, else null. They are the bank as read, not a copy of it.
@@ -130,6 +153,7 @@ public:
     bool start_cached(int64_t frame, size_t frames) const;
     // Plays of it so far (the mixer counts each voice made, main thread): 0 for its first.
     uint32_t count_play() const { return plays_.fetch_add(1, std::memory_order_relaxed); }
+    uint32_t plays() const { return plays_.load(std::memory_order_relaxed); }
 
     // A streaming clip's first read takes its bank's header and the start of its sound in one read of up to
     // `bytes` (32 KiB by default), and keeps the sound's part, so a voice's first frames need no read of the file.
@@ -188,6 +212,12 @@ private:
     mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};
+    // Decoded once: interleaved float samples (MemoryBytes), set once under data_mutex_ before decoded_ready_.
+    mutable std::shared_ptr<Bytes> decoded_;
+    mutable uint64_t decoded_bytes_ = 0;  // charged to the budget until the clip is freed
+    mutable std::atomic<bool> decoded_ready_{false};
+    mutable std::atomic<bool> decode_claimed_{false};
+    mutable std::atomic<double> decode_retry_after_{0.0};  // after the C heap was short
 };
 
 }  // namespace radical::audio
