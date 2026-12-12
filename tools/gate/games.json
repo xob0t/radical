@@ -12,7 +12,8 @@
         "staged": [
           {"env": "RUBINITE_FMOD_EVENTS", "path": "work/fmod/events.json"},
           {"env": "RUBINITE_SPRITESKIN", "path": "work/spriteskin", "optional": true},
-          {"env": "RUBINITE_VIDEO", "path": "work/video", "optional": true}
+          {"env": "RUBINITE_VIDEO", "path": "work/video", "optional": true},
+          {"env": "RADICAL_DATA_OVERLAY", "path": "work/scene-cuts/files", "optional": true}
         ],
         "keep": ["work/recovered/x64-release-dn2cpp/linked", "work/recovered/x64-release-dn2cpp/link-provenance.json",
                  "work/recovered/x64-release-dn2cpp/persistent-calls.tsv"],
