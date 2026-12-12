@@ -25,6 +25,7 @@
 #include "core/profile.h"
 #include "physics2d/physics2d.h"
 #include "gfx/device.h"
+#include "gfx/gpu_cost.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/director.h"
@@ -1009,6 +1010,10 @@ void end_record() {
         else RWARN("profile", "couldn't write %s", path.c_str());
     }
     finish_gpu_profile();
+    if (gfx::gpu_cost::enabled()) {
+        if (gfx::Device* dev = gfx::existing_device()) dev->gpu_cost_flush();
+        gfx::gpu_cost::finish();
+    }
     if (!g_record.is_open() && !g_record.failed()) return;
     const bool ok = g_record.close();
     if (!ok) {
@@ -1272,7 +1277,11 @@ void run_end() {
     end_record();
 }
 
-void set_frames_file(const std::string& path) { g_frames_path = path; }
+void set_frames_file(const std::string& path) {
+    g_frames_path = path;
+    const size_t slash = path.find_last_of("/\\");
+    gfx::gpu_cost::set_output_folder(slash == std::string::npos ? std::string() : path.substr(0, slash));
+}
 
 void set_host_frame_begin(std::function<void(int)> begin) { g_host_frame_begin = std::move(begin); }
 

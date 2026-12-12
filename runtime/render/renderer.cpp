@@ -19,6 +19,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "gfx/gpu_cost.h"
 #include "player/active.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -840,6 +841,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
     if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
+    if (gfx::gpu_cost::enabled()) gfx::gpu_cost::begin_frame(g_frame);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
         return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
@@ -877,6 +879,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             touch_gl();
             {
                 if (dev && dev->gpu_profiling()) dev->gpu_set_pass_label("FinalResolve");
+                if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label("FinalResolve");
                 gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
                 blit(screen_accum, nullptr, nullptr, -1);
             }
@@ -1042,6 +1045,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 if (dev->gpu_profiling())
                     dev->gpu_set_pass_label(cam->game_object && !cam->game_object->name.empty() ? cam->game_object->name.c_str()
                                                                                                 : "Camera");
+                if (gfx::gpu_cost::enabled())
+                    gfx::gpu_cost::set_label(cam->game_object && !cam->game_object->name.empty()
+                                                 ? cam->game_object->name.c_str()
+                                                 : "Camera");
                 gpu_scene_stage.emplace(dev, gfx::Device::GpuStage::SceneDraw);
                 const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
                 int cf = cam->clear_flags;
@@ -1127,6 +1134,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 bind_device_target(in);
                 if (hooks.image_effect) {
                     if (dev && dev->gpu_profiling()) dev->gpu_set_pass_label("PostProcess");
+                    if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label("PostProcess");
                     gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
                     hooks.image_effect(cam, i, in, out);
                 }
@@ -1172,10 +1180,12 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         static profile::Counter* const c_overlay = profile::counter("render: overlay_canvases");
         profile::Scope sc_ov(c_overlay);
         if (dev->gpu_profiling()) dev->gpu_set_pass_label("UiCanvas");
+        if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label("UiCanvas");
         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
         render_overlay_canvases();
     }
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
+    if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label(nullptr);
     if (dev && dev->gpu_profiling()) {
         dev->gpu_set_pass_label(nullptr);
         dev->gpu_frame_end();

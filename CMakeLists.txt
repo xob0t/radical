@@ -603,6 +603,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
             runtime/render/program_source.cpp runtime/render/builtin_cg.cpp
             runtime/core/sha256.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
+  # The Vita GPU time estimate (RADICAL_GPU_COST): GXP cost figures, scaling to the Vita, the per-frame record.
+  radical_add_test(gpu_cost
+    SOURCES tests/render/gpu_cost_test.cpp runtime/gfx/gpu_cost.cpp runtime/gfx/gxm/shader_cache.cpp
+            runtime/core/log.cpp
+    LIBS radical_native_thread BUILD_DIR)
   # Serialized string pooling (UTF-8/UTF-16 comparison, lazy scope, no standalone churn) and empty-array rules.
   radical_add_test(string_pool SOURCES tests/assets/string_pool_test.cpp RUNTIME)
   # Shader parameter layout: vector widths however Unity wrote them.

@@ -25,6 +25,8 @@
         "RADICAL_SYSTEM_LANGUAGE": "English",
         "RUBINITE_TRACE_EXACT": "1"
       },
+      "gpu_cost": {"env": {"RADICAL_GPU_COST_TARGET_SCALE":
+                                    "LightMaskCamera=240x136,ShadowInWaterMaskCamera=120x68,ShadowInPlatformMaskCamera=120x68,PoisonGroundMaskCamera=120x68,CharacterMaskCamera=480x272"}},
       "traces": ["RUB_DET ", "RUB_TRACE "],
       "death": "RUB_TRACE",
       "colab": true,

@@ -44,6 +44,7 @@ inline void sleep_ms(unsigned ms) {
 }
 }  // namespace
 #include "gfx/device.h"
+#include "gfx/gpu_cost.h"
 
 namespace radical::gfx {
 
@@ -373,6 +374,7 @@ class D3DProgram : public Program {
 public:
     uint64_t id = g_next_res_id.fetch_add(1, std::memory_order_relaxed);
     ~D3DProgram() override {
+        if (ps && gpu_cost::enabled()) gpu_cost::forget(this);
         release(vs);
         release(ps);
     }
@@ -444,6 +446,7 @@ public:
     void gpu_stage_end(GpuStage stage) override;
     void gpu_frame_end() override;
     void gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush) override;
+    void gpu_cost_flush() override { cost_poll(true); }
     uint64_t gpu_ring_skipped() const override { return gpu_ring_skipped_; }
     void forget_texture(const D3DTexture* t);
 
@@ -583,6 +586,23 @@ private:
     size_t gpu_read_idx_ = 0;
     uint64_t gpu_ring_skipped_ = 0;
     GpuFrameSlot gpu_ring_[kGpuRingSize];
+
+    // RADICAL_GPU_COST=1 (gfx/gpu_cost.h): an occlusion query around every draw, its samples passed read back once
+    // the frame is done; clears and copies are counted by their area. (Pipeline-statistics queries, which count
+    // pixel-shader invocations, made one shot in witch-first-run-win differ by a level in a few pixels now and then;
+    // occlusion queries replay.)
+    struct CostFrame {
+        int frame = -1;
+        std::vector<gpu_cost::Op> ops;
+        std::vector<ID3D11Query*> queries;  // one per op; null for clears and copies
+        int screen_w = 0, screen_h = 0;
+    };
+    bool cost_enabled_ = false;
+    CostFrame cost_cur_;
+    std::vector<CostFrame> cost_pending_;
+    std::vector<ID3D11Query*> cost_free_;
+    void cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pixels, ID3D11Query* q);
+    void cost_poll(bool wait);
 };
 
 D3D11Device* g_device = nullptr;
@@ -801,6 +821,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
         if (ok) RLOG("d3d11", "GPU timestamp profiling on (RADICAL_GPU_PROFILE=1)");
         else RWARN("d3d11", "RADICAL_GPU_PROFILE=1 requested but timestamp query creation failed");
     }
+    cost_enabled_ = gpu_cost::enabled();
     RLOG("d3d11", "window %dx%d (%s)", width, height, window_mode_.c_str());
     return true;
 }
@@ -869,6 +890,10 @@ void D3D11Device::create_frame_swap_chain() {
 
 D3D11Device::~D3D11Device() {
     if (g_device == this) g_device = nullptr;
+    for (CostFrame& f : cost_pending_)
+        for (ID3D11Query* q : f.queries) release(q);
+    for (ID3D11Query* q : cost_cur_.queries) release(q);
+    for (ID3D11Query* q : cost_free_) release(q);
     for (GpuFrameSlot& slot : gpu_ring_) {
         release(slot.disjoint);
         release(slot.frame_begin);
@@ -1261,6 +1286,11 @@ void D3D11Device::clear(bool color, const float rgba[4], bool depth, float z, bo
             } else {
                 ctx_->ClearRenderTargetView(rtv, rgba);
             }
+            if (cost_enabled_) {
+                const int cw = full ? tw : std::max(0, std::min(viewport_.width, tw)),
+                          ch = full ? th : std::max(0, std::min(viewport_.height, th));
+                cost_op(gpu_cost::OpKind::Clear, nullptr, uint64_t(cw) * uint64_t(ch), nullptr);
+            }
         }
     }
     if (depth || stencil) {
@@ -1592,6 +1622,17 @@ void D3D11Device::draw(const DrawCall& c) {
         cur_raster_ = rs;
         counters().state_changes++;
     }
+    ID3D11Query* cost_q = nullptr;
+    if (cost_enabled_) {
+        if (!cost_free_.empty()) {
+            cost_q = cost_free_.back();
+            cost_free_.pop_back();
+        } else {
+            D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
+            if (FAILED(dev_->CreateQuery(&qd, &cost_q))) cost_q = nullptr;
+        }
+        if (cost_q) ctx_->Begin(cost_q);
+    }
     if (c.index_buffer) {
         auto* ib = static_cast<D3DBuffer*>(c.index_buffer);
         const DXGI_FORMAT fmt = c.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
@@ -1605,10 +1646,86 @@ void D3D11Device::draw(const DrawCall& c) {
     } else {
         ctx_->Draw(c.index_count, c.first_index);
     }
+    if (cost_q) {
+        ctx_->End(cost_q);
+        cost_op(gpu_cost::OpKind::Draw, &c, 0, cost_q);
+    }
     counters().draws++;
 }
 
+void D3D11Device::cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pixels, ID3D11Query* q) {
+    gpu_cost::Op op;
+    op.kind = kind;
+    op.label = gpu_cost::current_label();
+    op.target = color_ ? color_->id : depth_ ? depth_->id : 0;
+    target_size(op.target_w, op.target_h);
+    op.pixels = pixels;
+    if (c) {
+        op.program = gpu_cost::program_index(c->ps);
+        op.blend = c->state.blend.enabled();
+        op.color = c->state.blend.write_mask != 0 && (color_ || !depth_);
+        op.vertices = c->index_count;
+    }
+    cost_cur_.ops.push_back(op);
+    cost_cur_.queries.push_back(q);
+}
+
+void D3D11Device::cost_poll(bool wait) {
+    if (!cost_enabled_) return;
+    if (wait && !cost_cur_.ops.empty()) {
+        cost_cur_.frame = gpu_cost::current_frame();
+        cost_cur_.screen_w = bb_width_;
+        cost_cur_.screen_h = bb_height_;
+        cost_pending_.push_back(std::move(cost_cur_));
+        cost_cur_ = CostFrame{};
+    }
+    // Oldest first; a frame waits until every query of it is in. The queries are read without flushing, so reading
+    // them changes nothing in how the frames are submitted; only at the end, or 64 frames behind, does it wait.
+    size_t done = 0;
+    for (; done < cost_pending_.size(); done++) {
+        CostFrame& f = cost_pending_[done];
+        const bool must = wait || cost_pending_.size() - done > 64;
+        bool ready = true;
+        for (size_t i = 0; i < f.queries.size(); i++) {
+            ID3D11Query* q = f.queries[i];
+            if (!q) continue;
+            UINT64 samples = 0;
+            HRESULT hr;
+            const auto t0 = std::chrono::steady_clock::now();
+            const UINT flags = must ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            while ((hr = ctx_->GetData(q, &samples, sizeof samples, flags)) == S_FALSE && must) {
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) break;
+            }
+            if (hr != S_OK) {
+                if (must) {
+                    RWARN("d3d11", "RADICAL_GPU_COST: a draw's occlusion query never finished; counted as 0 pixels");
+                    f.ops[i].pixels = 0;
+                    cost_free_.push_back(q);
+                    f.queries[i] = nullptr;
+                    continue;
+                }
+                ready = false;
+                break;
+            }
+            f.ops[i].pixels = samples;
+            cost_free_.push_back(q);
+            f.queries[i] = nullptr;
+        }
+        if (!ready) break;
+        gpu_cost::frame_done(f.frame, f.ops, f.screen_w, f.screen_h);
+    }
+    if (done) cost_pending_.erase(cost_pending_.begin(), cost_pending_.begin() + ptrdiff_t(done));
+}
+
 void D3D11Device::present(int vsync) {
+    if (cost_enabled_) {
+        cost_cur_.frame = gpu_cost::current_frame();
+        cost_cur_.screen_w = bb_width_;
+        cost_cur_.screen_h = bb_height_;
+        cost_pending_.push_back(std::move(cost_cur_));
+        cost_cur_ = CostFrame{};
+        cost_poll(false);
+    }
 #ifdef _WIN32
     if (!swap_) return;
     swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
@@ -1853,6 +1970,8 @@ void D3D11Device::copy_texture(Texture* src, Texture* dst) {
     d->ever_used = true;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, s->tex, 0, nullptr);
     counters().copies++;
+    if (cost_enabled_)
+        cost_op(gpu_cost::OpKind::Copy, nullptr, uint64_t(d->desc.width) * uint64_t(d->desc.height), nullptr);
 }
 
 bool D3D11Device::copy_backbuffer(Texture* dst) {
@@ -1865,6 +1984,7 @@ bool D3D11Device::copy_backbuffer(Texture* dst) {
     d->ever_used = true;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, bb_tex_, 0, nullptr);
     counters().copies++;
+    if (cost_enabled_) cost_op(gpu_cost::OpKind::Copy, nullptr, uint64_t(bd.Width) * uint64_t(bd.Height), nullptr);
     return true;
 }
 

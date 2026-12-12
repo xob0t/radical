@@ -446,6 +446,9 @@ public:
     virtual void gpu_frame_end() {}
     virtual void gpu_collect_timings(std::vector<GpuFrameTiming>& /*out*/, bool /*flush*/ = false) {}
     virtual uint64_t gpu_ring_skipped() const { return 0; }
+    // RADICAL_GPU_COST=1 (gfx/gpu_cost.h): hands every frame still waiting for its counts to gpu_cost, waiting for
+    // the GPU if it must. Called at the end of the run.
+    virtual void gpu_cost_flush() {}
 };
 
 // RAII bracket for a Device::GpuStage; zero cost when GPU profiling is off.
