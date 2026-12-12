@@ -23,7 +23,8 @@ internal sealed class RadicalBackend : IEmitBackend
         "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
         "OnAnimatorMove", "OnAnimatorIK",
         "OnTransformParentChanged", "OnTransformChildrenChanged",
-        "OnRectTransformDimensionsChange", "OnCanvasGroupChanged", "OnDidApplyAnimationProperties",
+        "OnRectTransformDimensionsChange", "OnChildRectTransformDimensionsChange", "OnCanvasGroupChanged",
+        "OnDidApplyAnimationProperties",
         "OnParticleSystemStopped",
     };
 

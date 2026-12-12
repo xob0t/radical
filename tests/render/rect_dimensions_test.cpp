@@ -1,7 +1,10 @@
-// Headless tests of OnRectTransformDimensionsChange (render/ui.h), linked against the whole runtime with no managed
-// runtime loaded; a test observer sees which behaviours the message goes to:
-// - a resized RectTransform's behaviours get it, and so do all its child RectTransforms' (a fixed-anchor child whose
-//   own size stays too), and on down only through children whose size changed;
+// Headless tests of the dimension messages (render/ui.h), linked against the whole runtime with no managed runtime
+// loaded; a test observer sees which behaviours each message goes to, in order (Unity's, the conformance probe
+// childdims):
+// - a resized RectTransform's behaviours get OnRectTransformDimensionsChange after those of its child RectTransforms
+//   whose size changed with it (a fixed-size child gets nothing, nor does anything below it);
+// - with the parent's sendChildDimensionsChange on, its behaviours get OnChildRectTransformDimensionsChange after each
+//   child's own message;
 // - nothing goes out when the size didn't change; a behaviour before Awake gets it, a disabled one doesn't;
 // - Animator writes are kept and flushed once per RectTransform;
 // - reparenting a stretched RectTransform under a parent of another size sends it;
@@ -20,13 +23,17 @@ using namespace radical;
 
 int g_failures = 0;
 std::vector<int32_t> g_got;
+std::vector<int32_t> g_child;  // OnChildRectTransformDimensionsChange recipients
 
 void expect(bool ok, const char* what) {
     std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) g_failures++;
 }
 
-void observe(int32_t id) { g_got.push_back(id); }
+void observe(int32_t id, render::DimensionMessage message) {
+    g_got.push_back(message == render::DimensionMessage::Child ? -id : id);
+    if (message == render::DimensionMessage::Child) g_child.push_back(id);
+}
 
 bool got(const MonoBehaviour* mb) { return std::count(g_got.begin(), g_got.end(), mb->instance_id) == 1; }
 
@@ -76,16 +83,20 @@ int main() {
         g_got.clear();
         resize(root.rt, {300, 100});
         expect(got(root.mb), "the resized RectTransform's behaviour gets it");
-        expect(got(fixed.mb), "a fixed-anchor child gets it though its own size stays");
+        expect(!got(fixed.mb), "a fixed-anchor child whose size stays gets nothing");
         expect(got(stretched.mb) && got(under_stretched.mb), "stretched children get it, on down");
-        expect(got(fixed_under_stretched.mb), "a fixed child of a resized child gets it");
+        expect(!got(fixed_under_stretched.mb), "a fixed child of a resized child gets nothing");
         expect(!got(under_fixed.mb) && !got(under_that.mb), "below a child whose size stayed, nothing more");
-        expect(g_got.front() == root.mb->instance_id, "parents first");
+        expect(g_got.size() == 3 && g_got[0] == under_stretched.mb->instance_id &&
+                   g_got[1] == stretched.mb->instance_id && g_got[2] == root.mb->instance_id,
+               "children first, the resized RectTransform last");
+        expect(g_child.empty(), "no parent with sendChildDimensionsChange: no child message");
         g_got.clear();
         resize(root.rt, {300, 100});
         expect(g_got.empty(), "no size change, no message");
 
         g_got.clear();
+        g_child.clear();
         root.mb->did_awake = false;
         stretched.mb->enabled = false;
         resize(root.rt, {320, 100});
@@ -93,6 +104,47 @@ int main() {
         expect(!got(stretched.mb) && got(under_stretched.mb), "a disabled behaviour doesn't; its subtree still does");
         root.mb->did_awake = true;
         stretched.mb->enabled = true;
+    }
+
+    // 1b. OnChildRectTransformDimensionsChange: a parent with sendChildDimensionsChange on hears of its direct
+    //     children's size changes, after each child's own message; a grandchild's change doesn't reach it.
+    {
+        Node parent = node(nullptr, mid, mid, {200, 100});
+        Node child = node(parent.rt, mid, mid, {50, 50});
+        Node stretched = node(parent.rt, lo, hi, {0, 0});
+        Node grandchild = node(child.rt, mid, mid, {10, 10});
+        parent.rt->send_child_dimensions_change = true;
+        g_got.clear();
+        g_child.clear();
+        resize(child.rt, {60, 50});
+        expect(g_got.size() == 2 && g_got[0] == child.mb->instance_id && g_got[1] == -parent.mb->instance_id,
+               "a child resized: its own message, then the parent's child message");
+        g_got.clear();
+        g_child.clear();
+        resize(child.rt, {60, 50});
+        expect(g_got.empty(), "the same size again: nothing");
+        resize(grandchild.rt, {20, 10});
+        expect(g_got.size() == 1 && g_got[0] == grandchild.mb->instance_id && g_child.empty(),
+               "a grandchild resized: the child (no flag) hears nothing");
+        g_got.clear();
+        resize(parent.rt, {300, 100});
+        expect(g_got.size() == 3 && g_got[0] == stretched.mb->instance_id && g_got[1] == -parent.mb->instance_id &&
+                   g_got[2] == parent.mb->instance_id,
+               "the parent resized: the stretched child, the parent's child message, then the parent's own");
+        g_got.clear();
+        g_child.clear();
+        parent.rt->send_child_dimensions_change = false;
+        resize(child.rt, {70, 50});
+        expect(g_child.empty(), "the flag off: no child message");
+        parent.rt->send_child_dimensions_change = true;
+        g_got.clear();
+        g_child.clear();
+        Node small = node(nullptr, mid, mid, {100, 100});
+        Node moved = node(small.rt, lo, hi, {0, 0});
+        g_got.clear();
+        player::set_parent(moved.rt, parent.rt, false);
+        expect(g_got.size() == 2 && g_got[0] == moved.mb->instance_id && g_got[1] == -parent.mb->instance_id,
+               "a stretched RectTransform moved in: its message, then the new parent's child message");
     }
 
     // 2. Animator writes: kept, flushed once per RectTransform, nothing when the size came back.

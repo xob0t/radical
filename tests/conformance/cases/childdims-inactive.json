@@ -1,0 +1,6 @@
+{
+  "probe": "childdims",
+  "case": "inactive",
+  "fps": 50,
+  "xfail": "Unity sends the dimension messages to disabled behaviours and to RectTransforms on inactive GameObjects too; Radical sends them only to enabled behaviours of active ones"
+}

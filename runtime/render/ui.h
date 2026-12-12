@@ -265,17 +265,21 @@ bool rect_contains_screen_point(const RectTransform* rt, const Vector2& screen_p
                                 const Vector4& padding);
 
 // A script set a RectTransform's anchors or sizeDelta, or reparented it (its rect was `before`): when that changed its
-// size, Unity's OnRectTransformDimensionsChange goes at once to its behaviours, to those of its child RectTransforms
-// (all of them), and on down through each child whose size changed too, parents first. TextMeshPro measures its text
-// again on it.
+// size, Unity's dimension messages go out at once, children first (the conformance probe childdims): each child
+// RectTransform whose size changed with it, the same way down; then the RectTransform's own behaviours'
+// OnRectTransformDimensionsChange; then, when its parent's sendChildDimensionsChange is on, the parent's behaviours'
+// OnChildRectTransformDimensionsChange (uGUI's LayoutGroup lays its children out again on it). TextMeshPro measures
+// its text again on the first.
 void rect_transform_resized(RectTransform* rt, const Rect& before);
 // An Animator is about to write a RectTransform's size or anchors: its rect from before the pass's first write is
 // kept, and flush_animated_rect_transforms() (after the animation passes) notifies as above, once per RectTransform.
 void rect_transform_animated(RectTransform* rt);
 void flush_animated_rect_transforms();
-// TEST-ONLY: called with each behaviour's instance id as OnRectTransformDimensionsChange goes to it (also when it has
-// no managed class, as in tests); null turns it off.
-using DimensionsChangeObserver = void (*)(int32_t behaviour_id);
+// Which dimension message: OnRectTransformDimensionsChange, or OnChildRectTransformDimensionsChange.
+enum class DimensionMessage : uint8_t { Self, Child };
+// TEST-ONLY: called with each behaviour's instance id and the message as a dimension message goes to it (also when it
+// has no managed class, as in tests); null turns it off.
+using DimensionsChangeObserver = void (*)(int32_t behaviour_id, DimensionMessage message);
 void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer);
 
 // Reference cleanup hooks called when a Texture, Material, Mesh, or Camera is retired.
