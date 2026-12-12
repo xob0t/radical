@@ -75,8 +75,19 @@ constexpr size_t kNoBudget = SIZE_MAX;
 constexpr size_t kDefaultPreloadBytes = size_t(32) << 20;
 struct OpenOptions {
     // Pages only in the device's fast texture memory (gfx::TextureDesc::fast_memory_only; sceGxm:
-    // CDRAM). A page that doesn't fit there isn't loaded: its draws use the one-frame fallback.
+    // CDRAM). A page that doesn't fit there isn't loaded: its draws use the one-frame fallback, unless
+    // slow_memory_bytes lets it go to slower memory.
     bool pages_fast_memory_only = false;
+    // With pages_fast_memory_only: a page that finds no fast memory, after everything that may go has gone, is made
+    // in the device's slower memory (sceGxm: LPDDR) instead, while the pages there hold at most this many device bytes
+    // (evicted ones count until the GPU is done with them). It stays there while it is drawn, as Unity's Vita player
+    // keeps the pages that don't fit in video memory in main memory: it isn't tried in fast memory again at every
+    // frame, and its draws don't decode its source. Pages there don't count against the budget, which is the fast
+    // memory's; the least recently drawn of them makes room for another. 0: no page goes there.
+    size_t slow_memory_bytes = 0;
+    // Optional, with slow_memory_bytes: whether `bytes` more of slower memory may go to a page now (the host checks
+    // what the CPU's heaps need). Null: always, within slow_memory_bytes.
+    std::function<bool(size_t bytes)> slow_memory_allows;
     // If not empty, the SHA-256 (64 lower-case hex digits) the manifest's bytes must have: the pack
     // must be that version, or it isn't opened. A host that can't pin the folder (the Vita) is given
     // a folder that never changes, and this makes sure it is the one the port meant.
@@ -263,6 +274,10 @@ struct Snapshot {
     uint64_t fallbacks = 0, fallback_failures = 0;  // fallback textures made, and ones that had no memory
     uint64_t reclaims = 0, reclaim_evictions = 0;    // other allocations' calls, and the pages they evicted
     size_t reclaimed = 0;                            // and the device bytes that came back
+    // Pages in slower memory (OpenOptions::slow_memory_bytes): their device bytes now (resident, and evicted ones the
+    // GPU may still read), the most at once, loads there, evictions from there, and pages that found no room there.
+    size_t slow_resident = 0, slow_in_flight = 0, slow_peak = 0;
+    uint64_t slow_loads = 0, slow_evictions = 0, slow_refused = 0;
     int pinned = 0, bad = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
     // Loading ahead.
@@ -313,6 +328,7 @@ struct PageState {
     int pins = 0;
     uint32_t loads = 0;
     size_t device_bytes = 0;      // what the backend allocated for it (0 when not resident)
+    bool slow = false;            // resident in slower memory (OpenOptions::slow_memory_bytes)
     const gfx::Texture* texture = nullptr;
 };
 PageState page_state(int page);

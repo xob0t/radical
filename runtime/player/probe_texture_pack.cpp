@@ -1203,6 +1203,39 @@ void case_nomemory(const std::string& dir) {
     own.objects.clear();
     if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     {
+        // A page with no memory in two frames in a row isn't tried at every frame: the third frame draws from the
+        // fallback kept since the first (not decoded again), and the fourth tries the page again and gets it.
+        Owned ob;
+        Texture2D *sb = stand_in(ob, 0, 0), *rb = decoded(ob, 0, 0);
+        Material* msb = material(ob, sb);
+        Mesh* qb = frame_quad(ob, 0, 3, 3);
+        const auto wantb = draw_now({{qb, material(ob, rb)}});
+        const tp::Snapshot b0 = tp::snapshot();
+        for (int frame = 0; frame < 2; frame++) {
+            gfx::inject_texture_failures(2);  // the page's allocation and its retry
+            draw_now({{qb, msb}});
+            gfx::inject_texture_failures(0);
+            tp::trim();
+        }
+        const tp::Snapshot b1 = tp::snapshot();
+        const uint64_t redb = redirected();
+        const auto third = draw_now({{qb, msb}});
+        const tp::Snapshot b2 = tp::snapshot();
+        tp::trim();
+        const auto fourth = draw_now({{qb, msb}});
+        expect_same("nomemory: after two frames in a row with no memory, the third frame's draw", third, wantb);
+        expect_same("nomemory: ... the fourth frame's draw", fourth, wantb);
+        auto z = [](uint64_t v) { return std::to_string(v); };
+        check(b1.failed_allocations == b0.failed_allocations + 2 && b2.failed_allocations == b1.failed_allocations &&
+                  b1.fallbacks == b0.fallbacks + 1 && b2.fallbacks == b1.fallbacks && redirected() == redb + 1,
+              "nomemory: ... the third frame didn't try the page (" + z(b2.failed_allocations - b0.failed_allocations) +
+                  " failures in all) and drew from the fallback kept since the first (" + z(b2.fallbacks - b0.fallbacks) +
+                  " made); the fourth went to the page");
+        tp::trim();
+    }
+    tp::close();
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
+    {
         // The page and then the fallback's texture fail: this draw can't show the source, but nothing
         // is given up for later draws.
         Owned o2;
@@ -1356,6 +1389,63 @@ void case_reclaim(const std::string& dir) {
 #endif
     tp::trim();
 }
+
+#ifdef __vita__
+// Pages that find no CDRAM go to LPDDR when the pack allows it (OpenOptions::slow_memory_bytes), once, and stay while
+// they are drawn: the next frame loads none of them again and none fails. With a cap smaller than a page, a page finds
+// no room there either and its draws come from the fallback, as before.
+void case_slow(const std::string& dir) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    for (const bool room : {true, false}) {
+        tp::OpenOptions options;
+        options.pages_fast_memory_only = true;
+        options.slow_memory_bytes = room ? size_t(64) << 20 : 1024;
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget, options)) {
+            check(false, "slow: the pack opens");
+            return;
+        }
+        Owned own;
+        std::vector<Draw> pack, ref;
+        for (int k = 0; k < kSources; k++) {
+            Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+            Mesh* m = frame_quad(own, 0, float(2 + 15 * k), 2);
+            pack.push_back({m, material(own, s)});
+            ref.push_back({m, material(own, r)});
+        }
+        const auto want = draw_now(ref);
+        tp::trim();
+        gfx::gxm::limit_cdram_for_tests(1);  // CDRAM full
+        const tp::Snapshot s0 = tp::snapshot();
+        const auto first = draw_now(pack);
+        tp::trim();
+        const tp::Snapshot s1 = tp::snapshot();
+        const auto second = draw_now(pack);
+        tp::trim();
+        const tp::Snapshot s2 = tp::snapshot();
+        gfx::gxm::limit_cdram_for_tests(0);
+        const std::string tag = room ? "slow: with CDRAM full and room in LPDDR" : "slow: with CDRAM full and no room in LPDDR";
+        expect_same(tag + ", every page drawn", first, want);
+        expect_same(tag + ", ... and in the next frame", second, want);
+        size_t slow_pages = 0;
+        for (int k = 0; k < kSources; k++) slow_pages += tp::page_state(k * kPagesPerSource).slow;
+        const std::string figures = z(s1.slow_loads - s0.slow_loads) + " pages loaded in LPDDR, " + z(slow_pages) +
+                                    " there now; " + z(s1.failed_allocations - s0.failed_allocations) + " + " +
+                                    z(s2.failed_allocations - s1.failed_allocations) + " failed allocations, " +
+                                    z(s2.loads - s1.loads) + " loads in the next frame, " +
+                                    z(s2.slow_refused - s0.slow_refused) + " refused there; " + z(s2.slow_resident) +
+                                    " bytes there";
+        if (room)
+            check(s1.slow_loads - s0.slow_loads == uint64_t(kSources) && slow_pages == size_t(kSources) &&
+                      s2.failed_allocations == s0.failed_allocations && s2.loads == s1.loads && s2.slow_resident > 0,
+                  tag + ": the pages went there once and stayed: " + figures);
+        else
+            check(s2.slow_loads == s0.slow_loads && slow_pages == 0 && s1.failed_allocations > s0.failed_allocations &&
+                      s2.slow_refused > s0.slow_refused,
+                  tag + ": no page went there, their draws came from the fallback: " + figures);
+        tp::close();
+    }
+}
+#endif
 
 // Finding 3 of radical#26: a budget of 0 is a cache of no capacity, not no budget.
 void case_zero(const std::string& dir) {
@@ -2689,6 +2779,12 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
         case_reclaim(dir);
         tp::log_run_end();
     }
+#ifdef __vita__
+    if (want("slow")) {
+        case_slow(dir);
+        tp::log_run_end();
+    }
+#endif
     if (want("check")) case_check(dir);
     if (want("close")) case_close(dir);
     tp::close();

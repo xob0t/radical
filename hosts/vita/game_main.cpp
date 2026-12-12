@@ -42,6 +42,9 @@
 //                             (default 16, and then a budget of at least 4 MiB; one given is kept whole)
 //     texture_preload <MiB>   the C heap the pack's worker may hold for pages it reads ahead, 0 to 4095 (default 32;
 //                             0: no loading ahead; render/texture_pack.h). A manifest without page groups reads none.
+//     texture_slow <MiB>      with the auto budget, the main memory (LPDDR) pages that find no CDRAM may take, where
+//                             they stay while they are drawn, 0 to 4095 (default 64; 0: none, such a page is drawn from
+//                             its source; render/texture_budget.h)
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //     env NAME=VALUE          default environment variables from the pack's vita.env (applied in order via
 //                             setenv(..., 1), so later lines in radical-game.txt and any env line in run.txt win)
@@ -190,6 +193,7 @@ struct Config {
     std::string texture_budget = "auto";
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
+    std::string texture_slow;     // "": the default (texture_budget::kDefaultSlowMiB)
     int frames = 0;
     bool clear_saves = false;
     std::string save_root;
@@ -235,6 +239,7 @@ bool read_config(const char* path, Config& c, bool is_run_txt = false) {
         else if (key == "texture_budget") c.texture_budget = value;
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
+        else if (key == "texture_slow") c.texture_slow = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
         else if (is_run_txt && key == "clear_saves") c.clear_saves = value == "1";
         else if (is_run_txt && key == "save_root") c.save_root = value;
@@ -991,9 +996,11 @@ void add_heap_columns() {
 //   the CDRAM textures can still get once GXM is up (gfx::gxm::FreeMemory::cdram_for_textures: free in GXM's CDRAM
 //   heap, plus the kernel's free CDRAM in whole heap blocks), less texture_reserve for what the game makes later (its
 //   render targets and its other textures); render/texture_budget.h says what happens when little is left.
-// With the auto budget the pages go in CDRAM only. Other textures go to LPDDR when CDRAM is full, but LPDDR is the
-// kernel's user memory, which the C heap's arena and the GC heap grow into, so pages there would take it from the game:
-// a page that finds no CDRAM isn't loaded, and its draws use the one-frame fallback (texture_pack.h). And the game
+// With the auto budget the pages go in CDRAM. Other textures go to LPDDR when CDRAM is full, but LPDDR is the
+// kernel's user memory, which the C heap's arena and the GC heap grow into, so pages there take it from the game: a
+// page that finds no CDRAM goes to LPDDR only up to texture_slow and while the kernel keeps enough user memory free
+// (texture_budget::slow_allows), and stays there while it is drawn; otherwise its draws use the fallback, its source
+// decoded (texture_pack.h). And the game
 // comes first: while the pack is open, a texture or render target that finds no CDRAM evicts pages no pending draw
 // needs, then tries again (gfx::reclaim_memory). A texture_budget in MiB places pages as other textures are placed.
 // False if a pack is named and can't be opened, or the settings are bad: the run stops rather than draw untextured.
@@ -1011,6 +1018,8 @@ bool open_texture_pack() {
     if (const char* e = std::getenv("RADICAL_TEXTURE_RESERVE")) reserve = e;
     std::string preload = g_config.texture_preload;
     if (const char* e = std::getenv("RADICAL_TEXTURE_PRELOAD")) preload = e;
+    std::string slow = g_config.texture_slow;
+    if (const char* e = std::getenv("RADICAL_TEXTURE_SLOW")) slow = e;
     if (manifest.empty() || manifest == "none") {
         RLOG("host", "no texture pack (%s): sources the game decodes are decoded whole", manifest.empty() ? "none named" : where);
         return true;
@@ -1044,6 +1053,12 @@ bool open_texture_pack() {
         RERROR("host", "texture_preload: %s; expected a whole number of MiB, 0 to %llu", why.c_str(), (unsigned long long)max);
         return false;
     }
+    uint64_t slow_mib = tb::kDefaultSlowMiB;
+    if (!slow.empty() && !tb::parse_mib(slow, max, slow_mib, why)) {
+        RERROR("host", "texture_slow: %s; expected a whole number of MiB, 0 to %llu", why.c_str(), (unsigned long long)max);
+        return false;
+    }
+    if (!automatic && !slow.empty()) RWARN("host", "texture_slow is for the auto budget: texture_budget %s ignores it", budget.c_str());
     if (!automatic && reserve_given) RWARN("host", "texture_reserve is for the auto budget: texture_budget %s ignores it", budget.c_str());
     if (!gfx::device()) {
         RERROR("host", "no GXM device for the texture pack");
@@ -1056,7 +1071,9 @@ bool open_texture_pack() {
         const tb::Automatic a = tb::automatic(f.cdram_for_textures, reserve_mib, reserve_given);
         bytes = a.bytes;
         how = "auto: CDRAM for textures less the " + std::to_string(reserve_mib) + " MiB " +
-              (reserve_given ? "reserve asked for" : "default reserve") + ", pages in CDRAM only";
+              (reserve_given ? "reserve asked for" : "default reserve") +
+              (slow_mib ? ", pages in CDRAM, or up to " + std::to_string(slow_mib) + " MiB of them in LPDDR when it is full"
+                        : std::string(", pages in CDRAM only"));
         if (a.floored)
             RWARN("host", "texture budget: only %.1f MiB of CDRAM is free past the default %llu MiB reserve; using %.0f MiB "
                   "(the reserve is that much smaller; pages go back when the game needs the memory)",
@@ -1078,6 +1095,12 @@ bool open_texture_pack() {
          mib(double(f.kernel_cdram)), mib(double(f.kernel_user)));
     render::texture_pack::OpenOptions options;
     options.pages_fast_memory_only = automatic;
+    if (automatic) {
+        options.slow_memory_bytes = size_t(slow_mib << 20);
+        options.slow_memory_allows = [](size_t bytes) {
+            return tb::slow_allows(gfx::gxm::free_memory().kernel_user, bytes);
+        };
+    }
     options.manifest_sha256 = digest;
     options.preload_bytes = size_t(preload_mib << 20);
     options.cache_dir = g_out;
