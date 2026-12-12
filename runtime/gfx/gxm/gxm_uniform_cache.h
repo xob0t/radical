@@ -245,6 +245,79 @@ inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes, const std::vec
     return gaps;
 }
 
+// One step of a program's uniform pack recipe: the default uniform buffer written in one pass, front to back.
+struct PackOp {
+    enum Kind : uint8_t { Zero, F32, F16 };
+    uint16_t dst_off = 0;
+    uint16_t src_off = 0;  // F32 and F16: in the constant slot
+    uint16_t count = 0;    // Zero and F32: bytes; F16: floats
+    uint8_t slot = 0;      // F32 and F16
+    uint8_t kind = Zero;
+};
+
+// The recipe for a buffer of ub_bytes written by the direct F32 and F16 uniforms and zeroed in the gaps between
+// them: their steps sorted by where they write. Empty when they overlap or don't tile [0, ub_bytes) exactly, as
+// the general pack then handles it. need[slot] gets the bytes the recipe reads from each slot (its F32 and F16
+// sources' ends), so a pack whose slots hold at least that much needs no per-step bounds checks.
+inline std::vector<PackOp> build_pack_recipe(size_t ub_bytes, const std::vector<DirectUniform>& f32,
+                                             const std::vector<DirectF16Uniform>& f16,
+                                             const std::vector<ZeroGap>& gaps, uint32_t* need, size_t need_slots) {
+    std::vector<PackOp> ops;
+    for (size_t i = 0; i < need_slots; ++i) need[i] = 0;
+    if (ub_bytes == 0 || ub_bytes > 65535u) return ops;
+    for (const ZeroGap& g : gaps) ops.push_back({g.off, 0, g.bytes, 0, PackOp::Zero});
+    for (const DirectUniform& d : f32) {
+        if (d.slot >= need_slots) return {};
+        ops.push_back({d.dst_off, d.src_off, d.bytes, d.slot, PackOp::F32});
+        need[d.slot] = std::max<uint32_t>(need[d.slot], uint32_t(d.src_off) + d.bytes);
+    }
+    for (const DirectF16Uniform& h : f16) {
+        if (h.slot >= need_slots) return {};
+        ops.push_back({h.dst_off, h.src_off, h.floats, h.slot, PackOp::F16});
+        need[h.slot] = std::max<uint32_t>(need[h.slot], uint32_t(h.src_off) + uint32_t(h.floats) * 4u);
+    }
+    std::sort(ops.begin(), ops.end(), [](const PackOp& a, const PackOp& b) { return a.dst_off < b.dst_off; });
+    size_t at = 0;
+    for (const PackOp& o : ops) {
+        const size_t bytes = o.kind == PackOp::F16 ? size_t(o.count) * 2u : size_t(o.count);
+        if (o.dst_off != at || bytes == 0) {
+            for (size_t i = 0; i < need_slots; ++i) need[i] = 0;
+            return {};
+        }
+        at += bytes;
+    }
+    if (at != ub_bytes) {
+        for (size_t i = 0; i < need_slots; ++i) need[i] = 0;
+        return {};
+    }
+    return ops;
+}
+
+// Writes a buffer by its recipe. src[slot] is the slot's bytes; the caller has checked each holds need[slot].
+// The bytes are the general pack's: zeros in the gaps, F32 copied, F16 converted by f32_to_f16.
+inline void pack_by_recipe(uint8_t* dst, const PackOp* ops, size_t n, const uint8_t* const* src) {
+    for (size_t i = 0; i < n; ++i) {
+        const PackOp& o = ops[i];
+        uint8_t* d = dst + o.dst_off;
+        if (o.kind == PackOp::F32) {
+            const uint8_t* s = src[o.slot] + o.src_off;
+            size_t k = 0;
+            for (; k + 16 <= o.count; k += 16) std::memcpy(d + k, s + k, 16);
+            for (; k < o.count; k += 4) std::memcpy(d + k, s + k, 4);
+        } else if (o.kind == PackOp::F16) {
+            const uint8_t* s = src[o.slot] + o.src_off;
+            for (unsigned k = 0; k < o.count; ++k) {
+                float f;
+                std::memcpy(&f, s + size_t(k) * 4, 4);
+                const uint16_t h = f32_to_f16(f);
+                std::memcpy(d + size_t(k) * 2, &h, 2);
+            }
+        } else {
+            std::memset(d, 0, o.count);
+        }
+    }
+}
+
 // Per-stage bound default uniform buffer identity within an active GXM scene.
 // Cleared on begin_scene(), clear(), and whenever sceGxmSet*Program changes the bound program.
 // When matches() returns true, the previously reserved default uniform buffer for the bound

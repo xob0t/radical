@@ -151,6 +151,74 @@ void test_bound_ub_state() {
     CHECK(!st.matches1(1, 100));
 }
 
+// The general pack the device keeps for buffers without a recipe (or slots too short for it): gaps zeroed, F32
+// copied, F16 converted, each clamped to what its slot holds.
+void general_pack(uint8_t* dst, size_t ub_bytes, const std::vector<DirectUniform>& f32,
+                  const std::vector<DirectF16Uniform>& f16, const std::vector<ZeroGap>& gaps,
+                  const std::vector<uint8_t>* slots) {
+    std::memset(dst, 0xAB, ub_bytes);
+    for (const ZeroGap& g : gaps) std::memset(dst + g.off, 0, g.bytes);
+    for (const DirectUniform& d : f32) std::memcpy(dst + d.dst_off, slots[d.slot].data() + d.src_off, d.bytes);
+    for (const DirectF16Uniform& h : f16) {
+        for (unsigned k = 0; k < h.floats; ++k) {
+            float f;
+            std::memcpy(&f, slots[h.slot].data() + h.src_off + size_t(k) * 4, 4);
+            const uint16_t v = f32_to_f16(f);
+            std::memcpy(dst + h.dst_off + size_t(k) * 2, &v, 2);
+        }
+    }
+}
+
+void test_pack_recipe() {
+    // A sprite's vertex buffer: two matrices from two slots, two colours, a float2 and its padding, and a half4.
+    std::vector<DirectUniform> f32 = {
+        {0, 0, 64, 1, 0},    // unity_ObjectToWorld
+        {64, 0, 64, 2, 0},   // unity_MatrixVP
+        {128, 16, 16, 0, 0}, // _Color
+        {144, 48, 16, 0, 0}, // _RendererColor
+        {160, 32, 8, 0, 0},  // _Flip
+    };
+    std::vector<DirectF16Uniform> f16 = {{176, 64, 4, 0, 0}};
+    coalesce_direct_uniforms(f32);
+    coalesce_direct_f16_uniforms(f16);
+    const size_t ub = 192;
+    const std::vector<ZeroGap> gaps = compute_ub_zero_gaps(ub, f32, f16);
+    CHECK(gaps.size() == 2);  // [168, 176) and [184, 192)
+    uint32_t need[16];
+    const std::vector<PackOp> ops = build_pack_recipe(ub, f32, f16, gaps, need, 16);
+    CHECK(ops.size() == 8);
+    CHECK(need[0] == 80 && need[1] == 64 && need[2] == 64 && need[3] == 0);
+    for (size_t i = 1; i < ops.size(); ++i) CHECK(ops[i - 1].dst_off < ops[i].dst_off);
+
+    std::vector<uint8_t> slots[3];
+    for (int s = 0; s < 3; ++s) {
+        slots[s].resize(96);
+        for (size_t i = 0; i < slots[s].size(); i += 4) {
+            const float f = float(s * 100 + int(i)) * 0.37f - 5.0f;
+            std::memcpy(slots[s].data() + i, &f, 4);
+        }
+    }
+    uint8_t want[192], got[192];
+    general_pack(want, ub, f32, f16, gaps, slots);
+    std::memset(got, 0xCD, sizeof got);
+    const uint8_t* src[16] = {slots[0].data(), slots[1].data(), slots[2].data()};
+    pack_by_recipe(got, ops.data(), ops.size(), src);
+    CHECK(std::memcmp(want, got, ub) == 0);
+
+    // Not tiling the buffer (an overlap, or a write past its end): no recipe.
+    std::vector<DirectUniform> overlap = {{0, 0, 32, 0, 0}, {16, 32, 32, 0, 0}};
+    CHECK(build_pack_recipe(48, overlap, {}, {}, need, 16).empty());
+    CHECK(need[0] == 0);
+    std::vector<DirectUniform> past = {{0, 0, 64, 0, 0}};
+    CHECK(build_pack_recipe(48, past, {}, {}, need, 16).empty());
+    // A slot past the table: no recipe.
+    std::vector<DirectUniform> far_slot = {{0, 0, 16, 20, 0}};
+    CHECK(build_pack_recipe(16, far_slot, {}, {}, need, 16).empty());
+    // Everything direct (no gaps): one step per uniform.
+    std::vector<DirectUniform> whole = {{0, 0, 16, 0, 0}, {16, 16, 16, 1, 0}};
+    CHECK(build_pack_recipe(32, whole, {}, compute_ub_zero_gaps(32, whole, {}), need, 16).size() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -158,6 +226,7 @@ int main() {
     test_f32_to_f16_and_probe();
     test_coalesce_and_zero_gaps();
     test_bound_ub_state();
+    test_pack_recipe();
     if (g_failures == 0) {
         std::printf("PASS: gxm_uniform_cache_test\n");
         return 0;

@@ -436,15 +436,16 @@ struct ScopedGpuStage {
 // What the backend did, for the stats log. Backends keep these up to date.
 struct Counters {
     uint64_t draws = 0;            // draw() calls that reached the GPU API
+    uint64_t state_changes = 0;    // actual D3D/GPU *Set* state calls issued (after state caching)
+    uint64_t texture_binds = 0;    // actual SRV texture bind calls issued
+    uint64_t cb_uploads = 0;       // actual constant-buffer Map/Unmap uploads issued
+    // (The four above share a cache line: every draw updates them.)
     uint64_t buffers_created = 0;  // create_buffer() calls that made a buffer
     uint64_t buffer_writes = 0;    // update_buffer() and write_buffer() calls
     uint64_t buffer_write_bytes = 0;
     int64_t buffers_live[2] = {0, 0};      // by BufferKind
     int64_t buffer_bytes_live[2] = {0, 0}; // by BufferKind, as allocated on the device
     uint64_t rt_switches = 0;      // OMSetRenderTargets / render-target binds
-    uint64_t state_changes = 0;    // actual D3D/GPU *Set* state calls issued (after state caching)
-    uint64_t texture_binds = 0;    // actual SRV texture bind calls issued
-    uint64_t cb_uploads = 0;       // actual constant-buffer Map/Unmap uploads issued
     uint64_t copies = 0;           // copy_texture and copy_backbuffer calls
     uint64_t texture_renames = 0;       // uploads to a texture draws in flight read, given fresh memory instead of a wait
     uint64_t texture_rename_waits = 0;  // such uploads that waited for the GPU instead (gxm::may_rename_upload said no)
