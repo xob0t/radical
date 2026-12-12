@@ -3,10 +3,13 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <unordered_set>
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/platform.h"
+#include "core/profile.h"
 #include "core/sha256.h"
 #include "player/first_use.h"
 #include "player/player.h"
@@ -620,8 +623,33 @@ gfx::Texture* Texture2D::gpu() { return gpu_upload(false, false); }
 
 gfx::Texture* Texture2D::prewarm_gpu() { return gpu_upload(true, true); }
 
+namespace {
+// A texture's first upload (its source read, substituted, decoded and put on the device) is lazy work that lands in
+// whichever frame first draws it: timed on its own, and named in the log when it is slow, so a hitch says which
+// texture it was.
+struct FirstUploadTimer {
+    FirstUploadTimer(const Texture2D& tex, bool prewarm) : t(tex), optional(prewarm) {}
+    const Texture2D& t;
+    const bool optional;
+    const double t0 = platform::now();
+    profile::Scope scope{counter()};
+    static profile::Counter* counter() {
+        static profile::Counter* const c = profile::counter("render: texture first upload");
+        return c;
+    }
+    ~FirstUploadTimer() {
+        const double ms = (platform::now() - t0) * 1000;
+        if (ms >= 4)
+            RLOG("texture", "frame %d: '%s' (%dx%d) first upload%s took %.1f ms", int(player::state.frame_count),
+                 t.name.c_str(), t.width, t.height, optional ? " (prewarm)" : "", ms);
+    }
+};
+}  // namespace
+
 gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     const bool optional_prewarm = fast_memory_only || no_reclaim;
+    std::optional<FirstUploadTimer> first_upload;
+    if (pack_source >= 0 || (source && !source_loaded) || dirty) first_upload.emplace(*this, optional_prewarm);
     if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) {
         if (gfx::Device* dev = device(); dev && !readable) {
