@@ -6,7 +6,14 @@
   </picture>
 </p>
 
-Radical is an open, Unity-compatible runtime for PS Vita and PC. It loads a game's original Unity data and runs the game's own code.
+Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
+
+## Why not just use Unity?
+
+- **Unity can't build for the Vita any more.** The last version that can is Unity 2018.2. Games made with newer Unity, such as Unity 6, can't be exported to the Vita at all. Porting one the usual way means downgrading the whole project to 2018 and rebuilding it with Unity's closed Vita engine and Sony's SDK.
+- **Radical runs the game as it shipped.** No downgrade, no Unity project and no Unity Vita module: it reads the game's own Unity 6 files directly and builds with the open-source Vita toolchain.
+- **The engine is open, so it can be fixed for the Vita.** When a game is slow or broken on the Vita's small CPU and memory, we change the engine itself: shaders compiled ahead of time, textures packed for the Vita, loading work kept out of gameplay frames.
+- **One fix helps every game.** Engine improvements carry over to every game ported with Radical; game-specific changes stay in each game's port.
 
 ## What runs
 
@@ -23,7 +30,7 @@ This repository contains no game files. Radical reads your own copy of the game 
 
 Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run) or [PS Vita](docs/vita-game.md).
 
-[Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md) · [Brand guide](docs/brand/guidelines.md)
+[Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
 ## Licence
 
