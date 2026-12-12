@@ -2430,14 +2430,20 @@ void invalidate_tilemap_geometry() {
 
 void forget_sprite_in_tilemaps(const Sprite* s) {
     if (!s) return;
+    forget_sprites_in_tilemaps({s});
+}
+
+void forget_sprites_in_tilemaps(const std::vector<const Sprite*>& sorted) {
+    if (sorted.empty()) return;
+    auto gone = [&sorted](const Sprite* sp) { return sp && std::binary_search(sorted.begin(), sorted.end(), sp); };
     for (Object* o : objects_of_class_raw(ClassID::Tilemap)) {
         auto* tm = static_cast<Tilemap*>(o);
         bool hit = false;
         for (Sprite*& sp : tm->sprites)
-            if (sp == s) sp = nullptr, hit = true;
+            if (gone(sp)) sp = nullptr, hit = true;
         for (auto& a : tm->anims)
             for (Sprite*& sp : a.sprites)
-                if (sp == s) sp = nullptr, hit = true;
+                if (gone(sp)) sp = nullptr, hit = true;
         if (hit) tm->touch_all();
     }
     // Chunk runs keep the sprite (for its secondary textures) and its textures: drop them all.

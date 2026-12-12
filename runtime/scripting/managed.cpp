@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -734,9 +735,14 @@ bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vect
     if (il2cpp::il2cpp_gc_is_disabled && il2cpp::il2cpp_gc_is_disabled()) return false;
     if (candidates.empty()) return true;
 
-    // Finish any in-progress incremental mark cycle before demoting so a wrapper already marked during an earlier
-    // incremental slice is not falsely retained across the probe collection.
-    if (il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_is_incremental()) il2cpp::il2cpp_gc_collect(0);
+    // A wrapper an unfinished incremental cycle marked while it was still strong isn't kept by that mark: the probe's
+    // il2cpp_gc_collect (Boehm's GC_gcollect, GC_try_to_collect_inner) first finishes the cycle in progress, then
+    // clears every mark and marks the whole heap again before it clears weak links. Collecting once before the
+    // demotion as well only doubled the stop (a full collection each, 300+ ms on the Vita at every scene change).
+    // RADICAL_UNLOAD_SINGLE_GC=0 brings that collection back, for A/B runs (docs/engine-switches.md).
+    static const bool single_gc = env_switch("RADICAL_UNLOAD_SINGLE_GC", true);
+    if (!single_gc && il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_is_incremental())
+        il2cpp::il2cpp_gc_collect(0);
 
     std::vector<WeakProbe> probes;
     demote_wrappers_to_weak(candidates, probes, survived_out);
