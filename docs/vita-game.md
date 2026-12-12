@@ -182,7 +182,7 @@ Real PS Vita storage (`ux0:`) has multi-millisecond read latency, and `sceKernel
 - Do not call `sceNpInit`: `SceNpTrophy` does not require it, and initializing the NP manager stalls a core on real hardware.
 - `RADICAL_TROPHY_SETUP_TIMEOUT` (default 15 s; `0` waits indefinitely) aborts a stuck setup dialog and continues without trophies.
 
-## Browser VPK builder base (`tools/web-builder`, API `web_builder: 5`)
+## Browser VPK builder base (`tools/web-builder`, API `web_builder: 6`)
 
 *(Frozen to bug fixes only; see `AGENTS.md`.)*
 
@@ -190,6 +190,7 @@ Generic building blocks under `tools/web-builder/` let game ports package self-c
 - `export_base.py`: verifies the `vpk` stage provenance chain, extracts `eboot.bin`, `param.sfo`, `cg/` and the pre-compiled GXP shader cache (`shader-cache.bin`, named in the base's `radical-game.txt`), copies requested type-tree schemas, generates a self-contained `app0:/` `radical-game.txt`, and writes `base-manifest.json`.
 - `zip_stream.js` & `worker_helpers.js`: streaming 32-bit `ZIP_STORED` writer and Pyodide Web Worker helpers.
 - `trp.py` & `livearea.py`: `TROPHY.TRP` v2 packager and `style="a1"` LiveArea XML/indexed-PNG helpers.
+- `base_crypto.py` & `base_crypto.js`: an optional encrypted base. A port that serves files made from the game (the eboot, which has the game's code compiled in; lists of the game's assets) encrypts them at staging (`encrypt_base()`), and the page decrypts them with WebCrypto. The key comes from the player's own game files: an HMAC-SHA-256 of each file the manifest's `encryption.key_files` names (the whole file, so not the plain SHA-256 a game pack publishes as its pin), fed to HKDF-SHA-256 with a fixed salt and info string. Each file is AES-256-GCM in 1 MiB chunks under its own HKDF subkey (a random 16-byte salt per file), each chunk authenticated with the header, its index, a last-chunk flag and the file's path. A published 16-byte key check (HKDF with another info string) tells "wrong game files" (`BaseCryptoError` kind `wrong-key`) from a damaged or altered file (`damaged`). Such a `base-manifest.json` is format 2: encrypted entries keep the plaintext's `path`, `size` and `sha256` (what goes into the VPK) and gain `encrypted` (the served `<path>.enc`), so a page that can't decrypt refuses the base. It keeps the files from visitors without the game; it doesn't keep them from anyone who has that build, who can derive the key. The formats are in `base_crypto.py`'s docstring.
 
 Self-contained `app0:/` data paths work through the same read-only `sceIoOpen` / `sceIoPread` / `sceIoDopen` paths as `ux0:radical-data/`, while saves and caches stay under writable `ux0:data/`.
 
