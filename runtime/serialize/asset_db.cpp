@@ -39,7 +39,12 @@ SerializedFile* AssetDatabase::file(const std::string& name) {
     auto it = files_.find(key);
     if (it != files_.end()) return it->second.get();
     if (missing_.count(key)) return nullptr;
-    std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, name));
+    std::unique_ptr<IFile> f;
+    if (!overlay_dir_.empty()) {
+        f = fs_.open(join_path(overlay_dir_, name));
+        if (f) RLOG("serialize", "%s: from the overlay %s", name.c_str(), overlay_dir_.c_str());
+    }
+    if (!f) f = fs_.open(join_path(data_dir_, name));
     if (!f) {
         missing_[key] = true;
         return nullptr;

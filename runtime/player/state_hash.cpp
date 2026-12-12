@@ -22,6 +22,7 @@ namespace radical::player::state_hash {
 
 bool g_on = false;
 bool g_fixed = false;
+KeyBy g_key = KeyBy::Id;
 
 namespace {
 
@@ -63,6 +64,32 @@ struct WorldPose {
 };
 std::vector<WorldPose> g_world;  // by Object::slot
 uint32_t g_stamp = 0;
+
+// FNV-1a of a GameObject's path from the root (names joined by '/'), kept for one record like the world poses.
+struct PathHash {
+    uint32_t h = 0;
+    uint32_t stamp = 0;
+};
+std::vector<PathHash> g_paths;  // by Object::slot
+
+uint32_t fnv(uint32_t h, const std::string& s) {
+    for (unsigned char c : s) h = (h ^ c) * 16777619u;
+    return h;
+}
+
+uint32_t path_hash(const Transform* t) {
+    if (t->slot >= g_paths.size()) g_paths.resize(size_t(t->slot) + 1024);
+    if (g_paths[t->slot].stamp == g_stamp) return g_paths[t->slot].h;
+    uint32_t h = t->parent ? fnv(path_hash(t->parent), "/") : 2166136261u;
+    h = fnv(h, t->game_object ? t->game_object->name.str() : std::string("?"));
+    g_paths[t->slot] = {h, g_stamp};
+    return h;
+}
+
+uint32_t path_hash_of(const GameObject* go) {
+    const Transform* t = go ? go->transform() : nullptr;
+    return t ? path_hash(t) : 0;
+}
 
 const WorldPose& world_pose(const Transform* t) {
     if (t->slot >= g_world.size()) g_world.resize(size_t(t->slot) + 1024);
@@ -114,6 +141,7 @@ void collect() {
             Entry e;
             e.kind = Kind::GameObject;
             e.id = go->instance_id;
+            if (g_key == KeyBy::Path) e.path = path_hash(t);
             e.add_float(w.p.x), e.add_float(w.p.y), e.add_float(w.p.z);
             e.add_float(w.r.x), e.add_float(w.r.y), e.add_float(w.r.z), e.add_float(w.r.w);
             e.add_float(w.s.x), e.add_float(w.s.y), e.add_float(w.s.z);
@@ -128,6 +156,7 @@ void collect() {
             Entry e;
             e.kind = Kind::Rigidbody2D;
             e.id = rb->instance_id;
+            if (g_key == KeyBy::Path) e.path = path_hash_of(rb->game_object);
             const physics2d::Pose pose = physics2d::body_pose(rb);
             const Vector2 v = physics2d::body_velocity(rb);
             e.add_float(pose.x), e.add_float(pose.y), e.add_float(pose.angle);
@@ -142,13 +171,15 @@ void collect() {
             if (!live(a) || !a->enabled || !a->game_object || !a->game_object->active_in_hierarchy()) continue;
             struct Ctx {
                 int32_t id;
-            } ctx{a->instance_id};
+                uint32_t path;
+            } ctx{a->instance_id, g_key == KeyBy::Path ? path_hash_of(a->game_object) : 0u};
             anim::peek_layer_states(
                 a,
                 [](void* c, int32_t layer, int32_t full_path_hash, float time) {
                     Entry e;
                     e.kind = Kind::Animator;
                     e.id = static_cast<Ctx*>(c)->id;
+                    e.path = static_cast<Ctx*>(c)->path;
                     e.sub = layer;
                     e.add(uint32_t(full_path_hash));
                     e.add_float(time);
@@ -157,7 +188,7 @@ void collect() {
                 &ctx);
         }
     }
-    sort_entries(g_entries);
+    sort_entries(g_entries, g_key);
 }
 
 const GameObject* owner_of(const Entry& e) {
@@ -176,6 +207,12 @@ void init(const std::string& run_dir) {
     g_fixed = std::strcmp(v, "fixed") == 0;
     if (!g_fixed && std::strcmp(v, "1") != 0) {
         RWARN("state", "RADICAL_STATE_HASH=%s: expected 1 or fixed; using 1", v);
+    }
+    if (const char* k = std::getenv("RADICAL_STATE_HASH_KEY"); k && *k) {
+        if (std::strcmp(k, "path") == 0)
+            g_key = KeyBy::Path;
+        else if (std::strcmp(k, "id") != 0)
+            RWARN("state", "RADICAL_STATE_HASH_KEY=%s: expected id or path; using id", k);
     }
     if (const char* d = std::getenv("RADICAL_STATE_HASH_DETAIL")) {
         for (const char* p = d; *p;) {
@@ -198,14 +235,15 @@ void init(const std::string& run_dir) {
         return;
     }
     g_on = true;
-    RLOG("state", "state hash on (%s): %s", g_fixed ? "every frame and FixedUpdate step" : "every frame", path.c_str());
+    RLOG("state", "state hash on (%s, keyed by %s): %s", g_fixed ? "every frame and FixedUpdate step" : "every frame",
+         g_key == KeyBy::Path ? "path" : "instance id", path.c_str());
 }
 
 void record(int frame, int step) {
     if (!g_file) return;
     const double t0 = platform::now();
     collect();
-    const uint64_t h = hash_entries(g_entries);
+    const uint64_t h = hash_entries(g_entries, g_key);
     const std::string line = state_line(frame, step, h, g_entries.size());
     std::fputs(line.c_str(), g_file);
     std::fputc('\n', g_file);
@@ -224,6 +262,7 @@ void shutdown() {
     std::fclose(g_file);
     g_file = nullptr;
     g_on = g_fixed = false;
+    g_key = KeyBy::Id;
     if (!g_ms.empty()) {
         double sum = 0;
         for (float v : g_ms) sum += v;
