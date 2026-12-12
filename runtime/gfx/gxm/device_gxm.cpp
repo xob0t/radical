@@ -747,6 +747,7 @@ private:
                                         uint8_t (&fallback_stream_of)[17], const uint8_t*& out_stream_of,
                                         uint8_t& out_stream_count);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
+    void pack_uniforms_general(int s, const GxmProgram* p, void* gpu_dst);
     bool make_internal_programs();
     std::unique_ptr<GxmProgram> internal_program(Stage stage, const char* source);
 
@@ -3036,6 +3037,92 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
     }
 }
 
+// The general pack: the zero gaps (or the whole buffer, when a slot holds less than the direct uniforms read),
+// the direct F32 and F16 uniforms clamped to their slots, and the others through sceGxmSetUniformDataF. Out of
+// line, so draw()'s common path (the recipe) keeps a small frame.
+__attribute__((noinline)) void GxmDevice::pack_uniforms_general(int s, const GxmProgram* p, void* gpu_dst) {
+    const size_t ub_bytes = p->default_uniform_bytes;
+    auto fill_buf = [&](uint8_t* dst) {
+        const ConstMeta& meta = const_meta_[s];
+        bool full_zero = !p->ub_use_zero_gaps;
+        if (!full_zero) {
+            for (const gxm::DirectUniform& du : p->direct_uniforms) {
+                if (meta.size[du.slot] < size_t(du.src_off) + du.bytes) {
+                    full_zero = true;
+                    break;
+                }
+            }
+            if (!full_zero) {
+                for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
+                    if (meta.size[hu.slot] < size_t(hu.src_off) + size_t(hu.floats) * 4u) {
+                        full_zero = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (full_zero) {
+            std::memset(dst, 0, ub_bytes);
+        } else {
+            for (const gxm::ZeroGap& gap : p->zero_gaps) {
+                std::memset(dst + gap.off, 0, gap.bytes);
+            }
+        }
+        for (const gxm::DirectUniform& du : p->direct_uniforms) {
+            const size_t bsz = meta.size[du.slot];
+            if (du.src_off < bsz) {
+                const size_t avail = (bsz - du.src_off) & ~size_t(3);
+                const size_t n = avail < du.bytes ? avail : du.bytes;
+                if (n) std::memcpy(dst + du.dst_off, const_data(s, du.slot) + du.src_off, n);
+            }
+        }
+        for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
+            const size_t bsz = meta.size[hu.slot];
+            if (hu.src_off < bsz) {
+                const unsigned avail_f = unsigned((bsz - hu.src_off) / 4);
+                const unsigned n = avail_f < hu.floats ? avail_f : hu.floats;
+                const uint8_t* src_b = const_data(s, hu.slot) + hu.src_off;
+                uint8_t* dst_b = dst + hu.dst_off;
+                for (unsigned k = 0; k < n; ++k) {
+                    float fv;
+                    std::memcpy(&fv, src_b + size_t(k) * 4, 4);
+                    const uint16_t hv = gxm::f32_to_f16(fv);
+                    std::memcpy(dst_b + size_t(k) * 2, &hv, 2);
+                }
+            }
+        }
+        for (const GxmProgram::Uniform& u : p->fallback_uniforms) {
+            if (u.slot < 0 || u.slot >= kSlots) continue;
+            const size_t bsz = meta.size[u.slot];
+            const uint8_t* bdata = const_data(s, u.slot);
+            if (u.elements == 1) {
+                const size_t at = size_t(u.offset);
+                if (at < bsz) {
+                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                    if (floats)
+                        sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
+                }
+                continue;
+            }
+            for (unsigned e = 0; e < u.elements; e++) {
+                const size_t at = size_t(u.offset) + size_t(e) * 16;
+                if (at >= bsz) break;
+                const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                if (floats)
+                    sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
+                                          reinterpret_cast<const float*>(bdata + at));
+            }
+        }
+    };
+    alignas(16) uint8_t stack_buf[2048];
+    if (ub_bytes <= sizeof(stack_buf)) {
+        fill_buf(stack_buf);
+        std::memcpy(gpu_dst, stack_buf, ub_bytes);
+    } else {
+        fill_buf(static_cast<uint8_t*>(gpu_dst));
+    }
+}
+
 void GxmDevice::draw(const DrawCall& c) {
     auto* vs = static_cast<GxmProgram*>(c.vs);
     auto* ps = static_cast<GxmProgram*>(c.ps);
@@ -3208,113 +3295,7 @@ void GxmDevice::draw(const DrawCall& c) {
     // constant slots match what is already bound in this scene; otherwise reserve from GXM's
     // fast default uniform ring and pack via probe-verified direct F32/F16 copies (avoiding
     // per-uniform sceGxmSetUniformDataF calls and redundant whole-buffer clears).
-    auto pack_uniforms = [&](int s, const GxmProgram* p, void* gpu_dst) {
-        const size_t ub_bytes = p->default_uniform_bytes;
-        // The recipe (create_program): the buffer front to back in one pass, when every slot holds what it reads.
-        if (const uint8_t nops = p->pack_op_count) {
-            const ConstMeta& meta = const_meta_[s];
-            const uint8_t* src[kSlots];
-            bool fit = true;
-            for (uint8_t i = 0; i < p->used_slot_count; i++) {
-                const uint8_t slot = p->used_slots[i];
-                if (meta.size[slot] < p->slot_need[i]) {
-                    fit = false;
-                    break;
-                }
-                src[slot] = const_data(s, slot);
-            }
-            if (fit) {
-                alignas(16) uint8_t stack_buf[2048];
-                if (p->ub_direct_uncached_ok || ub_bytes > sizeof(stack_buf)) {
-                    gxm::pack_by_recipe(static_cast<uint8_t*>(gpu_dst), p->pack_ops, nops, src, true);
-                } else {
-                    gxm::pack_by_recipe(stack_buf, p->pack_ops, nops, src);
-                    std::memcpy(gpu_dst, stack_buf, ub_bytes);
-                }
-                return;
-            }
-        }
-        auto fill_buf = [&](uint8_t* dst) {
-            const ConstMeta& meta = const_meta_[s];
-            bool full_zero = !p->ub_use_zero_gaps;
-            if (!full_zero) {
-                for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                    if (meta.size[du.slot] < size_t(du.src_off) + du.bytes) {
-                        full_zero = true;
-                        break;
-                    }
-                }
-                if (!full_zero) {
-                    for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
-                        if (meta.size[hu.slot] < size_t(hu.src_off) + size_t(hu.floats) * 4u) {
-                            full_zero = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (full_zero) {
-                std::memset(dst, 0, ub_bytes);
-            } else {
-                for (const gxm::ZeroGap& gap : p->zero_gaps) {
-                    std::memset(dst + gap.off, 0, gap.bytes);
-                }
-            }
-            for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                const size_t bsz = meta.size[du.slot];
-                if (du.src_off < bsz) {
-                    const size_t avail = (bsz - du.src_off) & ~size_t(3);
-                    const size_t n = avail < du.bytes ? avail : du.bytes;
-                    if (n) std::memcpy(dst + du.dst_off, const_data(s, du.slot) + du.src_off, n);
-                }
-            }
-            for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
-                const size_t bsz = meta.size[hu.slot];
-                if (hu.src_off < bsz) {
-                    const unsigned avail_f = unsigned((bsz - hu.src_off) / 4);
-                    const unsigned n = avail_f < hu.floats ? avail_f : hu.floats;
-                    const uint8_t* src_b = const_data(s, hu.slot) + hu.src_off;
-                    uint8_t* dst_b = dst + hu.dst_off;
-                    for (unsigned k = 0; k < n; ++k) {
-                        float fv;
-                        std::memcpy(&fv, src_b + size_t(k) * 4, 4);
-                        const uint16_t hv = gxm::f32_to_f16(fv);
-                        std::memcpy(dst_b + size_t(k) * 2, &hv, 2);
-                    }
-                }
-            }
-            for (const GxmProgram::Uniform& u : p->fallback_uniforms) {
-                if (u.slot < 0 || u.slot >= kSlots) continue;
-                const size_t bsz = meta.size[u.slot];
-                const uint8_t* bdata = const_data(s, u.slot);
-                if (u.elements == 1) {
-                    const size_t at = size_t(u.offset);
-                    if (at < bsz) {
-                        const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                        if (floats)
-                            sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
-                    }
-                    continue;
-                }
-                for (unsigned e = 0; e < u.elements; e++) {
-                    const size_t at = size_t(u.offset) + size_t(e) * 16;
-                    if (at >= bsz) break;
-                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                    if (floats)
-                        sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
-                                              reinterpret_cast<const float*>(bdata + at));
-                }
-            }
-        };
-        alignas(16) uint8_t stack_buf[2048];
-        if (ub_bytes <= sizeof(stack_buf)) {
-            fill_buf(stack_buf);
-            std::memcpy(gpu_dst, stack_buf, ub_bytes);
-        } else {
-            fill_buf(static_cast<uint8_t*>(gpu_dst));
-        }
-    };
-
+    alignas(16) uint8_t pack_buf[2048];
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (!p->default_uniform_bytes) continue;
@@ -3347,7 +3328,32 @@ void GxmDevice::draw(const DrawCall& c) {
                        unsigned(r));
             return;
         }
-        pack_uniforms(s, p, ub);
+        // The recipe (create_program): the buffer front to back in one pass, when every slot holds what it reads.
+        bool packed = false;
+        if (const uint8_t nops = p->pack_op_count) {
+            const ConstMeta& meta = const_meta_[s];
+            const uint8_t* src[kSlots];
+            bool fit = true;
+            for (uint8_t i = 0; i < p->used_slot_count; i++) {
+                const uint8_t slot = p->used_slots[i];
+                if (meta.size[slot] < p->slot_need[i]) {
+                    fit = false;
+                    break;
+                }
+                src[slot] = const_data(s, slot);
+            }
+            if (fit) {
+                const size_t ub_bytes = p->default_uniform_bytes;
+                if (p->ub_direct_uncached_ok || ub_bytes > sizeof(pack_buf)) {
+                    gxm::pack_by_recipe(static_cast<uint8_t*>(ub), p->pack_ops, nops, src, true);
+                } else {
+                    gxm::pack_by_recipe(pack_buf, p->pack_ops, nops, src);
+                    std::memcpy(ub, pack_buf, ub_bytes);
+                }
+                packed = true;
+            }
+        }
+        if (!packed) pack_uniforms_general(s, p, ub);
         if (nslots == 1) state_cache_.ub[s].set1(p->serial, cur_keys[0]);
         else state_cache_.ub[s].set(p->serial, cur_keys, nslots);
         ctr.cb_uploads++;
