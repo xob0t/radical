@@ -390,6 +390,16 @@ void forget_sprite_in_renderers(const Sprite* s);
 // Close it before the graveyard is flushed: until then the renderers may still point at the retired sprites.
 void begin_sprite_forget_batch();
 void end_sprite_forget_batch();
+// Opens a batch for its scope and closes it on every exit, an exception included, so a batch can't stay open and
+// leave later sprite retirements queued but never swept.
+struct SpriteForgetBatch {
+    explicit SpriteForgetBatch(bool on) : on_(on) { if (on_) begin_sprite_forget_batch(); }
+    ~SpriteForgetBatch() { if (on_) end_sprite_forget_batch(); }
+    SpriteForgetBatch(const SpriteForgetBatch&) = delete;
+    SpriteForgetBatch& operator=(const SpriteForgetBatch&) = delete;
+private:
+    bool on_;
+};
 
 }  // namespace radical::render
 

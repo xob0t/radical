@@ -3562,7 +3562,8 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         // The retired sprites' references are dropped in one sweep of the renderers after the loop, not one sweep per
         // sprite (render/sprite.h). RADICAL_UNLOAD_BATCH_FORGET=0: one per sprite, for A/B runs.
         static const bool batch_forget = env_switch("RADICAL_UNLOAD_BATCH_FORGET", true);
-        if (batch_forget) render::begin_sprite_forget_batch();
+        {
+        render::SpriteForgetBatch forget_batch(batch_forget);
         for (Object* o : dead) {
             if (o->destroying || o->destroyed) continue;
             stats.unloaded++;
@@ -3598,7 +3599,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             }
             retire_object(o);
         }
-        if (batch_forget) render::end_sprite_forget_batch();
+        }  // forget_batch: one sweep for the retired sprites
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
 
