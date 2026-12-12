@@ -1,0 +1,35 @@
+BEGIN childdims default
+flag P=0 Pset=1 Q=0
+F1 child sizeDelta
+M f=1 in C1 OnRectTransformDimensionsChange
+M f=1 in P.a OnChildRectTransformDimensionsChange
+M f=1 in P.b OnChildRectTransformDimensionsChange
+F2 child sizeDelta unchanged
+F3 child anchoredPosition
+F4 child localScale
+F5 child anchorMax
+M f=5 in C1 OnRectTransformDimensionsChange
+M f=5 in P.a OnChildRectTransformDimensionsChange
+M f=5 in P.b OnChildRectTransformDimensionsChange
+F6 grandchild sizeDelta
+M f=6 in G OnRectTransformDimensionsChange
+F7 parent sizeDelta
+M f=7 in C1 OnRectTransformDimensionsChange
+M f=7 in P.a OnChildRectTransformDimensionsChange
+M f=7 in P.b OnChildRectTransformDimensionsChange
+M f=7 in C2 OnRectTransformDimensionsChange
+M f=7 in P.a OnChildRectTransformDimensionsChange
+M f=7 in P.b OnChildRectTransformDimensionsChange
+M f=7 in P.a OnRectTransformDimensionsChange
+M f=7 in P.b OnRectTransformDimensionsChange
+F8 child sizeDelta, parent without the flag
+M f=8 in Q1 OnRectTransformDimensionsChange
+F9 flag cleared, child sizeDelta
+M f=9 in C1 OnRectTransformDimensionsChange
+flag P=0
+F10 stretched child moved in
+M f=10 in S OnRectTransformDimensionsChange
+M f=10 in P.a OnChildRectTransformDimensionsChange
+M f=10 in P.b OnChildRectTransformDimensionsChange
+sizes P=f:43960000,f:42C80000 C1=f:43110000,f:42480000 C2=f:43960000,f:42C80000 S=f:43960000,f:42C80000
+END

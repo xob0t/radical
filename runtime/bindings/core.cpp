@@ -1086,11 +1086,15 @@ RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(Sys
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_sendChildDimensionsChange_Injected(System.IntPtr)", bool,
               rect_transform_get_send_child_dim, (intptr_t self)) {
-    return false;
+    RectTransform* rt = object_cast<RectTransform>(self);
+    return rt && rt->send_child_dimensions_change;
 }
 
+// On, a direct child's size change sends OnChildRectTransformDimensionsChange to this one's behaviours (render/ui.h).
 RADICAL_ICALL("UnityEngine.RectTransform::set_sendChildDimensionsChange_Injected(System.IntPtr,System.Boolean)", void,
-              rect_transform_set_send_child_dim, (intptr_t self, bool v)) {}
+              rect_transform_set_send_child_dim, (intptr_t self, bool v)) {
+    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->send_child_dimensions_change = v;
+}
 
 // --- PlayableDirector ----------------------------------------------------------------------
 

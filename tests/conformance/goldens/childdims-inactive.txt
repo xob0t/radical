@@ -1,0 +1,18 @@
+BEGIN childdims inactive
+flag P=0 Pset=1 Q=0
+F1 child sizeDelta
+M f=1 in C1 OnRectTransformDimensionsChange
+M f=1 in P.a OnChildRectTransformDimensionsChange
+M f=1 in P.b OnChildRectTransformDimensionsChange
+M f=1 in P.off OnChildRectTransformDimensionsChange
+F2 inactive child sizeDelta
+M f=2 in C3 OnRectTransformDimensionsChange
+M f=2 in P.a OnChildRectTransformDimensionsChange
+M f=2 in P.b OnChildRectTransformDimensionsChange
+M f=2 in P.off OnChildRectTransformDimensionsChange
+F3 one receiver disabled, child sizeDelta
+M f=3 in C1 OnRectTransformDimensionsChange
+M f=3 in P.a OnChildRectTransformDimensionsChange
+M f=3 in P.b OnChildRectTransformDimensionsChange
+M f=3 in P.off OnChildRectTransformDimensionsChange
+END

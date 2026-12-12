@@ -54,17 +54,23 @@ float compute_inherited_alpha(const GameObject* go) {
     return a;
 }
 
-// Walks ancestors looking for the MethodInfo of OnRectTransformDimensionsChange (cached per class).
+// The two dimension messages: a RectTransform's own size changed, or a direct child's did (sent only when the parent's
+// sendChildDimensionsChange is on, which uGUI's LayoutGroup sets in OnEnable).
+constexpr const char* kDimensionMessages[2] = {"OnRectTransformDimensionsChange", "OnChildRectTransformDimensionsChange"};
+
+// Walks ancestors looking for the MethodInfo of a dimension message (cached per class and message).
 // UnityEngine.EventSystems.UIBehaviour's base virtual is an empty stub; classes that do not override it are skipped.
 struct DimensionsMethodEntry {
     const MethodInfo* method = nullptr;
     std::string phase;
 };
 
-const DimensionsMethodEntry& dimensions_change_entry(Il2CppClass* klass) {
-    static std::unordered_map<Il2CppClass*, DimensionsMethodEntry> cache;
-    auto it = cache.find(klass);
-    if (it != cache.end()) return it->second;
+const DimensionsMethodEntry& dimensions_change_entry(Il2CppClass* klass, DimensionMessage message) {
+    static std::unordered_map<Il2CppClass*, DimensionsMethodEntry> cache[2];
+    const int m_index = message == DimensionMessage::Child ? 1 : 0;
+    const char* name = kDimensionMessages[m_index];
+    auto it = cache[m_index].find(klass);
+    if (it != cache[m_index].end()) return it->second;
     DimensionsMethodEntry entry;
     for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
         if (il2cpp::il2cpp_class_get_name && il2cpp::il2cpp_class_get_namespace) {
@@ -77,15 +83,15 @@ const DimensionsMethodEntry& dimensions_change_entry(Il2CppClass* klass) {
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (il2cpp::il2cpp_method_get_param_count(m) == 0 && il2cpp::il2cpp_method_is_instance(m) &&
-                std::strcmp(il2cpp::il2cpp_method_get_name(m), "OnRectTransformDimensionsChange") == 0) {
+                std::strcmp(il2cpp::il2cpp_method_get_name(m), name) == 0) {
                 entry.method = m;
                 break;
             }
         }
         if (entry.method) break;
     }
-    if (entry.method) entry.phase = managed::class_full_name(klass) + ".OnRectTransformDimensionsChange";
-    return cache.emplace(klass, std::move(entry)).first->second;
+    if (entry.method) entry.phase = managed::class_full_name(klass) + "." + name;
+    return cache[m_index].emplace(klass, std::move(entry)).first->second;
 }
 
 // RectTransforms an Animator resized this pass, with their rects from before its first write (rect_transform_animated).
@@ -93,21 +99,32 @@ std::vector<std::pair<int32_t, Rect>> g_animated_rects;
 
 DimensionsChangeObserver g_dimensions_observer = nullptr;
 
-inline bool wants_dimensions_change(MonoBehaviour* mb) {
+// One message to one behaviour, collected before any is sent (a handler may change the hierarchy).
+struct DimensionTarget {
+    int32_t id;
+    DimensionMessage message;
+};
+
+inline bool wants_dimensions_change(MonoBehaviour* mb, DimensionMessage message) {
     if (!mb->enabled) return false;
     if (g_dimensions_observer) return true;
     Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
-    return k && dimensions_change_entry(k).method != nullptr;
+    return k && dimensions_change_entry(k, message).method != nullptr;
 }
 
-void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
-    if (!go || go->is_destroyed() || !go->active_self()) return;
+void collect_go_targets(GameObject* go, DimensionMessage message, std::vector<DimensionTarget>& out) {
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (wants_dimensions_change(mb)) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
+            // Also before Awake, as Unity sends it.
+            if (wants_dimensions_change(mb, message)) out.push_back({mb->instance_id, message});
         }
     }
+}
+
+void collect_subtree_mb_ids(GameObject* go, std::vector<DimensionTarget>& out) {
+    if (!go || go->is_destroyed() || !go->active_self()) return;
+    collect_go_targets(go, DimensionMessage::Self, out);
     Transform* t = go->transform();
     if (!t) return;
     for (Transform* ch : t->children) {
@@ -115,43 +132,42 @@ void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
     }
 }
 
-// The behaviours of a RectTransform whose size changed by (dw, dh), then of its child RectTransforms (each of them,
-// as Unity does, even one whose own size stays), and on down through each child whose size changed too: a child's
-// rect is (anchorMax - anchorMin) * the parent's rect + sizeDelta, so it changes by the anchors' span times the
-// parent's change. `parent_resized`: sent because the parent's size changed, whatever this one's did.
-void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_resized, std::vector<int32_t>& out) {
+// A RectTransform whose size changed by (dw, dh), in Unity's order (the conformance probe childdims): first its child
+// RectTransforms whose size changed too (a child's rect is (anchorMax - anchorMin) * the parent's rect + sizeDelta,
+// so it changes by the anchors' span times the parent's change; a fixed-size child hears nothing), each the same way;
+// then its own behaviours' OnRectTransformDimensionsChange; then, when its parent's sendChildDimensionsChange is on,
+// the parent's behaviours' OnChildRectTransformDimensionsChange (uGUI's LayoutGroup lays its children out again).
+void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, std::vector<DimensionTarget>& out) {
     constexpr float eps = 1e-4f;
-    const bool resized = std::fabs(dw) > eps || std::fabs(dh) > eps;
-    if (!rt || rt->is_destroyed() || (!resized && !parent_resized)) return;
+    if (!rt || rt->is_destroyed() || (std::fabs(dw) <= eps && std::fabs(dh) <= eps)) return;
     GameObject* go = rt->game_object;
     if (!go || go->is_destroyed() || !go->active_self()) return;
-    for (Component* c : go->components) {
-        if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
-            auto* mb = static_cast<MonoBehaviour*>(c);
-            if (wants_dimensions_change(mb)) out.push_back(mb->instance_id);  // also before Awake, as Unity sends it
-        }
-    }
-    if (!resized) return;
     for (Transform* ch : rt->children) {
         if (!ch || ch->class_id != ClassID::RectTransform) continue;
         auto* crt = static_cast<RectTransform*>(ch);
         collect_resized_mb_ids(crt, (crt->anchor_max.x - crt->anchor_min.x) * dw,
-                               (crt->anchor_max.y - crt->anchor_min.y) * dh, true, out);
+                               (crt->anchor_max.y - crt->anchor_min.y) * dh, out);
     }
+    collect_go_targets(go, DimensionMessage::Self, out);
+    Transform* parent = rt->parent;
+    if (parent && !parent->is_destroyed() && parent->class_id == ClassID::RectTransform &&
+        static_cast<RectTransform*>(parent)->send_child_dimensions_change && parent->game_object &&
+        !parent->game_object->is_destroyed())
+        collect_go_targets(parent->game_object, DimensionMessage::Child, out);
 }
 
-void send_dimensions_change(const std::vector<int32_t>& ids) {
-    if (ids.empty()) return;
+void send_dimensions_change(const std::vector<DimensionTarget>& targets) {
+    if (targets.empty()) return;
     std::string prev_phase = icalls::current_phase();
-    for (int32_t id : ids) {
-        Object* o = find_object(id);
+    for (const DimensionTarget& t : targets) {
+        Object* o = find_object(t.id);
         if (!o || o->is_destroyed() || o->class_id != ClassID::MonoBehaviour) continue;
         auto* mb = static_cast<MonoBehaviour*>(o);
         if (!mb->enabled || !mb->game_object || !player::active_in_hierarchy(mb->game_object)) continue;
-        if (g_dimensions_observer) g_dimensions_observer(id);
+        if (g_dimensions_observer) g_dimensions_observer(t.id, t.message);
         Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
         if (!k) continue;
-        const DimensionsMethodEntry& entry = dimensions_change_entry(k);
+        const DimensionsMethodEntry& entry = dimensions_change_entry(k, t.message);
         if (!entry.method) continue;
         Il2CppObject* wrapper = managed::wrapper_of(mb);
         if (!wrapper) continue;
@@ -163,9 +179,9 @@ void send_dimensions_change(const std::vector<int32_t>& ids) {
 
 void notify_subtree_dimensions_change(GameObject* root) {
     if (!root || root->is_destroyed() || !player::active_in_hierarchy(root)) return;
-    std::vector<int32_t> ids;
-    collect_subtree_mb_ids(root, ids);
-    send_dimensions_change(ids);
+    std::vector<DimensionTarget> targets;
+    collect_subtree_mb_ids(root, targets);
+    send_dimensions_change(targets);
 }
 
 // dn2cpp multicast delegate invocation for zero-argument Canvas.WillRenderCanvases.
@@ -3572,9 +3588,9 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
 void rect_transform_resized(RectTransform* rt, const Rect& before) {
     if (!rt || rt->is_destroyed() || !rt->game_object || !player::active_in_hierarchy(rt->game_object)) return;
     const Rect after = rt->rect();
-    std::vector<int32_t> ids;
-    collect_resized_mb_ids(rt, after.width - before.width, after.height - before.height, false, ids);
-    send_dimensions_change(ids);
+    std::vector<DimensionTarget> targets;
+    collect_resized_mb_ids(rt, after.width - before.width, after.height - before.height, targets);
+    send_dimensions_change(targets);
 }
 
 void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer) { g_dimensions_observer = observer; }

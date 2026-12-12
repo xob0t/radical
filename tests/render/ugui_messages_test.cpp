@@ -114,7 +114,9 @@ std::vector<std::pair<int32_t, std::string>> g_messages;  // recipients, from th
 std::vector<int32_t> g_dimensions;
 
 void on_message(int32_t id, const char* message) { g_messages.push_back({id, message}); }
-void on_dimensions(int32_t id) { g_dimensions.push_back(id); }
+void on_dimensions(int32_t id, render::DimensionMessage message) {
+    if (message == render::DimensionMessage::Self) g_dimensions.push_back(id);
+}
 
 void reset() {
     g_messages.clear();
