@@ -58,7 +58,7 @@ class WebBuilderEngineTests(unittest.TestCase):
 
     def _make_synthetic_pack_and_vpk(self, title_id='TEST00001', sfo_title_id=None, build_name='Build 1',
                                      backend='il2cpp', include_il2cpp_data=None, vpk_backend_override=None,
-                                     cg=False, cg_in_vpk=True, vita_env=None):
+                                     cg=False, cg_in_vpk=True, vita_env=None, shader_cache=None):
         pack_dir = self.tmp / 'pack'
         pack_dir.mkdir(exist_ok=True)
         gp = {
@@ -133,6 +133,8 @@ class WebBuilderEngineTests(unittest.TestCase):
             if cg and cg_in_vpk:
                 for n in ('cg-programs.txt', 'a.vert.cg', 'a.frag.cg'):
                     zf.writestr(f'cg/{n}', (pack_dir / 'cg' / n).read_bytes())
+            for name, data in (shader_cache or {}).items():
+                zf.writestr(name, data)
         vpk_sha = _sha(vpk_path.read_bytes())
 
         vpk_rec = {
@@ -242,6 +244,41 @@ class WebBuilderEngineTests(unittest.TestCase):
         paths = sorted(e['path'] for e in manifest['files'] if e['path'].startswith('cg/'))
         self.assertEqual(paths, ['cg/a.frag.cg', 'cg/a.vert.cg', 'cg/cg-programs.txt'])
         self.assertEqual((out_base / 'cg' / 'a.vert.cg').read_bytes(), b'void main() {}\n')
+
+    def test_export_web_base_carries_shader_cache(self):
+        """The VPK's pre-compiled GXP cache goes into the base and its radical-game.txt, as the vpk stage names it."""
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp', shader_cache={'shader-cache.bin': b'GXPCACHE'})
+        out_base = self.tmp / 'out-sc' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), out_base, require_current_radical=False,
+        )
+        cfg = (out_base / 'radical-game.txt').read_text(encoding='utf-8')
+        self.assertIn('shader_cache app0:/shader-cache.bin\n', cfg)
+        self.assertIn({'path': 'shader-cache.bin', 'size': 8, 'sha256': _sha(b'GXPCACHE')}, manifest['files'])
+        self.assertEqual((out_base / 'shader-cache.bin').read_bytes(), b'GXPCACHE')
+
+        # The folder form (shader-cache/<key>.gxp) is carried file by file and named as the folder.
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp', shader_cache={'shader-cache/00ff.gxp': b'GXP'})
+        out_base = self.tmp / 'out-scd' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), out_base, require_current_radical=False,
+        )
+        cfg = (out_base / 'radical-game.txt').read_text(encoding='utf-8')
+        self.assertIn('shader_cache app0:/shader-cache\n', cfg)
+        self.assertIn('shader-cache/00ff.gxp', [e['path'] for e in manifest['files']])
+
+        # Without one, no line and no file.
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(backend='dn2cpp')
+        out_base = self.tmp / 'out-nosc' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), out_base, require_current_radical=False,
+        )
+        self.assertNotIn('shader_cache', (out_base / 'radical-game.txt').read_text(encoding='utf-8'))
+        self.assertFalse(any(e['path'].startswith('shader-cache') for e in manifest['files']))
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_packaged_game_txt(_loaded, shader_cache='../x.bin')
 
     def test_export_web_base_carries_vita_env_sorted(self):
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
