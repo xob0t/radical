@@ -2053,7 +2053,7 @@ bool preload_settle(double seconds) {
     return true;
 }
 
-size_t resident_bytes() { return g.resident; }
+size_t resident_bytes() { return g.resident + g.slow_resident; }  // pages in slower memory too
 size_t budget() { return g.budget; }
 const std::string& manifest_sha256() { return g.manifest_sha256; }
 

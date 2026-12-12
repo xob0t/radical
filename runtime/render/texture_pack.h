@@ -201,6 +201,7 @@ enum class Outcome {
 };
 void count(Outcome o, Texture2D* stand_in);
 
+// The device bytes of the resident pages, in fast and in slower memory (OpenOptions::slow_memory_bytes).
 size_t resident_bytes();
 // The budget open() was given, in device bytes (kNoBudget: none).
 size_t budget();
