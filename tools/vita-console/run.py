@@ -37,6 +37,11 @@ Deploy (--deploy auto, the default for game and ab):
   to a full promoter install.
 - If anything else differs, is missing, or is extra: falls back to a full vitacompanion promoter install.
 - --deploy full forces a full promoter install; --no-install / --deploy none skips deploy.
+- A full install of a VPK of 128 MiB or more unpacked first checks that ux0: has room for it (console agent df).
+
+Self-contained VPKs (radical-game.txt with `data app0:/...`, the browser builders' layout) need nothing staged: game and
+ab check the VPK's own data, schemas and texture packs, then the installed app tree (file set, sizes, key files'
+SHA-256; every file with --no-install) where they would check ux0:radical-data.
 
 ab:
 - Deploys or verifies the VPK once per console, checks build ID, staged data pack SHA, and shader cache hash before
@@ -129,6 +134,9 @@ from console_deploy import (  # noqa: E402,F401
     _atomic_replace_eboot,
     _ensure_apps_stopped,
     _compare_non_eboot,
+    INSTALL_ROOM_CHECK_BYTES,
+    install_room_needed,
+    ensure_room_for_install,
     deploy_vpk,
 )
 
@@ -725,6 +733,173 @@ def valid_data_path(path):
             and all(device.plain_name(p) for p in path.split(":", 1)[1].split("/")))
 
 
+# ---- self-contained VPKs: radical-game.txt points data (and schemas, packs) into app0: ----
+
+def is_app0(path):
+    return (path or "").strip().lower().startswith("app0:")
+
+
+def app0_rel(path):
+    """The path inside the installed app (ux0:app/<TITLE>/) of an app0: path ("app0:/data" and "app0:data" are both
+    "data"), or None for any other path. Raises device.Failed unless it is made of plain names."""
+    p = (path or "").strip()
+    if not is_app0(p):
+        return None
+    rel = p[5:].strip("/")
+    if not rel or not all(device.plain_name(x) for x in rel.split("/")):
+        raise device.Failed(f"{path!r} is not a file or folder inside app0:")
+    return rel
+
+
+def vpk_has(meta, rel):
+    """True if the VPK holds the file `rel` or files under the folder `rel` (case-insensitively)."""
+    low = rel.lower()
+    return low in meta.entries or any(k.startswith(low + "/") for k in meta.entries)
+
+
+def vpk_read(meta, rel):
+    """The bytes of the VPK entry `rel` (case-insensitive), or None."""
+    ent = meta.entries.get(rel.lower())
+    if ent is None:
+        return None
+    with zipfile.ZipFile(meta.path) as z:
+        return z.read(ent[0])
+
+
+def vpk_data_digest(meta, data_rel):
+    """A digest of the game data a self-contained VPK carries: SHA-256 over every file under `data_rel` (its path
+    below the folder and its SHA-256, sorted). It stands where a staged folder's .radical-stage digest does (the A/B
+    cross-console check, --expect-data-sha)."""
+    prefix = data_rel.lower() + "/"
+    h = hashlib.sha256()
+    for low in sorted(k for k in meta.entries if k.startswith(prefix)):
+        h.update(f"{low[len(prefix):]}\0{meta.entries[low][2]}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _verify_app0_data(c, meta, data_rel, tree=None, texture_subst="", texture_pack="", texture_pack_sha256=""):
+    """The self-contained counterpart of _verify_staged_data: the game data is in the VPK (app0:<data_rel>), so the
+    VPK is the record. Checks the VPK carries the data (globalgamemanagers) and a consistent texture substitution
+    pack (radical-textures.required against the manifest's SHA-256), then the installed app tree on the console:
+    the exact file set of the VPK (ignoring only the promoter's files), every size, and the SHA-256 of the key and
+    small files (radical-game.txt, globalgamemanagers, the texture manifests, files <= STAGE_HASH_SMALL_BYTES).
+    `tree` is the app tree when the caller already compared every file by SHA-256 (_compare_non_eboot); then only
+    the VPK-side checks run. Returns (data digest, texture subst SHA-256, texture pack SHA-256)."""
+    app_dir = f"ux0:app/{meta.title_id}"
+    prefix = data_rel.lower() + "/"
+    if prefix + "globalgamemanagers" not in meta.entries:
+        raise device.Failed(f"{meta.path}: no game data in the VPK at app0:/{data_rel} (no globalgamemanagers)")
+    hash_keys = {"radical-game.txt", prefix + "globalgamemanagers"}
+
+    # Effective texture substitution pack
+    req_raw = vpk_read(meta, prefix + "radical-textures.required")
+    req_subst = req_raw.decode("utf-8", "replace").strip().splitlines()[0].strip().lower() if req_raw else ""
+    if req_raw is not None:
+        hash_keys.add(prefix + "radical-textures.required")
+    texture_subst_sha = ""
+    eff_subst = (texture_subst or "").strip()
+    if eff_subst.lower() == "none":
+        if req_subst:
+            raise device.Failed(
+                f"{meta.path}: app0:/{data_rel}/radical-textures.required expects {req_subst[:16]}, "
+                "but RADICAL_TEXTURE_SUBST is 'none'"
+            )
+    elif eff_subst and not is_app0(eff_subst):
+        if not valid_data_path(eff_subst):
+            raise device.Failed(f"{c.host}: texture_subst {eff_subst!r} is not inside ux0:radical-data or app0:")
+        try:
+            res = stream_sha256_or_none(c, eff_subst, MANIFEST_MAX_BYTES)
+        except _ManifestTooLarge as e:
+            raise device.Failed(f"{c.host}: {eff_subst} exceeds 64 MiB limit ({e.args[0]} bytes)")
+        if res is None:
+            raise device.Failed(f"{c.host}: texture substitution manifest {eff_subst} is missing")
+        texture_subst_sha = res[1]
+    else:
+        sub_rel = app0_rel(eff_subst) if eff_subst else f"{data_rel}/radical-textures/manifest.bin"
+        ent = meta.entries.get(sub_rel.lower())
+        if ent is None:
+            if eff_subst or req_subst:
+                raise device.Failed(
+                    f"{meta.path}: texture substitution manifest app0:/{sub_rel} is not in the VPK"
+                    + (f" (radical-textures.required expects {req_subst[:16]})" if req_subst else "")
+                )
+        else:
+            texture_subst_sha = ent[2]
+            hash_keys.add(sub_rel.lower())
+    if req_subst and texture_subst_sha != req_subst:
+        raise device.Failed(
+            f"texture substitution pack mismatch: the manifest is {texture_subst_sha[:16] or 'missing'}, but "
+            f"app0:/{data_rel}/radical-textures.required expects {req_subst[:16]}"
+        )
+
+    # Effective texture pack (LoadImage pack)
+    texture_pack_sha = ""
+    eff_pack = (texture_pack or "").strip()
+    if eff_pack and eff_pack.lower() != "none":
+        if is_app0(eff_pack):
+            pack_rel = app0_rel(eff_pack)
+            ent = meta.entries.get(pack_rel.lower())
+            if ent is None:
+                raise device.Failed(f"{meta.path}: texture pack {eff_pack} is not in the VPK")
+            texture_pack_sha = ent[2]
+            hash_keys.add(pack_rel.lower())
+        else:
+            if not valid_data_path(eff_pack):
+                raise device.Failed(f"{c.host}: texture_pack {eff_pack!r} is not inside ux0:radical-data or app0:")
+            try:
+                res = stream_sha256_or_none(c, eff_pack, MANIFEST_MAX_BYTES)
+            except _ManifestTooLarge as e:
+                raise device.Failed(f"{c.host}: texture pack {eff_pack} exceeds 64 MiB limit ({e.args[0]} bytes)")
+            if res is None:
+                raise device.Failed(f"{c.host}: texture pack {eff_pack} is not staged on {c.host}")
+            texture_pack_sha = res[1]
+        if texture_pack_sha256 and texture_pack_sha != texture_pack_sha256.strip().lower():
+            raise device.Failed(
+                f"texture pack {eff_pack} SHA-256 {texture_pack_sha[:16]} != "
+                f"RADICAL_TEXTURE_PACK_SHA256 {texture_pack_sha256[:16]}"
+            )
+
+    if tree is None:
+        try:
+            tree = list_tree(c, app_dir)
+        except _IncompleteListing as e:
+            raise device.Failed(f"{c.host}: {app_dir}: {e}") from None
+        if tree is None:
+            raise device.Failed(f"{c.host}: {app_dir} is not installed")
+        installed = {low: v for low, v in tree.items() if not _is_promoter_extra(low, meta.entries)}
+        missing = sorted(set(meta.entries) - set(installed))
+        if missing:
+            raise device.Failed(
+                f"{c.host}: installed app {app_dir} lacks {len(missing)} file(s) of the VPK: {', '.join(missing[:3])}"
+            )
+        extra = sorted(set(installed) - set(meta.entries))
+        if extra:
+            raise device.Failed(
+                f"{c.host}: installed app {app_dir} has {len(extra)} file(s) the VPK doesn't: {', '.join(extra[:3])}"
+            )
+        for low in sorted(meta.entries):
+            want_rel, want_sz, _ = meta.entries[low]
+            if installed[low][1] != want_sz:
+                raise device.Failed(
+                    f"{c.host}: installed {app_dir}/{want_rel} is {installed[low][1]} bytes, the VPK's {want_sz}"
+                )
+        hash_keys |= {low for low in meta.entries
+                      if low.startswith(prefix) and meta.entries[low][1] <= STAGE_HASH_SMALL_BYTES}
+        ordered = sorted(k for k in hash_keys if k in installed)
+        key_by_rel = {installed[low][0]: low for low in ordered}
+        for rel, got_sha in _iter_remote_sha256(c, app_dir, [installed[low][0] for low in ordered]):
+            want_rel, _, want_sha = meta.entries[key_by_rel[rel]]
+            if got_sha is None:
+                raise device.Failed(f"{c.host}: installed {app_dir}/{want_rel} could not be read")
+            if got_sha != want_sha:
+                raise device.Failed(
+                    f"{c.host}: installed {app_dir}/{want_rel} differs from the VPK "
+                    f"(SHA-256 {got_sha[:12]} != {want_sha[:12]}); re-deploy with --deploy full"
+                )
+
+    return vpk_data_digest(meta, data_rel), texture_subst_sha, texture_pack_sha
+
+
 # ---- pre-run integrity checks (FTP tree listing and eboot-only deploy: console_deploy.py) ----
 
 def _matches_hex_prefix(actual, expected):
@@ -777,6 +952,7 @@ def _resolve_state_inputs(meta, env_list):
     )
     return {
         "bench_mode": bench_mode,
+        "self_contained": is_app0(data_dir),
         "data_dir": data_dir,
         "schemas": schemas,
         "texture_pack": texture_pack,
@@ -1100,10 +1276,16 @@ def verify_integrity(c, meta, data_dir, pack_path, bench_mode=False, verify_eboo
                 raise device.Failed(f"{c.host}: RADICAL_CG_PROGRAMS {eff_cg!r} is not inside ux0:radical-data")
             if c.listing(eff_cg) is None and c.size(eff_cg) is None:
                 raise device.Failed(f"{c.host}: RADICAL_CG_PROGRAMS {eff_cg} is missing on console")
-        stage_digest, texture_subst_sha, texture_pack_sha = _verify_staged_data(
-            c, data_dir, texture_subst=texture_subst, texture_pack=pack_path,
-            texture_pack_sha256=texture_pack_sha256,
-        )
+        if is_app0(data_dir):
+            stage_digest, texture_subst_sha, texture_pack_sha = _verify_app0_data(
+                c, meta, app0_rel(data_dir), tree=tree, texture_subst=texture_subst, texture_pack=pack_path,
+                texture_pack_sha256=texture_pack_sha256,
+            )
+        else:
+            stage_digest, texture_subst_sha, texture_pack_sha = _verify_staged_data(
+                c, data_dir, texture_subst=texture_subst, texture_pack=pack_path,
+                texture_pack_sha256=texture_pack_sha256,
+            )
         if expect_data_sha:
             actuals = [h for h in (stage_digest, texture_subst_sha, texture_pack_sha) if h]
             if not any(_matches_hex_prefix(h, expect_data_sha) for h in actuals):
@@ -1358,18 +1540,43 @@ def _validate_game_prereqs(c, meta, env_list, input_path=None):
     inputs = _resolve_state_inputs(meta, env_list)
     bench_mode = inputs["bench_mode"]
     data_dir = inputs["data_dir"]
-    if not bench_mode and not valid_data_path(data_dir):
-        sys.exit(f"effective data folder {data_dir!r} is not a folder inside ux0:radical-data")
+    try:
+        data_rel = app0_rel(data_dir)
+        app0_inputs = [(name, app0_rel(inputs[name])) for name in ("schemas", "cg_programs")]
+    except device.Failed as e:
+        sys.exit(str(e))
+    # An app0: path the VPK doesn't carry is a broken VPK, whatever the run: say so before anything is installed.
+    for name, rel in app0_inputs:
+        if rel is not None and not vpk_has(meta, rel):
+            sys.exit(f"{meta.path}: {name} app0:/{rel} is not in the VPK")
+    if not bench_mode:
+        if data_rel is not None:
+            if f"{data_rel}/globalgamemanagers".lower() not in meta.entries:
+                sys.exit(f"{meta.path}: the data folder is {data_dir}, but the VPK has no "
+                         f"{data_rel}/globalgamemanagers")
+        elif not valid_data_path(data_dir):
+            sys.exit(f"effective data folder {data_dir!r} is not a folder inside ux0:radical-data or app0:")
+        elif c.size(f"{data_dir}/globalgamemanagers") is None:
+            sys.exit(f"no game data at {data_dir} on {c.host}: stage it with the game port's tool")
     if input_path and not Path(input_path).is_file():
         sys.exit(f"no input script: {input_path}")
 
     pack = (inputs["texture_pack"] or "").strip()
     pack_sha_override = (inputs["texture_pack_sha256"] or "").strip().lower()
     use_pack = bool(not bench_mode and pack and pack.lower() != "none")
+    if use_pack and is_app0(pack):
+        try:
+            ent = meta.entries.get(app0_rel(pack).lower())
+        except device.Failed as e:
+            sys.exit(str(e))
+        if ent is None:
+            sys.exit(f"{meta.path}: texture pack {pack} is not in the VPK")
+        if pack_sha_override and ent[2] != pack_sha_override:
+            sys.exit(f"texture pack {pack} in the VPK has SHA-256 {ent[2]}, not "
+                     f"RADICAL_TEXTURE_PACK_SHA256={pack_sha_override}")
+        return inputs, (None if pack_sha_override else ent[2])
     if use_pack and not valid_data_path(pack):
-        sys.exit(f"effective texture pack {pack!r} is not a file inside ux0:radical-data")
-    if not bench_mode and c.size(f"{data_dir}/globalgamemanagers") is None:
-        sys.exit(f"no game data at {data_dir} on {c.host}: stage it with the game port's tool")
+        sys.exit(f"effective texture pack {pack!r} is not a file inside ux0:radical-data or app0:")
 
     pack_digest = None
     if use_pack:
@@ -1416,7 +1623,10 @@ def run_game(c, a):
     expect_build_id = getattr(a, "expect_build_id", None)
     expect_data_sha = getattr(a, "expect_data_sha", None)
     expect_shader_sha = getattr(a, "expect_shader_sha", None)
-    want_verify = bool(getattr(a, "verify", False) or expect_build_id or expect_data_sha or expect_shader_sha)
+    # A self-contained VPK's data is the installed app, so the installed tree is always checked (its file set, sizes
+    # and key files; every file by SHA-256 with --no-install), where a staged one is checked only on request.
+    want_verify = bool(getattr(a, "verify", False) or expect_build_id or expect_data_sha or expect_shader_sha
+                       or inputs["self_contained"])
     verify_info = None
     if want_verify:
         is_verify_only = (deploy_info["method"] == "none")

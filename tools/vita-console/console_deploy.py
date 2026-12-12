@@ -8,6 +8,7 @@ run.py re-exports every name here, so `run.<name>` keeps working for callers and
 
 import ftplib
 import hashlib
+import os
 import secrets
 import sys
 import time
@@ -20,6 +21,11 @@ if _HERE not in sys.path:
 import device  # noqa: E402
 
 EBOOT_MAX_BYTES = 256 << 20          # safety cap for streaming eboot.bin hash over FTP
+# A full install of a VPK this big (unpacked) first asks the console agent how much ux0: has free. Below it the check
+# would cost an agent launch for a few MiB.
+INSTALL_ROOM_CHECK_BYTES = 128 << 20
+INSTALL_ROOM_MARGIN_BYTES = 64 << 20
+HASH_PROGRESS_BYTES = 64 << 20       # _compare_non_eboot prints progress every this many bytes hashed
 # Exact set of files Vita's promoter (ScePromoterUtil) generates inside ux0:app/<TITLE>/ during VPK install.
 # Never exempt whole directories so unexpected files under sce_sys/package/ or sce_pfs/ still trigger full install.
 PROMOTER_FILES = frozenset((
@@ -354,14 +360,58 @@ def _compare_non_eboot(c, app_dir, meta):
     ordered_keys = sorted(want_keys, key=_hash_order_key)
     rel_list = [remote_non_eboot[low][0] for low in ordered_keys]
     key_by_rel = {remote_non_eboot[low][0]: low for low in ordered_keys}
+    total = sum(meta.non_eboot[low][1] for low in ordered_keys)
+    done, shown, t0 = 0, 0, time.monotonic()
     for rel, got_sha in _iter_remote_sha256(c, app_dir, rel_list):
         low = key_by_rel[rel]
-        want_rel, _, want_sha = meta.non_eboot[low]
+        want_rel, want_sz, want_sha = meta.non_eboot[low]
+        done += want_sz
+        if total >= HASH_PROGRESS_BYTES and done - shown >= HASH_PROGRESS_BYTES:
+            shown = done
+            secs = max(time.monotonic() - t0, 0.001)
+            print(f"deploy: hashed {done >> 20} of {total >> 20} MiB installed in {app_dir} "
+                  f"({done / 2**20 / secs:.1f} MiB/s)", flush=True)
         if got_sha is None:
             return f"unreadable installed file {want_rel}"
         if got_sha != want_sha:
             return f"hash mismatch on {want_rel} (console {got_sha[:12]} != VPK {want_sha[:12]})"
     return None, tree
+
+
+def install_room_needed(vpk, meta):
+    """Bytes ux0: must have free for a full install of `vpk`: the VPK as it streams in, its unpacked files and a
+    margin (the budget of a VitaShell install, which keeps the VPK beside the unpacked copy). The app it replaces is
+    not counted as free: it goes only once the new one is promoted."""
+    unpacked = sum(sz for _, sz, _ in meta.entries.values())
+    return os.path.getsize(vpk) + unpacked + INSTALL_ROOM_MARGIN_BYTES
+
+
+def ensure_room_for_install(c, vpk, meta):
+    """Before a full install of a big VPK (INSTALL_ROOM_CHECK_BYTES unpacked or more, e.g. one that carries its game
+    data in app0:), asks the console agent how much ux0: has free and refuses the install when it lacks room, so a
+    half-done install never fills the card. Returns {"free": bytes, "needed": bytes} or None when not checked."""
+    unpacked = sum(sz for _, sz, _ in meta.entries.values())
+    if unpacked < INSTALL_ROOM_CHECK_BYTES:
+        return None
+    need = install_room_needed(vpk, meta)
+    _, free, how = c.df("ux0:")
+    print(f"deploy: ux0: has {free / 2**30:.2f} GiB free ({how}); a full install of {meta.title_id} "
+          f"({unpacked / 2**20:.0f} MiB unpacked) needs about {need / 2**30:.2f} GiB", flush=True)
+    if free < need:
+        raise device.Failed(
+            f"{c.host}: ux0: has {free / 2**20:.0f} MiB free, but a full install of {Path(vpk).name} needs about "
+            f"{need / 2**20:.0f} MiB (the VPK, its {unpacked / 2**20:.0f} MiB unpacked and a margin); nothing was "
+            "installed. Free space on the card or use another console"
+        )
+    return {"free": free, "needed": need}
+
+
+def _full_install(c, vpk, meta):
+    room = ensure_room_for_install(c, vpk, meta)
+    if room is not None:
+        _ensure_apps_stopped(c)  # the agent that answered df exits on its own; make sure nothing runs
+    reply = c.install(str(vpk))
+    return reply, room
 
 
 def deploy_vpk(c, vpk, meta, mode="auto"):
@@ -380,10 +430,10 @@ def deploy_vpk(c, vpk, meta, mode="auto"):
     app_dir = f"ux0:app/{meta.title_id}"
 
     if mode == "full":
-        reply = c.install(str(vpk))
+        reply, room = _full_install(c, vpk, meta)
         elapsed = time.monotonic() - t0
         print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-        return {"method": "full", "reason": "forced", "elapsed_s": elapsed}
+        return {"method": "full", "reason": "forced", "elapsed_s": elapsed, "room": room}
 
     if mode != "auto":
         raise device.Failed(f"unknown deploy mode: {mode!r}")
@@ -426,7 +476,7 @@ def deploy_vpk(c, vpk, meta, mode="auto"):
             }
 
     print(f"deploy: eboot-only skipped ({fallback}); running full install", flush=True)
-    reply = c.install(str(vpk))
+    reply, room = _full_install(c, vpk, meta)
     elapsed = time.monotonic() - t0
     print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-    return {"method": "full", "reason": fallback, "elapsed_s": elapsed}
+    return {"method": "full", "reason": fallback, "elapsed_s": elapsed, "room": room}
