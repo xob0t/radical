@@ -6,6 +6,7 @@
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
 #include "core/det_math.h"
+#include "core/profile.h"
 #include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
@@ -547,10 +548,23 @@ std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, f
     return out;
 }
 
+// Profile counters of a query's parts (RADICAL_PROFILE=1), null otherwise.
+static profile::Counter* query_counter(profile::Counter*& slot, const char* name) {
+    if (!profile::enabled()) return nullptr;
+    if (!slot) slot = profile::counter(name);
+    return slot;
+}
+
 void overlap_collider(const Collider2D* self, const ContactFilter& f, std::vector<Collider2D*>& out) {
     out.clear();
-    prepare_query();
+    {
+        static profile::Counter* p_prepare = nullptr;
+        profile::Scope timed(query_counter(p_prepare, "physics2d: query prepare"));
+        prepare_query();
+    }
     if (!detail::world() || !detail::in_world(self)) return;
+    static profile::Counter* p_overlap = nullptr;
+    profile::Scope timed(query_counter(p_overlap, "physics2d: overlap_collider"));
     const uint32_t mark = next_mark();
     for (b2Fixture* mine : self->fixtures) {
         const b2Transform& xf = mine->GetBody()->GetTransform();
