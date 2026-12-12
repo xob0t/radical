@@ -122,6 +122,12 @@ class BatchTest(unittest.TestCase):
                 batch.differences({"rows": rows, "meta": {}}, {("g", "r")})
         with self.assertRaises(ValueError):
             batch.differences({"rows": [row], "meta": {"mismatches": ["bad"]}}, {("g", "r")})
+        with self.assertRaisesRegex(ValueError, "failed checks: vita t2d"):
+            batch.differences({"rows": [row], "meta": {"checks": [
+                {"check": "vita", "game": "t2d", "status": "FAIL"},
+                {"check": "tool tests", "game": "", "status": "PASS"}]}}, {("g", "r")})
+        self.assertEqual(batch.differences({"rows": [row], "meta": {"checks": [
+            {"check": "vita", "game": "t2d", "status": "PASS"}]}}, {("g", "r")}), set())
 
     def test_only_confirmed_observed_sha_can_be_accepted(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \

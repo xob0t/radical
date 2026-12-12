@@ -6,6 +6,7 @@ game's routes by hand:
 ```sh
 python -I tools/gate/gate.py                       # this checkout (uncommitted changes included) vs origin/main, fast tier
 python -I tools/gate/gate.py --tier smoke --base <merge-base>
+python -I tools/gate/gate.py --tier tooling --base <merge-base>  # no game runs: the tool tests and the Vita check
 python -I tools/gate/gate.py --tier fast --also-routes plague-root-win --base <merge-base>
 python -I tools/gate/gate.py --tier full --post 450  # full tier, then comment the table on PR #450
 python -I tools/gate/gate.py --games rubinite --routes beast-win,ghost-win
@@ -48,7 +49,7 @@ choose the highest applicable row below.
 | Change | Evidence for review |
 |---|---|
 | Documentation or comments only | Check the changed instructions or links. No game runs. |
-| Tooling or build scripts | Targeted tests and exercise the changed command. Escalate if generated runtime code changes. |
+| Tooling or build scripts | `--tier tooling` (the tool tests, and the Vita check when the change touches what goes into a GameAssembly), and exercise the changed command. Escalate if generated runtime code changes. |
 | Pure moves, header splits and mechanical refactors | Build affected targets and run relevant unit tests. Explain why behaviour is unchanged. |
 | Local behaviour fix | Fast gate and a focused regression test. Add a Unity probe for a Unity behaviour difference. |
 | Rendering, timing, physics, animation or script ordering | Fast gate plus affected longer routes in the same invocation. Include the reproduction and a representative stress case where relevant. |
@@ -59,6 +60,50 @@ Unknown names fail. For example, a stencil regression visible only late in a fig
 `--tier fast --also-routes witch-first-run-win`. Include the gate table, selection rationale and any expected differences
 in the PR. A reduced Colab result cannot establish rendering parity. If no one is running the integration batches,
 retain full gates on behaviour changes.
+
+## Checks without game runs
+
+Two checks run no game and add a second table under the routes, one row per check. A check that fails fails the gate
+(exit 1); a failure is checked on the base side too, and the row says whether the change brought it (`base: PASS`)
+or not (`base: FAIL`). An integration batch stops with an error on a failed check instead of bisecting it.
+
+### The Vita check
+
+The gate's routes run on PC, and a game whose runtime is `prebuilt` (T2D's recovered IL2CPP build) never goes through
+dn2cpp there, so a change that breaks a game's PS Vita build can pass every route (radical#470 broke T2D's Vita
+transpile and nothing said so for a day). The Vita check builds each game's Vita code path on the candidate: its
+registry entry's `vita.build`, the port's own build of the stages up to the dn2cpp armv7 transpile
+(`recover repair link il2cpp`, with the flags the port's Vita build uses, such as Rubinite's
+`--dn2cpp-trim-reflection`). That is the step a dn2cpp pin, its patch, the dn2cpp-radical backend or the recovered
+pipeline can break; the C++ it writes is compiled only by the `vpk` stage on the Vita host, which the gate doesn't use.
+The build runs in the gate's port worktree (`gate-src`) with `RADICAL_ROOT` at the gate's Radical worktree and the
+dn2cpp checkout pinned for that commit, under the build lock, like a GameAssembly build.
+
+- **When:** in the `full` tier (the hourly batch) for every game with a `vita` entry, and in the `tooling`, `smoke`
+  and `fast` tiers when the base and candidate differ in what goes into a GameAssembly (the trees under "Keys cover
+  what goes into a build" below, and the dn2cpp pin). `--vita on` runs it anyway, `--vita off` never. Not with
+  `--replay` or `--routes`.
+- **Cache:** a pass is kept as `<cache>/vita/<game>/<key>.json`, keyed by those Radical trees, the dn2cpp pin, the
+  port's tree, the `vita` entry and the installed game's build. An unchanged input costs nothing; a failure isn't
+  kept, so it runs again.
+- **Cost:** T2D 75 to 125 s and Rubinite about 2 minutes when it runs (Rewind's recovery of T2D's IL is most of
+  T2D's), measured with other builds running on the PC; a cached pass costs nothing.
+- **The row** gives the build's time and its output size, or the first error line of the tool that failed (the log
+  `tools/recovered/build.py` names). The build's log is `vita-<game>-candidate.log` in the run folder, and on a
+  failure that tool log is copied beside it (`vita-<game>-candidate.tool.log`): the next build overwrites it.
+
+A game whose entry has no `vita` (a port without a Vita target) isn't checked; the gate says so.
+
+### The tool tests
+
+Radical's Python tool tests, every `tools/**/tests` folder and `tools/tests` (`python -I -m unittest discover`), run
+at the candidate's commit in the gate's Radical worktree, with the dn2cpp checkout pinned for it (the dn2cpp-radical
+backend's rooting tests transpile with it). They run in the `tooling` and `full` tiers, not with `--replay` or
+`--routes` (an integration batch's bisection); `--tool-tests on|off` overrides that. A pass is kept as
+`<cache>/tool-tests/<key>.json`, keyed by the `tools` tree, the dn2cpp pin and patch and the Python, so a change
+outside `tools/` costs nothing. The row names each failing folder and its first failed tests; each folder's log is
+`tool-tests-<folder>.log` in the run folder. Cost: about 7 minutes cold (555 tests, most of them in `tools/tests` and
+`tools/recovered/tests`), a few seconds cached.
 
 ## Integration batches
 
@@ -288,9 +333,10 @@ that record's checks.
 
 | Tier | Covers | Time on a warm build cache, 2 jobs: base run / base cached |
 |---|---|---|
+| `tooling` | No game runs: the tool tests, and the Vita check when the change touches what goes into a GameAssembly ("Checks without game runs" above). | cached: seconds |
 | `smoke` | One route per game. Rubinite runs EyesTree, T2D runs level 1. Local games without an explicit smoke route use their shortest fast route (otherwise their shortest route). | Measure locally. |
 | `fast` | Rubinite: the title, the warp to BeastLevel and the fight's first 700 frames (`beast-3200`), and the warp and 600 frames of EyesTreeLevel (`eyes-tree-1500`). T2D: level 1 (menus, the opening, Desert Town, the pause menu; 3,100 frames, 6 shots). Each private port's check route. | about 30 s / 20 s |
-| `full` | Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | Rubinite's fourteen: about 6 / 3 minutes |
+| `full` | The tool tests and every game's Vita check. Rubinite: the fourteen boss win routes to the end (`RADICAL_FIXED_DT=50`, death frames checked against the port's table; the port's `docs/fights.md` lists every fight). T2D: level 1. Each private port's check route. | Rubinite's fourteen: about 6 / 3 minutes |
 
 A cold cache adds the builds: radical.exe a minute or two when ccache already has its objects (another checkout built
 the same code; [build.md](build.md)), 10 minutes or more when nothing is cached, Rubinite's GameAssembly about 12, a
@@ -345,6 +391,9 @@ over it; no private details go in this repo):
   (`RADICAL_RENDER_SHOT` frames), `death` (the expected baseline), `args` (passed to the game after `--`; `{out}` is
   the run folder) and `shot_dirs` (more folders of PNGs under the run folder, for a game that writes its own shots).
 - `colab`: true when the Colab tool's `run --ab` can run the game.
+- `vita`: the game's Vita code path for the Vita check: `build` (run in the port worktree; `{python}` as above) and
+  `build_env`. It builds the stages up to the dn2cpp armv7 transpile with the flags the port's Vita build uses, never
+  `package` or `vpk`. Leave it out for a game without a Vita target.
 
 A route must replay: runs of the same build must be identical, whenever and wherever they run. Check that with
 `--replay N` once after adding it: it runs each route N times on the base side (no candidate) and compares every run
