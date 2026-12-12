@@ -115,6 +115,10 @@ const WorldPose& world_pose(const Transform* t) {
 
 bool live(const Object* o) { return o && !o->destroyed && !o->destroying; }
 
+// A prefab's objects loaded as an asset (a scene's reference to it) are in no scene and never simulated, though the
+// prefab's root is active: only scene and run-time objects count.
+bool asset(const GameObject* go) { return go && go->persistent_asset; }
+
 void collect() {
     g_entries.clear();
     {
@@ -134,7 +138,7 @@ void collect() {
         g_stamp++;
         for (Object* o : gos) {
             const GameObject* go = static_cast<const GameObject*>(o);
-            if (!live(go) || !go->active_in_hierarchy()) continue;
+            if (!live(go) || asset(go) || !go->active_in_hierarchy()) continue;
             const Transform* t = go->transform();
             if (!t) continue;
             const WorldPose& w = world_pose(t);
@@ -152,7 +156,9 @@ void collect() {
         ObjectSnapshot rbs = objects_of_class_raw(ClassID::Rigidbody2D);
         for (Object* o : rbs) {
             physics2d::Rigidbody2D* rb = static_cast<physics2d::Rigidbody2D*>(o);
-            if (!live(rb) || !rb->simulated || !rb->game_object || !rb->game_object->active_in_hierarchy()) continue;
+            if (!live(rb) || !rb->simulated || !rb->game_object || asset(rb->game_object) ||
+                !rb->game_object->active_in_hierarchy())
+                continue;
             Entry e;
             e.kind = Kind::Rigidbody2D;
             e.id = rb->instance_id;
@@ -168,7 +174,9 @@ void collect() {
         ObjectSnapshot anims = objects_of_class_raw(ClassID::Animator);
         for (Object* o : anims) {
             const Animator* a = static_cast<const Animator*>(o);
-            if (!live(a) || !a->enabled || !a->game_object || !a->game_object->active_in_hierarchy()) continue;
+            if (!live(a) || !a->enabled || !a->game_object || asset(a->game_object) ||
+                !a->game_object->active_in_hierarchy())
+                continue;
             struct Ctx {
                 int32_t id;
                 uint32_t path;

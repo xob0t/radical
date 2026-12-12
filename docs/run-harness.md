@@ -84,7 +84,7 @@ FIXED f=<frame> s=<step> h=<hash> n=<entries>
 The hash covers, sorted by kind and then instance id (never by pointer or table slot, so the same run gives the same order), with every value as its exact float bits:
 
 - the globals: `Time.frameCount`, `time`, `fixedTime`, and `UnityEngine.Random`'s state;
-- every active GameObject: its world position, rotation and scale (composed from the local values root first; the scale is the product of the local scales);
+- every active GameObject of a scene or made at run time (not a prefab's objects loaded as an asset): its world position, rotation and scale (composed from the local values root first; the scale is the product of the local scales);
 - every simulated Rigidbody2D on an active GameObject: position, angle, velocity and angular velocity, as the physics world has them;
 - every enabled Animator on an active GameObject: per layer, the current state's full path hash and normalized time.
 
