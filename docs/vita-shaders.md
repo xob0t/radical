@@ -35,7 +35,7 @@ For a variant (shader, pass, the variant's keywords):
 
 A vertex and a fragment variant drawn together run one program's two stages: the one chosen for the keywords of both variants together. Unity strips a keyword from the variants of a stage that doesn't use it, so a fragment-only keyword (`FOAM` above) is in the fragment variant's keywords and not the vertex variant's; each stage's own choice would pair the `FOAM` program's fragment stage with the general program's vertex stage, which needn't pass the same interpolants. Each stage is still compiled with its own variant's keywords and constants. The log says when a pair runs a program other than a stage's own.
 
-So a port can replace a built-in program, or give one variant a program of its own, for example a cheaper one for a shader that is too slow on the Vita's GPU. Every program is compiled with the variant's keywords defined, plus `HAS_<name>` for each constant in the game's reflection data for that stage. Uniforms and samplers are bound by name to the game's reflection data. A uniform the data doesn't have reads 0, and a sampler it doesn't have reads white; each logs a warning. Vertex inputs are bound by semantic (`POSITION`, `NORMAL`, `COLOR`, `TEXCOORDn`) to the mesh's channels. A channel the mesh doesn't have reads 0, or white for a colour.
+So a port can replace a built-in program, or give one variant a program of its own, for example a cheaper one for a shader that is too slow on the Vita's GPU. Every program is compiled with the variant's keywords defined, plus `HAS_<name>` for each constant in the game's reflection data for that stage. Uniforms and samplers are bound by name to the game's reflection data. A uniform the data doesn't have reads 0 (a vertex program's is looked for in the fragment stage's data first: "Constants only the fragment stage has" below), and a sampler it doesn't have reads white; each logs a warning. Vertex inputs are bound by semantic (`POSITION`, `NORMAL`, `COLOR`, `TEXCOORDn`) to the mesh's channels. A channel the mesh doesn't have reads 0, or white for a colour.
 
 Each program's digest (`cg_program_digest`) covers its source, defines, compile options and binding layout. Where the program came from is not part of it. A port that moves a program from Radical into its own manifest, byte for byte, keeps its digest. T2D's did, so its texture pack's pass declarations still match.
 
@@ -72,6 +72,23 @@ Writing a game's program:
 - Declare matrices as `float4 name[4]`, one column each, and transform positions as Unity's FXC output does: `c0 * x + c1 * y + c2 * z + c3`.
 - Read an optional constant only under `#ifdef HAS_<name>`.
 - `psp2cgc`'s rules for HLSL-style code don't apply here, since the source is Cg to begin with. A vertex program writes `POSITION`, and interpolants are `TEXCOORDn` and `COLOR0`/`COLOR1`.
+
+### Constants only the fragment stage has
+
+A game's vertex shader seldom reads its material's constants, so its reflection data has the matrices and little else,
+and its `HAS_` defines name only those. A fragment program that works out the same value from uniforms at every pixel
+(a colour's sRGB conversion, an angle's sine and cosine, a reciprocal) spends instructions on what is constant over the
+draw: `psp2cgc` moves such expressions into the program's secondary program, which runs once per draw, only while it
+has registers to spare, and in a large program it leaves them in every pixel.
+
+So on the Vita, a Cg vertex program may read a constant that only the fragment stage has: a vertex uniform that isn't
+in the vertex shader's reflection data is looked up by name in the reflection data of the fragment program it is drawn
+with, and read from the fragment stage's constants (`runtime/gfx/gxm/device_gxm.cpp`, `CrossUniform`). Declare it
+without a `HAS_` guard, since the vertex stage's defines never name it, work the value out in the vertex program, and
+pass it through an interpolator: a value that is the same at every vertex reaches every pixel unchanged, and the
+fragment program spends no instruction on it. A name the fragment program doesn't have either reads 0, with a warning.
+The vertex program's uniforms are packed again for every draw that has such a constant (the draw's fragment-stage
+constants feed them). Rubinite's `Shader Graphs/Fire_BakedNoise` does this: 98 cycles a pixel down to 52.
 
 ## The built-in programs
 
