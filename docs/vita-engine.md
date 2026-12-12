@@ -284,6 +284,39 @@ A build with temporary sub-counters split PlagueRoot's `trigger_pairs`:
 - **`make_events`: ~4.5 ms per 30 steps.** It builds a TriggerStay for each of the ~80 pairs on every step.
 - **Carrying pairs forward: ~0.5 ms, ~1.3 ms with motion certificates.** Each step copies each carried `Pair` (about 100 bytes with its `Event`) into a new list.
 
+## The Animator pass in a fight
+
+Measured 2026-12-12 on a real console, base `a210c51` (Rubinite's `RubFightBench`, `RADICAL_FIXED_DT=50`, VPK with `--precompile-shaders`, `RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0`, window f300–1000). `anim: animators` costs 0.90 ms a frame in `EyesTreeLevel`, 1.17 ms in `NestlingLevel` and 1.20–1.28 ms in `GuardianLevel2`. In each of the three it is one of the three largest engine counters, with the sprite cull and the sprite draws.
+
+What the pass does, counted on PC in the same fights with the port's Vita settings on:
+
+| Fight | Animators evaluated a frame | On the single-clip fast path | Same clip time as last frame | Slots written | Slots that changed | State machines / sampling / writes / the rest |
+|---|---:|---:|---:|---:|---:|---|
+| `EyesTreeLevel` | 25 | 21 | 13 | 435 | 6 | 12% / 22% / 45% / 21% |
+| `GuardianLevel2` | 16 | 10.5 | 5.6 | 718 | 12.5 | 6% / 16% / 57% / 21% |
+| `NestlingLevel` | 8–19 | 6–12 | 5–6 | 450–750 | 3–55 | 7–8% / 9–18% / 47–61% / the rest |
+
+- **Most of the time is the write pass, and nearly every write changes nothing.** About 98% of the slots written already hold the value. Unity writes every bound property every frame, so a script's change to an animated property is undone. The pass must still find out whether the target differs, and that means reading the target.
+- **GameObject active curves are the largest kind.** In `EyesTreeLevel`, 176 active-state slots a frame (0.8 change) take 34% of the time spent in `write_slot`. Next come float fields (65 slots), script fields (70) and Transform pose (67).
+
+### Tried, measured, not kept: prefetching the write pass's targets
+
+The write pass prefetched each slot's cached target ahead of it: the object's header and the field the slot writes. As in the sprite cull, this ran in two stages (slots and their blend results eight ahead, targets four ahead). Measured with one VPK, `RADICAL_ANIM_PREFETCH` off (A) and on (B), A B B A, on the second console:
+
+| | A | B |
+|---|---|---|
+| `GuardianLevel2`, profiled: `anim: animators` µs a frame | 1201, 1277 | 1124, 1203 |
+| `EyesTreeLevel`, unprofiled: CPU ms a frame (`work_ms` − `gpu_wait_ms`), mean / p90 | 14.86 / 18.28 | 14.85 / 18.04 |
+| `NestlingLevel`, the same | 12.90 / 16.95 | 13.63 / 17.82 |
+| `GuardianLevel2`, the same | 12.64 / 18.27 | 12.92 / 18.71 |
+| `GhostLevel` (control), the same | 9.51 / 12.01 | 9.43 / 11.76 |
+
+The pass got about 6% (0.08 ms) cheaper, less than the spread between two runs of one state, and the fights' frame times didn't move. Target cache misses are not what makes the pass slow. The cost is the work per slot, repeated on values that don't change.
+
+What's left: skip a slot whose target can't have changed since this Animator last wrote it, without reading the target. That needs both:
+- an engine-wide count of every write of that kind of property made outside the Animators (a SetActive, a Transform write, a field write);
+- knowing that no other Animator binds the same target.
+
 ## Known GXM & Vita engine gaps
 
 - **Vita3K's two-sided stencil is the console's mirror.** Vita3K gives GXM's front stencil state to the counter-clockwise triangles, the console to the clockwise ones (2026-12-11, the stencil probe's back-buffer two-sided cases: they pass on Vita3K with the faces swapped and fail with them right, and the reverse on a console). The device follows the console, so those cases fail on Vita3K. Trust a console for two-sided stencil.
