@@ -159,6 +159,18 @@ def colab_result(rep, r):
             "expect_death": r.get("death"), "coverage": COLAB_COVERAGE}
 
 
+def check_notes(c):
+    """A check row's notes: why it failed, or what it built or ran."""
+    if c["check"] == "tool tests":
+        failed = [s for s in c.get("suites", []) if s["status"] != "PASS"]
+        if failed:
+            return "; ".join(f"`{s['dir']}`: {s['error']}".replace("|", "\\|") for s in failed)
+        return f"{sum(s['ran'] for s in c.get('suites', []))} tests in {len(c.get('suites', []))} folders"
+    if c["status"] != "PASS":
+        return f"`{c.get('error', '')}`".replace("|", "\\|")
+    return c.get("summary", "")
+
+
 def report_md(rows, meta):
     title = (f"{meta['base']}, {meta['replay']} runs of each route" if meta.get("replay")
              else f"{meta['candidate']} vs {meta['base']}")
@@ -174,10 +186,25 @@ def report_md(rows, meta):
         result = f"**{r['status']}**" + (" (reduced)" if r.get("coverage") == COLAB_COVERAGE else "")
         out.append(f"| {r['game']} | {r['route']} | {r['frames']} | {result} | {'' if r['first'] is None else r['first']} | {death} | "
                    f"{'; '.join(r['notes'])} |")
+    if not rows:
+        out[2:4] = ["No game runs."]
+    checks = meta.get("checks") or []
+    if checks:
+        out += ["", "| Check | Game | Result | Time | Notes |", "|---|---|---|---:|---|"]
+        for c in checks:
+            notes = [check_notes(c)]
+            if c.get("base"):
+                notes.append(f"base: {c['base']}" + (" (the change brought it)" if c["base"] == "PASS" else
+                                                     " (not this change's)"))
+            out.append(f"| {c['check']} | {c.get('game', '')} | **{c['status']}** | "
+                       f"{'cached' if c.get('cached') else str(c.get('seconds', '')) + ' s'} | "
+                       f"{'; '.join(n for n in notes if n)} |")
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("PASS", "DIFF", "FAIL")}
     reduced = sum(1 for r in rows if r.get("coverage") == COLAB_COVERAGE)
     tool = meta.get("colab_tool")
+    failed_checks = sum(1 for c in checks if c["status"] != "PASS")
     out += ["", f"{counts['PASS']} pass, {counts['DIFF']} diff, {counts['FAIL']} fail"
+            + (f"; checks {len(checks) - failed_checks} pass, {failed_checks} fail" if checks else "")
             + (f" ({reduced} with reduced coverage: Colab compares traces, death frames and exit codes only)"
                if reduced else "") + f". Runtime: {meta['runtime']}. "
             + (f"Base runs: {meta['base_cache']}. " if meta.get("base_cache") else "")

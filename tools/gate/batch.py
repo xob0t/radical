@@ -14,6 +14,9 @@ import gate  # noqa: E402
 def differences(report, expected):
     """Infrastructure failures and missing evidence never become bisection decisions."""
     rows = report["rows"]
+    failed = [c for c in report["meta"].get("checks") or [] if c["status"] != "PASS"]
+    if failed:  # a build or a test that fails is an error to fix, not a route to bisect
+        raise ValueError("failed checks: " + "; ".join(f"{c['check']} {c.get('game', '')}".strip() for c in failed))
     keys = {(r["game"], r["route"]) for r in rows}
     if not keys or keys != expected or len(keys) != len(rows) or report["meta"].get("mismatches"):
         raise ValueError("incomplete batch or cache mismatch")

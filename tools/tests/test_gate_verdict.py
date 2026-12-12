@@ -96,6 +96,50 @@ class ColabReportTest(unittest.TestCase):
         self.assertIn("0 pass, 0 diff, 0 fail. Runtime", md)
 
 
+class ChecksReportTest(unittest.TestCase):
+    META = {"base": "b", "candidate": "c", "tier": "tooling", "runtime": "no game runs", "elapsed": "4 min"}
+
+    def test_checks_table_failures_and_the_base(self):
+        checks = [
+            {"check": "vita", "game": "t2d", "status": "FAIL", "seconds": 212, "base": "PASS",
+             "error": "error: castclass requires the runtime identity of 'X' | y"},
+            {"check": "vita", "game": "rubinite", "status": "PASS", "cached": True, "summary": "277 C++ files, 369 MiB"},
+            {"check": "tool tests", "game": "", "status": "FAIL", "seconds": 300, "base": "FAIL", "suites": [
+                {"dir": "tools/tests", "status": "PASS", "ran": 10, "error": ""},
+                {"dir": "tools/recovered/tests", "status": "FAIL", "ran": 206, "error": "2 failed: a (b)"}]},
+        ]
+        md = verdict.report_md([], {**self.META, "checks": checks})
+        self.assertIn("No game runs.", md)
+        self.assertNotIn("| Game | Route |", md)
+        self.assertIn("| vita | t2d | **FAIL** | 212 s | `error: castclass requires the runtime identity of 'X' \\| y`; "
+                      "base: PASS (the change brought it) |", md)
+        self.assertIn("| vita | rubinite | **PASS** | cached | 277 C++ files, 369 MiB |", md)
+        self.assertIn("| tool tests |  | **FAIL** | 300 s | `tools/recovered/tests`: 2 failed: a (b); "
+                      "base: FAIL (not this change's) |", md)
+        self.assertIn("0 pass, 0 diff, 0 fail; checks 1 pass, 2 fail.", md)
+
+    def test_passing_tool_tests_count_the_tests(self):
+        c = {"check": "tool tests", "status": "PASS", "suites": [{"dir": "a", "status": "PASS", "ran": 3},
+                                                                  {"dir": "b", "status": "PASS", "ran": 4}]}
+        self.assertEqual(verdict.check_notes(c), "7 tests in 2 folders")
+
+
+class FirstErrorTest(unittest.TestCase):
+    def test_the_named_tool_log_gives_the_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool_log = Path(tmp) / "dn2cpp.log"
+            tool_log.write_text("Transpiling...\nerror: castclass requires the runtime identity of "
+                                "'System.OrdinalCaseSensitiveComparer' (assembly 'mscorlib')\nmore\n", encoding="utf-8")
+            text = f"$ python build.py\n> dotnet ...\nexit 1: dotnet.exe (log: {tool_log})\n"
+            self.assertEqual(gate.first_error(text), "error: castclass requires the runtime identity of "
+                             "'System.OrdinalCaseSensitiveComparer' (assembly 'mscorlib')")
+
+    def test_without_a_tool_log_the_last_error_line(self):
+        self.assertEqual(gate.first_error("$ python x\nok\nrefusing to read the game: changed\nbye\n"),
+                         "refusing to read the game: changed")
+        self.assertEqual(gate.first_error("one\ntwo\n"), "two")
+
+
 # A stand-in for the Colab tool: records its command line and answers with the ab-report.json the gate reads.
 FAKE_TOOL = """
 import json, sys

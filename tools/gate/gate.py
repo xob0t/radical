@@ -19,6 +19,10 @@ the route's frames byte for byte, and the boss's death frame. The report (report
 gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, or left a
 state record or a requested shot out: missing_evidence). Exit 0 only when every route passes.
 
+Two checks run no game (docs/gate.md, "Checks without game runs"): each game's Vita code path (its registry entry's
+`vita` build, up to the dn2cpp armv7 transpile) and Radical's Python tool tests, on the candidate, each cached on a
+pass. --tier tooling runs only those.
+
 Several gates may run on one PC at once: builds queue on the cache's build lock (the gate's gate-src worktrees are
 shared), cache entries are published by rename and never rewritten, and a gate's child processes die with it.
 
@@ -71,6 +75,8 @@ RUN_ENV = {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_STATE_H
 # The cached base results' format and meaning (RunCache). Bump it when what a run is given changes outside the key's
 # fields (run_route's command line or environment), or when collect() reads a file a cached entry doesn't hold.
 RUN_CACHE_VERSION = 2  # 2: facts gzipped
+VITA_CHECK_VERSION = 1  # bump when what the Vita check runs or reads changes outside the registry entry
+TOOL_TESTS_VERSION = 1
 
 
 def log(msg):
@@ -658,6 +664,26 @@ def run_logged(cmd, cwd, logfile, env=None):
                               creationflags=IDLE).returncode
 
 
+ERROR_LINE = re.compile(r"\berror\b|\bfailed\b|Traceback|refus", re.I)
+
+
+def first_error(text):
+    """The line that says why a port build failed: the first error line of the tool log tools/recovered/build.py
+    names when a step fails (`exit 1: ... (log: <file>)`), else the last line of the build's own output that looks
+    like one, else its last line."""
+    named = re.findall(r"\(log: ([^)\r\n]+)\)\s*$", text, re.M)
+    if named:
+        try:
+            for line in Path(named[-1].strip()).read_text(encoding="utf-8", errors="replace").splitlines():
+                if ERROR_LINE.search(line):
+                    return line.strip()[:400]
+        except OSError:
+            pass
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    errs = [l for l in lines if ERROR_LINE.search(l) and not l.startswith("$ ")]
+    return (errs[-1] if errs else lines[-1] if lines else "no output")[:400]
+
+
 class Builder:
     """Builds and caches each side's radical.exe and GameAssemblies. Lookups take no lock; a build takes the cache's
     build lock (one build at a time on a PC: every gate builds in the same gate-src worktrees, at its own commits),
@@ -807,13 +833,7 @@ class Builder:
                 return ga
             ensure_worktree(REPO, self.src, commit)
             pwt = ensure_worktree(port, pwt, port_commit)
-            env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)),
-                       # No build servers left behind holding files in the gate's worktrees open.
-                       MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0", UseSharedCompilation="false")
-            env.pop("RADICAL", None)
-            ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
-            env.update({k: expand_vars(v, ctx) for k, v in rt.get("build_env", {}).items()})
-            cmd = [expand_vars(c, ctx) for c in rt["build"]]
+            env, cmd = self.port_command(rt, port, pwt, commit)
             log(f"building {game}'s GameAssembly (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
                 f"(log {self.build_log})")
             t0 = time.time()
@@ -836,6 +856,134 @@ class Builder:
             publish(tmp, out)
             self.leases.used(out)
         return ga
+
+    def port_command(self, spec, port, pwt, commit):
+        """(env, cmd) for a port build `spec` ({"build": [...], "build_env": {...}}) run in the port worktree `pwt`
+        with the gate's Radical worktree at `commit` and the dn2cpp checkout pinned for it."""
+        env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)),
+                   # No build servers left behind holding files in the gate's worktrees open.
+                   MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0", UseSharedCompilation="false")
+        env.pop("RADICAL", None)
+        ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
+        env.update({k: expand_vars(v, ctx) for k, v in spec.get("build_env", {}).items()})
+        return env, [expand_vars(c, ctx) for c in spec["build"]]
+
+    def vita_key(self, game, entry, port, port_commit, commit, install):
+        """What decides whether the game's Vita code path builds: the Radical trees that go into a GameAssembly (the
+        pipeline, the dn2cpp-radical backend and patch, runtime/dn2cpp), the dn2cpp pin, the port's tree, the game's
+        `vita` entry and the installed game's build."""
+        return subtree_key(REPO, commit, GA_INPUTS, "vita", game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
+                           json.dumps(entry["vita"], sort_keys=True), f"dn2cpp {dn2cpp_pin(commit)}",
+                           f"game {game_build_id(install)}", f"check {VITA_CHECK_VERSION}")
+
+    def vita_result(self, game, key):
+        """A cached result of the Vita check for `key`, or None. Only passes are cached."""
+        f = self.cache / "vita" / game / f"{key[:16]}.json"
+        try:
+            return {**json.loads(f.read_text(encoding="utf-8")), "cached": True}
+        except (OSError, ValueError):
+            return None
+
+    def vita_check(self, game, entry, port, port_commit, commit, install, logfile):
+        """Builds the game's Vita code path at Radical `commit` and the port's `port_commit`: the entry's `vita.build`,
+        the port's own build through the dn2cpp armv7 transpile, in the gate's port worktree under the build lock.
+        Returns {"status": "PASS"|"FAIL", "key", "seconds", "summary" or "error", "cached"}; a pass is cached by
+        vita_key, so an unchanged input costs nothing."""
+        key = self.vita_key(game, entry, port, port_commit, commit, install)
+        hit = self.vita_result(game, key)
+        if hit:
+            log(f"{game} Vita check for {commit[:10]}: cached pass ({key[:12]})")
+            return hit
+        self.lock.note(f"building {game}'s Vita code path (Radical {commit[:10]}, port {port_commit[:10]})")
+        with self.lock.unless(lambda: self.vita_result(game, key) is not None) as held:
+            hit = self.vita_result(game, key)
+            if hit or not held:
+                log(f"{game} Vita check for {commit[:10]}: passed in another gate meanwhile ({key[:12]})")
+                return hit
+            ensure_worktree(REPO, self.src, commit)
+            pwt = ensure_worktree(port, self.wt_root / entry["port"] / "gate-src", port_commit)
+            env, cmd = self.port_command(entry["vita"], port, pwt, commit)
+            log(f"building {game}'s Vita code path (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
+                f"(log {logfile})")
+            t0 = time.time()
+            rc = run_logged(cmd, pwt, logfile, env=env)
+            seconds = round(time.time() - t0)
+            check_still_at(self.src, commit, f"{game}'s Vita code path")
+            check_still_at(pwt, port_commit, f"{game}'s Vita code path")
+            text = Path(logfile).read_text(encoding="utf-8", errors="replace")
+            if rc:
+                # The tool's own log is in the port worktree, which the next build overwrites: keep a copy.
+                named = re.findall(r"\(log: ([^)\r\n]+)\)\s*$", text, re.M)
+                if named and Path(named[-1].strip()).is_file():
+                    shutil.copy2(named[-1].strip(), Path(logfile).with_suffix(".tool.log"))
+                log(f"{game} Vita check for {commit[:10]}: FAIL after {seconds} s")
+                return {"status": "FAIL", "key": key[:16], "seconds": seconds, "error": first_error(text),
+                        "cached": False}
+            sizes = re.findall(r"^\s*(\d+ C\+\+ files, \d+ MiB)", text, re.M)
+            res = {"status": "PASS", "key": key[:16], "seconds": seconds, "summary": sizes[-1] if sizes else "",
+                   "commit": commit, "port_commit": port_commit, "when": dt.datetime.now().isoformat(timespec="seconds")}
+            out = self.cache / "vita" / game / f"{key[:16]}.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = private_name(out)
+            tmp.write_text(json.dumps(res) + "\n", encoding="utf-8")
+            tmp.replace(out)
+            log(f"{game} Vita check for {commit[:10]}: PASS in {seconds} s ({res['summary']})")
+        return {**res, "cached": False}
+
+    def tool_tests(self, commit, logdir):
+        """Runs Radical's Python tool tests (every tools/**/tests folder, and tools/tests) at `commit`, in the gate's
+        Radical worktree under the build lock, with the dn2cpp checkout pinned for it. A pass is cached by the `tools`
+        tree, the dn2cpp pin and patch and the Python, so an unchanged input costs nothing. Returns {"status", "key",
+        "seconds", "suites": [{"dir", "status", "ran", "seconds", "error"}], "cached"}."""
+        key = subtree_key(REPO, commit, ("tools",), "tool-tests", sys.version, f"dn2cpp {dn2cpp_pin(commit)}",
+                          f"check {TOOL_TESTS_VERSION}")
+        f = self.cache / "tool-tests" / f"{key[:16]}.json"
+
+        def hit():
+            try:
+                return {**json.loads(f.read_text(encoding="utf-8")), "cached": True}
+            except (OSError, ValueError):
+                return None
+
+        if hit():
+            log(f"tool tests for {commit[:10]}: cached pass ({key[:12]})")
+            return hit()
+        self.lock.note(f"running the tool tests at {commit[:10]}")
+        with self.lock.unless(lambda: hit() is not None) as held:
+            if hit() or not held:
+                return hit()
+            ensure_worktree(REPO, self.src, commit)
+            dirs = sorted({str(Path(p).parent.as_posix()) for p in git(REPO, "ls-tree", "-r", "--name-only", commit,
+                                                                         "--", "tools").splitlines()
+                           if re.fullmatch(r"tools/(.+/)?tests/test_[^/]*\.py", p)})
+            env = dict(os.environ, RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)))
+            env.pop("RADICAL_DN2CPP_UNPINNED", None)
+            suites, t_all = [], time.time()
+            for d in dirs:
+                logfile = logdir / f"tool-tests-{d.replace('/', '-')}.log"
+                t0 = time.time()
+                log(f"tool tests {d} at {commit[:10]} (log {logfile})")
+                rc = run_logged([sys.executable, "-I", "-m", "unittest", "discover", "-s", d, "-t", d], self.src,
+                                logfile, env=env)
+                text = logfile.read_text(encoding="utf-8", errors="replace")
+                ran = re.findall(r"^Ran (\d+) tests?", text, re.M)
+                bad = re.findall(r"^(?:FAIL|ERROR): (\S+ \([^)]*\))", text, re.M)
+                suites.append({"dir": d, "status": "PASS" if rc == 0 else "FAIL", "ran": int(ran[-1]) if ran else 0,
+                               "seconds": round(time.time() - t0), "log": str(logfile),
+                               "error": "" if rc == 0 else (f"{len(bad)} failed: " + ", ".join(bad[:3])
+                                                            + (" ..." if len(bad) > 3 else "")
+                                                            if bad else first_error(text))})
+                log(f"  {d}: {suites[-1]['status']}, {suites[-1]['ran']} tests, {suites[-1]['seconds']} s")
+            check_still_at(self.src, commit, "the tool tests")
+            res = {"status": "PASS" if all(s["status"] == "PASS" for s in suites) else "FAIL", "key": key[:16],
+                   "seconds": round(time.time() - t_all), "suites": suites, "commit": commit,
+                   "when": dt.datetime.now().isoformat(timespec="seconds")}
+            if res["status"] == "PASS":
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = private_name(f)
+                tmp.write_text(json.dumps(res) + "\n", encoding="utf-8")
+                tmp.replace(f)
+        return {**res, "cached": False}
 
     @staticmethod
     def staged_path(dest, s):
@@ -1354,7 +1502,13 @@ def main(argv=None):
     ap.add_argument("--candidate", default="WORKTREE", help="WORKTREE (this checkout, uncommitted included), a ref, "
                     "or a path to another Radical checkout")
     ap.add_argument("--base", default="origin/main", help="a ref (default origin/main)")
-    ap.add_argument("--tier", choices=("smoke", "fast", "full"), default="fast")
+    ap.add_argument("--tier", choices=("tooling", "smoke", "fast", "full"), default="fast",
+                    help="tooling: no game runs, only the tool tests and the Vita check (docs/gate.md, Tiers)")
+    ap.add_argument("--vita", choices=("auto", "on", "off"), default="auto",
+                    help="build each game's Vita code path on the candidate (its registry entry's `vita`): auto = "
+                    "in the full tier, and in the others when the change touches what goes into a GameAssembly")
+    ap.add_argument("--tool-tests", choices=("auto", "on", "off"), default="auto",
+                    help="run the Python tool tests on the candidate: auto = in the tooling and full tiers")
     ap.add_argument("--games", help="comma-separated (default: every registered game)")
     select = ap.add_mutually_exclusive_group()
     select.add_argument("--routes", help="only these comma-separated route names")
@@ -1431,21 +1585,52 @@ def main(argv=None):
     log(f"base {base_label}, candidate {cand_label}, tier {a.tier}, games {', '.join(games)}; out {out}")
 
     # Routes and ports.
-    plan = []
+    plan, ports = [], {}
     for g in games:
         e = reg[g]
         port = port_checkout(cfg, g, e, radical_main)
         pref = port_refs.get(g) or e.get("port_ref") or "HEAD"
         pcommit = git(port, "rev-parse", f"{pref}^{{commit}}")
+        ports[g] = (e, port, pcommit)
         routes = {n: r for n, r in e.get("routes", {}).items()
-                  if n in want_routes or (not a.routes and a.tier in r.get("tier", "").split())}
+                  if a.tier != "tooling" and (n in want_routes or (not a.routes and a.tier in r.get("tier", "").split()))}
         if routes:
             plan.append((g, e, port, pcommit, routes, pref))
     unknown = want_routes - {n for _, _, _, _, routes, _ in plan for n in routes}
     if unknown:
         raise SystemExit("unknown routes: " + ", ".join(sorted(unknown)))
-    if not plan:
+    if not plan and a.tier != "tooling":
         raise SystemExit("no routes selected")
+
+    # Checks that run no game: each game's Vita code path, and the tool tests. Before the routes, so a broken build
+    # says so in minutes. Both run on the candidate only; a failure is checked on the base too, to say whether the
+    # change brought it.
+    checks = []
+    ga_changed = subtree_key(REPO, base_commit, GA_INPUTS, dn2cpp_pin(base_commit)) != \
+        subtree_key(REPO, cand_commit, GA_INPUTS, dn2cpp_pin(cand_commit))
+    want_vita = a.vita == "on" or (a.vita == "auto" and not a.replay and not a.routes
+                                   and (a.tier == "full" or ga_changed))
+    if a.vita == "auto" and not want_vita:
+        log("Vita check: skipped (" + ("--replay" if a.replay else "--routes" if a.routes else
+                                       "no GameAssembly input changed; it runs in the full tier") + ")")
+    for g in games if want_vita else []:
+        e, port, pc = ports[g]
+        if not e.get("vita"):
+            log(f"{g}: no `vita` entry in the registry; its Vita code path isn't checked")
+            continue
+        install = game_install(e, port)
+        res = b.vita_check(g, e, port, pc, cand_commit, install, out / f"vita-{g}-candidate.log")
+        if res["status"] != "PASS":
+            base_res = b.vita_check(g, e, port, pc, base_commit, install, out / f"vita-{g}-base.log")
+            res["base"] = base_res["status"]
+        checks.append({"check": "vita", "game": g, **res})
+    if a.tool_tests == "on" or (a.tool_tests == "auto" and a.tier in ("tooling", "full")
+                                     and not a.replay and not a.routes):
+        res = b.tool_tests(cand_commit, out)
+        if res["status"] != "PASS":
+            (out / "base-tool-tests").mkdir(exist_ok=True)
+            res["base"] = b.tool_tests(base_commit, out / "base-tool-tests")["status"]
+        checks.append({"check": "tool tests", "game": "", **res})
 
     colab_games = {g for g, e, *_ in plan if a.colab and e.get("colab")}
     colab_id = colab_tool_identity() if colab_games else None  # before any build: no tool, no Colab rows
@@ -1514,9 +1699,10 @@ def main(argv=None):
                          "staged": {k: v for k, v in ga["env"].items() if Path(v).exists()}}
     runtime = ", ".join(f"{g} GA {built['base'][1][g]['key']}" + (
         "" if built['base'][1][g]['key'] == built['candidate'][1][g]['key'] else f"→{built['candidate'][1][g]['key']}")
-        for g, *_ in plan if g not in colab_games) or "colab"
-    runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
-    runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
+        for g, *_ in plan if g not in colab_games) or ("colab" if plan else "no game runs")
+    if plan:
+        runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
+        runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
 
     # Each side uses its own build identity. Replays always execute independently.
     rcache = RunCache(b.cache / "runs", cfg)
@@ -1650,11 +1836,14 @@ def main(argv=None):
     elapsed = f"{(time.time() - t_start) / 60:.1f} min"
     pruned = rcache.prune()
     meta = {"base": base_label, "candidate": cand_label, "tier": a.tier, "runtime": runtime, "elapsed": elapsed,
+            "checks": checks,
             "replay": a.replay, "mismatches": mismatches, "colab_tool": colab_id,
             "candidate_cache": f"{cache_stats['seeded']} published, {cache_stats['shared']} shared",
             "base_cache": (f"{cache_stats['cached']} cached, {cache_stats['fresh']} run"
                            + (f" ({cache_stats['checked']} checked against the cache)" if cache_stats["checked"] else "")
                            + f", {cache_stats['published']} published" + (f", {pruned} pruned" if pruned else ""))}
+    if not jobs:  # no game ran: no run cache to report on
+        meta["candidate_cache"] = meta["base_cache"] = None
     md = report_md(rows, meta)
     (out / "report.md").write_text(md, encoding="utf-8")
     (out / "report.json").write_text(json.dumps({"meta": meta, "rows": rows}, indent=1, default=str) + "\n",
@@ -1665,7 +1854,7 @@ def main(argv=None):
         r = subprocess.run(["gh", "pr", "comment", a.post, "--body-file", str(out / "report.md")], cwd=REPO)
         if r.returncode:
             log("gh pr comment failed")
-    return 0 if all(r["status"] == "PASS" for r in rows) and not mismatches else 1
+    return 0 if all(r["status"] == "PASS" for r in rows + checks) and not mismatches else 1
 
 
 if __name__ == "__main__":

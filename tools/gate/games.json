@@ -18,6 +18,8 @@
                  "work/recovered/x64-release-dn2cpp/persistent-calls.tsv"],
         "colab_linked": "work/recovered/x64-release-dn2cpp/linked"
       },
+      "vita": {"build": ["{python}", "-I", "recovered/build.py", "--arch", "armv7", "--backend", "dn2cpp",
+                         "--dn2cpp-trim-reflection", "recover", "repair", "link", "il2cpp"]},
       "env": {
         "RADICAL_FIXED_DT": "50",
         "RADICAL_SYSTEM_LANGUAGE": "English",
@@ -69,6 +71,8 @@
         "game_assembly": "work/recovered-build/x64",
         "il2cpp_data": "work/recovered-build/x64/Data/il2cpp_data"
       },
+      "vita": {"build": ["{python}", "-I", "recovered/build.py", "--arch", "armv7", "--backend", "dn2cpp",
+                         "recover", "repair", "link", "il2cpp"]},
       "env": {"RADICAL_FIXED_DT": "1"},
       "traces": [],
       "colab": false,
