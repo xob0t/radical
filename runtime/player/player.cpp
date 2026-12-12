@@ -47,6 +47,7 @@
 #include "player/screen.h"
 #include "player/stats.h"
 #include "player/state_hash.h"
+#include "render/draw_log.h"
 #include "player/test_calls.h"
 #include "render/camera.h"
 #include "text/font.h"
@@ -3839,6 +3840,8 @@ int run(const Options& options) {
                                "frames.tsv");
         // state.tsv too, when RADICAL_STATE_HASH asks for it (state_hash.h).
         state_hash::init(slash == std::string::npos ? std::string(".") : options.report_path.substr(0, slash));
+        // draw-log.tsv, when RADICAL_DRAW_LOG asks for it (render/draw_log.h).
+        render::draw_log::init(slash == std::string::npos ? std::string(".") : options.report_path.substr(0, slash));
     }
     init_player_settings();  // already done by engine_managed_init, the hosts' path
     if (input::script_failed()) {
@@ -4180,6 +4183,7 @@ int run(const Options& options) {
     first_use::shutdown();
     stats::run_end();
     state_hash::shutdown();
+    render::draw_log::shutdown();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;
