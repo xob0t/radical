@@ -388,6 +388,22 @@ What's left: skip a slot whose target can't have changed since this Animator las
 - an engine-wide count of every write of that kind of property made outside the Animators (a SetActive, a Transform write, a field write);
 - knowing that no other Animator binds the same target.
 
+## Pose sync after the step's own writes
+
+After every step, `write_pose` moves each moved body's Transform to the body's pose, and every Transform move used to make the next `pose_sync` check the body and every collider on it again: about 34 bodies and 110 colliders a step in PlagueRoot (PC count), of which about 1.5 colliders a step had really moved on their body. Now a body whose Transform chain is unchanged since its own write (the same world version) is skipped, and its colliders compare the body's version and pose sequence from before those writes, so only a change below the body, or a script moving the body or its parents, checks them again. A write counts as the body's own only if nothing else changed the body's Transform chain since `pose_sync` last looked (an edit made between a step and the frame's interpolation write is still seen), and never under a parent with non-uniform scale or a tilt, or on a tilted body, where a turn moves the colliders on the body.
+
+The skipped checks used to rebuild a few colliders for nothing. `write_pose` leaves the Transform where it is when it is within 1e-6 of the coordinate (1e-4 at x = 100), while a collider at its body's origin is rebuilt when it seems 1e-5 off it. So the player's colliders were sometimes remade up to 8.4e-5 units off their body (counted over gate routes: 18 such rebuilds in eyes-tree-win, 30 in nestling-win, 18 in plague-root-win, 1630 in MRB `check`, none more than 8.4e-5 off). Those rebuilds are gone. The routes' traces part late (nestling-win from f3211, eyes-tree-win from f5023, MRB `check` from f4991), with the same deaths.
+
+Console, on the first version (before those two conditions; the PC sync zone is the same with them: 5.4–5.6 ms before, 5.3–5.8 after, against main's 12.0–12.3 over the same window). Second console, one VPK with a temporary A/B switch, A = main's sync, `RADICAL_FIXED_DT=50`, unprofiled, A B B A A B; 2026-12-12):
+
+| | A (3 runs) | B (3 runs) |
+|---|---|---|
+| PlagueRoot fps | 57.03, 57.01, 56.61 | 57.34, 57.27, 57.31 |
+| PlagueRoot dropped a minute | 184, 188, 216 | 164, 172, 168 |
+| PlagueRoot 30-step frame (ms) | 55.5, 55.2, 55.9 | 51.5, 52.1, 51.8 |
+| PlagueRoot CPU a frame, mean (ms) | 16.47, 16.47, 16.63 | 16.27, 16.26, 16.21 |
+| GuardianLevel2 fps (control, A B B A) | 58.82, 58.68 | 59.14, 58.05 |
+
 ## Known GXM & Vita engine gaps
 
 - **Vita3K's two-sided stencil is the console's mirror.** Vita3K gives GXM's front stencil state to the counter-clockwise triangles, the console to the clockwise ones (2026-12-11, the stencil probe's back-buffer two-sided cases: they pass on Vita3K with the faces swapped and fail with them right, and the reverse on a console). The device follows the console, so those cases fail on Vita3K. Trust a console for two-sided stencil.

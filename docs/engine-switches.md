@@ -35,7 +35,7 @@ On the Vita host, `RADICAL_SHADER_CACHE=<path>` names the precompiled GXP cache 
 
 | Variable | Read | What it does | Reader |
 |---|---|---|---|
-| `RADICAL_PHYSICS2D_SUBSTEP_CACHE` | once (test hook) | Turning it off drops the dirty-tracking caches across frames and sub-steps: the pose sync by transform/layer/shape generation, the incremental trigger pass and the cached overlap tests. Each step then rebuilds that state from scratch. | `runtime/physics2d/world.cpp:147` |
+| `RADICAL_PHYSICS2D_SUBSTEP_CACHE` | once (test hook) | Turning it off drops the dirty-tracking caches across frames and sub-steps: the pose sync by transform/layer/shape generation, the incremental trigger pass and the cached overlap tests. Each step then rebuilds that state from scratch, and the pose sync checks every collider on every step, so it also remakes fixtures for the few 1e-5 units a body's Transform trails it after the step's write, which the cached sync leaves alone. | `runtime/physics2d/world.cpp:147` |
 | `RADICAL_PHYSICS2D_EVENT_HASH=1` or `=2` | once | Diagnostic, not a cache, and off by default; any value the rule reads as off leaves it off. Logs a hash of the active contact pairs and of the delivered events. A value starting with `2` logs every step, any other value that turns it on logs only steps that have events, and either logs a final summary (`physics2d-hash`, `physics2d-delivered`). | `runtime/physics2d/world.cpp:3018` |
 
 ## Assets and audio
