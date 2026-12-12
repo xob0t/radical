@@ -159,7 +159,8 @@ merge clients the integration owner must enforce the same pause. This local chec
    the same GameAssembly. A `prebuilt` runtime (T2D's recovered IL2CPP build) is the port checkout's own.
 4. **Runs.** Each route runs on both sides (the base side may come from the cache, "Cached base runs" below), each in
    an emptied folder, with `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null`, `--frames`, `RADICAL_STATE_HASH=1` and the
-   game's own settings (`RADICAL_FIXED_DT`, ...), at idle priority, at most `--jobs` (default 2) at a time. Longest
+   game's own settings (`RADICAL_FIXED_DT`, ...), and the Vita GPU time estimate (`RADICAL_GPU_COST=1`, below), at
+   idle priority, at most `--jobs` (default 2) at a time. Longest
    routes go first. A run inherits no `RADICAL_*` or `<GAME>_*` variable (`RUBINITE_*`, ...) from the shell the gate
    starts in: one left set there would reach both sides alike and move every route away from its baseline without a
    DIFF. The gate names the ones it drops.
@@ -329,6 +330,17 @@ stale `linked/` (a game update, or a change to the port's own code) is relinked 
 with the reason when given with `--linked`. The gate's own kept copy has only its `link-provenance.json`, so it gets
 that record's checks.
 
+### The Vita GPU time estimate
+
+Every local run also estimates each frame's PS Vita GPU time ([gpu-cost.md](gpu-cost.md)): the port's Cg programs
+come from its game pack (`vita.cg_programs`), the program weights from a Vita build's `shader-cache.bin` (the local
+config's `gate.gpu_cost.shaders.<game>`, else `<cache>/gpu-cost/<game>/shader-cache.bin`), and a game entry may add
+`"gpu_cost": {"env": {...}, "budget_ms": 14}` (Rubinite's mask cameras' Vita sizes) or `"gpu_cost": false`. The report
+gets a second table, "Estimated Vita GPU time": per route p50, p99 and max, the segments over budget (14 ms) with
+their peaks, and the worst frame's top contributors; a warning for a candidate's new segment over budget or a p99 or
+max up 10% and 1 ms. It never changes PASS, DIFF or FAIL: over budget is a suspect for a console run. What the
+estimate is given is in the run cache's key, and a cached run keeps its `gpu-cost.tsv`.
+
 ## Tiers
 
 | Tier | Covers | Time on a warm build cache, 2 jobs: base run / base cached |
@@ -426,4 +438,5 @@ in `<base>/worktrees/<repo>/gate-src` when checkouts live in `<base>/projects/`,
 
 ## Not yet
 
-- Frame-time comparison: the gate reports correctness only; use `tools/frames.py` for timings.
+- Frame-time comparison: the gate reports correctness and the estimated Vita GPU time only; use `tools/frames.py` for
+  PC timings.

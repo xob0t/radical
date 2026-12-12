@@ -15,6 +15,8 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
+#include "gfx/gpu_cost.h"
+#include "gfx/gxm/shader_cache.h"
 #include "render/material.h"
 #include "render/program_source.h"
 #include "render/properties.h"
@@ -2546,6 +2548,17 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
         (s == 0 ? out.vs : out.ps) = prog;
         (s == 0 ? out.vs_cg : out.ps_cg) = digest;
     }
+#ifndef __vita__
+    // RADICAL_GPU_COST: which Vita fragment program this PC pixel shader stands for (its GXP's cache key), so the
+    // estimate can weigh its pixels by what that program costs on the Vita.
+    if (out.ps && gfx::gpu_cost::enabled() && !gfx::gpu_cost::fragment_known(out.ps)) {
+        if (program)
+            gfx::gpu_cost::set_fragment_key(
+                out.ps, gfx::gxm::cache_key(gfx::Stage::Fragment, program->fragment, cg_defines(ps.key, ps.layout)));
+        else
+            gfx::gpu_cost::set_fragment_none(out.ps);
+    }
+#endif
     return out;
 }
 

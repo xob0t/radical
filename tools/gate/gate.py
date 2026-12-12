@@ -58,8 +58,8 @@ import local_config  # noqa: E402
 sys.path.insert(0, str(HERE))
 # The comparison of two runs' facts and the report: pure, no files or processes (verdict.py). Imported by name so
 # gate.compare, gate.report_md ... stay where callers and tests find them.
-from verdict import (COLAB_COVERAGE, FRAME, SHOT, colab_result, compare, missing_evidence,  # noqa: E402,F401
-                     replay_result, report_md, shot_frame)
+from verdict import (COLAB_COVERAGE, FRAME, GPU_BUDGET_MS, SHOT, colab_result, compare,  # noqa: E402,F401
+                     gpu_cost_compare, gpu_cost_summary, missing_evidence, replay_result, report_md, shot_frame)
 
 IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW
 EXE = "radical.exe" if os.name == "nt" else "radical"
@@ -74,7 +74,7 @@ DONE = re.compile(r"Frames completed: (\d+)")
 RUN_ENV = {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_STATE_HASH": "1"}
 # The cached base results' format and meaning (RunCache). Bump it when what a run is given changes outside the key's
 # fields (run_route's command line or environment), or when collect() reads a file a cached entry doesn't hold.
-RUN_CACHE_VERSION = 2  # 2: facts gzipped
+RUN_CACHE_VERSION = 3  # 2: facts gzipped; 3: the Vita GPU time estimate (gpu_cost)
 VITA_CHECK_VERSION = 1  # bump when what the Vita check runs or reads changes outside the registry entry
 TOOL_TESTS_VERSION = 1
 
@@ -1016,6 +1016,49 @@ def calls_allow(calls):
     return m.group(1) if m else None
 
 
+def gpu_cost_setup(cfg, game, entry, src, cache, snap):
+    """What a game's runs get for the Vita GPU time estimate (RADICAL_GPU_COST=1, docs/gpu-cost.md), or None when its
+    entry says "gpu_cost": false. `src` is the port tree the routes come from; `snap` the gate's copy of the inputs.
+
+    - The port's Cg programs (its game pack's vita.cg_programs), copied into the run folder, so the PC knows which Vita
+      program each draw runs (RADICAL_CG_PROGRAMS);
+    - a shader cache of the port's Vita build (shader-cache.bin): the local config's gate.gpu_cost.shaders.<game>,
+      else <cache>/gpu-cost/<game>/shader-cache.bin; without one every program weighs as a plain sprite's;
+    - the entry's gpu_cost.env (per-camera target scales, ...) and gpu_cost.budget_ms.
+    Returns {"env", "id", "budget", "shaders"}: id covers all of it, for the run cache's key."""
+    gc = entry.get("gpu_cost", {})
+    if gc is False:
+        return None
+    gc = gc if isinstance(gc, dict) else {}
+    env = {"RADICAL_GPU_COST": "1"}
+    h = hashlib.sha256()
+    dest = snap / "gpu-cost"
+    shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True)
+    gi = entry.get("game_install", {})
+    if gi.get("pack"):
+        pack_file = src / gi["pack"]
+        cg = json.loads(pack_file.read_text(encoding="utf-8")).get("vita", {}).get("cg_programs")
+        if cg:
+            manifest = pack_file.parent / cg
+            shutil.copytree(manifest.parent, dest / "cg")
+            env["RADICAL_CG_PROGRAMS"] = str(dest / "cg" / manifest.name)
+            for f in sorted(p for p in (dest / "cg").rglob("*") if p.is_file()):
+                h.update(f.relative_to(dest).as_posix().encode() + b"\0" + f.read_bytes())
+    shaders = local_config.get(f"gate.gpu_cost.shaders.{game}", None, config=cfg)
+    shaders = Path(local_config.expand(shaders)) if shaders else cache / "gpu-cost" / game / "shader-cache.bin"
+    if shaders.is_file():
+        shutil.copy2(shaders, dest / "shader-cache.bin")
+        env["RADICAL_GPU_COST_SHADERS"] = str(dest / "shader-cache.bin")
+        h.update(b"shaders\0" + hashlib.sha256((dest / "shader-cache.bin").read_bytes()).digest())
+    for k, v in sorted((gc.get("env") or {}).items()):
+        env[k] = str(v)
+        h.update(f"{k}={v}\n".encode())
+    budget = float(gc.get("budget_ms", GPU_BUDGET_MS))
+    h.update(f"budget={budget}\n".encode())
+    return {"env": env, "id": h.hexdigest()[:16], "budget": budget, "shaders": shaders if shaders.is_file() else None}
+
+
 def run_base_env(prefixes):
     """The environment a run starts from: this one without any variable that steers Radical or a game (RADICAL_*,
     and each registered game's <GAME>_* such as RUBINITE_*). A variable left in an agent's shell would otherwise reach
@@ -1035,6 +1078,7 @@ def run_route(job):
     env.update(RUN_ENV)
     env.update({k: v for k, v in job["ga"].get("env", {}).items() if Path(v).exists()})
     env.update({k: expand_vars(str(v), ctx) for k, v in job["env"].items()})
+    env.update(job.get("gpu_env") or {})
     r = job["route"]
     if r.get("input"):
         env["RADICAL_INPUT_SCRIPT"] = str(job["route_root"] / r["input"])
@@ -1113,8 +1157,15 @@ def collect(out, job):
                     frames_done = int(m.group(1))
                     quit_ = fh.readline().startswith("Application.Quit(")
                     break
+    gpu = None
+    est = work / "run" / "gpu-cost.tsv"
+    if est.is_file():
+        import csv
+        with open(est, encoding="utf-8", errors="replace", newline="") as fh:
+            gpu = gpu_cost_summary(csv.DictReader(fh, delimiter="\t"), job.get("gpu_budget", GPU_BUDGET_MS))
     return {"exceptions": sum(1 for ln in lines if EXC.search(ln)), "log_lines": len(lines), "traces": traces,
-            "death": death, "state": state, "shots": shots, "frames_done": frames_done, "quit": quit_}
+            "death": death, "state": state, "shots": shots, "frames_done": frames_done, "quit": quit_,
+            "gpu_cost": gpu}
 
 
 # ---------------------------------------------------------------- the base result cache
@@ -1196,8 +1247,9 @@ def run_code_version():
     return h.hexdigest()[:16]
 
 
-def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, route, route_root):
-    """Everything that decides a run's output, by name (an entry's meta.json keeps them, to see why two runs missed)."""
+def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, route, route_root, gpu_cost_id=None):
+    """Everything that decides a run's output, by name (an entry's meta.json keeps them, to see why two runs missed).
+    gpu_cost_id: what the Vita GPU time estimate is given (gpu_cost_setup), which moves only its numbers."""
     files = {}
     for k in ("input", "calls"):
         if route.get(k):
@@ -1208,7 +1260,7 @@ def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, r
             "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death")}, sort_keys=True),
             "route_files": files,
             "env": json.dumps(entry.get("env", {}), sort_keys=True),
-            "traces": entry.get("traces", []), "death_prefix": entry.get("death")}
+            "traces": entry.get("traces", []), "death_prefix": entry.get("death"), "gpu_cost": gpu_cost_id}
 
 
 def base_key(fields):
@@ -1266,8 +1318,8 @@ class RunCache:
                 continue
             to = out / f.relative_to(src)
             to.parent.mkdir(parents=True, exist_ok=True)
-            if f.name == "radical.log.gz":
-                with gzip.open(f, "rb") as i, open(to.with_name("radical.log"), "wb") as o:
+            if f.name in ("radical.log.gz", "gpu-cost.tsv.gz"):
+                with gzip.open(f, "rb") as i, open(to.with_name(f.name[:-3]), "wb") as o:
                     shutil.copyfileobj(i, o)
             else:
                 shutil.copy2(f, to)
@@ -1296,12 +1348,13 @@ class RunCache:
                     to = files / f.relative_to(out)
                     to.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(f, to)
-            logf = out / "work" / "run" / "radical.log"
-            if logf.is_file():
-                to = files / "work" / "run" / "radical.log.gz"
-                to.parent.mkdir(parents=True, exist_ok=True)
-                with open(logf, "rb") as i, gzip.open(to, "wb", compresslevel=6) as o:
-                    shutil.copyfileobj(i, o)
+            for name in ("radical.log", "gpu-cost.tsv"):
+                logf = out / "work" / "run" / name
+                if logf.is_file():
+                    to = files / "work" / "run" / (name + ".gz")
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    with open(logf, "rb") as i, gzip.open(to, "wb", compresslevel=6) as o:
+                        shutil.copyfileobj(i, o)
             tmp.mkdir(parents=True, exist_ok=True)
             with gzip.open(tmp / "facts.json.gz", "wt", encoding="utf-8", compresslevel=6) as f:
                 json.dump(facts, f)
@@ -1651,7 +1704,7 @@ def main(argv=None):
     # port ref is given, from a worktree of the port at that commit: the checkout's own files may not have them yet.
     # They are copied into the run folder before anything runs, so both sides replay the same files even when the
     # checkout changes (a pull, another agent's edit) during the gate.
-    route_roots, installs, route_ids = {}, {}, {}
+    route_roots, installs, route_ids, gpu_costs = {}, {}, {}, {}
     for g, e, port, pc, routes, pref in plan:
         src = port if pref == "HEAD" else port_view(e, port, pc)
         snap = out / "inputs" / g
@@ -1663,6 +1716,11 @@ def main(argv=None):
                     shutil.copy2(src / r[k], to)
         route_roots[g] = snap
         installs[g] = game_install(e, port)
+        gpu_costs[g] = gpu_cost_setup(cfg, g, e, src, b.cache, snap)
+        if gpu_costs[g]:
+            sh = gpu_costs[g]["shaders"]
+            log(f"{g}: Vita GPU time estimate on, " + (f"shader weights from {sh}" if sh else
+                "no Vita shader cache (gate.gpu_cost.shaders): every program weighs as a plain sprite's"))
         h = hashlib.sha256()
         for f in sorted(p for p in snap.rglob("*") if p.is_file()):
             h.update(f.relative_to(snap).as_posix().encode() + b"\0" + f.read_bytes())
@@ -1739,11 +1797,14 @@ def main(argv=None):
                              "env": e.get("env", {}),
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
                              "env_prefixes": env_prefixes,
+                             "gpu_env": (gpu_costs[g] or {}).get("env"),
+                             "gpu_budget": (gpu_costs[g] or {}).get("budget", GPU_BUDGET_MS),
                              "out": out / g / rn / side})
                 if side in ("base", "candidate", "run1"):
                     exe_key = b.exe_keys[str(exe)]
                     jobs[-1]["cache_fields"] = base_key_fields(exe_key, gas[g], game_builds[g], schemas_id, machine,
-                                                               g, e, r, route_roots[g])
+                                                               g, e, r, route_roots[g],
+                                                               (gpu_costs[g] or {}).get("id"))
                     jobs[-1]["cache_key"] = base_key(jobs[-1]["cache_fields"])
                     if side == "candidate":
                         # Identical keys still need two independent samples.
@@ -1830,6 +1891,12 @@ def main(argv=None):
             elif (g, rn) not in results:
                 results[(g, rn)] = compare(facts[(g, rn, "base")], facts[(g, rn, "candidate")], r)
             res = results[(g, rn)]
+            first = facts.get((g, rn, "run1" if a.replay else "base")) or {}
+            last = facts.get((g, rn, "run1" if a.replay else "candidate")) or {}
+            if last.get("gpu_cost"):
+                base_gc = None if a.replay else first.get("gpu_cost")
+                res = {**res, "gpu_cost": {"base": base_gc, "cand": last["gpu_cost"],
+                                           "warnings": gpu_cost_compare(base_gc, last["gpu_cost"])}}
             notes = [d[(g, rn)] for d in (cache_notes, shared_notes) if (g, rn) in d]
             res = {**res, "notes": res["notes"] + notes}
             rows.append({"game": g, "route": rn, "frames": r["frames"], **res})

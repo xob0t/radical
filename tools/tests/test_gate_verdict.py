@@ -218,5 +218,49 @@ class ColabToolTest(unittest.TestCase):
         self.assertIn("colab exit 0, no ab-report.json", r["notes"])
 
 
+def gpu_rows(values, top="P @Main Camera 100kpx 1.00ms"):
+    return [{"frame": str(f), "est_ms": str(v), "top": top} for f, v in values]
+
+
+class GpuCostTest(unittest.TestCase):
+    def test_summary_finds_segments_and_spikes(self):
+        vals = [(f, 5.0) for f in range(1000)]
+        for f in range(200, 260):  # a 60-frame phase over budget, with a 10-frame dip inside it
+            vals[f] = (f, 20.0 if not 220 <= f < 230 else 9.0)
+        vals[500] = (500, 30.0)  # one frame: a spike, not a segment
+        vals[230] = (230, 40.0)
+        s = verdict.gpu_cost_summary(gpu_rows(vals), budget=14)
+        self.assertEqual((s["frames"], s["p50"], s["max"], s["max_frame"]), (1000, 5.0, 40.0, 230))
+        self.assertEqual(s["over"], 51)
+        self.assertEqual(s["spikes"], 1)
+        self.assertEqual([(g["first"], g["last"], g["over"], g["peak"], g["peak_frame"]) for g in s["segments"]],
+                         [(200, 259, 50, 40.0, 230)])
+        self.assertIsNone(verdict.gpu_cost_summary([]))
+
+    def test_compare_warns_on_new_segments_and_growth(self):
+        base = verdict.gpu_cost_summary(gpu_rows([(f, 20.0 if 100 <= f < 150 else 5.0) for f in range(1000)]), 14)
+        same = verdict.gpu_cost_summary(gpu_rows([(f, 20.5 if 110 <= f < 160 else 5.0) for f in range(1000)]), 14)
+        self.assertEqual(verdict.gpu_cost_compare(base, same), [])
+        new = verdict.gpu_cost_summary(gpu_rows([(f, 20.0 if 100 <= f < 150 or 600 <= f < 640 else 5.0)
+                                                 for f in range(1000)]), 14)
+        self.assertEqual(verdict.gpu_cost_compare(base, new), ["new segment over 14 ms: f600-639 (peak 20.0 ms)"])
+        worse = verdict.gpu_cost_summary(gpu_rows([(f, 25.0 if 100 <= f < 150 else 5.0) for f in range(1000)]), 14)
+        self.assertEqual(verdict.gpu_cost_compare(base, worse), ["p99 20.0 → 25.0 ms", "max 20.0 → 25.0 ms"])
+        self.assertEqual(verdict.gpu_cost_compare(None, worse), [])
+
+    def test_report_section_is_a_warning_only(self):
+        base = verdict.gpu_cost_summary(gpu_rows([(f, 5.0) for f in range(100)]), 14)
+        cand = verdict.gpu_cost_summary(gpu_rows([(f, 20.0 if 40 <= f < 60 else 5.0) for f in range(100)],
+                                                 top="Shader Graphs/Fire_BakedNoise#0 @Main Camera 4000kpx 30.00ms"), 14)
+        rows = [{"game": "g", "route": "r", "frames": 100, "status": "PASS", "first": None, "notes": [],
+                 "death": (None, None),
+                 "gpu_cost": {"base": base, "cand": cand, "warnings": verdict.gpu_cost_compare(base, cand)}}]
+        md = verdict.report_md(rows, {"base": "b", "candidate": "c", "tier": "full", "runtime": "x", "elapsed": "1 min"})
+        self.assertIn("1 pass, 0 diff, 0 fail", md)
+        self.assertIn("Estimated Vita GPU time", md)
+        self.assertIn("| g | r | 5.0 | 5.0 → 20.0 | 5.0 → 20.0 (f40) | 20 | f40-59 (20.0) | "
+                      "Shader Graphs/Fire_BakedNoise#0", md)
+        self.assertIn("new segment over 14 ms: f40-59", md)
+
 if __name__ == "__main__":
     unittest.main()
