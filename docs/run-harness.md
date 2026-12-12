@@ -34,6 +34,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
 | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
 | `RADICAL_STATE_HASH=1` or `=fixed` | a checksum of the simulated state after every frame (`=fixed`: after every FixedUpdate step too) in `run/state.tsv` ("State hash" below); off by default | `runtime/player/state_hash.h` |
+| `RADICAL_DRAW_LOG=1` or `=<file>` | what the run drew: one row per renderer and material a camera drew, with the frames it was drawn in, in `run/draw-log.tsv` (or that file), written at the end of the run ("Draw log" below); off by default | `runtime/render/draw_log.h` |
 | `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` | on those frames, every value the hash covers, by object, in `state.tsv` too | `runtime/player/state_hash.h` |
 | `RADICAL_PHYSICS2D_LOG=1` | every Physics2D trigger and collision event (Stay too) in the log; without it, the first 64 Enter/Exit events | `runtime/physics2d/world.cpp` |
 | `RADICAL_ICALL_COUNT=0\|1` | wraps implemented icalls in counting thunks for `icall-report.txt` (default `1` on PC; default `0` on PS Vita where implemented icalls are bound directly; `RADICAL_ICALL_TRACE` forces counting on; stubbed icalls are always counted) | `runtime/scripting/icalls.cpp` |
@@ -49,7 +50,7 @@ The switches that turn off an engine cache, fast path or prewarm for an A/B run 
 
 ## What a run leaves
 
-Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), `run/frames.tsv` (per-frame times), `run/state.tsv` with `RADICAL_STATE_HASH`, the sandbox the game saved into (`sandbox/`), and the screenshots.
+Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), `run/frames.tsv` (per-frame times), `run/state.tsv` with `RADICAL_STATE_HASH`, `run/draw-log.tsv` with `RADICAL_DRAW_LOG=1`, the sandbox the game saved into (`sandbox/`), and the screenshots.
 
 ## First-use lists
 
@@ -101,6 +102,23 @@ Kinds and fields: `globals` (`frame_count time fixed_time rng0 rng1 rng2 rng3`),
 `tools/state_diff.py A B` compares two runs (each a `state.tsv`, a `--work` folder or its `run/` folder). It prints the first frame or FixedUpdate step whose hash differs, or where one run stops. If both runs dumped that record, it names the first differing object (and, when that is the globals, the first differing GameObject, Rigidbody2D or Animator too), its path and its fields; otherwise it uses the first later record both dumped, and says which `RADICAL_STATE_HASH_DETAIL` frame to run again with. Exit status 0 when the runs match, 1 when they differ, 2 on bad input.
 
 The cost when on is logged at the end of the run (`state hash: <n> records, cost p50 ... ms`); in Rubinite's BeastLevel (about 1,400 entries) the median is about 0.5 ms a record on PC. When off, the frame loop pays one branch.
+
+## Draw log
+
+`RADICAL_DRAW_LOG=1` records what a run drew, for a port's effect coverage: which of a scene's materials, shaders and
+particle systems its routes and benches reached, with no trace code in the game. A renderer counts as drawn in a frame
+when a camera's culled, sorted scene list holds it (`render/sprite.cpp`, `draw_scene_list`): sprites, meshes, particle
+systems, tilemaps, sprite shapes, lines and trails, one row per renderer and material, and screen-space canvases as one
+row each. At the end of the run (after `Application.Quit` too) `run/draw-log.tsv` gets
+
+```
+kind  object  material  shader  scene  first  last  frames  ranges
+```
+
+`object` is the renderer's GameObject name, `scene` the active scene when it was first drawn, `frames` the number of
+frames it was drawn in and `ranges` those frames as runs (`120-480,900-911`). A port intersects `ranges` with its
+measurement windows to say what a bench drew; Rubinite's `tools/bench_phases.py coverage` lists what a fight's data can
+draw and the bench never did. Off, the draw loop pays one load and a branch.
 
 ## Reading saves
 

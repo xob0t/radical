@@ -75,6 +75,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/texture_subst_manifest.cpp
   runtime/render/dxbc_scan.cpp
   runtime/render/crunch.cpp
+  runtime/render/draw_log.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp
   runtime/render/image.cpp

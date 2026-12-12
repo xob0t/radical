@@ -22,6 +22,7 @@
 #include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/draw_log.h"
 #include "render/lighting.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -3269,6 +3270,11 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             draw.pf_upto(i);
             const Drawable& d = list[i];
             light_target.renderer = d.kind == Drawable::CanvasC ? nullptr : static_cast<const Renderer*>(d.obj);
+            if (draw_log::g_on) {  // RADICAL_DRAW_LOG only (render/draw_log.h)
+                static const char* const kKind[8] = {"sprite", "mesh",    "canvas", "particles",
+                                                     "tilemap", "shape", "line",   "trail"};
+                draw_log::note(kKind[int(d.kind)], d.obj, d.kind == Drawable::CanvasC, cur_frame);
+            }
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR:
